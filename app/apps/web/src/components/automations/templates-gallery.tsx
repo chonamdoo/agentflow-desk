@@ -30,20 +30,20 @@ function TemplateCard({
   const Icon = triggerIcon[template.trigger.type];
   return (
     <div
-      className="flex flex-col rounded-xl border border-border bg-card p-4"
+      className="flex flex-col rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
       data-testid="template-card"
       data-template={template.id}
     >
       <div className="flex items-start gap-3">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-muted-foreground">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-[var(--r-md,9px)] bg-[var(--s2,var(--surface))] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
           <Icon className="size-4" />
         </span>
         <div className="min-w-0 flex-1">
-          <h3 className="text-[13px] font-medium">{template.name}</h3>
+          <h3 className="text-[13.5px] font-semibold tracking-[-0.006em]">{template.name}</h3>
           <p className="text-3xs text-muted-foreground">{describeTrigger(template.trigger)}</p>
         </div>
         {template.starter && (
-          <span className="rounded-full bg-primary/10 px-1.5 py-px text-3xs font-medium text-primary">
+          <span className="inline-flex items-center rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]">
             Starter
           </span>
         )}
@@ -52,12 +52,14 @@ function TemplateCard({
         {template.description}
       </p>
       <div className="mt-3 flex flex-wrap items-center gap-1.5 text-3xs text-muted-foreground">
-        <span className="rounded bg-muted px-1.5 py-px">{ACTION_LABEL[template.action.type]}</span>
-        <span className="rounded bg-muted px-1.5 py-px">
+        <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+          {ACTION_LABEL[template.action.type]}
+        </span>
+        <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
           {OVERLAP_LABEL[template.guards.overlapPolicy]}
         </span>
         {template.requiresGithub && (
-          <span className="flex items-center gap-1 rounded bg-muted px-1.5 py-px">
+          <span className="flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
             <GitBranch className="size-3" /> GitHub
           </span>
         )}
@@ -141,10 +143,10 @@ export function TemplatesGallery({ projectId }: { projectId: string }) {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-primary/20 bg-primary/[0.04] px-4 py-3">
-        <Sparkles className="size-4 text-primary" />
+      <div className="flex flex-wrap items-center gap-3 rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_28%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))] px-4 py-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+        <Sparkles className="size-4 text-[var(--ember,var(--primary))]" />
         <div className="min-w-0 flex-1">
-          <p className="text-[13px] font-medium">Starter set</p>
+          <p className="text-[13.5px] font-semibold">Starter set</p>
           <p className="text-2xs text-muted-foreground">
             The templates marked Starter that fit this project, switched on together. You can turn
             each one off again.

@@ -8,6 +8,8 @@ import { presentAfDomainEvents } from "./af/realtime";
 import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
 import { isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
+import { DESK_SERVER_LOCK_FILENAME } from "./bots/backup/backup-constants-and-schemas";
+import { acquireExclusiveServerLock } from "./bots/backup/backup-path-guards";
 import { createBotPlatformWiring, recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
 import { P45RunDriver } from "./bots/p45-wiring/run-driver";
 import { openDatabase } from "./db/client";
@@ -41,15 +43,79 @@ import { SettingsStore } from "./settings-store";
 export { createLiveAfLegacyGuard } from "./af/live-legacy-guard";
 export type { RunningServer, StartServerOptions } from "./server-types";
 
+export interface DeskServerLockHandle {
+  readonly lockPath: string;
+  release: () => Promise<void>;
+}
+
+export async function acquireDeskServerLock(homeDir: string): Promise<DeskServerLockHandle> {
+  const lockPath = join(homeDir, DESK_SERVER_LOCK_FILENAME);
+  const releaseExclusive = await acquireExclusiveServerLock(lockPath);
+  let released = false;
+  const onProcessExit = () => {
+    if (released) return;
+    released = true;
+    rmSync(lockPath, { force: true });
+  };
+  process.once("exit", onProcessExit);
+  return {
+    lockPath,
+    release: async () => {
+      if (released) return;
+      released = true;
+      process.off("exit", onProcessExit);
+      await releaseExclusive();
+    },
+  };
+}
+
 /**
  * Start the CodeDen server (§4.1). This is the only entry point; it imports nothing
  * platform-specific so a desktop shell can host it later (§17).
  */
 export async function startServer(opts: StartServerOptions): Promise<RunningServer> {
+  const paths = ensureHome(opts.dataDir);
+  const deskLock = await acquireDeskServerLock(paths.home);
+  let openDb: ReturnType<typeof openDatabase> | undefined;
+  let startupCleanup: (() => Promise<void>) | undefined;
+  try {
+    return await startServerWithLock(
+      opts,
+      paths,
+      deskLock,
+      (db) => {
+        openDb = db;
+      },
+      (fn) => {
+        startupCleanup = fn;
+      },
+    );
+  } catch (error) {
+    if (startupCleanup) {
+      await startupCleanup().catch(() => undefined);
+    } else {
+      try {
+        openDb?.close();
+      } catch {
+        void 0;
+      }
+      await deskLock.release();
+    }
+    throw error;
+  }
+}
+
+async function startServerWithLock(
+  opts: StartServerOptions,
+  paths: ReturnType<typeof ensureHome>,
+  deskLock: DeskServerLockHandle,
+  onDatabaseOpened: (db: ReturnType<typeof openDatabase>) => void,
+  onCleanupReady: (cleanup: () => Promise<void>) => void,
+): Promise<RunningServer> {
   const flags = resolveAfdeskFlags(opts.afdeskFlags);
   const log = opts.log ?? (() => {});
-  const paths = ensureHome(opts.dataDir);
   const database = openDatabase(paths.db, opts.migrationsDir);
+  onDatabaseOpened(database);
   const store = new EventStore(database.db);
   const settings = new SettingsStore(paths.settings);
   if (settings.reset) reportFileReset(settings.reset, FILE_RESET_NOTICES.settings, { store, log });
@@ -289,6 +355,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     botDb: database.client,
     botRunDriver,
     botPlatform,
+    botRealtimeHub: hub,
     runnerStatus,
     inboxSnapshot: afInbox.httpSnapshot,
     afInboxCount: afInbox.httpCount,
@@ -377,6 +444,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const browserBridge = mountBrowserSockets(app, services, log);
   mountWeb(app, findWebDir(opts.webDir));
 
+  let searchBackfill: SearchBackfill | undefined;
+  onCleanupReady(() => close({ stopRunner: false }));
+
   if (network.store.enabled && !network.store.passwordSet) {
     log("network access is on but no password is set: listening on 127.0.0.1 only");
   }
@@ -394,7 +464,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   writeJsonFile(paths.serverLock, lock);
   log(`server listening on ${url}`);
   // Index transcript items the search index hasn't seen yet, a batch at a time (§6).
-  const searchBackfill = new SearchBackfill(database.db, { log });
+  searchBackfill = new SearchBackfill(database.db, { log });
   searchBackfill.start();
   if (network.enabled) {
     log(
@@ -442,7 +512,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       afInbox.stop();
       const prObserverStopped = services.prObserver.stop();
       services.updates.stop();
-      await searchBackfill.stop();
+      await searchBackfill?.stop();
       await services.localStt.stop();
       await redetectorStopped;
       stopUpdateEvents();
@@ -461,6 +531,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       af.close();
       database.close();
       rmSync(paths.serverLock, { force: true });
+      await deskLock.release();
     })();
     return closing;
   }

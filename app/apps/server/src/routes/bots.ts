@@ -3,20 +3,45 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  ActionTicketSchema,
+  AutonomyLevelSchema,
+  BotKindSchema,
+  BotSlugSchema,
   CommitInstallRequestSchema,
+  ExecTierSchema,
+  GuardKeySchema,
+  GuardModeSchema,
   ImportBundleFileSchema,
   ImportFormatSchema,
+  P45DeliverableTypeSchema,
+  Sha256HexSchema,
+  VaultRefSchema,
 } from "@codeden/contracts/bots";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
+import { SqliteEstopStore } from "../bots/box/harness-gate";
 import { TakeoverTransitionError } from "../bots/computer/takeover-fsm";
-import { approveRequestRecord, consumeApprovalRecord } from "../bots/core/bot-approvals-store";
+import {
+  approveRequestRecord,
+  consumeApprovalRecord,
+  createApprovalRequestRecord,
+} from "../bots/core/bot-approvals-store";
+import { loadBotCapabilities, loadBotConnections, loadBotGuards } from "../bots/core/bot-snapshot";
 import { BotStore } from "../bots/core/bot-store";
 import { BotStoreError } from "../bots/core/bot-validation";
-import { type ActionRiskClass, ActionTicketSchema } from "../bots/omnichannel/omnichannel-tickets";
+import {
+  type ActionRiskClass,
+  ActionTicketActionSchema,
+} from "../bots/omnichannel/omnichannel-tickets";
 import { type BotPlatformWiring, engageBotPlatformEstop } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
-import { runInSavepointTx } from "../bots/runtime/run-fsm";
+import {
+  BotRunRuntime,
+  computeNeedsYouResumePayloadSha256,
+  InvalidRunTransitionError,
+  runInSavepointTx,
+} from "../bots/runtime/run-fsm";
+import { BUILTIN_SCENARIO_PACKS } from "../bots/scenarios/builtin-packs";
 import { ProgressiveSkillLoader } from "../bots/scenarios/progressive-skill-loader";
 import {
   approveOwnerInstallApproval,
@@ -31,9 +56,10 @@ import {
   BotWorktreeManagerError,
 } from "../bots/worktrees/bot-worktree-manager";
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
+import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 
 export interface BotRouteActor {
-  readonly kind: "desktop_owner" | "mobile_owner";
+  readonly kind: "desktop_owner" | "mobile_owner" | "mobile_readonly";
   readonly id: string;
 }
 
@@ -42,8 +68,104 @@ export interface BotsRoutesDeps {
   readonly runDriver?: P45RunDriver;
   readonly botPlatform?: BotPlatformWiring;
   readonly worktreeManager?: BotWorktreeManager;
+  readonly broadcaster?: BotRealtimeBroadcaster;
   readonly resolveActor: (c: Context) => BotRouteActor | undefined;
 }
+
+const RESERVED_BOT_SUBPATHS = new Set<string>([
+  "status",
+  "packs",
+  "approvals",
+  "estop",
+  "tickets",
+  "delegations",
+  "workspace",
+  "library",
+  "workflows",
+  "watches",
+  "rooms",
+  "media-slots",
+  "backups",
+]);
+
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+
+const CapabilityInputSchema = z
+  .object({
+    capability: z.string().trim().min(1).max(128),
+    scopeJson: z.string().min(2).max(16384).default("{}"),
+  })
+  .strict();
+
+const GuardInputSchema = z
+  .object({
+    guard: GuardKeySchema,
+    mode: GuardModeSchema,
+    dailyCap: z.number().int().positive().nullable().default(null),
+    perActionCapMinor: z.number().int().nonnegative().nullable().default(null),
+    tz: z.string().min(1).max(64).default("UTC"),
+  })
+  .strict();
+
+const ConnectionInputSchema = z
+  .object({
+    connectorId: z.string().trim().min(1).max(128),
+    toolManifestSha256: Sha256HexSchema,
+    verifiedReadOnly: z.boolean().default(false),
+    vaultRef: VaultRefSchema.nullable().default(null),
+  })
+  .strict();
+
+const CreateBotBodySchema = z
+  .object({
+    botId: z.string().trim().min(1).max(128).optional(),
+    slug: BotSlugSchema,
+    displayName: z.string().trim().min(1).max(120),
+    kind: BotKindSchema.default("specialist"),
+    role: z.string().trim().min(1).max(400),
+    soulSha256: Sha256HexSchema.optional(),
+    instructionsMd: z.string().max(65536).optional(),
+    autonomyLevel: AutonomyLevelSchema.default(0),
+    execTier: ExecTierSchema.default(1),
+    bindingId: z.string().trim().min(1).max(128).nullable().optional(),
+    parentBotId: z.string().trim().min(1).max(128).nullable().optional(),
+    expiresAt: z.number().int().positive().nullable().optional(),
+    capabilities: z.array(CapabilityInputSchema).optional(),
+    guards: z.array(GuardInputSchema).optional(),
+  })
+  .strict();
+
+const PatchBotBodySchema = z
+  .object({
+    displayName: z.string().trim().min(1).max(120).optional(),
+    role: z.string().trim().min(1).max(400).optional(),
+    soulSha256: Sha256HexSchema.optional(),
+    autonomyLevel: AutonomyLevelSchema.optional(),
+    execTier: ExecTierSchema.optional(),
+    bindingId: z.string().trim().min(1).max(128).nullable().optional(),
+    state: z.enum(["active", "paused"]).optional(),
+    capabilities: z.array(CapabilityInputSchema).optional(),
+    guards: z.array(GuardInputSchema).optional(),
+    connections: z.array(ConnectionInputSchema).optional(),
+  })
+  .strict();
+
+const EstopToggleBodySchema = z
+  .object({
+    active: z.boolean(),
+    reason: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+const IssueDesktopTicketBodySchema = z
+  .object({
+    approvalId: z.string().trim().min(1).max(128),
+    cardId: z.string().trim().min(1).max(128).optional(),
+    action: ActionTicketActionSchema,
+    payloadSha256: Sha256HexSchema,
+    policyEpoch: z.number().int().min(1),
+  })
+  .strict();
 
 const PreviewInstallBodySchema = z.object({
   format: ImportFormatSchema,
@@ -70,6 +192,40 @@ class TicketDispatchRollbackError extends Error {
   }
 }
 
+function hasTable(db: DatabaseSync, tableName: string): boolean {
+  return Boolean(
+    db
+      .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(tableName),
+  );
+}
+
+function mapActionClassToRiskClass(
+  actionClass: string,
+  reversible: number,
+  tainted: number,
+): ActionRiskClass {
+  if (actionClass === "deliverable_signoff") return "signoff";
+  if (actionClass === "resume_run" || actionClass === "bot_contact") return "governance";
+  if (actionClass === "af_delegate") return "af_delegate_tainted";
+  if (
+    actionClass === "read_local" ||
+    actionClass === "read_remote_verified" ||
+    actionClass === "read_remote"
+  ) {
+    return "read";
+  }
+  if (actionClass === "draft_local" || actionClass === "write_scoped") {
+    return reversible === 1 && tainted === 0 ? "reversible_l2" : "write_external";
+  }
+  if (actionClass === "write_external") return "write_external";
+  if (actionClass === "send") return "send";
+  if (actionClass === "financial") return "financial";
+  if (actionClass === "destructive") return "destructive";
+  if (actionClass === "credential_fill") return "credential_fill";
+  return "destructive";
+}
+
 function isTicketRiskCompatibleWithActionClass(
   riskClass: ActionRiskClass | undefined,
   actionClass: string,
@@ -92,12 +248,167 @@ function isTicketRiskCompatibleWithActionClass(
       (actionClass === "draft_local" || actionClass === "write_scoped")
     );
   }
+  if (riskClass === "write_external") {
+    return actionClass === "draft_local" || actionClass === "write_scoped";
+  }
   if (riskClass === "signoff") return actionClass === "deliverable_signoff";
   if (riskClass === "governance") {
     return actionClass === "resume_run" || actionClass === "bot_contact";
   }
   if (riskClass === "af_delegate_tainted") return actionClass === "af_delegate";
   return false;
+}
+
+function mapBotStoreErrorStatus(code: string): 400 | 404 | 409 {
+  if (code === "bot_not_found" || code === "binding_not_found") return 404;
+  if (
+    code === "primary_bot_already_exists" ||
+    code === "specialist_hard_cap_exceeded" ||
+    code === "ephemeral_cap_exceeded" ||
+    code === "estop_active"
+  ) {
+    return 409;
+  }
+  return 400;
+}
+
+function deriveComputerState(
+  takeoverState: string | null,
+): "idle" | "bot_control" | "wall_wait" | "human_control" {
+  if (takeoverState === "HUMAN_CONTROL") return "human_control";
+  if (takeoverState === "WAITING_HUMAN_WALL") return "wall_wait";
+  if (takeoverState === "AUTONOMOUS") return "bot_control";
+  return "idle";
+}
+
+function readEstopEpoch(db: DatabaseSync): number {
+  try {
+    const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'").get() as
+      | { value?: string }
+      | undefined;
+    const parsed = row?.value ? Number.parseInt(row.value, 10) : 0;
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function loadBotRoutinesSummary(db: DatabaseSync, botId: string) {
+  const routineMap = new Map<
+    string,
+    {
+      routineId: string;
+      triggerKind: string;
+      state: "enabled" | "paused" | "needs_you";
+      watchDisabled: boolean;
+      consecutiveErrors: number;
+      lastTickResult: string | null;
+      lastTickAt: number | null;
+      needsYouCardId: string | null;
+    }
+  >();
+
+  if (hasTable(db, "bot_watch_cursors")) {
+    const watchRows = db
+      .prepare(
+        `SELECT routine_id, consecutive_errors, needs_you_card_id, watch_disabled
+           FROM bot_watch_cursors
+          WHERE bot_id = ?
+          ORDER BY updated_at DESC
+          LIMIT 100`,
+      )
+      .all(botId) as unknown as Array<{
+      readonly routine_id: string;
+      readonly consecutive_errors: number;
+      readonly needs_you_card_id: string | null;
+      readonly watch_disabled: number;
+    }>;
+    for (const row of watchRows) {
+      routineMap.set(row.routine_id, {
+        routineId: row.routine_id,
+        triggerKind: "watch",
+        state:
+          row.watch_disabled === 1 ? "paused" : row.needs_you_card_id ? "needs_you" : "enabled",
+        watchDisabled: row.watch_disabled === 1,
+        consecutiveErrors: Number(row.consecutive_errors),
+        lastTickResult: null,
+        lastTickAt: null,
+        needsYouCardId: row.needs_you_card_id,
+      });
+    }
+  }
+
+  if (hasTable(db, "bot_occurrences")) {
+    const occRows = db
+      .prepare(
+        `SELECT routine_id, source
+           FROM bot_occurrences
+          WHERE bot_id = ?
+          GROUP BY routine_id, source
+          LIMIT 100`,
+      )
+      .all(botId) as unknown as Array<{
+      readonly routine_id: string;
+      readonly source: string;
+    }>;
+    for (const row of occRows) {
+      const existing = routineMap.get(row.routine_id);
+      if (!existing) {
+        routineMap.set(row.routine_id, {
+          routineId: row.routine_id,
+          triggerKind: row.source,
+          state: "enabled",
+          watchDisabled: false,
+          consecutiveErrors: 0,
+          lastTickResult: null,
+          lastTickAt: null,
+          needsYouCardId: null,
+        });
+      }
+    }
+  }
+
+  if (hasTable(db, "trigger_routine_state")) {
+    const stateStmt = db.prepare(
+      "SELECT state, consecutive_precheck_failures FROM trigger_routine_state WHERE routine_id = ?",
+    );
+    for (const [routineId, entry] of routineMap.entries()) {
+      const stateRow = stateStmt.get(routineId) as
+        | {
+            readonly state: "enabled" | "paused" | "needs_you";
+            readonly consecutive_precheck_failures: number;
+          }
+        | undefined;
+      if (stateRow) {
+        entry.state = stateRow.state;
+        entry.consecutiveErrors = Math.max(
+          entry.consecutiveErrors,
+          Number(stateRow.consecutive_precheck_failures),
+        );
+      }
+    }
+  }
+
+  if (hasTable(db, "bot_occurrence_ticks")) {
+    const tickStmt = db.prepare(
+      `SELECT result, at
+         FROM bot_occurrence_ticks
+        WHERE bot_id = ? AND routine_id = ?
+        ORDER BY at DESC
+        LIMIT 1`,
+    );
+    for (const [routineId, entry] of routineMap.entries()) {
+      const tick = tickStmt.get(botId, routineId) as
+        | { readonly result: string; readonly at: number }
+        | undefined;
+      if (tick) {
+        entry.lastTickResult = tick.result;
+        entry.lastTickAt = Number(tick.at);
+      }
+    }
+  }
+
+  return Array.from(routineMap.values());
 }
 
 const HandbackObservationSchema = z.object({
@@ -123,6 +434,18 @@ const TicketDispatchBodySchema = z.discriminatedUnion("kind", [
     kind: z.literal("ticket"),
     ticket: ActionTicketSchema,
   }),
+  z
+    .object({
+      kind: z.literal("answer"),
+      cardId: z.string().trim().min(1).max(128),
+      approvalId: z.string().trim().min(1).max(128).optional(),
+      botId: z.string().trim().min(1).max(128),
+      runId: z.string().trim().min(1).max(128),
+      selectedOption: z.string().trim().min(1).max(512),
+      payloadSha256: Sha256HexSchema,
+      policyEpoch: z.number().int().min(1),
+    })
+    .strict(),
 ]);
 
 const WorkspaceScanBodySchema = z.object({
@@ -132,17 +455,36 @@ const WorkspaceScanBodySchema = z.object({
 });
 
 export function createBotsRoutes(deps: BotsRoutesDeps) {
-  const requireActor = (c: Context): BotRouteActor | null => {
+  const requireReadActor = (c: Context): BotRouteActor | Response => {
     const actor = deps.resolveActor(c);
-    if (!actor) return null;
+    if (!actor) {
+      return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
+    }
+    return actor;
+  };
+
+  const requireMutatingActor = (c: Context): BotRouteActor | Response => {
+    const actor = deps.resolveActor(c);
+    if (!actor) {
+      return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
+    }
+    if (actor.kind === "mobile_readonly") {
+      return c.json(
+        {
+          error: {
+            code: "mobile_scope_denied",
+            message: "Read-only mobile session cannot perform bot mutations",
+          },
+        },
+        403,
+      );
+    }
     return actor;
   };
 
   const requireDesktopOwner = (c: Context): BotRouteActor | Response => {
-    const actor = requireActor(c);
-    if (!actor) {
-      return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
-    }
+    const actor = requireMutatingActor(c);
+    if (actor instanceof Response) return actor;
     if (actor.kind !== "desktop_owner") {
       return c.json(
         {
@@ -249,14 +591,32 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
   };
 
   return new Hono()
-    .get("/status", (c) => {
-      const actor = requireActor(c);
-      if (!actor) {
-        return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
+    .use("*", async (c, next) => {
+      const method = c.req.method.toUpperCase();
+      if (method !== "GET" && method !== "HEAD") {
+        const actor = deps.resolveActor(c);
+        if (actor?.kind === "mobile_readonly") {
+          return c.json(
+            {
+              error: {
+                code: "mobile_scope_denied",
+                message: "Read-only mobile session cannot perform bot mutations",
+              },
+            },
+            403,
+          );
+        }
       }
+      await next();
+    })
+    .get("/status", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
       const estop = deps.db ? isEstopActive(deps.db) : false;
+      const estopEpoch = deps.db ? readEstopEpoch(deps.db) : 0;
       return c.json({
         estop,
+        estopEpoch,
         runDriverRunning: deps.runDriver?.isRunning() ?? false,
         classBEnabled: deps.runDriver?.isClassBEnabled() ?? false,
         arbiterOwner: deps.botPlatform?.arbiter.getOwner() ?? null,
@@ -266,23 +626,710 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       });
     })
     .get("/", (c) => {
-      const actor = requireActor(c);
-      if (!actor) {
-        return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
-      }
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
       if (!deps.db) return c.json({ bots: [] });
-      const bots = deps.db
-        .prepare(
-          "SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, autonomy_level AS autonomyLevel, exec_tier AS execTier, policy_epoch AS policyEpoch, state FROM bots ORDER BY created_at ASC LIMIT 200",
-        )
-        .all();
+      const includeArchived = c.req.query("includeArchived") === "true";
+      const sql = includeArchived
+        ? "SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, soul_sha256 AS soulSha256, autonomy_level AS autonomyLevel, exec_tier AS execTier, binding_id AS bindingId, policy_epoch AS policyEpoch, state, parent_bot_id AS parentBotId, expires_at AS expiresAt, created_at AS createdAt, updated_at AS updatedAt FROM bots ORDER BY created_at ASC LIMIT 200"
+        : "SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, soul_sha256 AS soulSha256, autonomy_level AS autonomyLevel, exec_tier AS execTier, binding_id AS bindingId, policy_epoch AS policyEpoch, state, parent_bot_id AS parentBotId, expires_at AS expiresAt, created_at AS createdAt, updated_at AS updatedAt FROM bots WHERE state != 'archived' ORDER BY created_at ASC LIMIT 200";
+      const bots = deps.db.prepare(sql).all();
       return c.json({ bots });
     })
-    .get("/:botId/pages", (c) => {
-      const actor = requireActor(c);
-      if (!actor) {
-        return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
+    .post("/", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
       }
+      if (isEstopActive(deps.db)) {
+        return c.json(
+          {
+            error: {
+              code: "E_ESTOP",
+              message: "Bot creation blocked while E-Stop is active",
+            },
+          },
+          409,
+        );
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = CreateBotBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_bot_create",
+              message: parsed.error.issues[0]?.message ?? "Invalid bot creation payload",
+            },
+          },
+          400,
+        );
+      }
+      if (parsed.data.botId && RESERVED_BOT_SUBPATHS.has(parsed.data.botId)) {
+        return c.json(
+          { error: { code: "invalid_bot_id", message: "Reserved botId is not allowed" } },
+          400,
+        );
+      }
+      const soulSha256 =
+        parsed.data.soulSha256 ??
+        createHash("sha256")
+          .update(
+            parsed.data.instructionsMd ?? `${parsed.data.displayName}:${parsed.data.role}`,
+            "utf8",
+          )
+          .digest("hex");
+      const botStore = new BotStore(deps.db, { skipSchemaInit: true });
+      try {
+        const result = botStore.createBot({
+          botId: parsed.data.botId,
+          slug: parsed.data.slug,
+          displayName: parsed.data.displayName,
+          kind: parsed.data.kind,
+          role: parsed.data.role,
+          soulSha256,
+          autonomyLevel: parsed.data.autonomyLevel,
+          execTier: parsed.data.execTier,
+          bindingId: parsed.data.bindingId ?? null,
+          parentBotId: parsed.data.parentBotId ?? null,
+          expiresAt: parsed.data.expiresAt ?? null,
+          capabilities: parsed.data.capabilities,
+          guards: parsed.data.guards,
+        });
+        deps.broadcaster?.emitBotUpdated({
+          botId: result.bot.botId,
+          slug: result.bot.slug,
+          displayName: result.bot.displayName,
+          state: result.bot.state,
+          policyEpoch: result.bot.policyEpoch,
+          action: "created",
+        });
+        return c.json({ bot: result.bot, warnings: result.warnings }, 201);
+      } catch (err) {
+        if (err instanceof BotStoreError) {
+          return c.json(
+            { error: { code: err.code, message: err.message } },
+            mapBotStoreErrorStatus(err.code),
+          );
+        }
+        if (err instanceof z.ZodError) {
+          return c.json(
+            {
+              error: {
+                code: "invalid_bot_create",
+                message: err.issues[0]?.message ?? "Invalid bot configuration",
+              },
+            },
+            400,
+          );
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("UNIQUE constraint failed")) {
+          return c.json(
+            { error: { code: "bot_already_exists", message: "Bot slug or ID already exists" } },
+            409,
+          );
+        }
+        throw err;
+      }
+    })
+    .get("/packs", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      const packs = BUILTIN_SCENARIO_PACKS.map((pack) => ({ ...pack }));
+      return c.json({ packs });
+    })
+    .get("/approvals", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      const filterBotId = c.req.query("botId")?.trim() || null;
+      const statusFilter = c.req.query("status") === "all" ? "all" : "pending";
+      const estop = deps.db ? isEstopActive(deps.db) : false;
+      const nowMs = Date.now();
+
+      const approvals: Array<{
+        approvalId: string;
+        cardId: string;
+        botId: string;
+        botName: string;
+        runId: string;
+        actionId: string;
+        actionClass: string;
+        riskClass: ActionRiskClass;
+        reversible: boolean;
+        tainted: boolean;
+        payloadSha256: string;
+        policyEpoch: number;
+        status: string;
+        createdAt: number;
+        expiresAt: string;
+        expiresAtMs: number;
+      }> = [];
+
+      const cards: Array<{
+        cardId: string;
+        approvalId: string;
+        kind: "approval" | "question" | "takeover" | "signoff" | "delegation" | "governance";
+        botId: string;
+        botName: string;
+        runId: string;
+        descriptor: {
+          tool: string;
+          actionClass: string;
+          target: string;
+          wallKind?: string;
+        };
+        payloadSha256: string;
+        policyEpoch: number;
+        expiresAt: string;
+        actions: Array<{
+          id: string;
+          action:
+            | "approve"
+            | "deny"
+            | "skip"
+            | "signoff"
+            | "pause_routine"
+            | "run_less_often"
+            | "take_control"
+            | "hand_back"
+            | "answer";
+          label: string;
+          variant?: "primary" | "danger" | "secondary";
+        }>;
+        source:
+          | "bot_approval"
+          | "takeover_card"
+          | "signoff_deliverable"
+          | "needs_you_run"
+          | "af_workflow";
+        isAfItem?: boolean;
+        afWorkflowHref?: string;
+        questionOptions?: string[];
+      }> = [];
+
+      const seenApprovalIds = new Set<string>();
+      const seenRunIdsWithApproval = new Set<string>();
+      const botNameById = new Map<string, string>();
+
+      if (deps.db && hasTable(deps.db, "bots")) {
+        const botRows = deps.db
+          .prepare("SELECT bot_id, display_name FROM bots")
+          .all() as unknown as Array<{ readonly bot_id: string; readonly display_name: string }>;
+        for (const row of botRows) {
+          botNameById.set(row.bot_id, row.display_name);
+        }
+      }
+
+      const ticketMetaByApprovalId = new Map<
+        string,
+        { cardId: string; riskClass: ActionRiskClass }
+      >();
+      if (deps.db && hasTable(deps.db, "action_ticket_approvals")) {
+        const ticketMetaRows = deps.db
+          .prepare(
+            "SELECT approval_id, card_id, risk_class FROM action_ticket_approvals WHERE status = 'pending'",
+          )
+          .all() as unknown as Array<{
+          readonly approval_id: string;
+          readonly card_id: string;
+          readonly risk_class: ActionRiskClass;
+        }>;
+        for (const row of ticketMetaRows) {
+          ticketMetaByApprovalId.set(row.approval_id, {
+            cardId: row.card_id,
+            riskClass: row.risk_class,
+          });
+        }
+      }
+
+      if (deps.db && hasTable(deps.db, "bot_approvals")) {
+        const whereClauses: string[] = [];
+        const params: Array<string | number> = [];
+        if (statusFilter === "pending") {
+          whereClauses.push("status = 'pending' AND expires_at > ?");
+          params.push(nowMs);
+        }
+        if (filterBotId) {
+          whereClauses.push("bot_id = ?");
+          params.push(filterBotId);
+        }
+        const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+        const rows = deps.db
+          .prepare(
+            `SELECT approval_id, bot_id, run_id, action_id, action_class, reversible, tainted,
+                    payload_sha256, policy_epoch, status, created_at, expires_at
+               FROM bot_approvals
+               ${whereSql}
+              ORDER BY created_at DESC
+              LIMIT 200`,
+          )
+          .all(...params) as unknown as Array<{
+          readonly approval_id: string;
+          readonly bot_id: string;
+          readonly run_id: string;
+          readonly action_id: string;
+          readonly action_class: string;
+          readonly reversible: number;
+          readonly tainted: number;
+          readonly payload_sha256: string;
+          readonly policy_epoch: number;
+          readonly status: string;
+          readonly created_at: number;
+          readonly expires_at: number;
+        }>;
+
+        for (const row of rows) {
+          const ticketMeta = ticketMetaByApprovalId.get(row.approval_id);
+          const cardId = ticketMeta?.cardId ?? `apr:${row.approval_id}`;
+          const riskClass =
+            ticketMeta?.riskClass ??
+            mapActionClassToRiskClass(row.action_class, row.reversible, row.tainted);
+          const botName = botNameById.get(row.bot_id) ?? row.bot_id;
+          const expiresAtIso = new Date(row.expires_at).toISOString();
+
+          seenApprovalIds.add(row.approval_id);
+          if (row.status === "pending") {
+            seenRunIdsWithApproval.add(row.run_id);
+          }
+
+          approvals.push({
+            approvalId: row.approval_id,
+            cardId,
+            botId: row.bot_id,
+            botName,
+            runId: row.run_id,
+            actionId: row.action_id,
+            actionClass: row.action_class,
+            riskClass,
+            reversible: row.reversible === 1,
+            tainted: row.tainted === 1,
+            payloadSha256: row.payload_sha256,
+            policyEpoch: row.policy_epoch,
+            status: row.status,
+            createdAt: row.created_at,
+            expiresAt: expiresAtIso,
+            expiresAtMs: row.expires_at,
+          });
+
+          if (row.status === "pending") {
+            const isSignoff = row.action_class === "deliverable_signoff";
+            const isDelegation = row.action_class === "af_delegate";
+            cards.push({
+              cardId,
+              approvalId: row.approval_id,
+              kind: isSignoff ? "signoff" : isDelegation ? "delegation" : "approval",
+              botId: row.bot_id,
+              botName,
+              runId: row.run_id,
+              descriptor: {
+                tool: row.action_id,
+                actionClass: row.action_class,
+                target: row.run_id,
+              },
+              payloadSha256: row.payload_sha256,
+              policyEpoch: row.policy_epoch,
+              expiresAt: expiresAtIso,
+              actions: isSignoff
+                ? [
+                    { id: "signoff", action: "signoff", label: "Sign off", variant: "primary" },
+                    { id: "deny", action: "deny", label: "Reject", variant: "danger" },
+                  ]
+                : [
+                    { id: "approve", action: "approve", label: "Approve", variant: "primary" },
+                    { id: "deny", action: "deny", label: "Deny", variant: "danger" },
+                    { id: "skip", action: "skip", label: "Skip", variant: "secondary" },
+                  ],
+              source: isSignoff
+                ? "signoff_deliverable"
+                : isDelegation
+                  ? "af_workflow"
+                  : "bot_approval",
+              ...(isDelegation ? { isAfItem: true, afWorkflowHref: "/af" } : {}),
+            });
+          }
+        }
+      }
+
+      if (deps.db && hasTable(deps.db, "action_ticket_approvals")) {
+        const whereClauses: string[] = [];
+        const params: string[] = [];
+        if (statusFilter === "pending") {
+          whereClauses.push("status = 'pending'");
+        }
+        if (filterBotId) {
+          whereClauses.push("bot_id = ?");
+          params.push(filterBotId);
+        }
+        const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+        const rows = deps.db
+          .prepare(
+            `SELECT approval_id, card_id, bot_id, payload_sha256, policy_epoch, risk_class, status
+               FROM action_ticket_approvals
+               ${whereSql}
+              LIMIT 200`,
+          )
+          .all(...params) as unknown as Array<{
+          readonly approval_id: string;
+          readonly card_id: string;
+          readonly bot_id: string;
+          readonly payload_sha256: string;
+          readonly policy_epoch: number;
+          readonly risk_class: ActionRiskClass;
+          readonly status: string;
+        }>;
+        const fallbackExpMs = nowMs + 600_000;
+        const fallbackExpIso = new Date(fallbackExpMs).toISOString();
+        for (const row of rows) {
+          if (seenApprovalIds.has(row.approval_id)) continue;
+          const botName = botNameById.get(row.bot_id) ?? row.bot_id;
+          approvals.push({
+            approvalId: row.approval_id,
+            cardId: row.card_id,
+            botId: row.bot_id,
+            botName,
+            runId: row.card_id,
+            actionId: row.card_id,
+            actionClass: row.risk_class,
+            riskClass: row.risk_class,
+            reversible: row.risk_class === "reversible_l2" || row.risk_class === "read",
+            tainted: row.risk_class === "af_delegate_tainted",
+            payloadSha256: row.payload_sha256,
+            policyEpoch: row.policy_epoch,
+            status: row.status,
+            createdAt: nowMs,
+            expiresAt: fallbackExpIso,
+            expiresAtMs: fallbackExpMs,
+          });
+          if (row.status === "pending") {
+            const isGovernance = row.risk_class === "governance";
+            cards.push({
+              cardId: row.card_id,
+              approvalId: row.approval_id,
+              kind: isGovernance ? "governance" : "approval",
+              botId: row.bot_id,
+              botName,
+              runId: row.card_id,
+              descriptor: {
+                tool: row.card_id,
+                actionClass: row.risk_class,
+                target: row.bot_id,
+              },
+              payloadSha256: row.payload_sha256,
+              policyEpoch: row.policy_epoch,
+              expiresAt: fallbackExpIso,
+              actions: isGovernance
+                ? [
+                    {
+                      id: "pause_routine",
+                      action: "pause_routine",
+                      label: "Pause routine",
+                      variant: "danger",
+                    },
+                    {
+                      id: "run_less_often",
+                      action: "run_less_often",
+                      label: "Run less often",
+                      variant: "secondary",
+                    },
+                    { id: "skip", action: "skip", label: "Skip", variant: "secondary" },
+                  ]
+                : [
+                    { id: "approve", action: "approve", label: "Approve", variant: "primary" },
+                    { id: "deny", action: "deny", label: "Deny", variant: "danger" },
+                    { id: "skip", action: "skip", label: "Skip", variant: "secondary" },
+                  ],
+              source: "bot_approval",
+            });
+          }
+        }
+      }
+
+      if (deps.botPlatform) {
+        const openTakeovers = deps.botPlatform.takeover
+          .listCards()
+          .filter(
+            (card) =>
+              card.status === "open" &&
+              card.expiresAt > nowMs &&
+              (!filterBotId || card.botId === filterBotId),
+          );
+        for (const card of openTakeovers) {
+          const botName = botNameById.get(card.botId) ?? card.botId;
+          const payloadSha256 = createHash("sha256")
+            .update(JSON.stringify(["takeover", card.cardId, card.runId, card.siteEtld1]), "utf8")
+            .digest("hex");
+          cards.push({
+            cardId: card.cardId,
+            approvalId: card.cardId,
+            kind: "takeover",
+            botId: card.botId,
+            botName,
+            runId: card.runId,
+            descriptor: {
+              tool: "browser",
+              actionClass: "take_control",
+              target: card.siteEtld1,
+              wallKind: card.kind,
+            },
+            payloadSha256,
+            policyEpoch: deps.botPlatform.ticketStore.getBotPolicyEpoch(card.botId),
+            expiresAt: new Date(card.expiresAt).toISOString(),
+            actions: [
+              {
+                id: "take_control",
+                action: "take_control",
+                label: "Take control",
+                variant: "primary",
+              },
+              { id: "skip", action: "skip", label: "Skip", variant: "secondary" },
+            ],
+            source: "takeover_card",
+          });
+        }
+      }
+
+      if (deps.db && hasTable(deps.db, "bot_runs")) {
+        const needsYouRows = (filterBotId
+          ? deps.db
+              .prepare(
+                `SELECT run_id, bot_id, domain, policy_epoch, last_event_seq, last_event_sha256, updated_at
+                     FROM bot_runs
+                    WHERE state = 'NEEDS_YOU' AND bot_id = ?
+                    ORDER BY updated_at DESC
+                    LIMIT 100`,
+              )
+              .all(filterBotId)
+          : deps.db
+              .prepare(
+                `SELECT run_id, bot_id, domain, policy_epoch, last_event_seq, last_event_sha256, updated_at
+                     FROM bot_runs
+                    WHERE state = 'NEEDS_YOU'
+                    ORDER BY updated_at DESC
+                    LIMIT 100`,
+              )
+              .all()) as unknown as Array<{
+          readonly run_id: string;
+          readonly bot_id: string;
+          readonly domain: string;
+          readonly policy_epoch: number;
+          readonly last_event_seq: number;
+          readonly last_event_sha256: string;
+          readonly updated_at: number;
+        }>;
+        for (const row of needsYouRows) {
+          if (seenRunIdsWithApproval.has(row.run_id)) continue;
+          const botName = botNameById.get(row.bot_id) ?? row.bot_id;
+          const payloadSha256 = computeNeedsYouResumePayloadSha256({
+            runId: row.run_id,
+            to: "RUNNING",
+            lastEventSeq: Number(row.last_event_seq),
+            lastEventSha256: row.last_event_sha256,
+          });
+          const cardId = `needs_you:${row.run_id}`;
+          cards.push({
+            cardId,
+            approvalId: cardId,
+            kind: "question",
+            botId: row.bot_id,
+            botName,
+            runId: row.run_id,
+            descriptor: {
+              tool: row.domain,
+              actionClass: "resume_run",
+              target: row.run_id,
+            },
+            payloadSha256,
+            policyEpoch: Number(row.policy_epoch),
+            expiresAt: new Date(row.updated_at + TWENTY_FOUR_HOURS_MS).toISOString(),
+            actions: [
+              { id: "answer", action: "answer", label: "Answer & Resume", variant: "primary" },
+              { id: "skip", action: "skip", label: "Skip", variant: "secondary" },
+            ],
+            source: "needs_you_run",
+            questionOptions: ["Resume run", "Cancel run"],
+          });
+        }
+      }
+
+      return c.json({ estop, approvals, cards });
+    })
+    .post("/estop", async (c) => {
+      const actor = requireMutatingActor(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = EstopToggleBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_estop_request",
+              message: parsed.error.issues[0]?.message ?? "Invalid estop payload",
+            },
+          },
+          400,
+        );
+      }
+      const db = deps.db;
+      const nowMs = Date.now();
+
+      if (!parsed.data.active) {
+        if (actor.kind !== "desktop_owner") {
+          return c.json(
+            {
+              error: {
+                code: "desktop_owner_required",
+                message: "Releasing E-Stop requires desktop owner verification",
+              },
+            },
+            403,
+          );
+        }
+        const cleared = runInSavepointTx(db, () => {
+          const estopStore = new SqliteEstopStore(db, { now: () => nowMs });
+          let currentEpoch = 0;
+          try {
+            currentEpoch = estopStore.readEstopState().estopEpoch;
+          } catch {
+            currentEpoch = 0;
+          }
+          const estoppedBefore = hasTable(db, "bots")
+            ? Number(
+                (
+                  db.prepare("SELECT COUNT(*) AS cnt FROM bots WHERE state = 'estopped'").get() as {
+                    cnt: number;
+                  }
+                ).cnt,
+              )
+            : 0;
+          const botStore = new BotStore(db, { skipSchemaInit: true });
+          botStore.clearEstop({ clearedBy: actor.id, channel: "desktop" });
+          estopStore.writeEstopState({ estopped: false, estopEpoch: currentEpoch });
+          return { estopEpoch: currentEpoch, pausedBots: estoppedBefore };
+        });
+        deps.broadcaster?.emitEstopChanged({
+          active: false,
+          estopEpoch: cleared.estopEpoch,
+          channel: "desktop",
+          reason: parsed.data.reason ? parsed.data.reason.slice(0, 256) : null,
+        });
+        return c.json({
+          estop: false as const,
+          estopEpoch: cleared.estopEpoch,
+          clearedBy: actor.id,
+          channel: "desktop" as const,
+          pausedBots: cleared.pausedBots,
+          actorKind: actor.kind,
+        });
+      }
+
+      if (deps.botPlatform) {
+        const botPlatform = deps.botPlatform;
+        const engaged = runInSavepointTx(db, () => {
+          const result = engageBotPlatformEstop({ db, botPlatform, nowMs });
+          if (hasTable(db, "bots")) {
+            db.prepare(
+              "UPDATE bots SET state = 'estopped', updated_at = ? WHERE state != 'archived'",
+            ).run(nowMs);
+          }
+          return result;
+        });
+        void botPlatform.credentialBroker.isEstopped;
+        deps.broadcaster?.emitEstopChanged({
+          active: true,
+          estopEpoch: engaged.estopEpoch,
+          channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
+          reason: parsed.data.reason ? parsed.data.reason.slice(0, 256) : null,
+        });
+        return c.json({
+          estop: true as const,
+          ...engaged,
+          actorKind: actor.kind,
+        });
+      }
+
+      const engaged = runInSavepointTx(db, () => {
+        const estopStore = new SqliteEstopStore(db, { now: () => nowMs });
+        let beforeEpoch = 0;
+        try {
+          beforeEpoch = estopStore.readEstopState().estopEpoch;
+        } catch {
+          beforeEpoch = 0;
+        }
+        const estopEpoch = beforeEpoch + 1;
+        const botStore = new BotStore(db, { skipSchemaInit: true });
+        const triggered = botStore.triggerEstop();
+        estopStore.writeEstopState({ estopped: true, estopEpoch });
+
+        let voidedInstallApprovals = 0;
+        if (hasTable(db, "owner_install_approvals")) {
+          const res = db
+            .prepare(
+              "UPDATE owner_install_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
+            )
+            .run();
+          voidedInstallApprovals = Number(res.changes);
+        }
+
+        let updatedSteps = 0;
+        if (hasTable(db, "bot_run_steps") && hasTable(db, "bot_runs")) {
+          const res = db
+            .prepare(
+              `UPDATE bot_run_steps
+                  SET state = CASE WHEN side_effect = 1 THEN 'uncertain' ELSE 'failed' END,
+                      ended_at = ?
+                WHERE state = 'executing'
+                  AND run_id IN (
+                    SELECT run_id FROM bot_runs
+                     WHERE state NOT IN ('QUIET_SKIP','DONE','FAILED','CANCELLED','ESTOPPED')
+                  )`,
+            )
+            .run(nowMs);
+          updatedSteps = Number(res.changes);
+        }
+
+        let estoppedRuns = 0;
+        if (hasTable(db, "bot_runs")) {
+          const res = db
+            .prepare(
+              `UPDATE bot_runs
+                  SET state = 'ESTOPPED', updated_at = ?, finished_at = ?
+                WHERE state NOT IN ('QUIET_SKIP','DONE','FAILED','CANCELLED','ESTOPPED')`,
+            )
+            .run(nowMs, nowMs);
+          estoppedRuns = Number(res.changes);
+        }
+
+        return {
+          estopEpoch,
+          bumpedBots: triggered.estoppedBots,
+          voidedApprovals: triggered.voidedApprovals,
+          voidedInstallApprovals,
+          estoppedRuns,
+          updatedSteps,
+        };
+      });
+
+      deps.broadcaster?.emitEstopChanged({
+        active: true,
+        estopEpoch: engaged.estopEpoch,
+        channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
+        reason: parsed.data.reason ? parsed.data.reason.slice(0, 256) : null,
+      });
+
+      return c.json({
+        estop: true as const,
+        ...engaged,
+        actorKind: actor.kind,
+      });
+    })
+    .get("/:botId/pages", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
       if (!deps.db) return c.json({ pages: [] });
       const botId = c.req.param("botId");
       const nowMs = Date.now();
@@ -334,10 +1381,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       return c.json({ pages });
     })
     .get("/:botId/worktrees", (c) => {
-      const actor = requireActor(c);
-      if (!actor) {
-        return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
-      }
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
       if (!deps.db) return c.json({ worktrees: [] });
       const botId = c.req.param("botId");
       const worktrees = deps.db
@@ -348,10 +1393,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       return c.json({ worktrees });
     })
     .get("/:botId/skills", (c) => {
-      const actor = requireActor(c);
-      if (!actor) {
-        return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
-      }
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
       if (!deps.db) return c.json({ skills: [] });
       const botId = c.req.param("botId");
       const skills = deps.db
@@ -362,10 +1405,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       return c.json({ skills });
     })
     .get("/:botId/playbooks", (c) => {
-      const actor = requireActor(c);
-      if (!actor) {
-        return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
-      }
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
       if (!deps.db) return c.json({ playbooks: [] });
       const botId = c.req.param("botId");
       const playbooks = deps.db
@@ -374,6 +1415,443 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         )
         .all(botId);
       return c.json({ playbooks });
+    })
+    .get("/:botId", async (c, next) => {
+      const botId = c.req.param("botId");
+      if (RESERVED_BOT_SUBPATHS.has(botId)) {
+        return next();
+      }
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const db = deps.db;
+      const botStore = new BotStore(db, { skipSchemaInit: true });
+      const bot = botStore.getBot(botId);
+      if (!bot) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+
+      const providerBinding = bot.bindingId ? botStore.getProviderBinding(bot.bindingId) : null;
+      const guards = hasTable(db, "bot_guards") ? loadBotGuards(db, botId) : [];
+      const capabilities = hasTable(db, "bot_capabilities") ? loadBotCapabilities(db, botId) : [];
+      const connections = hasTable(db, "bot_connections") ? loadBotConnections(db, botId) : [];
+
+      const ephemeralSessions = db
+        .prepare(
+          `SELECT bot_id AS botId, slug, display_name AS displayName, expires_at AS expiresAt, state
+             FROM bots
+            WHERE parent_bot_id = ? AND kind = 'ephemeral' AND state != 'archived'
+            ORDER BY created_at DESC
+            LIMIT 20`,
+        )
+        .all(botId);
+
+      const memoryNotes = hasTable(db, "p4_bot_memory_notes")
+        ? (
+            db
+              .prepare(
+                `SELECT note_id, title, body, body_sha256, provenance, status, source_run_id,
+                        source_taint, source_ref, pinned, priority, expires_at, created_at, updated_at
+                   FROM p4_bot_memory_notes
+                  WHERE bot_id = ?
+                  ORDER BY pinned DESC, priority DESC, updated_at DESC, note_id ASC
+                  LIMIT 100`,
+              )
+              .all(botId) as unknown as Array<{
+              readonly note_id: string;
+              readonly title: string;
+              readonly body: string;
+              readonly body_sha256: string;
+              readonly provenance: string;
+              readonly status: string;
+              readonly source_run_id: string | null;
+              readonly source_taint: number;
+              readonly source_ref: string | null;
+              readonly pinned: number;
+              readonly priority: number;
+              readonly expires_at: number | null;
+              readonly created_at: number;
+              readonly updated_at: number;
+            }>
+          ).map((row) => ({
+            noteId: row.note_id,
+            title: row.title,
+            body: row.body,
+            bodySha256: row.body_sha256,
+            provenance: row.provenance,
+            status: row.status,
+            sourceRunId: row.source_run_id,
+            sourceTaint: row.source_taint === 1,
+            sourceRef: row.source_ref,
+            pinned: row.pinned === 1,
+            priority: Number(row.priority),
+            expiresAt: row.expires_at,
+            createdAt: Number(row.created_at),
+            updatedAt: Number(row.updated_at),
+          }))
+        : [];
+
+      const routines = loadBotRoutinesSummary(db, botId);
+
+      const deliverables = hasTable(db, "bot_deliverables")
+        ? (
+            db
+              .prepare(
+                `SELECT deliverable_id, run_id, step_id, issuer, type, artifact_sha256, bytes,
+                        vault_ref, receipt_state, required, signoff_required, signoff_approval_id,
+                        sealed_sha256, sealed_at
+                   FROM bot_deliverables
+                  WHERE bot_id = ?
+                  ORDER BY COALESCE(sealed_at, 0) DESC, deliverable_id DESC
+                  LIMIT 100`,
+              )
+              .all(botId) as unknown as Array<{
+              readonly deliverable_id: string;
+              readonly run_id: string;
+              readonly step_id: string | null;
+              readonly issuer: string;
+              readonly type: string;
+              readonly artifact_sha256: string;
+              readonly bytes: number;
+              readonly vault_ref: string;
+              readonly receipt_state: string;
+              readonly required: number;
+              readonly signoff_required: number;
+              readonly signoff_approval_id: string | null;
+              readonly sealed_sha256: string | null;
+              readonly sealed_at: number | null;
+            }>
+          ).map((row) => ({
+            deliverableId: row.deliverable_id,
+            runId: row.run_id,
+            stepId: row.step_id,
+            issuer: row.issuer,
+            type: row.type,
+            artifactSha256: row.artifact_sha256,
+            bytes: Number(row.bytes),
+            vaultRef: row.vault_ref,
+            receiptState: row.receipt_state,
+            required: row.required === 1,
+            signoffRequired: row.signoff_required === 1,
+            signoffApprovalId: row.signoff_approval_id,
+            sealedSha256: row.sealed_sha256,
+            sealedAt: row.sealed_at === null ? null : Number(row.sealed_at),
+          }))
+        : [];
+
+      const vaultCredentialRefs = connections
+        .filter((conn) => conn.vaultRef !== null)
+        .map((conn) => ({
+          refId: conn.vaultRef as string,
+          connectorId: conn.connectorId,
+          verifiedReadOnly: conn.verifiedReadOnly,
+          toolManifestSha256: conn.toolManifestSha256,
+        }));
+      if (providerBinding?.vaultRef) {
+        vaultCredentialRefs.push({
+          refId: providerBinding.vaultRef,
+          connectorId: `provider:${providerBinding.bindingId}`,
+          verifiedReadOnly: false,
+          toolManifestSha256: "",
+        });
+      }
+
+      let currentRunId: string | null = null;
+      let tokens24h = 0;
+      let runCount24h = 0;
+      let activeRunCount = 0;
+      let failedRunCount24h = 0;
+      if (hasTable(db, "bot_runs")) {
+        const activeRow = db
+          .prepare(
+            `SELECT run_id
+               FROM bot_runs
+              WHERE bot_id = ?
+                AND state NOT IN ('QUIET_SKIP','DONE','FAILED','CANCELLED','ESTOPPED')
+              ORDER BY updated_at DESC
+              LIMIT 1`,
+          )
+          .get(botId) as { readonly run_id?: string } | undefined;
+        currentRunId = activeRow?.run_id ?? null;
+
+        const cutoffMs = Date.now() - TWENTY_FOUR_HOURS_MS;
+        const usageRow = db
+          .prepare(
+            `SELECT COALESCE(SUM(tokens_used), 0) AS tokens24h,
+                    COUNT(*) AS runCount24h,
+                    SUM(CASE WHEN state = 'FAILED' THEN 1 ELSE 0 END) AS failedRunCount24h
+               FROM bot_runs
+              WHERE bot_id = ? AND updated_at >= ?`,
+          )
+          .get(botId, cutoffMs) as
+          | {
+              readonly tokens24h: number;
+              readonly runCount24h: number;
+              readonly failedRunCount24h: number | null;
+            }
+          | undefined;
+        const activeCountRow = db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+               FROM bot_runs
+              WHERE bot_id = ?
+                AND state NOT IN ('QUIET_SKIP','DONE','FAILED','CANCELLED','ESTOPPED')`,
+          )
+          .get(botId) as { readonly cnt: number } | undefined;
+        tokens24h = Number(usageRow?.tokens24h ?? 0);
+        runCount24h = Number(usageRow?.runCount24h ?? 0);
+        failedRunCount24h = Number(usageRow?.failedRunCount24h ?? 0);
+        activeRunCount = Number(activeCountRow?.cnt ?? 0);
+      }
+
+      return c.json({
+        bot,
+        providerBinding,
+        currentRunId,
+        computerState: deriveComputerState(deps.botPlatform?.takeover.getState() ?? null),
+        ephemeralSessions,
+        memoryNotes,
+        guards,
+        capabilities,
+        connections,
+        routines,
+        deliverables,
+        vaultCredentialRefs,
+        usageSummary: {
+          windowHours: 24,
+          tokens24h,
+          runCount24h,
+          activeRunCount,
+          failedRunCount24h,
+          costUsd24h: 0,
+        },
+      });
+    })
+    .patch("/:botId", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = PatchBotBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_bot_patch",
+              message: parsed.error.issues[0]?.message ?? "Invalid bot update payload",
+            },
+          },
+          400,
+        );
+      }
+      const patch = parsed.data;
+      if (Object.keys(patch).length === 0) {
+        return c.json(
+          { error: { code: "empty_patch", message: "At least one update field is required" } },
+          400,
+        );
+      }
+
+      const db = deps.db;
+      const botId = c.req.param("botId");
+      const nowMs = Date.now();
+      const botStore = new BotStore(db, { skipSchemaInit: true, now: () => nowMs });
+      const existing = botStore.getBot(botId);
+      if (!existing) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+      if (existing.state === "archived") {
+        return c.json(
+          { error: { code: "bot_archived", message: "Archived bots cannot be modified" } },
+          409,
+        );
+      }
+      if (patch.state === "active" && isEstopActive(db)) {
+        return c.json(
+          {
+            error: {
+              code: "E_ESTOP",
+              message: "Cannot activate bot while E-Stop is active",
+            },
+          },
+          409,
+        );
+      }
+      if (patch.bindingId !== undefined && patch.bindingId !== null) {
+        const binding = botStore.getProviderBinding(patch.bindingId);
+        if (!binding) {
+          return c.json(
+            {
+              error: {
+                code: "binding_not_found",
+                message: `Provider binding '${patch.bindingId}' not found`,
+              },
+            },
+            404,
+          );
+        }
+      }
+
+      try {
+        const updated = runInSavepointTx(db, () => {
+          const hasPermissionChange =
+            patch.autonomyLevel !== undefined ||
+            patch.capabilities !== undefined ||
+            patch.guards !== undefined ||
+            patch.connections !== undefined;
+          let epochBumped = false;
+          if (hasPermissionChange) {
+            botStore.updatePermissions(botId, {
+              autonomyLevel: patch.autonomyLevel,
+              capabilities: patch.capabilities,
+              guards: patch.guards,
+              connections: patch.connections,
+            });
+            epochBumped = true;
+          }
+
+          const metadataSets: string[] = [];
+          const metadataVals: Array<string | number | null> = [];
+          let securityRelevantMetaChanged = false;
+
+          if (patch.displayName !== undefined) {
+            metadataSets.push("display_name = ?");
+            metadataVals.push(patch.displayName);
+          }
+          if (patch.role !== undefined) {
+            metadataSets.push("role = ?");
+            metadataVals.push(patch.role);
+          }
+          if (patch.soulSha256 !== undefined) {
+            metadataSets.push("soul_sha256 = ?");
+            metadataVals.push(patch.soulSha256);
+            if (patch.soulSha256 !== existing.soulSha256) securityRelevantMetaChanged = true;
+          }
+          if (patch.execTier !== undefined) {
+            metadataSets.push("exec_tier = ?");
+            metadataVals.push(patch.execTier);
+            if (patch.execTier !== existing.execTier) securityRelevantMetaChanged = true;
+          }
+          if (patch.bindingId !== undefined) {
+            metadataSets.push("binding_id = ?");
+            metadataVals.push(patch.bindingId);
+            if (patch.bindingId !== existing.bindingId) securityRelevantMetaChanged = true;
+          }
+          if (patch.state !== undefined) {
+            metadataSets.push("state = ?");
+            metadataVals.push(patch.state);
+          }
+
+          if (metadataSets.length > 0) {
+            if (securityRelevantMetaChanged && !epochBumped) {
+              metadataSets.push("policy_epoch = policy_epoch + 1");
+              epochBumped = true;
+            }
+            metadataSets.push("updated_at = ?");
+            metadataVals.push(nowMs, botId);
+            db.prepare(`UPDATE bots SET ${metadataSets.join(", ")} WHERE bot_id = ?`).run(
+              ...metadataVals,
+            );
+            if (securityRelevantMetaChanged) {
+              db.prepare(
+                "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ? AND status IN ('pending', 'approved')",
+              ).run(botId);
+            }
+          }
+
+          const latest = botStore.getBot(botId);
+          if (!latest) {
+            throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
+          }
+          if (epochBumped && deps.botPlatform) {
+            deps.botPlatform.ticketStore.bumpPolicyEpoch(botId, latest.policyEpoch);
+          }
+          return latest;
+        });
+
+        deps.broadcaster?.emitBotUpdated({
+          botId: updated.botId,
+          slug: updated.slug,
+          displayName: updated.displayName,
+          state: updated.state,
+          policyEpoch: updated.policyEpoch,
+          action: "updated",
+        });
+        if (updated.state !== existing.state) {
+          deps.broadcaster?.emitBotStatusChanged({
+            botId: updated.botId,
+            previousState: existing.state,
+            state: updated.state,
+          });
+        }
+
+        return c.json({ bot: updated });
+      } catch (err) {
+        if (err instanceof BotStoreError) {
+          return c.json(
+            { error: { code: err.code, message: err.message } },
+            mapBotStoreErrorStatus(err.code),
+          );
+        }
+        if (err instanceof z.ZodError) {
+          return c.json(
+            {
+              error: {
+                code: "invalid_bot_patch",
+                message: err.issues[0]?.message ?? "Invalid bot permission update",
+              },
+            },
+            400,
+          );
+        }
+        throw err;
+      }
+    })
+    .delete("/:botId", (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const db = deps.db;
+      const botId = c.req.param("botId");
+      const botStore = new BotStore(db, { skipSchemaInit: true });
+      try {
+        const archivedOutcome = runInSavepointTx(db, () => {
+          const prior = botStore.getBot(botId);
+          const result = botStore.archiveBot(botId);
+          if (deps.botPlatform) {
+            deps.botPlatform.ticketStore.bumpPolicyEpoch(botId, result.policyEpoch);
+          }
+          return { previousState: prior?.state ?? null, bot: result };
+        });
+        deps.broadcaster?.emitBotUpdated({
+          botId: archivedOutcome.bot.botId,
+          slug: archivedOutcome.bot.slug,
+          displayName: archivedOutcome.bot.displayName,
+          state: archivedOutcome.bot.state,
+          policyEpoch: archivedOutcome.bot.policyEpoch,
+          action: "archived",
+        });
+        deps.broadcaster?.emitBotStatusChanged({
+          botId: archivedOutcome.bot.botId,
+          previousState: archivedOutcome.previousState,
+          state: archivedOutcome.bot.state,
+        });
+        return c.json({ archived: true as const, bot: archivedOutcome.bot });
+      } catch (err) {
+        if (err instanceof BotStoreError) {
+          return c.json(
+            { error: { code: err.code, message: err.message } },
+            mapBotStoreErrorStatus(err.code),
+          );
+        }
+        throw err;
+      }
     })
     .post("/packs/preview", async (c) => {
       const actor = requireDesktopOwner(c);
@@ -442,6 +1920,17 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         ttlMs: parsed.data.ttlMs,
         nowMs: Date.now(),
       });
+      deps.broadcaster?.emitApprovalCreated({
+        approvalId: approval.approvalId,
+        botId: `install:${approval.intentId}`.slice(0, 128),
+        runId: approval.intentId,
+        actionId: "pack_install",
+        actionClass: "write_scoped",
+        reversible: false,
+        tainted: false,
+        policyEpoch: approval.policyEpoch,
+        expiresAt: new Date(approval.expiresAt).toISOString(),
+      });
       return c.json({ approval }, 201);
     })
     .post("/packs/install-approvals/:approvalId/approve", async (c) => {
@@ -479,6 +1968,26 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           },
           409,
         );
+      }
+      if (hasTable(deps.db, "owner_install_approvals")) {
+        const installRow = deps.db
+          .prepare(
+            "SELECT intent_id, policy_epoch FROM owner_install_approvals WHERE approval_id = ?",
+          )
+          .get(approvalId) as
+          | { readonly intent_id: string; readonly policy_epoch: number }
+          | undefined;
+        if (installRow) {
+          deps.broadcaster?.emitApprovalResolved({
+            approvalId,
+            botId: `install:${installRow.intent_id}`.slice(0, 128),
+            runId: installRow.intent_id,
+            status: "approved",
+            channel: "desktop",
+            resolvedBy: actor.id,
+            policyEpoch: installRow.policy_epoch,
+          });
+        }
       }
       return c.json({ approved: true as const, approvalId });
     })
@@ -520,6 +2029,22 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           { error: { code: result.code, message: `Pack commit rejected: ${result.code}` } },
           status,
         );
+      }
+      if (result.botId) {
+        const botStore = new BotStore(deps.db, { skipSchemaInit: true });
+        const provisioned = botStore.getBot(result.botId);
+        deps.broadcaster?.emitBotUpdated({
+          botId: result.botId,
+          ...(provisioned
+            ? {
+                slug: provisioned.slug,
+                displayName: provisioned.displayName,
+                state: provisioned.state,
+                policyEpoch: provisioned.policyEpoch,
+              }
+            : {}),
+          action: "created",
+        });
       }
       return c.json(result);
     })
@@ -592,10 +2117,11 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           clock: { nowMs: () => Date.now() },
         });
 
+      const resolvedRunId = body.runId?.trim() || `skill-approve:${botId}:${skillId}`;
       const res = skillLoader.approveSkillScript({
         ownerId: actor.id,
         botId,
-        runId: body.runId?.trim() || `skill-approve:${botId}:${skillId}`,
+        runId: resolvedRunId,
         skillId,
         relPath: body.relPath,
         approvalId: body.approvalId.trim(),
@@ -615,6 +2141,15 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           status,
         );
       }
+      deps.broadcaster?.emitApprovalResolved({
+        approvalId: body.approvalId.trim(),
+        botId,
+        runId: resolvedRunId,
+        status: "consumed",
+        channel: "desktop",
+        resolvedBy: actor.id,
+        policyEpoch: botRow.policy_epoch,
+      });
       return c.json({
         approved: true as const,
         botId,
@@ -663,6 +2198,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
               409,
             );
           }
+          deps.broadcaster?.emitBotUpdated({
+            botId,
+            action: "updated",
+          });
           return c.json({
             retired: true as const,
             worktreeId,
@@ -674,6 +2213,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           store.transitionWorktreeStatus(worktreeId, [existing.status], "RELEASING");
         }
         const tombstone = store.retireWorktree(worktreeId, "owner_force_delete");
+        deps.broadcaster?.emitBotUpdated({
+          botId,
+          action: "updated",
+        });
         return c.json({ retired: true as const, worktreeId, tombstone });
       } catch (err) {
         if (err instanceof WorktreeStoreError || err instanceof BotWorktreeManagerError) {
@@ -683,11 +2226,180 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         throw err;
       }
     })
-    .post("/tickets/dispatch", async (c) => {
-      const actor = requireActor(c);
-      if (!actor) {
-        return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
+    .post("/tickets/issue", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.botPlatform) {
+        return c.json(
+          { error: { code: "platform_unavailable", message: "Bot platform wiring unavailable" } },
+          503,
+        );
       }
+      if (deps.db && isEstopActive(deps.db)) {
+        return c.json(
+          {
+            error: {
+              code: "E_ESTOP",
+              message: "ActionTicket issuance blocked while E-Stop is active",
+            },
+          },
+          409,
+        );
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = IssueDesktopTicketBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_ticket_issue",
+              message: parsed.error.issues[0]?.message ?? "Invalid ticket issue payload",
+            },
+          },
+          400,
+        );
+      }
+
+      const botPlatform = deps.botPlatform;
+      const reqData = parsed.data;
+      const nowMs = Date.now();
+
+      const issue = () => {
+        let approval = botPlatform.ticketStore.getApproval(reqData.approvalId);
+        if (deps.db && hasTable(deps.db, "bot_approvals")) {
+          const dbRow = deps.db
+            .prepare(
+              `SELECT approval_id, bot_id, action_class, reversible, tainted, payload_sha256,
+                      policy_epoch, status, expires_at
+                 FROM bot_approvals
+                WHERE approval_id = ?`,
+            )
+            .get(reqData.approvalId) as
+            | {
+                readonly approval_id: string;
+                readonly bot_id: string;
+                readonly action_class: string;
+                readonly reversible: number;
+                readonly tainted: number;
+                readonly payload_sha256: string;
+                readonly policy_epoch: number;
+                readonly status: string;
+                readonly expires_at: number;
+              }
+            | undefined;
+          if (dbRow) {
+            if (dbRow.status !== "pending" || dbRow.expires_at <= nowMs) {
+              throw new TicketDispatchRollbackError(
+                409,
+                "approval_not_pending",
+                "Approval is expired or no longer pending",
+              );
+            }
+            if (dbRow.payload_sha256 !== reqData.payloadSha256) {
+              throw new TicketDispatchRollbackError(
+                409,
+                "payload_sha256_mismatch",
+                "payloadSha256 does not match pending approval",
+              );
+            }
+            const currentEpoch = botPlatform.ticketStore.getBotPolicyEpoch(dbRow.bot_id);
+            if (dbRow.policy_epoch !== reqData.policyEpoch || dbRow.policy_epoch !== currentEpoch) {
+              throw new TicketDispatchRollbackError(
+                409,
+                "policy_epoch_mismatch",
+                "policyEpoch is stale",
+              );
+            }
+            if (!approval) {
+              const riskClass = mapActionClassToRiskClass(
+                dbRow.action_class,
+                dbRow.reversible,
+                dbRow.tainted,
+              );
+              approval = botPlatform.ticketStore.registerApproval({
+                approvalId: dbRow.approval_id,
+                cardId: reqData.cardId ?? `apr:${dbRow.approval_id}`,
+                botId: dbRow.bot_id,
+                payloadSha256: dbRow.payload_sha256,
+                policyEpoch: dbRow.policy_epoch,
+                riskClass,
+              });
+            } else if (
+              approval.botId !== dbRow.bot_id ||
+              !isTicketRiskCompatibleWithActionClass(
+                approval.riskClass,
+                dbRow.action_class,
+                dbRow.reversible,
+                dbRow.tainted,
+              )
+            ) {
+              throw new TicketDispatchRollbackError(
+                403,
+                "ticket_approval_mismatch",
+                "ActionTicket approval binding does not match bot_approvals record",
+              );
+            }
+          }
+        }
+
+        if (!approval) {
+          throw new TicketDispatchRollbackError(
+            404,
+            "approval_not_found",
+            "Approval record not found",
+          );
+        }
+        if (approval.status !== "pending") {
+          throw new TicketDispatchRollbackError(
+            409,
+            "approval_not_pending",
+            `Approval is ${approval.status} and cannot issue a ticket`,
+          );
+        }
+        if (approval.payloadSha256 !== reqData.payloadSha256) {
+          throw new TicketDispatchRollbackError(
+            409,
+            "payload_sha256_mismatch",
+            "payloadSha256 does not match pending approval",
+          );
+        }
+        if (reqData.cardId !== undefined && reqData.cardId !== approval.cardId) {
+          throw new TicketDispatchRollbackError(
+            409,
+            "card_mismatch",
+            "cardId does not match pending approval",
+          );
+        }
+        const currentEpoch = botPlatform.ticketStore.getBotPolicyEpoch(approval.botId);
+        if (approval.policyEpoch !== reqData.policyEpoch || approval.policyEpoch !== currentEpoch) {
+          throw new TicketDispatchRollbackError(
+            409,
+            "policy_epoch_mismatch",
+            "policyEpoch is stale",
+          );
+        }
+
+        return botPlatform.ticketStore.issueTicket({
+          approvalId: approval.approvalId,
+          action: reqData.action,
+          channel: "desktop",
+          deviceBinding: actor.id,
+        });
+      };
+
+      try {
+        const ticket = deps.db ? runInSavepointTx(deps.db, issue) : issue();
+        return c.json({ ticket }, 201);
+      } catch (err) {
+        if (err instanceof TicketDispatchRollbackError) {
+          return c.json({ error: { code: err.code, message: err.message } }, err.status);
+        }
+        throw err;
+      }
+    })
+    .post("/tickets/dispatch", async (c) => {
+      const actor = requireMutatingActor(c);
+      if (actor instanceof Response) return actor;
       if (!deps.botPlatform) {
         return c.json(
           { error: { code: "platform_unavailable", message: "Bot platform wiring unavailable" } },
@@ -728,18 +2440,42 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           );
         }
         try {
+          const previousTakeoverState = deps.botPlatform.takeover.getState();
+          const resolveControlTargetBotId = (): string => {
+            const openCard = deps.botPlatform?.takeover
+              .listCards()
+              .find((card) => card.status === "open");
+            if (openCard) return openCard.botId;
+            if (deps.db && hasTable(deps.db, "bots")) {
+              const row = deps.db
+                .prepare(
+                  "SELECT bot_id FROM bots WHERE state != 'archived' ORDER BY CASE WHEN kind = 'primary' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+                )
+                .get() as { readonly bot_id?: string } | undefined;
+              if (row?.bot_id) return row.bot_id;
+            }
+            return "platform";
+          };
           if (parsed.data.kind === "verify_handback") {
             const verified = deps.botPlatform.takeover.completeHandbackVerification({
               observation: parsed.data.observation,
               pinnedOrigins: parsed.data.pinnedOrigins,
               requireExplicitMaskRegistration: parsed.data.requireExplicitMaskRegistration,
             });
+            const nextTakeoverState = deps.botPlatform.takeover.getState();
+            deps.broadcaster?.emitBotStatusChanged({
+              botId: resolveControlTargetBotId(),
+              previousState: previousTakeoverState,
+              state: nextTakeoverState,
+              computerState: deriveComputerState(nextTakeoverState),
+              reason: "verify_handback",
+            });
             return c.json({
               dispatched: true as const,
               kind: "verify_handback" as const,
               verified,
               arbiterOwner: deps.botPlatform.arbiter.getOwner(),
-              takeoverState: deps.botPlatform.takeover.getState(),
+              takeoverState: nextTakeoverState,
             });
           }
           if (parsed.data.action === "take_control") {
@@ -752,12 +2488,20 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           } else {
             deps.botPlatform.takeover.humanHandback();
           }
+          const nextTakeoverState = deps.botPlatform.takeover.getState();
+          deps.broadcaster?.emitBotStatusChanged({
+            botId: resolveControlTargetBotId(),
+            previousState: previousTakeoverState,
+            state: nextTakeoverState,
+            computerState: deriveComputerState(nextTakeoverState),
+            reason: parsed.data.action,
+          });
           return c.json({
             dispatched: true as const,
             kind: "control" as const,
             action: parsed.data.action,
             arbiterOwner: deps.botPlatform.arbiter.getOwner(),
-            takeoverState: deps.botPlatform.takeover.getState(),
+            takeoverState: nextTakeoverState,
           });
         } catch (err) {
           if (err instanceof TakeoverTransitionError) {
@@ -767,16 +2511,220 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         }
       }
 
+      if (parsed.data.kind === "answer") {
+        if (actor.kind !== "desktop_owner") {
+          return c.json(
+            {
+              error: {
+                code: "desktop_owner_required",
+                message: "Answering NEEDS_YOU cards requires desktop owner",
+              },
+            },
+            403,
+          );
+        }
+        if (!deps.db) {
+          return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+        }
+        if (isEstopActive(deps.db)) {
+          return c.json(
+            {
+              error: { code: "E_ESTOP", message: "Answer dispatch blocked while estop is active" },
+            },
+            409,
+          );
+        }
+        const db = deps.db;
+        const answer = parsed.data;
+        const nowMs = Date.now();
+        try {
+          const outcome = runInSavepointTx(db, () => {
+            if (!hasTable(db, "bot_runs")) {
+              throw new TicketDispatchRollbackError(404, "run_not_found", "Bot run not found");
+            }
+            const runtime = new BotRunRuntime(db, {
+              vault: { get: () => null },
+              now: () => nowMs,
+              skipSchemaInit: true,
+              approvalConsumer: {
+                consume(req) {
+                  const res = consumeApprovalRecord(db, {
+                    approvalId: req.approvalId,
+                    botId: req.botId,
+                    runId: req.runId,
+                    actionClass: req.actionClass,
+                    payloadSha256: req.payloadSha256,
+                    policyEpoch: req.policyEpoch,
+                    nowMs: req.nowMs,
+                  });
+                  return res.consumed
+                    ? { consumed: true }
+                    : { consumed: false, reason: res.reason };
+                },
+              },
+            });
+            const run = runtime.getRun(answer.runId);
+            if (!run || run.botId !== answer.botId) {
+              throw new TicketDispatchRollbackError(404, "run_not_found", "Bot run not found");
+            }
+            if (run.state !== "NEEDS_YOU") {
+              throw new TicketDispatchRollbackError(
+                409,
+                "run_not_needs_you",
+                `Run '${answer.runId}' is in state '${run.state}', not NEEDS_YOU`,
+              );
+            }
+            const botRow = db
+              .prepare("SELECT policy_epoch, state FROM bots WHERE bot_id = ?")
+              .get(answer.botId) as
+              | { readonly policy_epoch: number; readonly state: string }
+              | undefined;
+            if (botRow?.state !== "active") {
+              throw new TicketDispatchRollbackError(409, "bot_not_active", "Bot is not active");
+            }
+            if (
+              botRow.policy_epoch !== answer.policyEpoch ||
+              run.policyEpoch !== answer.policyEpoch
+            ) {
+              throw new TicketDispatchRollbackError(
+                409,
+                "policy_epoch_mismatch",
+                "Answer policyEpoch does not match bot or run epoch",
+              );
+            }
+            const expectedSha = computeNeedsYouResumePayloadSha256({
+              runId: run.runId,
+              to: "RUNNING",
+              lastEventSeq: run.lastEventSeq,
+              lastEventSha256: run.lastEventSha256,
+            });
+            if (answer.payloadSha256 !== expectedSha) {
+              throw new TicketDispatchRollbackError(
+                409,
+                "payload_sha256_mismatch",
+                "Answer payloadSha256 does not match NEEDS_YOU run digest",
+              );
+            }
+            const wantsCancel = /\bcancel\b/i.test(answer.selectedOption);
+            if (wantsCancel) {
+              const updated = runtime.transitionRun(run.runId, "CANCELLED", {
+                reasonCode: "owner_answered_cancel",
+                metadata: { selectedOption: answer.selectedOption, cardId: answer.cardId },
+              });
+              return {
+                nextState: updated.state,
+                approvalId: null as string | null,
+                approvalCreatedExpiresAt: null as number | null,
+                wantsCancel: true,
+              };
+            }
+
+            const approvalId =
+              answer.approvalId && !answer.approvalId.startsWith("needs_you:")
+                ? answer.approvalId
+                : `apr_ans_${randomUUID().replaceAll("-", "")}`;
+            const existingApproval = db
+              .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+              .get(approvalId) as { readonly status: string } | undefined;
+            let approvalCreatedExpiresAt: number | null = null;
+            if (!existingApproval) {
+              const createdApproval = createApprovalRequestRecord(
+                db,
+                {
+                  approvalId,
+                  botId: answer.botId,
+                  runId: answer.runId,
+                  actionId: answer.cardId,
+                  actionClass: "resume_run",
+                  reversible: true,
+                  tainted: false,
+                  payloadSha256: expectedSha,
+                  ttlSec: 300,
+                },
+                nowMs,
+              );
+              approvalCreatedExpiresAt = createdApproval.expiresAt;
+            }
+            const approved = approveRequestRecord(db, approvalId, {
+              approvedBy: actor.id,
+              channel: "desktop",
+              paired: true,
+              biometricVerified: false,
+              nowMs,
+            });
+            if (!approved) {
+              throw new TicketDispatchRollbackError(
+                409,
+                "approval_not_approvable",
+                "Could not approve resume_run record",
+              );
+            }
+            const updated = runtime.transitionRun(run.runId, "RUNNING", {
+              approvalId,
+              reasonCode: "owner_answered",
+              metadata: { selectedOption: answer.selectedOption, cardId: answer.cardId },
+            });
+            return {
+              nextState: updated.state,
+              approvalId,
+              approvalCreatedExpiresAt,
+              wantsCancel: false,
+            };
+          });
+          if (outcome.approvalId && outcome.approvalCreatedExpiresAt !== null) {
+            deps.broadcaster?.emitApprovalCreated({
+              approvalId: outcome.approvalId,
+              botId: answer.botId,
+              runId: answer.runId,
+              actionId: answer.cardId,
+              actionClass: "bot_contact",
+              reversible: true,
+              tainted: false,
+              policyEpoch: answer.policyEpoch,
+              expiresAt: new Date(outcome.approvalCreatedExpiresAt).toISOString(),
+            });
+          }
+          if (outcome.approvalId) {
+            deps.broadcaster?.emitApprovalResolved({
+              approvalId: outcome.approvalId,
+              botId: answer.botId,
+              runId: answer.runId,
+              status: "consumed",
+              channel: "desktop",
+              resolvedBy: actor.id,
+              policyEpoch: answer.policyEpoch,
+            });
+          }
+          deps.broadcaster?.emitBotStatusChanged({
+            botId: answer.botId,
+            runId: answer.runId,
+            previousState: "NEEDS_YOU",
+            state: outcome.nextState,
+            reason: outcome.wantsCancel ? "owner_answered_cancel" : "owner_answered",
+          });
+          return c.json({
+            dispatched: true as const,
+            kind: "answer" as const,
+            cardId: answer.cardId,
+            runId: answer.runId,
+            selectedOption: answer.selectedOption,
+            nextState: outcome.nextState,
+          });
+        } catch (err) {
+          if (err instanceof TicketDispatchRollbackError) {
+            return c.json({ error: { code: err.code, message: err.message } }, err.status);
+          }
+          if (err instanceof InvalidRunTransitionError) {
+            return c.json({ error: { code: "invalid_run_transition", message: err.message } }, 409);
+          }
+          throw err;
+        }
+      }
+
       const botPlatform = deps.botPlatform;
       const ticket = parsed.data.ticket;
       const channel = actor.kind === "desktop_owner" ? "desktop" : "mobile";
       const approvalBefore = botPlatform.ticketStore.getApproval(ticket.approvalId);
-      const hasTable = (db: DatabaseSync, tableName: string): boolean =>
-        Boolean(
-          db
-            .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?")
-            .get(tableName),
-        );
 
       const executeTicketDispatch = () => {
         const consumed = botPlatform.ticketStore.consumeTicket(ticket, {
@@ -786,13 +2734,20 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           biometricVerified: false,
         });
         if (!consumed.ok) {
-          return { consumed, domainEffect: null as string | null };
+          return {
+            consumed,
+            domainEffect: null as string | null,
+            resolvedRunId: null as string | null,
+            resolvedPolicyEpoch: null as number | null,
+          };
         }
         const approvalId = consumed.approvalId ?? ticket.approvalId;
         const cardId = consumed.cardId ?? ticket.cardId;
         const botId = consumed.botId ?? ticket.botId;
         const nowMs = Date.now();
         let domainEffect = "none";
+        let resolvedRunId: string | null = null;
+        let resolvedPolicyEpoch: number | null = null;
         if (deps.db) {
           const db = deps.db;
           const isEstopTicket =
@@ -804,7 +2759,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             if (hasTable(db, "bot_approvals")) {
               const approvalRow = db
                 .prepare(
-                  `SELECT approval_id, bot_id, action_class, payload_sha256, policy_epoch, reversible, tainted
+                  `SELECT approval_id, bot_id, run_id, action_class, payload_sha256, policy_epoch, reversible, tainted
                      FROM bot_approvals
                     WHERE approval_id = ?`,
                 )
@@ -812,6 +2767,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 | {
                     readonly approval_id: string;
                     readonly bot_id: string;
+                    readonly run_id: string;
                     readonly action_class: string;
                     readonly payload_sha256: string;
                     readonly policy_epoch: number;
@@ -820,6 +2776,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                   }
                 | undefined;
               if (approvalRow) {
+                resolvedRunId = approvalRow.run_id;
+                resolvedPolicyEpoch = approvalRow.policy_epoch;
                 if (
                   approvalRow.bot_id !== botId ||
                   approvalRow.payload_sha256 !== ticket.payloadSha256 ||
@@ -874,6 +2832,13 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             }
           } else if (consumed.action === "deny" || consumed.action === "skip") {
             if (hasTable(db, "bot_approvals")) {
+              const priorRow = db
+                .prepare("SELECT run_id, policy_epoch FROM bot_approvals WHERE approval_id = ?")
+                .get(approvalId) as
+                | { readonly run_id: string; readonly policy_epoch: number }
+                | undefined;
+              resolvedRunId = priorRow?.run_id ?? null;
+              resolvedPolicyEpoch = priorRow?.policy_epoch ?? null;
               const upd = db
                 .prepare(
                   `UPDATE bot_approvals
@@ -911,7 +2876,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             domainEffect = "routine_paused";
           }
         }
-        return { consumed, domainEffect };
+        return { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch };
       };
 
       let dispatchOutcome: ReturnType<typeof executeTicketDispatch>;
@@ -925,7 +2890,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         }
         throw err;
       }
-      const { consumed, domainEffect } = dispatchOutcome;
+      const { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch } = dispatchOutcome;
+      if (domainEffect === "estop_engaged") {
+        void botPlatform.credentialBroker.isEstopped;
+      }
 
       if (!consumed.ok) {
         const status =
@@ -938,6 +2906,92 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             : 409;
         return c.json({ error: { code: consumed.code, message: consumed.message } }, status);
       }
+      const targetBotId = consumed.botId ?? ticket.botId;
+      const targetApprovalId = consumed.approvalId ?? ticket.approvalId;
+      const targetCardId = consumed.cardId ?? ticket.cardId;
+      const targetRunId = resolvedRunId ?? targetCardId;
+      const targetEpoch = resolvedPolicyEpoch ?? ticket.policyEpoch;
+      if (domainEffect === "estop_engaged") {
+        deps.broadcaster?.emitEstopChanged({
+          active: true,
+          estopEpoch: deps.db ? readEstopEpoch(deps.db) : 1,
+          channel,
+          reason: "action_ticket_estop",
+        });
+      } else if (domainEffect === "routine_paused") {
+        deps.broadcaster?.emitApprovalResolved({
+          approvalId: targetApprovalId,
+          botId: targetBotId,
+          runId: targetRunId,
+          status: "consumed",
+          channel,
+          resolvedBy: actor.id,
+          policyEpoch: targetEpoch,
+        });
+        deps.broadcaster?.emitBotStatusChanged({
+          botId: targetBotId,
+          previousState: "enabled",
+          state: "paused",
+          reason: consumed.action,
+        });
+      } else {
+        const resolvedStatus =
+          consumed.action === "deny" || consumed.action === "skip" ? "denied" : "approved";
+        deps.broadcaster?.emitApprovalResolved({
+          approvalId: targetApprovalId,
+          botId: targetBotId,
+          runId: targetRunId,
+          status: resolvedStatus,
+          channel,
+          resolvedBy: actor.id,
+          policyEpoch: targetEpoch,
+        });
+        if (
+          consumed.action === "signoff" &&
+          domainEffect === "approval_approved" &&
+          deps.db &&
+          hasTable(deps.db, "bot_deliverables")
+        ) {
+          const sealedRow = deps.db
+            .prepare(
+              `SELECT deliverable_id, run_id, step_id, type, artifact_sha256, sealed_sha256, sealed_at
+                 FROM bot_deliverables
+                WHERE bot_id = ?
+                  AND (signoff_approval_id = ? OR run_id = ?)
+                  AND receipt_state = 'SEALED'
+                  AND sealed_sha256 IS NOT NULL
+                  AND sealed_at IS NOT NULL
+                ORDER BY sealed_at DESC
+                LIMIT 1`,
+            )
+            .get(targetBotId, targetApprovalId, targetRunId) as
+            | {
+                readonly deliverable_id: string;
+                readonly run_id: string;
+                readonly step_id: string | null;
+                readonly type: string;
+                readonly artifact_sha256: string;
+                readonly sealed_sha256: string;
+                readonly sealed_at: number;
+              }
+            | undefined;
+          if (sealedRow) {
+            const parsedType = P45DeliverableTypeSchema.safeParse(sealedRow.type);
+            if (parsedType.success) {
+              deps.broadcaster?.emitDeliverableSealed({
+                deliverableId: sealedRow.deliverable_id,
+                botId: targetBotId,
+                runId: sealedRow.run_id,
+                stepId: sealedRow.step_id,
+                type: parsedType.data,
+                artifactSha256: sealedRow.artifact_sha256,
+                sealedSha256: sealedRow.sealed_sha256,
+                sealedAt: new Date(Number(sealedRow.sealed_at)).toISOString(),
+              });
+            }
+          }
+        }
+      }
       return c.json({
         dispatched: true as const,
         kind: "ticket" as const,
@@ -949,10 +3003,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       });
     })
     .post("/delegations/:delegationId/verify", async (c) => {
-      const actor = requireActor(c);
-      if (!actor) {
-        return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
-      }
+      const actor = requireMutatingActor(c);
+      if (actor instanceof Response) return actor;
       if (!deps.botPlatform?.delegationManager) {
         return c.json(
           { error: { code: "af_bridge_unavailable", message: "AF delegation bridge unavailable" } },
@@ -962,6 +3014,25 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const delegationId = c.req.param("delegationId");
       try {
         const result = await deps.botPlatform.delegationManager.verifyCompletion(delegationId);
+        if (result.status === "DONE_VERIFIED" && result.receipt) {
+          deps.broadcaster?.emitDeliverableSealed({
+            deliverableId: result.delegation.delegationId,
+            botId: result.delegation.botId,
+            runId: result.delegation.runId,
+            stepId: result.delegation.stepId,
+            type: "af_run",
+            artifactSha256: result.receipt.artifactSha256,
+            sealedSha256: result.receipt.compositeArtifactSha256,
+            sealedAt: new Date(result.delegation.observedAt ?? Date.now()).toISOString(),
+          });
+        } else if (result.status === "FAILED" || result.status === "CANCELLED") {
+          deps.broadcaster?.emitBotStatusChanged({
+            botId: result.delegation.botId,
+            runId: result.delegation.runId,
+            state: result.status,
+            reason: result.reason,
+          });
+        }
         return c.json(result);
       } catch (err) {
         const message = err instanceof Error ? err.message : "Delegation verification failed";

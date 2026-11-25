@@ -481,6 +481,58 @@ export class ChannelPairingStore {
     return record;
   }
 
+  findActiveBySender(
+    provider: ChannelProvider,
+    senderId: string,
+    nowMs = this.now(),
+  ): PairedChannelRecord | null {
+    let matched: PairedChannelRecord | null = null;
+    for (const record of this.recordsById.values()) {
+      if (
+        record.provider === provider &&
+        record.senderId === senderId &&
+        record.revokedAt === null &&
+        !isExpiredTimestamp(record.expiresAt, nowMs)
+      ) {
+        if (!matched || Date.parse(record.createdAt) >= Date.parse(matched.createdAt)) {
+          matched = record;
+        }
+      }
+    }
+    return matched;
+  }
+
+  verifyActiveSenderScope(
+    provider: ChannelProvider,
+    senderId: string,
+    requiredScope: string,
+    nowMs = this.now(),
+  ): PairedChannelRecord {
+    if (!isAllowedChannelScope(requiredScope)) {
+      throw new ChannelGatewayError(
+        403,
+        "channel_scope_forbidden",
+        `Channel scope is not permitted: ${requiredScope}`,
+      );
+    }
+    const record = this.findActiveBySender(provider, senderId, nowMs);
+    if (!record) {
+      throw new ChannelGatewayError(
+        401,
+        "channel_unauthorized",
+        "No active channel pairing found for verified sender",
+      );
+    }
+    if (!record.scopes.includes(requiredScope)) {
+      throw new ChannelGatewayError(
+        403,
+        "channel_scope_denied",
+        `Paired channel lacks required scope: ${requiredScope}`,
+      );
+    }
+    return record;
+  }
+
   revokeById(id: string): boolean {
     const existing = this.recordsById.get(id);
     if (!existing || existing.revokedAt !== null) return false;

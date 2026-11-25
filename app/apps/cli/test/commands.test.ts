@@ -35,3 +35,30 @@ it.each(["SIGINT", "SIGTERM"] as const)("exits 1 when closing after %s fails", a
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+it("forwards --tailscale-mobile to startServer afdeskFlags", async () => {
+  vi.stubEnv("CODEDEN_LOGIN_SHELL", "0");
+  const home = mkdtempSync(join(tmpdir(), "codeden-cli-ts-"));
+  const on = vi.spyOn(process, "on");
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const args = ["--home", home, "--no-open", "--tailscale-mobile"];
+  const startServerMock = vi.mocked(startServer);
+  startServerMock.mockClear();
+  startServerMock.mockResolvedValue({
+    url: "http://127.0.0.1:4317",
+    launchUrl: "http://127.0.0.1:4317/?token=t",
+    close: vi.fn().mockResolvedValue(undefined),
+    network: { enabled: false, addresses: () => [] },
+  } as unknown as RunningServer);
+
+  try {
+    void runCommand(args, parseCli(args));
+    await expect.poll(() => startServerMock.mock.calls.length).toBe(1);
+    expect(startServerMock.mock.calls[0]?.[0]?.afdeskFlags).toEqual({ tailscaleMobile: true });
+  } finally {
+    for (const [event, listener] of on.mock.calls) process.off(event, listener);
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

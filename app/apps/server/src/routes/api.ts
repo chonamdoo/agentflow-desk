@@ -33,6 +33,11 @@ import type { SignedWebhookIngress } from "../channels/webhook-ingress";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
 import { getRequestMobileSession } from "../network/ingress";
+import {
+  type BotRealtimeBroadcaster,
+  type BotRealtimeSink,
+  createBotRealtimeBroadcaster,
+} from "../realtime/bot-events";
 import type { InboxSnapshot } from "../realtime/hub";
 import { isRemoteRequest } from "../security";
 import type { AppServices } from "../services/container";
@@ -49,11 +54,13 @@ import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
 import { apiBodyLimitMiddleware } from "./body-limit";
 import { type BotRouteActor, createBotsRoutes } from "./bots";
+import { createBotsP45Routes } from "./bots-p45";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
 import { channelGatewayRoutes, webhookIngressRoutes } from "./channels";
 import { executionRoutes } from "./execution";
 import { factoryRoutes, projectFactoryRoutes } from "./factory";
 import { githubRoutes, projectGithubRoutes, prRoutes, sessionGithubRoutes } from "./github";
+import { createHarnessProgressRoutes } from "./harness-progress";
 import { imageRoutes } from "./images";
 import { inboxRoutes } from "./inbox";
 import { authRoutes, type NetworkRouteContext, networkRoutes } from "./network";
@@ -76,7 +83,7 @@ export function resolveBotRouteActor(
   const mobile = getRequestMobileSession(c.req.raw);
   if (mobile) {
     return mobile.scope === "mobile:readonly"
-      ? undefined
+      ? { kind: "mobile_readonly", id: mobile.id ?? "mobile-readonly" }
       : { kind: "mobile_owner", id: mobile.id ?? "mobile-human" };
   }
   if (isRemoteRequest(c)) return undefined;
@@ -107,6 +114,8 @@ export interface ApiContext {
   botDb?: DatabaseSync;
   botRunDriver?: P45RunDriver;
   botPlatform?: BotPlatformWiring;
+  botRealtimeHub?: BotRealtimeSink;
+  botBroadcaster?: BotRealtimeBroadcaster;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
   diagnostics?: AfDiagnosticsTracker;
@@ -161,6 +170,11 @@ export function createApi(ctx: ApiContext) {
   const channelPairingStore =
     ctx.channelPairingStore ??
     new ChannelPairingStore({ filePath: join(s.paths.home, "channel-pairings.json") });
+  const botBroadcaster =
+    ctx.botBroadcaster ??
+    (ctx.botRealtimeHub
+      ? createBotRealtimeBroadcaster({ hub: ctx.botRealtimeHub, store: s.store })
+      : undefined);
   const resolveProjectPath = async (id: string): Promise<string | undefined> => {
     const trimmed = id.trim();
     if (
@@ -372,6 +386,17 @@ export function createApi(ctx: ApiContext) {
           db: ctx.botDb,
           runDriver: ctx.botRunDriver,
           botPlatform: ctx.botPlatform,
+          broadcaster: botBroadcaster,
+          resolveActor: resolveBotRouteActor,
+        }),
+      )
+      .route(
+        "/bots",
+        createBotsP45Routes({
+          db: ctx.botDb,
+          homeDir: s.paths.home,
+          botPlatform: ctx.botPlatform,
+          broadcaster: botBroadcaster,
           resolveActor: resolveBotRouteActor,
         }),
       )
@@ -380,11 +405,20 @@ export function createApi(ctx: ApiContext) {
         channelGatewayRoutes({
           pairingStore: channelPairingStore,
           gateway: ctx.channelGateway,
+          db: ctx.botDb,
           flags: s.flags,
           getProjectionDb,
           resolveProjectPath,
           af: afInvokeFn,
           deliverPairingCode: ctx.deliverChannelPairingCode,
+          log: ctx.log,
+        }),
+      )
+      .route(
+        "/",
+        createHarnessProgressRoutes({
+          getProjectionDb,
+          resolveActor: resolveBotRouteActor,
           log: ctx.log,
         }),
       )

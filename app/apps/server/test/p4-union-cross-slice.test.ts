@@ -1,8 +1,8 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import {
@@ -56,6 +56,67 @@ import { buildVaultAad, sealVaultValue, type VaultAadBinding } from "../src/secu
 
 function sha256Hex(value: Buffer | string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function resolveRealAfBinary(): string {
+  if (process.env.AF_TEST_BIN) return resolve(process.env.AF_TEST_BIN);
+  const exeName = process.platform === "win32" ? "af.exe" : "af";
+  const platformKey = `${process.platform}-${process.arch}`;
+  const repoRoot = resolve(import.meta.dirname, "../../../..");
+  const repoRoots = [repoRoot];
+  try {
+    const commonDir = execFileSync("git", ["-C", repoRoot, "rev-parse", "--git-common-dir"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (commonDir) {
+      const mainRepoRoot = dirname(resolve(repoRoot, commonDir));
+      if (!repoRoots.includes(mainRepoRoot)) repoRoots.push(mainRepoRoot);
+    }
+  } catch {}
+
+  const candidates: string[] = [];
+  if (process.env.AGENTFLOW_CORE_DIR) {
+    const coreDir = resolve(process.env.AGENTFLOW_CORE_DIR);
+    candidates.push(join(coreDir, "target", "release", exeName));
+    candidates.push(join(coreDir, "target", "debug", exeName));
+  }
+  if (process.env.AFDESK_VENDOR_AF_DIR) {
+    candidates.push(join(resolve(process.env.AFDESK_VENDOR_AF_DIR), platformKey, exeName));
+  }
+  for (const root of repoRoots) {
+    candidates.push(join(root, "vendor", "af", platformKey, exeName));
+    candidates.push(join(root, "app", "vendor", "af", platformKey, exeName));
+    candidates.push(resolve(root, "..", "agentFlow", "target", "release", exeName));
+    candidates.push(resolve(root, "..", "agentFlow", "target", "debug", exeName));
+  }
+  if (process.env.AGENT_FLOW_STATE_ROOT) {
+    candidates.push(
+      join(resolve(process.env.AGENT_FLOW_STATE_ROOT), "install", "current", exeName),
+    );
+  }
+  const home = homedir();
+  candidates.push(join(home, ".local", "share", "agent-flow", "install", "current", exeName));
+  candidates.push(
+    join(home, "Library", "Application Support", "agent-flow", "install", "current", exeName),
+  );
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (dir) candidates.push(join(dir, exeName));
+  }
+
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return resolve(
+    repoRoots[repoRoots.length - 1] ?? repoRoot,
+    "..",
+    "agentFlow",
+    "target",
+    "release",
+    exeName,
+  );
 }
 
 function seedPrimaryBot(db: DatabaseSync, botId = "bot-union-1", slug = "union-bot"): void {
@@ -1085,7 +1146,15 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
 
       const roReq = new Request("http://127.0.0.1/status");
       setRequestMobileSession(roReq, { id: "mob-ro-1", scope: "mobile:readonly" });
-      expect((await routes.request(roReq)).status).toBe(401);
+      expect((await routes.request(roReq)).status).toBe(200);
+
+      const roMutReq = new Request("http://127.0.0.1/packs/commit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ intentId: "intent-ro-1" }),
+      });
+      setRequestMobileSession(roMutReq, { id: "mob-ro-1", scope: "mobile:readonly" });
+      expect((await routes.request(roMutReq)).status).toBe(403);
 
       const mobGetReq = new Request("http://127.0.0.1/");
       setRequestMobileSession(mobGetReq, { id: "mob-owner-1", scope: "mobile:standard" });
@@ -1664,7 +1733,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
   });
 
   it("(g) round-trips createRealAfControlBridgeAdapter against the real Core af binary (start UUIDv5 -> board running -> abort -> board cancelled)", async () => {
-    const afBin = process.env.AF_TEST_BIN || "/private/tmp/af-core-wave1-wt/target/release/af";
+    const afBin = resolveRealAfBinary();
     expect(existsSync(afBin)).toBe(true);
     const execFileAsync = promisify(execFile);
     const root = mkdtempSync(join(tmpdir(), "af-real-bin-rt-"));

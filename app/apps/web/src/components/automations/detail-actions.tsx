@@ -28,7 +28,7 @@ export function OriginBadges({ item }: { item: AutomationListItem }) {
         <Tooltip>
           <TooltipTrigger asChild>
             <span
-              className="flex items-center gap-1 rounded bg-muted px-1.5 py-px text-3xs text-muted-foreground"
+              className="inline-flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-semibold text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]"
               data-testid="from-file-badge"
             >
               <FileCode2 className="size-3" /> From file
@@ -40,12 +40,12 @@ export function OriginBadges({ item }: { item: AutomationListItem }) {
         </Tooltip>
       )}
       {by === "pm" && (
-        <span className="flex items-center gap-1 rounded bg-primary/10 px-1.5 py-px text-3xs text-primary">
+        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-semibold text-foreground/80 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]">
           <Bot className="size-3" /> Created by the PM
         </span>
       )}
       {by === "import" && (
-        <span className="flex items-center gap-1 rounded bg-muted px-1.5 py-px text-3xs text-muted-foreground">
+        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-semibold text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]">
           <Import className="size-3" /> Imported
         </span>
       )}

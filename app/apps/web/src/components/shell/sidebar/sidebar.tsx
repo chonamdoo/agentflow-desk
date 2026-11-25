@@ -3,9 +3,11 @@ import { Link } from "@tanstack/react-router";
 import {
   Bot,
   ChartColumnBig,
+  Cpu,
   FolderPlus,
   Inbox,
   Lightbulb,
+  MessageSquare,
   PanelLeftClose,
   Pin,
   Plus,
@@ -39,12 +41,12 @@ function WaitingOnYou({
 }) {
   if (sessions.length === 0) return null;
   return (
-    <div className="mx-3 mt-2 rounded-lg border border-status-waiting/15 bg-status-waiting/[0.04] p-1">
+    <div className="mx-3 mt-2 rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_28%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_7%,var(--s1,var(--card)))] p-1 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
       <div className="flex items-center gap-2 px-2 pt-1 pb-0.5">
-        <span className="text-3xs font-semibold tracking-[0.08em] text-status-waiting/90 uppercase">
+        <span className="text-3xs font-semibold tracking-[0.085em] text-[var(--needs,var(--status-waiting))] uppercase">
           Waiting on you
         </span>
-        <span className="ml-auto text-3xs font-semibold text-status-waiting tabular-nums">
+        <span className="ml-auto font-mono text-3xs font-semibold text-[var(--needs,var(--status-waiting))] tabular-nums">
           {sessions.length}
         </span>
       </div>
@@ -90,11 +92,11 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
   return (
     <aside
       style={{ width }}
-      className="flex h-full shrink-0 flex-col bg-sidebar text-sidebar-foreground"
+      className="flex h-full shrink-0 flex-col bg-[var(--sunk,var(--sidebar))] text-sidebar-foreground"
     >
-      <div className="flex h-12 shrink-0 items-center gap-2 pr-2 pl-4">
-        <Logo className="size-[22px]" />
-        <span className="text-[15px] font-semibold tracking-tight">AgentFlow</span>
+      <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--sidebar-border))] pr-2 pl-4">
+        <Logo className="size-6" />
+        <span className="text-[14px] font-bold tracking-tight text-foreground">AgentFlow</span>
         {onClose ? (
           <Button
             variant="ghost"
@@ -123,11 +125,11 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         )}
       </div>
 
-      <div className="px-3 pb-2">
+      <div className="px-3 pt-2.5 pb-2">
         <button
           type="button"
           onClick={() => openPalette(true)}
-          className="flex h-8 w-full items-center gap-2 rounded-md border border-sidebar-border bg-background/40 px-2.5 text-[13px] text-muted-foreground shadow-xs transition-colors hover:border-input hover:text-foreground pointer-coarse:h-10"
+          className="flex h-8 w-full items-center gap-2 rounded-[var(--r-md,9px)] bg-[var(--s1,var(--background))] px-2.5 text-[12.5px] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line-2,var(--sidebar-border))] transition-colors hover:bg-[var(--s2,var(--sidebar-accent))] hover:text-foreground pointer-coarse:h-10"
         >
           <Search className="size-3.5" />
           <span>Search or run…</span>
@@ -135,11 +137,11 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         </button>
       </div>
 
-      <nav className="flex flex-col gap-px px-3" data-testid="sidebar-tree-root">
+      <nav className="flex flex-col gap-0.5 px-3" data-testid="sidebar-tree-root">
         <NavRow href="/" link={{ to: "/" }}>
           <span
             data-testid="sidebar-orchestrator"
-            className="flex size-4 items-center justify-center rounded-[5px] bg-primary/15 text-primary"
+            className="flex size-4 items-center justify-center rounded-[5px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_16%,transparent)] text-[var(--ember,var(--primary))]"
           >
             <Bot className="size-3" />
           </span>
@@ -153,15 +155,23 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
             <span
               data-testid="sidebar-inbox-total-badge"
               className={cn(
-                "flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-3xs font-semibold tabular-nums",
+                "flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 font-mono text-3xs font-semibold tabular-nums",
                 urgent
-                  ? "bg-status-waiting text-black/80"
-                  : "bg-sidebar-accent text-sidebar-foreground",
+                  ? "bg-[var(--needs,var(--status-waiting))] text-[var(--ember-ink,#181410)]"
+                  : "bg-[var(--s2,var(--sidebar-accent))] text-sidebar-foreground shadow-[inset_0_0_0_1px_var(--line,var(--sidebar-border))]",
               )}
             >
               {inbox.length}
             </span>
           )}
+        </NavRow>
+        <NavRow href="/bots" link={{ to: "/bots" }}>
+          <Cpu className="size-4 text-muted-foreground" data-testid="sidebar-bots" />
+          <span className="flex-1">Bots</span>
+        </NavRow>
+        <NavRow href="/channels" link={{ to: "/channels" }}>
+          <MessageSquare className="size-4 text-muted-foreground" data-testid="sidebar-channels" />
+          <span className="flex-1">Channels</span>
         </NavRow>
         <NavRow href="/reports" link={{ to: "/reports" }}>
           <ChartColumnBig className="size-4 text-muted-foreground" />

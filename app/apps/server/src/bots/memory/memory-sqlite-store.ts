@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import { runInSavepointTx } from "../runtime/run-fsm";
 import type { MutableMemoryNote } from "./memory-pack.js";
 import {
@@ -11,45 +12,54 @@ function runInSavepoint(db: DatabaseSync, fn: () => void): void {
   runInSavepointTx(db, fn);
 }
 
+const MEMORY_SQLITE_TABLES = [
+  "p4_bot_memory_notes",
+  "p4_bot_memory_run_proposals",
+  "p4_bot_memory_title_families",
+  "p4_bot_memory_meta",
+] as const;
+
 export function ensureMemorySqliteSchema(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS p4_bot_memory_notes (
-      bot_id TEXT NOT NULL,
-      note_id TEXT NOT NULL,
-      title TEXT NOT NULL CHECK (length(title) <= 120),
-      body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) <= 2048),
-      body_sha256 TEXT NOT NULL,
-      provenance TEXT NOT NULL CHECK (provenance IN ('owner', 'bot_proposed', 'verified')),
-      status TEXT NOT NULL CHECK (status IN ('active', 'pending', 'quarantined', 'expired', 'rejected')),
-      source_run_id TEXT,
-      source_taint INTEGER NOT NULL CHECK (source_taint IN (0, 1)),
-      source_ref TEXT,
-      pinned INTEGER NOT NULL CHECK (pinned IN (0, 1)),
-      priority INTEGER NOT NULL,
-      expires_at INTEGER,
-      created_at INTEGER NOT NULL CHECK (created_at >= 0),
-      updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
-      expiry_notice_emitted INTEGER NOT NULL CHECK (expiry_notice_emitted IN (0, 1)),
-      PRIMARY KEY (bot_id, note_id),
-      CHECK (NOT (provenance = 'bot_proposed' AND status = 'active')),
-      CHECK (NOT (provenance = 'bot_proposed' AND (pinned != 0 OR priority != 0))),
-      CHECK (provenance != 'verified' OR expires_at IS NOT NULL)
-    );
-    CREATE TABLE IF NOT EXISTS p4_bot_memory_run_proposals (
-      source_run_id TEXT PRIMARY KEY,
-      bot_id TEXT NOT NULL,
-      proposal_count INTEGER NOT NULL CHECK (proposal_count >= 0)
-    );
-    CREATE TABLE IF NOT EXISTS p4_bot_memory_title_families (
-      family_key TEXT PRIMARY KEY,
-      update_count INTEGER NOT NULL CHECK (update_count >= 0),
-      promoted INTEGER NOT NULL CHECK (promoted IN (0, 1))
-    );
-    CREATE TABLE IF NOT EXISTS p4_bot_memory_meta (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-  `);
+  bootstrapBotSchemaIfMissing(db, MEMORY_SQLITE_TABLES, (database) => {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS p4_bot_memory_notes (
+        bot_id TEXT NOT NULL,
+        note_id TEXT NOT NULL,
+        title TEXT NOT NULL CHECK (length(title) <= 120),
+        body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) <= 2048),
+        body_sha256 TEXT NOT NULL,
+        provenance TEXT NOT NULL CHECK (provenance IN ('owner', 'bot_proposed', 'verified')),
+        status TEXT NOT NULL CHECK (status IN ('active', 'pending', 'quarantined', 'expired', 'rejected')),
+        source_run_id TEXT,
+        source_taint INTEGER NOT NULL CHECK (source_taint IN (0, 1)),
+        source_ref TEXT,
+        pinned INTEGER NOT NULL CHECK (pinned IN (0, 1)),
+        priority INTEGER NOT NULL,
+        expires_at INTEGER,
+        created_at INTEGER NOT NULL CHECK (created_at >= 0),
+        updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
+        expiry_notice_emitted INTEGER NOT NULL CHECK (expiry_notice_emitted IN (0, 1)),
+        PRIMARY KEY (bot_id, note_id),
+        CHECK (NOT (provenance = 'bot_proposed' AND status = 'active')),
+        CHECK (NOT (provenance = 'bot_proposed' AND (pinned != 0 OR priority != 0))),
+        CHECK (provenance != 'verified' OR expires_at IS NOT NULL)
+      );
+      CREATE TABLE IF NOT EXISTS p4_bot_memory_run_proposals (
+        source_run_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        proposal_count INTEGER NOT NULL CHECK (proposal_count >= 0)
+      );
+      CREATE TABLE IF NOT EXISTS p4_bot_memory_title_families (
+        family_key TEXT PRIMARY KEY,
+        update_count INTEGER NOT NULL CHECK (update_count >= 0),
+        promoted INTEGER NOT NULL CHECK (promoted IN (0, 1))
+      );
+      CREATE TABLE IF NOT EXISTS p4_bot_memory_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+  });
 }
 
 export function saveMemoryStoreState(

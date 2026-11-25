@@ -1,0 +1,866 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import {
+  BotRealtimeEvent,
+  type BotRealtimeEvent as BotRealtimeEventType,
+} from "@codeden/contracts";
+import {
+  WalkthroughGraphSchema,
+  type WorkflowDefinition,
+  WorktreeCockpitSnapshotSchema,
+} from "@codeden/contracts/bots";
+import { Hono } from "hono";
+import { afterEach, describe, expect, it } from "vitest";
+import { BotStore } from "../bots/core/bot-store";
+import { PageStore } from "../bots/pages/page-store";
+import { WorktreeStore } from "../bots/worktrees/worktree-store";
+import { createBotComputerStreamHub } from "../bots-computer-stream";
+import { type BotRealtimeBroadcaster, createBotRealtimeBroadcaster } from "../realtime/bot-events";
+import { type BotsP45Actor, registerBotsP45Routes } from "./bots-p45";
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function createBotTestDb(): DatabaseSync {
+  const db = new DatabaseSync(":memory:");
+  const store = new BotStore(db);
+  store.createBot({
+    botId: "bot_alpha",
+    slug: "alpha-bot",
+    displayName: "Alpha Bot",
+    kind: "primary",
+    role: "Operations specialist",
+    soulSha256: sha256("alpha-soul"),
+    autonomyLevel: 1,
+    execTier: 1,
+    bindingId: null,
+  });
+  store.createBot({
+    botId: "bot_beta",
+    slug: "beta-bot",
+    displayName: "Beta Bot",
+    kind: "specialist",
+    role: "Research specialist",
+    soulSha256: sha256("beta-soul"),
+    autonomyLevel: 1,
+    execTier: 1,
+    bindingId: null,
+  });
+  return db;
+}
+
+describe("routes/bots-p45", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function makeTempHome(): string {
+    const dir = mkdtempSync(join(tmpdir(), "af-bots-p45-test-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  function createMountedApp(opts: {
+    db: DatabaseSync;
+    homeDir: string;
+    actorRef: { current: BotsP45Actor | undefined };
+    nowRef?: { current: number };
+    watchTextRef?: { current: string };
+    computerStream?: ReturnType<typeof createBotComputerStreamHub>;
+    broadcaster?: BotRealtimeBroadcaster;
+  }): Hono {
+    const app = new Hono();
+    const api = new Hono();
+    registerBotsP45Routes(api, {
+      db: opts.db,
+      homeDir: opts.homeDir,
+      broadcaster: opts.broadcaster,
+      computerStream: opts.computerStream,
+      nowMs: () => opts.nowRef?.current ?? 1_700_000_000_000,
+      watchFetcher: opts.watchTextRef
+        ? {
+            fetchText: () => {
+              const ref = opts.watchTextRef;
+              return ref ? ref.current : "";
+            },
+          }
+        : undefined,
+      resolveActor: () => opts.actorRef.current,
+      heartbeatIntervalMs: 0,
+    });
+    app.route("/api", api);
+    return app;
+  }
+
+  it("enforces fail-closed auth matrix across unauthenticated, mobile_readonly, mobile_owner, and desktop_owner", async () => {
+    const db = createBotTestDb();
+    const homeDir = makeTempHome();
+    const actorRef: { current: BotsP45Actor | undefined } = { current: undefined };
+    const app = createMountedApp({ db, homeDir, actorRef });
+
+    const unauthGet = await app.request("/api/bots/library");
+    expect(unauthGet.status).toBe(401);
+    const unauthStream = await app.request("/api/bots/bot_alpha/computer/stream?once=1");
+    expect(unauthStream.status).toBe(401);
+
+    actorRef.current = { kind: "mobile_readonly", id: "mob-ro-1" };
+    expect((await app.request("/api/bots/library")).status).toBe(200);
+    expect((await app.request("/api/bots/bot_alpha/library")).status).toBe(200);
+    expect((await app.request("/api/bots/bot_alpha/walkthrough")).status).toBe(200);
+    expect((await app.request("/api/bots/workflows")).status).toBe(200);
+    expect((await app.request("/api/bots/watches")).status).toBe(200);
+    expect((await app.request("/api/bots/rooms")).status).toBe(200);
+    expect((await app.request("/api/bots/media-slots")).status).toBe(200);
+    expect((await app.request("/api/bots/bot_alpha/computer/stream?once=1")).status).toBe(200);
+
+    for (const path of [
+      "/api/bots/workflows",
+      "/api/bots/watches",
+      "/api/bots/rooms",
+      "/api/bots/media-slots",
+    ]) {
+      const res = await app.request(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("mobile_scope_denied");
+    }
+
+    for (const [method, path] of [
+      ["GET", "/api/bots/backups"],
+      ["POST", "/api/bots/backups"],
+      ["POST", "/api/bots/backups/restore"],
+    ] as const) {
+      const res = await app.request(path, {
+        method,
+        headers: method === "POST" ? { "content-type": "application/json" } : undefined,
+        body: method === "POST" ? "{}" : undefined,
+      });
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("desktop_owner_required");
+    }
+
+    actorRef.current = { kind: "mobile_owner", id: "mob-owner-1" };
+    for (const [method, path] of [
+      ["GET", "/api/bots/backups"],
+      ["POST", "/api/bots/backups"],
+      ["POST", "/api/bots/backups/restore"],
+    ] as const) {
+      const res = await app.request(path, {
+        method,
+        headers: method === "POST" ? { "content-type": "application/json" } : undefined,
+        body: method === "POST" ? "{}" : undefined,
+      });
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("desktop_owner_required");
+    }
+
+    actorRef.current = { kind: "desktop_owner", id: "local-human" };
+    expect((await app.request("/api/bots/backups")).status).toBe(200);
+  });
+
+  it("serves BotLibraryIndex queries and SandboxedPageCompiler bundles with expiresAt, revokedAt, and tamper checks", async () => {
+    const db = createBotTestDb();
+    const homeDir = makeTempHome();
+    const nowRef = { current: 1_700_000_000_000 };
+    const actorRef: { current: BotsP45Actor | undefined } = {
+      current: { kind: "desktop_owner", id: "local-human" },
+    };
+
+    const pageStore = new PageStore(db, homeDir);
+    const saved = pageStore.saveCompiledPage({
+      ownerId: "local-human",
+      nowMs: nowRef.current,
+      compileInput: {
+        pageId: "page_kpi_1",
+        botId: "bot_alpha",
+        title: "Weekly KPI Report",
+        sourceKind: "html_subset",
+        htmlSource: "<section><p>Revenue up 12%</p><script>alert(1)</script></section>",
+        assets: [],
+      },
+    });
+    expect(saved.bundle.html).not.toContain("<script>");
+
+    const app = createMountedApp({ db, homeDir, actorRef, nowRef });
+
+    const libAll = await app.request("/api/bots/library?category=pages");
+    expect(libAll.status).toBe(200);
+    const libAllJson = (await libAll.json()) as {
+      entries: Array<{ id: string; integrity: string }>;
+      total: number;
+    };
+    expect(libAllJson.total).toBe(1);
+    expect(libAllJson.entries[0]?.id).toBe("page_kpi_1");
+    expect(libAllJson.entries[0]?.integrity).toBe("DRAFT");
+
+    const libScoped = await app.request("/api/bots/bot_beta/library");
+    const libScopedJson = (await libScoped.json()) as { botId: string; total: number };
+    expect(libScopedJson.botId).toBe("bot_beta");
+    expect(libScopedJson.total).toBe(0);
+
+    const ownerBundleRes = await app.request("/api/bots/bot_alpha/pages/page_kpi_1/bundle");
+    expect(ownerBundleRes.status).toBe(200);
+    expect(ownerBundleRes.headers.get("content-security-policy")).toBe(saved.bundle.cspHeader);
+    const ownerBundleJson = (await ownerBundleRes.json()) as {
+      page: { pageId: string };
+      bundle: { compiledSha256: string };
+    };
+    expect(ownerBundleJson.page.pageId).toBe("page_kpi_1");
+    expect(ownerBundleJson.bundle.compiledSha256).toBe(saved.bundle.compiledSha256);
+
+    actorRef.current = { kind: "mobile_owner", id: "mob-1" };
+    const privateMobileRes = await app.request("/api/bots/bot_alpha/pages/page_kpi_1/bundle");
+    expect(privateMobileRes.status).toBe(403);
+
+    actorRef.current = { kind: "desktop_owner", id: "local-human" };
+    const shareRes = pageStore.sharePage({
+      pageId: "page_kpi_1",
+      ownerId: "local-human",
+      visibility: "link",
+      allowedReaders: [],
+      approvalId: "appr_share_1",
+      expiresAt: nowRef.current + 60_000,
+      nowMs: nowRef.current,
+      approvalPort: {
+        consumeShareApproval: () => ({ ok: true }),
+      },
+    });
+    expect(shareRes.ok).toBe(true);
+
+    actorRef.current = { kind: "mobile_readonly", id: "mob-ro" };
+    const sharedReadRes = await app.request("/api/bots/bot_alpha/pages/page_kpi_1/bundle");
+    expect(sharedReadRes.status).toBe(200);
+
+    nowRef.current += 60_001;
+    const expiredMobileRes = await app.request("/api/bots/bot_alpha/pages/page_kpi_1/bundle");
+    expect(expiredMobileRes.status).toBe(410);
+    const expiredBody = (await expiredMobileRes.json()) as { error: { code: string } };
+    expect(expiredBody.error.code).toBe("page_expired");
+
+    actorRef.current = { kind: "desktop_owner", id: "local-human" };
+    const expiredOwnerRes = await app.request("/api/bots/bot_alpha/pages/page_kpi_1/bundle");
+    expect(expiredOwnerRes.status).toBe(410);
+
+    nowRef.current = 1_700_000_010_000;
+    pageStore.revokePageShare({
+      pageId: "page_kpi_1",
+      ownerId: "local-human",
+      nowMs: nowRef.current,
+    });
+    const revokedRes = await app.request("/api/bots/bot_alpha/pages/page_kpi_1/bundle");
+    expect(revokedRes.status).toBe(410);
+    const revokedBody = (await revokedRes.json()) as { error: { code: string } };
+    expect(revokedBody.error.code).toBe("page_revoked");
+
+    const saved2 = pageStore.saveCompiledPage({
+      ownerId: "local-human",
+      nowMs: nowRef.current,
+      compileInput: {
+        pageId: "page_tamper_1",
+        botId: "bot_alpha",
+        title: "Tamper Check",
+        sourceKind: "html_subset",
+        htmlSource: "<p>Original</p>",
+        assets: [],
+      },
+    });
+    writeFileSync(
+      saved2.record.bundlePath,
+      JSON.stringify({ ...saved2.bundle, html: "<p>Evil</p>" }),
+    );
+    const tamperedBundleRes = await app.request("/api/bots/bot_alpha/pages/page_tamper_1/bundle");
+    expect(tamperedBundleRes.status).toBe(409);
+
+    const libTampered = await app.request("/api/bots/bot_alpha/library?integrity=TAMPERED");
+    const libTamperedJson = (await libTampered.json()) as {
+      entries: Array<{ id: string; integrity: string }>;
+    };
+    expect(libTamperedJson.entries.some((e) => e.id === "page_tamper_1")).toBe(true);
+  });
+
+  it("serves WalkthroughSvgGraph and WorktreeCockpitSnapshot validated by contracts", async () => {
+    const db = createBotTestDb();
+    const homeDir = makeTempHome();
+    const wtStore = new WorktreeStore(db);
+    const wt = wtStore.allocateWorktree({
+      worktreeId: "wt_alpha_1",
+      botId: "bot_alpha",
+      runId: "run_1",
+      repoId: "repo_1",
+      slug: "fix-auth-check",
+      canonicalPath: join(homeDir, "worktrees", "fix-auth-check"),
+      mirrorRepoPath: join(homeDir, "mirrors", "repo_1.git"),
+      commitSha: "a".repeat(40),
+      lockReason: "active bot task",
+    });
+    wtStore.transitionWorktreeStatus(wt.worktreeId, ["PREPARING"], "ACTIVE");
+
+    const actorRef: { current: BotsP45Actor | undefined } = {
+      current: { kind: "mobile_readonly", id: "mob-ro" },
+    };
+    const app = createMountedApp({ db, homeDir, actorRef });
+
+    const wtGraphRes = await app.request("/api/bots/bot_alpha/walkthrough");
+    expect(wtGraphRes.status).toBe(200);
+    const wtGraphJson = (await wtGraphRes.json()) as { botId: string; graph: unknown };
+    const parsedGraph = WalkthroughGraphSchema.parse(wtGraphJson.graph);
+    expect(parsedGraph.nodes.length).toBeGreaterThanOrEqual(2);
+    expect(parsedGraph.edges.some((e) => e.relation === "worktree")).toBe(true);
+
+    const cockpitRes = await app.request("/api/bots/bot_alpha/worktrees/wt_alpha_1/cockpit");
+    expect(cockpitRes.status).toBe(200);
+    const cockpitJson = (await cockpitRes.json()) as { snapshot: unknown };
+    const parsedCockpit = WorktreeCockpitSnapshotSchema.parse(cockpitJson.snapshot);
+    expect(parsedCockpit.worktree.worktreeId).toBe("wt_alpha_1");
+    expect(parsedCockpit.afCompletionStatus).toBe("pending");
+    expect(parsedCockpit.afRunId).toBeNull();
+    expect(parsedCockpit.afRunDoneEventSha256).toBeNull();
+
+    wtStore.transitionWorktreeStatus(wt.worktreeId, ["ACTIVE"], "RELEASING");
+    wtStore.retireWorktree(wt.worktreeId, "completed cleanup");
+    const releasedNoReceipt = await app.request("/api/bots/bot_alpha/worktrees/wt_alpha_1/cockpit");
+    expect(releasedNoReceipt.status).toBe(200);
+    const releasedSnap = WorktreeCockpitSnapshotSchema.parse(
+      ((await releasedNoReceipt.json()) as { snapshot: unknown }).snapshot,
+    );
+    expect(releasedSnap.worktree.status).toBe("RELEASED");
+    expect(releasedSnap.afCompletionStatus).toBe("pending");
+
+    const verifiedRunDoneSha = sha256("af-run-done-event");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS af_delegations (
+        delegation_id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        step_id TEXT NOT NULL,
+        repo_id TEXT NOT NULL,
+        task_sha256 TEXT NOT NULL,
+        repeat_failed_task_key TEXT NOT NULL,
+        taint INTEGER NOT NULL,
+        af_run_id TEXT,
+        status TEXT NOT NULL,
+        observed_at INTEGER,
+        run_done_event_sha256 TEXT,
+        tamper_verdict_sha256 TEXT,
+        receipt_json TEXT
+      );
+    `);
+    db.prepare(
+      `INSERT INTO af_delegations (
+        delegation_id, request_id, bot_id, run_id, step_id, repo_id,
+        task_sha256, repeat_failed_task_key, taint, af_run_id, status,
+        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'DONE_VERIFIED', ?, ?, ?, ?)`,
+    ).run(
+      "del_af_1",
+      "req_af_1",
+      "bot_alpha",
+      "run_1",
+      "step_1",
+      "repo_1",
+      sha256("task"),
+      sha256("repeat"),
+      "af_run_001",
+      1_700_000_000_000,
+      verifiedRunDoneSha,
+      sha256("tamper"),
+      JSON.stringify({
+        type: "af_run",
+        afRunId: "af_run_001",
+        runDoneEventSha256: verifiedRunDoneSha,
+      }),
+    );
+
+    const verifiedCockpit = await app.request("/api/bots/bot_alpha/worktrees/wt_alpha_1/cockpit");
+    expect(verifiedCockpit.status).toBe(200);
+    const verifiedSnap = WorktreeCockpitSnapshotSchema.parse(
+      ((await verifiedCockpit.json()) as { snapshot: unknown }).snapshot,
+    );
+    expect(verifiedSnap.afCompletionStatus).toBe("run_done_verified");
+    expect(verifiedSnap.afRunId).toBe("af_run_001");
+    expect(verifiedSnap.afRunDoneEventSha256).toBe(verifiedRunDoneSha);
+
+    const missingBot = await app.request("/api/bots/nonexistent_bot/walkthrough");
+    expect(missingBot.status).toBe(404);
+  });
+
+  it("handles Workflows, Watches, Rooms, and MediaSlotLedger CRUD with estop blocking", async () => {
+    const db = createBotTestDb();
+    const homeDir = makeTempHome();
+    const nowRef = { current: 1_700_000_000_000 };
+    const watchTextRef = { current: JSON.stringify({ items: [{ id: "i1", price: 10 }] }) };
+    const actorRef: { current: BotsP45Actor | undefined } = {
+      current: { kind: "desktop_owner", id: "local-human" },
+    };
+    const app = createMountedApp({ db, homeDir, actorRef, nowRef, watchTextRef });
+
+    const definition: WorkflowDefinition = {
+      workflowId: "wf_daily_check",
+      version: 1,
+      botId: "bot_alpha",
+      steps: [
+        {
+          kind: "check",
+          stepName: "has_input",
+          predicate: { stateKey: "ready", op: "equals", expected: true },
+        },
+      ],
+    };
+    const wfCreate = await app.request("/api/bots/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        definition,
+        initialState: { ready: true },
+        taint: 1,
+        authorityCeiling: 3,
+      }),
+    });
+    expect(wfCreate.status).toBe(201);
+    const wfCreateJson = (await wfCreate.json()) as {
+      workflowRun: { workflowId: string; taint: number; authorityCeiling: number };
+    };
+    expect(wfCreateJson.workflowRun.workflowId).toBe("wf_daily_check");
+    expect(wfCreateJson.workflowRun.taint).toBe(1);
+    expect(wfCreateJson.workflowRun.authorityCeiling).toBe(1);
+
+    const wfList = await app.request("/api/bots/workflows?botId=bot_alpha");
+    expect(wfList.status).toBe(200);
+    const wfListJson = (await wfList.json()) as { workflows: Array<{ workflowId: string }> };
+    expect(wfListJson.workflows).toHaveLength(1);
+
+    const watchBase = await app.request("/api/bots/watches", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        spec: {
+          watchId: "watch_prices",
+          botId: "bot_alpha",
+          routineId: "rt_prices",
+          routineRev: 1,
+          sourceUrl: "https://feeds.example.com/prices.json",
+          jsonPointer: "/items",
+          itemKeyPointer: "/id",
+        },
+      }),
+    });
+    expect(watchBase.status).toBe(201);
+    const watchBaseJson = (await watchBase.json()) as { result: { outcome: string } };
+    expect(watchBaseJson.result.outcome).toBe("baseline_recorded");
+
+    watchTextRef.current = JSON.stringify({
+      items: [
+        { id: "i1", price: 12 },
+        { id: "i2", price: 20 },
+      ],
+    });
+    nowRef.current += 5_000;
+    const watchDelta = await app.request("/api/bots/watches", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        spec: {
+          watchId: "watch_prices",
+          botId: "bot_alpha",
+          routineId: "rt_prices",
+          routineRev: 1,
+          sourceUrl: "https://feeds.example.com/prices.json",
+          jsonPointer: "/items",
+          itemKeyPointer: "/id",
+        },
+      }),
+    });
+    expect(watchDelta.status).toBe(200);
+    const watchDeltaJson = (await watchDelta.json()) as {
+      result: { outcome: string; taint: number; authorityCeiling: number; addedCount: number };
+    };
+    expect(watchDeltaJson.result.outcome).toBe("changed");
+    expect(watchDeltaJson.result.taint).toBe(1);
+    expect(watchDeltaJson.result.authorityCeiling).toBeLessThanOrEqual(1);
+    expect(watchDeltaJson.result.addedCount).toBe(1);
+
+    const watchesList = await app.request("/api/bots/watches?botId=bot_alpha");
+    expect(watchesList.status).toBe(200);
+    const watchesListJson = (await watchesList.json()) as {
+      watches: Array<{ watchId: string; changeSeq: number }>;
+    };
+    expect(watchesListJson.watches[0]?.watchId).toBe("watch_prices");
+    expect(watchesListJson.watches[0]?.changeSeq).toBe(1);
+
+    const disableRes = await app.request("/api/bots/watches", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "set_disabled", watchId: "watch_prices", disabled: true }),
+    });
+    expect(disableRes.status).toBe(200);
+
+    const roomCreate = await app.request("/api/bots/rooms", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        roomId: "room_ops",
+        name: "Ops Standup",
+        mode: "pipeline",
+        memberBotIds: ["bot_alpha", "bot_beta"],
+      }),
+    });
+    expect(roomCreate.status).toBe(201);
+    const roomCreateJson = (await roomCreate.json()) as {
+      room: { roomId: string; memberCount: number; activeChainStatus: string };
+    };
+    expect(roomCreateJson.room.roomId).toBe("room_ops");
+    expect(roomCreateJson.room.memberCount).toBe(2);
+    expect(roomCreateJson.room.activeChainStatus).toBe("idle");
+
+    const roomsList = await app.request("/api/bots/rooms?botId=bot_alpha");
+    expect(roomsList.status).toBe(200);
+    const roomsListJson = (await roomsList.json()) as { rooms: Array<{ roomId: string }> };
+    expect(roomsListJson.rooms).toHaveLength(1);
+
+    const reserveRes = await app.request("/api/bots/media-slots", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        action: "reserve",
+        botId: "bot_alpha",
+        runId: "run_media_1",
+        slotIndex: 0,
+        kind: "image",
+        accountId: "acct_1",
+        targetChannelOrRecipient: "x:@brand",
+        approvedIntentSha256: sha256("intent-1"),
+        artifactSha256: sha256("img-1"),
+        estimatedCostMicros: 500_000,
+        budgetCeilingMicros: 1_000_000,
+      }),
+    });
+    expect(reserveRes.status).toBe(201);
+    const reserveJson = (await reserveRes.json()) as {
+      status: string;
+      record: { effectId: string; state: string };
+      budget: { pendingCostMicros: number };
+    };
+    expect(reserveJson.status).toBe("reserved");
+    expect(reserveJson.budget.pendingCostMicros).toBe(500_000);
+
+    const commitRes = await app.request("/api/bots/media-slots", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        action: "commit",
+        effectId: reserveJson.record.effectId,
+        remoteReceiptId: "rcpt_img_01",
+        confirmedCostMicros: 450_000,
+      }),
+    });
+    expect(commitRes.status).toBe(200);
+    const commitJson = (await commitRes.json()) as {
+      status: string;
+      budget: { confirmedCostMicros: number; pendingCostMicros: number };
+    };
+    expect(commitJson.status).toBe("committed");
+    expect(commitJson.budget.confirmedCostMicros).toBe(450_000);
+    expect(commitJson.budget.pendingCostMicros).toBe(0);
+
+    const slotsList = await app.request("/api/bots/media-slots?botId=bot_alpha");
+    expect(slotsList.status).toBe(200);
+    const slotsListJson = (await slotsList.json()) as {
+      slots: Array<{ effectId: string }>;
+      budget: { totalCostMicros: number };
+    };
+    expect(slotsListJson.slots).toHaveLength(1);
+    expect(slotsListJson.budget.totalCostMicros).toBe(450_000);
+
+    db.prepare(
+      "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', ?)",
+    ).run(nowRef.current);
+    const blockedWf = await app.request("/api/bots/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ definition }),
+    });
+    expect(blockedWf.status).toBe(409);
+    const blockedRoom = await app.request("/api/bots/rooms", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "Blocked",
+        mode: "standup",
+        memberBotIds: ["bot_alpha"],
+      }),
+    });
+    expect(blockedRoom.status).toBe(409);
+  });
+
+  it("creates, lists, and restores EncryptedBackups for desktop_owner only", async () => {
+    const db = createBotTestDb();
+    const homeDir = makeTempHome();
+    mkdirSync(join(homeDir, "bots", "bot_alpha"), { recursive: true });
+    writeFileSync(join(homeDir, "settings.json"), JSON.stringify({ theme: "dark" }), "utf8");
+    writeFileSync(join(homeDir, "bots", "bot_alpha", "SOUL.md"), "# Alpha Bot", "utf8");
+
+    const actorRef: { current: BotsP45Actor | undefined } = {
+      current: { kind: "desktop_owner", id: "local-human" },
+    };
+    const app = createMountedApp({ db, homeDir, actorRef });
+
+    const shortPassRes = await app.request("/api/bots/backups", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ passphrase: "short" }),
+    });
+    expect(shortPassRes.status).toBe(400);
+
+    const passphrase = "correct-horse-battery-staple-2026";
+    const createRes = await app.request("/api/bots/backups", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        passphrase,
+        fileName: "test-snapshot.afbk",
+        includeVault: false,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const createJson = (await createRes.json()) as {
+      fileName: string;
+      fileCount: number;
+      header: { vaultIncluded: boolean };
+    };
+    expect(createJson.fileName).toBe("test-snapshot.afbk");
+    expect(createJson.fileCount).toBe(2);
+    expect(createJson.header.vaultIncluded).toBe(false);
+    expect(JSON.stringify(createJson)).not.toContain(passphrase);
+
+    const listRes = await app.request("/api/bots/backups");
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      backups: Array<{ fileName: string; header: { bundleId: string } }>;
+    };
+    expect(listJson.backups).toHaveLength(1);
+    expect(listJson.backups[0]?.fileName).toBe("test-snapshot.afbk");
+
+    const wrongPassDir = makeTempHome();
+    const wrongPassRes = await app.request("/api/bots/backups/restore", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        fileName: "test-snapshot.afbk",
+        targetDir: wrongPassDir,
+        passphrase: "wrong-passphrase-that-is-long-enough",
+      }),
+    });
+    expect(wrongPassRes.status).toBe(403);
+
+    const restoreDir = makeTempHome();
+    const restoreRes = await app.request("/api/bots/backups/restore", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        fileName: "test-snapshot.afbk",
+        targetDir: restoreDir,
+        passphrase,
+      }),
+    });
+    expect(restoreRes.status).toBe(200);
+    const restoreJson = (await restoreRes.json()) as { restoredFileCount: number };
+    expect(restoreJson.restoredFileCount).toBe(2);
+
+    const nonEmptyRestoreRes = await app.request("/api/bots/backups/restore", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        fileName: "test-snapshot.afbk",
+        targetDir: restoreDir,
+        passphrase,
+      }),
+    });
+    expect(nonEmptyRestoreRes.status).toBe(409);
+  });
+
+  it("streams live computer frames via GET /api/bots/:botId/computer/stream", async () => {
+    const db = createBotTestDb();
+    const homeDir = makeTempHome();
+    const computerStream = createBotComputerStreamHub({ clock: () => 1_700_000_000_000 });
+    const actorRef: { current: BotsP45Actor | undefined } = {
+      current: { kind: "desktop_owner", id: "local-human" },
+    };
+    const app = createMountedApp({ db, homeDir, actorRef, computerStream });
+
+    computerStream.publishFrame("bot_alpha", {
+      mimeType: "image/jpeg",
+      dataBase64: Buffer.from("snapshot-1").toString("base64"),
+      width: 640,
+      height: 360,
+      dpr: 2,
+      url: "https://example.com/live",
+      title: "Live Computer View",
+    });
+
+    const sseRes = await app.request("/api/bots/bot_alpha/computer/stream?once=1");
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    const text = await sseRes.text();
+    expect(text).toContain("event: status");
+    expect(text).toContain("event: frame");
+    expect(text).toContain("Live Computer View");
+  });
+
+  it("emits bot.workflow_updated, bot.page_updated, and bot.updated on P4.5 mutations while enforcing desktop_owner on page mutations", async () => {
+    const db = createBotTestDb();
+    const homeDir = makeTempHome();
+    const nowRef = { current: 1_700_000_000_000 };
+    const watchTextRef = { current: JSON.stringify({ items: [{ id: "i1", price: 10 }] }) };
+    const actorRef: { current: BotsP45Actor | undefined } = {
+      current: { kind: "mobile_owner", id: "mob-owner-1" },
+    };
+    const emitted: BotRealtimeEventType[] = [];
+    const broadcaster = createBotRealtimeBroadcaster({
+      hub: {
+        broadcastBotEvent: (event) => {
+          emitted.push(BotRealtimeEvent.parse(event));
+        },
+      },
+      now: () => new Date(nowRef.current).toISOString(),
+    });
+    const app = createMountedApp({ db, homeDir, actorRef, nowRef, watchTextRef, broadcaster });
+
+    const deniedPageRes = await app.request("/api/bots/bot_alpha/pages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        pageId: "page_live_1",
+        title: "Denied Page",
+        sourceKind: "html_subset",
+        htmlSource: "<p>Blocked</p>",
+        assets: [],
+      }),
+    });
+    expect(deniedPageRes.status).toBe(403);
+    expect(emitted).toHaveLength(0);
+
+    actorRef.current = { kind: "desktop_owner", id: "local-human" };
+
+    const wfRes = await app.request("/api/bots/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        definition: {
+          workflowId: "wf_live_1",
+          version: 1,
+          botId: "bot_alpha",
+          steps: [
+            {
+              kind: "check",
+              stepName: "ready",
+              predicate: { stateKey: "ok", op: "equals", expected: true },
+            },
+          ],
+        },
+        initialState: { ok: true },
+      }),
+    });
+    expect(wfRes.status).toBe(201);
+
+    const createPageRes = await app.request("/api/bots/bot_alpha/pages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        pageId: "page_live_1",
+        title: "Live KPI Page",
+        sourceKind: "html_subset",
+        htmlSource: "<section><p>OK</p></section>",
+        assets: [],
+      }),
+    });
+    expect(createPageRes.status).toBe(201);
+
+    const updatePageRes = await app.request("/api/bots/bot_alpha/pages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        pageId: "page_live_1",
+        title: "Live KPI Page v2",
+        sourceKind: "html_subset",
+        htmlSource: "<section><p>Updated</p></section>",
+        assets: [],
+      }),
+    });
+    expect(updatePageRes.status).toBe(200);
+
+    const revokePageRes = await app.request("/api/bots/bot_alpha/pages/page_live_1/revoke", {
+      method: "POST",
+    });
+    expect(revokePageRes.status).toBe(200);
+
+    const watchEvalRes = await app.request("/api/bots/watches", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        spec: {
+          watchId: "watch_live_1",
+          botId: "bot_alpha",
+          routineId: "rt_live_1",
+          routineRev: 1,
+          sourceUrl: "https://feeds.example.com/live.json",
+          jsonPointer: "/items",
+          itemKeyPointer: "/id",
+        },
+      }),
+    });
+    expect(watchEvalRes.status).toBe(201);
+
+    const watchDisableRes = await app.request("/api/bots/watches", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "set_disabled", watchId: "watch_live_1", disabled: true }),
+    });
+    expect(watchDisableRes.status).toBe(200);
+
+    const roomRes = await app.request("/api/bots/rooms", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        roomId: "room_live_1",
+        name: "Live Ops Room",
+        mode: "pipeline",
+        memberBotIds: ["bot_alpha", "bot_beta"],
+      }),
+    });
+    expect(roomRes.status).toBe(201);
+
+    expect(emitted.map((e) => e.type)).toEqual([
+      "bot.workflow_updated",
+      "bot.page_updated",
+      "bot.page_updated",
+      "bot.page_updated",
+      "bot.updated",
+      "bot.updated",
+      "bot.updated",
+      "bot.updated",
+    ]);
+
+    const pageEvents = emitted.filter(
+      (e): e is Extract<BotRealtimeEventType, { type: "bot.page_updated" }> =>
+        e.type === "bot.page_updated",
+    );
+    expect(pageEvents.map((e) => e.payload.action)).toEqual(["created", "updated", "revoked"]);
+    expect(pageEvents[0]?.payload.pageId).toBe("page_live_1");
+    expect(pageEvents[2]?.payload.visibility).toBe("private");
+  });
+});

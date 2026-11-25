@@ -1,5 +1,13 @@
 import type { PackInstallPreview } from "@codeden/contracts/bots";
 import { useState } from "react";
+import {
+  AF_BTN_ACTION,
+  AF_BTN_SECONDARY,
+  StatusGlyph,
+  TONE_VARS,
+  ToneBadge,
+  toneSurfaceStyle,
+} from "../bot-design-tokens";
 
 export interface BotPackInstallerModalProps {
   preview: PackInstallPreview;
@@ -33,75 +41,127 @@ export function BotPackInstallerModal({
   const keyedBlockers = buildKeyedMessages("blocker", preview.blockers);
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Install ${preview.packName}`}
-      data-testid="bot-pack-installer-modal"
-    >
-      <h2>Install Pack: {preview.packName}</h2>
-      <dl>
-        <dt>Format</dt>
-        <dd>{preview.sourceFormat}</dd>
-        <dt>Bundle SHA-256</dt>
-        <dd data-testid="pack-bundle-sha">{preview.bundleSha256}</dd>
-        <dt>Preview SHA-256</dt>
-        <dd data-testid="pack-preview-sha">{preview.previewSha256}</dd>
-        <dt>Autonomy Level</dt>
-        <dd>L{preview.targetAutonomyLevel}</dd>
-        <dt>Routines</dt>
-        <dd>{preview.routinesPaused ? "Paused" : "Active"}</dd>
-        <dt>Scripts</dt>
-        <dd>{preview.scriptsInert ? "Inert" : "Executable"}</dd>
-        <dt>Enabled Capabilities</dt>
-        <dd>{preview.enabledCapabilities.length}</dd>
-        <dt>Skills Count</dt>
-        <dd>{preview.skillsCount}</dd>
-      </dl>
-
-      {preview.lossReport.droppedMultiAgentTopology ? (
-        <div role="alert" data-testid="loss-report-topology">
-          Multi-agent room topology cannot be auto-activated and will be split for manual review.
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Install ${preview.packName}`}
+        data-testid="bot-pack-installer-modal"
+        className="flex max-h-[85vh] w-full max-w-xl flex-col gap-3.5 overflow-y-auto rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)]"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-[15.5px] font-semibold tracking-tight">
+            Install Pack: {preview.packName}
+          </h2>
+          <ToneBadge tone="needs" glyph="shield">
+            Safe Import · L{preview.targetAutonomyLevel}
+          </ToneBadge>
         </div>
-      ) : null}
 
-      {keyedWarnings.length > 0 ? (
-        <ul data-testid="loss-report-warnings">
-          {keyedWarnings.map((item) => (
-            <li key={item.key}>{item.text}</li>
-          ))}
-        </ul>
-      ) : null}
-
-      {hasBlockers ? (
-        <ul role="alert" data-testid="install-blockers">
-          {keyedBlockers.map((item) => (
-            <li key={item.key}>{item.text}</li>
-          ))}
-        </ul>
-      ) : null}
-
-      <label>
-        <input
-          type="checkbox"
-          checked={ownerConfirmed}
-          disabled={hasBlockers}
-          onChange={(e) => setConfirmedPreviewKey(e.target.checked ? previewKey : null)}
-        />
-        Install at L0 with paused routines and inert scripts
-      </label>
-
-      <div>
-        <button type="button" onClick={onCancel}>
-          Cancel
-        </button>
-        <button
-          type="button"
-          disabled={!canConfirm}
-          onClick={() => onConfirmInstall(preview.intentId)}
+        <div
+          className="rounded-[12px] bg-[var(--s2,var(--secondary))] p-3"
+          style={{
+            boxShadow:
+              "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, var(--fg, var(--foreground)) 20%, transparent)",
+          }}
         >
-          Confirm L0 Install
-        </button>
+          <p className="mb-2 flex items-center gap-1.5 text-[10px] font-bold tracking-[0.1em] text-foreground/80 uppercase">
+            <StatusGlyph kind="shield" className="size-3.5" />
+            <span>AgentFlow 검증 매니페스트</span>
+          </p>
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
+            <dt className="font-semibold text-muted-foreground">Format</dt>
+            <dd className="font-mono text-foreground">{preview.sourceFormat}</dd>
+            <dt className="font-semibold text-muted-foreground">Bundle SHA-256</dt>
+            <dd data-testid="pack-bundle-sha" className="truncate font-mono text-foreground">
+              {preview.bundleSha256}
+            </dd>
+            <dt className="font-semibold text-muted-foreground">Preview SHA-256</dt>
+            <dd data-testid="pack-preview-sha" className="truncate font-mono text-foreground">
+              {preview.previewSha256}
+            </dd>
+            <dt className="font-semibold text-muted-foreground">Autonomy Level</dt>
+            <dd className="font-mono font-semibold text-foreground">
+              L{preview.targetAutonomyLevel}
+            </dd>
+            <dt className="font-semibold text-muted-foreground">Routines</dt>
+            <dd className="font-mono text-foreground">
+              {preview.routinesPaused ? "Paused" : "Active"}
+            </dd>
+            <dt className="font-semibold text-muted-foreground">Scripts</dt>
+            <dd className="font-mono text-foreground">
+              {preview.scriptsInert ? "Inert" : "Executable"}
+            </dd>
+            <dt className="font-semibold text-muted-foreground">Enabled Capabilities</dt>
+            <dd className="font-mono text-foreground">{preview.enabledCapabilities.length}</dd>
+            <dt className="font-semibold text-muted-foreground">Skills Count</dt>
+            <dd className="font-mono text-foreground">{preview.skillsCount}</dd>
+          </dl>
+        </div>
+
+        {preview.lossReport.droppedMultiAgentTopology ? (
+          <div
+            role="alert"
+            data-testid="loss-report-topology"
+            style={toneSurfaceStyle("needs")}
+            className="rounded-[12px] px-3 py-2 text-xs font-medium"
+          >
+            <span style={{ color: TONE_VARS.needs }}>
+              Multi-agent room topology cannot be auto-activated and will be split for manual
+              review.
+            </span>
+          </div>
+        ) : null}
+
+        {keyedWarnings.length > 0 ? (
+          <ul
+            data-testid="loss-report-warnings"
+            className="flex flex-col gap-1 rounded-[12px] border border-dashed border-foreground/20 bg-foreground/[0.04] px-3 py-2 font-mono text-[11px] text-muted-foreground"
+          >
+            {keyedWarnings.map((item) => (
+              <li key={item.key}>{item.text}</li>
+            ))}
+          </ul>
+        ) : null}
+
+        {hasBlockers ? (
+          <ul
+            role="alert"
+            data-testid="install-blockers"
+            style={toneSurfaceStyle("failed")}
+            className="flex flex-col gap-1 rounded-[12px] px-3 py-2 font-mono text-[11px]"
+          >
+            {keyedBlockers.map((item) => (
+              <li key={item.key} style={{ color: TONE_VARS.failed }}>
+                {item.text}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+
+        <label className="flex cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs">
+          <input
+            type="checkbox"
+            checked={ownerConfirmed}
+            disabled={hasBlockers}
+            onChange={(e) => setConfirmedPreviewKey(e.target.checked ? previewKey : null)}
+          />
+          <span>Install at L0 with paused routines and inert scripts</span>
+        </label>
+
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button type="button" onClick={onCancel} className={AF_BTN_SECONDARY}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={!canConfirm}
+            onClick={() => onConfirmInstall(preview.intentId)}
+            className={AF_BTN_ACTION}
+          >
+            Confirm L0 Install
+          </button>
+        </div>
       </div>
     </div>
   );

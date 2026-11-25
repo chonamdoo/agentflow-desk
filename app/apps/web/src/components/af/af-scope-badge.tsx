@@ -63,29 +63,37 @@ export function AfScopeHeaderBadge({ info }: { info: AfScopeHeaderInfo }) {
     <div
       data-testid="af-scope-header-badge"
       title={bestEffort ? BEST_EFFORT_NOTICE : undefined}
-      className={cn(
-        "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-3xs font-medium",
-        bestEffort
-          ? "border-amber-500/40 bg-amber-500/10 text-amber-500"
-          : "border-border bg-secondary text-secondary-foreground",
-      )}
+      className="inline-flex flex-wrap items-center gap-1.5 font-mono text-3xs font-medium"
     >
-      <Icon className="size-3 shrink-0" />
-      <span data-testid="af-header-grade" data-grade={info.grade ?? ""}>
+      <span
+        data-testid="af-header-grade"
+        data-grade={info.grade ?? ""}
+        className={cn(
+          "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]",
+          bestEffort
+            ? "border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] text-[var(--needs,var(--status-waiting))]"
+            : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-[var(--fg2,var(--secondary-foreground))]",
+        )}
+      >
+        <Icon className="size-3 shrink-0" />
         scope.grade: {info.grade ?? "미확인"}
       </span>
-      <span aria-hidden className="opacity-40">
-        ·
-      </span>
-      <span data-testid="af-header-containment" data-containment={info.containment ?? ""}>
+      <span
+        data-testid="af-header-containment"
+        data-containment={info.containment ?? ""}
+        className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 text-[var(--fg3,var(--secondary-foreground))]"
+      >
         containment: {info.containment ?? "미확인"}
-      </span>
-      <span aria-hidden className="opacity-40">
-        ·
       </span>
       <span
         data-testid="af-header-recovery-timer"
         data-recovery-timer={info.timer === null ? "" : String(info.timer)}
+        className={cn(
+          "inline-flex items-center rounded-full border px-2 py-0.5",
+          info.timer === true
+            ? "border-[color-mix(in_oklch,var(--done,var(--status-done))_34%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] text-[var(--done,var(--status-done))]"
+            : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-[var(--fg3,var(--secondary-foreground))]",
+        )}
       >
         recovery.timer: {timerText}
       </span>

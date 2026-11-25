@@ -273,7 +273,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
           )}
           {chatColumn && chatOpen && !scene && (
             <aside
-              className="flex w-[340px] shrink-0 flex-col border-l border-border bg-surface/40 2xl:w-[400px]"
+              className="flex w-[340px] shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--surface))]/80 2xl:w-[400px]"
               aria-label="Project manager chat"
             >
               <QuickChat projectId={projectId} onCollapse={() => setChatOpen(false)} />
@@ -285,11 +285,11 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
               onClick={() =>
                 scene ? setSceneOverlay(true) : chatColumn ? setChatOpen(true) : setChatSheet(true)
               }
-              className="flex w-10 shrink-0 flex-col items-center gap-2 border-l border-border py-3 text-2xs text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+              className="flex w-10 shrink-0 flex-col items-center gap-2 border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/50 py-3 text-2xs text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--muted))]/70 hover:text-[var(--fg,var(--foreground))]"
               aria-label="Show the PM chat"
               data-testid="factory-view-chat-show"
             >
-              <Bot className="size-4 text-primary" aria-hidden />
+              <Bot className="size-4 text-[var(--sealed,oklch(0.720_0.170_278))]" aria-hidden />
               <span className="[writing-mode:vertical-rl]">PM chat</span>
             </button>
           )}

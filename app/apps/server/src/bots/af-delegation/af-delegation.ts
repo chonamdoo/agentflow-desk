@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { AF_DELEGATION_REQUEST_ID_NAMESPACE } from "@codeden/contracts/bots";
+import {
+  AF_DELEGATION_REQUEST_ID_NAMESPACE,
+  computeAfRunCompositeSha256 as computeCanonicalAfRunCompositeSha256,
+} from "@codeden/contracts/bots";
 import { type PersistedEstopPort, readPersistedEstopFailClosed } from "../box/harness-gate";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 
 export { AF_DELEGATION_REQUEST_ID_NAMESPACE };
 
@@ -203,7 +207,7 @@ export class SqliteAfDelegationStore implements AfDelegationStorePort {
   private readonly ownsDb: boolean;
   private closed = false;
 
-  constructor(dbOrPath: DatabaseSync | string) {
+  constructor(dbOrPath: DatabaseSync | string, opts: { readonly skipSchemaInit?: boolean } = {}) {
     if (typeof dbOrPath === "string") {
       this.db = new DatabaseSync(dbOrPath);
       this.ownsDb = true;
@@ -211,37 +215,44 @@ export class SqliteAfDelegationStore implements AfDelegationStorePort {
       this.db = dbOrPath;
       this.ownsDb = false;
     }
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS af_delegations (
-        delegation_id TEXT PRIMARY KEY,
-        request_id TEXT NOT NULL UNIQUE,
-        bot_id TEXT NOT NULL,
-        run_id TEXT NOT NULL,
-        step_id TEXT NOT NULL,
-        repo_id TEXT NOT NULL,
-        task_sha256 TEXT NOT NULL,
-        repeat_failed_task_key TEXT NOT NULL,
-        taint INTEGER NOT NULL CHECK (taint IN (0, 1)),
-        af_run_id TEXT,
-        status TEXT NOT NULL,
-        observed_at INTEGER,
-        run_done_event_sha256 TEXT,
-        tamper_verdict_sha256 TEXT,
-        receipt_json TEXT,
-        UNIQUE(run_id, step_id)
-      );
-      CREATE TABLE IF NOT EXISTS af_delegation_failed_tasks (
-        repeat_key TEXT PRIMARY KEY
-      );
-      CREATE TABLE IF NOT EXISTS af_delegation_approvals (
-        approval_id TEXT PRIMARY KEY,
-        bot_id TEXT NOT NULL,
-        repo_id TEXT NOT NULL,
-        task_sha256 TEXT NOT NULL,
-        expires_at INTEGER,
-        consumed_at INTEGER
-      );
-    `);
+    bootstrapBotSchemaIfMissing(
+      this.db,
+      ["af_delegations", "af_delegation_failed_tasks", "af_delegation_approvals"],
+      (database) => {
+        database.exec(`
+          CREATE TABLE IF NOT EXISTS af_delegations (
+            delegation_id TEXT PRIMARY KEY,
+            request_id TEXT NOT NULL UNIQUE,
+            bot_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            step_id TEXT NOT NULL,
+            repo_id TEXT NOT NULL,
+            task_sha256 TEXT NOT NULL,
+            repeat_failed_task_key TEXT NOT NULL,
+            taint INTEGER NOT NULL CHECK (taint IN (0, 1)),
+            af_run_id TEXT,
+            status TEXT NOT NULL,
+            observed_at INTEGER,
+            run_done_event_sha256 TEXT,
+            tamper_verdict_sha256 TEXT,
+            receipt_json TEXT,
+            UNIQUE(run_id, step_id)
+          );
+          CREATE TABLE IF NOT EXISTS af_delegation_failed_tasks (
+            repeat_key TEXT PRIMARY KEY
+          );
+          CREATE TABLE IF NOT EXISTS af_delegation_approvals (
+            approval_id TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL,
+            repo_id TEXT NOT NULL,
+            task_sha256 TEXT NOT NULL,
+            expires_at INTEGER,
+            consumed_at INTEGER
+          );
+        `);
+      },
+      { skipSchemaInit: opts.skipSchemaInit },
+    );
   }
 
   saveRecord(record: AfDelegationRecord): void {
@@ -470,12 +481,12 @@ export function computeAfRunCompositeSha256(parts: {
   readonly runDoneEventSha256: string;
   readonly scopeExecOutputSha256: string;
 }): string {
-  return sha256JsonArray([
-    parts.afRunId,
-    parts.headCommitSha.toLowerCase(),
-    parts.runDoneEventSha256.toLowerCase(),
-    parts.scopeExecOutputSha256.toLowerCase(),
-  ]);
+  return computeCanonicalAfRunCompositeSha256({
+    afRunId: parts.afRunId,
+    headCommitSha: parts.headCommitSha.toLowerCase(),
+    runDoneEventSha256: parts.runDoneEventSha256.toLowerCase(),
+    scopeExecOutputSha256: parts.scopeExecOutputSha256.toLowerCase(),
+  });
 }
 
 export function computeAfRunArtifactSha256(parts: {

@@ -1,6 +1,16 @@
-import { type InboxItem, InboxSettlement } from "@codeden/contracts";
+import { type InboxItem, type InboxItemKind, InboxSettlement } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowUpRight,
+  CheckCircle2,
+  Circle,
+  CircleDot,
+  GitPullRequest,
+  MinusCircle,
+  ShieldAlert,
+} from "lucide-react";
+import type { ReactNode } from "react";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
@@ -80,25 +90,118 @@ export const FOCUSED_ENTRY =
  * One inbox item: context line, title, body, links, and the in-place answer (§11.1). `focused`
  * highlights the item a toast's Open went to.
  */
+const KIND_TONE: Record<InboxItemKind, { tone: string; icon: ReactNode; label: string }> = {
+  pr_review: {
+    tone: "var(--done, var(--status-done))",
+    icon: <CheckCircle2 className="size-3 shrink-0" />,
+    label: "pr_review",
+  },
+  approval: {
+    tone: "var(--needs, var(--status-waiting))",
+    icon: <AlertCircle className="size-3 shrink-0" />,
+    label: "approval",
+  },
+  spec_approval: {
+    tone: "var(--needs, var(--status-waiting))",
+    icon: <AlertCircle className="size-3 shrink-0" />,
+    label: "spec_approval",
+  },
+  question: {
+    tone: "var(--needs, var(--status-waiting))",
+    icon: <AlertCircle className="size-3 shrink-0" />,
+    label: "question",
+  },
+  triage: {
+    tone: "var(--needs, var(--status-waiting))",
+    icon: <AlertCircle className="size-3 shrink-0" />,
+    label: "triage",
+  },
+  run_failed: {
+    tone: "var(--failed, var(--status-failed))",
+    icon: <MinusCircle className="size-3 shrink-0" />,
+    label: "run_failed",
+  },
+  attach_failed: {
+    tone: "var(--failed, var(--status-failed))",
+    icon: <MinusCircle className="size-3 shrink-0" />,
+    label: "attach_failed",
+  },
+  conflict: {
+    tone: "var(--refusal, var(--muted-foreground))",
+    icon: <ShieldAlert className="size-3 shrink-0" />,
+    label: "conflict",
+  },
+  setup_change: {
+    tone: "var(--refusal, var(--muted-foreground))",
+    icon: <ShieldAlert className="size-3 shrink-0" />,
+    label: "setup_change",
+  },
+  cleanup_failed: {
+    tone: "var(--refusal, var(--muted-foreground))",
+    icon: <ShieldAlert className="size-3 shrink-0" />,
+    label: "cleanup_failed",
+  },
+  spot_check: {
+    tone: "var(--done, var(--status-done))",
+    icon: <CheckCircle2 className="size-3 shrink-0" />,
+    label: "spot_check",
+  },
+  automation_result: {
+    tone: "var(--idle, var(--status-idle))",
+    icon: <Circle className="size-2.5 shrink-0 fill-current" />,
+    label: "automation_result",
+  },
+  message: {
+    tone: "var(--idle, var(--status-idle))",
+    icon: <Circle className="size-2.5 shrink-0 fill-current" />,
+    label: "message",
+  },
+};
+
 export function InboxEntry({ item, focused = false }: { item: InboxItem; focused?: boolean }) {
   const project = useProject(item.projectId);
   const resolved = item.status !== "open";
   const isAfItem = isAfInboxItem(item);
   const mirrors = item.kind === "approval" || item.kind === "question";
+  const kindMeta = KIND_TONE[item.kind];
   return (
     <article
       id={inboxEntryId(item.id)}
       className={cn(resolved ? "opacity-60" : "animate-rise", focused && FOCUSED_ENTRY)}
       data-kind={item.kind}
+      data-source={isAfItem ? "af" : "agent"}
       data-focused={focused || undefined}
     >
-      <div className="mb-1.5 flex items-center gap-2 text-2xs text-muted-foreground">
+      <div className="mb-1.5 flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
         {project && <ProjectTile project={project} />}
-        <span>{project?.name ?? "Global"}</span>
+        <span className="font-medium text-foreground/80">{project?.name ?? "Global"}</span>
         <span className="text-muted-foreground/40">·</span>
-        <span>{ago(item.createdAt)}</span>
+        <span className="tabular-nums">{ago(item.createdAt)}</span>
+        <span
+          className="inline-flex items-center gap-1 rounded-full px-2 py-px font-mono text-3xs font-semibold"
+          style={{
+            color: kindMeta.tone,
+            background: `color-mix(in oklch, ${kindMeta.tone} 14%, transparent)`,
+            boxShadow: `inset 0 0 0 1px color-mix(in oklch, ${kindMeta.tone} 28%, transparent)`,
+          }}
+        >
+          {kindMeta.icon}
+          <span>{kindMeta.label}</span>
+        </span>
+        <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2 py-px font-mono text-3xs text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+          {isAfItem ? "af · computed" : "notice"}
+        </span>
         {item.priority === "high" && (
-          <span className="rounded-full bg-status-failed/12 px-1.5 text-3xs font-medium text-status-failed">
+          <span
+            className="rounded-full px-1.5 py-px font-mono text-3xs font-semibold"
+            style={{
+              color: "var(--failed, var(--status-failed))",
+              background:
+                "color-mix(in oklch, var(--failed, var(--status-failed)) 14%, transparent)",
+              boxShadow:
+                "inset 0 0 0 1px color-mix(in oklch, var(--failed, var(--status-failed)) 30%, transparent)",
+            }}
+          >
             high
           </span>
         )}
@@ -107,7 +210,7 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
             <button
               type="button"
               onClick={() => item.issue && platform.openExternal(item.issue.url)}
-              className="flex items-center gap-1 hover:text-foreground"
+              className="flex items-center gap-1 font-mono hover:text-foreground"
             >
               <CircleDot className="size-3 text-status-done" />#{item.issue.number}
             </button>
@@ -116,7 +219,7 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
             <button
               type="button"
               onClick={() => item.pr && platform.openExternal(item.pr.url)}
-              className="flex items-center gap-1 hover:text-foreground"
+              className="flex items-center gap-1 font-mono hover:text-foreground"
             >
               <GitPullRequest className="size-3 text-status-done" />#{item.pr.number}
             </button>
@@ -141,28 +244,35 @@ export function InboxEntry({ item, focused = false }: { item: InboxItem; focused
       ) : factoryInboxKind(item) ? (
         <FactoryInboxCard item={item} />
       ) : (
-        <div className="rounded-xl border border-border bg-card px-4 py-3">
-          <h3 className="text-[14px] font-medium">{item.title}</h3>
+        <div className="rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 py-3.5 shadow-[var(--lift-1,0_1px_2px_oklch(0_0_0/22%)),inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+          <h3 className="text-[14px] font-semibold tracking-tight text-foreground">{item.title}</h3>
           {item.body &&
-            // Changed setup commands come as a code block to read before allowing them; other
-            // bodies keep their line breaks (a changed automation's diff, a PM's change list).
             (item.kind === "setup_change" ? (
-              <div className="mt-2 text-[13px]">
+              <div className="mt-2.5 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 text-[13px]">
                 <Markdown>{item.body}</Markdown>
               </div>
+            ) : item.kind === "message" ? (
+              <div className="mt-2.5 rounded-[var(--r-lg,12px)] border border-dashed border-foreground/20 bg-foreground/[0.03] px-3 py-2.5">
+                <span className="mb-1.5 block font-sans text-3xs font-bold tracking-[0.1em] text-muted-foreground/80 uppercase">
+                  Agent report · unverified
+                </span>
+                <p className="whitespace-pre-wrap break-words font-mono text-2xs leading-relaxed text-muted-foreground">
+                  {item.body}
+                </p>
+              </div>
             ) : (
-              <p className="mt-1 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-muted-foreground">
+              <p className="mt-1.5 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-muted-foreground">
                 {item.body}
               </p>
             ))}
           {item.kind === "pr_review" && !resolved && <PrReviewStatus item={item} />}
           {!resolved && !mirrors && !isAfItem && (
-            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <div className="mt-3 flex flex-wrap items-center gap-2">
               <InboxActions item={item} />
             </div>
           )}
           {resolved && (
-            <p className="mt-2 text-2xs text-status-done">
+            <p className="mt-2.5 text-2xs font-medium text-[var(--done,var(--status-done))]">
               Resolved {item.resolvedAt ? ago(item.resolvedAt) : ""}
               {settledNote(item) && ` · ${settledNote(item)}`}
             </p>

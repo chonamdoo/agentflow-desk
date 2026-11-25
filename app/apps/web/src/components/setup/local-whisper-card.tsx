@@ -23,8 +23,8 @@ export function LocalWhisperCard({ recommended }: { recommended: boolean }) {
   const model = local.data?.models.find((m) => m.id === dictation.local.model);
   const supported = local.data?.supported ?? true;
   return (
-    <div className="px-4 py-3.5" data-testid="local-whisper-card">
-      <div className="flex items-center gap-3">
+    <div className="px-5 py-3.5" data-testid="local-whisper-card">
+      <div className="flex items-center gap-3.5">
         <Cpu className="size-4 text-muted-foreground" />
         <div className="flex-1">
           <div className="text-[13.5px] font-medium">Use local Whisper for dictation</div>

@@ -95,7 +95,7 @@ export function StartComposer({
     >
       <Button
         size="icon-sm"
-        className="rounded-full transition-transform hover:scale-105"
+        className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
         onClick={submit}
         disabled={!canSend || send.isPending}
         aria-label="Send"
@@ -126,15 +126,17 @@ export function RoleChat({
   if (session) return <ThreadView sessionId={session.id} empty={empty(session.id)} />;
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="role-chat-start">
-      <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-border px-4">
+      <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-4">
         <MobileNavButton />
         <RoleBadge role={role} />
-        <h1 className="truncate text-[14px] font-medium">
+        <h1 className="truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
           {role === "orchestrator"
             ? "Orchestrator"
             : `${project?.name ?? "Project"} · Project manager`}
         </h1>
-        <span className="text-2xs text-muted-foreground">Not started</span>
+        <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
+          Not started
+        </span>
         <ReadOnlyBadge className="ml-auto" />
       </header>
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">

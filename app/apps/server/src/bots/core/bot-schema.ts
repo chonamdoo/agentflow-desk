@@ -1,4 +1,17 @@
 import type { DatabaseSync } from "node:sqlite";
+import { bootstrapBotSchemaIfMissing } from "./ddl-bootstrap";
+
+const BOT_CORE_TABLES = [
+  "provider_bindings",
+  "bots",
+  "bot_capabilities",
+  "bot_connections",
+  "bot_skills",
+  "bot_guards",
+  "bot_guard_ledger",
+  "bot_approvals",
+  "desk_flags",
+] as const;
 
 const HTTP_SCHEME_SQL = `'http:' || char(47) || char(47) || '%'`;
 const HTTPS_SCHEME_SQL = `'https:' || char(47) || char(47) || '%'`;
@@ -126,10 +139,12 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
 export function initBotCoreSchema(db: DatabaseSync, nowMs = Date.now()): void {
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
-  for (const stmt of BOT_CORE_SCHEMA_STATEMENTS) {
-    db.exec(stmt);
-  }
-  db.prepare(
-    "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES ('estop', '0', ?)",
-  ).run(nowMs);
+  bootstrapBotSchemaIfMissing(db, BOT_CORE_TABLES, (database) => {
+    for (const stmt of BOT_CORE_SCHEMA_STATEMENTS) {
+      database.exec(stmt);
+    }
+    database
+      .prepare("INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES ('estop', '0', ?)")
+      .run(nowMs);
+  });
 }

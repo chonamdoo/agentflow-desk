@@ -23,6 +23,8 @@ export interface FeatureDisabledBody {
   readonly feature: AfdeskFeature;
 }
 
+export const AFDESK_TAILSCALE_MOBILE_ENV = "AFDESK_TAILSCALE_MOBILE";
+
 export const DEFAULT_AFDESK_FLAGS: Readonly<AfdeskFlags> = Object.freeze({
   factory: false,
   automations: false,
@@ -37,16 +39,47 @@ export const DEFAULT_AFDESK_ROLE_FLAGS: Readonly<AfdeskRoleFlags> = Object.freez
   orchestrator: true,
 });
 
-export function resolveAfdeskFlags(overrides?: AfdeskFlagOverrides): Readonly<AfdeskFlags> {
-  if (!overrides) return DEFAULT_AFDESK_FLAGS;
+function parseEnvBooleanFlag(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true") return true;
+  if (normalized === "0" || normalized === "false") return false;
+  return undefined;
+}
+
+export function readAfdeskEnvFlags(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): AfdeskFlagOverrides {
+  const tailscaleMobile = parseEnvBooleanFlag(env[AFDESK_TAILSCALE_MOBILE_ENV]);
+  return tailscaleMobile === undefined ? {} : { tailscaleMobile };
+}
+
+export function resolveCliTailscaleMobile(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean | undefined {
+  if (argv.includes("--tailscale-mobile")) return true;
+  if (argv.includes("--no-tailscale-mobile")) return false;
+  return readAfdeskEnvFlags(env).tailscaleMobile;
+}
+
+export function resolveAfdeskFlags(
+  overrides?: AfdeskFlagOverrides,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Readonly<AfdeskFlags> {
+  const envFlags = readAfdeskEnvFlags(env);
+  if (!overrides && envFlags.tailscaleMobile === undefined) return DEFAULT_AFDESK_FLAGS;
   return Object.freeze({
-    factory: overrides.factory ?? DEFAULT_AFDESK_FLAGS.factory,
-    automations: overrides.automations ?? DEFAULT_AFDESK_FLAGS.automations,
-    lessonsAutoInject: overrides.lessonsAutoInject ?? DEFAULT_AFDESK_FLAGS.lessonsAutoInject,
-    remoteAccess: overrides.remoteAccess ?? DEFAULT_AFDESK_FLAGS.remoteAccess,
-    tailscaleMobile: overrides.tailscaleMobile ?? DEFAULT_AFDESK_FLAGS.tailscaleMobile,
-    dockerBackend: overrides.dockerBackend ?? DEFAULT_AFDESK_FLAGS.dockerBackend,
-    selfUpdate: overrides.selfUpdate ?? DEFAULT_AFDESK_FLAGS.selfUpdate,
+    factory: overrides?.factory ?? DEFAULT_AFDESK_FLAGS.factory,
+    automations: overrides?.automations ?? DEFAULT_AFDESK_FLAGS.automations,
+    lessonsAutoInject: overrides?.lessonsAutoInject ?? DEFAULT_AFDESK_FLAGS.lessonsAutoInject,
+    remoteAccess: overrides?.remoteAccess ?? DEFAULT_AFDESK_FLAGS.remoteAccess,
+    tailscaleMobile:
+      overrides?.tailscaleMobile ??
+      envFlags.tailscaleMobile ??
+      DEFAULT_AFDESK_FLAGS.tailscaleMobile,
+    dockerBackend: overrides?.dockerBackend ?? DEFAULT_AFDESK_FLAGS.dockerBackend,
+    selfUpdate: overrides?.selfUpdate ?? DEFAULT_AFDESK_FLAGS.selfUpdate,
   });
 }
 

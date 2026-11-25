@@ -176,6 +176,14 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
     case "automation.updated":
     case "runner.draining":
     case "pty.exited":
+    case "bot.updated":
+    case "bot.status_changed":
+    case "bot.approval_created":
+    case "bot.approval_resolved":
+    case "bot.estop_changed":
+    case "bot.deliverable_sealed":
+    case "bot.workflow_updated":
+    case "bot.page_updated":
       return [];
     default: {
       const mutations = reduceAgentEvent(new DbProjectionReader(tx), e.sessionId, e.payload, e.ts);

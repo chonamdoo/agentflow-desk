@@ -1,12 +1,15 @@
 import { isFactoryMode, type Session } from "@codeden/contracts";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import {
+  AlertCircle,
   ArrowRightLeft,
   Bot,
+  Cpu,
   FolderPlus,
   GitFork,
   Inbox,
   Keyboard,
+  MessageSquare,
   MessageSquarePlus,
   MonitorPlay,
   Moon,
@@ -16,6 +19,7 @@ import {
   ScanSearch,
   Settings,
   SlidersHorizontal,
+  Square,
   SquareTerminal,
   TextSearch,
   Workflow,
@@ -33,6 +37,7 @@ import {
   CommandList,
   CommandSeparator,
 } from "@/components/ui/command";
+import { ago } from "@/lib/format";
 import { useSnapshot } from "@/lib/queries";
 import { canMakeAutomation, useSessionActions } from "@/lib/session-actions";
 import { formatCombo, type ShortcutId, shortcut } from "@/lib/shortcuts";
@@ -63,26 +68,33 @@ function Row({
   onSelect,
   value,
   disabled,
+  testId,
 }: {
   icon: ReactNode;
   label: string;
   hint?: string;
-  /** A short label after the hint, e.g. "Archived". */
   badge?: string;
   keys?: ShortcutId;
   onSelect: () => void;
   value?: string;
   disabled?: boolean;
+  testId?: string;
 }) {
   return (
-    <CommandItem onSelect={onSelect} value={value ?? label} disabled={disabled} className="gap-2.5">
+    <CommandItem
+      onSelect={onSelect}
+      value={value ?? label}
+      disabled={disabled}
+      data-testid={testId}
+      className="gap-2.5 rounded-[var(--r-md,9px)] py-2"
+    >
       <span className="flex size-4 items-center justify-center text-muted-foreground [&_svg]:size-4">
         {icon}
       </span>
-      <span className="min-w-0 truncate">{label}</span>
+      <span className="min-w-0 truncate font-medium">{label}</span>
       {hint && <span className="min-w-0 truncate text-xs text-muted-foreground">{hint}</span>}
       {badge && (
-        <span className="shrink-0 rounded-sm border border-border px-1 text-3xs text-muted-foreground">
+        <span className="shrink-0 rounded-full border border-border bg-[var(--s2,var(--muted))] px-1.5 py-px font-mono text-3xs text-muted-foreground">
           {badge}
         </span>
       )}
@@ -183,25 +195,42 @@ export function CommandPalette() {
     fn();
   };
   const projectName = (id: string | null) => data?.projects.find((p) => p.id === id)?.name;
+  const oldestWaiting = data?.inbox
+    .filter((item) => item.status === "open")
+    .slice()
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))[0];
 
   return (
     <CommandDialog
       open={open}
       onOpenChange={setOpen}
       title="Command palette"
-      className="sm:max-w-xl"
+      className="border-[var(--line-2,var(--border))] bg-[var(--s1,var(--popover))] shadow-[var(--lift-3,0_22px_54px_-16px_oklch(0_0_0/68%)),inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))] sm:max-w-xl"
     >
       <Command filter={paletteFilter}>
         <CommandInput
-          placeholder="Search sessions, transcripts, projects and actions…"
+          placeholder="Search sessions, transcripts, projects, bots and actions…"
           value={search}
           onValueChange={setSearch}
         />
         <CommandList className="max-h-[min(440px,60dvh)]">
           <CommandEmpty>No results.</CommandEmpty>
+          {oldestWaiting && (
+            <CommandGroup heading="Needs you">
+              <Row
+                testId="palette-next-waiting"
+                icon={<AlertCircle className="text-[var(--needs,var(--status-waiting))]" />}
+                label="Next item needing your attention"
+                hint={`${oldestWaiting.title} · ${ago(oldestWaiting.createdAt)}`}
+                value={`next item needing attention waiting inbox ${oldestWaiting.title}`}
+                keys="inbox"
+                onSelect={run(() => navigate({ to: "/inbox", search: { item: oldestWaiting.id } }))}
+              />
+            </CommandGroup>
+          )}
           <CommandGroup heading="Go to">
             <Row
-              icon={<Bot className="text-primary" />}
+              icon={<Bot className="text-[var(--ember,var(--primary))]" />}
               label="Orchestrator"
               keys="orchestrator"
               onSelect={run(() => navigate({ to: "/" }))}
@@ -211,6 +240,20 @@ export function CommandPalette() {
               label="Inbox"
               keys="inbox"
               onSelect={run(() => navigate({ to: "/inbox" }))}
+            />
+            <Row
+              icon={<Cpu />}
+              label="Bots"
+              hint="Autonomous bots & Needs you"
+              value="bots workspace needs you approvals estop"
+              onSelect={run(() => navigate({ to: "/bots" }))}
+            />
+            <Row
+              icon={<MessageSquare />}
+              label="Channels"
+              hint="Telegram, Slack, Discord & WhatsApp"
+              value="channels telegram slack discord whatsapp webhooks pairings"
+              onSelect={run(() => navigate({ to: "/channels" }))}
             />
             <Row
               icon={<TextSearch />}
@@ -298,6 +341,13 @@ export function CommandPalette() {
                     params: { projectId: data.projects[0].id },
                   }),
               )}
+            />
+            <Row
+              icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
+              label="Global E-Stop"
+              hint="Halt bot turns, broker tokens & routines"
+              value="global estop emergency stop halt all bots"
+              onSelect={run(() => navigate({ to: "/bots" }))}
             />
             <Row
               icon={<FolderPlus />}

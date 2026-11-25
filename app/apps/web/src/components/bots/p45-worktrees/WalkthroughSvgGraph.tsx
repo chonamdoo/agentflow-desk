@@ -4,6 +4,7 @@ import {
   type WalkthroughNode,
 } from "@codeden/contracts/bots";
 import { useMemo } from "react";
+import { AF_BTN_SECONDARY, AF_SURFACE_CARD, TONE_VARS, tonePillStyle } from "../bot-design-tokens";
 
 export interface WalkthroughSvgGraphProps {
   graph: WalkthroughGraph;
@@ -25,12 +26,12 @@ const PADDING_X = 20;
 const PADDING_Y = 20;
 
 const KIND_ACCENT: Record<WalkthroughNode["kind"], string> = {
-  entry: "#2563eb",
-  module: "#0f766e",
-  store: "#7c3aed",
-  guard: "#dc2626",
-  ui: "#d97706",
-  test: "#4b5563",
+  entry: TONE_VARS.running,
+  module: TONE_VARS.done,
+  store: TONE_VARS.sealed,
+  guard: TONE_VARS.failed,
+  ui: TONE_VARS.needs,
+  test: TONE_VARS.idle,
 };
 
 export function WalkthroughSvgGraph({
@@ -81,16 +82,17 @@ export function WalkthroughSvgGraph({
   const hiddenCount = Math.max(0, graph.totalNodeCount - layout.positioned.length);
 
   return (
-    <section aria-label="Architecture walkthrough graph" className="rounded border p-3">
-      <div className="mb-2 flex items-center justify-between text-xs">
-        <span className="font-semibold">
+    <section aria-label="Architecture walkthrough graph" className={`p-4 ${AF_SURFACE_CARD}`}>
+      <div className="mb-2.5 flex items-center justify-between text-xs">
+        <span className="font-semibold text-foreground">
           Walkthrough Graph ({layout.positioned.length} / {graph.totalNodeCount} nodes)
         </span>
         <div className="flex items-center gap-2">
           {hiddenCount > 0 ? (
             <span
               data-testid="walkthrough-overflow-badge"
-              className="rounded bg-amber-100 px-2 py-0.5 text-amber-900"
+              style={tonePillStyle("needs")}
+              className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
             >
               +{hiddenCount} capped
             </span>
@@ -99,7 +101,7 @@ export function WalkthroughSvgGraph({
             <button
               type="button"
               onClick={() => onSelectNode(null)}
-              className="rounded border px-2 py-0.5 text-xs"
+              className={`${AF_BTN_SECONDARY} px-2.5 py-0.5 text-[11px]`}
             >
               Clear Filter
             </button>
@@ -107,7 +109,7 @@ export function WalkthroughSvgGraph({
         </div>
       </div>
 
-      <div className="overflow-x-auto">
+      <div className="overflow-x-auto rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-1">
         <svg
           role="img"
           aria-label="Walkthrough architecture DAG"
@@ -132,8 +134,9 @@ export function WalkthroughSvgGraph({
                 y1={fromPos.y + NODE_HEIGHT / 2}
                 x2={toPos.x}
                 y2={toPos.y + NODE_HEIGHT / 2}
-                stroke={highlighted ? "#2563eb" : "#94a3b8"}
-                strokeWidth={highlighted ? 2.5 : 1.25}
+                stroke={highlighted ? TONE_VARS.running : "var(--fg4, var(--muted-foreground))"}
+                strokeWidth={highlighted ? 2.25 : 1.25}
+                strokeOpacity={highlighted ? 1 : 0.45}
               />
             );
           })}
@@ -148,10 +151,10 @@ export function WalkthroughSvgGraph({
                   y={y}
                   width={NODE_WIDTH}
                   height={NODE_HEIGHT}
-                  rx={6}
-                  fill={selected ? "#eff6ff" : "#ffffff"}
-                  stroke={selected ? "#1d4ed8" : accent}
-                  strokeWidth={selected ? 2.5 : 1.5}
+                  rx={9}
+                  fill={selected ? "var(--s3, var(--accent))" : "var(--s2, var(--secondary))"}
+                  stroke={selected ? "var(--fg, var(--foreground))" : accent}
+                  strokeWidth={selected ? 2 : 1.5}
                 />
                 <foreignObject x={x} y={y} width={NODE_WIDTH} height={NODE_HEIGHT}>
                   <button
@@ -159,12 +162,12 @@ export function WalkthroughSvgGraph({
                     data-testid={`walkthrough-node-${node.nodeId}`}
                     aria-pressed={selected}
                     onClick={() => onSelectNode(selected ? null : node.nodeId)}
-                    className="flex h-full w-full flex-col items-start justify-center px-2 text-left"
+                    className="flex h-full w-full flex-col items-start justify-center px-2.5 text-left"
                   >
-                    <span className="truncate text-[11px] font-semibold text-slate-900">
+                    <span className="truncate text-[11px] font-semibold text-foreground">
                       {node.label.slice(0, 20)}
                     </span>
-                    <span className="text-[10px] text-slate-600">
+                    <span className="font-mono text-[10px] text-muted-foreground">
                       {node.kind} ({node.filePaths.length})
                     </span>
                   </button>

@@ -12,6 +12,17 @@ export interface BotVitestFaults {
   readonly disableAuthorizeAtomicTx?: boolean;
   readonly disableEphemeralDualDeductAtomicRollback?: boolean;
   readonly disableLedgerEstopCheck?: boolean;
+  readonly disableDdlProductionGuard?: boolean;
+  readonly disableChannelTicketSingleUseCas?: boolean;
+  readonly disableChannelTicketExpiryCheck?: boolean;
+  readonly disableRetentionActiveRunGuard?: boolean;
+  readonly disableRetentionUnsealedDeliverableGuard?: boolean;
+  readonly disableRetentionEstopGuard?: boolean;
+  readonly disableRetentionArchiveVerifyBeforeDelete?: boolean;
+  readonly onBeforeRetentionArchiveVerify?: (paths: {
+    readonly archivePath: string;
+    readonly manifestPath: string;
+  }) => void;
 }
 
 let activeVitestFaults: BotVitestFaults | undefined;

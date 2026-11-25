@@ -42,12 +42,24 @@ export function BreakdownTable({
     <Table className="text-xs">
       <TableHeader>
         <TableRow className="hover:bg-transparent">
-          <TableHead className="h-8 text-2xs">{DIMENSION_LABELS[dimension]}</TableHead>
-          <TableHead className="h-8 w-[28%] text-2xs">Share of spend</TableHead>
-          <TableHead className="h-8 text-right text-2xs">Cost</TableHead>
-          <TableHead className="h-8 text-right text-2xs">Tokens</TableHead>
-          <TableHead className="h-8 text-right text-2xs">Turns</TableHead>
-          <TableHead className="h-8 text-right text-2xs">Sessions</TableHead>
+          <TableHead className="h-8 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            {DIMENSION_LABELS[dimension]}
+          </TableHead>
+          <TableHead className="h-8 w-[28%] text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Share of spend
+          </TableHead>
+          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Cost
+          </TableHead>
+          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Tokens
+          </TableHead>
+          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Turns
+          </TableHead>
+          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Sessions
+          </TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -74,7 +86,7 @@ export function BreakdownTable({
               </TableCell>
               <TableCell className="py-2">
                 <span className="flex items-center gap-2">
-                  <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
+                  <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))] shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
                     <span
                       className="block h-full rounded-full"
                       style={{
@@ -83,21 +95,21 @@ export function BreakdownTable({
                       }}
                     />
                   </span>
-                  <span className="w-9 text-right text-muted-foreground tabular-nums">
+                  <span className="w-9 text-right font-mono text-2xs text-muted-foreground tabular-nums">
                     {percent(share)}
                   </span>
                 </span>
               </TableCell>
-              <TableCell className="py-2 text-right font-mono tabular-nums">
+              <TableCell className="py-2 text-right font-mono font-medium tabular-nums">
                 {money(s.costUsd, s.estimatedCostUsd > 0)}
               </TableCell>
-              <TableCell className="py-2 text-right text-muted-foreground tabular-nums">
+              <TableCell className="py-2 text-right font-mono text-muted-foreground tabular-nums">
                 {tokens(s.tokens)}
               </TableCell>
-              <TableCell className="py-2 text-right text-muted-foreground tabular-nums">
+              <TableCell className="py-2 text-right font-mono text-muted-foreground tabular-nums">
                 {s.turns.toLocaleString("en-US")}
               </TableCell>
-              <TableCell className="py-2 text-right text-muted-foreground tabular-nums">
+              <TableCell className="py-2 text-right font-mono text-muted-foreground tabular-nums">
                 {s.sessions.toLocaleString("en-US")}
               </TableCell>
             </TableRow>

@@ -5,6 +5,7 @@ import { qrPath } from "@/components/common/qr-code";
 import { deviceName, NetworkSettings } from "@/components/settings/sections-network";
 import { SignInScreen } from "@/components/shell/sign-in";
 import type { CodeDenClient } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { SignInFailure } from "@/lib/api/network-api";
 import { viewportFrom } from "@/lib/viewport";
@@ -72,12 +73,21 @@ describe("Settings › Network access", () => {
   it("is read-only on a remote device", async () => {
     const client = createMockClient();
     const status = await client.network.status();
+    const tsStatusSpy = vi.fn(client.network.tailscale.status);
     const remote: CodeDenClient = {
       ...client,
-      network: { ...client.network, status: async () => ({ ...status, remote: true }) },
+      network: {
+        ...client.network,
+        status: async () => ({ ...status, remote: true }),
+        tailscale: { ...client.network.tailscale, status: tsStatusSpy },
+      },
     };
     renderWithClient(<NetworkSettings />, remote);
     expect(await screen.findByText(/computer running AgentFlow/)).toBeTruthy();
+    expect(screen.getByTestId("tailscale-remote-readonly").textContent).toContain(
+      "Manage Tailscale pairing locally",
+    );
+    expect(tsStatusSpy).not.toHaveBeenCalled();
     expect(isDisabled(screen.getByTestId("network-toggle"))).toBe(true);
     expect(screen.queryByTestId("network-password-input")).toBeNull();
   });
@@ -90,6 +100,103 @@ describe("Settings › Network access", () => {
       "iPad · Safari",
     );
     expect(deviceName("curl/8.0")).toBe("Device");
+  });
+
+  it("enables Tailscale mobile pairing, generates a pairing QR/URI, and disables cleanly", async () => {
+    const user = userEvent.setup();
+    renderWithClient(<NetworkSettings />);
+    expect((await screen.findByTestId("tailscale-state")).textContent).toBe("Off");
+    expect(screen.queryByTestId("tailscale-pair-button")).toBeNull();
+
+    await user.click(screen.getByTestId("tailscale-toggle"));
+    await waitFor(() =>
+      expect(screen.getByTestId("tailscale-toggle").getAttribute("data-state")).toBe("checked"),
+    );
+    expect(screen.getByTestId("tailscale-state").textContent).toBe("Ready");
+
+    await user.selectOptions(screen.getByTestId("tailscale-pair-scope"), "mobile:readonly");
+    await user.click(screen.getByTestId("tailscale-pair-button"));
+
+    const card = await screen.findByTestId("tailscale-pairing-card");
+    const uri = within(card).getByTestId("tailscale-pair-uri").textContent ?? "";
+    expect(uri).toMatch(/^afdesk-pair:\/\/v1\?/);
+    expect(uri).toContain("scope=mobile%3Areadonly");
+    const qr = within(card).getByTestId("qr-code");
+    expect(qr.getAttribute("data-value")).toBe(uri);
+
+    await user.click(within(card).getByTestId("tailscale-dismiss-pairing"));
+    expect(screen.queryByTestId("tailscale-pairing-card")).toBeNull();
+
+    await user.click(screen.getByTestId("tailscale-toggle"));
+    await waitFor(() =>
+      expect(screen.getByTestId("tailscale-toggle").getAttribute("data-state")).toBe("unchecked"),
+    );
+    expect(screen.getByTestId("tailscale-state").textContent).toBe("Off");
+  });
+
+  it("lists and revokes paired Tailscale mobile devices without touching LAN devices", async () => {
+    const user = userEvent.setup();
+    const client = createMockClient();
+    const baseStatus = await client.network.status();
+    let devices = [
+      ...baseStatus.devices,
+      {
+        id: "ts-mobile-1",
+        label: "iPhone 16 Pro",
+        address: "tailscale-serve",
+        createdAt: new Date(Date.now() - 3_600_000).toISOString(),
+        lastSeenAt: new Date(Date.now() - 60_000).toISOString(),
+        expiresAt: new Date(Date.now() + 29 * 86_400_000).toISOString(),
+        current: false,
+      },
+    ];
+    const signOutDevice = vi.fn(async (id: string) => {
+      devices = devices.filter((d) => d.id !== id);
+      return { ...baseStatus, devices };
+    });
+    const customClient: CodeDenClient = {
+      ...client,
+      network: {
+        ...client.network,
+        status: async () => ({ ...baseStatus, devices }),
+        signOutDevice,
+      },
+    };
+
+    renderWithClient(<NetworkSettings />, customClient);
+    const mobileRow = await screen.findByTestId("tailscale-mobile-device");
+    expect(mobileRow.textContent).toContain("iPhone 16 Pro");
+    expect(screen.getAllByTestId("network-device")).toHaveLength(1);
+
+    await user.click(within(mobileRow).getByTestId("tailscale-revoke-device"));
+    expect(signOutDevice).toHaveBeenCalledWith("ts-mobile-1");
+    await screen.findByText("No mobile devices paired.");
+    expect(screen.getAllByTestId("network-device")).toHaveLength(1);
+  });
+
+  it("explains how to enable Tailscale mobile pairing when the feature flag is off", async () => {
+    const client = createMockClient();
+    const disabledClient: CodeDenClient = {
+      ...client,
+      network: {
+        ...client.network,
+        tailscale: {
+          ...client.network.tailscale,
+          status: async () => {
+            throw new ApiRequestError(
+              404,
+              "feature_disabled",
+              'Feature "tailscaleMobile" is disabled',
+            );
+          },
+        },
+      },
+    };
+
+    renderWithClient(<NetworkSettings />, disabledClient);
+    const notice = await screen.findByTestId("tailscale-disabled-notice");
+    expect(notice.textContent).toContain("AFDESK_TAILSCALE_MOBILE=1");
+    expect(notice.textContent).toContain("--tailscale-mobile");
   });
 });
 

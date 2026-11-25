@@ -16,6 +16,23 @@ import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
 import { SessionRow } from "./session-row";
 
+const AF_CARD_STATE_STYLE: Record<string, string> = {
+  WORKING:
+    "text-[var(--running,var(--status-running))] bg-[color-mix(in_oklch,var(--running,var(--status-running))_14%,transparent)]",
+  NEEDS_YOU:
+    "text-[var(--needs,var(--status-waiting))] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)]",
+  BLOCKED:
+    "text-[var(--failed,var(--status-failed))] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)]",
+  READY_TO_MERGE:
+    "text-[var(--done,var(--status-done))] bg-[color-mix(in_oklch,var(--done,var(--status-done))_14%,transparent)]",
+  PR_OPEN:
+    "text-[var(--human,var(--status-running))] bg-[color-mix(in_oklch,var(--human,var(--status-running))_14%,transparent)]",
+  MERGED:
+    "text-[var(--merged,var(--chart-4))] bg-[color-mix(in_oklch,var(--merged,var(--chart-4))_14%,transparent)]",
+  ABORTING:
+    "text-[var(--refusal,var(--muted-foreground))] bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_14%,transparent)]",
+};
+
 const order: Record<string, number> = { waiting: 0, running: 1, starting: 1, failed: 2, queued: 3 };
 const LIMIT = 5;
 
@@ -264,7 +281,13 @@ export function ProjectGroup({
                   className="flex min-w-0 flex-1 items-center gap-1.5"
                 >
                   <span className="truncate">{card.title ?? card.key}</span>
-                  <span className="ml-auto shrink-0 rounded bg-sidebar-accent px-1 text-3xs font-mono text-muted-foreground">
+                  <span
+                    className={cn(
+                      "ml-auto shrink-0 rounded-full px-1.5 py-px font-mono text-3xs font-medium",
+                      AF_CARD_STATE_STYLE[card.card_state] ??
+                        "bg-sidebar-accent text-muted-foreground",
+                    )}
+                  >
                     {card.card_state}
                   </span>
                 </span>
@@ -282,7 +305,13 @@ export function ProjectGroup({
                   className="flex min-w-0 flex-1 items-center gap-1.5"
                 >
                   <span className="truncate">{card.title ?? card.key}</span>
-                  <span className="ml-auto shrink-0 rounded bg-sidebar-accent px-1 text-3xs font-mono text-muted-foreground">
+                  <span
+                    className={cn(
+                      "ml-auto shrink-0 rounded-full px-1.5 py-px font-mono text-3xs font-medium",
+                      AF_CARD_STATE_STYLE[card.card_state] ??
+                        "bg-sidebar-accent text-muted-foreground",
+                    )}
+                  >
                     {card.card_state}
                   </span>
                 </span>

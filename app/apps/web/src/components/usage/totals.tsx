@@ -18,23 +18,31 @@ function Tile({
   testId?: string;
 }) {
   return (
-    <div className="min-w-0 rounded-xl border border-border bg-card px-4 py-3">
-      <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">{label}</div>
-      <div className="mt-1 flex items-baseline gap-2">
-        <span data-testid={testId} className="truncate text-2xl font-semibold tabular-nums">
+    <div className="min-w-0 rounded-[var(--r-xl,16px)] border border-border bg-card px-4 py-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+      <div className="flex items-center gap-1.5 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+        {label}
+      </div>
+      <div className="mt-1.5 flex items-baseline gap-2">
+        <span
+          data-testid={testId}
+          className="truncate text-[25px] leading-tight font-[680] tracking-[-0.02em] tabular-nums"
+        >
           {value}
         </span>
         {delta && (
           <span
             title="Compared with the previous period of the same length"
-            className="inline-flex items-center text-2xs text-muted-foreground tabular-nums"
+            className={cn(
+              "inline-flex items-center text-2xs font-medium tabular-nums",
+              delta.up ? "text-status-waiting" : "text-status-done",
+            )}
           >
             {delta.up ? <ArrowUpRight className="size-3" /> : <ArrowDownRight className="size-3" />}
             {delta.text}
           </span>
         )}
       </div>
-      <div className="mt-0.5 truncate text-2xs text-muted-foreground tabular-nums">{sub}</div>
+      <div className="mt-1 truncate text-2xs text-muted-foreground tabular-nums">{sub}</div>
     </div>
   );
 }
@@ -55,7 +63,7 @@ export function UsageTotals({ report }: { report: UsageReport }) {
             {apiEquivalent ? "API-equivalent cost" : "Spend"}
             {apiEquivalent && (
               <span
-                className="rounded border border-border px-1 text-3xs"
+                className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-px text-3xs font-medium tracking-normal normal-case shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
                 title="You use a subscription login: this is what the same work would cost on API credits, not your bill."
               >
                 subscription

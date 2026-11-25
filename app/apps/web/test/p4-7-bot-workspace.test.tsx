@@ -1,6 +1,11 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type BotCardItem, type CardTicketDispatch, safeAfHref } from "@/components/bots/bot-cards";
+import {
+  BOT_SILHOUETTES,
+  BotCharacter,
+  type BotCharacterState,
+} from "@/components/bots/bot-character";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 
 afterEach(() => {
@@ -414,5 +419,88 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     expect(within(card).queryByRole("radio")).toBeNull();
     const link = within(card).getByTestId("af-link-only-card-stealth-delegation");
     expect(link.getAttribute("href")).toBe("#af-workflow");
+  });
+
+  it("renders all 7 BotCharacter silhouettes and 9 eye states including HUMAN_CONTROL blindfold, plus Room anti-loop ledger and Live Computer human-control banner", () => {
+    const states: BotCharacterState[] = [
+      "WORKING",
+      "NEEDS_YOU",
+      "BLOCKED",
+      "HUMAN_CONTROL",
+      "PAUSED",
+      "READY_TO_MERGE",
+      "CANCELLED",
+      "ESTOPPED",
+      "IDLE",
+    ];
+    render(
+      <div>
+        {BOT_SILHOUETTES.map((silhouette) => (
+          <BotCharacter
+            key={silhouette}
+            seed={silhouette}
+            silhouette={silhouette}
+            state="WORKING"
+            testId={`char-shape-${silhouette}`}
+          />
+        ))}
+        {states.map((state) => (
+          <BotCharacter
+            key={state}
+            seed={`state-${state}`}
+            state={state}
+            testId={`char-state-${state}`}
+          />
+        ))}
+      </div>,
+    );
+
+    for (const silhouette of BOT_SILHOUETTES) {
+      expect(
+        screen.getByTestId(`char-shape-${silhouette}`).getAttribute("data-bot-silhouette"),
+      ).toBe(silhouette);
+    }
+    const blindfold = screen.getByTestId("char-state-HUMAN_CONTROL");
+    expect(blindfold.getAttribute("data-bot-state")).toBe("HUMAN_CONTROL");
+    expect(blindfold.querySelector('rect[width="52"][height="15"]')).toBeTruthy();
+    cleanup();
+
+    const humanBot: BotRosterItem = {
+      ...(SAMPLE_BOTS[1] as BotRosterItem),
+      computerState: "human_control",
+    };
+    render(
+      <BotWorkspace
+        bots={[humanBot]}
+        rooms={[
+          {
+            roomId: "rm-loop",
+            name: "#launch-content",
+            memberCount: 3,
+            activeChainStatus: "halted_loop",
+          },
+        ]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        onDispatchTicket={() => {}}
+      />,
+    );
+
+    expect(screen.getByTestId("sidebar-bot-avatar-bot-chief")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /#launch-content/ }));
+    const roomView = screen.getByTestId("room-thread-view");
+    expect(roomView.textContent).toContain("반복 방지 링");
+    expect(roomView.textContent).toContain("체인 보안 원장");
+    expect(roomView.textContent).toContain("taint=1 전파");
+
+    const inspector = screen.getByTestId("bot-inspector");
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Live Computer" }));
+    const computerPanel = screen.getByTestId("inspector-panel-live_computer");
+    expect(computerPanel.textContent).toContain("입력 소유자: 사람 — 봇 관측 완전 차단");
+    expect(computerPanel.textContent).toContain("InputArbiter 소유권");
+    expect(screen.getByTestId("live-computer-bot-avatar").getAttribute("data-bot-state")).toBe(
+      "HUMAN_CONTROL",
+    );
   });
 });

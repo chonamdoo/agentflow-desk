@@ -1,0 +1,1055 @@
+import type { BotRealtimeEvent, UiServerMessage } from "@codeden/contracts";
+import {
+  type BotLibraryEntry,
+  type CompiledPageBundle,
+  PAGE_COMPILER_VERSION,
+  type ScenarioPackV1,
+  type WalkthroughGraph,
+} from "@codeden/contracts/bots";
+import { QueryClient } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BotCardItem } from "@/components/bots/bot-cards";
+import { MobileNavDrawer } from "@/components/shell/mobile-nav";
+import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { SidebarRail } from "@/components/shell/sidebar/sidebar-rail";
+import { createMockClient } from "@/lib/api/mock";
+import { startRealtime } from "@/lib/realtime";
+import { BotsPage } from "@/routes/bots";
+import { useUiStore } from "@/stores/ui";
+import { renderWithClient } from "./utils";
+
+const HEX_A = "a".repeat(64);
+const HEX_B = "b".repeat(64);
+const HEX_C = "c".repeat(64);
+
+class FakeEventSource {
+  static instances: FakeEventSource[] = [];
+  readonly url: string;
+  readonly withCredentials: boolean;
+  closed = false;
+  private readonly listeners = new Map<string, Set<EventListener>>();
+
+  constructor(url: string, init?: EventSourceInit) {
+    this.url = url;
+    this.withCredentials = Boolean(init?.withCredentials);
+    FakeEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, listener: EventListener): void {
+    const set = this.listeners.get(type) ?? new Set<EventListener>();
+    set.add(listener);
+    this.listeners.set(type, set);
+  }
+
+  removeEventListener(type: string, listener: EventListener): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  emit(type: string, data?: unknown): void {
+    const set = this.listeners.get(type);
+    if (!set) return;
+    const evt =
+      data === undefined
+        ? new Event(type)
+        : new MessageEvent(type, { data: typeof data === "string" ? data : JSON.stringify(data) });
+    for (const listener of set) {
+      listener(evt);
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function makeSamplePack(): ScenarioPackV1 {
+  return {
+    schema: "afdesk.scenario-pack",
+    version: 1,
+    packId: "research_watch",
+    packVersion: 1,
+    title: "Research & Watch Bot",
+    summary: "Monitors allowlisted feeds with zero-LLM quiet ticks.",
+    category: "research_watch",
+    domain: "research",
+    executionProfile: "standard",
+    instructionsMd: "Monitor configured feeds and seal grounded reports.",
+    setupNoteMd: "Connect public HTTPS sources.",
+    sampleOutputMd: "# Daily Brief",
+    skills: [],
+    routines: [
+      {
+        routineId: "daily_watch",
+        title: "Daily Watch",
+        triggerKind: "watch",
+        promptMd: "Summarize deltas.",
+        paused: true,
+        authorityCeiling: 1,
+      },
+    ],
+    connectorSlots: [
+      {
+        slot: "web_feeds",
+        connectorKind: "http.feed",
+        access: "read",
+        required: true,
+      },
+    ],
+    requestedCapabilities: ["net.fetch.public_https"],
+    deliverables: [
+      {
+        deliverableId: "research_brief",
+        type: "research_report",
+        required: true,
+        signoffRequired: false,
+      },
+    ],
+    pinnedLanEndpoints: [],
+    autonomyLevel: 0,
+    providerBinding: null,
+    enabledCapabilities: [],
+    execTier: 1,
+  };
+}
+
+function makeSampleBundle(): CompiledPageBundle {
+  return {
+    pageId: "page-daily-1",
+    botId: "bot-chief",
+    version: 1,
+    compilerVersion: PAGE_COMPILER_VERSION,
+    sourceKind: "page_blocks_v1",
+    title: "Daily Ops Report",
+    html: "<!DOCTYPE html><html><body><h1>Ops Report</h1></body></html>",
+    css: "body{margin:0}",
+    cspHeader: "default-src 'none'",
+    sandboxAttr: "",
+    sourceSha256: HEX_A,
+    dataSnapshotSha256: HEX_A,
+    compiledSha256: HEX_A,
+    assetsSha256: HEX_A,
+    styleSha256: "abc",
+    inertLinks: [],
+    dataSnapshot: { columns: [], rows: [], declaredKpis: [] },
+    assets: [],
+  };
+}
+
+function makeSampleWalkthrough(): WalkthroughGraph {
+  return {
+    nodes: [
+      {
+        nodeId: "entry_main",
+        label: "Bot Entry",
+        layer: 0,
+        kind: "entry",
+        filePaths: ["src/index.ts"],
+        summary: "Main entrypoint",
+      },
+    ],
+    edges: [],
+    totalNodeCount: 1,
+  };
+}
+
+function makeSampleCards(): BotCardItem[] {
+  return [
+    {
+      cardId: "card-appr-1",
+      approvalId: "appr-1",
+      kind: "approval",
+      botId: "bot-chief",
+      botName: "Chief of Staff",
+      runId: "run-1",
+      descriptor: { tool: "send:email", actionClass: "send", target: "ops@example.com" },
+      botExplanation: "Send daily ops digest",
+      payloadSha256: HEX_A,
+      policyEpoch: 3,
+      expiresAt: "2026-11-26T00:00:00Z",
+      actions: [
+        { id: "a1", action: "approve", label: "승인", variant: "primary" },
+        { id: "a2", action: "deny", label: "거절", variant: "danger" },
+        { id: "a3", action: "skip", label: "건너뛰기" },
+      ],
+      source: "bot_approval",
+    },
+    {
+      cardId: "card-signoff-1",
+      approvalId: "appr-signoff",
+      kind: "signoff",
+      botId: "bot-chief",
+      botName: "Chief of Staff",
+      runId: "run-1",
+      descriptor: {
+        tool: "deliverable:signoff",
+        actionClass: "signoff",
+        target: "report.pdf",
+        artifactFilename: "report.pdf",
+      },
+      payloadSha256: HEX_B,
+      policyEpoch: 3,
+      expiresAt: "2026-11-26T00:00:00Z",
+      actions: [{ id: "s1", action: "signoff", label: "검수 완료", variant: "primary" }],
+      source: "signoff_deliverable",
+    },
+    {
+      cardId: "card-gov-1",
+      approvalId: "appr-gov",
+      kind: "governance",
+      botId: "bot-chief",
+      botName: "Chief of Staff",
+      runId: "run-1",
+      descriptor: { tool: "governance:churn", actionClass: "governance", target: "morning-brief" },
+      payloadSha256: HEX_C,
+      policyEpoch: 3,
+      expiresAt: "2026-11-26T00:00:00Z",
+      actions: [
+        { id: "g1", action: "pause_routine", label: "루틴 중지" },
+        { id: "g2", action: "run_less_often", label: "주기 완화" },
+      ],
+      source: "needs_you_run",
+    },
+    {
+      cardId: "card-q-1",
+      approvalId: "appr-q",
+      kind: "question",
+      botId: "bot-chief",
+      botName: "Chief of Staff",
+      runId: "run-q-1",
+      descriptor: { tool: "ask:owner", actionClass: "read", target: "Schedule window" },
+      payloadSha256: HEX_A,
+      policyEpoch: 3,
+      expiresAt: "2026-11-26T00:00:00Z",
+      actions: [{ id: "q1", action: "answer", label: "응답 제출", variant: "primary" }],
+      source: "needs_you_run",
+      questionOptions: ["09:00", "14:00"],
+    },
+  ];
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  FakeEventSource.instances = [];
+  useUiStore.setState({ navOpen: false });
+});
+
+describe("Track 2A Shell Navigation for /bots", () => {
+  it("renders /bots navigation links in Sidebar, SidebarRail, and MobileNavDrawer", async () => {
+    renderWithClient(<Sidebar width={260} />, undefined, { withRouter: true });
+    const sidebarLink = await screen.findByRole("link", { name: "Bots" });
+    expect(sidebarLink.getAttribute("href")).toBe("/bots");
+    cleanup();
+
+    renderWithClient(<SidebarRail />, undefined, { withRouter: true });
+    const railLink = await screen.findByRole("link", { name: "Bots" });
+    expect(railLink.getAttribute("href")).toBe("/bots");
+    cleanup();
+
+    renderWithClient(<MobileNavDrawer />, undefined, { withRouter: true });
+    await waitFor(() => {
+      expect(useUiStore.getState().navOpen).toBe(false);
+    });
+    act(() => {
+      useUiStore.getState().setNavOpen(true);
+    });
+    const drawer = await screen.findByTestId("mobile-nav");
+    const mobileBotsLink = within(drawer).getByRole("link", { name: "Bots" });
+    expect(mobileBotsLink.getAttribute("href")).toBe("/bots");
+  });
+});
+
+describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & P4.5 Panels", () => {
+  it("hydrates live data, dispatches signed ActionTickets and answers, wires inspector callbacks and SSE stream, toggles E-Stop, creates bots, installs packs, and opens P4.5 pages", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const createdObjectUrls: string[] = [];
+    const revokedObjectUrls: string[] = [];
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
+      const next = `blob:live/${createdObjectUrls.length + 1}`;
+      createdObjectUrls.push(next);
+      return next;
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation((u) => {
+      revokedObjectUrls.push(u);
+    });
+
+    let estopState = false;
+    const sampleCards = makeSampleCards();
+    const samplePack = makeSamplePack();
+    const sampleBundle = makeSampleBundle();
+    const sampleWalkthrough = makeSampleWalkthrough();
+    const libraryEntries: BotLibraryEntry[] = [
+      {
+        id: "page-daily-1",
+        botId: "bot-chief",
+        category: "pages",
+        subtype: "bot_page",
+        title: "Daily Ops Report",
+        integrity: "SEALED",
+        expectedSha256: HEX_A,
+        observedSha256: HEX_A,
+        updatedAt: 2000,
+      },
+    ];
+
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      const path = new URL(url, "http://127.0.0.1:4317").pathname;
+      calls.push({ method, path, body: parsedBody });
+
+      if (method === "GET" && path === "/api/bots/status") {
+        return jsonResponse({
+          estop: estopState,
+          estopEpoch: 2,
+          runDriverRunning: true,
+          classBEnabled: true,
+          arbiterOwner: "bot",
+          takeoverState: "AUTONOMOUS",
+        });
+      }
+      if (method === "GET" && path === "/api/bots") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-chief",
+              slug: "chief-of-staff",
+              displayName: "Chief of Staff",
+              kind: "primary",
+              role: "Operations Coordinator",
+              soulSha256: HEX_A,
+              autonomyLevel: 2,
+              execTier: 1,
+              policyEpoch: 3,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (method === "POST" && path === "/api/bots") {
+        const body = parsedBody as { displayName: string; slug: string; role: string };
+        return jsonResponse(
+          {
+            bot: {
+              botId: "bot-new-1",
+              slug: body.slug,
+              displayName: body.displayName,
+              kind: "specialist",
+              role: body.role,
+              soulSha256: HEX_B,
+              autonomyLevel: 0,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+            warnings: [],
+          },
+          201,
+        );
+      }
+      if (method === "GET" && path === "/api/bots/bot-chief") {
+        return jsonResponse({
+          bot: {
+            botId: "bot-chief",
+            slug: "chief-of-staff",
+            displayName: "Chief of Staff",
+            kind: "primary",
+            role: "Operations Coordinator",
+            soulSha256: HEX_A,
+            autonomyLevel: 2,
+            execTier: 1,
+            policyEpoch: 3,
+            state: "active",
+          },
+          providerBinding: { harness: "claude-code", model: "claude-opus-4-7" },
+          currentRunId: "run-1",
+          computerState: "bot_control",
+          ephemeralSessions: [{ botId: "eph-1", displayName: "Temp Audit" }],
+          memoryNotes: [
+            {
+              noteId: "note-1",
+              title: "Always double-check totals",
+              provenance: "owner",
+              status: "active",
+            },
+          ],
+          guards: [{ guard: "financial", mode: "ask_every_time" }],
+          capabilities: [{ capability: "email.send" }],
+          routines: [
+            {
+              routineId: "rt-morning",
+              triggerKind: "cron",
+              state: "ok",
+              lastTickResult: "ok",
+            },
+          ],
+          deliverables: [
+            {
+              deliverableId: "del-1",
+              type: "pdf",
+              receiptState: "sealed",
+            },
+          ],
+          vaultCredentialRefs: [{ refId: "vault:crm", connectorId: "crm" }],
+          usageSummary: { tokens24h: 4200, costUsd24h: 0.25 },
+        });
+      }
+      if (method === "PATCH" && path === "/api/bots/bot-chief") {
+        return jsonResponse({
+          bot: {
+            botId: "bot-chief",
+            slug: "chief-of-staff",
+            displayName: "Chief of Staff",
+            kind: "primary",
+            role: "Operations Coordinator",
+            soulSha256: HEX_A,
+            autonomyLevel: (parsedBody as { autonomyLevel?: number }).autonomyLevel ?? 2,
+            execTier: 1,
+            policyEpoch: 4,
+            state: (parsedBody as { state?: string }).state ?? "active",
+          },
+        });
+      }
+      if (method === "DELETE" && path === "/api/bots/bot-chief") {
+        return jsonResponse({ archived: true });
+      }
+      if (method === "GET" && path === "/api/bots/approvals") {
+        return jsonResponse({ estop: estopState, approvals: [], cards: sampleCards });
+      }
+      if (method === "GET" && path === "/api/bots/packs") {
+        return jsonResponse({ packs: [samplePack] });
+      }
+      if (method === "GET" && path === "/api/bots/rooms") {
+        return jsonResponse({
+          rooms: [
+            {
+              roomId: "room-launch",
+              name: "#launch-content",
+              memberCount: 3,
+              activeChainStatus: "idle",
+            },
+          ],
+        });
+      }
+      if (method === "GET" && path === "/api/studios") {
+        return jsonResponse({
+          studios: [{ id: "st-shorts", name: "Shorts Studio", category: "shorts", updatedAt: "" }],
+        });
+      }
+      if (method === "GET" && path === "/api/af/state") {
+        return jsonResponse({
+          projects: [{ id: "proj-core", name: "agentflow-core", path: "/repos/core" }],
+        });
+      }
+      if (
+        method === "GET" &&
+        (path === "/api/bots/library" || path === "/api/bots/bot-chief/library")
+      ) {
+        return jsonResponse({ entries: libraryEntries, total: libraryEntries.length });
+      }
+      if (method === "GET" && path === "/api/bots/bot-chief/walkthrough") {
+        return jsonResponse({
+          botId: "bot-chief",
+          worktreeId: null,
+          graph: sampleWalkthrough,
+        });
+      }
+      if (method === "GET" && path === "/api/bots/bot-chief/worktrees") {
+        return jsonResponse({ worktrees: [] });
+      }
+      if (method === "GET" && path === "/api/bots/bot-chief/pages/page-daily-1/bundle") {
+        return jsonResponse({ page: { pageId: "page-daily-1" }, bundle: sampleBundle });
+      }
+      if (method === "POST" && path === "/api/bots/tickets/issue") {
+        const body = parsedBody as {
+          approvalId: string;
+          cardId: string;
+          action: string;
+          payloadSha256: string;
+          policyEpoch: number;
+        };
+        return jsonResponse(
+          {
+            ticket: {
+              ticketId: `tkt_${body.action}_1234`,
+              cardId: body.cardId,
+              approvalId: body.approvalId,
+              action: body.action,
+              payloadSha256: body.payloadSha256,
+              botId: "bot-chief",
+              policyEpoch: body.policyEpoch,
+              channel: "desktop",
+              deviceBinding: "local-human",
+              exp: Math.floor(Date.now() / 1000) + 600,
+              nonce: "0123456789abcdef0123456789abcdef",
+              mac: HEX_A,
+            },
+          },
+          201,
+        );
+      }
+      if (method === "POST" && path === "/api/bots/tickets/dispatch") {
+        return jsonResponse({ dispatched: true });
+      }
+      if (method === "POST" && path === "/api/bots/estop") {
+        const body = parsedBody as { active: boolean };
+        estopState = body.active;
+        return jsonResponse({ estop: estopState, estopEpoch: 3 });
+      }
+      if (method === "POST" && path === "/api/bots/packs/preview") {
+        return jsonResponse({
+          intentId: "intent-rw-1",
+          ownerId: "local-human",
+          format: "native_recipe_v2",
+          importerVersion: 1,
+          bundleSha256: HEX_A,
+          previewSha256: HEX_B,
+          packSha256: HEX_C,
+          pack: samplePack,
+          hasBlockers: false,
+          findings: [],
+          lossReport: {
+            droppedKeys: [],
+            droppedMultiAgentTopology: false,
+            droppedRooms: [],
+            droppedChiefOfStaff: false,
+            droppedRequiredApps: [],
+            splitAgentPreviews: [],
+          },
+          expiresAt: Date.now() + 600_000,
+          forced: {
+            autonomyLevel: 0,
+            providerBinding: null,
+            enabledCapabilities: [],
+            routinesPaused: true,
+            scriptsInert: true,
+          },
+        });
+      }
+      if (method === "POST" && path === "/api/bots/packs/install-approvals") {
+        return jsonResponse({ approval: { approvalId: "inst-appr-1" } }, 201);
+      }
+      if (method === "POST" && path === "/api/bots/packs/install-approvals/inst-appr-1/approve") {
+        return jsonResponse({ approved: true, approvalId: "inst-appr-1" });
+      }
+      if (method === "POST" && path === "/api/bots/packs/commit") {
+        return jsonResponse({ status: "created", intentId: "intent-rw-1", botId: "bot-rw-1" });
+      }
+      return jsonResponse({});
+    });
+
+    const onTicketDispatched = vi.fn();
+    render(<BotsPage onTicketDispatched={onTicketDispatched} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("needs-you-count").textContent).toBe("4");
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: OFF");
+    });
+
+    expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).toContain(
+      "AgentFlow 검증 요약",
+    );
+    expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).not.toContain("Desk");
+
+    fireEvent.click(screen.getByRole("button", { name: /Work/ }));
+    expect(screen.getByTestId("work-studios-list").textContent).toContain("Shorts Studio");
+    expect(screen.getByTestId("work-projects-list").textContent).toContain("agentflow-core");
+    expect(screen.getByTestId("sidebar-group-rooms").textContent).toContain("#launch-content");
+
+    const approvalCard = screen.getByTestId("bot-card-card-appr-1");
+    fireEvent.click(within(approvalCard).getByRole("button", { name: "승인" }));
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "POST" &&
+            c.path === "/api/bots/tickets/issue" &&
+            (c.body as { action?: string })?.action === "approve",
+        ),
+      ).toBe(true);
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "POST" &&
+            c.path === "/api/bots/tickets/dispatch" &&
+            (c.body as { kind?: string; ticket?: { action?: string } })?.kind === "ticket" &&
+            (c.body as { ticket?: { action?: string } })?.ticket?.action === "approve",
+        ),
+      ).toBe(true);
+    });
+
+    fireEvent.click(within(approvalCard).getByRole("button", { name: "거절" }));
+    fireEvent.click(within(approvalCard).getByRole("button", { name: "건너뛰기" }));
+
+    const signoffCard = screen.getByTestId("bot-card-card-signoff-1");
+    fireEvent.click(within(signoffCard).getByRole("checkbox"));
+    fireEvent.click(within(signoffCard).getByRole("button", { name: "검수 완료" }));
+
+    const govCard = screen.getByTestId("bot-card-card-gov-1");
+    fireEvent.click(within(govCard).getByRole("button", { name: "루틴 중지" }));
+    fireEvent.click(within(govCard).getByRole("button", { name: "주기 완화" }));
+
+    const questionCard = screen.getByTestId("bot-card-card-q-1");
+    fireEvent.click(within(questionCard).getByRole("radio", { name: "14:00" }));
+    fireEvent.click(within(questionCard).getByRole("button", { name: "응답 제출" }));
+
+    await waitFor(() => {
+      const issuedActions = calls
+        .filter((c) => c.method === "POST" && c.path === "/api/bots/tickets/issue")
+        .map((c) => (c.body as { action: string }).action);
+      expect(issuedActions).toEqual(
+        expect.arrayContaining([
+          "approve",
+          "deny",
+          "skip",
+          "signoff",
+          "pause_routine",
+          "run_less_often",
+        ]),
+      );
+      const answerCall = calls.find(
+        (c) =>
+          c.method === "POST" &&
+          c.path === "/api/bots/tickets/dispatch" &&
+          (c.body as { kind?: string })?.kind === "answer",
+      );
+      expect(answerCall?.body).toMatchObject({
+        kind: "answer",
+        cardId: "card-q-1",
+        botId: "bot-chief",
+        runId: "run-q-1",
+        selectedOption: "14:00",
+      });
+    });
+
+    const inspector = screen.getByTestId("bot-inspector");
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Live Computer" }));
+    await waitFor(() => {
+      expect(FakeEventSource.instances).toHaveLength(1);
+    });
+    const stream = FakeEventSource.instances[0] as FakeEventSource;
+    expect(stream.url).toContain("/api/bots/bot-chief/computer/stream");
+    stream.emit("open");
+    stream.emit("frame", {
+      type: "frame",
+      botId: "bot-chief",
+      seq: 1,
+      capturedAt: 1000,
+      mimeType: "image/png",
+      dataBase64: "iVBORw0KGgo=",
+      width: 640,
+      height: 480,
+      url: "https://example.com",
+      redacted: false,
+      computerState: "bot_control",
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("live-computer-frame-panel")).toBeTruthy();
+    });
+
+    fireEvent.click(within(inspector).getByRole("button", { name: "Take control" }));
+    fireEvent.click(within(inspector).getByRole("button", { name: "Hand back" }));
+    await waitFor(() => {
+      const controlActions = calls
+        .filter(
+          (c) =>
+            c.method === "POST" &&
+            c.path === "/api/bots/tickets/dispatch" &&
+            (c.body as { kind?: string })?.kind === "control",
+        )
+        .map((c) => (c.body as { action: string }).action);
+      expect(controlActions).toEqual(expect.arrayContaining(["take_control", "hand_back"]));
+    });
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Permissions" }));
+    expect(stream.closed).toBe(true);
+    fireEvent.change(screen.getByLabelText("Autonomy level"), { target: { value: "1" } });
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "PATCH" &&
+            c.path === "/api/bots/bot-chief" &&
+            (c.body as { autonomyLevel?: number })?.autonomyLevel === 1,
+        ),
+      ).toBe(true);
+    });
+
+    fireEvent.click(screen.getByTestId("install-pack-btn-research_watch"));
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-pack-installer-modal")).toBeTruthy();
+    });
+    const modal = screen.getByTestId("bot-pack-installer-modal");
+    fireEvent.click(within(modal).getByRole("checkbox"));
+    fireEvent.click(within(modal).getByRole("button", { name: "Confirm L0 Install" }));
+    await waitFor(() => {
+      expect(
+        calls.some((c) => c.method === "POST" && c.path === "/api/bots/packs/install-approvals"),
+      ).toBe(true);
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "POST" &&
+            c.path === "/api/bots/packs/install-approvals/inst-appr-1/approve",
+        ),
+      ).toBe(true);
+      expect(calls.some((c) => c.method === "POST" && c.path === "/api/bots/packs/commit")).toBe(
+        true,
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("open-create-bot-btn"));
+    const createDialog = screen.getByTestId("bot-create-modal");
+    fireEvent.change(within(createDialog).getByLabelText("Bot display name"), {
+      target: { value: "Finance Ops" },
+    });
+    fireEvent.change(within(createDialog).getByLabelText("Bot role"), {
+      target: { value: "Daily ledger checks" },
+    });
+    fireEvent.click(within(createDialog).getByRole("button", { name: "Create Bot" }));
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "POST" &&
+            c.path === "/api/bots" &&
+            (c.body as { slug?: string })?.slug === "finance-ops",
+        ),
+      ).toBe(true);
+    });
+
+    expect(screen.getByTestId("walkthrough-svg")).toBeTruthy();
+    fireEvent.click(screen.getByText("Daily Ops Report"));
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-pages-viewer")).toBeTruthy();
+      expect(screen.getByTestId("sandboxed-page-iframe").getAttribute("sandbox")).toBe("");
+    });
+
+    fireEvent.click(screen.getByTestId("estop-toggle-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: ACTIVE");
+    });
+    fireEvent.click(screen.getByTestId("estop-toggle-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: OFF");
+    });
+
+    expect(onTicketDispatched).toHaveBeenCalled();
+  });
+
+  it("reports AgentFlow server unreachable copy without Desk branding when dispatch fails offline", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+
+    render(
+      <BotsPage
+        initialNeedsYouCards={[
+          {
+            cardId: "card-offline",
+            approvalId: "appr-offline",
+            kind: "takeover",
+            botId: "bot-1",
+            botName: "Bot One",
+            runId: "run-1",
+            descriptor: { tool: "browser:login", actionClass: "takeover", target: "portal.local" },
+            payloadSha256: HEX_A,
+            policyEpoch: 1,
+            expiresAt: "2026-11-26T00:00:00Z",
+            actions: [{ id: "t1", action: "take_control", label: "Take" }],
+            source: "takeover_card",
+          },
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Take" }));
+    await waitFor(() => {
+      const errorEl = screen.getByTestId("bots-dispatch-error");
+      expect(errorEl.textContent).toBe("Failed to reach AgentFlow server");
+      expect(errorEl.textContent).not.toContain("Desk");
+    });
+  });
+
+  it("refreshes E-Stop banner, roster, Needs you cards, detail, and P4.5 page viewer live on incoming WS bot_event messages", async () => {
+    let wsListener: ((msg: UiServerMessage) => void) | null = null;
+    const baseClient = createMockClient();
+    const liveClient = {
+      ...baseClient,
+      subscribe: (_fromSeq: number, onMessage: (msg: UiServerMessage) => void) => {
+        wsListener = onMessage;
+        return () => {
+          if (wsListener === onMessage) wsListener = null;
+        };
+      },
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stopRealtime = startRealtime(liveClient, queryClient);
+
+    let estopState = false;
+    let estopEpoch = 1;
+    let liveBots = [
+      {
+        botId: "bot-chief",
+        slug: "chief-of-staff",
+        displayName: "Chief of Staff",
+        kind: "primary",
+        role: "Operations Coordinator",
+        soulSha256: HEX_A,
+        autonomyLevel: 2,
+        execTier: 1,
+        policyEpoch: 1,
+        state: "active",
+      },
+    ];
+    let liveCards: BotCardItem[] = [];
+    let liveLibrary: BotLibraryEntry[] = [
+      {
+        id: "page-daily-1",
+        botId: "bot-chief",
+        category: "pages",
+        subtype: "bot_page",
+        title: "Daily Ops Report",
+        integrity: "SEALED",
+        expectedSha256: HEX_A,
+        observedSha256: HEX_A,
+        updatedAt: 2000,
+      },
+    ];
+    let liveDeliverables = [
+      {
+        deliverableId: "del-1",
+        type: "pdf",
+        receiptState: "pending_signoff",
+      },
+    ];
+    let statusFetchCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        statusFetchCount += 1;
+        return jsonResponse({
+          estop: estopState,
+          estopEpoch,
+          runDriverRunning: true,
+          classBEnabled: true,
+          arbiterOwner: "bot",
+          takeoverState: "AUTONOMOUS",
+        });
+      }
+      if (path === "/api/bots") {
+        return jsonResponse({ bots: liveBots });
+      }
+      if (path === "/api/bots/bot-chief") {
+        return jsonResponse({
+          bot: liveBots[0],
+          currentRunId: "run-live-1",
+          computerState: "bot_control",
+          deliverables: liveDeliverables,
+        });
+      }
+      if (path === "/api/bots/approvals") {
+        return jsonResponse({ estop: estopState, approvals: [], cards: liveCards });
+      }
+      if (path === "/api/bots/packs") {
+        return jsonResponse({ packs: [] });
+      }
+      if (path === "/api/bots/rooms") {
+        return jsonResponse({ rooms: [] });
+      }
+      if (path === "/api/studios") {
+        return jsonResponse({ studios: [] });
+      }
+      if (path === "/api/af/state") {
+        return jsonResponse({ projects: [] });
+      }
+      if (path === "/api/bots/library" || path === "/api/bots/bot-chief/library") {
+        return jsonResponse({ entries: liveLibrary, total: liveLibrary.length });
+      }
+      if (path === "/api/bots/bot-chief/walkthrough") {
+        return jsonResponse({
+          botId: "bot-chief",
+          worktreeId: null,
+          graph: makeSampleWalkthrough(),
+        });
+      }
+      if (path === "/api/bots/bot-chief/worktrees") {
+        return jsonResponse({ worktrees: [] });
+      }
+      if (path === "/api/bots/bot-chief/pages/page-daily-1/bundle") {
+        return jsonResponse({ page: { pageId: "page-daily-1" }, bundle: makeSampleBundle() });
+      }
+      return jsonResponse({});
+    });
+
+    const emitWsBotEvent = (event: BotRealtimeEvent) => {
+      act(() => {
+        wsListener?.({ type: "bot_event", event });
+      });
+    };
+
+    try {
+      render(<BotsPage />);
+
+      await waitFor(() => {
+        expect(wsListener).not.toBeNull();
+        expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: OFF");
+        expect(screen.getByText("1 bots")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByText("Daily Ops Report"));
+      await waitFor(() => {
+        expect(screen.getByTestId("bot-pages-viewer")).toBeTruthy();
+      });
+
+      estopState = true;
+      estopEpoch = 2;
+      emitWsBotEvent({
+        type: "bot.estop_changed",
+        payload: { active: true, estopEpoch: 2, channel: "mobile", reason: "remote_estop" },
+        ts: "2026-11-25T12:00:00.000Z",
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: ACTIVE");
+      });
+
+      const fetchesAfterEstop = statusFetchCount;
+      act(() => {
+        wsListener?.({
+          type: "events",
+          events: [
+            {
+              seq: 99,
+              sessionId: null,
+              type: "bot.estop_changed",
+              payload: { active: true, estopEpoch: 2, channel: "mobile", reason: "remote_estop" },
+              ts: "2026-11-25T12:00:00.000Z",
+            },
+          ],
+        });
+      });
+      await Promise.resolve();
+      expect(statusFetchCount).toBe(fetchesAfterEstop);
+
+      liveBots = [
+        ...liveBots,
+        {
+          botId: "bot-ops-2",
+          slug: "ops-two",
+          displayName: "Ops Two",
+          kind: "specialist",
+          role: "Billing Watch",
+          soulSha256: HEX_B,
+          autonomyLevel: 1,
+          execTier: 1,
+          policyEpoch: 1,
+          state: "active",
+        },
+      ];
+      emitWsBotEvent({
+        type: "bot.updated",
+        payload: {
+          botId: "bot-ops-2",
+          slug: "ops-two",
+          displayName: "Ops Two",
+          state: "active",
+          policyEpoch: 1,
+          action: "created",
+        },
+        ts: "2026-11-25T12:00:01.000Z",
+      });
+      await waitFor(() => {
+        expect(screen.getByText("2 bots")).toBeTruthy();
+      });
+
+      liveCards = [makeSampleCards()[0] as BotCardItem];
+      emitWsBotEvent({
+        type: "bot.approval_created",
+        payload: {
+          approvalId: "appr-1",
+          botId: "bot-chief",
+          runId: "run-1",
+          actionClass: "send",
+          policyEpoch: 3,
+          expiresAt: "2026-11-26T00:00:00.000Z",
+        },
+        ts: "2026-11-25T12:00:02.000Z",
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("needs-you-count").textContent).toBe("1");
+      });
+
+      liveCards = [];
+      emitWsBotEvent({
+        type: "bot.approval_resolved",
+        payload: {
+          approvalId: "appr-1",
+          botId: "bot-chief",
+          runId: "run-1",
+          status: "approved",
+          channel: "desktop",
+          resolvedBy: "local-human",
+          policyEpoch: 3,
+        },
+        ts: "2026-11-25T12:00:03.000Z",
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("needs-you-count").textContent).toBe("0");
+      });
+
+      liveLibrary = [];
+      emitWsBotEvent({
+        type: "bot.page_updated",
+        payload: {
+          pageId: "page-daily-1",
+          botId: "bot-chief",
+          action: "revoked",
+          visibility: "private",
+          updatedAt: "2026-11-25T12:00:04.000Z",
+        },
+        ts: "2026-11-25T12:00:04.000Z",
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("bot-pages-viewer")).toBeNull();
+      });
+
+      liveDeliverables = [
+        {
+          deliverableId: "del-1",
+          type: "pdf",
+          receiptState: "sealed",
+        },
+      ];
+      emitWsBotEvent({
+        type: "bot.deliverable_sealed",
+        payload: {
+          deliverableId: "del-1",
+          botId: "bot-chief",
+          runId: "run-live-1",
+          type: "pdf",
+          artifactSha256: HEX_A,
+          sealedSha256: HEX_B,
+          sealedAt: "2026-11-25T12:00:05.000Z",
+        },
+        ts: "2026-11-25T12:00:05.000Z",
+      });
+      await waitFor(() => {
+        expect(statusFetchCount).toBeGreaterThan(fetchesAfterEstop);
+      });
+    } finally {
+      stopRealtime();
+    }
+  });
+});

@@ -8,6 +8,14 @@ import {
   PREVIEW_BLOB_LRU_MAX_ENTRIES,
 } from "@codeden/contracts/bots";
 import { useEffect, useMemo, useState } from "react";
+import {
+  AF_BTN_DANGER,
+  AF_BTN_SECONDARY,
+  AF_INPUT_CLASS,
+  AF_SURFACE_CARD,
+  AF_SURFACE_WELL,
+  tonePillStyle,
+} from "../bot-design-tokens";
 
 export interface BlobUrlApi {
   createObjectURL: (blob: Blob) => string;
@@ -339,17 +347,28 @@ export function BotPagesViewer({
   );
 
   return (
-    <section className="p45-pages-viewer" data-testid="bot-pages-viewer">
-      <header className="p45-pages-viewer-header">
-        <h2>{bundle.title}</h2>
-        <div className="p45-pages-viewer-actions">
+    <section
+      className={`p45-pages-viewer flex flex-col gap-3 p-4 ${AF_SURFACE_CARD}`}
+      data-testid="bot-pages-viewer"
+    >
+      <header className="p45-pages-viewer-header flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-[15px] font-semibold tracking-tight text-foreground">{bundle.title}</h2>
+        <div className="p45-pages-viewer-actions flex items-center gap-2">
           {onShareRequest ? (
-            <button type="button" onClick={onShareRequest}>
+            <button
+              type="button"
+              onClick={onShareRequest}
+              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+            >
               Share Page
             </button>
           ) : null}
           {onRevokeShare ? (
-            <button type="button" onClick={onRevokeShare}>
+            <button
+              type="button"
+              onClick={onRevokeShare}
+              className={`${AF_BTN_DANGER} px-2.5 py-1 text-[11px]`}
+            >
               Revoke Share
             </button>
           ) : null}
@@ -357,12 +376,22 @@ export function BotPagesViewer({
       </header>
 
       {kpiChecks.length > 0 ? (
-        <div data-testid="kpi-verification-bar">
+        <div data-testid="kpi-verification-bar" className="flex flex-wrap gap-2">
           {kpiChecks.map((kpi) => (
-            <div key={kpi.id} data-testid={`kpi-check-${kpi.id}`}>
-              <span>{kpi.label}</span>
-              <strong>{kpi.computedValue}</strong>
-              <span data-verified={String(kpi.verified)}>
+            <div
+              key={kpi.id}
+              data-testid={`kpi-check-${kpi.id}`}
+              className={`${AF_SURFACE_WELL} flex items-center gap-2 px-3 py-1.5 text-xs`}
+            >
+              <span className="text-muted-foreground">{kpi.label}</span>
+              <strong className="font-mono text-foreground tabular-nums">
+                {kpi.computedValue}
+              </strong>
+              <span
+                data-verified={String(kpi.verified)}
+                style={tonePillStyle(kpi.verified ? "sealed" : "failed")}
+                className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+              >
                 {kpi.verified ? "KPI_VERIFIED" : "KPI_MISMATCH"}
               </span>
             </div>
@@ -371,80 +400,104 @@ export function BotPagesViewer({
       ) : null}
 
       {bundle.dataSnapshot.columns.length > 0 ? (
-        <div data-testid="host-filter-controls">
-          <input
-            aria-label="Filter rows"
-            type="text"
-            value={searchText}
-            onChange={(e) => setSearchText(e.target.value)}
-            placeholder="Filter rows..."
-          />
-          {bundle.dataSnapshot.dateColumn ? (
-            <>
-              <input
-                aria-label="Date from"
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-              />
-              <input
-                aria-label="Date to"
-                type="date"
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-              />
-            </>
-          ) : null}
-          <select
-            aria-label="Sort column"
-            value={effectiveSortColumn ?? ""}
-            onChange={(e) => setSortColumn(e.target.value || null)}
-          >
-            {bundle.dataSnapshot.columns.map((c) => (
-              <option key={c.key} value={c.key}>
-                {c.label}
-              </option>
-            ))}
-          </select>
-          <button type="button" onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}>
-            Sort: {sortDir.toUpperCase()}
-          </button>
-          <span data-testid="projected-row-count">
-            Showing {projected.rows.length} of {projected.totalMatched}
-          </span>
-          <table>
-            <thead>
-              <tr>
-                {bundle.dataSnapshot.columns.map((c) => (
-                  <th key={c.key}>{c.label}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {projected.rows.map((entry) => (
-                <tr key={entry.rowKey}>
+        <div
+          data-testid="host-filter-controls"
+          className={`${AF_SURFACE_WELL} flex flex-col gap-2.5 p-3 text-xs`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              aria-label="Filter rows"
+              type="text"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              placeholder="Filter rows..."
+              className={`${AF_INPUT_CLASS} py-1`}
+            />
+            {bundle.dataSnapshot.dateColumn ? (
+              <>
+                <input
+                  aria-label="Date from"
+                  type="date"
+                  value={dateFrom}
+                  onChange={(e) => setDateFrom(e.target.value)}
+                  className={`${AF_INPUT_CLASS} py-1`}
+                />
+                <input
+                  aria-label="Date to"
+                  type="date"
+                  value={dateTo}
+                  onChange={(e) => setDateTo(e.target.value)}
+                  className={`${AF_INPUT_CLASS} py-1`}
+                />
+              </>
+            ) : null}
+            <select
+              aria-label="Sort column"
+              value={effectiveSortColumn ?? ""}
+              onChange={(e) => setSortColumn(e.target.value || null)}
+              className={`${AF_INPUT_CLASS} py-1`}
+            >
+              {bundle.dataSnapshot.columns.map((c) => (
+                <option key={c.key} value={c.key}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+            >
+              Sort: {sortDir.toUpperCase()}
+            </button>
+            <span
+              data-testid="projected-row-count"
+              className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums"
+            >
+              Showing {projected.rows.length} of {projected.totalMatched}
+            </span>
+          </div>
+          <div className="overflow-x-auto rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]">
+            <table className="w-full border-collapse text-left text-[11.5px]">
+              <thead>
+                <tr className="border-b border-[var(--line-2,var(--border))] text-[10px] tracking-[0.07em] text-muted-foreground uppercase">
                   {bundle.dataSnapshot.columns.map((c) => (
-                    <td key={c.key}>
-                      {entry.row[c.key] === null || entry.row[c.key] === undefined
-                        ? ""
-                        : String(entry.row[c.key])}
-                    </td>
+                    <th key={c.key} className="px-3 py-2 font-bold">
+                      {c.label}
+                    </th>
                   ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-[var(--line,var(--border))]">
+                {projected.rows.map((entry) => (
+                  <tr key={entry.rowKey}>
+                    {bundle.dataSnapshot.columns.map((c) => (
+                      <td key={c.key} className="px-3 py-2 text-foreground">
+                        {entry.row[c.key] === null || entry.row[c.key] === undefined
+                          ? ""
+                          : String(entry.row[c.key])}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       ) : null}
 
       {bundle.assets.length > 0 ? (
-        <div data-testid="asset-carousel">
+        <div
+          data-testid="asset-carousel"
+          className={`${AF_SURFACE_WELL} flex flex-wrap items-center gap-2 p-2.5 text-xs`}
+        >
           <button
             type="button"
             disabled={clampedCarouselIndex <= 0}
             onClick={() =>
               setCarouselIndex((i) => Math.max(0, Math.min(i, bundle.assets.length - 1) - 1))
             }
+            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
           >
             Prev Slide
           </button>
@@ -456,6 +509,7 @@ export function BotPagesViewer({
                 Math.min(bundle.assets.length - 1, Math.min(i, bundle.assets.length - 1) + 1),
               )
             }
+            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
           >
             Next Slide
           </button>
@@ -463,9 +517,18 @@ export function BotPagesViewer({
             data-testid="carousel-window-items"
             data-active-asset={activeAsset?.assetId ?? ""}
             data-preview-url={activePreviewUrl ?? ""}
+            className="flex flex-wrap items-center gap-1.5"
           >
             {visibleAssets.map((asset) => (
-              <span key={asset.assetId} data-testid={`carousel-item-${asset.assetId}`}>
+              <span
+                key={asset.assetId}
+                data-testid={`carousel-item-${asset.assetId}`}
+                className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] ${
+                  asset.assetId === activeAsset?.assetId
+                    ? "bg-[var(--action,var(--foreground))] font-semibold text-[var(--action-ink,var(--background))]"
+                    : "border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground"
+                }`}
+              >
                 {asset.assetId}
               </span>
             ))}
@@ -478,6 +541,7 @@ export function BotPagesViewer({
         title={bundle.title}
         sandbox={bundle.sandboxAttr}
         srcDoc={bundle.html}
+        className="min-h-[280px] w-full rounded-[12px] border border-[var(--line,var(--border))] bg-white"
       />
     </section>
   );

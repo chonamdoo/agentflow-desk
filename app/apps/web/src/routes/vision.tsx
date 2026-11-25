@@ -30,19 +30,19 @@ function VisionPreview({ parsed, extraPaths }: { parsed: ParsedVision; extraPath
     <div className="space-y-5" data-testid="vision-preview">
       <div>
         <SectionLabel className="mb-2">Sections</SectionLabel>
-        <div className="space-y-1 text-[13px]">
+        <div className="divide-y divide-border overflow-hidden rounded-[var(--r-lg,12px)] border border-border bg-card text-[13px] shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
           {SECTIONS.map((s) => {
             const n = parsed[s.key].length;
             return (
-              <div key={s.key} className="flex items-center gap-2">
+              <div key={s.key} className="flex items-center gap-2.5 px-3.5 py-2.5">
                 <span
                   className={cn(
                     "size-1.5 rounded-full",
                     n ? "bg-status-done" : "bg-status-waiting",
                   )}
                 />
-                <span className={n ? "" : "text-muted-foreground"}>{s.label}</span>
-                <span className="ml-auto text-3xs text-muted-foreground tabular-nums">
+                <span className={n ? "font-medium" : "text-muted-foreground"}>{s.label}</span>
+                <span className="ml-auto font-mono text-3xs text-muted-foreground tabular-nums">
                   {n || "empty"}
                 </span>
               </div>
@@ -54,12 +54,15 @@ function VisionPreview({ parsed, extraPaths }: { parsed: ParsedVision; extraPath
         <SectionLabel className="mb-2 flex items-center gap-1.5">
           <ShieldAlert className="size-3.5" /> Protected areas
         </SectionLabel>
-        <p className="mb-2 text-2xs text-muted-foreground">
+        <p className="mb-2.5 text-2xs text-muted-foreground">
           Changes that touch these are never merged by the factory; they come to your inbox.
         </p>
-        <div className="flex flex-wrap gap-1" data-testid="protected-globs">
+        <div className="flex flex-wrap gap-1.5" data-testid="protected-globs">
           {globs.map((g) => (
-            <code key={g} className="rounded bg-muted px-1.5 py-0.5 font-mono text-3xs">
+            <code
+              key={g}
+              className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-3xs shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
+            >
               {g}
             </code>
           ))}
@@ -158,7 +161,7 @@ export function VisionPage({ projectId }: { projectId: string }) {
             />
           )}
         </div>
-        <aside className="hidden w-80 shrink-0 overflow-y-auto p-5 scroll-thin lg:block">
+        <aside className="hidden w-[360px] shrink-0 overflow-y-auto p-5 scroll-thin lg:block">
           <p className="mb-5 text-[13px] text-muted-foreground">
             The PM scores every candidate against this file and the reviewer checks changes against
             it. Keep it short and concrete.

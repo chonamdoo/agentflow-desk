@@ -79,7 +79,7 @@ export function ScheduleCard({
 
   return (
     <div
-      className="space-y-3 rounded-xl border border-border bg-card p-4"
+      className="space-y-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
       data-testid="schedule-card"
     >
       <div className="flex items-center gap-2.5">
@@ -88,14 +88,14 @@ export function ScheduleCard({
           onCheckedChange={(enabled) => actions.toggle.mutate({ item, enabled })}
           aria-label={`Enable ${a.name}`}
         />
-        <span className="text-[13px] font-medium">{on ? "Enabled" : "Disabled"}</span>
+        <span className="text-[13.5px] font-semibold">{on ? "Enabled" : "Disabled"}</span>
         <span className="ml-auto text-3xs text-muted-foreground">{why}</span>
       </div>
       <div className="space-y-1.5 border-t border-border pt-3">
         {scheduled && (
           <Row label="Next run">
             {state?.nextRunAt ? (
-              <span title={formatAt(state.nextRunAt)}>
+              <span className="tabular-nums" title={formatAt(state.nextRunAt)}>
                 {until(state.nextRunAt)}
                 {state.skipNextAt === state.nextRunAt && (
                   <span className="text-status-waiting"> · will skip</span>
@@ -118,7 +118,7 @@ export function ScheduleCard({
         </Row>
       </div>
       {item.path && (
-        <div className="rounded-lg border border-border bg-surface px-3 py-2 text-2xs">
+        <div className="rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] px-3 py-2.5 text-2xs shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
           <div className="flex items-center gap-1.5 text-muted-foreground">
             <FileCode2 className="size-3.5" /> Defined in a file; edit it there
           </div>

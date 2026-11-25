@@ -97,10 +97,13 @@ function Stage({
   const [open, setOpen] = useState(count > 0);
   const heading = (
     <span className="flex min-w-0 items-center gap-1.5">
-      <span id={headingId} className="text-[12px] leading-tight font-medium">
+      <span
+        id={headingId}
+        className="text-3xs leading-tight font-semibold uppercase tracking-[0.06em] text-[var(--fg3,var(--muted-foreground))]"
+      >
         {label}
       </span>
-      <span className="rounded-full bg-muted px-1.5 text-[10px] leading-4 text-muted-foreground tabular-nums">
+      <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-1.5 font-mono text-[10px] leading-4 text-[var(--fg3,var(--muted-foreground))] tabular-nums">
         {count}
       </span>
     </span>
@@ -109,18 +112,17 @@ function Stage({
     return (
       <section
         aria-labelledby={headingId}
-        className="relative flex min-h-0 min-w-0 flex-col rounded-xl border border-border bg-surface/60"
+        className="relative flex min-h-0 min-w-0 flex-col rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--surface))]/80 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
         data-testid="factory-view-stage"
         data-stage={label}
       >
-        {/* The flow, left to right: an arrow in the gap to the next stage. */}
         {!last && (
           <ChevronRight
-            className="absolute top-2.5 -right-[11px] z-10 size-3.5 rounded-full bg-background text-muted-foreground/70"
+            className="absolute top-2.5 -right-[11px] z-10 size-3.5 rounded-full bg-[var(--bg,var(--background))] text-[var(--fg4,var(--muted-foreground))]"
             aria-hidden
           />
         )}
-        <header className="flex min-h-10 shrink-0 items-center gap-1 border-b border-border px-2.5 py-1.5">
+        <header className="flex min-h-10 shrink-0 items-center gap-1 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/40 px-2.5 py-1.5">
           {heading}
           <InfoHint label={label} className="ml-auto shrink-0">
             {hint}
@@ -134,7 +136,7 @@ function Stage({
   return (
     <section
       aria-labelledby={headingId}
-      className="rounded-xl border border-border bg-surface/60"
+      className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--surface))]/80 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
       data-testid="factory-view-stage"
       data-stage={label}
     >
@@ -188,21 +190,19 @@ function NeedsYou({
   return (
     <section
       aria-labelledby={headingId}
-      // On wide screens the lane takes at most about a third of the height and scrolls, so a
-      // long list never pushes the pipeline out of reach.
       className={cn(
-        "flex flex-col rounded-xl border border-status-waiting/40 bg-status-waiting/[0.04] p-2",
+        "flex flex-col rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_7%,var(--s1,var(--card)))] p-2.5 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]",
         wide && "max-h-[min(34vh,20rem)] shrink-0",
       )}
       data-testid="factory-view-needs-you"
     >
       <h2
         id={headingId}
-        className="mb-1.5 flex items-center gap-1.5 px-1 text-[12px] font-medium text-status-waiting"
+        className="mb-2 flex items-center gap-1.5 px-1 text-[12px] font-semibold text-[var(--needs,var(--status-waiting))]"
       >
         <UserRound className="size-3.5 shrink-0" aria-hidden />
         <span className="whitespace-nowrap">{NEEDS_YOU_LABEL}</span>
-        <span className="rounded-full bg-status-waiting/12 px-1.5 text-[10px] leading-4 tabular-nums">
+        <span className="rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_14%,transparent)] px-1.5 font-mono text-[10px] leading-4 tabular-nums">
           {cards.length}
         </span>
         <span className="hidden truncate font-normal text-muted-foreground sm:inline">

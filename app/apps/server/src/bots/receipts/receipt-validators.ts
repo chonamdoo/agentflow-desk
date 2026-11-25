@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import { inflateRawSync, inflateSync } from "node:zlib";
 import {
+  type AfRunReceiptPayload,
+  AfRunReceiptPayloadSchema,
   CompiledPageBundleSchema,
+  computeAfRunCompositeSha256,
   P45_DELIVERABLE_TYPES,
   type P45DeliverableValidator,
 } from "@codeden/contracts/bots";
@@ -138,20 +141,7 @@ export function computeSealedSha256(parts: {
   return sha256Hex(canonical);
 }
 
-export function computeAfRunCompositeSha256(parts: {
-  readonly afRunId: string;
-  readonly headCommitSha: string;
-  readonly runDoneEventSha256: string;
-  readonly scopeExecOutputSha256: string;
-}): string {
-  const canonical = JSON.stringify([
-    parts.afRunId,
-    parts.headCommitSha,
-    parts.runDoneEventSha256,
-    parts.scopeExecOutputSha256,
-  ]);
-  return sha256Hex(canonical);
-}
+export { type AfRunReceiptPayload, AfRunReceiptPayloadSchema, computeAfRunCompositeSha256 };
 
 const LEAK_PATTERNS: ReadonlyArray<{ readonly code: string; readonly re: RegExp }> = [
   {
@@ -1893,31 +1883,6 @@ const externalEffectValidator: DeliverableValidator = {
   },
 };
 
-export const AfRunReceiptPayloadSchema = z
-  .object({
-    type: z.literal("af_run").optional(),
-    delegationId: z.string().trim().min(1).optional(),
-    stepId: z.string().trim().min(1),
-    afRunId: z.string().trim().min(1),
-    repoId: z.string().trim().min(1),
-    headCommitSha: z.string().regex(LOWER_HEX_40_RE),
-    runDoneEventSha256: z.string().regex(LOWER_HEX_64_RE),
-    tamperVerdictSha256: z.string().regex(LOWER_HEX_64_RE),
-    scopeExecOutputSha256: z.string().regex(LOWER_HEX_64_RE),
-    compositeArtifactSha256: z.string().regex(LOWER_HEX_64_RE),
-    evidence: z
-      .object({
-        diffSummary: z.string().min(1),
-        scopeExecOutputSha256: z.string().regex(LOWER_HEX_64_RE),
-        visualEvidenceSha256: z.string().regex(LOWER_HEX_64_RE).optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
-
-export type AfRunReceiptPayload = z.infer<typeof AfRunReceiptPayloadSchema>;
-
 export const TrustedAfVerificationSchema = z
   .object({
     stepId: z.string().trim().min(1),
@@ -1954,10 +1919,32 @@ const afRunValidator: DeliverableValidator = {
     }
     const payloadResult = AfRunReceiptPayloadSchema.safeParse(parsedJson);
     if (!payloadResult.success) {
-      findings.push({
-        code: "af_run_invalid_schema",
-        message: "Invalid af_run evidence payload or unexpected fields",
-      });
+      let mappedCustomIssue = false;
+      for (const issue of payloadResult.error.issues) {
+        if (issue.code === "custom" && issue.path[0] === "compositeArtifactSha256") {
+          findings.push({
+            code: "af_run_composite_hash_mismatch",
+            message: "af_run compositeArtifactSha256 does not match deterministic binding",
+          });
+          mappedCustomIssue = true;
+        } else if (
+          issue.code === "custom" &&
+          issue.path[0] === "evidence" &&
+          issue.path[1] === "scopeExecOutputSha256"
+        ) {
+          findings.push({
+            code: "af_run_verification_mismatch",
+            message: "af_run evidence.scopeExecOutputSha256 does not match top-level hash",
+          });
+          mappedCustomIssue = true;
+        }
+      }
+      if (!mappedCustomIssue) {
+        findings.push({
+          code: "af_run_invalid_schema",
+          message: "Invalid af_run evidence payload or unexpected fields",
+        });
+      }
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
     const specResult = AfRunSpecSchema.safeParse(artifact.spec);

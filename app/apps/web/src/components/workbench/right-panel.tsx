@@ -39,8 +39,11 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const active = tab === "thread" && !showChild ? "diff" : tab;
 
   return (
-    <aside style={{ width }} className="flex h-full shrink-0 flex-col bg-panel">
-      <div className="flex h-12 shrink-0 items-center gap-0.5 border-b border-border px-2">
+    <aside
+      style={{ width }}
+      className="flex h-full shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--panel))]"
+    >
+      <div className="flex h-12 shrink-0 items-center gap-0.5 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/60 px-2">
         <div
           className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
           role="tablist"
@@ -118,9 +121,10 @@ function TabButton({
       title={label}
       onClick={onClick}
       className={cn(
-        "flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground",
-        active && "bg-accent text-foreground",
-        accent && "text-chart-4",
+        "flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-[var(--fg3,var(--muted-foreground))] transition-all hover:bg-[var(--s2,var(--accent))]/70 hover:text-[var(--fg,var(--foreground))]",
+        active &&
+          "bg-[var(--s2,var(--accent))] text-[var(--fg,var(--foreground))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]",
+        accent && "text-[var(--sealed,oklch(0.720_0.170_278))]",
       )}
     >
       <Icon className="size-3.5" />

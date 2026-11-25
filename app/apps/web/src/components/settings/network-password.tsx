@@ -15,10 +15,12 @@ function GeneratedPassword({ value, onDone }: { value: string; onDone: () => voi
   const [copied, setCopied] = useState(false);
   return (
     <div
-      className="rounded-lg border border-primary/30 bg-primary/[0.06] p-3"
+      className="rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_35%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] p-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
       data-testid="generated-password"
     >
-      <div className="text-2xs font-medium text-primary">Your new password (shown once)</div>
+      <div className="text-2xs font-medium text-[var(--ember,var(--primary))]">
+        Your new password (shown once)
+      </div>
       <div className="mt-1.5 flex flex-wrap items-center gap-2">
         <code className="min-w-0 flex-1 font-mono text-[15px] break-all select-all">{value}</code>
         <Button

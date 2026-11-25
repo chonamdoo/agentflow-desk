@@ -1,10 +1,27 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { afActionKey } from "@codeden/contracts";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { z } from "zod";
 import type { ProjectionDb } from "../af/projection-db";
 import { type AfInvokeFn, extractRunActions, resolveActionCall } from "../af/routes-table";
 import type { AfdeskFlags } from "../afdesk-flags";
+import { parseChannelCommand, tagInboundChannelMessage } from "../channels/command-gate";
+import {
+  ConfigureDiscordSchema,
+  ConfigureSlackSchema,
+  ConfigureTelegramSchema,
+  ConfigureWhatsAppSchema,
+  type ConnectorConfigByProvider,
+  MessengerConnectorRegistry,
+} from "../channels/connector-registry";
+import {
+  buildActionTicketCard,
+  MessengerAdapterError,
+  type MessengerProvider,
+  MessengerProviderSchema,
+  type OutboundChannelCard,
+} from "../channels/connector-types";
 import {
   type ChannelBoardCardView,
   type ChannelControlBridge,
@@ -23,6 +40,7 @@ import {
   WebhookIngressError,
   WebhookProviderSchema,
 } from "../channels/webhook-ingress";
+import { WhatsAppChannelAdapter } from "../channels/whatsapp-adapter";
 import { isRemoteRequest } from "../security";
 import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
@@ -31,6 +49,9 @@ import { jsonBody } from "./validate";
 export interface ChannelRoutesDeps {
   readonly pairingStore: ChannelPairingStore;
   readonly gateway?: ChannelGateway;
+  readonly connectorRegistry?: MessengerConnectorRegistry;
+  readonly db?: DatabaseSync;
+  readonly ticketSigningKey?: Buffer | string;
   readonly flags: Readonly<AfdeskFlags>;
   readonly getProjectionDb: () => ProjectionDb | null | undefined;
   readonly resolveProjectPath: (projectId: string) => Promise<string | undefined>;
@@ -95,6 +116,102 @@ const IssueTicketBody = z
       .optional(),
   })
   .strict();
+
+const OutboundCardButtonSchema = z
+  .object({
+    label: z.string().min(1).max(80),
+    actionId: z.string().min(1).max(128),
+    style: z.enum(["primary", "danger", "secondary"]).optional(),
+  })
+  .strict();
+
+const OutboundCardSchema = z
+  .object({
+    title: z.string().min(1).max(150),
+    body: z.string().min(1).max(3_000),
+    project: z.string().min(1).max(128).optional(),
+    run: z.string().min(1).max(128).optional(),
+    riskLabel: z.string().min(1).max(64).optional(),
+    expiresAt: z.string().min(1).max(64).optional(),
+    buttons: z.array(OutboundCardButtonSchema).max(5).optional(),
+  })
+  .strict();
+
+const ConnectorSendBody = z
+  .object({
+    channelId: z.string().min(1).max(160).optional(),
+    text: z.string().min(1).max(4_096).optional(),
+    ticketId: z.string().min(1).max(128).optional(),
+    card: OutboundCardSchema.optional(),
+    threadId: z.string().min(1).max(128).optional(),
+    title: z.string().min(1).max(150).optional(),
+    summary: z.string().min(1).max(1_000).optional(),
+    riskLabel: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
+const ConnectorTestBody = z
+  .object({
+    channelId: z.string().min(1).max(160),
+    text: z.string().min(1).max(2_000).optional(),
+    dryRun: z.boolean().optional(),
+  })
+  .strict();
+
+const InboundTestBody = z
+  .object({
+    provider: ChannelProviderSchema,
+    senderId: z.string().min(1).max(160),
+    channelId: z.string().min(1).max(160),
+    text: z.string().max(4_096),
+  })
+  .strict();
+
+function assertLocalHumanSession(c: Context, message: string): void {
+  if (isRemoteRequest(c) || c.req.header("x-studio-actor-kind")?.trim().toLowerCase() === "bot") {
+    throw new ServiceError(403, "local_confirmation_required", message);
+  }
+}
+
+function parseConnectorProviderParam(raw: string): MessengerProvider {
+  const parsed = MessengerProviderSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw badRequest(`Unsupported messenger provider: ${raw}`, "unsupported_messenger_provider");
+  }
+  return parsed.data;
+}
+
+function parseProviderConfiguration(
+  provider: MessengerProvider,
+  rawBody: unknown,
+): ConnectorConfigByProvider {
+  if (provider === "telegram") {
+    const parsed = ConfigureTelegramSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw badRequest("Invalid Telegram connector configuration", "invalid_connector_config");
+    }
+    return { provider: "telegram", config: parsed.data };
+  }
+  if (provider === "slack") {
+    const parsed = ConfigureSlackSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw badRequest("Invalid Slack connector configuration", "invalid_connector_config");
+    }
+    return { provider: "slack", config: parsed.data };
+  }
+  if (provider === "discord") {
+    const parsed = ConfigureDiscordSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw badRequest("Invalid Discord connector configuration", "invalid_connector_config");
+    }
+    return { provider: "discord", config: parsed.data };
+  }
+  const parsed = ConfigureWhatsAppSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    throw badRequest("Invalid WhatsApp connector configuration", "invalid_connector_config");
+  }
+  return { provider: "whatsapp", config: parsed.data };
+}
 
 function createAfChannelBridge(deps: {
   getProjectionDb: () => ProjectionDb | null | undefined;
@@ -219,7 +336,10 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       pairingStore: deps.pairingStore,
       bridge,
       flags: deps.flags,
+      db: deps.db,
+      ticketSigningKey: deps.db ? (deps.ticketSigningKey ?? randomBytes(32)) : undefined,
     });
+  const registry = deps.connectorRegistry ?? new MessengerConnectorRegistry();
   const deliverCode: PairingCodeDeliverySink =
     deps.deliverPairingCode ??
     ((delivery) => {
@@ -233,7 +353,197 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       if (error instanceof ChannelGatewayError) {
         return c.json({ error: { code: error.code, message: error.message } }, error.status);
       }
+      if (error instanceof MessengerAdapterError) {
+        return c.json({ error: { code: error.code, message: error.message } }, error.status);
+      }
+      if (error instanceof ServiceError) {
+        return c.json({ error: { code: error.code, message: error.message } }, error.status as 400);
+      }
       throw error;
+    })
+    .get("/connectors", (c) => {
+      assertLocalHumanSession(c, "Listing messenger connectors requires a local human session");
+      return c.json({
+        connectors: registry.listStatuses(),
+        recentEvents: registry.listRecentEvents(),
+      });
+    })
+    .put("/connectors/:provider", async (c) => {
+      assertLocalHumanSession(
+        c,
+        "Messenger connector configuration requires a local human session",
+      );
+      const provider = parseConnectorProviderParam(c.req.param("provider"));
+      const rawBody = await c.req.json().catch(() => null);
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        throw badRequest("Expected a JSON object for connector configuration");
+      }
+      const validated = parseProviderConfiguration(provider, rawBody);
+      const status = registry.configure(validated);
+      deps.log?.(`channels: configured ${provider} connector (${status.mode})`);
+      return c.json({ connector: status });
+    })
+    .delete("/connectors/:provider", (c) => {
+      assertLocalHumanSession(c, "Disconnecting a messenger connector requires a local human");
+      const provider = parseConnectorProviderParam(c.req.param("provider"));
+      registry.remove(provider);
+      deps.log?.(`channels: disconnected ${provider} connector`);
+      return c.json({ ok: true as const, connector: registry.getStatus(provider) });
+    })
+    .post("/connectors/:provider/send", jsonBody(ConnectorSendBody), async (c) => {
+      assertLocalHumanSession(c, "Outbound channel delivery requires a local human session");
+      const provider = parseConnectorProviderParam(c.req.param("provider"));
+      const body = c.req.valid("json");
+      if (body.ticketId) {
+        const ticket = gateway.actionTickets.get(body.ticketId);
+        if (!ticket) {
+          throw notFound("Action ticket not found", "action_ticket_not_found");
+        }
+        if (ticket.provider !== provider) {
+          throw badRequest(
+            `Ticket provider (${ticket.provider}) does not match connector (${provider})`,
+            "ticket_provider_mismatch",
+          );
+        }
+        const card = buildActionTicketCard(ticket, {
+          ...(body.title ? { title: body.title } : {}),
+          ...(body.summary ? { summary: body.summary } : {}),
+          ...(body.riskLabel ? { riskLabel: body.riskLabel } : {}),
+        });
+        const delivery = await registry.sendMessage(provider, {
+          channelId: body.channelId ?? ticket.channelId,
+          card,
+          ...(body.threadId ? { threadId: body.threadId } : {}),
+        });
+        return c.json({ delivery }, delivery.ok ? 200 : 502);
+      }
+      if (!body.channelId) {
+        throw badRequest("channelId is required when ticketId is omitted", "missing_channel_id");
+      }
+      if (!body.text && !body.card) {
+        throw badRequest("Provide text, card, or ticketId for outbound delivery", "empty_message");
+      }
+      const card: OutboundChannelCard | undefined = body.card
+        ? {
+            title: body.card.title,
+            body: body.card.body,
+            ...(body.card.project ? { project: body.card.project } : {}),
+            ...(body.card.run ? { run: body.card.run } : {}),
+            ...(body.card.riskLabel ? { riskLabel: body.card.riskLabel } : {}),
+            ...(body.card.expiresAt ? { expiresAt: body.card.expiresAt } : {}),
+            ...(body.card.buttons ? { buttons: body.card.buttons } : {}),
+          }
+        : undefined;
+      const delivery = await registry.sendMessage(provider, {
+        channelId: body.channelId,
+        ...(body.text ? { text: body.text } : {}),
+        ...(card ? { card } : {}),
+        ...(body.threadId ? { threadId: body.threadId } : {}),
+      });
+      return c.json({ delivery }, delivery.ok ? 200 : 502);
+    })
+    .post("/connectors/:provider/test", jsonBody(ConnectorTestBody), async (c) => {
+      assertLocalHumanSession(c, "Connector test delivery requires a local human session");
+      const provider = parseConnectorProviderParam(c.req.param("provider"));
+      const body = c.req.valid("json");
+      const connector = registry.require(provider);
+      const request = {
+        channelId: body.channelId,
+        card: {
+          title: "AgentFlow Connectivity Check",
+          body: body.text ?? `Test delivery via ${provider}`,
+          riskLabel: "low",
+        },
+      };
+      const formattedPayload = connector.formatOutboundPayload(request);
+      if (body.dryRun !== false) {
+        return c.json({
+          ok: true as const,
+          dryRun: true as const,
+          provider,
+          formattedPayload,
+        });
+      }
+      const delivery = await registry.sendMessage(provider, request);
+      return c.json(
+        {
+          ok: delivery.ok,
+          dryRun: false as const,
+          provider,
+          formattedPayload,
+          delivery,
+        },
+        delivery.ok ? 200 : 502,
+      );
+    })
+    .get("/connectors/:provider/webhook", (c) => {
+      const provider = parseConnectorProviderParam(c.req.param("provider"));
+      if (provider !== "whatsapp") {
+        return c.json(
+          {
+            error: {
+              code: "method_not_allowed",
+              message: `GET webhook verification is not supported for ${provider}`,
+            },
+          },
+          405,
+        );
+      }
+      const connector = registry.require(provider);
+      if (!(connector instanceof WhatsAppChannelAdapter)) {
+        throw new MessengerAdapterError(
+          403,
+          "connector_not_configured",
+          "WhatsApp connector is not configured",
+        );
+      }
+      const challenge = connector.verifySubscriptionChallenge({
+        mode: c.req.query("hub.mode"),
+        token: c.req.query("hub.verify_token"),
+        challenge: c.req.query("hub.challenge"),
+      });
+      return c.text(challenge, 200);
+    })
+    .post("/connectors/:provider/webhook", async (c) => {
+      const provider = parseConnectorProviderParam(c.req.param("provider"));
+      const rawBody = Buffer.from(await c.req.arrayBuffer());
+      const headers = collectHeaders(c.req.raw.headers);
+      const normalized = registry.normalizeSignedWebhook(provider, { headers, rawBody });
+      if (normalized.kind === "challenge") {
+        if (
+          normalized.contentType === "text/plain" &&
+          typeof normalized.responseBody === "string"
+        ) {
+          return c.text(normalized.responseBody, 200);
+        }
+        return c.json(normalized.responseBody, 200);
+      }
+      if (normalized.kind === "ignored") {
+        return c.json({
+          accepted: false as const,
+          outcome: "ignored" as const,
+          reason: normalized.reason,
+          rawEventType: normalized.rawEventType,
+        });
+      }
+      const explicitToken = headers["x-channel-token"];
+      const gatewayResult = explicitToken
+        ? await gateway.handleInbound({
+            token: explicitToken,
+            payload: normalized.payload,
+            headers,
+          })
+        : await gateway.handleVerifiedConnectorInbound({
+            verifiedProvider: provider,
+            payload: normalized.payload,
+          });
+      return c.json({
+        accepted: true as const,
+        outcome: "routed" as const,
+        rawEventType: normalized.rawEventType,
+        replyTarget: normalized.replyTarget,
+        gatewayResult,
+      });
     })
     .get("/pairings", (c) =>
       c.json({
@@ -246,16 +556,7 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       return c.json({ pending }, 201);
     })
     .post("/pairings/confirm", jsonBody(ConfirmPairingBody), (c) => {
-      if (
-        isRemoteRequest(c) ||
-        c.req.header("x-studio-actor-kind")?.trim().toLowerCase() === "bot"
-      ) {
-        throw new ServiceError(
-          403,
-          "local_confirmation_required",
-          "Channel pairing must be confirmed by a local human",
-        );
-      }
+      assertLocalHumanSession(c, "Channel pairing must be confirmed by a local human");
       const body = c.req.valid("json");
       const approval = deps.pairingStore.issueLocalApprovalCapability(body.pairingId);
       const confirmed = deps.pairingStore.confirmPairingLocally({
@@ -275,37 +576,58 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       );
     })
     .delete("/pairings/:id", (c) => {
-      if (
-        isRemoteRequest(c) ||
-        c.req.header("x-studio-actor-kind")?.trim().toLowerCase() === "bot"
-      ) {
-        throw new ServiceError(
-          403,
-          "local_confirmation_required",
-          "Channel pairing revocation requires a local human session",
-        );
-      }
+      assertLocalHumanSession(c, "Channel pairing revocation requires a local human session");
       const revoked = deps.pairingStore.revokeById(c.req.param("id"));
       if (!revoked) {
         throw notFound("Paired channel not found", "channel_pairing_not_found");
       }
       return c.json({ ok: true as const });
     })
+    .get("/tickets", (c) => {
+      assertLocalHumanSession(c, "Listing channel action tickets requires a local human session");
+      return c.json({
+        tickets: gateway.actionTickets.list(),
+      });
+    })
     .post("/tickets", jsonBody(IssueTicketBody), (c) => {
-      if (
-        isRemoteRequest(c) ||
-        c.req.header("x-studio-actor-kind")?.trim().toLowerCase() === "bot"
-      ) {
-        throw new ServiceError(
-          403,
-          "local_confirmation_required",
-          "Channel action tickets can only be issued locally by a human",
-        );
-      }
+      assertLocalHumanSession(c, "Channel action tickets can only be issued locally by a human");
       const body = c.req.valid("json");
       assertNoPlaintextSecrets({ text: `${body.actionKey}\n${body.choiceKey ?? ""}` });
       const ticket = gateway.actionTickets.issue(body);
       return c.json({ ticket }, 201);
+    })
+    .delete("/tickets/:actionId", (c) => {
+      assertLocalHumanSession(c, "Channel action ticket revocation requires a local human");
+      const revoked = gateway.actionTickets.revoke(c.req.param("actionId"));
+      if (!revoked) {
+        throw notFound("Pending channel action ticket not found", "action_ticket_not_found");
+      }
+      return c.json({ ok: true as const });
+    })
+    .post("/inbound/test", jsonBody(InboundTestBody), (c) => {
+      assertLocalHumanSession(c, "Inbound command simulation requires a local human session");
+      const body = c.req.valid("json");
+      const tagged = tagInboundChannelMessage({
+        provider: body.provider,
+        senderId: body.senderId,
+        channelId: body.channelId,
+        messageId: `sim_${randomUUID().slice(0, 12)}`,
+        text: body.text,
+      });
+      assertNoPlaintextSecrets({ text: tagged.rawText });
+      const parsed = parseChannelCommand(tagged.rawText);
+      const activePairing = deps.pairingStore.findActiveBySender(body.provider, body.senderId);
+      const hasRequiredScope =
+        "requiredScope" in parsed
+          ? Boolean(activePairing?.scopes.includes(parsed.requiredScope))
+          : true;
+      return c.json({
+        taggedMessage: tagged,
+        parsedCommand: parsed,
+        senderPaired: activePairing !== null,
+        pairedRecord: activePairing ? toPublicPairedRecord(activePairing) : null,
+        wouldAllow: activePairing !== null && parsed.kind !== "rejected" && hasRequiredScope,
+      });
     })
     .post("/inbound", jsonBody(InboundPayloadSchema), async (c) => {
       const headers = collectHeaders(c.req.raw.headers);

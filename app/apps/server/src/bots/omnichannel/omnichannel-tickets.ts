@@ -1,6 +1,13 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import {
+  type ActionTicket,
+  ActionTicketSchema,
+  ApprovalChannelSchema,
+  SHA256_HEX_RE,
+} from "@codeden/contracts/bots";
 import { z } from "zod";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 
 export const GENERAL_TICKET_TTL_SECONDS = 600;
 export const HIGH_RISK_TICKET_TTL_SECONDS = 300;
@@ -46,30 +53,25 @@ export const ACTION_TICKET_SCHEMA_STATEMENTS: readonly string[] = [
     ON action_tickets(bot_id, status);`,
 ];
 
+const ACTION_TICKET_TABLES = [
+  "action_ticket_bot_epochs",
+  "action_ticket_approvals",
+  "action_tickets",
+] as const;
+
 export function initActionTicketSchema(db: DatabaseSync): void {
-  for (const stmt of ACTION_TICKET_SCHEMA_STATEMENTS) {
-    db.exec(stmt);
-  }
+  bootstrapBotSchemaIfMissing(db, ACTION_TICKET_TABLES, (database) => {
+    for (const stmt of ACTION_TICKET_SCHEMA_STATEMENTS) {
+      database.exec(stmt);
+    }
+  });
 }
 
-export const ActionTicketActionSchema = z.enum([
-  "approve",
-  "deny",
-  "skip",
-  "signoff",
-  "pause_routine",
-  "run_less_often",
-]);
+export const ActionTicketActionSchema = ActionTicketSchema.shape.action;
 
 export type ActionTicketAction = z.infer<typeof ActionTicketActionSchema>;
 
-export const ActionTicketChannelSchema = z.enum([
-  "desktop",
-  "mobile",
-  "telegram",
-  "slack",
-  "discord",
-]);
+export const ActionTicketChannelSchema = ApprovalChannelSchema;
 
 export type ActionTicketChannel = z.infer<typeof ActionTicketChannelSchema>;
 
@@ -94,26 +96,7 @@ export const ActionRiskClassSchema = z.enum([
 
 export type ActionRiskClass = z.infer<typeof ActionRiskClassSchema>;
 
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-
-export const ActionTicketSchema = z
-  .object({
-    ticketId: z.string().min(8).max(128),
-    cardId: z.string().min(1).max(128),
-    approvalId: z.string().min(1).max(128),
-    action: ActionTicketActionSchema,
-    payloadSha256: z.string().regex(SHA256_HEX_RE),
-    botId: z.string().min(1).max(128),
-    policyEpoch: z.number().int().min(1),
-    channel: ActionTicketChannelSchema,
-    deviceBinding: z.string().min(1).max(256),
-    exp: z.number().int().positive(),
-    nonce: z.string().min(16).max(64),
-    mac: z.string().regex(SHA256_HEX_RE),
-  })
-  .strict();
-
-export type ActionTicket = z.infer<typeof ActionTicketSchema>;
+export { type ActionTicket, ActionTicketSchema };
 
 export interface ChannelAuthContext {
   channel: ActionTicketChannel;

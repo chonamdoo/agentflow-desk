@@ -96,16 +96,18 @@ export function ConflictCard({
 
   return (
     <div
-      className="overflow-hidden rounded-xl border border-chart-5/30 bg-card"
+      className="overflow-hidden rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
       data-testid="conflict-card"
     >
-      <div className="flex items-center gap-2 border-b border-chart-5/15 bg-chart-5/[0.06] px-3.5 py-2">
-        <Swords className="size-4 text-chart-5" />
-        <span className="text-2xs font-semibold tracking-wider text-chart-5 uppercase">
+      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3.5 py-2">
+        <Swords className="size-4 text-[var(--needs,var(--status-waiting))]" />
+        <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
           Already running
         </span>
-        <span className="text-3xs text-muted-foreground">{ago(conflict.createdAt)}</span>
-        <code className="ml-auto rounded bg-background/60 px-1.5 py-px font-mono text-3xs text-muted-foreground">
+        <span className="text-3xs text-[var(--fg3,var(--muted-foreground))]">
+          {ago(conflict.createdAt)}
+        </span>
+        <code className="ml-auto rounded-md border border-[var(--line,var(--border))] bg-[var(--sunk,var(--background))]/70 px-1.5 py-px font-mono text-3xs text-[var(--fg3,var(--muted-foreground))]">
           {conflict.request.workKey}
         </code>
       </div>

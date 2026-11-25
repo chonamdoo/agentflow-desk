@@ -83,7 +83,7 @@ export function AfStartDialog({
           <div
             role="alert"
             data-testid="af-start-best-effort-notice"
-            className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500"
+            className="flex items-start gap-2 rounded-lg border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3 py-2 text-xs text-[var(--needs,var(--status-waiting))]"
           >
             <ShieldAlert className="mt-0.5 size-4 shrink-0" />
             <span>{BEST_EFFORT_NOTICE}</span>
@@ -123,7 +123,7 @@ export function AfStartDialog({
               data-testid="af-task-provider-select"
               value={startProvider}
               onChange={(e) => setStartProvider(e.target.value)}
-              className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground"
+              className="w-full rounded-lg border border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--background))] px-3 py-1.5 text-xs text-[var(--fg,var(--foreground))] outline-none focus:border-[var(--ring)]"
             >
               <option value="claude">Claude</option>
               <option value="codex">Codex</option>
@@ -145,7 +145,12 @@ export function AfStartDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             취소
           </Button>
-          <Button data-testid="af-start-dialog-submit" onClick={onStartSubmit} disabled={busy}>
+          <Button
+            data-testid="af-start-dialog-submit"
+            className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+            onClick={onStartSubmit}
+            disabled={busy}
+          >
             시작하기
           </Button>
         </DialogFooter>

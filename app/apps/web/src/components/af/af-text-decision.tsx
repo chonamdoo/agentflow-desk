@@ -37,9 +37,8 @@ export function AfTextDecision({
       <Button
         type="submit"
         size="sm"
-        variant="outline"
         disabled={!canSubmit}
-        className="self-start"
+        className="self-start bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
       >
         답변 전달
       </Button>

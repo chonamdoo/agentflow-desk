@@ -38,12 +38,24 @@ export function TopSessionsTable({
     <Table className="text-xs" data-testid="top-sessions">
       <TableHeader>
         <TableRow className="hover:bg-transparent">
-          <TableHead className="h-8 text-2xs">Session</TableHead>
-          <TableHead className="h-8 text-2xs">Model</TableHead>
-          <TableHead className="h-8 text-2xs">Started by</TableHead>
-          <TableHead className="h-8 text-right text-2xs">Turns</TableHead>
-          <TableHead className="h-8 text-right text-2xs">Tokens</TableHead>
-          <TableHead className="h-8 text-right text-2xs">Cost</TableHead>
+          <TableHead className="h-8 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Session
+          </TableHead>
+          <TableHead className="h-8 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Model
+          </TableHead>
+          <TableHead className="h-8 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Started by
+          </TableHead>
+          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Turns
+          </TableHead>
+          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Tokens
+          </TableHead>
+          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+            Cost
+          </TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>

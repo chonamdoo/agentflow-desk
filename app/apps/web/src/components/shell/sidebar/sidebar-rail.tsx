@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { Bot, Inbox, PanelLeftOpen, Search } from "lucide-react";
+import { Bot, Cpu, Inbox, MessageSquare, PanelLeftOpen, Search } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSnapshot } from "@/lib/queries";
@@ -25,8 +25,9 @@ function RailItem({
       <TooltipTrigger asChild>
         <div
           className={cn(
-            "relative flex size-9 pointer-coarse:size-10 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground [&>a]:flex [&>a]:size-full [&>a]:items-center [&>a]:justify-center [&>button]:flex [&>button]:size-full [&>button]:items-center [&>button]:justify-center",
-            active && "bg-sidebar-accent text-foreground",
+            "relative flex size-9 pointer-coarse:size-10 items-center justify-center rounded-[var(--r-md,9px)] text-muted-foreground transition-colors hover:bg-[var(--s2,var(--sidebar-accent))] hover:text-foreground [&>a]:flex [&>a]:size-full [&>a]:items-center [&>a]:justify-center [&>button]:flex [&>button]:size-full [&>button]:items-center [&>button]:justify-center",
+            active &&
+              "bg-[var(--s2,var(--sidebar-accent))] text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--sidebar-border))]",
           )}
         >
           {children}
@@ -46,15 +47,17 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const orchestratorActive = useIsActive("/");
   const inboxActive = useIsActive("/inbox");
+  const botsActive = useIsActive("/bots");
+  const channelsActive = useIsActive("/channels");
   const inboxCount = data?.inbox.filter((i) => i.status === "open").length ?? 0;
 
   return (
     <aside
       style={{ width: SIDEBAR.rail }}
-      className="flex h-full shrink-0 flex-col items-center bg-sidebar"
+      className="flex h-full shrink-0 flex-col items-center bg-[var(--sunk,var(--sidebar))]"
     >
       <div className="flex h-12 items-center">
-        <Logo className="size-[22px]" />
+        <Logo className="size-[22px]" small />
       </div>
       <div className="flex flex-col items-center gap-1">
         <RailItem label="Expand sidebar · Ctrl B">
@@ -80,6 +83,16 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
                 {inboxCount}
               </span>
             )}
+          </Link>
+        </RailItem>
+        <RailItem label="Bots" active={botsActive}>
+          <Link to="/bots" aria-label="Bots">
+            <Cpu className="size-4" />
+          </Link>
+        </RailItem>
+        <RailItem label="Channels" active={channelsActive}>
+          <Link to="/channels" aria-label="Channels">
+            <MessageSquare className="size-4" />
           </Link>
         </RailItem>
       </div>

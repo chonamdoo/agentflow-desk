@@ -61,9 +61,9 @@ export function ClaudeSupportRow() {
   const install = useInstallClaudeSdk();
   const state = data?.state;
   const base =
-    "flex size-6 shrink-0 items-center justify-center rounded-full transition-all duration-300";
+    "flex size-[26px] shrink-0 items-center justify-center rounded-full transition-all duration-300";
   return (
-    <div className="flex items-center gap-3 px-4 py-3 pl-8" data-check="claude-sdk">
+    <div className="flex items-center gap-3.5 px-5 py-3.5 pl-11" data-check="claude-sdk">
       {state === "ready" ? (
         <span className={cn(base, "bg-status-done/15 text-status-done")}>
           <Check className="size-3.5" strokeWidth={3} />

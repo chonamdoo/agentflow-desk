@@ -1012,6 +1012,78 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
   }
 }
 
+export const BOT_PARTITION_PREFIX = "persist:bot-" as const;
+export const BOT_PROXY_BYPASS_RULES = "<-loopback>" as const;
+export const BOT_WEBRTC_IP_HANDLING_POLICY = "disable_non_proxied_udp" as const;
+
+const BOT_PARTITION_RE = /^persist:bot-[a-zA-Z0-9_-]{1,64}$/;
+const LOOPBACK_PROXY_RULES_RE = /^(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})$/;
+
+export function isBotPartitionName(partition: string): boolean {
+  return BOT_PARTITION_RE.test(partition);
+}
+
+export function validateBotPartitionConfig(config: BotPartitionConfig): void {
+  if (!isBotPartitionName(config.partition)) {
+    throw new JailProfileError(
+      "E_INSECURE_PROFILE",
+      `Bot partition must match persist:bot-<id>, got "${config.partition}"`,
+    );
+  }
+  const proxyMatch = LOOPBACK_PROXY_RULES_RE.exec(config.proxyRules);
+  const parsedPort = proxyMatch?.[1] ? Number(proxyMatch[1]) : NaN;
+  if (!proxyMatch || !Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+    throw new JailProfileError(
+      "E_INVALID_PROXY",
+      `Bot partition proxyRules must target loopback host:port, got "${config.proxyRules}"`,
+    );
+  }
+  if (config.proxyBypassRules !== BOT_PROXY_BYPASS_RULES) {
+    throw new JailProfileError(
+      "E_INSECURE_PROFILE",
+      `Bot partition proxyBypassRules must equal "${BOT_PROXY_BYPASS_RULES}", got "${config.proxyBypassRules}"`,
+    );
+  }
+  if (config.denyAllPermissions !== true) {
+    throw new JailProfileError(
+      "E_INSECURE_PROFILE",
+      "Bot partition must enforce denyAllPermissions",
+    );
+  }
+  if (config.webrtcIPHandlingPolicy !== BOT_WEBRTC_IP_HANDLING_POLICY) {
+    throw new JailProfileError(
+      "E_INSECURE_PROFILE",
+      `Bot partition must enforce webrtcIPHandlingPolicy "${BOT_WEBRTC_IP_HANDLING_POLICY}"`,
+    );
+  }
+  if (
+    config.webPreferences.webSecurity !== true ||
+    config.webPreferences.nodeIntegration !== false ||
+    config.webPreferences.contextIsolation !== true ||
+    config.webPreferences.sandbox !== true
+  ) {
+    throw new JailProfileError(
+      "E_INSECURE_PROFILE",
+      "Bot partition webPreferences must lock webSecurity, contextIsolation, sandbox, and disable nodeIntegration",
+    );
+  }
+  const winAbs = /^[a-zA-Z]:[\\/]/.test(config.downloadsDir);
+  if (
+    !config.downloadsDir ||
+    /[\0\r\n"]/.test(config.downloadsDir) ||
+    (!isAbsolute(config.downloadsDir) && !winAbs)
+  ) {
+    throw new JailProfileError("E_INVALID_WORKSPACE", "Invalid downloadsDir for bot partition");
+  }
+  const normDownloads = config.downloadsDir.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  if (normDownloads.split("/").includes("..") || SENSITIVE_PATH_SEGMENTS_RE.test(normDownloads)) {
+    throw new JailProfileError(
+      "E_INVALID_WORKSPACE",
+      `Unsafe downloadsDir "${config.downloadsDir}" for bot partition`,
+    );
+  }
+}
+
 export function buildBotPartitionConfig(
   botId: string,
   workspaceDir: string,
@@ -1051,13 +1123,13 @@ export function buildBotPartitionConfig(
     throw new JailProfileError("E_INVALID_WORKSPACE", "Invalid workspaceDir traversal");
   }
   const formattedHost = host.includes(":") ? `[${host}]` : host;
-  return {
-    partition: `persist:bot-${safeId}`,
+  const config: BotPartitionConfig = {
+    partition: `${BOT_PARTITION_PREFIX}${safeId}`,
     proxyRules: `${formattedHost}:${port}`,
-    proxyBypassRules: "<-loopback>",
+    proxyBypassRules: BOT_PROXY_BYPASS_RULES,
     downloadsDir: join(workspaceDir, "_downloads"),
     denyAllPermissions: true,
-    webrtcIPHandlingPolicy: "disable_non_proxied_udp",
+    webrtcIPHandlingPolicy: BOT_WEBRTC_IP_HANDLING_POLICY,
     webPreferences: {
       webSecurity: true,
       nodeIntegration: false,
@@ -1065,4 +1137,6 @@ export function buildBotPartitionConfig(
       sandbox: true,
     },
   };
+  validateBotPartitionConfig(config);
+  return config;
 }

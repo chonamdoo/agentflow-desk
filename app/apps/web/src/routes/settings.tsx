@@ -110,7 +110,7 @@ export function SettingsPage({ section }: { section: string }) {
       <div className="shrink-0 border-b border-border px-4 py-2 md:hidden">
         <select
           aria-label="Settings section"
-          className="h-10 w-full rounded-lg border border-border bg-background px-3 text-[13px]"
+          className="h-10 w-full rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,var(--background))] px-3 text-[13px]"
           value={active?.id}
           onChange={(e) =>
             void navigate({ to: "/settings/$section", params: { section: e.target.value } })
@@ -125,31 +125,38 @@ export function SettingsPage({ section }: { section: string }) {
         </select>
       </div>
       <div className="flex min-h-0 flex-1">
-        <nav className="hidden w-56 shrink-0 space-y-0.5 border-r border-border p-3 md:block">
+        <nav className="hidden w-[212px] shrink-0 space-y-0.5 border-r border-border p-4 md:block">
           {SECTIONS.map((s) => (
             <Link
               key={s.id}
               to="/settings/$section"
               params={{ section: s.id }}
+              aria-current={s.id === active?.id ? "page" : undefined}
               className={cn(
-                "flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground pointer-coarse:h-10",
-                s.id === active?.id && "bg-accent text-foreground",
+                "flex h-8 items-center gap-2.5 rounded-[var(--r-md,9px)] px-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-[var(--s1,var(--accent))] hover:text-foreground pointer-coarse:h-10",
+                s.id === active?.id &&
+                  "bg-[var(--s2,var(--accent))] font-medium text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/18%)]",
               )}
             >
-              <s.icon className={cn("size-4", s.id === active?.id && "text-primary")} />
+              <s.icon
+                className={cn(
+                  "size-4",
+                  s.id === active?.id && "text-[var(--ember,var(--primary))]",
+                )}
+              />
               {s.label}
             </Link>
           ))}
-          <div className="my-2 h-px bg-border" />
+          <div className="my-2.5 h-px bg-border" />
           <Link
             to="/agents"
-            className="flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[13px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+            className="flex h-8 items-center gap-2.5 rounded-[var(--r-md,9px)] px-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-[var(--s1,var(--accent))] hover:text-foreground"
           >
             <SlidersHorizontal className="size-4" /> Agent configuration
           </Link>
           <Link
             to="/setup"
-            className="flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[13px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+            className="flex h-8 items-center gap-2.5 rounded-[var(--r-md,9px)] px-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-[var(--s1,var(--accent))] hover:text-foreground"
           >
             <Sparkles className="size-4" /> First-run setup
           </Link>

@@ -4,6 +4,16 @@ import {
   type WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
 import { useMemo, useState } from "react";
+import {
+  AF_BTN_ACTION,
+  AF_BTN_SECONDARY,
+  AF_INPUT_CLASS,
+  AF_SURFACE_CARD,
+  AF_SURFACE_WELL,
+  type ToneKey,
+  tonePillStyle,
+  toneSurfaceStyle,
+} from "../bot-design-tokens";
 import { WalkthroughSvgGraph } from "./WalkthroughSvgGraph";
 
 export interface WorktreeCockpitPanelProps {
@@ -20,11 +30,26 @@ const AF_STATUS_LABELS: Record<WorktreeCockpitSnapshot["afCompletionStatus"], st
   aborted: "af Aborted",
 };
 
-const DESK_PREVIEW_LABELS: Record<WorktreeCockpitSnapshot["deskPreviewStatus"], string> = {
-  none: "Desk Preview: None",
-  clean_preview: "Desk Preview: Clean Merge",
-  conflict_preview: "Desk Preview: Conflicts",
-  quarantined: "Desk Preview: Quarantined",
+const AF_STATUS_TONES: Record<WorktreeCockpitSnapshot["afCompletionStatus"], ToneKey> = {
+  pending: "idle",
+  running: "running",
+  run_done_verified: "done",
+  failed: "failed",
+  aborted: "refusal",
+};
+
+const MERGE_PREVIEW_LABELS: Record<WorktreeCockpitSnapshot["deskPreviewStatus"], string> = {
+  none: "Merge Preview: None",
+  clean_preview: "Merge Preview: Clean Merge",
+  conflict_preview: "Merge Preview: Conflicts",
+  quarantined: "Merge Preview: Quarantined",
+};
+
+const MERGE_PREVIEW_TONES: Record<WorktreeCockpitSnapshot["deskPreviewStatus"], ToneKey> = {
+  none: "idle",
+  clean_preview: "done",
+  conflict_preview: "needs",
+  quarantined: "taint",
 };
 
 export function WorktreeCockpitPanel({
@@ -78,30 +103,38 @@ export function WorktreeCockpitPanel({
 
   return (
     <div className="flex flex-col gap-4" data-testid="worktree-cockpit-panel">
-      <header className="flex flex-wrap items-center justify-between gap-2 rounded border p-3">
+      <header
+        className={`flex flex-wrap items-center justify-between gap-2 p-4 ${AF_SURFACE_CARD}`}
+      >
         <div>
-          <h2 className="text-sm font-semibold">{snapshot.worktree.slug}</h2>
-          <p className="text-xs text-slate-600">{snapshot.worktree.canonicalPath}</p>
+          <h2 className="text-[15px] font-semibold tracking-tight text-foreground">
+            {snapshot.worktree.slug}
+          </h2>
+          <p className="font-mono text-[11px] text-muted-foreground">
+            {snapshot.worktree.canonicalPath}
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span
             data-testid="af-completion-badge"
-            className="rounded bg-emerald-100 px-2 py-0.5 font-medium text-emerald-900"
+            style={tonePillStyle(AF_STATUS_TONES[snapshot.afCompletionStatus])}
+            className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
           >
             {AF_STATUS_LABELS[snapshot.afCompletionStatus]}
           </span>
           <span
             data-testid="desk-preview-badge"
-            className="rounded bg-slate-100 px-2 py-0.5 font-medium text-slate-800"
+            style={tonePillStyle(MERGE_PREVIEW_TONES[snapshot.deskPreviewStatus])}
+            className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
           >
-            {DESK_PREVIEW_LABELS[snapshot.deskPreviewStatus]}
+            {MERGE_PREVIEW_LABELS[snapshot.deskPreviewStatus]}
           </span>
           {snapshot.ptyViewer && !snapshot.ptyViewer.detached ? (
             <button
               type="button"
               data-testid="detach-pty-viewer-btn"
               onClick={() => onDetachPtyViewer?.(snapshot.ptyViewer?.viewerToken ?? "")}
-              className="rounded border px-2 py-0.5"
+              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
             >
               Detach Read-Only PTY
             </button>
@@ -116,15 +149,19 @@ export function WorktreeCockpitPanel({
       />
 
       {selectedNode ? (
-        <div data-testid="selected-node-summary" className="rounded border bg-blue-50 p-2 text-xs">
+        <div
+          data-testid="selected-node-summary"
+          style={toneSurfaceStyle("running")}
+          className="rounded-[12px] p-3 text-xs text-foreground"
+        >
           <span className="font-semibold">{selectedNode.label}: </span>
           <span>{selectedNode.summary}</span>
         </div>
       ) : null}
 
-      <section aria-label="Changed files" className="rounded border p-3">
-        <div className="mb-2 flex items-center justify-between text-xs">
-          <span className="font-semibold">
+      <section aria-label="Changed files" className={`p-4 ${AF_SURFACE_CARD}`}>
+        <div className="mb-2.5 flex items-center justify-between text-xs">
+          <span className="font-semibold text-foreground">
             Changed Files ({visibleFiles.length} shown / {filteredFiles.length} total)
           </span>
           {totalPages > 1 ? (
@@ -133,41 +170,44 @@ export function WorktreeCockpitPanel({
                 type="button"
                 disabled={clampedPage === 0}
                 onClick={() => setPageIndex(Math.max(0, clampedPage - 1))}
-                className="rounded border px-2 py-0.5"
+                className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[11px]`}
               >
                 Prev
               </button>
-              <span>
+              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                 {clampedPage + 1} / {totalPages}
               </span>
               <button
                 type="button"
                 disabled={clampedPage >= totalPages - 1}
                 onClick={() => setPageIndex(Math.min(totalPages - 1, clampedPage + 1))}
-                className="rounded border px-2 py-0.5"
+                className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[11px]`}
               >
                 Next
               </button>
             </div>
           ) : null}
         </div>
-        <ul data-testid="cockpit-file-list" className="divide-y text-xs">
+        <ul
+          data-testid="cockpit-file-list"
+          className={`${AF_SURFACE_WELL} divide-y divide-[var(--line,var(--border))] px-3 text-xs`}
+        >
           {visibleFiles.map((file) => (
             <li
               key={file.filePath}
               data-testid="cockpit-file-row"
-              className="flex items-center justify-between py-1"
+              className="flex items-center justify-between py-2"
             >
-              <span className="font-mono">{file.filePath}</span>
-              <span className="text-slate-600">{file.summary}</span>
+              <span className="font-mono text-foreground">{file.filePath}</span>
+              <span className="font-mono text-[11px] text-muted-foreground">{file.summary}</span>
             </li>
           ))}
         </ul>
       </section>
 
-      <section aria-label="Diff hunks" className="rounded border p-3">
-        <div className="mb-2 flex items-center justify-between text-xs">
-          <h3 className="font-semibold">
+      <section aria-label="Diff hunks" className={`p-4 ${AF_SURFACE_CARD}`}>
+        <div className="mb-2.5 flex items-center justify-between text-xs">
+          <h3 className="font-semibold text-foreground">
             Diff Hunks ({Math.min(filteredHunks.length, MAX_COCKPIT_VISIBLE_FILES)} shown /{" "}
             {filteredHunks.length} total)
           </h3>
@@ -175,7 +215,8 @@ export function WorktreeCockpitPanel({
             {snapshot.conflictPreview?.truncatedFiles ? (
               <span
                 data-testid="file-overflow-badge"
-                className="rounded bg-amber-100 px-2 py-0.5 text-amber-900"
+                style={tonePillStyle("needs")}
+                className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
               >
                 File list truncated
               </span>
@@ -184,7 +225,8 @@ export function WorktreeCockpitPanel({
             snapshot.conflictPreview?.truncatedHunks ? (
               <span
                 data-testid="hunk-overflow-badge"
-                className="rounded bg-amber-100 px-2 py-0.5 text-amber-900"
+                style={tonePillStyle("needs")}
+                className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
               >
                 {filteredHunks.length > MAX_COCKPIT_VISIBLE_FILES
                   ? `+${filteredHunks.length - MAX_COCKPIT_VISIBLE_FILES} more hunks`
@@ -193,32 +235,40 @@ export function WorktreeCockpitPanel({
             ) : null}
           </div>
         </div>
-        <div data-testid="cockpit-hunk-list" className="flex flex-col gap-2">
+        <div data-testid="cockpit-hunk-list" className="flex flex-col gap-2.5">
           {filteredHunks.slice(0, MAX_COCKPIT_VISIBLE_FILES).map((hunk) => (
             <article
               key={hunk.hunkId}
               data-testid="cockpit-hunk-card"
-              className="rounded border p-2"
+              className="overflow-hidden rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]"
             >
-              <div className="mb-1 flex items-center justify-between text-xs font-mono">
-                <span>{hunk.filePath}</span>
-                <span>{hunk.header}</span>
+              <div className="flex items-center justify-between border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-3 py-2 font-mono text-[11px]">
+                <span className="font-semibold text-foreground">{hunk.filePath}</span>
+                <span className="text-muted-foreground">{hunk.header}</span>
               </div>
-              <pre className="overflow-x-auto text-xs">{hunk.snippet}</pre>
+              <pre className="overflow-x-auto px-3 py-2 font-mono text-[11px] leading-[1.7] text-foreground">
+                {hunk.snippet}
+              </pre>
             </article>
           ))}
         </div>
       </section>
 
-      <section aria-label="Queued follow-ups" className="rounded border p-3">
-        <h3 className="mb-2 text-xs font-semibold">
+      <section aria-label="Queued follow-ups" className={`p-4 ${AF_SURFACE_CARD}`}>
+        <h3 className="mb-2.5 text-xs font-semibold text-foreground">
           Follow-Up Queue ({visibleFollowUps.length} / {MAX_FOLLOW_UPS_PER_WORKTREE})
         </h3>
-        <ul data-testid="followup-queue-list" className="divide-y text-xs">
+        <ul
+          data-testid="followup-queue-list"
+          className={`${AF_SURFACE_WELL} divide-y divide-[var(--line,var(--border))] px-3 text-xs`}
+        >
           {visibleFollowUps.map((item) => (
-            <li key={item.followUpId} className="flex items-center justify-between py-1">
-              <span>{item.rawTask}</span>
-              <span className="rounded bg-slate-100 px-1.5 py-0.5">
+            <li key={item.followUpId} className="flex items-center justify-between gap-2 py-2">
+              <span className="text-foreground">{item.rawTask}</span>
+              <span
+                style={tonePillStyle(item.taint === 1 ? "taint" : "done")}
+                className="shrink-0 rounded-full px-2.5 py-0.5 font-mono text-[10.5px] font-semibold"
+              >
                 {item.taint === 1 ? "tainted" : "clean"} · {item.status}
               </span>
             </li>
@@ -228,7 +278,7 @@ export function WorktreeCockpitPanel({
 
       <form
         aria-label="Human-only active session steer"
-        className="flex items-center gap-2 rounded border p-3"
+        className={`flex items-center gap-2 p-3 ${AF_SURFACE_CARD}`}
         onSubmit={(e) => {
           e.preventDefault();
           const trimmed = steerInput.trim();
@@ -246,12 +296,12 @@ export function WorktreeCockpitPanel({
           onChange={(e) => setSteerInput(e.target.value)}
           disabled={!canSteer}
           placeholder="Human-only steer active coding session..."
-          className="flex-1 rounded border px-2 py-1 text-xs"
+          className={`${AF_INPUT_CLASS} flex-1`}
         />
         <button
           type="submit"
           disabled={!canSteer || steerInput.trim().length === 0}
-          className="rounded border px-3 py-1 text-xs font-medium"
+          className={AF_BTN_ACTION}
         >
           Steer Active Session
         </button>

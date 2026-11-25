@@ -56,6 +56,11 @@ async function copyIndex(realIndex: string, tmp: string): Promise<void> {
   await utimes(tmp, atime, mtime);
 }
 
+function tempIndexPrefix(sessionId?: string): string {
+  if (!sessionId) return "codeden-index-";
+  return `codeden-index-${refComponent(sessionId).slice(0, 24)}-`;
+}
+
 /**
  * Write the full working tree (tracked + untracked, minus ignored files) as a tree object
  * using a temporary index seeded from a copy of the real one (for its stat cache). The
@@ -68,7 +73,7 @@ export async function snapshotTree(cwd: string, sessionId?: string): Promise<str
     ["rev-parse", "--path-format=absolute", "--git-path", "index"],
     { sessionId },
   );
-  const tmpDir = await mkdtemp(join(tmpdir(), "codeden-index-"));
+  const tmpDir = await mkdtemp(join(tmpdir(), tempIndexPrefix(sessionId)));
   const tmp = join(tmpDir, "index");
   try {
     await copyIndex(realIndex, tmp);
@@ -207,7 +212,7 @@ export async function restoreFiles(
 
   for (const path of deleted) await rm(join(top, path), { force: true });
   if (restored.length > 0) {
-    const tmpDir = await mkdtemp(join(tmpdir(), "codeden-index-"));
+    const tmpDir = await mkdtemp(join(tmpdir(), tempIndexPrefix(sessionId)));
     const tmp = join(tmpDir, "index");
     try {
       const env = { GIT_INDEX_FILE: tmp, TMPDIR: tmpDir };

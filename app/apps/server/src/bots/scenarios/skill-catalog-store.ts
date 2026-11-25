@@ -5,6 +5,7 @@ import {
   SkillManifestEntrySchema,
   type SkillOrigin,
 } from "@codeden/contracts/bots";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import {
   canonicalJson,
   defaultP45SecretScanner,
@@ -51,9 +52,17 @@ export interface BotRunSkillActivationRecord {
   readonly activatedAt: number;
 }
 
+const P45_SKILL_CATALOG_TABLES = [
+  "bot_skill_catalog",
+  "bot_skill_script_approvals",
+  "bot_run_skill_activations",
+  "bot_run_skill_ref_reads",
+] as const;
+
 export function ensureP45SkillCatalogSchema(db: DatabaseSync): void {
   db.exec("PRAGMA foreign_keys = ON;");
-  db.exec(`
+  bootstrapBotSchemaIfMissing(db, P45_SKILL_CATALOG_TABLES, (database) => {
+    database.exec(`
     CREATE TABLE IF NOT EXISTS bot_skill_catalog (
       bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
       skill_id TEXT NOT NULL CHECK (length(trim(skill_id)) > 0),
@@ -108,6 +117,7 @@ export function ensureP45SkillCatalogSchema(db: DatabaseSync): void {
       PRIMARY KEY (run_id, bot_id, seq)
     );
   `);
+  });
 }
 
 interface RawCatalogRow {

@@ -45,14 +45,14 @@ function dispatchStateDisplay(state: AfIncidentDispatchRecord["state"]): {
   if (state === "pending_confirmation") {
     return {
       label: "확인 대기",
-      tone: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+      tone: "border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] text-[var(--needs,var(--status-waiting))]",
       code: "pending_confirmation",
     };
   }
   if (state === "confirmed") {
     return {
       label: "등록 완료",
-      tone: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+      tone: "border-[color-mix(in_oklch,var(--done,var(--status-done))_40%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] text-[var(--done,var(--status-done))]",
       code: "confirmed",
     };
   }
@@ -65,9 +65,16 @@ function dispatchStateDisplay(state: AfIncidentDispatchRecord["state"]): {
     response_lost: "응답 유실",
     other: "전송 실패",
   };
+  const isRefusal =
+    kind === "rate_limited" ||
+    kind === "queue_saturated" ||
+    kind === "offline" ||
+    kind === "response_lost";
   return {
     label: labels[kind] ?? "전송 실패",
-    tone: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+    tone: isRefusal
+      ? "border-[color-mix(in_oklch,var(--refusal,oklch(0.705_0.050_250))_40%,transparent)] bg-[color-mix(in_oklch,var(--refusal,oklch(0.705_0.050_250))_12%,transparent)] text-[var(--refusal,oklch(0.705_0.050_250))]"
+      : "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_40%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_12%,transparent)] text-[var(--failed,var(--status-failed))]",
     code: kind,
   };
 }
@@ -172,21 +179,26 @@ export function AfIncidentDraftPanel({
 
   return (
     <div className="flex flex-col gap-4" data-testid="incident-draft-panel">
-      <section className="rounded-lg border border-border bg-card p-4">
+      <section className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-semibold">A. 공유 초안 확인</h3>
-            <p className="text-xs text-muted-foreground">
-              초안 ID: <code data-testid="incident-selected-id">{draft.draft_id}</code> · 상태:{" "}
-              <span>{draft.status}</span> · 가시성: <span>{draft.visibility}</span>
+            <h3 className="text-sm font-semibold text-[var(--fg,var(--foreground))]">
+              A. 공유 초안 확인
+            </h3>
+            <p className="text-xs text-[var(--fg3,var(--muted-foreground))]">
+              초안 ID:{" "}
+              <code className="font-mono" data-testid="incident-selected-id">
+                {draft.draft_id}
+              </code>{" "}
+              · 상태: <span>{draft.status}</span> · 가시성: <span>{draft.visibility}</span>
             </p>
           </div>
           <span
             data-testid="incident-external-status-badge"
             className={
               externalEnabledForTarget
-                ? "rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300"
-                : "rounded-full border border-border bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground"
+                ? "rounded-full border border-[color-mix(in_oklch,var(--done,var(--status-done))_40%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] px-2.5 py-0.5 text-xs font-medium text-[var(--done,var(--status-done))]"
+                : "rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 py-0.5 text-xs font-medium text-[var(--fg3,var(--muted-foreground))]"
             }
           >
             {externalEnabledForTarget ? "외부 전송 켜짐" : "외부 전송 꺼짐 (기본값)"}
@@ -196,7 +208,7 @@ export function AfIncidentDraftPanel({
         {isPrivate && (
           <div
             data-testid="incident-private-block-banner"
-            className="mt-3 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+            className="mt-3 rounded-lg border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_40%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_12%,transparent)] px-3 py-2 text-xs text-[var(--failed,var(--status-failed))]"
           >
             민감 신고 — 외부 전송 차단: 민감한 신고는 로컬 비공개 저장소에만 보관되며 승인·외부
             발송할 수 없습니다.
@@ -206,7 +218,7 @@ export function AfIncidentDraftPanel({
         {!isPrivate && isUnclassified && (
           <div
             data-testid="incident-unclassified-block-banner"
-            className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+            className="mt-3 rounded-lg border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3 py-2 text-xs text-[var(--needs,var(--status-waiting))]"
           >
             미분류 초안 — 외부 전송 차단: 계약 지문(fingerprint)이 없는 초안은 승인·외부 발송할 수
             없습니다.
@@ -214,29 +226,44 @@ export function AfIncidentDraftPanel({
         )}
 
         <div className="mt-4 grid gap-3 md:grid-cols-2">
-          <div className="rounded-md border border-border/70 bg-background/50 p-3">
-            <div className="text-xs font-medium text-muted-foreground">기대 결과</div>
-            <p className="mt-1 text-xs" data-testid="incident-expected-result">
+          <div className="rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
+            <div className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
+              기대 결과
+            </div>
+            <p
+              className="mt-1.5 text-xs text-[var(--fg,var(--foreground))]"
+              data-testid="incident-expected-result"
+            >
               {expectation.expected}
             </p>
           </div>
-          <div className="rounded-md border border-border/70 bg-background/50 p-3">
-            <div className="text-xs font-medium text-muted-foreground">실제 결과</div>
-            <p className="mt-1 text-xs" data-testid="incident-actual-result">
+          <div className="rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
+            <div className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
+              실제 결과
+            </div>
+            <p
+              className="mt-1.5 text-xs text-[var(--fg,var(--foreground))]"
+              data-testid="incident-actual-result"
+            >
               {expectation.actual}
             </p>
           </div>
         </div>
 
-        <div className="mt-3 rounded-md border border-border/70 bg-background/50 p-3">
-          <div className="text-xs font-medium text-muted-foreground">미확인 항목</div>
+        <div className="mt-3 rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
+          <div className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
+            미확인 항목
+          </div>
           {unknowns.length === 0 ? (
-            <p className="mt-1 text-xs text-muted-foreground" data-testid="incident-unknowns-empty">
+            <p
+              className="mt-1.5 text-xs text-[var(--fg3,var(--muted-foreground))]"
+              data-testid="incident-unknowns-empty"
+            >
               미확인 항목 없음
             </p>
           ) : (
             <ul
-              className="mt-1 list-disc space-y-1 pl-4 text-xs"
+              className="mt-1.5 list-disc space-y-1 pl-4 text-xs text-[var(--fg2,var(--foreground))]"
               data-testid="incident-unknowns-list"
             >
               {unknowns.map((item) => (
@@ -246,14 +273,16 @@ export function AfIncidentDraftPanel({
           )}
         </div>
 
-        <div className="mt-3 rounded-md border border-border/70 bg-background/50 p-3">
-          <div className="text-xs font-medium text-muted-foreground">공유 필드 (허용 목록)</div>
+        <div className="mt-3 rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
+          <div className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
+            공유 필드 (허용 목록)
+          </div>
           {sharedFields && (
             <div className="mt-2 flex flex-wrap gap-1.5" data-testid="incident-shared-fields">
               {Object.keys(sharedFields).map((field) => (
                 <span
                   key={field}
-                  className="rounded border border-border bg-muted/60 px-2 py-0.5 font-mono text-[11px]"
+                  className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[11px] text-[var(--fg2,var(--foreground))]"
                 >
                   {field}
                 </span>
@@ -262,15 +291,15 @@ export function AfIncidentDraftPanel({
           )}
           <pre
             data-testid="incident-body-preview"
-            className="mt-2 max-h-48 overflow-auto rounded bg-muted/50 p-2 font-mono text-[11px] whitespace-pre-wrap"
+            className="mt-2.5 max-h-48 overflow-auto rounded-lg border border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] p-2.5 font-mono text-[11px] text-[var(--fg2,var(--foreground))] whitespace-pre-wrap"
           >
             {draft.body}
           </pre>
         </div>
       </section>
 
-      <section className="rounded-lg border border-border bg-card p-4">
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+      <section className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
+        <h4 className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
           저장소 배정 · 기존 이슈 연결 · 신고 분리/병합
         </h4>
 
@@ -450,17 +479,17 @@ export function AfIncidentDraftPanel({
       </section>
 
       <section
-        className="rounded-lg border border-border bg-card p-4"
+        className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
         data-testid="incident-publish-section"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          <h4 className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
             공용 발송 (#180 승인 · 발송 · 재시도)
           </h4>
           {!publishSupported && (
             <span
               data-testid="incident-local-only-badge"
-              className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-700 dark:text-amber-300"
+              className="rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--needs,var(--status-waiting))]"
             >
               #180 공용 발송기 미연결 — 로컬 초안 동작만 확인 가능
             </span>
@@ -577,6 +606,7 @@ export function AfIncidentDraftPanel({
             size="sm"
             disabled={busy || !publishSupported || publishBlocked || !approvalValid || !approval}
             data-testid="incident-publish-btn"
+            className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
             onClick={() => {
               if (!approval) return;
               void runAction(async () => {
@@ -598,7 +628,7 @@ export function AfIncidentDraftPanel({
           {approvalValid && approval && (
             <span
               data-testid="incident-approval-valid-badge"
-              className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300"
+              className="rounded-full border border-[color-mix(in_oklch,var(--done,var(--status-done))_40%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--done,var(--status-done))]"
             >
               승인 유효: {approval.approval_id}
             </span>
@@ -607,7 +637,7 @@ export function AfIncidentDraftPanel({
           {needsReapproval && (
             <span
               data-testid="incident-reapproval-required-badge"
-              className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300"
+              className="rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2.5 py-0.5 text-xs font-medium text-[var(--needs,var(--status-waiting))]"
             >
               재승인 필요: 대상 저장소·동작·이슈 또는 공유 내용이 변경되었습니다.
             </span>
@@ -617,7 +647,7 @@ export function AfIncidentDraftPanel({
         {lastOutcome && (
           <div
             data-testid="incident-last-outcome"
-            className="mt-3 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs"
+            className="mt-3 rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs"
           >
             최근 발송 결과: <strong>{lastOutcome.outcome}</strong> · 외부 요청 수:{" "}
             {lastOutcome.external_requests_sent}
@@ -630,7 +660,7 @@ export function AfIncidentDraftPanel({
                   }
                   target="_blank"
                   rel="noreferrer"
-                  className="text-primary underline"
+                  className="text-[var(--human,oklch(0.735_0.145_212))] underline"
                 >
                   {lastOutcome.target_repo}#{lastOutcome.issue_number}
                 </a>
@@ -639,12 +669,19 @@ export function AfIncidentDraftPanel({
           </div>
         )}
 
-        <div className="mt-3">
-          <div className="text-xs font-medium text-muted-foreground">공용 발송 원장 상태</div>
+        <div className="mt-4">
+          <div className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
+            공용 발송 원장 상태
+          </div>
           {draftDispatches.length === 0 ? (
-            <p className="mt-1 text-xs text-muted-foreground">아직 발송 기록이 없습니다.</p>
+            <p className="mt-1.5 text-xs text-[var(--fg3,var(--muted-foreground))]">
+              아직 발송 기록이 없습니다.
+            </p>
           ) : (
-            <div className="mt-2 flex flex-col gap-2" data-testid="incident-dispatch-list">
+            <div
+              className="mt-2 overflow-hidden rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]"
+              data-testid="incident-dispatch-list"
+            >
               {draftDispatches.map((rec) => {
                 const badge = dispatchStateDisplay(rec.state);
                 const url = issueUrlFromRepoNumber(rec.target_repo, rec.issue_number);
@@ -664,14 +701,16 @@ export function AfIncidentDraftPanel({
                   <div
                     key={rec.request_marker}
                     data-testid={`incident-dispatch-row-${badge.code}`}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 px-3 py-2 text-xs"
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line,var(--border))] px-3 py-2.5 text-xs last:border-0"
                   >
                     <div className="flex flex-wrap items-center gap-2">
                       <span className={`rounded-full border px-2 py-0.5 font-medium ${badge.tone}`}>
                         {badge.label}
                       </span>
-                      <span className="font-mono text-[11px]">{rec.request_marker}</span>
-                      <span className="text-muted-foreground">
+                      <span className="font-mono text-[11px] text-[var(--fg,var(--foreground))]">
+                        {rec.request_marker}
+                      </span>
+                      <span className="font-mono text-[11px] text-[var(--fg3,var(--muted-foreground))]">
                         발생 ID: {rec.occurrence_ids.join(", ") || "-"}
                       </span>
                       {url && rec.issue_number && (
@@ -680,7 +719,7 @@ export function AfIncidentDraftPanel({
                           target="_blank"
                           rel="noreferrer"
                           data-testid="incident-confirmed-issue-link"
-                          className="font-medium text-primary underline"
+                          className="font-mono font-medium text-[var(--human,oklch(0.735_0.145_212))] underline"
                         >
                           {rec.target_repo}#{rec.issue_number}
                         </a>
@@ -722,7 +761,7 @@ export function AfIncidentDraftPanel({
       {feedback && (
         <div
           data-testid="incident-draft-feedback"
-          className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          className="rounded-lg border border-[color-mix(in_oklch,var(--done,var(--status-done))_40%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] px-3 py-2 text-xs text-[var(--done,var(--status-done))]"
         >
           {feedback}
         </div>
@@ -730,7 +769,7 @@ export function AfIncidentDraftPanel({
       {error && (
         <div
           data-testid="incident-draft-error"
-          className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+          className="rounded-lg border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_40%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_12%,transparent)] px-3 py-2 text-xs text-[var(--failed,var(--status-failed))]"
         >
           {error}
         </div>

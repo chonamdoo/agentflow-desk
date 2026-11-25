@@ -263,11 +263,13 @@ export function AfIncidentTrackingPanel({
 
   return (
     <div className="flex flex-col gap-4" data-testid="incident-tracking-panel">
-      <section className="rounded-lg border border-border bg-card p-4">
+      <section className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-semibold">B. 수정·배포 추적</h3>
-            <p className="text-xs text-muted-foreground">
+            <h3 className="text-sm font-semibold text-[var(--fg,var(--foreground))]">
+              B. 수정·배포 추적
+            </h3>
+            <p className="text-xs text-[var(--fg3,var(--muted-foreground))]">
               확인된 결함만 사람이 배정합니다. PR 생성 승인은 Core #153을 따르며, Desk는 별도 PR
               생성·병합 도구나 이슈 기반 자동 run 시작을 제공하지 않습니다.
             </p>
@@ -275,13 +277,13 @@ export function AfIncidentTrackingPanel({
           <span
             data-testid="incident-lifecycle-stage"
             data-stage={stage}
-            className="rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-xs font-semibold text-primary"
+            className="rounded-full border border-[color-mix(in_oklch,var(--ember,var(--primary))_40%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2.5 py-0.5 text-xs font-semibold text-[var(--ember,var(--primary))]"
           >
             {AF_INCIDENT_LIFECYCLE_LABELS[stage]}
           </span>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-md border border-border/70 bg-background/50 p-2.5 text-xs">
+        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5 text-xs">
           <span>
             배정 상태:{" "}
             <strong data-testid="incident-assigned-status">
@@ -299,7 +301,7 @@ export function AfIncidentTrackingPanel({
           </Button>
           {!canAssign && (
             <span
-              className="text-amber-700 dark:text-amber-300"
+              className="text-[var(--needs,var(--status-waiting))]"
               data-testid="incident-assign-blocked"
             >
               미확정 초안({draft.status})은 배정할 수 없습니다.
@@ -716,6 +718,7 @@ export function AfIncidentTrackingPanel({
             size="sm"
             disabled={busy || (isSelfReview && reviewVerdict === "approved")}
             data-testid="incident-save-tracking-btn"
+            className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
             onClick={() => void saveTracking()}
           >
             추적 정보 저장
@@ -724,16 +727,16 @@ export function AfIncidentTrackingPanel({
       </section>
 
       <section
-        className="rounded-lg border border-border bg-card p-4"
+        className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
         data-testid="incident-recurrence-section"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          <h4 className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
             구 kit 늦은 보고 집계 · 수정 포함 빌드 재발 판정 (#180 evaluate-reopen)
           </h4>
           <span
             data-testid="incident-late-old-kit-count"
-            className="rounded border border-border bg-muted px-2 py-0.5 text-xs"
+            className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-2xs tabular-nums"
           >
             구 kit 늦은 보고 집계: {tracking?.lateOldKitReports ?? 0}건
           </span>
@@ -830,6 +833,7 @@ export function AfIncidentTrackingPanel({
             <Button
               size="sm"
               data-testid="incident-goto-reopen-approval-btn"
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               onClick={() => onRequestReopenApproval(parseIssueNumber(draft.linked_issue))}
             >
               공용 발송 승인 절차로 같은 이슈 재오픈
@@ -841,7 +845,7 @@ export function AfIncidentTrackingPanel({
       {feedback && (
         <div
           data-testid="incident-tracking-feedback"
-          className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          className="rounded-lg border border-[color-mix(in_oklch,var(--done,var(--status-done))_40%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] px-3 py-2 text-xs text-[var(--done,var(--status-done))]"
         >
           {feedback}
         </div>
@@ -849,7 +853,7 @@ export function AfIncidentTrackingPanel({
       {error && (
         <div
           data-testid="incident-tracking-error"
-          className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+          className="rounded-lg border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_40%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_12%,transparent)] px-3 py-2 text-xs text-[var(--failed,var(--status-failed))]"
         >
           {error}
         </div>

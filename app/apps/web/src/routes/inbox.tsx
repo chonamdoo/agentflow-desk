@@ -1,7 +1,7 @@
 import type { InboxItem } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, CheckCheck, Inbox } from "lucide-react";
-import { useEffect, useState } from "react";
+import { AlertCircle, AlertTriangle, CheckCheck, CheckCircle2, Inbox, User } from "lucide-react";
+import { type ReactNode, useEffect, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { DismissView, useBulkDismiss } from "@/components/inbox/bulk-dismiss";
 import { FOCUSED_ENTRY, InboxEntry, inboxEntryId } from "@/components/inbox/inbox-entry";
@@ -19,11 +19,11 @@ const NO_ITEMS: InboxItem[] = [];
 /** The filters conflicts are listed and counted under (`inboxCounts`). */
 const conflictFilters: ReadonlySet<InboxFilter> = new Set(["all", "asks"]);
 
-const FILTERS: { id: InboxFilter; label: string }[] = [
+const FILTERS: { id: InboxFilter; label: string; icon?: ReactNode }[] = [
   { id: "all", label: "All" },
-  { id: "asks", label: "Needs an answer" },
-  { id: "reviews", label: "Reviews" },
-  { id: "problems", label: "Problems" },
+  { id: "asks", label: "Needs an answer", icon: <User className="size-3.5" /> },
+  { id: "reviews", label: "Reviews", icon: <CheckCircle2 className="size-3.5" /> },
+  { id: "problems", label: "Problems", icon: <AlertCircle className="size-3.5" /> },
 ];
 
 const failedRuns = (n: number) => `${n} failed run${n === 1 ? "" : "s"}`;
@@ -134,24 +134,45 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
       />
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
         <div className="mx-auto w-full max-w-3xl px-4 py-5 sm:px-6 sm:py-6">
-          <div className="mb-6 flex w-fit max-w-full flex-wrap items-center gap-1 rounded-lg border border-border bg-card/50 p-0.5 text-xs">
-            {FILTERS.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setFilter(f.id)}
-                className={cn(
-                  "flex h-7 items-center gap-1.5 rounded-md px-2.5 whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-10",
-                  filter === f.id && "bg-accent text-foreground",
-                )}
-              >
-                {f.label}
-                {countKnown(f.id) && (
-                  <span className="text-3xs tabular-nums opacity-70">{counts[f.id]}</span>
-                )}
-              </button>
-            ))}
+          <div className="mb-4 flex flex-wrap items-center gap-2" data-testid="inbox-filter-bar">
+            {FILTERS.map((f) => {
+              const active = filter === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setFilter(f.id)}
+                  className={cn(
+                    "inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-2xs font-semibold whitespace-nowrap transition-colors pointer-coarse:h-10",
+                    active
+                      ? "bg-foreground text-background shadow-none"
+                      : "bg-[var(--s2,var(--secondary))] text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))] hover:bg-[var(--s3,var(--accent))] hover:text-foreground",
+                  )}
+                >
+                  {f.icon}
+                  <span>{f.label}</span>
+                  {countKnown(f.id) && (
+                    <span
+                      className={cn(
+                        "font-mono text-3xs tabular-nums",
+                        active ? "opacity-80" : "opacity-70",
+                      )}
+                    >
+                      {counts[f.id]}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
+          {body === "list" && (
+            <p className="mb-5 text-2xs text-muted-foreground">
+              Waiting causes stay separated by filter. Computed{" "}
+              <code className="font-mono text-3xs">af</code> items resolve only through{" "}
+              <code className="font-mono text-3xs">af</code> actions and cannot be dismissed.
+            </p>
+          )}
 
           {body === "loading" ? (
             <InboxLoading />

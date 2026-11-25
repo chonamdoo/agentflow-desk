@@ -35,19 +35,23 @@ function Meter(props: {
   const { label, value, max, display, warn = true } = props;
   const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;
   const bar = !warn
-    ? "bg-status-running"
+    ? "bg-[var(--running,var(--status-running))]"
     : pct > 85
-      ? "bg-status-failed"
+      ? "bg-[var(--failed,var(--status-failed))]"
       : pct > 60
-        ? "bg-status-waiting"
-        : "bg-primary";
+        ? "bg-[var(--needs,var(--status-waiting))]"
+        : "bg-[var(--done,var(--status-done))]";
   return (
-    <div className="min-w-[9rem] flex-1 rounded-lg border border-border bg-surface px-3 py-2">
+    <div className="min-w-[9rem] flex-1 rounded-xl border border-[var(--line,var(--border))] bg-[var(--s2,var(--surface))] px-3 py-2.5 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="text-3xs tracking-wider text-muted-foreground uppercase">{label}</span>
-        <span className="text-[13px] font-medium whitespace-nowrap tabular-nums">{display}</span>
+        <span className="text-3xs font-semibold tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))] uppercase">
+          {label}
+        </span>
+        <span className="text-[13px] font-semibold whitespace-nowrap tabular-nums text-[var(--fg,var(--foreground))]">
+          {display}
+        </span>
       </div>
-      <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-muted">
+      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))]">
         <div className={cn("h-full rounded-full", bar)} style={{ width: `${pct}%` }} />
       </div>
     </div>
@@ -115,11 +119,11 @@ export function FactoryPanel({ project }: { project: Project }) {
 
   return (
     <section
-      className="overflow-hidden rounded-xl border border-border bg-card"
+      className="overflow-hidden rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
       data-testid="factory-panel"
     >
-      <div className="flex flex-wrap items-center gap-3 border-b border-border px-4 py-3">
-        <span className="flex size-8 items-center justify-center rounded-lg bg-primary/12 text-primary">
+      <div className="flex flex-wrap items-center gap-3 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/50 px-4 py-3">
+        <span className="flex size-8 items-center justify-center rounded-lg border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--ember,var(--primary))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
           <Factory className="size-4" />
         </span>
         <div>

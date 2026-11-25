@@ -176,8 +176,11 @@ export function AutomationForm({
         />
       )}
 
-      <details className="group rounded-xl border border-border bg-card" data-testid="advanced">
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5 text-[13px] font-medium [&::-webkit-details-marker]:hidden">
+      <details
+        className="group rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+        data-testid="advanced"
+      >
+        <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-[13.5px] font-semibold tracking-[-0.006em] [&::-webkit-details-marker]:hidden">
           <ChevronRight className="size-3.5 text-muted-foreground transition-transform group-open:rotate-90" />
           Advanced options
           <span className="text-3xs font-normal text-muted-foreground">

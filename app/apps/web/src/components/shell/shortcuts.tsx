@@ -63,22 +63,31 @@ export function useGlobalShortcuts() {
 export function ShortcutList() {
   const groups = ["General", "Navigation", "Panels", "Composer"] as const;
   return (
-    <div className="grid gap-5 sm:grid-cols-2">
-      {groups.map((g) => (
-        <div key={g}>
-          <div className="mb-1.5 text-2xs font-medium tracking-wider text-muted-foreground uppercase">
-            {g}
+    <div className="space-y-4">
+      <div className="grid gap-5 sm:grid-cols-2">
+        {groups.map((g) => (
+          <div key={g}>
+            <div className="mb-1.5 font-mono text-3xs font-semibold tracking-[0.085em] text-muted-foreground uppercase">
+              {g}
+            </div>
+            <div className="divide-y divide-[var(--line,var(--border))] rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+              {SHORTCUTS.filter((s) => s.group === g).map((s) => (
+                <div
+                  key={s.id}
+                  className="flex items-center justify-between gap-2 px-3 py-2 text-[12.5px]"
+                >
+                  <span className="text-foreground/90">{s.label}</span>
+                  <Hotkey keys={formatCombo(s.combo)} />
+                </div>
+              ))}
+            </div>
           </div>
-          <div className="divide-y divide-border rounded-lg border border-border">
-            {SHORTCUTS.filter((s) => s.group === g).map((s) => (
-              <div key={s.id} className="flex items-center justify-between px-3 py-1.5 text-[13px]">
-                <span>{s.label}</span>
-                <Hotkey keys={formatCombo(s.combo)} />
-              </div>
-            ))}
-          </div>
-        </div>
-      ))}
+        ))}
+      </div>
+      <p className="text-2xs text-muted-foreground">
+        Every approval can be decided without a mouse. Focus order: status badge → verified summary
+        → narrowest-scope option first.
+      </p>
     </div>
   );
 }

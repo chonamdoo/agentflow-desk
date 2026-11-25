@@ -28,9 +28,9 @@ export function PatchView({ patch }: { patch: string }) {
               : line.startsWith("@@")
                 ? "bg-primary/8 text-primary"
                 : line.startsWith("+")
-                  ? "bg-status-done/12 text-status-done"
+                  ? "bg-[color-mix(in_oklch,var(--diff-add)_14%,transparent)] text-[var(--diff-add)]"
                   : line.startsWith("-")
-                    ? "bg-status-failed/12 text-status-failed"
+                    ? "bg-[color-mix(in_oklch,var(--diff-del)_14%,transparent)] text-[var(--diff-del)]"
                     : "text-foreground/80",
           )}
         >
@@ -85,7 +85,7 @@ export function PatchDialog({
           </DialogDescription>
         </DialogHeader>
         {note && <p className="text-xs text-muted-foreground">{note}</p>}
-        <div className="max-h-[55dvh] min-h-24 overflow-auto rounded-lg border border-border bg-background/60 scroll-thin">
+        <div className="max-h-[55dvh] min-h-24 overflow-auto rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] scroll-thin">
           {error ? (
             <p className="p-4 text-xs text-status-failed">{error}</p>
           ) : !diff ? (

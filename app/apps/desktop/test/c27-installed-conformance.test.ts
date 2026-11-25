@@ -151,6 +151,65 @@ interface BundledServerHandle {
   close: () => Promise<void>;
 }
 
+function readRunnerLockPid(dataDir: string): number | undefined {
+  const lockPath = join(dataDir, "runner", "runner.json");
+  if (!existsSync(lockPath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
+    return typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0
+      ? parsed.pid
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return !isPidAlive(pid);
+}
+
+async function ensureRunnerExited(dataDir: string, knownPid?: number): Promise<void> {
+  const pid = readRunnerLockPid(dataDir) ?? knownPid;
+  if (!pid || !isPidAlive(pid)) return;
+  if (await waitForPidExit(pid, 2_000)) return;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {}
+  if (await waitForPidExit(pid, 2_000)) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {}
+  await waitForPidExit(pid, 1_000);
+}
+
+async function removeDirWithRetry(dir: string, maxAttempts = 15): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const transient = code === "ENOTEMPTY" || code === "EBUSY" || code === "EPERM";
+      if (!transient || attempt >= maxAttempts) throw error;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+}
+
 async function startBundledServer(opts: {
   distDir: string;
   dataDir: string;
@@ -184,26 +243,35 @@ async function startBundledServer(opts: {
   });
 
   const close = async () => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    await new Promise<void>((resolveExit) => {
-      const killTimer = setTimeout(() => {
+    const knownRunnerPid = readRunnerLockPid(opts.dataDir);
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolveExit) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(killTimer);
+          if (hardTimer) clearTimeout(hardTimer);
+          resolveExit();
+        };
+        let hardTimer: ReturnType<typeof setTimeout> | undefined;
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+          hardTimer = setTimeout(finish, 2_000);
+        }, 15_000);
+        child.once("exit", finish);
         try {
-          child.kill("SIGKILL");
-        } catch {}
-        resolveExit();
-      }, 5_000);
-      child.once("exit", () => {
-        clearTimeout(killTimer);
-        resolveExit();
+          child.send({ type: "shutdown", stopRunner: true });
+        } catch {
+          try {
+            child.kill("SIGTERM");
+          } catch {}
+        }
       });
-      try {
-        child.send({ type: "shutdown", stopRunner: true });
-      } catch {
-        try {
-          child.kill("SIGTERM");
-        } catch {}
-      }
-    });
+    }
+    await ensureRunnerExited(opts.dataDir, knownRunnerPid);
   };
 
   let ready: { url: string; launchUrl: string };
@@ -323,13 +391,13 @@ describe("M5 C27 installed-bundle conformance (release vs test variants)", () =>
     }
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
+      if (dir) await removeDirWithRetry(dir);
     }
-  });
+  }, 30_000);
 
-  afterAll(() => {
-    if (tmpRoot) rmSync(tmpRoot, { recursive: true, force: true });
-  });
+  afterAll(async () => {
+    if (tmpRoot) await removeDirWithRetry(tmpRoot);
+  }, 30_000);
 
   it("variant args, -test suffix, unsigned test env scrubbing, and build log missing-path detector", () => {
     expect(parseVariantArgs(["--dir"])).toMatchObject({ variant: "release", dir: true });
@@ -607,7 +675,7 @@ describe("M5 C27 installed-bundle conformance (release vs test variants)", () =>
     const reqId = "00000000-0000-4000-8000-000000000888";
 
     const setupDet = () => {
-      rmSync(detRoot, { recursive: true, force: true });
+      rmSync(detRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       mkdirSync(detRoot, { recursive: true });
       const stateRoot = join(detRoot, "state");
       const homeDir = join(detRoot, "home");

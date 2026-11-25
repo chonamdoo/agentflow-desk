@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { applyLoginShellPath } from "@codeden/providers";
 import { setDefaultAfHome } from "./af/invoke";
 import { markLoginShellPathApplied } from "./af/tools";
+import { resolveCliTailscaleMobile } from "./afdesk-flags";
 import { ensureHome } from "./paths";
 import { startServer } from "./server";
 import { ensureInstallToken } from "./token";
@@ -13,6 +14,7 @@ import { ensureInstallToken } from "./token";
 const home = process.env.CODEDEN_HOME ?? resolve(import.meta.dirname, "../../../.codeden-dev");
 const port = Number(process.env.CODEDEN_PORT ?? 4318);
 const token = ensureInstallToken(ensureHome(home).token);
+const tailscaleMobile = resolveCliTailscaleMobile(process.argv.slice(2), process.env);
 // As the CLI and the desktop app do, so a re-check also picks up tools installed meanwhile.
 await applyLoginShellPath();
 markLoginShellPathApplied();
@@ -24,6 +26,7 @@ const server = await startServer({
   token,
   enableFakeProvider: true,
   allowedOrigins: ["http://localhost:5173", "http://127.0.0.1:5173"],
+  afdeskFlags: tailscaleMobile === undefined ? undefined : { tailscaleMobile },
   log: (m) => console.log(`[codeden] ${m}`),
 });
 console.log(`[codeden] UI (vite): http://localhost:5173   API: ${server.url}`);

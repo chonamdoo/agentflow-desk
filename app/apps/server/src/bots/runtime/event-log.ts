@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 
 export const MAX_BOT_RUN_EVENT_PAYLOAD_BYTES = 8192;
 export const GENESIS_EVENT_SHA256 = "0".repeat(64);
@@ -68,18 +69,20 @@ interface HeadRow {
 }
 
 export function ensureBotRunEventsSchema(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS bot_run_events (
-      run_id TEXT NOT NULL CHECK (length(trim(run_id)) > 0),
-      seq INTEGER NOT NULL CHECK (seq >= 1),
-      type TEXT NOT NULL CHECK (length(trim(type)) > 0),
-      payload_json TEXT NOT NULL CHECK (length(CAST(payload_json AS BLOB)) <= 8192),
-      prev_sha256 TEXT NOT NULL,
-      sha256 TEXT NOT NULL,
-      at INTEGER NOT NULL CHECK (at >= 0),
-      PRIMARY KEY (run_id, seq)
-    );
-  `);
+  bootstrapBotSchemaIfMissing(db, ["bot_run_events"], (database) => {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS bot_run_events (
+        run_id TEXT NOT NULL CHECK (length(trim(run_id)) > 0),
+        seq INTEGER NOT NULL CHECK (seq >= 1),
+        type TEXT NOT NULL CHECK (length(trim(type)) > 0),
+        payload_json TEXT NOT NULL CHECK (length(CAST(payload_json AS BLOB)) <= 8192),
+        prev_sha256 TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        at INTEGER NOT NULL CHECK (at >= 0),
+        PRIMARY KEY (run_id, seq)
+      );
+    `);
+  });
 }
 
 export class BotRunEventLog {

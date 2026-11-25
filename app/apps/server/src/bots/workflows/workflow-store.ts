@@ -8,10 +8,14 @@ import type {
   WorkflowRunStatus,
   WorkflowStepKind,
 } from "@codeden/contracts/bots";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import { runInImmediateSavepoint } from "../watches/occurrence-outbox.js";
 
+const WORKFLOW_TABLES = ["workflow_runs", "workflow_step_executions", "workflow_handoffs"] as const;
+
 export function ensureWorkflowSchema(db: DatabaseSync): void {
-  db.exec(`
+  bootstrapBotSchemaIfMissing(db, WORKFLOW_TABLES, (database) => {
+    database.exec(`
     CREATE TABLE IF NOT EXISTS workflow_runs (
       workflow_run_id TEXT PRIMARY KEY CHECK (length(trim(workflow_run_id)) > 0),
       workflow_id TEXT NOT NULL CHECK (length(trim(workflow_id)) > 0),
@@ -64,6 +68,7 @@ export function ensureWorkflowSchema(db: DatabaseSync): void {
       UNIQUE (workflow_run_id, step_index, generation)
     );
   `);
+  });
 }
 
 interface RawWorkflowRunRow {

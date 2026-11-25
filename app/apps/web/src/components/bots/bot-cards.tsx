@@ -1,4 +1,15 @@
 import { useState } from "react";
+import { BotCharacter, type BotCharacterState } from "./bot-character";
+import {
+  AF_BTN_ACTION,
+  AF_BTN_DANGER,
+  AF_BTN_SECONDARY,
+  StatusGlyph,
+  type StatusGlyphKind,
+  TONE_VARS,
+  ToneBadge,
+  type ToneKey,
+} from "./bot-design-tokens";
 
 export type BotCardKind =
   | "approval"
@@ -89,13 +100,57 @@ export function formatActionDescriptorSummary(descriptor: DeskActionDescriptor):
   return parts.join(" · ");
 }
 
-const CARD_KIND_BADGES: Record<BotCardKind, string> = {
-  approval: "승인 요청",
-  question: "질문",
-  takeover: "직접 제어 필요",
-  signoff: "산출물 검수",
-  delegation: "af 코딩 위임",
-  governance: "비용·반복 점검",
+const CARD_KIND_META: Record<
+  BotCardKind,
+  {
+    label: string;
+    tone: ToneKey;
+    glyph: StatusGlyphKind;
+    characterState: BotCharacterState;
+  }
+> = {
+  approval: {
+    label: "승인 요청",
+    tone: "needs",
+    glyph: "needs",
+    characterState: "NEEDS_YOU",
+  },
+  question: {
+    label: "질문",
+    tone: "running",
+    glyph: "working",
+    characterState: "NEEDS_YOU",
+  },
+  takeover: {
+    label: "직접 제어 필요",
+    tone: "human",
+    glyph: "lock",
+    characterState: "HUMAN_CONTROL",
+  },
+  signoff: {
+    label: "산출물 검수",
+    tone: "sealed",
+    glyph: "done",
+    characterState: "READY_TO_MERGE",
+  },
+  delegation: {
+    label: "af 코딩 위임",
+    tone: "human",
+    glyph: "branch",
+    characterState: "WORKING",
+  },
+  governance: {
+    label: "비용·반복 점검",
+    tone: "needs",
+    glyph: "alert",
+    characterState: "NEEDS_YOU",
+  },
+};
+
+const ACTION_VARIANT_STYLES: Record<NonNullable<BotCardActionSpec["variant"]>, string> = {
+  primary: AF_BTN_ACTION,
+  danger: AF_BTN_DANGER,
+  secondary: AF_BTN_SECONDARY,
 };
 
 const SAFE_AF_HREF_RE =
@@ -114,9 +169,14 @@ export interface BotCardViewProps {
 export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [confirmedHuman, setConfirmedHuman] = useState(false);
-  const deskSummary = formatActionDescriptorSummary(card.descriptor);
+  const verifiedSummary = formatActionDescriptorSummary(card.descriptor);
   const isAfReadOnlyLink =
     card.isAfItem === true || card.source === "af_workflow" || card.kind === "delegation";
+  const meta = CARD_KIND_META[card.kind];
+  const isHighRisk =
+    card.descriptor.actionClass === "financial" || card.descriptor.actionClass === "destructive";
+  const needsHighlight =
+    !isAfReadOnlyLink && (card.kind === "approval" || card.kind === "takeover");
 
   const triggerAction = (action: BotCardActionType) => {
     if (isAfReadOnlyLink) return;
@@ -137,33 +197,116 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
     <article
       data-testid={`bot-card-${card.cardId}`}
       data-card-kind={card.kind}
-      className="rounded-lg border p-3 flex flex-col gap-2"
+      className="flex flex-col gap-3 rounded-[16px] bg-[var(--s1,var(--card))] p-4"
+      style={{
+        boxShadow: needsHighlight
+          ? `inset 0 1px 0 var(--hl-2, oklch(1 0 0 / 10%)), inset 0 0 0 1px color-mix(in oklch, ${TONE_VARS[meta.tone]} 32%, transparent), var(--lift-2, 0 6px 18px -6px oklch(0 0 0 / 45%))`
+          : "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px var(--line, var(--border)), var(--lift-1, 0 1px 2px oklch(0 0 0 / 28%))",
+      }}
     >
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold">{CARD_KIND_BADGES[card.kind]}</span>
-        <span className="text-xs opacity-70">{card.botName}</span>
-      </div>
+      <header className="flex flex-wrap items-center gap-2.5">
+        <BotCharacter
+          seed={`${card.botId}:${card.botName}`}
+          state={meta.characterState}
+          size={30}
+          ground="var(--s1, var(--card))"
+          testId={`bot-card-avatar-${card.cardId}`}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[12.5px] leading-[18px] font-semibold text-foreground">
+            {card.botName}
+          </div>
+          <div className="truncate font-mono text-[10px] leading-[13px] text-muted-foreground">
+            {card.approvalId} · {card.runId}
+          </div>
+        </div>
+        <ToneBadge tone={meta.tone} glyph={meta.glyph}>
+          {meta.label}
+        </ToneBadge>
+        {isHighRisk ? (
+          <ToneBadge tone="failed" glyph="lock">
+            생체 필수
+          </ToneBadge>
+        ) : null}
+      </header>
 
       <div
         data-testid={`desk-action-summary-${card.cardId}`}
-        className="rounded border px-2.5 py-2 text-sm font-medium"
+        className="rounded-[12px] bg-[var(--s2,var(--secondary))] p-3"
+        style={{
+          boxShadow:
+            "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, var(--fg, var(--foreground)) 20%, transparent)",
+        }}
       >
-        <div className="text-[11px] uppercase opacity-70">Desk 검증 요약</div>
-        <div>{deskSummary}</div>
-        <div className="text-[11px] opacity-60">
-          SHA-256: {card.payloadSha256.slice(0, 12)} · epoch {card.policyEpoch} · 만료{" "}
-          {card.expiresAt}
+        <p className="mb-2 flex items-center gap-1.5 text-[10px] leading-[13px] font-bold tracking-[0.1em] text-foreground/80 uppercase">
+          <StatusGlyph kind="shield" className="size-3.5 shrink-0" />
+          <span>AgentFlow 검증 요약 · ActionDescriptor 직접 생성</span>
+        </p>
+        <div className="mb-2 text-[13px] leading-[19px] font-medium text-foreground">
+          {verifiedSummary}
         </div>
+        <dl className="grid grid-cols-[minmax(0,118px)_minmax(0,1fr)] gap-x-3 gap-y-1 text-[11px] leading-[15px]">
+          <dt className="font-semibold text-muted-foreground">tool (class)</dt>
+          <dd className="font-mono break-all text-foreground">
+            {card.descriptor.tool}{" "}
+            <span className="text-muted-foreground">({card.descriptor.actionClass})</span>
+          </dd>
+          <dt className="font-semibold text-muted-foreground">target</dt>
+          <dd className="font-mono break-all text-foreground">
+            {card.descriptor.target}
+            {card.descriptor.recipientCount !== undefined
+              ? ` · ${card.descriptor.recipientCount}명`
+              : ""}
+          </dd>
+          {card.descriptor.amountLabel ? (
+            <>
+              <dt className="font-semibold text-muted-foreground">amount</dt>
+              <dd className="font-mono break-all text-foreground">{card.descriptor.amountLabel}</dd>
+            </>
+          ) : null}
+          {card.descriptor.artifactFilename ? (
+            <>
+              <dt className="font-semibold text-muted-foreground">artifact</dt>
+              <dd className="font-mono break-all text-foreground">
+                {card.descriptor.artifactFilename}
+              </dd>
+            </>
+          ) : null}
+          {card.descriptor.wallKind ? (
+            <>
+              <dt className="font-semibold text-muted-foreground">gate</dt>
+              <dd className="font-mono break-all text-foreground">{card.descriptor.wallKind}</dd>
+            </>
+          ) : null}
+          <dt className="font-semibold text-muted-foreground">payload sha256</dt>
+          <dd className="font-mono break-all text-foreground">{card.payloadSha256.slice(0, 12)}</dd>
+          <dt className="font-semibold text-muted-foreground">policy_epoch</dt>
+          <dd className="font-mono break-all text-foreground">
+            {card.policyEpoch} · CAS single-use · 만료 {card.expiresAt}
+          </dd>
+        </dl>
       </div>
 
       {card.botExplanation ? (
         <div
           data-testid={`bot-explanation-${card.cardId}`}
-          className="rounded border border-dashed px-2.5 py-1.5 text-xs opacity-80"
+          className="rounded-[12px] border border-dashed border-foreground/25 bg-foreground/[0.04] p-3 font-mono text-[11px] leading-[1.65] whitespace-pre-wrap text-muted-foreground"
         >
-          <div className="font-medium">봇의 설명 (참고용 · 판정 입력 아님)</div>
-          <p>{card.botExplanation}</p>
+          <span className="mb-1.5 block font-sans text-[10px] leading-[13px] font-bold tracking-[0.1em] text-muted-foreground/80 uppercase">
+            봇이 쓴 글 (참고용, 판정 입력 아님)
+          </span>
+          {card.botExplanation}
         </div>
+      ) : null}
+
+      {isHighRisk && !isAfReadOnlyLink ? (
+        <p
+          className="flex items-center gap-1.5 text-[11px] font-semibold"
+          style={{ color: TONE_VARS.failed }}
+        >
+          <StatusGlyph kind="lock" className="size-3.5 shrink-0" />
+          <span>생체 인증 필수 — financial / destructive (허용량 승격 불가)</span>
+        </p>
       ) : null}
 
       {!isAfReadOnlyLink &&
@@ -176,16 +319,21 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
             return card.questionOptions.map((opt) => {
               const count = (seen.get(opt) ?? 0) + 1;
               seen.set(opt, count);
+              const checked = selectedOption === opt;
               return (
                 <label
                   key={`${card.cardId}-opt-${opt}-${count}`}
-                  className="flex items-center gap-1 rounded border px-2 py-1 text-xs cursor-pointer"
+                  className={`flex cursor-pointer items-center gap-1.5 rounded-[9px] border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    checked
+                      ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground"
+                      : "border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] text-muted-foreground hover:text-foreground"
+                  }`}
                 >
                   <input
                     type="radio"
                     name={`question-${card.cardId}`}
                     value={opt}
-                    checked={selectedOption === opt}
+                    checked={checked}
                     onChange={() => setSelectedOption(opt)}
                   />
                   <span>{opt}</span>
@@ -197,7 +345,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
       ) : null}
 
       {card.kind === "signoff" && !isAfReadOnlyLink ? (
-        <label className="flex items-center gap-2 text-xs">
+        <label className="flex cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs text-foreground">
           <input
             type="checkbox"
             checked={confirmedHuman}
@@ -207,15 +355,21 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
         </label>
       ) : null}
 
-      <div className="flex flex-wrap items-center gap-2 pt-1">
+      <div className="flex flex-wrap items-center gap-2 pt-0.5">
         {isAfReadOnlyLink ? (
-          <a
-            data-testid={`af-link-only-${card.cardId}`}
-            href={safeAfHref(card.afWorkflowHref)}
-            className="text-xs underline font-medium"
-          >
-            af 워크플로에서 승인 열기
-          </a>
+          <div className="flex flex-col gap-1">
+            <a
+              data-testid={`af-link-only-${card.cardId}`}
+              href={safeAfHref(card.afWorkflowHref)}
+              className="inline-flex items-center gap-1 text-xs font-semibold underline underline-offset-2"
+              style={{ color: TONE_VARS.human }}
+            >
+              <span>af 워크플로에서 승인 열기</span>
+            </a>
+            <span className="font-mono text-[10px] text-muted-foreground">
+              여기에는 승인·머지 실행 버튼이 없습니다.
+            </span>
+          </div>
         ) : (
           card.actions.map((act) => (
             <button
@@ -226,7 +380,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
                 (card.kind === "question" && act.action === "answer" && !selectedOption)
               }
               onClick={() => triggerAction(act.action)}
-              className="rounded border px-2.5 py-1 text-xs font-medium"
+              className={ACTION_VARIANT_STYLES[act.variant ?? "secondary"]}
             >
               {act.label}
             </button>

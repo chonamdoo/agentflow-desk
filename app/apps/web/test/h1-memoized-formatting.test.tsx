@@ -98,6 +98,10 @@ vi.mock("@/components/automations/runs-table", () => ({
   RunsTable: () => null,
 }));
 
+vi.mock("@/components/on-demand", () => ({
+  CodeEditor: () => null,
+}));
+
 function ToolRowMemoHarness({
   initial,
   withBumpedDuration,

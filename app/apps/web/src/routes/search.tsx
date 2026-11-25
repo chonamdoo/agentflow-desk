@@ -2,7 +2,7 @@ import type { Role, TranscriptSearchHit } from "@codeden/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Loader2, SearchX, TextSearch } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { EmptyState } from "@/components/common/bits";
+import { EmptyState, Hotkey } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { SnippetText } from "@/components/search/snippet-text";
 import { Button } from "@/components/ui/button";
@@ -27,6 +27,7 @@ import {
   useDebouncedValue,
   useTranscriptSearchPages,
 } from "@/lib/search";
+import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { PageHeader } from "./page-header";
 
 const PAGE = 50;
@@ -39,14 +40,13 @@ const ROLES: { value: Role; label: string }[] = [
 
 function Badge({ children }: { children: string }) {
   return (
-    <span className="shrink-0 rounded-sm border border-border px-1 text-3xs text-muted-foreground">
+    <span className="shrink-0 rounded-full bg-[var(--s2,var(--secondary))] px-2 py-px font-mono text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
       {children}
     </span>
   );
 }
 
 function HitRow({ hit }: { hit: TranscriptSearchHit }) {
-  // An older archived session isn't in the snapshot: it is fetched by id.
   const session = useSession(hit.sessionId);
   const project = useProject(session?.projectId);
   return (
@@ -54,25 +54,35 @@ function HitRow({ hit }: { hit: TranscriptSearchHit }) {
       to="/sessions/$sessionId"
       params={{ sessionId: hit.sessionId }}
       search={hitLinkSearch(hit)}
-      className="block rounded-lg px-3 py-2.5 transition-colors hover:bg-accent/50 focus-visible:bg-accent/50 focus-visible:outline-none"
+      className="block px-4 py-3.5 transition-colors hover:bg-[var(--s2,var(--accent))]/65 focus-visible:bg-[var(--s2,var(--accent))]/65 focus-visible:outline-none"
     >
-      <div className="flex min-w-0 items-center gap-2 text-[13px]">
+      <div className="flex min-w-0 items-center gap-2 text-[12.5px]">
         {session && <StatusDot status={session.status} />}
-        <span className="min-w-0 truncate font-medium">
+        <span className="min-w-0 truncate font-semibold text-foreground">
           {session ? (session.title ?? session.purpose) : "Session"}
         </span>
         {project && (
-          <span className="min-w-0 truncate text-xs text-muted-foreground">{project.name}</span>
+          <span className="min-w-0 truncate font-mono text-3xs text-muted-foreground">
+            {project.name}
+          </span>
         )}
         <Badge>{(session && roleBadge(session.role)) ?? "Agent"}</Badge>
         {session?.archivedAt && <Badge>Archived</Badge>}
-        <span className="ml-auto shrink-0 pl-2 text-2xs text-muted-foreground" title={hit.ts}>
+        <span
+          className="ml-auto shrink-0 pl-2 font-mono text-3xs text-muted-foreground tabular-nums"
+          title={hit.ts}
+        >
           {ago(hit.ts)}
         </span>
       </div>
-      <div className="mt-1 flex min-w-0 gap-2 text-xs leading-relaxed">
-        <span className="w-16 shrink-0 text-muted-foreground/70">{hitKindLabel(hit)}</span>
-        <SnippetText parts={hit.snippet} className="line-clamp-2 text-muted-foreground" />
+      <div className="mt-2 flex min-w-0 items-baseline gap-2.5 text-2xs leading-relaxed">
+        <span className="w-16 shrink-0 font-mono text-3xs font-semibold text-muted-foreground/75 uppercase">
+          {hitKindLabel(hit)}
+        </span>
+        <SnippetText
+          parts={hit.snippet}
+          className="line-clamp-2 font-mono text-2xs text-muted-foreground"
+        />
       </div>
     </Link>
   );
@@ -129,7 +139,10 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
   }
   return (
     <div className={searching ? "opacity-70 transition-opacity" : undefined}>
-      <div className="divide-y divide-border/60">
+      <div
+        data-testid="search-results-list"
+        className="divide-y divide-[var(--line,var(--border))] overflow-hidden rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+      >
         {hits.map((hit) => (
           <HitRow key={`${hit.sessionId}:${hit.itemId}`} hit={hit} />
         ))}
@@ -246,8 +259,8 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
       />
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
         <div className="mx-auto w-full max-w-3xl px-4 py-5 sm:px-6 sm:py-6">
-          <div className="relative mb-3">
-            <TextSearch className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+          <div className="relative mb-3.5">
+            <TextSearch className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               autoFocus
               type="search"
@@ -255,8 +268,11 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               onChange={(e) => setText(e.target.value)}
               placeholder="webhook retry, prisma migrate, src/cart…"
               aria-label="Search transcripts"
-              className="h-10 pl-9"
+              className="h-11 rounded-[var(--r-md,9px)] border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--muted))] pr-16 pl-10 text-sm"
             />
+            <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2">
+              <Hotkey keys={formatCombo(shortcut("palette").combo)} />
+            </span>
           </div>
           <Filters
             filters={filters}
