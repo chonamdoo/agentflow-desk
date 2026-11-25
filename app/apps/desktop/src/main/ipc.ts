@@ -63,7 +63,7 @@ export const OpaqueFillAadBindingSchema = z
     hostId: NonEmptyTrimmedStringSchema,
     ownerId: NonEmptyTrimmedStringSchema,
     vaultId: NonEmptyTrimmedStringSchema,
-    origin: SafeHttpOriginSchema.optional(),
+    origin: SafeHttpOriginSchema,
     purpose: NonEmptyTrimmedStringSchema.optional(),
   })
   .strict();

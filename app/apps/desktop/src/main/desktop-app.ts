@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import {
   type DesktopFirstRunAfNotice,
@@ -642,9 +642,22 @@ export class DesktopApp {
   }
 
   private async readWrappedVaultMasterKey(): Promise<Buffer | null> {
-    const keyPath = join(this.args.home, "vault", "master.key.enc");
+    const vaultDir = resolve(this.args.home, "vault");
+    const keyPath = resolve(vaultDir, "master.key.enc");
+    if (!keyPath.startsWith(`${vaultDir}${sep}`)) {
+      return null;
+    }
     try {
-      return await readFile(keyPath);
+      const st = await lstat(keyPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return null;
+      }
+      const realVaultDir = await realpath(vaultDir);
+      const realKeyPath = await realpath(keyPath);
+      if (!realKeyPath.startsWith(`${realVaultDir}${sep}`)) {
+        return null;
+      }
+      return await readFile(realKeyPath);
     } catch {
       return null;
     }
@@ -660,7 +673,16 @@ export class DesktopApp {
       return null;
     }
     try {
-      const raw = await readFile(targetPath, "utf8");
+      const st = await lstat(targetPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return null;
+      }
+      const realEnvelopesDir = await realpath(envelopesDir);
+      const realTargetPath = await realpath(targetPath);
+      if (!realTargetPath.startsWith(`${realEnvelopesDir}${sep}`)) {
+        return null;
+      }
+      const raw = await readFile(realTargetPath, "utf8");
       const parsed = SealedVaultEnvelopeSchema.safeParse(JSON.parse(raw));
       return parsed.success ? parsed.data : null;
     } catch {
@@ -668,17 +690,80 @@ export class DesktopApp {
     }
   }
 
+  private assertBotTargetOriginMatches(contents: WebContents, expectedOrigin: string): void {
+    if (typeof contents.isDestroyed === "function" && contents.isDestroyed()) {
+      throw new ElectronCdpOpaqueFillError(
+        "E_CDP_TARGET_UNAVAILABLE",
+        "Bot browser target is destroyed",
+      );
+    }
+    const loadingMainFrame =
+      typeof (contents as unknown as { isLoadingMainFrame?: () => boolean }).isLoadingMainFrame ===
+      "function"
+        ? (contents as unknown as { isLoadingMainFrame: () => boolean }).isLoadingMainFrame()
+        : false;
+    if (loadingMainFrame) {
+      throw new ElectronCdpOpaqueFillError(
+        "E_VAULT_BINDING_INVALID",
+        "Bot browser main frame navigation is in progress",
+      );
+    }
+    const committedUrl = typeof contents.getURL === "function" ? contents.getURL() : "";
+    let parsedCommitted: URL;
+    let parsedExpected: URL;
+    try {
+      parsedCommitted = new URL(committedUrl.trim());
+      parsedExpected = new URL(expectedOrigin.trim());
+    } catch {
+      throw new ElectronCdpOpaqueFillError(
+        "E_VAULT_BINDING_INVALID",
+        "Committed target URL or binding origin is invalid",
+      );
+    }
+    if (
+      (parsedCommitted.protocol !== "http:" && parsedCommitted.protocol !== "https:") ||
+      (parsedExpected.protocol !== "http:" && parsedExpected.protocol !== "https:") ||
+      parsedCommitted.origin.toLowerCase() !== parsedExpected.origin.toLowerCase()
+    ) {
+      throw new ElectronCdpOpaqueFillError(
+        "E_VAULT_BINDING_INVALID",
+        "Committed target origin does not match vault binding origin",
+      );
+    }
+  }
+
+  private async verifyServerEstopConfirmedOff(): Promise<boolean> {
+    if (!this.conn) return false;
+    try {
+      const response = await fetch(`${this.conn.url}/api/bots/status`, {
+        headers: { authorization: `Bearer ${this.conn.token}` },
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (!response.ok) return false;
+      const body = (await response.json()) as { estop?: unknown };
+      return body?.estop === false;
+    } catch {
+      return false;
+    }
+  }
+
   async executeBotOpaqueFill(request: OpaqueFillIpcRequest): Promise<OpaqueFillIpcResponse> {
-    const assertNotEstopped = (): void => {
-      if (this.quitting || this.ambientController?.getLatestStatus()?.estop === true) {
+    try {
+      if (this.quitting) {
+        throw new ElectronCdpOpaqueFillError("E_ESTOPPED", "Opaque fill blocked while quitting");
+      }
+      const initialAmbient = this.ambientController?.getLatestStatus() ?? null;
+      let confirmedEstopOff = initialAmbient !== null && initialAmbient.estop === false;
+      if (!confirmedEstopOff && initialAmbient === null) {
+        confirmedEstopOff = await this.verifyServerEstopConfirmedOff();
+      }
+      if (!confirmedEstopOff) {
         throw new ElectronCdpOpaqueFillError(
           "E_ESTOPPED",
-          "Opaque fill blocked while E-Stop active",
+          "Opaque fill blocked until E-Stop is explicitly confirmed off",
         );
       }
-    };
-    try {
-      assertNotEstopped();
+
       const contents = this.resolveBotWebContents(request.botId);
       if (!contents) {
         throw new ElectronCdpOpaqueFillError(
@@ -686,6 +771,28 @@ export class DesktopApp {
           "No active bot browser target for partition",
         );
       }
+      const assertNotEstoppedAndOriginPinned = (): void => {
+        if (this.quitting) {
+          throw new ElectronCdpOpaqueFillError("E_ESTOPPED", "Opaque fill blocked while quitting");
+        }
+        const currentAmbient = this.ambientController?.getLatestStatus() ?? null;
+        if (currentAmbient !== null) {
+          if (currentAmbient.estop !== false) {
+            throw new ElectronCdpOpaqueFillError(
+              "E_ESTOPPED",
+              "Opaque fill blocked while E-Stop active",
+            );
+          }
+        } else if (!confirmedEstopOff) {
+          throw new ElectronCdpOpaqueFillError(
+            "E_ESTOPPED",
+            "Opaque fill blocked while E-Stop state is unknown",
+          );
+        }
+        this.assertBotTargetOriginMatches(contents, request.aadBinding.origin);
+      };
+
+      assertNotEstoppedAndOriginPinned();
       if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== "function") {
         throw new ElectronCdpOpaqueFillError(
           "E_VAULT_KEY_UNAVAILABLE",
@@ -717,7 +824,7 @@ export class DesktopApp {
           aad,
           backendNodeId: request.backendNodeId,
           childSessionId: request.childSessionId,
-          assertNotEstopped,
+          assertNotEstopped: assertNotEstoppedAndOriginPinned,
         });
         const boxes = await executor.resolveLiveNodeBoundingBoxes(nodeIds, request.childSessionId);
         return {

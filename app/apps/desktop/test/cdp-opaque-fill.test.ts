@@ -1,6 +1,6 @@
 import { createCipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -396,17 +396,21 @@ function createFakeBotCdpWebContents(
     params?: Record<string, unknown>,
     childSessionId?: string,
   ) => Promise<unknown>,
+  opts?: { initialUrl?: string },
 ) {
   const wcEmitter = new EventEmitter();
   const dbgEmitter = new EventEmitter();
   let attached = false;
   let destroyed = false;
+  let currentUrl = opts?.initialUrl ?? "https://bank.example.com/login";
+  let loadingMainFrame = false;
   const contents = {
     session: sessionObj,
     setWebRTCIPHandlingPolicy: () => undefined,
     setWindowOpenHandler: () => undefined,
     isDestroyed: () => destroyed,
-    getURL: () => "https://bank.example.com/login",
+    isLoadingMainFrame: () => loadingMainFrame,
+    getURL: () => currentUrl,
     getTitle: () => "Bank Login",
     on: (event: string, listener: (...args: unknown[]) => void) => wcEmitter.on(event, listener),
     once: (event: string, listener: (...args: unknown[]) => void) =>
@@ -434,6 +438,12 @@ function createFakeBotCdpWebContents(
   };
   return {
     contents,
+    setUrl: (nextUrl: string) => {
+      currentUrl = nextUrl;
+    },
+    setLoadingMainFrame: (loading: boolean) => {
+      loadingMainFrame = loading;
+    },
     destroy: () => {
       destroyed = true;
       wcEmitter.emit("destroyed");
@@ -442,7 +452,7 @@ function createFakeBotCdpWebContents(
 }
 
 describe("Electron Main IPC & DesktopApp live opaque-fill wiring", () => {
-  const baseBinding: MainVaultAadBinding = {
+  const baseBinding = {
     hostId: "host_mac_ipc",
     ownerId: "local-human",
     vaultId: "cred_live_1",
@@ -514,6 +524,14 @@ describe("Electron Main IPC & DesktopApp live opaque-fill wiring", () => {
       { ...validRequest, backendNodeId: 0 },
       {
         ...validRequest,
+        aadBinding: {
+          hostId: baseBinding.hostId,
+          ownerId: baseBinding.ownerId,
+          vaultId: baseBinding.vaultId,
+        },
+      },
+      {
+        ...validRequest,
         aadBinding: { ...baseBinding, vaultId: "mismatched_cred" },
       },
       {
@@ -546,7 +564,7 @@ describe("Electron Main IPC & DesktopApp live opaque-fill wiring", () => {
     expect(serialized).not.toContain("deadbeef");
   });
 
-  it("executes live CDP opaque-fill via DesktopApp targeting persist:bot-<id>, blocks non-bot partitions & E-Stop, and never returns or logs secrets", async () => {
+  it("executes live CDP opaque-fill via DesktopApp targeting persist:bot-<id>, verifies committed page origin, fails closed on unknown E-Stop and symlinks, and never returns or logs secrets", async () => {
     const deskHome = mkdtempSync(join(tmpdir(), "af-desktop-opaque-fill-"));
     tempDirs.push(deskHome);
     const vaultDir = join(deskHome, "vault");
@@ -557,14 +575,10 @@ describe("Electron Main IPC & DesktopApp live opaque-fill wiring", () => {
     const masterKeyHex = masterKey.toString("hex");
     const rawSecret = "LiveDesktopSecret!#90210";
     const envelope = sealForTest(rawSecret, masterKey, baseBinding);
-    writeFileSync(join(vaultDir, "master.key.enc"), Buffer.from(masterKeyHex, "utf8"), {
-      mode: 0o600,
-    });
-    writeFileSync(
-      join(envelopesDir, `${baseBinding.vaultId}.json`),
-      JSON.stringify(envelope),
-      "utf8",
-    );
+    const keyFile = join(vaultDir, "master.key.enc");
+    const envFile = join(envelopesDir, `${baseBinding.vaultId}.json`);
+    writeFileSync(keyFile, Buffer.from(masterKeyHex, "utf8"), { mode: 0o600 });
+    writeFileSync(envFile, JSON.stringify(envelope), "utf8");
 
     const botSession = createFakeBotPartitionSession();
     await botSessionPartition({
@@ -588,10 +602,29 @@ describe("Electron Main IPC & DesktopApp live opaque-fill wiring", () => {
       log: (msg: string) => void;
       bindWebContentsJail(): void;
       createAmbientController(): {
+        pushStatus(status: {
+          working: [];
+          pendingApprovals: number;
+          openTakeovers: number;
+          needsYou: number;
+          estop: boolean;
+        }): void;
         triggerEstop(source: "api"): void;
         dispose(): void;
       };
-      ambientController: { triggerEstop(source: "api"): void; dispose(): void } | undefined;
+      ambientController:
+        | {
+            pushStatus(status: {
+              working: [];
+              pendingApprovals: number;
+              openTakeovers: number;
+              needsYou: number;
+              estop: boolean;
+            }): void;
+            triggerEstop(source: "api"): void;
+            dispose(): void;
+          }
+        | undefined;
     };
     internals.log = (msg) => logs.push(msg);
     internals.bindWebContentsJail();
@@ -646,6 +679,45 @@ describe("Electron Main IPC & DesktopApp live opaque-fill wiring", () => {
     const handler = ipcHandleHandlers.get(OPAQUE_FILL_IPC_CHANNELS.execute);
     const trustedEvent = { senderFrame: { url: "http://127.0.0.1:4317/bots/ops_fill_1" } };
 
+    const unknownEstopRes = (await handler?.(trustedEvent, validRequest)) as OpaqueFillIpcResponse;
+    expect(unknownEstopRes).toEqual({
+      ok: false,
+      fieldId: "bank_password_field",
+      redactedBoxes: [],
+      errorCode: "E_ESTOPPED",
+    });
+    expect(cdpCalls).toHaveLength(0);
+
+    ambient.pushStatus({
+      working: [],
+      pendingApprovals: 0,
+      openTakeovers: 0,
+      needsYou: 0,
+      estop: false,
+    });
+
+    botWc.setUrl("https://evil.example.com/phish");
+    const wrongOriginRes = (await handler?.(trustedEvent, validRequest)) as OpaqueFillIpcResponse;
+    expect(wrongOriginRes).toEqual({
+      ok: false,
+      fieldId: "bank_password_field",
+      redactedBoxes: [],
+      errorCode: "E_VAULT_BINDING_INVALID",
+    });
+    expect(cdpCalls).toHaveLength(0);
+
+    botWc.setUrl("https://bank.example.com/login");
+    botWc.setLoadingMainFrame(true);
+    const loadingRes = (await handler?.(trustedEvent, validRequest)) as OpaqueFillIpcResponse;
+    expect(loadingRes).toEqual({
+      ok: false,
+      fieldId: "bank_password_field",
+      redactedBoxes: [],
+      errorCode: "E_VAULT_BINDING_INVALID",
+    });
+    expect(cdpCalls).toHaveLength(0);
+    botWc.setLoadingMainFrame(false);
+
     const success = (await handler?.(trustedEvent, validRequest)) as OpaqueFillIpcResponse;
     expect(success).toEqual({
       ok: true,
@@ -671,6 +743,38 @@ describe("Electron Main IPC & DesktopApp live opaque-fill wiring", () => {
     const combinedLogs = logs.join("\n");
     expect(combinedLogs).not.toContain(rawSecret);
     expect(combinedLogs).not.toContain(masterKeyHex);
+
+    const outsideDir = mkdtempSync(join(tmpdir(), "af-outside-vault-"));
+    tempDirs.push(outsideDir);
+    const outsideEnv = join(outsideDir, "escaped.json");
+    writeFileSync(outsideEnv, JSON.stringify(envelope), "utf8");
+    const symlinkCredId = "cred_symlink_escape";
+    symlinkSync(outsideEnv, join(envelopesDir, `${symlinkCredId}.json`));
+    const symlinkEnvRes = (await handler?.(trustedEvent, {
+      ...validRequest,
+      credentialId: symlinkCredId,
+      aadBinding: { ...baseBinding, vaultId: symlinkCredId },
+    })) as OpaqueFillIpcResponse;
+    expect(symlinkEnvRes).toEqual({
+      ok: false,
+      fieldId: "bank_password_field",
+      redactedBoxes: [],
+      errorCode: "E_VAULT_ENVELOPE_MISSING",
+    });
+
+    const outsideKey = join(outsideDir, "escaped.key.enc");
+    writeFileSync(outsideKey, Buffer.from(masterKeyHex, "utf8"), { mode: 0o600 });
+    rmSync(keyFile);
+    symlinkSync(outsideKey, keyFile);
+    const symlinkKeyRes = (await handler?.(trustedEvent, validRequest)) as OpaqueFillIpcResponse;
+    expect(symlinkKeyRes).toEqual({
+      ok: false,
+      fieldId: "bank_password_field",
+      redactedBoxes: [],
+      errorCode: "E_VAULT_KEY_UNAVAILABLE",
+    });
+    rmSync(keyFile);
+    writeFileSync(keyFile, Buffer.from(masterKeyHex, "utf8"), { mode: 0o600 });
 
     const wrongBotRes = (await handler?.(trustedEvent, {
       ...validRequest,
