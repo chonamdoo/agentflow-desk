@@ -12,6 +12,7 @@ import {
   type WorkspaceRequest,
 } from "@codeden/contracts";
 import { readScopeStatus } from "@codeden/providers";
+import { AfToolsError, isLoginShellPathApplied, readToolsLock } from "../../af/tools";
 import type { SandboxService } from "../../execution/sandboxes";
 import { codedenSystemPrompt, MCP_SERVER_NAME } from "../../mcp/prompt";
 import type { McpTokenStore } from "../../mcp/tokens";
@@ -119,7 +120,7 @@ export class SessionLauncher {
       await this.start(sessionId, opts);
     } catch (error) {
       if (this.isScopeRefused(sessionId, error)) {
-        this.handleScopeRefused(sessionId);
+        this.handleScopeRefused(sessionId, error);
         return;
       }
       const code = unansweredCode(error);
@@ -134,8 +135,9 @@ export class SessionLauncher {
    * and forgets it, so the next message starts over in a new one rather than anywhere else.
    */
   private async start(sessionId: string, opts: LaunchOptions): Promise<void> {
-    this.keepWorkspaceStart(sessionId, opts);
     const session = this.deps.repo.get(sessionId);
+    assertAfScopeSupportedProvider(session);
+    this.keepWorkspaceStart(sessionId, opts);
     const project = session.projectId ? this.deps.projects.get(session.projectId) : null;
     const sandboxes = this.deps.sandboxes;
     if (!project || !sandboxes?.wants(session, project, { fork: opts.fork !== undefined })) {
@@ -209,6 +211,7 @@ export class SessionLauncher {
    * now, ahead of `input`.
    */
   async resume(session: Session, input?: UserInput): Promise<void> {
+    assertAfScopeSupportedProvider(session);
     const unprepared = this.pendingForkStart(session) ?? this.pendingWorkspaceStart(session);
     if (unprepared) {
       await this.start(session.id, { ...unprepared, ...(input ? { input } : {}) });
@@ -290,7 +293,7 @@ export class SessionLauncher {
   fail(sessionId: string, key: string, error: unknown): void {
     const found = this.deps.repo.find(sessionId);
     if (found && (found.session.af_run || found.session.afScope)) {
-      this.handleScopeRefused(sessionId);
+      this.handleScopeRefused(sessionId, error);
       return;
     }
     const message = errorMessage(error);
@@ -314,8 +317,9 @@ export class SessionLauncher {
     return false;
   }
 
-  private handleScopeRefused(sessionId: string): void {
-    this.deps.log?.(`session ${sessionId}: scope execution refused`);
+  private handleScopeRefused(sessionId: string, error?: unknown): void {
+    const detail = error !== undefined ? `: ${errorMessage(error)}` : "";
+    this.deps.log?.(`session ${sessionId}: scope execution refused${detail}`);
     this.deps.repo.update(sessionId, (s) => ({
       ...s,
       status: "stopped",
@@ -356,29 +360,35 @@ export class SessionLauncher {
   }
 
   private async open(runner: RunnerPort, session: Session, input: UserInput | undefined) {
+    assertAfScopeSupportedProvider(session);
     const afStateRoot =
       session.afScope && usesLockedAfProvider(session.provider)
         ? await this.deps.resolveAfStateRoot?.()
         : undefined;
-    const proxyUrl = await this.resolveMcpProxyUrl(runner, session);
+    const refreshedScope = refreshRoleAfScope(session, afStateRoot);
+    const effectiveSession =
+      refreshedScope && refreshedScope !== session.afScope
+        ? { ...session, afScope: refreshedScope }
+        : session;
+    const proxyUrl = await this.resolveMcpProxyUrl(runner, effectiveSession);
     const token = proxyUrl
       ? this.deps.tokens.mint({
-          role: session.role,
-          sessionId: session.id,
-          projectId: session.projectId,
+          role: effectiveSession.role,
+          sessionId: effectiveSession.id,
+          projectId: effectiveSession.projectId,
         })
       : null;
-    this.markVendorHistory(runner, session);
-    const turnsBefore = this.deps.repo.turnCount(session.id);
+    this.markVendorHistory(runner, effectiveSession);
+    const turnsBefore = this.deps.repo.turnCount(effectiveSession.id);
     try {
       const result = await runner.request(
         {
           name: "session.start",
-          sessionId: session.id,
-          providerId: session.provider,
-          options: this.sessionOptions(session, token, afStateRoot, proxyUrl),
+          sessionId: effectiveSession.id,
+          providerId: effectiveSession.provider,
+          options: this.sessionOptions(effectiveSession, token, afStateRoot, proxyUrl),
           input,
-          ...(isEverydaySession(session) ? { checkpoints: false } : {}),
+          ...(isEverydaySession(effectiveSession) ? { checkpoints: false } : {}),
         },
         START_TIMEOUT_MS,
       );
@@ -423,6 +433,8 @@ export class SessionLauncher {
     afStateRoot?: string,
     resolvedProxyUrl?: string | null,
   ): SessionOptions {
+    assertAfScopeSupportedProvider(session);
+    const afScope = refreshRoleAfScope(session, afStateRoot);
     const project = this.projectOf(session);
     const proxyUrl = resolvedProxyUrl ?? runnerForSession(this.deps, session.id).mcpProxyUrl();
     const mcpServers: McpServerConfig[] = [];
@@ -437,7 +449,7 @@ export class SessionLauncher {
       });
     }
     const env: Record<string, string> = {};
-    if (session.afScope && afStateRoot && usesLockedAfProvider(session.provider)) {
+    if (afScope && afStateRoot && usesLockedAfProvider(session.provider)) {
       env.AGENT_FLOW_STATE_ROOT = afStateRoot;
     }
     if (isEverydaySession(session)) {
@@ -461,7 +473,7 @@ export class SessionLauncher {
       mcpServers,
       ...(ownBranch(session) ? { ownBranch: ownBranch(session) } : {}),
       ...(project?.agentCiEnv === false ? { ciEnv: false } : {}),
-      ...(session.afScope ? { afScope: session.afScope } : {}),
+      ...(afScope ? { afScope } : {}),
       ...(Object.keys(env).length > 0 ? { env } : {}),
     });
   }
@@ -653,8 +665,57 @@ function plain(cwd: string): PreparedWorkspace {
   };
 }
 
-function usesLockedAfProvider(provider: string): boolean {
+export function usesLockedAfProvider(provider: string): boolean {
   return provider === "claude" || provider === "codex";
+}
+
+export function isAfScopeSupportedProvider(provider: string): boolean {
+  if (usesLockedAfProvider(provider)) return true;
+  return process.env.VITEST === "true" && provider === "fake";
+}
+
+export function unsupportedAfScopeMessage(provider: string): string {
+  return `Provider "${provider}" does not support afScope; only "claude" and "codex" can run in an AgentFlow scope`;
+}
+
+export function assertAfScopeSupportedProvider(
+  session: Pick<Session, "provider" | "afScope">,
+): void {
+  if (!session.afScope) return;
+  if (isAfScopeSupportedProvider(session.provider)) return;
+  throw new ServiceError(400, "unsupported", unsupportedAfScopeMessage(session.provider));
+}
+
+function isRoleSession(role: Session["role"]): boolean {
+  return role === "orchestrator" || role === "pm";
+}
+
+function refreshRoleAfScope(
+  session: Pick<Session, "role" | "provider" | "afScope">,
+  afStateRoot: string | undefined,
+): Session["afScope"] {
+  const scope = session.afScope;
+  if (
+    !scope ||
+    !afStateRoot ||
+    !isRoleSession(session.role) ||
+    !usesLockedAfProvider(session.provider)
+  ) {
+    return scope;
+  }
+  try {
+    const lock = readToolsLock(afStateRoot, { isLoginShellApplied: isLoginShellPathApplied });
+    if (lock.af.path === scope.afPath) return scope;
+    return { ...scope, afPath: lock.af.path };
+  } catch (error) {
+    if (
+      error instanceof AfToolsError &&
+      (error.code === "tools_lock_missing" || error.code === "login_shell_path_required")
+    ) {
+      return scope;
+    }
+    throw error;
+  }
 }
 
 function defaultMeta(workspace: WorkspaceRequest) {
