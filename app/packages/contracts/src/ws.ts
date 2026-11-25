@@ -4,7 +4,7 @@ import { Automation } from "./entities/automation";
 import { InboxItem } from "./entities/inbox";
 import { Project } from "./entities/project";
 import { ItemRecord, Session, Thread, Turn } from "./entities/session";
-import { RawEventEnvelope } from "./events";
+import { BotRealtimeEvent, RawEventEnvelope } from "./events";
 import { RoleSessionsRef } from "./orchestration";
 import { ProviderInfo } from "./provider";
 import { RunnerRecord } from "./runners";
@@ -145,7 +145,7 @@ export type AfCapacity = z.infer<typeof AfCapacitySchema>;
 
 export const AfPresetSummarySchema = z.object({
   name: z.string(),
-  provider: z.enum(["claude", "codex"]),
+  provider: z.enum(["claude", "codex", "agy"]),
   model: z.string().optional(),
   effort: z.string().optional(),
   autonomy: z.string().optional(),
@@ -293,6 +293,12 @@ export type ClientToServerMessage = z.infer<typeof ClientToServerMessage>;
 
 // ---------------------------------------------------------------- server -> client
 
+export const BotEventMessage = z.object({
+  type: z.literal("bot_event"),
+  event: BotRealtimeEvent,
+});
+export type BotEventMessage = z.infer<typeof BotEventMessage>;
+
 export const ServerToClientMessage = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("hello"),
@@ -330,6 +336,7 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
     /** Monotonic version identifying when this broadcast's `af:` inbox slice was computed. */
     afInboxVersion: AfInboxVersion.optional(),
   }),
+  BotEventMessage,
   z.object({ type: z.literal("pong"), id: z.string() }),
   z.object({ type: z.literal("error"), error: ErrorInfo }),
 ]);

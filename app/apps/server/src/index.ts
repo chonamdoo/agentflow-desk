@@ -49,6 +49,7 @@ export {
   type ToolsLock,
 } from "./af/tools";
 export {
+  AFDESK_TAILSCALE_MOBILE_ENV,
   type AfdeskFeature,
   type AfdeskFlagOverrides,
   type AfdeskFlags,
@@ -56,13 +57,22 @@ export {
   disabledFeatureBody,
   type FeatureDisabledBody,
   isAfdeskFeatureEnabled,
+  readAfdeskEnvFlags,
   resolveAfdeskFlags,
+  resolveCliTailscaleMobile,
 } from "./afdesk-flags";
 export type { NetworkAccess } from "./network/access";
 export { isLoopbackAddress, listAddresses } from "./network/addresses";
 export { generatePassphrase } from "./network/password";
 export { PasswordRuleError, RemoteAccessStore } from "./network/store";
 export { ensureHome, type HomePaths, homePaths, resolveHome } from "./paths";
+export {
+  type BotEventStoreSink,
+  BotRealtimeBroadcaster,
+  type BotRealtimeBroadcasterOptions,
+  type BotRealtimeSink,
+  createBotRealtimeBroadcaster,
+} from "./realtime/bot-events";
 export { RunnerClient, RunnerCommandError, type RunnerHostInfo } from "./runner/client";
 export { RunnerHub, type RunnerSpec, type RunnersStatus } from "./runner/hub";
 export { defaultRunnerLaunch, type RunnerLaunchConfig } from "./runner/launcher";

@@ -4,6 +4,7 @@ import {
   ensureHome,
   ensureInstallToken,
   markLoginShellPathApplied,
+  readAfdeskEnvFlags,
   resolveHome,
   setDefaultAfHome,
   startServer,
@@ -24,7 +25,12 @@ function shutdownDeadlineMs(): number {
  * mirror the updater, and close on `shutdown` (with the runner when asked, as `codeden stop`
  * does) or when the main process goes away (the runner keeps running).
  */
-export async function serve(opts: { home?: string; port: number; fake: boolean }): Promise<void> {
+export async function serve(opts: {
+  home?: string;
+  port: number;
+  fake: boolean;
+  tailscaleMobile?: boolean;
+}): Promise<void> {
   const send = (message: DesktopServerMessage) => {
     if (!process.connected) return;
     process.send?.(message);
@@ -40,11 +46,15 @@ export async function serve(opts: { home?: string; port: number; fake: boolean }
   markLoginShellPathApplied();
   setDefaultAfHome(home);
 
+  const envTailscaleMobile = readAfdeskEnvFlags().tailscaleMobile;
+  const tailscaleMobile = opts.tailscaleMobile === true ? true : envTailscaleMobile;
+
   const server = await startServer({
     port: opts.port,
     dataDir: home,
     token,
     enableFakeProvider: opts.fake || process.env.CODEDEN_FAKE_PROVIDER === "1",
+    afdeskFlags: tailscaleMobile === undefined ? undefined : { tailscaleMobile },
     shutdownTimeoutMs: shutdownDeadlineMs(),
     onShutdownStart: () => {
       markApiClosing?.();
