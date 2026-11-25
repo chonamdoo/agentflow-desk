@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
 import { createAfInvoker } from "../af/invoke";
@@ -32,6 +33,7 @@ import {
   createComputerCommitTool,
 } from "../mcp/tools/computer-commit-gate";
 import type { HomePaths } from "../paths";
+import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import type { SettingsStore } from "../settings-store";
 import { StudioStore } from "../studios/studio-store";
 import { AgentConfigService } from "./agent-config/agent-config-service";
@@ -104,6 +106,8 @@ import { remoteWorkspaceFs, type WorkspaceFs, workspaceFsFor } from "./workspace
 
 export interface ServicesOptions {
   db: Db;
+  botDb?: DatabaseSync;
+  botBroadcaster?: BotRealtimeBroadcaster;
   store: EventStore;
   settings: SettingsStore;
   paths: HomePaths;
@@ -181,6 +185,8 @@ export interface ServicesOptions {
 /** Every application service, wired together. Routes and the realtime hub use these. */
 export interface AppServices {
   db: Db;
+  botDb?: DatabaseSync;
+  botBroadcaster?: BotRealtimeBroadcaster;
   store: EventStore;
   settings: SettingsStore;
   paths: HomePaths;
@@ -482,6 +488,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     ProjectionDb.forHome(opts.paths.home);
   const orchestration = new OrchestrationService({
     db: opts.db,
+    botDb: opts.botDb,
     store: opts.store,
     repo: sessionRepo,
     sessions,
@@ -566,6 +573,8 @@ export function createServices(opts: ServicesOptions): AppServices {
     });
   const services: AppServices = {
     db: opts.db,
+    botDb: opts.botDb,
+    botBroadcaster: opts.botBroadcaster,
     store: opts.store,
     settings: opts.settings,
     paths: opts.paths,

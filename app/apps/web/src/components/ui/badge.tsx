@@ -42,7 +42,7 @@ export const CARD_STATE_SPEC: Readonly<
 > = {
   QUEUED: { tone: "idle", icon: "queued", labelKo: "대기열", labelEn: "Queued" },
   WORKING: { tone: "running", icon: "working", labelKo: "작동 중", labelEn: "Working" },
-  NEEDS_YOU: { tone: "needs", icon: "needs", labelKo: "당신 차례", labelEn: "Needs you" },
+  NEEDS_YOU: { tone: "needs", icon: "needs", labelKo: "확인 필요", labelEn: "Needs you" },
   BLOCKED: { tone: "failed", icon: "blocked", labelKo: "막힘", labelEn: "Blocked" },
   PAUSED: { tone: "idle", icon: "paused", labelKo: "일시정지", labelEn: "Paused" },
   READY_TO_MERGE: { tone: "done", icon: "ready", labelKo: "병합 준비", labelEn: "Ready to merge" },

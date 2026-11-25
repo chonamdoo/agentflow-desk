@@ -36,6 +36,12 @@ import {
 import { type BotPlatformWiring, engageBotPlatformEstop } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
 import {
+  executeBotRun,
+  listBotRuns,
+  loadBotRoutinesSummary,
+  toggleBotRoutine,
+} from "../bots/runtime/bot-dispatch";
+import {
   BotRunRuntime,
   computeNeedsYouResumePayloadSha256,
   InvalidRunTransitionError,
@@ -293,124 +299,6 @@ function readEstopEpoch(db: DatabaseSync): number {
   }
 }
 
-function loadBotRoutinesSummary(db: DatabaseSync, botId: string) {
-  const routineMap = new Map<
-    string,
-    {
-      routineId: string;
-      triggerKind: string;
-      state: "enabled" | "paused" | "needs_you";
-      watchDisabled: boolean;
-      consecutiveErrors: number;
-      lastTickResult: string | null;
-      lastTickAt: number | null;
-      needsYouCardId: string | null;
-    }
-  >();
-
-  if (hasTable(db, "bot_watch_cursors")) {
-    const watchRows = db
-      .prepare(
-        `SELECT routine_id, consecutive_errors, needs_you_card_id, watch_disabled
-           FROM bot_watch_cursors
-          WHERE bot_id = ?
-          ORDER BY updated_at DESC
-          LIMIT 100`,
-      )
-      .all(botId) as unknown as Array<{
-      readonly routine_id: string;
-      readonly consecutive_errors: number;
-      readonly needs_you_card_id: string | null;
-      readonly watch_disabled: number;
-    }>;
-    for (const row of watchRows) {
-      routineMap.set(row.routine_id, {
-        routineId: row.routine_id,
-        triggerKind: "watch",
-        state:
-          row.watch_disabled === 1 ? "paused" : row.needs_you_card_id ? "needs_you" : "enabled",
-        watchDisabled: row.watch_disabled === 1,
-        consecutiveErrors: Number(row.consecutive_errors),
-        lastTickResult: null,
-        lastTickAt: null,
-        needsYouCardId: row.needs_you_card_id,
-      });
-    }
-  }
-
-  if (hasTable(db, "bot_occurrences")) {
-    const occRows = db
-      .prepare(
-        `SELECT routine_id, source
-           FROM bot_occurrences
-          WHERE bot_id = ?
-          GROUP BY routine_id, source
-          LIMIT 100`,
-      )
-      .all(botId) as unknown as Array<{
-      readonly routine_id: string;
-      readonly source: string;
-    }>;
-    for (const row of occRows) {
-      const existing = routineMap.get(row.routine_id);
-      if (!existing) {
-        routineMap.set(row.routine_id, {
-          routineId: row.routine_id,
-          triggerKind: row.source,
-          state: "enabled",
-          watchDisabled: false,
-          consecutiveErrors: 0,
-          lastTickResult: null,
-          lastTickAt: null,
-          needsYouCardId: null,
-        });
-      }
-    }
-  }
-
-  if (hasTable(db, "trigger_routine_state")) {
-    const stateStmt = db.prepare(
-      "SELECT state, consecutive_precheck_failures FROM trigger_routine_state WHERE routine_id = ?",
-    );
-    for (const [routineId, entry] of routineMap.entries()) {
-      const stateRow = stateStmt.get(routineId) as
-        | {
-            readonly state: "enabled" | "paused" | "needs_you";
-            readonly consecutive_precheck_failures: number;
-          }
-        | undefined;
-      if (stateRow) {
-        entry.state = stateRow.state;
-        entry.consecutiveErrors = Math.max(
-          entry.consecutiveErrors,
-          Number(stateRow.consecutive_precheck_failures),
-        );
-      }
-    }
-  }
-
-  if (hasTable(db, "bot_occurrence_ticks")) {
-    const tickStmt = db.prepare(
-      `SELECT result, at
-         FROM bot_occurrence_ticks
-        WHERE bot_id = ? AND routine_id = ?
-        ORDER BY at DESC
-        LIMIT 1`,
-    );
-    for (const [routineId, entry] of routineMap.entries()) {
-      const tick = tickStmt.get(botId, routineId) as
-        | { readonly result: string; readonly at: number }
-        | undefined;
-      if (tick) {
-        entry.lastTickResult = tick.result;
-        entry.lastTickAt = Number(tick.at);
-      }
-    }
-  }
-
-  return Array.from(routineMap.values());
-}
-
 const HandbackObservationSchema = z.object({
   url: z.string().trim().min(1).max(2048),
   title: z.string().max(512).optional(),
@@ -452,6 +340,15 @@ const WorkspaceScanBodySchema = z.object({
   workspaceRoot: z.string().trim().min(1).max(1024),
   forbiddenCodingRoots: z.array(z.string().trim().min(1)).optional(),
   maxDepth: z.number().int().min(1).max(32).optional(),
+});
+
+const RunBotBodySchema = z.object({
+  prompt: z.string().trim().min(1).max(10_000),
+  projectId: z.string().trim().min(1).max(128).optional(),
+});
+
+const PatchRoutineBodySchema = z.object({
+  paused: z.boolean(),
 });
 
 export function createBotsRoutes(deps: BotsRoutesDeps) {
@@ -569,6 +466,31 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             execTier: 1,
             bindingId: explicitBindingId,
           });
+          const nowMs = Date.now();
+          for (const routine of packRec.pack.routines) {
+            if (hasTable(db, "bot_watch_cursors")) {
+              db.prepare(
+                `INSERT OR IGNORE INTO bot_watch_cursors (
+                   watch_id, bot_id, routine_id, baseline_recorded, change_seq,
+                   last_digest_sha256, watermark_json, consecutive_errors,
+                   needs_you_card_id, watch_disabled, updated_at
+                 ) VALUES (?, ?, ?, 0, 0, NULL, '{}', 0, NULL, ?, ?)`,
+              ).run(
+                `rt_${created.bot.botId}_${routine.routineId}`,
+                created.bot.botId,
+                routine.routineId,
+                routine.paused ? 1 : 0,
+                nowMs,
+              );
+            }
+            if (hasTable(db, "trigger_routine_state")) {
+              db.prepare(
+                `INSERT OR IGNORE INTO trigger_routine_state (
+                   routine_id, last_precheck_sha256, consecutive_precheck_failures, state
+                 ) VALUES (?, NULL, 0, ?)`,
+              ).run(routine.routineId, routine.paused ? "paused" : "enabled");
+            }
+          }
           return { botId: created.bot.botId, replayed: false };
         },
         listConnectorSlots() {
@@ -1415,6 +1337,81 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         )
         .all(botId);
       return c.json({ playbooks });
+    })
+    .get("/:botId/runs", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) return c.json({ runs: [] });
+      const botId = c.req.param("botId");
+      return c.json({ runs: listBotRuns(deps.db, botId, 50) });
+    })
+    .post("/:botId/runs", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = RunBotBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_bot_run",
+              message: parsed.error.issues[0]?.message ?? "Invalid bot run payload",
+            },
+          },
+          400,
+        );
+      }
+      const result = executeBotRun({
+        db: deps.db,
+        botId: c.req.param("botId"),
+        prompt: parsed.data.prompt,
+        projectId: parsed.data.projectId,
+        actorId: actor.id,
+        vault: deps.botPlatform?.ports.vault,
+        broadcaster: deps.broadcaster,
+      });
+      if (!result.ok) {
+        return c.json({ error: { code: result.code, message: result.message } }, result.status);
+      }
+      return c.json({ run: result.run }, 201);
+    })
+    .patch("/:botId/routines/:routineId", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = PatchRoutineBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_routine_patch",
+              message: parsed.error.issues[0]?.message ?? "Invalid routine patch payload",
+            },
+          },
+          400,
+        );
+      }
+      const result = toggleBotRoutine({
+        db: deps.db,
+        botId: c.req.param("botId"),
+        routineId: c.req.param("routineId"),
+        paused: parsed.data.paused,
+        broadcaster: deps.broadcaster,
+      });
+      if (!result.ok) {
+        return c.json({ error: { code: result.code, message: result.message } }, result.status);
+      }
+      return c.json({
+        routineId: result.routineId,
+        state: result.state,
+        paused: result.paused,
+      });
     })
     .get("/:botId", async (c, next) => {
       const botId = c.req.param("botId");

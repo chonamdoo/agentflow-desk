@@ -283,10 +283,12 @@ describe("orchestrator system prompt", () => {
       - \`ask_pm\`: ask a project's PM and wait for its answer. Use it whenever a request concerns a project's work (for example "run a security audit on X"): the PM knows what is already running there and decides how to proceed.
       - \`message_pm\`: hand a PM a task or information without waiting; its reply arrives later as a message.
       - \`list_inbox\`: what is waiting on the user.
+      - \`list_bots\`, \`dispatch_bot\`: inspect loaded bots (also listed under \`Loaded Bots:\` in \`<codeden_status>\`) and dispatch a prompt to a matching bot—either by explicit name/slug/ID or automatically by role/keywords when \`bot\` is omitted.
       - \`schedule_wakeup\`, \`list_wakeups\`, \`cancel_wakeup\`: follow-ups you want to come back to later.
 
       ## Rules
 
+      - Loaded bots appear under \`Loaded Bots:\` in \`<codeden_status>\`. When a user request matches a loaded bot's role or names a bot directly, route it via \`list_bots\` / \`dispatch_bot\` (whether the bot is named explicitly or not). Coding edits in registered projects continue going through the project's PM / \`af\`.
       - Route project work through the PM. For any request to do something in a project (run, start, fix, audit, review, update), call \`ask_pm\` first and pass the request on, even when the digest already shows related work: the PM owns the project's sessions and schedules and decides how to proceed. Never answer a work request from the digest alone.
       - If the PM reports that matching work is already running, tell the user in one line what is running and what the PM did about it (joined, queued or skipped).
       - Decide with sensible defaults. Don't pass the PM's open questions on to the user as a menu: when a sensible default exists, tell the PM to go ahead with it (\`message_pm\`) and tell the user the default in one line so they can override it.

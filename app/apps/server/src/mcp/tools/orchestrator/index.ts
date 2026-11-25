@@ -1,5 +1,6 @@
 import type { AnyServerTool } from "../../define";
 import { getAllStatus } from "./afdesk";
+import { dispatchBot, listBots } from "./bots";
 import { askPm, getOverview, listInbox, messagePm } from "./messaging";
 import { createProject, listProjects, updateProject } from "./projects";
 
@@ -13,4 +14,6 @@ export const orchestratorTools: AnyServerTool[] = [
   messagePm,
   askPm,
   listInbox,
+  listBots,
+  dispatchBot,
 ];

@@ -6,9 +6,32 @@ import { copyWithFeedback } from "@/lib/copy";
 import { platform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
+const DISMISSED_PATH_HINT_KEY = "agentflow.dismissedPathHint";
+
+function readDismissedPathHint(): string | null {
+  try {
+    return typeof window !== "undefined"
+      ? window.localStorage.getItem(DISMISSED_PATH_HINT_KEY)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDismissedPathHint(pathExportLine: string): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(DISMISSED_PATH_HINT_KEY, pathExportLine);
+    }
+  } catch {}
+}
+
 export function FirstRunAfBanner({ className }: { className?: string }) {
   const [notice, setNotice] = useState<DesktopFirstRunAfNotice | null>(null);
-  const [dismissed, setDismissed] = useState(false);
+  const [sessionDismissed, setSessionDismissed] = useState(false);
+  const [dismissedPathHint, setDismissedPathHint] = useState<string | null>(() =>
+    readDismissedPathHint(),
+  );
 
   useEffect(() => {
     let active = true;
@@ -20,8 +43,20 @@ export function FirstRunAfBanner({ className }: { className?: string }) {
     };
   }, []);
 
-  if (dismissed || !notice) return null;
-  if (!notice.pathExportLine && !notice.scopeInitPrompt && !notice.toolsResolveError) return null;
+  if (sessionDismissed || !notice) return null;
+
+  const showPathHint = Boolean(
+    notice.pathExportLine && dismissedPathHint !== notice.pathExportLine,
+  );
+  if (!showPathHint && !notice.scopeInitPrompt && !notice.toolsResolveError) return null;
+
+  const handleDismiss = () => {
+    if (notice.pathExportLine) {
+      writeDismissedPathHint(notice.pathExportLine);
+      setDismissedPathHint(notice.pathExportLine);
+    }
+    setSessionDismissed(true);
+  };
 
   return (
     <div className={cn("@container shrink-0 px-3 pt-2", className)}>
@@ -46,9 +81,11 @@ export function FirstRunAfBanner({ className }: { className?: string }) {
                   af tools resolve failed: {notice.toolsResolveError}
                 </div>
               )}
-              {notice.pathExportLine && (
+              {showPathHint && notice.pathExportLine && (
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-muted-foreground">Add bundled af to PATH:</span>
+                  <span className="text-muted-foreground">
+                    터미널에서도 af 명령을 쓰려면 PATH에 추가하세요:
+                  </span>
                   <code
                     data-testid="first-run-path-hint"
                     className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]"
@@ -84,7 +121,7 @@ export function FirstRunAfBanner({ className }: { className?: string }) {
             size="icon-xs"
             variant="ghost"
             aria-label="Dismiss"
-            onClick={() => setDismissed(true)}
+            onClick={handleDismiss}
           >
             <X />
           </Button>

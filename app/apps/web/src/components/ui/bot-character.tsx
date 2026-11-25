@@ -43,7 +43,7 @@ export const BOT_STATE_META: Readonly<
   Record<BotCharacterState, { pip: string; labelKo: string; labelEn: string }>
 > = {
   WORKING: { pip: "var(--running)", labelKo: "작동 중", labelEn: "Working" },
-  NEEDS_YOU: { pip: "var(--needs)", labelKo: "당신 차례", labelEn: "Needs you" },
+  NEEDS_YOU: { pip: "var(--needs)", labelKo: "확인 필요", labelEn: "Needs you" },
   BLOCKED: { pip: "var(--failed)", labelKo: "막힘", labelEn: "Blocked" },
   HUMAN_CONTROL: {
     pip: "var(--human)",

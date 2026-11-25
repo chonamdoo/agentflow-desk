@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
 import {
@@ -9,12 +9,14 @@ import {
   AF_SURFACE_LIST,
   AF_SURFACE_WELL,
   StatusGlyph,
+  type StatusGlyphKind,
   TONE_VARS,
   ToneBadge,
   type ToneKey,
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import type { BotRunSummaryRow } from "./bots-api";
 
 export type BotInspectorTab =
   | "overview"
@@ -114,6 +116,11 @@ export interface BotWorkspaceProps {
   onDeleteBot?: (botId: string) => void;
   readonly focusBotTrigger?: number;
   readonly onStartCodingSession?: (projectId: string) => void;
+  readonly botRuns?: readonly BotRunSummaryRow[];
+  readonly runBusy?: boolean;
+  readonly estopActive?: boolean;
+  readonly onRunBot?: (botId: string, prompt: string, projectId?: string) => unknown;
+  readonly onToggleRoutine?: (botId: string, routineId: string, paused: boolean) => void;
 }
 
 const INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
@@ -159,16 +166,16 @@ const ARBITER_OWNERS: ReadonlyArray<{
 }> = [
   { id: "bot", tone: "running", note: "도구·프레임 열림" },
   { id: "human", tone: "human", note: "봇 관측 차단" },
-  { id: "system", tone: "refusal", note: "불투명 입력 잠금" },
+  { id: "system", tone: "refusal", note: "민감 정보 입력 보호" },
   { id: "none", tone: "failed", note: "fail-closed · 벽" },
 ];
 
 const WALL_STAGES: ReadonlyArray<{ readonly code: string; readonly label: string }> = [
   { code: "W0", label: "즉시 입력 잠금" },
-  { code: "W1", label: "15초 정착" },
+  { code: "W1", label: "15초 대기" },
   { code: "W2", label: "30초 안내" },
   { code: "W3", label: "등록 커넥터" },
-  { code: "W4", label: "인계 카드 1장" },
+  { code: "W4", label: "사람에게 넘김 알림 1건" },
   { code: "W5", label: "30분 → blocked" },
 ];
 
@@ -180,6 +187,32 @@ const ROOM_CHAIN_META: Record<
   running: { tone: "running", label: "TURN_ACTIVE", glyph: "working" },
   halted_loop: { tone: "taint", label: "HALTED_LOOP", glyph: "blocked" },
 };
+
+function mapRunStateTone(state: string): { tone: ToneKey; glyph: StatusGlyphKind } {
+  const normalized = state.toLowerCase();
+  if (normalized === "done" || normalized === "completed" || normalized === "succeeded") {
+    return { tone: "done", glyph: "done" };
+  }
+  if (normalized === "failed" || normalized === "error") {
+    return { tone: "failed", glyph: "alert" };
+  }
+  if (normalized === "cancelled" || normalized === "aborted" || normalized === "estopped") {
+    return { tone: "failed", glyph: "cancelled" };
+  }
+  if (normalized === "paused") {
+    return { tone: "refusal", glyph: "paused" };
+  }
+  if (normalized === "waiting" || normalized === "needs_you" || normalized === "wall_wait") {
+    return { tone: "needs", glyph: "needs" };
+  }
+  if (normalized === "running" || normalized === "executing" || normalized === "thinking") {
+    return { tone: "running", glyph: "working" };
+  }
+  if (normalized === "queued" || normalized === "pending") {
+    return { tone: "idle", glyph: "queued" };
+  }
+  return { tone: "idle", glyph: "idle" };
+}
 
 export function BotWorkspace({
   bots,
@@ -200,6 +233,11 @@ export function BotWorkspace({
   onDeleteBot,
   focusBotTrigger,
   onStartCodingSession,
+  botRuns = [],
+  runBusy = false,
+  estopActive = false,
+  onRunBot,
+  onToggleRoutine,
 }: BotWorkspaceProps) {
   const orderedBots = useMemo(() => {
     return [...bots].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
@@ -216,6 +254,8 @@ export function BotWorkspace({
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
   const [selectedProjectId, setSelectedProjectId] = useState<string>(afProjects[0]?.id ?? "");
+  const [runPrompt, setRunPrompt] = useState("");
+  const [runProjectId, setRunProjectId] = useState("");
 
   useEffect(() => {
     if (focusBotTrigger && focusBotTrigger > 0) {
@@ -228,6 +268,9 @@ export function BotWorkspace({
     selectedProjectId && afProjects.some((p) => p.id === selectedProjectId)
       ? selectedProjectId
       : (afProjects[0]?.id ?? "");
+
+  const effectiveRunProjectId =
+    runProjectId && afProjects.some((p) => p.id === runProjectId) ? runProjectId : "";
 
   const effectiveBotId = controlledBotId ?? internalSelectedBotId;
 
@@ -298,6 +341,27 @@ export function BotWorkspace({
     liveComputerFrame?.botId === activeBot?.botId && liveComputerFrame?.arbiterOwner
       ? liveComputerFrame.arbiterOwner
       : (activeComputerMeta?.owner ?? "none");
+
+  const handleDirectRunSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!activeBot || estopActive || activeBot.status === "paused" || runBusy) {
+      return;
+    }
+    const trimmed = runPrompt.trim();
+    if (!trimmed || !onRunBot) {
+      return;
+    }
+    const result = onRunBot(activeBot.botId, trimmed, effectiveRunProjectId || undefined);
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+      void (result as PromiseLike<unknown>).then((ok) => {
+        if (ok !== false) {
+          setRunPrompt("");
+        }
+      });
+    } else if (result !== false) {
+      setRunPrompt("");
+    }
+  };
 
   return (
     <div
@@ -504,7 +568,7 @@ export function BotWorkspace({
         <div className="flex items-center justify-between gap-2 border-b border-[var(--line,var(--border))] pb-2.5">
           <div className="font-mono text-[10.5px] text-muted-foreground uppercase tracking-[0.08em]">
             {selectedView === "needs_you"
-              ? "당신 차례 · 승인·질문·인계 대기함"
+              ? "확인 필요 · 승인·질문 대기함"
               : selectedView === "room"
                 ? `룸 · ${activeRoom?.name ?? ""}`
                 : `봇 스레드 · ${activeBot?.name ?? ""}`}
@@ -526,7 +590,7 @@ export function BotWorkspace({
                 Needs you ({needsYouCards.length})
               </h2>
               <ToneBadge tone={needsYouCards.length > 0 ? "needs" : "done"} glyph="needs">
-                {needsYouCards.length > 0 ? "당신 차례" : "모두 처리됨"}
+                {needsYouCards.length > 0 ? "확인 필요" : "모두 처리됨"}
               </ToneBadge>
             </div>
             {needsYouCards.length === 0 ? (
@@ -640,6 +704,110 @@ export function BotWorkspace({
                 </div>
               </div>
             ) : null}
+            <form
+              data-testid="bot-run-form"
+              onSubmit={handleDirectRunSubmit}
+              className="flex flex-col gap-2.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-foreground">봇 직접 실행</p>
+                {estopActive ? (
+                  <ToneBadge tone="failed" glyph="lock">
+                    E-STOP 활성
+                  </ToneBadge>
+                ) : activeBot.status === "paused" ? (
+                  <ToneBadge tone="refusal" glyph="paused">
+                    일시 중지됨
+                  </ToneBadge>
+                ) : null}
+              </div>
+              <textarea
+                aria-label="봇 실행 프롬프트"
+                data-testid="bot-run-prompt-input"
+                rows={2}
+                value={runPrompt}
+                onChange={(event) => setRunPrompt(event.target.value)}
+                disabled={estopActive || activeBot.status === "paused" || runBusy}
+                placeholder="봇에게 지시할 작업이나 질문을 입력하세요..."
+                className={AF_INPUT_CLASS}
+              />
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {afProjects.length > 0 ? (
+                  <select
+                    aria-label="실행 연결 af 프로젝트 (선택)"
+                    data-testid="bot-run-project-select"
+                    value={effectiveRunProjectId}
+                    onChange={(event) => setRunProjectId(event.target.value)}
+                    disabled={estopActive || activeBot.status === "paused" || runBusy}
+                    className={`${AF_INPUT_CLASS} min-w-0 flex-1`}
+                  >
+                    <option value="">프로젝트 선택 안 함 (봇 단독 실행)</option>
+                    {afProjects.map((project) => (
+                      <option key={project.id} value={project.id}>
+                        {project.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+                <button
+                  type="submit"
+                  data-testid="bot-run-submit-btn"
+                  disabled={
+                    estopActive || activeBot.status === "paused" || runBusy || !runPrompt.trim()
+                  }
+                  className={AF_BTN_ACTION}
+                >
+                  {runBusy ? "실행 중..." : "실행 요청"}
+                </button>
+              </div>
+            </form>
+
+            <div
+              data-testid="bot-runs-list"
+              className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-foreground">최근 실행</h3>
+                <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                  {botRuns.length}
+                </span>
+              </div>
+              {botRuns.length === 0 ? (
+                <p
+                  className={`${AF_SURFACE_WELL} px-3 py-4 text-center text-xs text-muted-foreground`}
+                >
+                  아직 실행 기록이 없습니다.
+                </p>
+              ) : (
+                <ul className={`${AF_SURFACE_WELL} divide-y divide-[var(--line,var(--border))]`}>
+                  {botRuns.map((run) => {
+                    const meta = mapRunStateTone(run.state);
+                    return (
+                      <li
+                        key={run.runId}
+                        data-testid={`bot-run-item-${run.runId}`}
+                        className="flex flex-col gap-1.5 p-3 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="min-w-0 flex-1 font-medium break-words text-foreground">
+                            {run.prompt}
+                          </span>
+                          <ToneBadge tone={meta.tone} glyph={meta.glyph}>
+                            {run.state}
+                          </ToneBadge>
+                        </div>
+                        {run.summary ? (
+                          <p className="text-[11.5px] break-words text-muted-foreground">
+                            {run.summary}
+                          </p>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+
             {afProjects.length > 0 ? (
               <div
                 data-testid="bot-start-coding-panel"
@@ -738,27 +906,27 @@ export function BotWorkspace({
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3">
                 <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                  반복 방지 링 (Anti-Loop)
+                  무한 반복 방지
                 </p>
                 <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-y-1 text-[11px]">
-                  <dt className="text-muted-foreground">hop 상한</dt>
+                  <dt className="text-muted-foreground">최대 전달 횟수</dt>
                   <dd className="font-mono text-foreground">≤ 6</dd>
-                  <dt className="text-muted-foreground">간선 중복</dt>
+                  <dt className="text-muted-foreground">같은 경로 중복 차단</dt>
                   <dd className="font-mono text-foreground">
                     {activeRoom.activeChainStatus === "halted_loop" ? "HALTED" : "OK"}
                   </dd>
                   <dt className="text-muted-foreground">봇 방문</dt>
                   <dd className="font-mono text-foreground">≤ 2</dd>
-                  <dt className="text-muted-foreground">brief sha</dt>
+                  <dt className="text-muted-foreground">중복 요청 확인</dt>
                   <dd className="font-mono text-foreground">unique</dd>
-                  <dt className="text-muted-foreground">벽시계</dt>
+                  <dt className="text-muted-foreground">최대 실행 시간</dt>
                   <dd className="font-mono text-foreground">30분 상한</dd>
                 </dl>
               </div>
 
               <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3">
                 <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                  체인 보안 원장
+                  보안 실행 기록
                 </p>
                 <dl className="grid grid-cols-[minmax(0,112px)_minmax(0,1fr)] gap-y-1 text-[11px]">
                   <dt className="text-muted-foreground">room_id</dt>
@@ -844,7 +1012,7 @@ export function BotWorkspace({
                 <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
                   <p className="mb-2 flex items-center gap-1.5 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
                     <StatusGlyph kind="shield" className="size-3.5" />
-                    <span>안정 — 판단과 대기함, 요약에 사용</span>
+                    <span>핵심 상태 (요약·대기함 기준)</span>
                   </p>
                   <dl className="grid grid-cols-[minmax(0,112px)_minmax(0,1fr)] gap-x-2 gap-y-1.5 text-[11px]">
                     <dt className="font-semibold text-muted-foreground">status</dt>
@@ -872,7 +1040,7 @@ export function BotWorkspace({
 
                 <details className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
                   <summary className="cursor-pointer list-none text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                    자세히 — 진단용, 예고 없이 바뀜
+                    상세 진단 정보
                   </summary>
                   <dl className="mt-2.5 grid grid-cols-[minmax(0,112px)_minmax(0,1fr)] gap-y-1 text-[11px]">
                     <dt className="text-muted-foreground">bot_id</dt>
@@ -942,7 +1110,7 @@ export function BotWorkspace({
                     </div>
                     <p className="mt-0.5 text-[11px] text-muted-foreground">
                       {activeBot.computerState === "human_control"
-                        ? "프레임·DOM·키 입력·네트워크 본문 = 0. 캐릭터의 눈가림이 그 상태를 말합니다."
+                        ? "프레임·DOM·키 입력·네트워크 본문 전송이 모두 차단됩니다. 캐릭터 눈가림으로 차단 상태를 표시합니다."
                         : "인계는 데스크톱 로컬 전용 · SafeEgressGuard 프록시 작동"}
                     </p>
                   </div>
@@ -1040,7 +1208,7 @@ export function BotWorkspace({
 
                   <div className={`${AF_SURFACE_WELL} p-2.5`}>
                     <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
-                      W0–W5 벽 단계
+                      차단 대응 단계 (W0–W5)
                     </p>
                     <div className="flex flex-col gap-1">
                       {WALL_STAGES.map((stage) => {
@@ -1197,24 +1365,38 @@ export function BotWorkspace({
                   <li className="p-3 text-center text-muted-foreground">등록된 루틴이 없습니다.</li>
                 ) : (
                   activeBot.routines.map((rt) => {
+                    const isPaused = rt.precheckStatus === "paused";
                     const tone: ToneKey =
                       rt.precheckStatus === "ok"
                         ? "done"
                         : rt.precheckStatus === "failed"
                           ? "failed"
-                          : rt.precheckStatus === "paused"
+                          : isPaused
                             ? "refusal"
                             : "idle";
                     return (
-                      <li key={rt.routineId} className="flex flex-col gap-1 p-3">
+                      <li key={rt.routineId} className="flex flex-col gap-1.5 p-3">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-foreground">
+                          <span className="min-w-0 truncate font-semibold text-foreground">
                             {rt.name}{" "}
                             <span className="font-mono text-[10.5px] font-normal text-muted-foreground">
                               ({rt.triggerKind})
                             </span>
                           </span>
-                          <ToneBadge tone={tone}>{rt.precheckStatus}</ToneBadge>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <ToneBadge tone={tone}>{rt.precheckStatus}</ToneBadge>
+                            <button
+                              type="button"
+                              data-testid={`routine-toggle-${rt.routineId}`}
+                              disabled={estopActive && isPaused}
+                              onClick={() =>
+                                onToggleRoutine?.(activeBot.botId, rt.routineId, !isPaused)
+                              }
+                              className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[11px]`}
+                            >
+                              {isPaused ? "활성화" : "일시정지"}
+                            </button>
+                          </div>
                         </div>
                         <div className="font-mono text-[10.5px] text-muted-foreground">
                           precheck: {rt.precheckStatus} · 최근: {rt.lastTickResult}

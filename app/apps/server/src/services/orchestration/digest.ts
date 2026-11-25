@@ -227,10 +227,20 @@ export function renderProjectDigest(
 }
 
 /** The orchestrator's digest: every project rolled up. */
+export interface LoadedBotDigestSummary {
+  readonly botId: string;
+  readonly slug: string;
+  readonly displayName: string;
+  readonly role: string;
+  readonly state: string;
+  readonly autonomyLevel: number;
+}
+
 export function renderOverviewDigest(
   o: Overview,
   now = Date.now(),
   timeZone = machineTimezone(),
+  loadedBots?: readonly LoadedBotDigestSummary[],
 ): string {
   const lines: string[] = [];
   if (o.projects.length === 0) lines.push("No projects yet.");
@@ -246,6 +256,14 @@ export function renderOverviewDigest(
   if (o.pmMessages.length) {
     lines.push("Informational PM messages:");
     for (const m of o.pmMessages) lines.push(`- ${m.projectId ?? "?"}: ${quote(m.text, 300)}`);
+  }
+  if (loadedBots && loadedBots.length > 0) {
+    lines.push("Loaded Bots:");
+    for (const b of loadedBots.slice(0, 20)) {
+      lines.push(
+        `- ${b.displayName} (${b.slug}, role: ${b.role}, state: ${b.state}, L${b.autonomyLevel}, id: ${b.botId})`,
+      );
+    }
   }
   return block(
     `<codeden_status scope="all projects" ${clock(now, timeZone)}>`,

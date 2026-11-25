@@ -22,15 +22,19 @@ import {
 } from "@/components/bots/bot-workspace";
 import {
   approveAndCommitPackInstall,
+  type BotRunSummaryRow,
   type BotsStatusPayload,
   deleteBot,
   dispatchCardTicket,
   fetchBotPageBundle,
+  fetchBotRuns,
   fetchBotScopedData,
   fetchBotsInitialHydration,
   mapApiBotToRosterItem,
   mergeBotDetailIntoRosterItem,
   patchBot,
+  patchBotRoutine,
+  postBotRun,
   postControlHandoff,
   postCreateBot,
   postToggleEstop,
@@ -147,6 +151,8 @@ export function BotsPage({
   const [liveComputerFrame, setLiveComputerFrame] = useState<LiveComputerFrame | null>(null);
   const [liveComputerConnected, setLiveComputerConnected] = useState(false);
   const [botFocusNonce, setBotFocusNonce] = useState(0);
+  const [botRunsByBotId, setBotRunsByBotId] = useState<Record<string, BotRunSummaryRow[]>>({});
+  const [runBusy, setRunBusy] = useState(false);
 
   const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
   const pageScrollRef = useRef<HTMLDivElement>(null);
@@ -161,71 +167,102 @@ export function BotsPage({
   effectiveSelectedBotIdRef.current = effectiveSelectedBotId;
   const recentBotEventsRef = useRef(new Map<string, number>());
   const liveRefreshQueuedRef = useRef(false);
+  const hydrationSeqRef = useRef(0);
+  const hydrationAbortRef = useRef<AbortController | null>(null);
+  const botScopeSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      hydrationAbortRef.current?.abort();
+      hydrationAbortRef.current = null;
       frameBlobLru.clear();
     };
   }, [frameBlobLru]);
 
   const loadHydration = useCallback(
     async (signal?: AbortSignal) => {
-      const hydrated = await fetchBotsInitialHydration(signal);
-      if (signal?.aborted || !mountedRef.current) return;
-      if (hydrated.status) {
-        setStatus(hydrated.status);
+      const seq = ++hydrationSeqRef.current;
+      hydrationAbortRef.current?.abort();
+      const localController = new AbortController();
+      hydrationAbortRef.current = localController;
+      const forwardAbort = () => localController.abort();
+      if (signal) {
+        if (signal.aborted) {
+          localController.abort();
+        } else {
+          signal.addEventListener("abort", forwardAbort, { once: true });
+        }
       }
-      if (hydrated.bots !== null && (hydrated.bots.length > 0 || initialBots.length === 0)) {
-        const mapped = hydrated.bots.map(mapApiBotToRosterItem);
-        setBots((prev) => {
-          const prevById = new Map(prev.map((item) => [item.botId, item]));
-          return mapped.map((nextItem) => {
-            const existing = prevById.get(nextItem.botId);
-            return existing
-              ? {
-                  ...existing,
-                  name: nextItem.name,
-                  role: nextItem.role,
-                  isPrimary: nextItem.isPrimary,
-                  status: nextItem.status,
-                  autonomyLevel: nextItem.autonomyLevel,
-                  soulSha256: nextItem.soulSha256 || existing.soulSha256,
-                }
-              : nextItem;
+      try {
+        const hydrated = await fetchBotsInitialHydration(localController.signal);
+        if (
+          signal?.aborted ||
+          localController.signal.aborted ||
+          !mountedRef.current ||
+          seq !== hydrationSeqRef.current
+        ) {
+          return;
+        }
+        if (hydrated.status) {
+          setStatus(hydrated.status);
+        }
+        if (hydrated.bots !== null && (hydrated.bots.length > 0 || initialBots.length === 0)) {
+          const mapped = hydrated.bots.map(mapApiBotToRosterItem);
+          setBots((prev) => {
+            const prevById = new Map(prev.map((item) => [item.botId, item]));
+            return mapped.map((nextItem) => {
+              const existing = prevById.get(nextItem.botId);
+              return existing
+                ? {
+                    ...existing,
+                    name: nextItem.name,
+                    role: nextItem.role,
+                    isPrimary: nextItem.isPrimary,
+                    status: nextItem.status,
+                    autonomyLevel: nextItem.autonomyLevel,
+                    soulSha256: nextItem.soulSha256 || existing.soulSha256,
+                  }
+                : nextItem;
+            });
           });
-        });
-        setSelectedBotId((prev) =>
-          prev && mapped.some((b) => b.botId === prev) ? prev : (mapped[0]?.botId ?? ""),
-        );
-      }
-      if (hydrated.needsYouCards !== null) {
-        setNeedsYouCards((prev) =>
-          hydrated.needsYouCards && hydrated.needsYouCards.length > 0
-            ? hydrated.needsYouCards
-            : prev.length > 0 && initialNeedsYouCards.length > 0
-              ? prev
-              : [],
-        );
-      }
-      if (hydrated.packs && hydrated.packs.length > 0) {
-        setPacks(hydrated.packs);
-      }
-      if (hydrated.rooms !== null && (hydrated.rooms.length > 0 || initialRooms.length === 0)) {
-        setRooms(hydrated.rooms);
-      }
-      if (hydrated.studios && hydrated.studios.length > 0) {
-        setStudios(hydrated.studios);
-      }
-      if (hydrated.afProjects && hydrated.afProjects.length > 0) {
-        setAfProjects(hydrated.afProjects);
-      }
-      if (
-        hydrated.library !== null &&
-        (hydrated.library.length > 0 || initialLibrary.length === 0)
-      ) {
-        setLibraryEntries(hydrated.library);
+          setSelectedBotId((prev) =>
+            prev && mapped.some((b) => b.botId === prev) ? prev : (mapped[0]?.botId ?? ""),
+          );
+        }
+        if (hydrated.needsYouCards !== null) {
+          setNeedsYouCards((prev) =>
+            hydrated.needsYouCards && hydrated.needsYouCards.length > 0
+              ? hydrated.needsYouCards
+              : prev.length > 0 && initialNeedsYouCards.length > 0
+                ? prev
+                : [],
+          );
+        }
+        if (hydrated.packs && hydrated.packs.length > 0) {
+          setPacks(hydrated.packs);
+        }
+        if (hydrated.rooms !== null && (hydrated.rooms.length > 0 || initialRooms.length === 0)) {
+          setRooms(hydrated.rooms);
+        }
+        if (hydrated.studios && hydrated.studios.length > 0) {
+          setStudios(hydrated.studios);
+        }
+        if (hydrated.afProjects && hydrated.afProjects.length > 0) {
+          setAfProjects(hydrated.afProjects);
+        }
+        if (
+          hydrated.library !== null &&
+          (hydrated.library.length > 0 || initialLibrary.length === 0)
+        ) {
+          setLibraryEntries(hydrated.library);
+        }
+      } finally {
+        signal?.removeEventListener("abort", forwardAbort);
+        if (hydrationAbortRef.current === localController) {
+          hydrationAbortRef.current = null;
+        }
       }
     },
     [initialBots.length, initialLibrary.length, initialNeedsYouCards.length, initialRooms.length],
@@ -233,15 +270,26 @@ export function BotsPage({
 
   const loadBotScope = useCallback(
     async (botId: string, signal?: AbortSignal) => {
-      const scoped = await fetchBotScopedData(botId, signal);
-      if (signal?.aborted || !mountedRef.current) return;
+      const seq = ++botScopeSeqRef.current;
+      const [scoped, runs] = await Promise.all([
+        fetchBotScopedData(botId, signal),
+        fetchBotRuns(botId, signal),
+      ]);
+      if (signal?.aborted || !mountedRef.current || seq !== botScopeSeqRef.current) return;
       if (scoped.detail) {
         const detail = scoped.detail;
-        setBots((prev) =>
-          prev.map((item) =>
+        setBots((prev) => {
+          const exists = prev.some((item) => item.botId === detail.bot.botId);
+          if (!exists) {
+            return [
+              ...prev,
+              mergeBotDetailIntoRosterItem(mapApiBotToRosterItem(detail.bot), detail),
+            ];
+          }
+          return prev.map((item) =>
             item.botId === detail.bot.botId ? mergeBotDetailIntoRosterItem(item, detail) : item,
-          ),
-        );
+          );
+        });
       }
       if (scoped.library !== null && (scoped.library.length > 0 || initialLibrary.length === 0)) {
         setLibraryEntries(scoped.library);
@@ -251,6 +299,9 @@ export function BotsPage({
       }
       if (scoped.walkthrough) {
         setActiveWalkthrough(scoped.walkthrough);
+      }
+      if (runs !== null) {
+        setBotRunsByBotId((prev) => ({ ...prev, [botId]: runs }));
       }
     },
     [initialLibrary.length],
@@ -499,6 +550,66 @@ export function BotsPage({
     [triggerRefresh],
   );
 
+  const handleRunBot = useCallback(
+    async (botId: string, prompt: string, projectId?: string): Promise<boolean> => {
+      const trimmed = prompt.trim();
+      if (!trimmed || runBusy) return false;
+      setRunBusy(true);
+      setDispatchError(null);
+      const result = await postBotRun(botId, {
+        prompt: trimmed,
+        ...(projectId ? { projectId } : {}),
+      });
+      if (!mountedRef.current) return false;
+      setRunBusy(false);
+      if (!result.ok) {
+        setDispatchError(result.error);
+        return false;
+      }
+      setBotRunsByBotId((prev) => {
+        const existing = prev[botId] ?? [];
+        const deduped = existing.filter((r) => r.runId !== result.run.runId);
+        return { ...prev, [botId]: [result.run, ...deduped] };
+      });
+      triggerRefresh();
+      return true;
+    },
+    [runBusy, triggerRefresh],
+  );
+
+  const handleToggleRoutine = useCallback(
+    (botId: string, routineId: string, paused: boolean) => {
+      setDispatchError(null);
+      void patchBotRoutine(botId, routineId, paused).then((result) => {
+        if (!mountedRef.current) return;
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        setBots((prev) =>
+          prev.map((b) =>
+            b.botId === botId
+              ? {
+                  ...b,
+                  routines: b.routines.map((rt) =>
+                    rt.routineId === routineId
+                      ? {
+                          ...rt,
+                          precheckStatus: result.paused ? "paused" : "ok",
+                          lastTickResult: result.state,
+                        }
+                      : rt,
+                  ),
+                }
+              : b,
+          ),
+        );
+        triggerRefresh();
+      });
+    },
+    [triggerRefresh],
+  );
+
   const handleSubscribeComputerFrames = useCallback(
     (botId: string) => {
       return subscribeBotComputerStream({
@@ -571,9 +682,12 @@ export function BotsPage({
           setCreateError(result.error);
           return;
         }
+        hydrationSeqRef.current += 1;
+        hydrationAbortRef.current?.abort();
         const createdItem = mapApiBotToRosterItem(result.bot);
         setBots((prev) => [...prev, createdItem]);
         setSelectedBotId(createdItem.botId);
+        effectiveSelectedBotIdRef.current = createdItem.botId;
         setBotFocusNonce((n) => n + 1);
         setCreateModalOpen(false);
         pageScrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
@@ -613,10 +727,13 @@ export function BotsPage({
           setDispatchError(result.error);
           return;
         }
+        hydrationSeqRef.current += 1;
+        hydrationAbortRef.current?.abort();
         setInstallPreview(null);
         setPendingPackFiles(null);
         if (result.botId) {
           setSelectedBotId(result.botId);
+          effectiveSelectedBotIdRef.current = result.botId;
         }
         setBotFocusNonce((n) => n + 1);
         pageScrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
@@ -765,6 +882,11 @@ export function BotsPage({
           onDeleteBot={handleDeleteBot}
           focusBotTrigger={botFocusNonce}
           onStartCodingSession={handleStartCodingSession}
+          botRuns={effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : []}
+          runBusy={runBusy}
+          estopActive={status?.estop === true}
+          onRunBot={handleRunBot}
+          onToggleRoutine={handleToggleRoutine}
         />
 
         <BotPackGallery

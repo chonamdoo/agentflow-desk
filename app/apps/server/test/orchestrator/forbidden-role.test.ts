@@ -42,6 +42,8 @@ describe("M3 C21 forbidden-role", () => {
       const names = h.server.services.tools.list(nonOrchestrator).map((t) => t.name);
       expect(names).not.toContain("get_all_status");
       expect(names).not.toContain("message_pm");
+      expect(names).not.toContain("list_bots");
+      expect(names).not.toContain("dispatch_bot");
     }
 
     const pm = await h.server.services.orchestration.roles.ensure("pm", h.projectId);

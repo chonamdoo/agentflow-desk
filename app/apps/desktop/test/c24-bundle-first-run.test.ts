@@ -9,6 +9,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -49,7 +50,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
 const log = ${JSON.stringify(logFile)};
-fs.appendFileSync(log, JSON.stringify({ exe: process.argv[1], args, stateRoot: process.env.AGENT_FLOW_STATE_ROOT || null, path: process.env.PATH || null }) + "\\n");
+fs.appendFileSync(log, JSON.stringify({ exe: process.argv[1], args, cwd: process.cwd(), stateRoot: process.env.AGENT_FLOW_STATE_ROOT || null, path: process.env.PATH || null }) + "\\n");
 if (args[0] === "--version") {
   process.stdout.write("af 0.9.1\\n");
   process.exit(0);
@@ -77,6 +78,24 @@ if (args[0] === "tools" && args[1] === "resolve") {
     JSON.stringify({ schema: 1, af: { path: afExe }, providers: {} }, null, 2),
   );
   process.stdout.write(JSON.stringify({ ok: true, af: afExe }) + "\\n");
+  process.exit(0);
+}
+if (args[0] === "scope" && args[1] === "init") {
+  const sr = process.env.AGENT_FLOW_STATE_ROOT;
+  if (!sr) {
+    process.stderr.write("missing AGENT_FLOW_STATE_ROOT\\n");
+    process.exit(2);
+  }
+  if (process.env.AF_FAKE_SCOPE_INIT_FAIL === "1") {
+    process.stderr.write("simulated scope init failure\\n");
+    process.exit(1);
+  }
+  fs.mkdirSync(sr, { recursive: true });
+  fs.writeFileSync(
+    path.join(sr, "scope.json"),
+    JSON.stringify({ schema: 1, root: null, grade: "D", containment: "none" }, null, 2),
+  );
+  process.stdout.write(JSON.stringify({ ok: true, grade: "D" }) + "\\n");
   process.exit(0);
 }
 process.stderr.write("unexpected args: " + args.join(" ") + "\\n");
@@ -179,6 +198,7 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
 
     const result = await ensureBundledAfInstalled({
       bundledBinary: bundled,
+      platform: "linux",
       env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: "/usr/bin:/bin" },
       readLoginShellPath: async () => null,
     });
@@ -204,7 +224,8 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
     expect(toolsLock.af?.path).toBe(expectedAf);
     expect(toolsLock.af?.path).not.toContain("/install/current/");
     expect(result?.pathHint?.dir).toBe(currentLink);
-    expect(result?.scopeInitPrompt).toContain("af scope init 을 한 번 실행하라");
+    expect(existsSync(join(stateRoot, "scope.json"))).toBe(false);
+    expect(result?.scopeInitPrompt).toContain("af scope init을 한 번 실행해 주세요");
 
     writeFileSync(
       join(stateRoot, "scope.json"),
@@ -213,6 +234,7 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
     );
     const second = await ensureBundledAfInstalled({
       bundledBinary: bundled,
+      platform: "linux",
       env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: `${currentLink}:/usr/bin` },
       readLoginShellPath: async () => null,
     });
@@ -225,6 +247,69 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
       .split("\n")
       .map((line) => JSON.parse(line) as { args: string[] });
     expect(allCalls.filter((call) => call.args[0] === "tools")).toHaveLength(1);
+    expect(allCalls.filter((call) => call.args[0] === "scope")).toHaveLength(0);
+  });
+
+  it("auto-runs af scope init on darwin first run with cwd=stateRoot and falls back to prompt on failure", async () => {
+    const root = createTempDir("c24-darwin-scope-");
+    const homeDir = join(root, "home");
+    const stateRoot = join(root, "state");
+    const bundled = join(root, "bundle", "Resources", "bin", "af");
+    const logFile = join(root, "af-calls.jsonl");
+    mkdirSync(homeDir, { recursive: true });
+    writeFakeAfBinary(bundled, logFile);
+
+    const result = await ensureBundledAfInstalled({
+      bundledBinary: bundled,
+      platform: "darwin",
+      env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: "/usr/bin:/bin" },
+      readLoginShellPath: async () => null,
+    });
+
+    expect(existsSync(join(stateRoot, "scope.json"))).toBe(true);
+    expect(result?.scopeInitPrompt).toBeNull();
+
+    const calls = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[]; cwd: string });
+    const scopeCalls = calls.filter((call) => call.args[0] === "scope" && call.args[1] === "init");
+    expect(scopeCalls).toHaveLength(1);
+    expect(realpathSync(scopeCalls[0]?.cwd ?? "")).toBe(realpathSync(stateRoot));
+
+    await ensureBundledAfInstalled({
+      bundledBinary: bundled,
+      platform: "darwin",
+      env: { HOME: homeDir, AGENT_FLOW_STATE_ROOT: stateRoot, PATH: "/usr/bin:/bin" },
+      readLoginShellPath: async () => null,
+    });
+    const callsAfterSecond = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[] });
+    expect(
+      callsAfterSecond.filter((call) => call.args[0] === "scope" && call.args[1] === "init"),
+    ).toHaveLength(1);
+
+    const failStateRoot = join(root, "state-fail");
+    const failLogs: string[] = [];
+    const failResult = await ensureBundledAfInstalled({
+      bundledBinary: bundled,
+      platform: "darwin",
+      env: {
+        HOME: homeDir,
+        AGENT_FLOW_STATE_ROOT: failStateRoot,
+        PATH: "/usr/bin:/bin",
+        AF_FAKE_SCOPE_INIT_FAIL: "1",
+      },
+      readLoginShellPath: async () => null,
+      log: (msg) => failLogs.push(msg),
+    });
+    expect(existsSync(join(failStateRoot, "scope.json"))).toBe(false);
+    expect(failResult?.scopeInitPrompt).toBe(
+      "안전한 작업 격리를 위해 터미널에서 af scope init을 한 번 실행해 주세요.",
+    );
+    expect(failLogs.some((line) => line.includes("af scope init failed"))).toBe(true);
   });
 
   it("merges login-shell PATH before state-root and tools resolve, replaces directory targets, and enforces runtime sha256", async () => {

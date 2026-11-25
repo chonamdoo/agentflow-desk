@@ -171,7 +171,7 @@ export function DsApprovalCard({
               <span>항상 허용</span>
             </Button>
             <p className="mt-[5px] t-3xs ink4">
-              일일 허용량으로 승격합니다. 되돌리려면 데스크톱에서 guard를 고쳐야 합니다
+              일일 허용 한도로 전환합니다. 되돌리려면 데스크톱에서 안전 규칙을 변경해야 합니다
             </p>
           </li>
         )}

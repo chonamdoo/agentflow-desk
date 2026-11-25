@@ -184,7 +184,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         </NavRow>
         <NavRow href="/incidents" link={{ to: "/incidents" }}>
           <ShieldAlert className="size-4 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate">장애 접수</span>
+          <span className="min-w-0 flex-1 truncate">Incidents</span>
         </NavRow>
         <NavRow href="/think" link={{ to: "/think" }}>
           <Lightbulb className="size-4 shrink-0 text-muted-foreground" />

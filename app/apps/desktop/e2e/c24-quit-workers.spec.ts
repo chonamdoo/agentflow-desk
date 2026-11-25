@@ -131,9 +131,14 @@ process.exit(0);
   await expect(page.getByTestId("first-run-path-hint")).toContainText(
     join(spacedStateRoot, "install", "current"),
   );
-  await expect(page.getByTestId("first-run-scope-init")).toContainText(
-    "af scope init 을 한 번 실행하라",
-  );
+  if (process.platform === "darwin" && !isDevLaunch) {
+    expect(existsSync(join(spacedStateRoot, "scope.json"))).toBe(true);
+    await expect(page.getByTestId("first-run-scope-init")).toHaveCount(0);
+  } else {
+    await expect(page.getByTestId("first-run-scope-init")).toContainText(
+      "af scope init을 한 번 실행해 주세요",
+    );
+  }
 
   const desktopLogPath = join(home, "logs", "desktop.log");
   const expectedDirName = `${expectedVersion}-${sha8}`;

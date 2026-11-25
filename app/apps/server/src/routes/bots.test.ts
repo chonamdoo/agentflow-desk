@@ -123,6 +123,7 @@ describe("bots HTTP routes & actor boundaries", () => {
         `/${created.bot.botId}/worktrees`,
         `/${created.bot.botId}/skills`,
         `/${created.bot.botId}/playbooks`,
+        `/${created.bot.botId}/runs`,
       ];
       for (const path of roGetPaths) {
         const req = new Request(`http://127.0.0.1${path}`, { method: "GET" });
@@ -159,6 +160,12 @@ describe("bots HTTP routes & actor boundaries", () => {
         { method: "POST", path: "/delegations/del-1/verify" },
         { method: "POST", path: "/workspace/scan", body: { workspaceRoot: "/tmp" } },
         { method: "POST", path: "/packs/preview", body: { format: "native_recipe_v2", files: [] } },
+        { method: "POST", path: `/${created.bot.botId}/runs`, body: { prompt: "ro blocked" } },
+        {
+          method: "PATCH",
+          path: `/${created.bot.botId}/routines/rt-1`,
+          body: { paused: false },
+        },
       ];
       for (const mut of roMutations) {
         const req = new Request(`http://127.0.0.1${mut.path}`, {

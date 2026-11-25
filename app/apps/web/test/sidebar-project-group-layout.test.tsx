@@ -68,8 +68,8 @@ describe("ProjectGroup sidebar narrow layout", () => {
     const install = screen.getByTestId("sidebar-af-kit-install");
 
     expect(version.textContent).toBe("v2.0.0-alpha.2");
-    expect(differs.textContent).toBe("기계와 다름");
-    expect(install.textContent).toContain("kit 올리기");
+    expect(differs.textContent).toBe("업데이트 필요");
+    expect(install.textContent).toContain("업데이트");
 
     const projectWrapper = container.querySelector(`[data-project-id="${project.id}"]`);
     expect(projectWrapper).not.toBeNull();

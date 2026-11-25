@@ -1023,6 +1023,13 @@ export class BotRunRuntime {
     return this.#eventLog.list(runId);
   }
 
+  appendEvent(runId: string, type: string, payload: unknown): BotRunEventRecord {
+    return this.runInTransaction(() => {
+      this.requireRun(runId);
+      return this.emit(runId, type, payload);
+    });
+  }
+
   verifyRunEventChain(runId: string): EventChainVerificationResult {
     const run = this.requireRun(runId);
     return this.#eventLog.verifyChain(runId, {

@@ -490,8 +490,8 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     expect(screen.getByTestId("sidebar-bot-avatar-bot-chief")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /#launch-content/ }));
     const roomView = screen.getByTestId("room-thread-view");
-    expect(roomView.textContent).toContain("반복 방지 링");
-    expect(roomView.textContent).toContain("체인 보안 원장");
+    expect(roomView.textContent).toContain("무한 반복 방지");
+    expect(roomView.textContent).toContain("보안 실행 기록");
     expect(roomView.textContent).toContain("taint=1 전파");
 
     const inspector = screen.getByTestId("bot-inspector");

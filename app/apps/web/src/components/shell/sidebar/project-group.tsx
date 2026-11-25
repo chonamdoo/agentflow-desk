@@ -233,14 +233,14 @@ export function ProjectGroup({
             data-testid="sidebar-af-kit-version"
             className="shrink-0 font-mono text-3xs whitespace-nowrap text-muted-foreground"
           >
-            {afKit.version === null ? "kit 없음" : `v${afKit.version}`}
+            {afKit.version === null ? "엔진 없음" : `v${afKit.version}`}
           </span>
           {afKit.differs_from_machine && (
             <span
               data-testid="sidebar-af-kit-differs"
               className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-3xs leading-tight font-medium whitespace-nowrap text-amber-500"
             >
-              기계와 다름
+              업데이트 필요
             </span>
           )}
           {(afKit.version === null || afKit.differs_from_machine) && (

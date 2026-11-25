@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import {
   type AfScope,
   type ConflictRecord,
@@ -24,6 +25,7 @@ import {
   type WakeRoleEvent,
   type WakeRoleResult,
 } from "../../af/wake";
+import { listLoadedBots } from "../../bots/runtime/bot-dispatch";
 import type { Db } from "../../db/client";
 import type { EventStore } from "../../events/store";
 import type { SettingsStore } from "../../settings-store";
@@ -45,6 +47,7 @@ import { NoticeDelivery } from "./delivery";
 import {
   buildProjectStatus,
   dayAgo,
+  type LoadedBotDigestSummary,
   renderOverviewDigest,
   renderProjectDigest,
   sharedWork,
@@ -82,6 +85,7 @@ export interface OrchestrationOptions {
 
 export interface OrchestrationDeps {
   db: Db;
+  botDb?: DatabaseSync;
   store: EventStore;
   repo: SessionRepo;
   sessions: SessionService;
@@ -307,6 +311,22 @@ export class OrchestrationService {
     return tz && isValidTimezone(tz) ? tz : machineTimezone();
   }
 
+  loadedBotsSummary(): LoadedBotDigestSummary[] {
+    if (!this.deps.botDb) return [];
+    try {
+      return listLoadedBots(this.deps.botDb).map((b) => ({
+        botId: b.botId,
+        slug: b.slug,
+        displayName: b.displayName,
+        role: b.role,
+        state: b.state,
+        autonomyLevel: b.autonomyLevel,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
   /** The digest text for a role session's next turn. */
   digestFor(session: Session): string {
     if (session.role === "pm" && session.projectId) {
@@ -320,6 +340,7 @@ export class OrchestrationService {
       { ...this.overview(), pmMessages: [] },
       Date.now(),
       this.timezone(),
+      this.loadedBotsSummary(),
     );
   }
 

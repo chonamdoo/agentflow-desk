@@ -21,6 +21,7 @@ export const getOverview = defineTool({
       services.orchestration.overview(),
       Date.now(),
       services.orchestration.timezone(),
+      services.orchestration.loadedBotsSummary(),
     ),
 });
 

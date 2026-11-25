@@ -76,7 +76,7 @@ export function IncidentsPage() {
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="incidents-page">
       <PageHeader
-        title="장애 접수"
+        title="Incidents"
         actions={
           <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
             <RefreshCw className="mr-1.5 size-3.5" />
