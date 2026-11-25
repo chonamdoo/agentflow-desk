@@ -17,7 +17,7 @@ import {
 import { parseSkillMarkdown } from "./skill-frontmatter";
 import { scanSkillTreeOnDisk } from "./skill-tree-verify";
 
-export const BUILTIN_SKILL_GIT_COMMIT = "6b0e1c70d64676c879d9b002313f567250259d45" as const;
+const BUILTIN_SKILL_GIT_COMMIT = "6b0e1c70d64676c879d9b002313f567250259d45" as const;
 
 const BUILTIN_SKILL_EXPECTED_TREES: Readonly<
   Record<
@@ -78,12 +78,10 @@ function loadPinnedBuiltinSkill(skillId: BuiltinSkillId): ScenarioSkillPin {
   );
 }
 
-export const BUILTIN_SKILL_PINS: Readonly<Record<BuiltinSkillId, ScenarioSkillPin>> = Object.freeze(
-  {
-    "status-brief": loadPinnedBuiltinSkill("status-brief"),
-    "pr-review-checklist": loadPinnedBuiltinSkill("pr-review-checklist"),
-  },
-);
+const BUILTIN_SKILL_PINS: Readonly<Record<BuiltinSkillId, ScenarioSkillPin>> = Object.freeze({
+  "status-brief": loadPinnedBuiltinSkill("status-brief"),
+  "pr-review-checklist": loadPinnedBuiltinSkill("pr-review-checklist"),
+});
 
 export interface BuiltinTemplateEntry {
   readonly listing: BotTemplateListingV1;
@@ -134,7 +132,7 @@ function buildConnectorKind(slotId: string): string {
   return `connector.${slotId}`;
 }
 
-export function computeTemplateNeedsSetup(integrations: readonly TemplateConnectorSlot[]): boolean {
+function computeTemplateNeedsSetup(integrations: readonly TemplateConnectorSlot[]): boolean {
   const anyOfGroups = new Map<string, boolean>();
   for (const slot of integrations) {
     const connected = slot.state === "connected";
@@ -153,20 +151,40 @@ export function computeTemplateNeedsSetup(integrations: readonly TemplateConnect
   return false;
 }
 
+export const CONNECTOR_REQUIRED_CAPABILITIES: Readonly<Record<string, readonly string[]>> = {
+  github: ["fs.read.inspect"],
+  linear: ["fs.write.scratch"],
+  ci_runner: ["connector.ops.read"],
+  pager: ["connector.ops.read"],
+  mail: ["connector.mail.read", "connector.mail.draft"],
+  calendar: ["connector.mail.read"],
+};
+
 export function resolveTemplateListingWithConnections(
   listing: BotTemplateListingV1,
   connectedSlots: ReadonlySet<string>,
+  grantedCapabilities?: ReadonlySet<string>,
+  requiredCapabilities?: readonly string[],
 ): BotTemplateListingV1 {
-  const integrations = listing.integrations.map((slot) => ({
-    ...slot,
-    state: (connectedSlots.has(slot.slot) ? "connected" : "not_connected") as
-      | "connected"
-      | "not_connected",
-  }));
+  const integrations = listing.integrations.map((slot) => {
+    const slotRequiredCaps = CONNECTOR_REQUIRED_CAPABILITIES[slot.slot] ?? [];
+    const hasRequiredScope = grantedCapabilities
+      ? slotRequiredCaps.every((cap) => grantedCapabilities.has(cap))
+      : false;
+    const isConnected = connectedSlots.has(slot.slot) && hasRequiredScope;
+    return {
+      ...slot,
+      state: (isConnected ? "connected" : "not_connected") as "connected" | "not_connected",
+    };
+  });
+  const missingTemplateCap =
+    grantedCapabilities && requiredCapabilities
+      ? requiredCapabilities.some((cap) => !grantedCapabilities.has(cap))
+      : requiredCapabilities !== undefined && requiredCapabilities.length > 0;
   return BotTemplateListingV1Schema.parse({
     ...listing,
     integrations,
-    needsSetup: computeTemplateNeedsSetup(integrations),
+    needsSetup: computeTemplateNeedsSetup(integrations) || missingTemplateCap,
   });
 }
 
@@ -791,14 +809,6 @@ const RAW_TEMPLATE_SEEDS: readonly RawTemplateSeed[] = [
 
 export const BUILTIN_TEMPLATE_CATALOG: readonly BuiltinTemplateEntry[] = Object.freeze(
   RAW_TEMPLATE_SEEDS.map(buildTemplateEntry),
-);
-
-export const BUILTIN_TEMPLATE_PACKS: readonly ScenarioPackV1[] = Object.freeze(
-  BUILTIN_TEMPLATE_CATALOG.map((entry) => entry.pack),
-);
-
-export const BUILTIN_TEMPLATE_LISTINGS: readonly BotTemplateListingV1[] = Object.freeze(
-  BUILTIN_TEMPLATE_CATALOG.map((entry) => entry.listing),
 );
 
 export const BUILTIN_TEMPLATE_CATEGORIES = BOT_TEMPLATE_CATEGORIES;

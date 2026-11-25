@@ -37,6 +37,7 @@ export interface BotTemplateInstallSelection {
   readonly preview: PackInstallPreview;
   readonly files: ImportBundleFile[];
   readonly fallbackName: string;
+  readonly policyEpoch?: number;
 }
 
 export interface BringItOverPreviewResponse {
@@ -114,6 +115,7 @@ export async function fetchBotTemplatePreview(
   );
   const raw = await readJsonPayload<{
     readonly templateId: string;
+    readonly policyEpoch?: number;
     readonly listing: BotTemplateListingV1;
     readonly preview: InstallIntentPreview;
     readonly files: ImportBundleFile[];
@@ -122,6 +124,7 @@ export async function fetchBotTemplatePreview(
     preview: toPackInstallPreview(raw.preview, raw.listing.titleKo),
     files: raw.files,
     fallbackName: raw.listing.titleKo,
+    ...(typeof raw.policyEpoch === "number" ? { policyEpoch: raw.policyEpoch } : {}),
   };
 }
 
@@ -186,6 +189,7 @@ export async function fetchLinkTemplatePreview(input: {
       preview,
       files: payload.files ?? [],
       fallbackName,
+      policyEpoch: payload.policyEpoch,
     },
   };
 }
@@ -246,14 +250,6 @@ export async function previewLocalImport(
     throw new Error("로컬 가져오기 미리보기 응답을 읽을 수 없습니다.");
   }
   return payload;
-}
-
-export async function fetchBotExecHosts(): Promise<readonly BotExecHost[]> {
-  const res = await fetch(`${serverOrigin}/api/bots/hosts`, {
-    credentials: "include",
-  });
-  const payload = await readJsonPayload<{ readonly hosts: readonly BotExecHost[] }>(res);
-  return payload.hosts;
 }
 
 export async function registerBotExecHost(input: {

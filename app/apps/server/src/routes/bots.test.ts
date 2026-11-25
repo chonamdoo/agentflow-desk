@@ -31,6 +31,7 @@ import { MemorySecretStore } from "../services/secrets";
 import { SettingsStore } from "../settings-store";
 import { createApi, resolveBotRouteActor } from "./api";
 import { createBotsRoutes } from "./bots";
+import { createBotsP45Routes } from "./bots-p45";
 
 const tempDirs: string[] = [];
 
@@ -1686,6 +1687,204 @@ describe("bots HTTP routes & actor boundaries", () => {
       expect(abortSpy).toHaveBeenCalledWith(`${botId}:rt-m13`, "bot_archived");
     } finally {
       h.close();
+    }
+  });
+
+  it("B11+M13: verify persists durable SEALED bot_deliverables + bot_verification_receipts BEFORE emitting bot.deliverable_sealed", async () => {
+    const h = createHarness();
+    try {
+      let deliverableAtEmitTime: unknown = null;
+      let receiptAtEmitTime: unknown = null;
+      const emitSpy = vi.fn((event: BotRealtimeEventType) => {
+        if (event.type === "bot.deliverable_sealed") {
+          deliverableAtEmitTime = h.db
+            .prepare(
+              "SELECT receipt_state, sealed_sha256, sealed_at FROM bot_deliverables WHERE run_id = ?",
+            )
+            .get("run-b11-1");
+          receiptAtEmitTime = h.db
+            .prepare(
+              "SELECT git_sha, verified_scope_json FROM bot_verification_receipts WHERE run_id = ?",
+            )
+            .get("run-b11-1");
+        }
+      });
+      const spyBroadcaster = createBotRealtimeBroadcaster({
+        hub: { broadcastBotEvent: emitSpy },
+        store: h.eventStore,
+      });
+      const b11Routes = createBotsRoutes({
+        db: h.db,
+        botPlatform: h.botPlatform,
+        broadcaster: spyBroadcaster,
+        resolveActor: resolveBotRouteActor,
+      });
+
+      const botStore = new BotStore(h.db, { skipSchemaInit: true });
+      const created = botStore.createBot({
+        botId: "bot-verify-b11",
+        slug: "verify-b11",
+        displayName: "Verify B11 Bot",
+        kind: "specialist",
+        role: "Coding coordinator",
+        soulSha256: "a".repeat(64),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+      const runtime = new BotRunRuntime(h.db, {
+        vault: h.botPlatform.ports.vault,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "test" }) },
+      });
+      runtime.createRun({
+        runId: "run-b11-1",
+        botId: created.bot.botId,
+        domain: "custom",
+        chainId: "chain-b11-1",
+        rootPrincipal: "owner",
+        taint: false,
+        authorityCeiling: 1,
+        policyEpoch: 1,
+      });
+      const headSha = "abcdef1234567890abcdef1234567890abcdef12";
+      const digest = "b".repeat(64);
+      const delegationRow = {
+        delegationId: "del-b11-1",
+        requestId: "req-b11-1",
+        botId: created.bot.botId,
+        runId: "run-b11-1",
+        stepId: "step-b11-1",
+        repoId: "repo-b11",
+        taskSha256: digest,
+        repeatFailedTaskKey: "key-b11",
+        taint: 0 as const,
+        afRunId: "af-b11-1",
+        status: "DONE_VERIFIED" as const,
+        observedAt: 1_700_000_500_000,
+        runDoneEventSha256: digest,
+        tamperVerdictSha256: digest,
+        receipt: {
+          type: "af_run" as const,
+          delegationId: "del-b11-1",
+          stepId: "step-b11-1",
+          afRunId: "af-b11-1",
+          repoId: "repo-b11",
+          headCommitSha: headSha,
+          runDoneEventSha256: digest,
+          tamperVerdictSha256: digest,
+          scopeExecOutputSha256: digest,
+          compositeArtifactSha256: digest,
+          artifactSha256: digest,
+          evidence: { diffSummary: "clean diff", scopeExecOutputSha256: digest },
+        },
+      };
+      if (!h.botPlatform.delegationManager) {
+        throw new Error("Expected delegationManager on botPlatform");
+      }
+      const verifySpy = vi
+        .spyOn(h.botPlatform.delegationManager, "verifyCompletion")
+        .mockResolvedValue({
+          status: "DONE_VERIFIED",
+          delegation: delegationRow,
+          receipt: delegationRow.receipt,
+        });
+
+      const res = await b11Routes.request(
+        "/delegations/del-b11-1/verify",
+        { method: "POST" },
+        LOOPBACK_ENV,
+      );
+      expect(res.status).toBe(200);
+      expect(verifySpy).toHaveBeenCalledWith("del-b11-1");
+      expect(emitSpy).toHaveBeenCalledTimes(1);
+      expect(deliverableAtEmitTime).toEqual({
+        receipt_state: "SEALED",
+        sealed_sha256: digest,
+        sealed_at: 1_700_000_500_000,
+      });
+      expect(receiptAtEmitTime).toMatchObject({ git_sha: headSha });
+
+      const detailRes = await b11Routes.request(`/${created.bot.botId}`, undefined, LOOPBACK_ENV);
+      expect(detailRes.status).toBe(200);
+      const detailJson = (await detailRes.json()) as {
+        reviewReceipt: { verifiedScope: Array<{ gitSha: string }> } | null;
+      };
+      expect(
+        detailJson.reviewReceipt?.verifiedScope.some((s) => s.gitSha === headSha.slice(0, 12)),
+      ).toBe(true);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("B14: POST /backups/restore passes authoritative liveHomeDir and refuses client liveEstopActive=false override when estop=1", async () => {
+    const homeDir = makeTempDir("afdesk-b14-home-");
+    ensureHome(homeDir);
+    const restoreDir = makeTempDir("afdesk-b14-restore-");
+    const opened = openDatabase(join(homeDir, "desk.db"));
+    try {
+      const app = new Hono().route(
+        "/api/bots",
+        createBotsP45Routes({
+          db: opened.client,
+          homeDir,
+          resolveActor: resolveBotRouteActor,
+        }),
+      );
+      const passphrase = "test-passphrase-strong-1234";
+      const createRes = await app.request(
+        "/api/bots/backups",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            passphrase,
+            fileName: "b14.afbk",
+            includeVault: false,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(createRes.status).toBe(201);
+
+      opened.client
+        .prepare("INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?, ?, ?)")
+        .run("estop", "1", Date.now());
+      opened.client
+        .prepare("INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?, ?, ?)")
+        .run("estop_epoch", "7", Date.now());
+
+      const res = await app.request(
+        "/api/bots/backups/restore",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            fileName: "b14.afbk",
+            targetDir: restoreDir,
+            passphrase,
+            liveEstopActive: false,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        restoredFileCount: number;
+        sqliteSanitization?: { sanitized: boolean; estopForced?: boolean } | null;
+      };
+      expect(body.restoredFileCount).toBeGreaterThanOrEqual(1);
+      const restoredDb = openDatabase(join(restoreDir, "desk.db"));
+      try {
+        const estopRow = restoredDb.client
+          .prepare("SELECT value FROM desk_flags WHERE key = 'estop'")
+          .get() as { value?: string } | undefined;
+        expect(estopRow?.value).toBe("1");
+      } finally {
+        restoredDb.close();
+      }
+    } finally {
+      opened.close();
     }
   });
 });

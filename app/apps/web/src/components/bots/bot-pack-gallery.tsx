@@ -98,6 +98,9 @@ export function BotPackGallery({
       intentId,
       previewSha256: templateSelection.preview.previewSha256,
       files: templateSelection.files,
+      ...(typeof templateSelection.policyEpoch === "number"
+        ? { policyEpoch: templateSelection.policyEpoch }
+        : {}),
     });
     if (!committed.ok) {
       setGalleryError(committed.error);

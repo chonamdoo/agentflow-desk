@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { type BotExecHost, BotExecHostSchema } from "@codeden/contracts";
 import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 
-export const DEFAULT_LOCAL_EXEC_HOST: BotExecHost = Object.freeze({
+const DEFAULT_LOCAL_EXEC_HOST: BotExecHost = Object.freeze({
   hostId: "local",
   kind: "local",
   label: "로컬 Mac (macOS)",
@@ -22,7 +22,7 @@ function hasExecHostsTable(db: DatabaseSync): boolean {
   );
 }
 
-export function ensureBotExecHostsSchema(db: DatabaseSync): void {
+function ensureBotExecHostsSchema(db: DatabaseSync): void {
   bootstrapBotSchemaIfMissing(db, ["bot_exec_hosts"], (database) => {
     database.exec(`
       CREATE TABLE IF NOT EXISTS bot_exec_hosts (

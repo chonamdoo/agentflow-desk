@@ -112,7 +112,9 @@ function isEstopActive(db: DatabaseSync): boolean {
 function readPolicyEpoch(db?: DatabaseSync): number {
   if (!db || !hasTable(db, "desk_flags")) return 1;
   const row = db
-    .prepare("SELECT value FROM desk_flags WHERE key IN ('policy_epoch', 'estop_epoch') LIMIT 1")
+    .prepare(
+      "SELECT value FROM desk_flags WHERE key IN ('policy_epoch', 'estop_epoch') ORDER BY CASE key WHEN 'policy_epoch' THEN 0 ELSE 1 END LIMIT 1",
+    )
     .get() as { readonly value?: string } | undefined;
   const parsed = row?.value ? Number.parseInt(row.value, 10) : 1;
   return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
@@ -123,7 +125,7 @@ function readConnectedSlots(db?: DatabaseSync, botId?: string | null): Set<strin
   const targetBotId = botId?.trim();
   if (!db || !targetBotId || !hasTable(db, "bot_connections")) return connected;
   const rows = db
-    .prepare("SELECT connector_id FROM bot_connections WHERE bot_id = ?")
+    .prepare("SELECT connector_id FROM bot_connections WHERE bot_id = ? AND vault_ref IS NOT NULL")
     .all(targetBotId) as Array<{
     readonly connector_id: string;
   }>;
@@ -131,6 +133,37 @@ function readConnectedSlots(db?: DatabaseSync, botId?: string | null): Set<strin
     connected.add(r.connector_id);
   }
   return connected;
+}
+
+function readGrantedCapabilities(db?: DatabaseSync, botId?: string | null): Set<string> {
+  const granted = new Set<string>();
+  const targetBotId = botId?.trim();
+  if (!db || !targetBotId || !hasTable(db, "bot_capabilities")) return granted;
+  const rows = db
+    .prepare("SELECT capability, scope_json FROM bot_capabilities WHERE bot_id = ?")
+    .all(targetBotId) as Array<{
+    readonly capability: string;
+    readonly scope_json: string;
+  }>;
+  for (const r of rows) {
+    try {
+      const parsed = JSON.parse(r.scope_json) as Record<string, unknown> | null;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        (parsed.allowed === false ||
+          parsed.granted === false ||
+          parsed.enabled === false ||
+          parsed.revoked === true)
+      ) {
+        continue;
+      }
+      granted.add(r.capability);
+    } catch (err) {
+      console.error("Failed to parse bot capability scope_json", err);
+    }
+  }
+  return granted;
 }
 
 function synthesizeDraftFromSentence(text: string): BotDraftSuggestion {
@@ -220,8 +253,14 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
       if (actor instanceof Response) return actor;
       const botId = c.req.query("botId")?.trim() || null;
       const connectedSlots = readConnectedSlots(deps.db, botId);
+      const grantedCapabilities = readGrantedCapabilities(deps.db, botId);
       const templates = BUILTIN_TEMPLATE_CATALOG.map((entry) =>
-        resolveTemplateListingWithConnections(entry.listing, connectedSlots),
+        resolveTemplateListingWithConnections(
+          entry.listing,
+          connectedSlots,
+          grantedCapabilities,
+          entry.pack.requestedCapabilities,
+        ),
       );
       return c.json({
         asOf: nowFn(),
@@ -315,16 +354,25 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
         { relPath: `${pack.packId}.scenario-pack.json`, contentUtf8: JSON.stringify(pack) },
       ];
       const importer = deps.buildImporter(deps.db);
+      const policyEpoch = readPolicyEpoch(deps.db);
       const preview = importer.previewInstall({
         ownerId: actor.id,
         format: "native_recipe_v2",
         files,
-        policyEpoch: readPolicyEpoch(deps.db),
+        policyEpoch,
       });
-      const connectedSlots = readConnectedSlots(deps.db, parsed.data.botId ?? null);
+      const targetBotId = parsed.data.botId ?? null;
+      const connectedSlots = readConnectedSlots(deps.db, targetBotId);
+      const grantedCapabilities = readGrantedCapabilities(deps.db, targetBotId);
       return c.json({
         templateId,
-        listing: resolveTemplateListingWithConnections(entry.listing, connectedSlots),
+        policyEpoch,
+        listing: resolveTemplateListingWithConnections(
+          entry.listing,
+          connectedSlots,
+          grantedCapabilities,
+          entry.pack.requestedCapabilities,
+        ),
         preview,
         files,
       });

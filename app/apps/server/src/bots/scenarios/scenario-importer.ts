@@ -269,7 +269,9 @@ function readPolicyEpochFromDb(db: DatabaseSync): number {
     );
     if (!hasFlags) return 1;
     const row = db
-      .prepare("SELECT value FROM desk_flags WHERE key IN ('policy_epoch', 'estop_epoch') LIMIT 1")
+      .prepare(
+        "SELECT value FROM desk_flags WHERE key IN ('policy_epoch', 'estop_epoch') ORDER BY CASE key WHEN 'policy_epoch' THEN 0 ELSE 1 END LIMIT 1",
+      )
       .get() as { readonly value?: string } | undefined;
     const parsed = row?.value ? Number.parseInt(row.value, 10) : 1;
     return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
@@ -289,18 +291,17 @@ interface StoredRawBundleFile {
   readonly relPath: string;
   readonly sha256: string;
   readonly byteLength: number;
-  readonly bytesBase64: string;
+  readonly bytesBase64?: string;
 }
 
-function ensureInstallIntentRawTable(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS p45_install_intent_raw (
-      intent_id TEXT PRIMARY KEY REFERENCES p45_install_intents(intent_id) ON DELETE CASCADE,
-      policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
-      pack_version INTEGER CHECK (pack_version IS NULL OR pack_version >= 1),
-      raw_files_json TEXT NOT NULL CHECK (json_valid(raw_files_json))
-    );
-  `);
+function hasInstallIntentRawTable(db: DatabaseSync): boolean {
+  return Boolean(
+    db
+      .prepare(
+        "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'p45_install_intent_raw'",
+      )
+      .get(),
+  );
 }
 
 function recordInstallIntentRaw(
@@ -312,7 +313,7 @@ function recordInstallIntentRaw(
     readonly rawFiles: readonly StoredRawBundleFile[];
   },
 ): void {
-  ensureInstallIntentRawTable(db);
+  if (!hasInstallIntentRawTable(db)) return;
   db.prepare(
     `INSERT OR REPLACE INTO p45_install_intent_raw (
       intent_id, policy_epoch, pack_version, raw_files_json
@@ -328,14 +329,7 @@ function readInstallIntentRaw(
   readonly packVersion: number | null;
   readonly rawFiles: readonly StoredRawBundleFile[];
 } | null {
-  const hasTable = Boolean(
-    db
-      .prepare(
-        "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'p45_install_intent_raw'",
-      )
-      .get(),
-  );
-  if (!hasTable) return null;
+  if (!hasInstallIntentRawTable(db)) return null;
   const row = db
     .prepare(
       "SELECT policy_epoch, pack_version, raw_files_json FROM p45_install_intent_raw WHERE intent_id = ?",
@@ -355,20 +349,46 @@ function readInstallIntentRaw(
   };
 }
 
+function textContainsSecret(bytes: Buffer, secretScanner: SecretScanPort): boolean {
+  try {
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    return !secretScanner.scan(text).clean;
+  } catch {
+    return true;
+  }
+}
+
 function encodeRawBundleFiles(
   decoded: ReadonlyArray<{
     readonly relPath: string;
     readonly bytes: Buffer;
     readonly sha256: string;
   }> | null,
+  secretScanner: SecretScanPort,
+  externalEnvelope?: { readonly rawBytes: Buffer; readonly sha256: string },
 ): StoredRawBundleFile[] {
-  if (!decoded) return [];
-  return decoded.map((file) => ({
-    relPath: file.relPath,
-    sha256: file.sha256,
-    byteLength: file.bytes.byteLength,
-    bytesBase64: file.bytes.toString("base64"),
-  }));
+  const entries: StoredRawBundleFile[] = [];
+  if (decoded) {
+    for (const file of decoded) {
+      const hasSecret = textContainsSecret(file.bytes, secretScanner);
+      entries.push({
+        relPath: file.relPath,
+        sha256: file.sha256,
+        byteLength: file.bytes.byteLength,
+        ...(hasSecret ? {} : { bytesBase64: file.bytes.toString("base64") }),
+      });
+    }
+  }
+  if (externalEnvelope) {
+    const hasSecret = textContainsSecret(externalEnvelope.rawBytes, secretScanner);
+    entries.push({
+      relPath: "__external_envelope__",
+      sha256: externalEnvelope.sha256,
+      byteLength: externalEnvelope.rawBytes.byteLength,
+      ...(hasSecret ? {} : { bytesBase64: externalEnvelope.rawBytes.toString("base64") }),
+    });
+  }
+  return entries;
 }
 
 function rawBundleFilesMatch(
@@ -379,15 +399,18 @@ function rawBundleFilesMatch(
     readonly sha256: string;
   }>,
 ): boolean {
-  if (expected.length !== actual.length) return false;
-  for (let i = 0; i < expected.length; i += 1) {
-    const exp = expected[i];
+  const fileEntries = expected.filter((f) => f.relPath !== "__external_envelope__");
+  if (fileEntries.length !== actual.length) return false;
+  for (let i = 0; i < fileEntries.length; i += 1) {
+    const exp = fileEntries[i];
     const act = actual[i];
     if (!exp || !act) return false;
     if (exp.relPath !== act.relPath || exp.sha256 !== act.sha256) return false;
     if (exp.byteLength !== act.bytes.byteLength) return false;
-    const expBuf = Buffer.from(exp.bytesBase64, "base64");
-    if (Buffer.compare(expBuf, act.bytes) !== 0) return false;
+    if (typeof exp.bytesBase64 === "string") {
+      const expBuf = Buffer.from(exp.bytesBase64, "base64");
+      if (Buffer.compare(expBuf, act.bytes) !== 0) return false;
+    }
   }
   return true;
 }
@@ -706,12 +729,17 @@ export class ScenarioImporter {
     this.intentTtlMs = ttl;
   }
 
+  getCurrentPolicyEpoch(): number {
+    return readPolicyEpochFromDb(this.db);
+  }
+
   previewInstall(input: {
     readonly ownerId: string;
     readonly format: ImportFormat;
     readonly files: readonly ImportBundleFile[];
     readonly gitCommit?: string;
     readonly policyEpoch?: number;
+    readonly externalEnvelope?: { readonly rawBytes: Buffer; readonly sha256: string };
   }): InstallIntentPreview {
     const ownerId = input.ownerId.trim();
     if (ownerId.length === 0) {
@@ -812,6 +840,7 @@ export class ScenarioImporter {
         importerVersion: SCENARIO_IMPORTER_VERSION,
         policyEpoch,
         bundleSha256,
+        externalEnvelopeSha256: input.externalEnvelope?.sha256 ?? null,
         packSha256,
         packVersion,
         hasBlockers,
@@ -841,6 +870,10 @@ export class ScenarioImporter {
       forced,
     });
 
+    if (hasBlockers) {
+      return validatedPreview;
+    }
+
     const stored = this.store.recordInstallIntent({
       intentId: validatedPreview.intentId,
       ownerId: validatedPreview.ownerId,
@@ -861,7 +894,7 @@ export class ScenarioImporter {
         intentId: stored.intentId,
         policyEpoch,
         packVersion,
-        rawFiles: encodeRawBundleFiles(decoded),
+        rawFiles: encodeRawBundleFiles(decoded, this.secretScanner, input.externalEnvelope),
       });
     }
 
@@ -902,6 +935,10 @@ export class ScenarioImporter {
       }
       if (intent.previewSha256 !== input.previewSha256) {
         return { status: "rejected", code: "E_PREVIEW_SHA_MISMATCH" };
+      }
+      const livePolicyEpoch = readPolicyEpochFromDb(this.db);
+      if (input.policyEpoch < livePolicyEpoch) {
+        return { status: "rejected", code: "E_APPROVAL_REJECTED" };
       }
       const intentRaw = readInstallIntentRaw(this.db, intent.intentId);
       if (intentRaw && intentRaw.policyEpoch !== input.policyEpoch) {

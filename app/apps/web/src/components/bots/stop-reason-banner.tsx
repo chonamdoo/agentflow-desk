@@ -6,13 +6,20 @@ export interface StopReasonBannerProps {
   readonly asOf?: number;
 }
 
+function normalizeEpochMs(value: number): number {
+  if (value > 0 && value < 1e11) return Math.round(value * 1000);
+  return Math.round(value);
+}
+
 function formatRetryWindow(retryAt: number | null, asOf?: number): string {
   if (retryAt === null) return "수동 재시도 필요";
+  const retryAtMs = normalizeEpochMs(retryAt);
   if (typeof asOf === "number") {
-    const sec = Math.max(0, Math.ceil((retryAt - asOf) / 1000));
+    const asOfMs = normalizeEpochMs(asOf);
+    const sec = Math.max(0, Math.ceil((retryAtMs - asOfMs) / 1000));
     return sec > 0 ? `${sec}초 후 자동 재시도 가능` : "재시도 대기 완료";
   }
-  return new Date(retryAt).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
+  return new Date(retryAtMs).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
 }
 
 export function StopReasonBanner({ reason, asOf }: StopReasonBannerProps) {

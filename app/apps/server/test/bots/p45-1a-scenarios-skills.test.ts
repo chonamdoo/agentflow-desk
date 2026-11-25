@@ -558,6 +558,22 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
     expect(botmrrPreview.pack?.setupNoteMd).toContain("[REDACTED_SECRET]");
     const persistedBotmrr = store.getInstallIntent(botmrrPreview.intentId);
     expect(JSON.stringify(persistedBotmrr?.pack)).not.toContain(secretToken);
+    const hasRawTable = Boolean(
+      db
+        .prepare(
+          "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'p45_install_intent_raw'",
+        )
+        .get(),
+    );
+    if (hasRawTable) {
+      const botmrrRawRows = db
+        .prepare("SELECT raw_files_json FROM p45_install_intent_raw WHERE intent_id = ?")
+        .all(botmrrPreview.intentId) as Array<{ raw_files_json: string }>;
+      expect(JSON.stringify(botmrrRawRows)).not.toContain(secretToken);
+      expect(JSON.stringify(botmrrRawRows)).not.toContain(
+        Buffer.from(secretToken, "utf8").toString("base64"),
+      );
+    }
 
     const longKey = `extra_${"k".repeat(300)}`;
     const grokPreview = importer.previewInstall({
@@ -734,7 +750,19 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         policyEpoch: 1,
         files: badPluginFiles,
       }),
-    ).toEqual({ status: "rejected", code: "E_BLOCKER_FINDING" });
+    ).toEqual({ status: "rejected", code: "E_INTENT_NOT_FOUND" });
+    expect(
+      db
+        .prepare("SELECT COUNT(*) AS n FROM p45_install_intents WHERE intent_id = ?")
+        .get(badPluginPreview.intentId),
+    ).toEqual({ n: 0 });
+    if (hasRawTable) {
+      expect(
+        db
+          .prepare("SELECT COUNT(*) AS n FROM p45_install_intent_raw WHERE intent_id = ?")
+          .get(badPluginPreview.intentId),
+      ).toEqual({ n: 0 });
+    }
 
     const dupSkillDirPlugin = importer.previewInstall({
       ownerId: "owner-1",

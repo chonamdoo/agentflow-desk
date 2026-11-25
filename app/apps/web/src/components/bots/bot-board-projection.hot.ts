@@ -46,11 +46,44 @@ function isActiveWorkingRow(row: WorkBoardRow): boolean {
   return st === "WORKING" || st === "RUNNING" || st === "ABORTING";
 }
 
-function findRowIndex(rows: readonly WorkBoardRow[], rowId: string): number {
-  for (let i = 0; i < rows.length; i += 1) {
-    if (rows[i]?.rowId === rowId) return i;
+const rowIndexMaps = new WeakMap<readonly WorkBoardRow[], Map<string, number>>();
+const botIndexMaps = new WeakMap<readonly BotTreeSummary[], Map<string, number>>();
+
+function getRowIndexMap(rows: readonly WorkBoardRow[]): Map<string, number> {
+  let map = rowIndexMaps.get(rows);
+  if (!map) {
+    map = new Map<string, number>();
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (row) map.set(row.rowId, i);
+    }
+    rowIndexMaps.set(rows, map);
   }
-  return -1;
+  return map;
+}
+
+function getBotIndexMap(bots: readonly BotTreeSummary[]): Map<string, number> {
+  let map = botIndexMaps.get(bots);
+  if (!map) {
+    map = new Map<string, number>();
+    for (let i = 0; i < bots.length; i += 1) {
+      const bot = bots[i];
+      if (bot) map.set(bot.botId, i);
+    }
+    botIndexMaps.set(bots, map);
+  }
+  return map;
+}
+
+function updateRowIndicesFrom(
+  rows: readonly WorkBoardRow[],
+  map: Map<string, number>,
+  startIdx: number,
+): void {
+  for (let i = startIdx; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (row) map.set(row.rowId, i);
+  }
 }
 
 function findInsertIndexDesc(rows: readonly WorkBoardRow[], target: WorkBoardRow): number {
@@ -70,25 +103,37 @@ function findInsertIndexDesc(rows: readonly WorkBoardRow[], target: WorkBoardRow
 
 function adjustBotCounts(
   bots: BotTreeSummary[],
+  botMap: Map<string, number>,
   botId: string | null,
   workingDelta: number,
   needsYouDelta: number,
 ): void {
   if (!botId || (workingDelta === 0 && needsYouDelta === 0)) return;
-  for (let i = 0; i < bots.length; i += 1) {
-    const bot = bots[i];
-    if (bot && bot.botId === botId) {
-      const nextWorking = Math.max(0, bot.workingCount + workingDelta);
-      const nextNeeds = Math.max(0, bot.needsYouCount + needsYouDelta);
-      bots[i] = {
-        ...bot,
-        workingCount: nextWorking,
-        needsYouCount: nextNeeds,
-        activeRing: nextWorking > 0,
-      };
-      return;
-    }
+  const idx = botMap.get(botId);
+  if (idx === undefined) return;
+  const bot = bots[idx];
+  if (!bot) return;
+  const nextWorking = Math.max(0, bot.workingCount + workingDelta);
+  const nextNeeds = Math.max(0, bot.needsYouCount + needsYouDelta);
+  bots[idx] = {
+    ...bot,
+    workingCount: nextWorking,
+    needsYouCount: nextNeeds,
+    activeRing: nextWorking > 0,
+  };
+}
+
+function sortRowsDesc(rows: readonly WorkBoardRow[]): WorkBoardRow[] {
+  const len = rows.length;
+  if (len <= 1) return rows.length === 0 ? [] : [rows[0] as WorkBoardRow];
+  const sorted: WorkBoardRow[] = [];
+  for (let i = 0; i < len; i += 1) {
+    const row = rows[i];
+    if (!row) continue;
+    const idx = findInsertIndexDesc(sorted, row);
+    sorted.splice(idx, 0, row);
   }
+  return sorted;
 }
 
 export function applyWorkBoardSnapshot(
@@ -104,14 +149,17 @@ export function applyWorkBoardSnapshot(
   if (snapshot.epoch === current.epoch && snapshot.seq < current.seq) {
     return current;
   }
-  const sortedRows = [...snapshot.rows].sort(compareRowsDesc);
+  const sortedRows = sortRowsDesc(snapshot.rows);
+  const bots = Array.isArray(snapshot.bots) ? snapshot.bots : current.bots;
+  getRowIndexMap(sortedRows);
+  getBotIndexMap(bots);
   return {
     epoch: snapshot.epoch,
     seq: snapshot.seq,
     asOf: snapshot.asOf ?? current.asOf,
     workingCount: snapshot.workingCount ?? 0,
     needsYouCount: snapshot.needsYouCount ?? 0,
-    bots: Array.isArray(snapshot.bots) ? snapshot.bots : current.bots,
+    bots,
     rows: sortedRows,
     nextCursor: snapshot.nextCursor ?? null,
   };
@@ -131,6 +179,7 @@ export function applyWorkBoardStreamMessage(
     return current;
   }
   if (msg.removedRowIds.length === 0 && msg.upsertedRows.length === 0) {
+    if (msg.bots) getBotIndexMap(msg.bots);
     return {
       ...current,
       epoch: msg.epoch,
@@ -140,26 +189,32 @@ export function applyWorkBoardStreamMessage(
     };
   }
 
-  const nextRows = current.rows.slice();
-  const nextBots = (msg.bots ?? current.bots).slice();
+  const nextRows = current.rows as WorkBoardRow[];
+  const nextBots = (msg.bots ?? current.bots) as BotTreeSummary[];
+  const rowMap = getRowIndexMap(nextRows);
+  const botMap = getBotIndexMap(nextBots);
   let workingCount = current.workingCount;
   let needsYouCount = current.needsYouCount;
   const applyBotCountDeltas = !msg.bots;
+  let minShiftedIdx = nextRows.length;
 
   for (let i = 0; i < msg.removedRowIds.length; i += 1) {
     const removedId = msg.removedRowIds[i];
     if (!removedId) continue;
-    const idx = findRowIndex(nextRows, removedId);
-    if (idx === -1) continue;
+    const idx = rowMap.get(removedId);
+    if (idx === undefined) continue;
     const oldRow = nextRows[idx];
     nextRows.splice(idx, 1);
+    rowMap.delete(removedId);
+    updateRowIndicesFrom(nextRows, rowMap, idx);
+    if (idx < minShiftedIdx) minShiftedIdx = idx;
     if (oldRow) {
       const wd = isActiveWorkingRow(oldRow) ? -1 : 0;
       const nd = oldRow.bucket === "needs_you" ? -1 : 0;
       workingCount = Math.max(0, workingCount + wd);
       needsYouCount = Math.max(0, needsYouCount + nd);
       if (applyBotCountDeltas) {
-        adjustBotCounts(nextBots, oldRow.botId, wd, nd);
+        adjustBotCounts(nextBots, botMap, oldRow.botId, wd, nd);
       }
     }
   }
@@ -176,12 +231,8 @@ export function applyWorkBoardStreamMessage(
     }
     if (isRemoved) continue;
 
-    const existingIdx = findRowIndex(nextRows, row.rowId);
-    let prevRow: WorkBoardRow | undefined;
-    if (existingIdx !== -1) {
-      prevRow = nextRows[existingIdx];
-      nextRows.splice(existingIdx, 1);
-    }
+    const existingIdx = rowMap.get(row.rowId);
+    const prevRow = existingIdx !== undefined ? nextRows[existingIdx] : undefined;
     const prevWasWorking = prevRow ? isActiveWorkingRow(prevRow) : false;
     const prevWasNeeds = prevRow ? prevRow.bucket === "needs_you" : false;
     const nextIsWorking = isActiveWorkingRow(row);
@@ -191,15 +242,32 @@ export function applyWorkBoardStreamMessage(
     workingCount = Math.max(0, workingCount + totalWd);
     needsYouCount = Math.max(0, needsYouCount + totalNd);
 
-    const insertIdx = findInsertIndexDesc(nextRows, row);
-    nextRows.splice(insertIdx, 0, row);
+    if (existingIdx !== undefined && prevRow && compareRowsDesc(prevRow, row) === 0) {
+      nextRows[existingIdx] = row;
+    } else {
+      let dirtyStart = nextRows.length;
+      if (existingIdx !== undefined) {
+        nextRows.splice(existingIdx, 1);
+        dirtyStart = existingIdx;
+      }
+      const insertIdx = findInsertIndexDesc(nextRows, row);
+      nextRows.splice(insertIdx, 0, row);
+      dirtyStart = Math.min(dirtyStart, insertIdx);
+      updateRowIndicesFrom(nextRows, rowMap, dirtyStart);
+    }
 
     if (applyBotCountDeltas) {
       if (prevRow && prevRow.botId !== row.botId) {
-        adjustBotCounts(nextBots, prevRow.botId, prevWasWorking ? -1 : 0, prevWasNeeds ? -1 : 0);
-        adjustBotCounts(nextBots, row.botId, nextIsWorking ? 1 : 0, nextIsNeeds ? 1 : 0);
+        adjustBotCounts(
+          nextBots,
+          botMap,
+          prevRow.botId,
+          prevWasWorking ? -1 : 0,
+          prevWasNeeds ? -1 : 0,
+        );
+        adjustBotCounts(nextBots, botMap, row.botId, nextIsWorking ? 1 : 0, nextIsNeeds ? 1 : 0);
       } else {
-        adjustBotCounts(nextBots, row.botId, totalWd, totalNd);
+        adjustBotCounts(nextBots, botMap, row.botId, totalWd, totalNd);
       }
     }
   }

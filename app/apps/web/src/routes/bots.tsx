@@ -164,6 +164,7 @@ export function BotsPage({
   const [botFocusNonce, setBotFocusNonce] = useState(0);
   const [botRunsByBotId, setBotRunsByBotId] = useState<Record<string, BotRunSummaryRow[]>>({});
   const [runBusy, setRunBusy] = useState(false);
+  const [pendingPackPolicyEpoch, setPendingPackPolicyEpoch] = useState<number | null>(null);
   const [boardSnapshot, setBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
   const [boardStreamMessage, setBoardStreamMessage] = useState<WorkBoardStreamMessage | null>(null);
   const boardEpochRef = useRef(1);
@@ -334,8 +335,12 @@ export function BotsPage({
           typeof snap.epoch === "number" &&
           Array.isArray(snap.rows)
         ) {
-          boardEpochRef.current = Math.max(boardEpochRef.current, snap.epoch);
-          boardDeltaSeqRef.current = Math.max(boardDeltaSeqRef.current, snap.seq);
+          if (snap.epoch > boardEpochRef.current) {
+            boardEpochRef.current = snap.epoch;
+            boardDeltaSeqRef.current = snap.seq;
+          } else if (snap.epoch === boardEpochRef.current && snap.seq > boardDeltaSeqRef.current) {
+            boardDeltaSeqRef.current = snap.seq;
+          }
           setBoardSnapshot(snap);
         }
       })
@@ -374,8 +379,13 @@ export function BotsPage({
 
       switch (event.type) {
         case "bot.estop_changed":
-          boardEpochRef.current = Math.max(boardEpochRef.current + 1, event.payload.estopEpoch);
-          boardDeltaSeqRef.current = 0;
+          {
+            const nextEpoch = Math.max(boardEpochRef.current, event.payload.estopEpoch, 1);
+            if (nextEpoch > boardEpochRef.current) {
+              boardEpochRef.current = nextEpoch;
+              boardDeltaSeqRef.current = 0;
+            }
+          }
           setStatus((prev) => ({
             estop: event.payload.active,
             estopEpoch: event.payload.estopEpoch,
@@ -526,6 +536,12 @@ export function BotsPage({
           typeof snap.epoch === "number" &&
           Array.isArray(snap.rows)
         ) {
+          if (snap.epoch > boardEpochRef.current) {
+            boardEpochRef.current = snap.epoch;
+            boardDeltaSeqRef.current = snap.seq;
+          } else if (snap.epoch === boardEpochRef.current && snap.seq > boardDeltaSeqRef.current) {
+            boardDeltaSeqRef.current = snap.seq;
+          }
           setBoardSnapshot(snap);
         }
       })
@@ -798,6 +814,7 @@ export function BotsPage({
         return;
       }
       setPendingPackFiles(result.files);
+      setPendingPackPolicyEpoch(result.policyEpoch);
       setInstallPreview(result.preview);
     });
   }, []);
@@ -809,10 +826,13 @@ export function BotsPage({
         return;
       }
       setDispatchError(null);
+      const resolvedPolicyEpoch =
+        pendingPackPolicyEpoch ?? status?.policyEpoch ?? status?.estopEpoch;
       void approveAndCommitPackInstall({
         intentId,
         previewSha256: installPreview.previewSha256,
         files: pendingPackFiles,
+        ...(typeof resolvedPolicyEpoch === "number" ? { policyEpoch: resolvedPolicyEpoch } : {}),
       }).then((result) => {
         if (!result.ok) {
           setDispatchError(result.error);
@@ -822,6 +842,7 @@ export function BotsPage({
         hydrationAbortRef.current?.abort();
         setInstallPreview(null);
         setPendingPackFiles(null);
+        setPendingPackPolicyEpoch(null);
         if (result.botId) {
           setSelectedBotId(result.botId);
           effectiveSelectedBotIdRef.current = result.botId;
@@ -831,7 +852,14 @@ export function BotsPage({
         triggerRefresh();
       });
     },
-    [installPreview, pendingPackFiles, triggerRefresh],
+    [
+      installPreview,
+      pendingPackFiles,
+      pendingPackPolicyEpoch,
+      status?.estopEpoch,
+      status?.policyEpoch,
+      triggerRefresh,
+    ],
   );
 
   const handleStartCodingSession = useCallback(
@@ -938,10 +966,19 @@ export function BotsPage({
             <span className="font-semibold">E-STOP: {status.estop ? "ACTIVE" : "OFF"}</span>
             {status.estop ? (
               <>
-                <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
-                <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
-                {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
-                {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
+                <span>모든 봇 실행이 긴급 정지되었습니다.</span>
+                <details
+                  data-diagnostics-drawer="true"
+                  className="text-[11px] text-muted-foreground"
+                >
+                  <summary className="cursor-pointer select-none font-medium">진단 정보</summary>
+                  <div className="mt-1 flex flex-wrap gap-3 font-mono">
+                    <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
+                    <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
+                    {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
+                    {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
+                  </div>
+                </details>
               </>
             ) : null}
             {dispatchError ? (

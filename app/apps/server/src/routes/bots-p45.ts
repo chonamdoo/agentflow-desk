@@ -668,7 +668,9 @@ function resolveWorktreeAfCompletion(
           afRunDoneEventSha256: runDoneSha,
         };
       }
-    } catch {}
+    } catch (err) {
+      console.error("Failed to parse af_delegation receipt_json", err);
+    }
   }
 
   if (row.status === "RUNNING" || row.status === "SUBMITTED") {
@@ -1867,9 +1869,9 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
           bundleFilePath,
           targetDir: parsed.data.targetDir,
           passphrase: parsed.data.passphrase,
+          liveHomeDir: homeDir,
           livePolicyEpochs: parsed.data.livePolicyEpochs,
-          liveEstopActive:
-            parsed.data.liveEstopActive ?? (deps.db ? isEstopActive(deps.db) : undefined),
+          liveEstopActive: deps.db ? isEstopActive(deps.db) : undefined,
         });
         return c.json({
           header: result.header,

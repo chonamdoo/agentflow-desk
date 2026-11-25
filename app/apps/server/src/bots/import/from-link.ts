@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import type { DatabaseSync } from "node:sqlite";
@@ -127,6 +128,29 @@ function classifyUrlPreFlight(rawUrl: string): FromALinkErrorCode | null {
   return null;
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new Error("Aborted"));
+  }
+  return new Promise<T>((resolvePromise, rejectPromise) => {
+    const onAbort = () => {
+      rejectPromise(new Error("Aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolvePromise(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        rejectPromise(err);
+      },
+    );
+  });
+}
+
 async function readBoundedBytes(
   res: LinkFetchResponse,
   maxBytes: number,
@@ -142,6 +166,7 @@ async function readBoundedBytes(
   if (contentLengthHeader) {
     const declared = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
       return { ok: false, code: "manifest_too_large" };
     }
   }
@@ -159,7 +184,7 @@ async function readBoundedBytes(
           await reader.cancel().catch(() => undefined);
           return { ok: false, code: "invalid_pack" };
         }
-        const next = await reader.read();
+        const next = await raceWithAbort(reader.read(), signal);
         if (next.done) break;
         const value = next.value;
         if (!value) continue;
@@ -171,13 +196,19 @@ async function readBoundedBytes(
         chunks.push(value);
       }
     } catch {
+      await reader.cancel().catch(() => undefined);
       return { ok: false, code: "invalid_pack" };
     } finally {
       signal?.removeEventListener("abort", onAbort);
     }
     return { ok: true, bytes: Buffer.concat(chunks, total) };
   }
-  const ab = await res.arrayBuffer();
+  let ab: ArrayBuffer;
+  try {
+    ab = await raceWithAbort(res.arrayBuffer(), signal);
+  } catch {
+    return { ok: false, code: "invalid_pack" };
+  }
   if (signal?.aborted) {
     return { ok: false, code: "invalid_pack" };
   }
@@ -198,6 +229,7 @@ function fetchPinnedHttpsBytes(
 > {
   return new Promise((resolvePromise) => {
     let settled = false;
+    let activeRes: IncomingMessage | null = null;
     const finish = (
       result:
         | { readonly ok: true; readonly bytes: Buffer }
@@ -208,8 +240,16 @@ function fetchPinnedHttpsBytes(
       signal.removeEventListener("abort", onAbort);
       resolvePromise(result);
     };
+    const destroyStreams = (abortErr?: Error) => {
+      if (activeRes && !activeRes.destroyed) {
+        activeRes.destroy();
+      }
+      if (!req.destroyed) {
+        req.destroy(abortErr);
+      }
+    };
     const onAbort = () => {
-      req.destroy(new Error("Link fetch deadline exceeded"));
+      destroyStreams(new Error("Link fetch deadline exceeded"));
       finish({ ok: false, code: "invalid_pack" });
     };
     if (signal.aborted) {
@@ -221,6 +261,7 @@ function fetchPinnedHttpsBytes(
       validatedDest.url,
       {
         method: "GET",
+        agent: false,
         lookup: guard.lookup,
         servername: isIP(validatedDest.hostname) ? undefined : validatedDest.hostname,
         headers: {
@@ -229,20 +270,24 @@ function fetchPinnedHttpsBytes(
         signal,
       },
       (res) => {
+        activeRes = res;
+        if (settled || signal.aborted) {
+          destroyStreams();
+          finish({ ok: false, code: "invalid_pack" });
+          return;
+        }
         const status = res.statusCode ?? 0;
         const locationHeader = res.headers.location;
         if (
           (status >= 300 && status < 400) ||
           (typeof locationHeader === "string" && locationHeader.length > 0)
         ) {
-          res.destroy();
-          req.destroy();
+          destroyStreams();
           finish({ ok: false, code: "redirect_blocked" });
           return;
         }
         if (status < 200 || status >= 300) {
-          res.destroy();
-          req.destroy();
+          destroyStreams();
           finish({ ok: false, code: "invalid_pack" });
           return;
         }
@@ -250,8 +295,7 @@ function fetchPinnedHttpsBytes(
         if (typeof contentLengthHeader === "string") {
           const declared = Number.parseInt(contentLengthHeader, 10);
           if (Number.isFinite(declared) && declared > maxBytes) {
-            res.destroy();
-            req.destroy();
+            destroyStreams();
             finish({ ok: false, code: "manifest_too_large" });
             return;
           }
@@ -259,19 +303,24 @@ function fetchPinnedHttpsBytes(
         const chunks: Buffer[] = [];
         let total = 0;
         res.on("data", (chunk: Buffer) => {
+          if (settled || signal.aborted) {
+            destroyStreams();
+            return;
+          }
           total += chunk.length;
           if (total > maxBytes) {
-            res.destroy();
-            req.destroy();
+            destroyStreams();
             finish({ ok: false, code: "manifest_too_large" });
             return;
           }
           chunks.push(chunk);
         });
         res.on("error", () => {
+          destroyStreams();
           finish({ ok: false, code: "invalid_pack" });
         });
         res.on("end", () => {
+          if (settled) return;
           finish({ ok: true, bytes: Buffer.concat(chunks, total) });
         });
       },
@@ -279,6 +328,7 @@ function fetchPinnedHttpsBytes(
 
     signal.addEventListener("abort", onAbort, { once: true });
     req.on("error", (err) => {
+      destroyStreams();
       if (err instanceof SsrfBlockedError) {
         finish({
           ok: false,
@@ -449,31 +499,35 @@ function parseLinkPayload(rawBytes: Buffer):
   };
 }
 
+function resolveServerPolicyEpoch(input: PreviewFromLinkInput): number {
+  if (
+    typeof input.policyEpoch === "number" &&
+    Number.isInteger(input.policyEpoch) &&
+    input.policyEpoch >= 1
+  ) {
+    return input.policyEpoch;
+  }
+  const db = input.db;
+  if (db) {
+    for (const key of ["policy_epoch", "estop_epoch"]) {
+      const row = db.prepare("SELECT value FROM desk_flags WHERE key = ?").get(key) as
+        | { value?: string }
+        | undefined;
+      const parsed = Number.parseInt(row?.value ?? "", 10);
+      if (Number.isInteger(parsed) && parsed >= 1) {
+        return parsed;
+      }
+    }
+  }
+  return input.importer.getCurrentPolicyEpoch();
+}
+
 export async function previewFromLink(
   input: PreviewFromLinkInput,
 ): Promise<PreviewFromLinkOutcome> {
   const preflightErr = classifyUrlPreFlight(input.url);
   if (preflightErr) {
     return failLink(preflightErr);
-  }
-
-  let validatedDest: ValidatedDestination;
-  let guard: SafeEgressGuard;
-  try {
-    validatedDest = await assertDestinationAllowed(input.url, input.ssrfOptions);
-    guard = createSafeEgressGuard([validatedDest], input.ssrfOptions);
-  } catch (err) {
-    if (err instanceof SsrfBlockedError) {
-      if (err.reason === "unsupported_protocol" || err.reason === "invalid_url") {
-        return failLink("scheme_not_allowed");
-      }
-      return failLink("non_public_host");
-    }
-    return failLink("non_public_host");
-  }
-
-  if (validatedDest.port !== 443) {
-    return failLink("non_public_host");
   }
 
   const timeoutMs = Math.max(50, input.timeoutMs ?? LINK_FETCH_TIMEOUT_MS);
@@ -485,17 +539,42 @@ export async function previewFromLink(
     | { readonly ok: true; readonly bytes: Buffer }
     | { readonly ok: false; readonly code: FromALinkErrorCode };
   try {
+    let validatedDest: ValidatedDestination;
+    let guard: SafeEgressGuard;
+    try {
+      validatedDest = await raceWithAbort(
+        assertDestinationAllowed(input.url, input.ssrfOptions),
+        controller.signal,
+      );
+      guard = createSafeEgressGuard([validatedDest], input.ssrfOptions);
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        if (err.reason === "unsupported_protocol" || err.reason === "invalid_url") {
+          return failLink("scheme_not_allowed");
+        }
+        return failLink("non_public_host");
+      }
+      return failLink(controller.signal.aborted ? "invalid_pack" : "non_public_host");
+    }
+
+    if (validatedDest.port !== 443) {
+      return failLink("non_public_host");
+    }
+
     if (input.fetchFn) {
       let res: LinkFetchResponse;
       try {
-        res = await input.fetchFn(validatedDest.url.toString(), {
-          method: "GET",
-          redirect: "manual",
-          signal: controller.signal,
-          headers: {
-            accept: "application/json",
-          },
-        });
+        res = await raceWithAbort(
+          input.fetchFn(validatedDest.url.toString(), {
+            method: "GET",
+            redirect: "manual",
+            signal: controller.signal,
+            headers: {
+              accept: "application/json",
+            },
+          }),
+          controller.signal,
+        );
       } catch {
         return failLink("invalid_pack");
       }
@@ -504,9 +583,11 @@ export async function previewFromLink(
         (res.status >= 300 && res.status < 400) ||
         res.headers?.get("location")
       ) {
+        await res.body?.cancel().catch(() => undefined);
         return failLink("redirect_blocked");
       }
       if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
         return failLink("invalid_pack");
       }
       readRes = await readBoundedBytes(res, MAX_LINK_BYTES, controller.signal);
@@ -539,12 +620,17 @@ export async function previewFromLink(
     return failLink(parsedPayload.code);
   }
 
+  const serverPolicyEpoch = resolveServerPolicyEpoch(input);
   const preview = input.importer.previewInstall({
     ownerId: input.ownerId,
     format: parsedPayload.format,
     files: parsedPayload.files,
     gitCommit: parsedPayload.gitCommit,
-    policyEpoch: input.policyEpoch,
+    policyEpoch: serverPolicyEpoch,
+    externalEnvelope: {
+      rawBytes: readRes.bytes,
+      sha256: rawBytesSha256,
+    },
   });
 
   if (preview.hasBlockers || !preview.pack) {
@@ -567,7 +653,7 @@ export async function previewFromLink(
     packVersion: preview.pack.packVersion,
     bundleSha256: preview.bundleSha256,
     previewSha256: preview.previewSha256,
-    policyEpoch: input.policyEpoch ?? 1,
+    policyEpoch: serverPolicyEpoch,
     titleKo: preview.pack.title,
     summaryKo: preview.pack.summary,
     autonomyLevel: 0,

@@ -22,7 +22,9 @@ import { BotTemplateLinkImport } from "../src/components/bots/bot-template-link-
 import type { BotTemplatesResponse } from "../src/components/bots/bot-templates-api";
 import { BotTemplatesModal } from "../src/components/bots/bot-templates-modal";
 import { type BotRosterItem, BotWorkspace } from "../src/components/bots/bot-workspace";
+import { approveAndCommitPackInstall } from "../src/components/bots/bots-api";
 import { RoutineEditor } from "../src/components/bots/routine-editor";
+import { BotsPage } from "../src/routes/bots";
 
 const PROHIBITED_PRIMARY_UI_RE =
   /\b(?:L0|L1|L2|L3|Class\s+B|Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/;
@@ -608,6 +610,147 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
           body: expect.stringContaining('"fri"'),
         }),
       );
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("M16+M10+O8: bot-board-projection.hot mutates arrays in-place without cloning, approveAndCommitPackInstall fetches live policyEpoch, and BotsPage status bar hides Class B/Arbiter in diagnostics drawer", async () => {
+    let state = createEmptyWorkBoardProjection(1_000_000);
+    state = applyWorkBoardStreamMessage(state, {
+      kind: "snapshot",
+      epoch: 1,
+      seq: 1,
+      asOf: 1_700_000_000_000,
+      workingCount: 0,
+      needsYouCount: 0,
+      bots: [
+        {
+          botId: "bot-m16",
+          displayName: "M16 Bot",
+          workingCount: 0,
+          needsYouCount: 0,
+          activeRing: false,
+          estopped: false,
+        },
+      ],
+      rows: [],
+      nextCursor: null,
+    });
+    const rowsRef = state.rows;
+    const botsRef = state.bots;
+
+    state = applyWorkBoardStreamMessage(state, {
+      kind: "delta",
+      epoch: 1,
+      seq: 2,
+      asOf: 1_700_000_010_000,
+      upsertedRows: [
+        {
+          truth: "bot",
+          rowId: "bot:r-m16",
+          bucket: "in_progress",
+          botId: "bot-m16",
+          runId: "r-m16",
+          botRunState: "RUNNING",
+          deliverableSealed: false,
+          title: "Running work",
+          unread: false,
+          updatedAt: 1_700_000_010_000,
+          stopReason: null,
+        },
+      ],
+      removedRowIds: [],
+    });
+    expect(state.rows).toBe(rowsRef);
+    expect(state.bots).toBe(botsRef);
+    expect(state.workingCount).toBe(1);
+    expect(state.bots[0]?.workingCount).toBe(1);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/bots/status")) {
+        return new Response(
+          JSON.stringify({
+            estop: true,
+            estopEpoch: 5,
+            policyEpoch: 5,
+            runDriverRunning: true,
+            classBEnabled: true,
+            arbiterOwner: "user:arbiter",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      if (url.includes("/api/bots/packs/install-approvals") && !url.includes("/approve")) {
+        return new Response(JSON.stringify({ approval: { approvalId: "appr-live-5" } }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/approve")) {
+        return new Response(JSON.stringify({ approved: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/bots/packs/commit")) {
+        return new Response(JSON.stringify({ status: "created", botId: "bot-live-5" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/bots/board")) {
+        return new Response(
+          JSON.stringify({
+            kind: "snapshot",
+            epoch: 5,
+            seq: 1,
+            asOf: 1_700_000_000_000,
+            workingCount: 0,
+            needsYouCount: 0,
+            bots: [],
+            rows: [],
+            nextCursor: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ bots: [], cards: [], packs: [], rooms: [], library: [] }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
+    });
+
+    try {
+      const commitRes = await approveAndCommitPackInstall({
+        intentId: "intent-5",
+        previewSha256: "a".repeat(64),
+        files: [{ relPath: "recipe.json", contentUtf8: "{}" }],
+      });
+      expect(commitRes).toEqual({ ok: true, botId: "bot-live-5" });
+      const approvalCall = fetchSpy.mock.calls.find(
+        ([u, init]) =>
+          String(u).includes("/api/bots/packs/install-approvals") &&
+          init?.method === "POST" &&
+          !String(u).includes("/approve"),
+      );
+      expect(JSON.parse(String(approvalCall?.[1]?.body))).toMatchObject({ policyEpoch: 5 });
+
+      render(<BotsPage initialBots={[makeBot({ status: "paused" })]} />);
+      const statusBar = await screen.findByTestId("bots-status-bar");
+      expect(statusBar.textContent).toContain("E-STOP: ACTIVE");
+      const primaryTextWithoutDetails = Array.from(statusBar.childNodes)
+        .filter((node) => !(node instanceof Element && node.tagName.toLowerCase() === "details"))
+        .map((node) => node.textContent ?? "")
+        .join(" ");
+      expect(primaryTextWithoutDetails).not.toMatch(PROHIBITED_PRIMARY_UI_RE);
     } finally {
       fetchSpy.mockRestore();
     }

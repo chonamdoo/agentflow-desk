@@ -54,11 +54,22 @@ const DENYLIST_FILE_RES: readonly RegExp[] = [
   /(?:secret|token|credential|password|apikey|api_key|cookie|keychain)/i,
 ];
 
+export interface PinnedDirNode {
+  readonly path: string;
+  readonly dev: number;
+  readonly ino: number;
+}
+
 export interface BringItOverFsPort {
   lstat(path: string): Stats;
   realpath(path: string): string;
   readdir(path: string): Dirent[];
-  readRegularFileNoFollow(rootReal: string, candidatePath: string, maxBytes: number): Buffer | null;
+  readRegularFileNoFollow(
+    rootReal: string,
+    candidatePath: string,
+    maxBytes: number,
+    pinnedChain?: readonly PinnedDirNode[],
+  ): Buffer | null;
 }
 
 function isWithinRoot(rootReal: string, candidateReal: string): boolean {
@@ -67,12 +78,33 @@ function isWithinRoot(rootReal: string, candidateReal: string): boolean {
   return candidateReal.startsWith(prefix);
 }
 
+function verifyPinnedDirChain(chain: readonly PinnedDirNode[]): boolean {
+  for (const dir of chain) {
+    let st: Stats;
+    try {
+      st = lstatSync(dir.path);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory() || st.dev !== dir.dev || st.ino !== dir.ino) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function dirname(filePath: string): string {
+  const idx = filePath.lastIndexOf(sep);
+  if (idx <= 0) return sep;
+  return filePath.slice(0, idx);
+}
+
 export function createDefaultBringItOverFsPort(): BringItOverFsPort {
   return {
     lstat: (path) => lstatSync(path),
     realpath: (path) => realpathSync(path),
     readdir: (path) => readdirSync(path, { withFileTypes: true }),
-    readRegularFileNoFollow(rootReal, candidatePath, maxBytes) {
+    readRegularFileNoFollow(rootReal, candidatePath, maxBytes, pinnedChain) {
       const rel = relative(rootReal, candidatePath);
       if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
         return null;
@@ -80,11 +112,30 @@ export function createDefaultBringItOverFsPort(): BringItOverFsPort {
       const segments = rel.split(sep).filter((s) => s.length > 0);
       if (segments.length === 0) return null;
 
-      const traversedDirs: Array<{
-        readonly path: string;
-        readonly dev: number;
-        readonly ino: number;
-      }> = [];
+      let rootStat: Stats;
+      try {
+        rootStat = lstatSync(rootReal);
+      } catch {
+        return null;
+      }
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        return null;
+      }
+      if (pinnedChain && pinnedChain.length > 0) {
+        const pinnedRoot = pinnedChain[pinnedChain.length - 1];
+        if (
+          !pinnedRoot ||
+          pinnedRoot.dev !== rootStat.dev ||
+          pinnedRoot.ino !== rootStat.ino ||
+          !verifyPinnedDirChain(pinnedChain)
+        ) {
+          return null;
+        }
+      }
+
+      const traversedDirs: PinnedDirNode[] = [
+        { path: rootReal, dev: rootStat.dev, ino: rootStat.ino },
+      ];
       let current = rootReal;
       let leafStat: Stats | null = null;
       for (let i = 0; i < segments.length; i += 1) {
@@ -119,7 +170,12 @@ export function createDefaultBringItOverFsPort(): BringItOverFsPort {
       const flags =
         fsConstants.O_RDONLY |
         (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+      const dirFlags =
+        fsConstants.O_RDONLY |
+        (typeof fsConstants.O_DIRECTORY === "number" ? fsConstants.O_DIRECTORY : 0) |
+        (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
       let fd: number | null = null;
+      let parentFd: number | null = null;
       try {
         fd = openSync(real, flags);
         const st = fstatSync(fd);
@@ -131,16 +187,25 @@ export function createDefaultBringItOverFsPort(): BringItOverFsPort {
         ) {
           return null;
         }
-        for (const dir of traversedDirs) {
-          const dirCheck = lstatSync(dir.path);
-          if (
-            dirCheck.isSymbolicLink() ||
-            !dirCheck.isDirectory() ||
-            dirCheck.dev !== dir.dev ||
-            dirCheck.ino !== dir.ino
-          ) {
-            return null;
-          }
+        if (pinnedChain && !verifyPinnedDirChain(pinnedChain)) {
+          return null;
+        }
+        if (!verifyPinnedDirChain(traversedDirs)) {
+          return null;
+        }
+        const expectedParent = traversedDirs[traversedDirs.length - 1];
+        const parentPath = dirname(real);
+        if (!expectedParent || !isWithinRoot(rootReal, parentPath)) {
+          return null;
+        }
+        parentFd = openSync(parentPath, dirFlags);
+        const parentStat = fstatSync(parentFd);
+        if (
+          !parentStat.isDirectory() ||
+          parentStat.dev !== expectedParent.dev ||
+          parentStat.ino !== expectedParent.ino
+        ) {
+          return null;
         }
         const chunkSize = Math.min(16_384, maxBytes + 1);
         const chunk = Buffer.allocUnsafe(chunkSize);
@@ -162,6 +227,9 @@ export function createDefaultBringItOverFsPort(): BringItOverFsPort {
         }
         return Buffer.concat(chunks, total);
       } finally {
+        if (parentFd !== null) {
+          closeSync(parentFd);
+        }
         if (fd !== null) {
           closeSync(fd);
         }
@@ -170,7 +238,7 @@ export function createDefaultBringItOverFsPort(): BringItOverFsPort {
   };
 }
 
-export function isDenylistedSegment(name: string): boolean {
+function isDenylistedSegment(name: string): boolean {
   const lower = name.trim().toLowerCase();
   if (DENYLIST_DIR_NAMES.has(lower)) return true;
   if (lower.startsWith(".claude") || lower.startsWith(".codex")) return true;
@@ -199,18 +267,20 @@ function verifyRootFromCanonicalHome(
   homeDir: string,
   segments: readonly string[],
   fsPort: BringItOverFsPort,
-): string | null {
+): { readonly rootReal: string; readonly chain: readonly PinnedDirNode[] } | null {
   let homeReal: string;
+  let homeRealStat: Stats;
   try {
     const homePre = fsPort.lstat(homeDir);
     if (homePre.isSymbolicLink() || !homePre.isDirectory()) return null;
     homeReal = fsPort.realpath(homeDir);
-    const homeRealStat = fsPort.lstat(homeReal);
+    homeRealStat = fsPort.lstat(homeReal);
     if (homeRealStat.isSymbolicLink() || !homeRealStat.isDirectory()) return null;
   } catch {
     return null;
   }
 
+  const chain: PinnedDirNode[] = [{ path: homeReal, dev: homeRealStat.dev, ino: homeRealStat.ino }];
   let current = homeReal;
   for (const seg of segments) {
     current = join(current, seg);
@@ -223,18 +293,29 @@ function verifyRootFromCanonicalHome(
     if (st.isSymbolicLink() || !st.isDirectory()) {
       return null;
     }
+    chain.push({ path: current, dev: st.dev, ino: st.ino });
   }
 
   let rootReal: string;
+  let rootRealStat: Stats;
   try {
     rootReal = fsPort.realpath(current);
+    rootRealStat = fsPort.lstat(rootReal);
   } catch {
     return null;
   }
-  if (!isWithinRoot(homeReal, rootReal)) {
+  const tailNode = chain[chain.length - 1];
+  if (
+    !tailNode ||
+    rootRealStat.isSymbolicLink() ||
+    !rootRealStat.isDirectory() ||
+    rootRealStat.dev !== tailNode.dev ||
+    rootRealStat.ino !== tailNode.ino ||
+    !isWithinRoot(homeReal, rootReal)
+  ) {
     return null;
   }
-  return rootReal;
+  return { rootReal, chain };
 }
 
 export function detectBringItOverCandidates(
@@ -360,8 +441,8 @@ export function previewBringItOver(input: BringItOverPreviewInput): BringItOverP
     };
   }
 
-  const rootReal = verifyRootFromCanonicalHome(input.homeDir, resolved.segments, fsPort);
-  if (!rootReal) {
+  const verifiedRoot = verifyRootFromCanonicalHome(input.homeDir, resolved.segments, fsPort);
+  if (!verifiedRoot) {
     const leafName = resolved.segments[resolved.segments.length - 1] ?? input.sourceId;
     return {
       ok: false,
@@ -370,6 +451,7 @@ export function previewBringItOver(input: BringItOverPreviewInput): BringItOverP
       skippedPaths: [basename(leafName)],
     };
   }
+  const { rootReal, chain: pinnedChain } = verifiedRoot;
 
   const skippedPaths: string[] = [];
   const importedDocs: Array<{ readonly relPath: string; readonly text: string }> = [];
@@ -422,6 +504,7 @@ export function previewBringItOver(input: BringItOverPreviewInput): BringItOverP
             rootReal,
             skillMdPath,
             MAX_IMPORT_FILE_BYTES,
+            pinnedChain,
           );
           if (!bytes || bytes.includes(0)) {
             skippedPaths.push(`${relSkill}/SKILL.md`);
@@ -442,7 +525,12 @@ export function previewBringItOver(input: BringItOverPreviewInput): BringItOverP
     }
 
     try {
-      const bytes = fsPort.readRegularFileNoFollow(rootReal, candidate, MAX_IMPORT_FILE_BYTES);
+      const bytes = fsPort.readRegularFileNoFollow(
+        rootReal,
+        candidate,
+        MAX_IMPORT_FILE_BYTES,
+        pinnedChain,
+      );
       if (!bytes || bytes.includes(0)) {
         skippedPaths.push(entry.name);
         continue;

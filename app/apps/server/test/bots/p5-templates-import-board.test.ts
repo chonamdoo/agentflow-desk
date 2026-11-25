@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { RunnerCommandOf } from "@codeden/contracts";
 import { SCOPE_TIER_BY_PROVIDER } from "@codeden/providers";
 import { afterEach, describe, expect, it } from "vitest";
 import { ProjectionDb } from "../../src/af/projection-db";
@@ -12,6 +13,7 @@ import { registerRemoteExecHost } from "../../src/bots/hosts/exec-hosts";
 import {
   type BringItOverFsPort,
   createDefaultBringItOverFsPort,
+  previewBringItOver,
 } from "../../src/bots/import/bring-it-over";
 import { previewFromLink } from "../../src/bots/import/from-link";
 import { MemoryArtifactVault } from "../../src/bots/receipts/receipt-validators";
@@ -22,10 +24,16 @@ import {
   BUILTIN_TEMPLATE_CATALOG,
   BUILTIN_TEMPLATE_CATEGORIES,
 } from "../../src/bots/scenarios/builtin-template-catalog";
-import { ScenarioImporter } from "../../src/bots/scenarios/scenario-importer";
+import {
+  approveOwnerInstallApproval,
+  createOwnerInstallApproval,
+  ScenarioImporter,
+} from "../../src/bots/scenarios/scenario-importer";
 import { ScenarioStore } from "../../src/bots/scenarios/scenario-store";
-import { createBotsRoutes } from "../../src/routes/bots";
+import { createBotsRoutes, type RoutineScheduleEntry } from "../../src/routes/bots";
 import { createBotsTemplatesRoutes } from "../../src/routes/bots-templates";
+import { ServiceError } from "../../src/services/errors";
+import type { RunnerPort } from "../../src/services/runner-port";
 
 const LOOPBACK = { remoteAddr: "127.0.0.1" };
 const TEST_SKILLS_PIN = {
@@ -77,6 +85,27 @@ function createTestBotDb(): DatabaseSync {
       address TEXT,
       state TEXT NOT NULL CHECK (state IN ('ready', 'server_required', 'unreachable')),
       created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS p45_install_intent_raw (
+      intent_id TEXT PRIMARY KEY REFERENCES p45_install_intents(intent_id) ON DELETE CASCADE,
+      policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
+      pack_version INTEGER CHECK (pack_version IS NULL OR pack_version >= 1),
+      raw_files_json TEXT NOT NULL CHECK (json_valid(raw_files_json))
+    );
+    CREATE TABLE IF NOT EXISTS bot_verification_receipts (
+      receipt_id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      deliverable_id TEXT,
+      git_sha TEXT NOT NULL CHECK (length(git_sha) BETWEEN 7 AND 40 AND git_sha NOT GLOB '*[^0-9a-f]*'),
+      verified_scope_json TEXT NOT NULL CHECK (json_valid(verified_scope_json)),
+      unverified_scope_json TEXT NOT NULL CHECK (json_valid(unverified_scope_json)),
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS desk_flags (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
   `);
@@ -680,10 +709,16 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
     expect(res.status).toBe(200);
     const page1 = (await res.json()) as {
       workingCount: number;
-      rows: Array<{ truth: "af" | "bot"; rowId: string; done?: unknown }>;
+      rows: Array<{
+        truth: "af" | "bot";
+        rowId: string;
+        bucket: string;
+        cardState?: string;
+        done?: unknown;
+      }>;
       nextCursor: string | null;
     };
-    expect(page1.workingCount).toBe(1);
+    expect(page1.workingCount).toBe(0);
     expect(page1.rows).toHaveLength(1);
     expect(page1.nextCursor).not.toBeNull();
     expect("done" in (page1.rows[0] ?? {})).toBe(false);
@@ -694,9 +729,14 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
       LOOPBACK,
     );
     expect(res2.status).toBe(200);
-    const page2 = (await res2.json()) as { rows: Array<{ truth: "af" | "bot"; rowId: string }> };
+    const page2 = (await res2.json()) as {
+      rows: Array<{ truth: "af" | "bot"; rowId: string; bucket: string; cardState?: string }>;
+    };
     expect(page2.rows).toHaveLength(1);
     expect(new Set([page1.rows[0]?.truth, page2.rows[0]?.truth])).toEqual(new Set(["af", "bot"]));
+    const unprojectedAfRow = [...page1.rows, ...page2.rows].find((r) => r.truth === "af");
+    expect(unprojectedAfRow?.cardState).toBe("unprojected");
+    expect(unprojectedAfRow?.bucket).toBe("planned");
   });
 
   it("B05+T5: From a link keeps single overall deadline across headers and streaming body", async () => {
@@ -1148,6 +1188,526 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
       expect(page2.nextCursor).toBeNull();
     } finally {
       projectionDb.close();
+    }
+  });
+
+  it("Round-2 B05+B13+M20+M10+M04+M08+M09+M11+M12+M13+M14 regression checks", async () => {
+    const rawDbWithoutIntentRaw = new DatabaseSync(":memory:");
+    new BotStore(rawDbWithoutIntentRaw);
+    new ScenarioStore(rawDbWithoutIntentRaw);
+    const importerNoDdl = new ScenarioImporter({
+      db: rawDbWithoutIntentRaw,
+      store: new ScenarioStore(rawDbWithoutIntentRaw),
+      approvals: { consume: () => ({ ok: false, code: "denied" }) },
+      provision: {
+        provisionFromPack: () => ({ botId: "b-no-ddl", replayed: false }),
+        listConnectorSlots: () => [],
+      },
+      estop: { isEstopped: () => false },
+      clock: { nowMs: () => 1_700_000_000_000 },
+    });
+    const cleanRecipe = [
+      {
+        relPath: "recipe.json",
+        contentUtf8: JSON.stringify({
+          schema: "agentflow.bot-recipe/2",
+          name: "No DDL Test",
+          role: "Checks zero runtime DDL",
+          soulTemplate: "Inspect safely.",
+        }),
+      },
+    ];
+    expect(
+      importerNoDdl.previewInstall({
+        ownerId: "owner-local",
+        format: "native_recipe_v2",
+        files: cleanRecipe,
+      }).hasBlockers,
+    ).toBe(false);
+    expect(
+      rawDbWithoutIntentRaw
+        .prepare(
+          "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'p45_install_intent_raw'",
+        )
+        .get(),
+    ).toBeUndefined();
+    rawDbWithoutIntentRaw.close();
+
+    const db = createTestBotDb();
+    db.prepare("INSERT INTO desk_flags (key, value, updated_at) VALUES (?, ?, ?)").run(
+      "policy_epoch",
+      "4",
+      Date.now(),
+    );
+
+    const importer = new ScenarioImporter({
+      db,
+      store: new ScenarioStore(db),
+      approvals: { consume: () => ({ ok: false, code: "denied" }) },
+      provision: {
+        provisionFromPack: () => ({ botId: "b-epoch-4", replayed: false }),
+        listConnectorSlots: () => [],
+      },
+      estop: { isEstopped: () => false },
+      clock: { nowMs: () => Date.now() },
+    });
+
+    const slowDnsOutcome = await previewFromLink({
+      url: "https://example.com/slow-dns.json",
+      ownerId: "owner-local",
+      importer,
+      db,
+      timeoutMs: 60,
+      ssrfOptions: {
+        resolveAll: async () =>
+          await new Promise<Array<{ address: string; family: 4 | 6 }>>((resolve) => {
+            setTimeout(() => resolve([{ address: "93.184.216.34", family: 4 }]), 250);
+          }),
+      },
+    });
+    expect(slowDnsOutcome.ok).toBe(false);
+
+    const secretLiteral = "sk-proj-secret1234567890abcdef1234";
+    const blockedPreview = importer.previewInstall({
+      ownerId: "owner-local",
+      format: "agent_plugin_manifest",
+      files: [
+        {
+          relPath: "plugin.json",
+          contentUtf8: JSON.stringify({
+            name: "Blocked Secret Plugin",
+            description: `Token ${secretLiteral}`,
+            mcpServers: { bad: { command: "npx", args: ["-y", "x"] } },
+          }),
+        },
+      ],
+    });
+    expect(blockedPreview.hasBlockers).toBe(true);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM p45_install_intents").get()).toEqual({ n: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM p45_install_intent_raw").get()).toEqual({ n: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM p45_scenario_packs").get()).toEqual({ n: 0 });
+
+    const externalPayloadBytes = Buffer.from(
+      JSON.stringify({
+        format: "native_recipe_v2",
+        files: [
+          {
+            relPath: "linked.json",
+            contentUtf8: JSON.stringify({
+              schema: "agentflow.bot-recipe/2",
+              name: "Epoch4 Link Pack",
+              role: "Preserve envelope and epoch",
+              soulTemplate: "Saved SOUL from link",
+            }),
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const linkOk = await previewFromLink({
+      url: "https://example.com/epoch4-pack.json",
+      ownerId: "owner-local",
+      importer,
+      db,
+      ssrfOptions: {
+        resolveAll: async () => [{ address: "93.184.216.34", family: 4 }],
+      },
+      fetchFn: async () =>
+        new Response(externalPayloadBytes, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    expect(linkOk.ok).toBe(true);
+    if (linkOk.ok) {
+      expect(linkOk.result.policyEpoch).toBe(4);
+      const rawStored = db
+        .prepare(
+          "SELECT policy_epoch, pack_version, raw_files_json FROM p45_install_intent_raw WHERE intent_id = ?",
+        )
+        .get(linkOk.result.intentId) as {
+        policy_epoch: number;
+        pack_version: number;
+        raw_files_json: string;
+      };
+      expect(rawStored.policy_epoch).toBe(4);
+      expect(rawStored.pack_version).toBe(1);
+      expect(rawStored.raw_files_json).toContain("__external_envelope__");
+
+      const approval = createOwnerInstallApproval(db, {
+        ownerId: "owner-local",
+        intentId: linkOk.result.intentId,
+        payloadSha256: linkOk.result.previewSha256,
+        policyEpoch: 4,
+        nowMs: Date.now(),
+      });
+      approveOwnerInstallApproval(db, {
+        approvalId: approval.approvalId,
+        ownerId: "owner-local",
+        approvedBy: "owner-local",
+        channel: "desktop",
+        nowMs: Date.now(),
+      });
+      const staleCommit = importer.commitInstall({
+        intentId: linkOk.result.intentId,
+        ownerId: "owner-local",
+        previewSha256: linkOk.result.previewSha256,
+        approvalId: approval.approvalId,
+        policyEpoch: 1,
+        files: linkOk.files,
+      });
+      expect(staleCommit).toEqual({ status: "rejected", code: "E_APPROVAL_REJECTED" });
+    }
+
+    const bringHome = mkdtempSync(join(tmpdir(), "af-m04-home-"));
+    tempDirs.push(bringHome);
+    mkdirSync(join(bringHome, ".hermes", "skills", "clean-skill"), { recursive: true });
+    writeFileSync(join(bringHome, ".hermes", "SOUL.md"), "# Pinned Hermes\n\nFollow rules.\n");
+    writeFileSync(
+      join(bringHome, ".hermes", "skills", "clean-skill", "SKILL.md"),
+      "---\nname: clean-skill\ndescription: Clean\n---\n\nSteps.\n",
+    );
+    const brought = previewBringItOver({
+      homeDir: bringHome,
+      sourceId: "hermes",
+      ownerId: "owner-local",
+      importer,
+    });
+    expect(brought.ok).toBe(true);
+
+    const scheduleUpdates: RoutineScheduleEntry[] = [];
+    let lastSystemPrompt: string | undefined;
+    let lastAllowedTools: readonly string[] | undefined;
+    let throwCapabilityOnDryRun = false;
+    const mockLocalRunner: RunnerPort = {
+      isConnected: () => true,
+      runnerId: () => "local",
+      providers: () => [
+        {
+          id: "claude",
+          displayName: "Claude",
+          capabilities: {
+            resume: true,
+            steer: false,
+            interrupt: true,
+            approvals: true,
+            userQuestions: true,
+            subagents: false,
+            rollback: false,
+            fork: false,
+            images: false,
+            planMode: false,
+            reasoningEffort: false,
+            mcp: false,
+            skills: false,
+            oneShot: true,
+          },
+          models: [],
+        },
+      ],
+      mcpProxyUrl: () => null,
+      waitForConnection: async () => true,
+      request: async (cmd) => {
+        if (cmd.name === "provider.oneShot") {
+          const oneShotCmd = cmd as RunnerCommandOf<"provider.oneShot">;
+          lastSystemPrompt = oneShotCmd.system;
+          lastAllowedTools = oneShotCmd.allowedMcpTools;
+          if (throwCapabilityOnDryRun) {
+            throw new ServiceError(403, "capability_unavailable", "MCP tools disabled in dry-run");
+          }
+          return { text: "Mock runner output" } as never;
+        }
+        return {} as never;
+      },
+    };
+    const routesWithMocks = createBotsRoutes({
+      db,
+      runner: mockLocalRunner,
+      onRoutineScheduleUpdated: (entry) => {
+        scheduleUpdates.push(entry);
+      },
+      resolveActor: () => ({ kind: "desktop_owner", id: "owner-local" }),
+    });
+
+    const createSoulBot = await routesWithMocks.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          slug: "soul-check-bot",
+          displayName: "SOUL Bot",
+          role: "Fallback Role Should Not Replace SOUL",
+          instructionsMd: "Custom Saved SOUL Instructions",
+          autonomyLevel: 1,
+          execTier: 1,
+        }),
+      },
+      LOOPBACK,
+    );
+    expect(createSoulBot.status).toBe(201);
+    const soulBotId = ((await createSoulBot.json()) as { bot: { botId: string } }).bot.botId;
+
+    const runRes = await routesWithMocks.request(
+      `/${soulBotId}/runs`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "Analyze local logs" }),
+      },
+      LOOPBACK,
+    );
+    expect(runRes.status).toBe(201);
+    expect(lastSystemPrompt).toBe("Custom Saved SOUL Instructions");
+
+    const remoteHost = registerRemoteExecHost(db, {
+      kind: "remote_agentflow",
+      label: "Disconnected Remote",
+      address: "10.0.0.5:4040",
+      nowMs: Date.now(),
+    });
+    db.prepare("UPDATE bot_exec_hosts SET state = 'ready' WHERE host_id = ?").run(
+      remoteHost.hostId,
+    );
+    const createRemoteBot = await routesWithMocks.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          slug: "remote-host-bot",
+          displayName: "Remote Host Bot",
+          role: "Remote",
+          execHostId: remoteHost.hostId,
+          autonomyLevel: 1,
+          execTier: 1,
+        }),
+      },
+      LOOPBACK,
+    );
+    expect(createRemoteBot.status).toBe(201);
+    const remoteBotId = ((await createRemoteBot.json()) as { bot: { botId: string } }).bot.botId;
+    const remoteRunRes = await routesWithMocks.request(
+      `/${remoteBotId}/runs`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "Run remotely" }),
+      },
+      LOOPBACK,
+    );
+    expect(remoteRunRes.status).toBe(409);
+    expect((await remoteRunRes.json()) as { error: { code: string } }).toMatchObject({
+      error: { code: "host_unavailable" },
+    });
+
+    const legacyRoutineId = `${soulBotId}:legacy-rt`;
+    db.prepare(
+      "INSERT INTO trigger_routine_state (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, NULL, NULL, 0, 'paused')",
+    ).run(legacyRoutineId);
+    const crossBotLegacy = await routesWithMocks.request(
+      `/${remoteBotId}/routines/${encodeURIComponent(legacyRoutineId)}`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ paused: false }),
+      },
+      LOOPBACK,
+    );
+    expect(crossBotLegacy.status).toBe(404);
+
+    const legacyPatch = await routesWithMocks.request(
+      `/${soulBotId}/routines/${encodeURIComponent(legacyRoutineId)}`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          cronExpr: "15 8 * * 1,3,5",
+          promptMd: "send an email without real write tool",
+        }),
+      },
+      LOOPBACK,
+    );
+    expect(legacyPatch.status).toBe(200);
+    const legacyPatchJson = (await legacyPatch.json()) as { cron: string; nextRunAtMs: number };
+    expect(legacyPatchJson.cron).toBe("15 8 * * 1,3,5");
+    expect(legacyPatchJson.nextRunAtMs).toBeGreaterThan(Date.now() - 1000);
+    expect(
+      scheduleUpdates.some((s) => s.routineId === legacyRoutineId && s.cron === "15 8 * * 1,3,5"),
+    ).toBe(true);
+    const backfilledRow = db
+      .prepare("SELECT bot_id FROM trigger_routine_state WHERE routine_id = ?")
+      .get(legacyRoutineId) as { bot_id: string | null };
+    expect(backfilledRow.bot_id).toBe(soulBotId);
+
+    throwCapabilityOnDryRun = false;
+    const regexOnlyDryRun = await routesWithMocks.request(
+      `/${soulBotId}/routines/${encodeURIComponent(legacyRoutineId)}/run`,
+      { method: "POST" },
+      LOOPBACK,
+    );
+    expect(regexOnlyDryRun.status).toBe(201);
+    expect(lastAllowedTools).toEqual([]);
+    expect((await regexOnlyDryRun.json()) as { state: string }).toMatchObject({ state: "DONE" });
+
+    throwCapabilityOnDryRun = true;
+    const interceptedDryRun = await routesWithMocks.request(
+      `/${soulBotId}/routines/${encodeURIComponent(legacyRoutineId)}/run`,
+      { method: "POST" },
+      LOOPBACK,
+    );
+    expect(interceptedDryRun.status).toBe(201);
+    const interceptedBody = (await interceptedDryRun.json()) as {
+      state: string;
+      externalWritesAttempted: number;
+    };
+    expect(interceptedBody.state).toBe("NEEDS_YOU");
+    expect(interceptedBody.externalWritesAttempted).toBe(0);
+
+    const botStoreM14 = new BotStore(db, { skipSchemaInit: true });
+    botStoreM14.updatePermissions(soulBotId, {
+      connections: [
+        {
+          connectorId: "github",
+          toolManifestSha256: "c".repeat(64),
+          verifiedReadOnly: true,
+          vaultRef: "vault:gh-m14",
+        },
+      ],
+    });
+    const tplRoutes = createBotsTemplatesRoutes({
+      db,
+      buildImporter: (database) =>
+        new ScenarioImporter({
+          db: database,
+          store: new ScenarioStore(database),
+          approvals: { consume: () => ({ ok: false, code: "denied" }) },
+          provision: {
+            provisionFromPack: () => ({ botId: "b-tpl", replayed: false }),
+            listConnectorSlots: () => [],
+          },
+          estop: { isEstopped: () => false },
+          clock: { nowMs: () => Date.now() },
+        }),
+      resolveActor: () => ({ kind: "desktop_owner", id: "owner-local" }),
+    });
+    const tplBeforeCap = await tplRoutes.request(`/templates?botId=${soulBotId}`, {}, LOOPBACK);
+    const tplBeforeBody = (await tplBeforeCap.json()) as {
+      templates: Array<{
+        templateId: string;
+        needsSetup: boolean;
+        integrations: Array<{ slot: string; state: string }>;
+      }>;
+    };
+    const relReadyBefore = tplBeforeBody.templates.find(
+      (t) => t.templateId === "release_readiness",
+    );
+    expect(relReadyBefore?.needsSetup).toBe(true);
+    expect(relReadyBefore?.integrations[0]?.state).toBe("not_connected");
+
+    botStoreM14.updatePermissions(soulBotId, {
+      capabilities: [{ capability: "fs.read.inspect", scopeJson: "{}" }],
+    });
+    const tplAfterCap = await tplRoutes.request(`/templates?botId=${soulBotId}`, {}, LOOPBACK);
+    const tplAfterBody = (await tplAfterCap.json()) as {
+      templates: Array<{
+        templateId: string;
+        needsSetup: boolean;
+        integrations: Array<{ slot: string; state: string }>;
+      }>;
+    };
+    const relReadyAfter = tplAfterBody.templates.find((t) => t.templateId === "release_readiness");
+    expect(relReadyAfter?.needsSetup).toBe(false);
+    expect(relReadyAfter?.integrations[0]?.state).toBe("connected");
+
+    db.prepare("INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?, ?, ?)").run(
+      "estop",
+      "1",
+      Date.now(),
+    );
+    db.prepare(
+      "INSERT INTO af_delegations (delegation_id, bot_id, step_id, repo_id, af_run_id, status, observed_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+    ).run("del-null-obs", soulBotId, "step-m12", "repo-m12", "af-m12", "WORKING");
+    const m12ProjDir = mkdtempSync(join(tmpdir(), "af-m12-estop-"));
+    tempDirs.push(m12ProjDir);
+    const m12Proj = ProjectionDb.forHome(m12ProjDir);
+    try {
+      m12Proj.applySnapshot({
+        schema: "af-board/1",
+        projects: [
+          {
+            id: "repo-m12",
+            path: "/tmp/repo-m12",
+            board: {
+              cards: [
+                {
+                  key: "bot:step-m12",
+                  origin: null,
+                  title: "AF active under desk estop",
+                  provider: "codex",
+                  host: null,
+                  request_id: null,
+                  run: "af-m12",
+                  card_state: "WORKING",
+                },
+              ],
+              runs: [
+                {
+                  run: "af-m12",
+                  desired: "live",
+                  intent_pending: false,
+                  origin: null,
+                  request_id: null,
+                  attempt: null,
+                  waiting_on: "",
+                  scope: { frozen: false, leaves: [] },
+                  cleanup: { pending: [], recovery: [] },
+                  lock: { held: false },
+                  card_state: "WORKING",
+                  worktree: "/tmp/repo-m12-wt",
+                  waiting: {
+                    kind: "provider_backoff",
+                    since: 1000,
+                    retry_at: 1_700_000_200,
+                    retries: 1,
+                    argv: null,
+                  },
+                },
+              ],
+              meta: {
+                prs: [{ run: "af-m12", sha: "deadbeef1234", merged: false }],
+              },
+            },
+          },
+        ],
+      });
+      const snap = buildWorkBoardSnapshot({ db, projectionDb: m12Proj });
+      expect(snap.seq).toBeGreaterThan(0);
+      const afRow = snap.rows.find((r) => r.rowId === "af:del-null-obs");
+      expect(afRow?.truth).toBe("af");
+      if (afRow?.truth === "af") {
+        expect(afRow.updatedAt).toBe(0);
+        expect(afRow.stopReason?.kind).toBe("provider_backoff");
+        if (afRow.stopReason?.kind === "provider_backoff") {
+          expect(afRow.stopReason.retryAt).toBe(1_700_000_200_000);
+        }
+      }
+      db.prepare("UPDATE desk_flags SET value = '0' WHERE key = 'estop'").run();
+      const openPrDetail = await routesWithMocks.request(`/${soulBotId}`, {}, LOOPBACK);
+      const openPrJson = (await openPrDetail.json()) as {
+        reviewReceipt: {
+          verifiedScope: Array<{ gitSha: string }>;
+          unverifiedScope: Array<{ check: string }>;
+        } | null;
+      };
+      expect(openPrJson.reviewReceipt?.verifiedScope.some((v) => v.gitSha === "0000000")).toBe(
+        false,
+      );
+      expect(openPrJson.reviewReceipt?.verifiedScope.some((v) => v.gitSha === "deadbeef1234")).toBe(
+        false,
+      );
+    } finally {
+      m12Proj.close();
     }
   });
 });

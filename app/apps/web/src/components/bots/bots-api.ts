@@ -25,6 +25,7 @@ import type {
 export interface BotsStatusPayload {
   readonly estop: boolean;
   readonly estopEpoch?: number;
+  readonly policyEpoch?: number;
   readonly guaranteeGrade?: GuaranteeGradeBadgeInfo;
   readonly runDriverRunning: boolean;
   readonly classBEnabled: boolean;
@@ -307,7 +308,7 @@ export function mergeBotDetailIntoRosterItem(
   };
 }
 
-export function buildPackRecipeFiles(pack: ScenarioPackV1): ImportBundleFile[] {
+function buildPackRecipeFiles(pack: ScenarioPackV1): ImportBundleFile[] {
   const recipe = {
     schema: "agentflow.bot-recipe/2",
     name: pack.title,
@@ -600,7 +601,8 @@ export async function deleteBot(
     if (!res.ok) {
       return { ok: false, error: await readApiErrorMessage(res, "Archive bot failed") };
     }
-    return { ok: true };
+    const archiveOutcome: { ok: true } = { ok: true };
+    return archiveOutcome;
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
@@ -722,7 +724,8 @@ export async function postControlHandoff(
     if (!res.ok) {
       return { ok: false, error: await readApiErrorMessage(res, "Dispatch failed") };
     }
-    return { ok: true };
+    const controlOutcome: { ok: true } = { ok: true };
+    return controlOutcome;
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
@@ -756,7 +759,8 @@ export async function dispatchCardTicket(
       if (!res.ok) {
         return { ok: false, error: await readApiErrorMessage(res, "Answer dispatch failed") };
       }
-      return { ok: true };
+      const answerOutcome: { ok: true } = { ok: true };
+      return answerOutcome;
     } catch {
       return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
     }
@@ -795,16 +799,33 @@ export async function dispatchCardTicket(
     if (!dispatchRes.ok) {
       return { ok: false, error: await readApiErrorMessage(dispatchRes, "Dispatch failed") };
     }
-    return { ok: true };
+    const ticketOutcome: { ok: true } = { ok: true };
+    return ticketOutcome;
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+async function fetchLivePolicyEpoch(): Promise<number> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/status`, {
+      credentials: "include",
+    });
+    if (!res.ok) return 1;
+    const status = (await res.json()) as { policyEpoch?: number; estopEpoch?: number };
+    const candidate = status.policyEpoch ?? status.estopEpoch;
+    return typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 1
+      ? candidate
+      : 1;
+  } catch {
+    return 1;
   }
 }
 
 export async function previewPackInstall(
   pack: ScenarioPackV1,
 ): Promise<
-  | { ok: true; preview: PackInstallPreview; files: ImportBundleFile[] }
+  | { ok: true; preview: PackInstallPreview; files: ImportBundleFile[]; policyEpoch: number }
   | { ok: false; error: string }
 > {
   const files = buildPackRecipeFiles(pack);
@@ -821,8 +842,14 @@ export async function previewPackInstall(
     if (!res.ok) {
       return { ok: false, error: await readApiErrorMessage(res, "Pack preview failed") };
     }
-    const raw = (await res.json()) as InstallIntentPreview;
-    return { ok: true, preview: toPackInstallPreview(raw, pack.title), files };
+    const raw = (await res.json()) as InstallIntentPreview & { policyEpoch?: number };
+    const policyEpoch =
+      typeof raw.policyEpoch === "number" &&
+      Number.isInteger(raw.policyEpoch) &&
+      raw.policyEpoch >= 1
+        ? raw.policyEpoch
+        : await fetchLivePolicyEpoch();
+    return { ok: true, preview: toPackInstallPreview(raw, pack.title), files, policyEpoch };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
@@ -834,7 +861,12 @@ export async function approveAndCommitPackInstall(params: {
   readonly files: ImportBundleFile[];
   readonly policyEpoch?: number;
 }): Promise<{ ok: true; botId?: string } | { ok: false; error: string }> {
-  const policyEpoch = params.policyEpoch ?? 1;
+  const policyEpoch =
+    typeof params.policyEpoch === "number" &&
+    Number.isInteger(params.policyEpoch) &&
+    params.policyEpoch >= 1
+      ? params.policyEpoch
+      : await fetchLivePolicyEpoch();
   try {
     const createApprovalRes = await fetch(`${serverOrigin}/api/bots/packs/install-approvals`, {
       method: "POST",
@@ -901,7 +933,7 @@ export async function approveAndCommitPackInstall(params: {
   }
 }
 
-export function decodeBase64ToBlob(base64: string, mimeType: string): Blob | null {
+function decodeBase64ToBlob(base64: string, mimeType: string): Blob | null {
   try {
     const binary = atob(base64);
     const bytes = new Uint8Array(binary.length);
