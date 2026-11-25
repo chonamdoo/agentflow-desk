@@ -156,22 +156,9 @@ export function ProjectGroup({
           )}
         />
         <ProjectTile project={project} />
-        <span className="truncate font-medium">{project.name}</span>
-        {afKit && (
-          <span className="flex items-center gap-1 text-3xs font-mono text-muted-foreground">
-            <span data-testid="sidebar-af-kit-version">
-              {afKit.version === null ? "kit 없음" : `v${afKit.version}`}
-            </span>
-            {afKit.differs_from_machine && (
-              <span
-                data-testid="sidebar-af-kit-differs"
-                className="rounded bg-amber-500/15 px-1 py-0.2 text-3xs font-medium text-amber-500"
-              >
-                기계와 다름
-              </span>
-            )}
-          </span>
-        )}
+        <span className="min-w-0 flex-1 truncate font-medium" title={project.name}>
+          {project.name}
+        </span>
         {projectInbox.length > 0 && (
           <span
             data-testid="sidebar-project-inbox-badge"
@@ -187,7 +174,7 @@ export function ProjectGroup({
           </span>
         )}
         {!open && projectInbox.length === 0 && (attention || running > 0) && (
-          <span className="ml-auto flex items-center gap-1 pr-1">
+          <span className="ml-auto flex shrink-0 items-center gap-1 pr-1">
             {attention && <span className="size-1.5 rounded-full bg-status-waiting" />}
             {running > 0 && (
               <span className="text-3xs text-muted-foreground tabular-nums">{running}</span>
@@ -195,13 +182,10 @@ export function ProjectGroup({
           </span>
         )}
       </button>
-      {afKit && (afKit.version === null || afKit.differs_from_machine) && (
-        <AfKitInstallButton projectId={project.id} testId="sidebar-af-kit-install" />
-      )}
       {/* Actions never start a drag; the row around them does. */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="flex items-center opacity-0 transition-opacity group-hover/head:opacity-100 focus-within:opacity-100 has-[[data-state=open]]:opacity-100 touch:opacity-100"
+        className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 touch:pointer-events-auto touch:opacity-100"
       >
         <Link
           to="/projects/$projectId"
@@ -242,6 +226,27 @@ export function ProjectGroup({
         </RowMenu>
       ) : (
         head
+      )}
+      {afKit && (
+        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 pr-2 pb-1 pl-7">
+          <span
+            data-testid="sidebar-af-kit-version"
+            className="shrink-0 font-mono text-3xs whitespace-nowrap text-muted-foreground"
+          >
+            {afKit.version === null ? "kit 없음" : `v${afKit.version}`}
+          </span>
+          {afKit.differs_from_machine && (
+            <span
+              data-testid="sidebar-af-kit-differs"
+              className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-3xs leading-tight font-medium whitespace-nowrap text-amber-500"
+            >
+              기계와 다름
+            </span>
+          )}
+          {(afKit.version === null || afKit.differs_from_machine) && (
+            <AfKitInstallButton projectId={project.id} testId="sidebar-af-kit-install" />
+          )}
+        </div>
       )}
       {!afProject && (
         <ArchiveProjectDialog

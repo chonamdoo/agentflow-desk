@@ -25,9 +25,9 @@ export function AfKitInstallButton({ projectId, testId }: { projectId: string; t
       onPointerDown={(event) => event.stopPropagation()}
       onClick={() => install.mutate()}
       data-testid={testId}
-      className="h-6 shrink-0 px-1.5 text-2xs"
+      className="h-6 shrink-0 px-1.5 text-2xs whitespace-nowrap"
     >
-      <ArrowUpCircle className="size-3" />
+      <ArrowUpCircle className="size-3 shrink-0" />
       kit 올리기
     </Button>
   );
