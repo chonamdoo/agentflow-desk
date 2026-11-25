@@ -1349,6 +1349,7 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       const delegationMgr = new AfDelegationManager({
         controlBridge,
         tamperGate,
+        verifyOwnerApproval: async (req) => req.approvalId === "appr-o7-owner",
       });
       const delegationOut = await delegationMgr.delegate({
         botId: bot.botId,
@@ -1360,6 +1361,7 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
         acceptance: "No side effect on .agent-flow",
         taint: 0,
         autonomyLevel: 2,
+        ownerApprovalId: "appr-o7-owner",
       });
       expect(delegationOut.outcome).toBe("submitted");
 
