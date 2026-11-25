@@ -112,6 +112,8 @@ export interface BotWorkspaceProps {
   liveComputerConnected?: boolean;
   onToggleBotState?: (botId: string, nextState: "active" | "paused") => void;
   onDeleteBot?: (botId: string) => void;
+  readonly focusBotTrigger?: number;
+  readonly onStartCodingSession?: (projectId: string) => void;
 }
 
 const INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
@@ -196,6 +198,8 @@ export function BotWorkspace({
   liveComputerConnected,
   onToggleBotState,
   onDeleteBot,
+  focusBotTrigger,
+  onStartCodingSession,
 }: BotWorkspaceProps) {
   const orderedBots = useMemo(() => {
     return [...bots].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
@@ -211,6 +215,19 @@ export function BotWorkspace({
   const [expandedEphemeralBotId, setExpandedEphemeralBotId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(afProjects[0]?.id ?? "");
+
+  useEffect(() => {
+    if (focusBotTrigger && focusBotTrigger > 0) {
+      setSelectedView("bot");
+      setInspectorOpen(true);
+    }
+  }, [focusBotTrigger]);
+
+  const effectiveProjectId =
+    selectedProjectId && afProjects.some((p) => p.id === selectedProjectId)
+      ? selectedProjectId
+      : (afProjects[0]?.id ?? "");
 
   const effectiveBotId = controlledBotId ?? internalSelectedBotId;
 
@@ -285,7 +302,7 @@ export function BotWorkspace({
   return (
     <div
       data-testid="bot-workspace"
-      className="grid grid-cols-1 overflow-hidden rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/26%)] lg:grid-cols-12"
+      className="grid shrink-0 grid-cols-1 overflow-hidden rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/26%)] lg:grid-cols-12"
     >
       <aside
         aria-label="Bot workspace sidebar"
@@ -555,6 +572,115 @@ export function BotWorkspace({
                 L{activeBot.autonomyLevel} · {activeBot.status}
               </ToneBadge>
             </div>
+            {activeBot.autonomyLevel === 0 ||
+            activeBot.status === "paused" ||
+            activeBot.routines.some((r) => r.precheckStatus === "paused") ? (
+              <div
+                data-testid="bot-setup-guidance"
+                style={toneSurfaceStyle("needs")}
+                className="flex flex-col gap-2.5 rounded-[12px] p-3.5 text-xs"
+              >
+                <div className="flex items-start gap-2">
+                  <span style={{ color: TONE_VARS.needs }} className="mt-0.5 shrink-0">
+                    <StatusGlyph kind="needs" className="size-4" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="font-semibold text-foreground">
+                      {activeBot.autonomyLevel === 0
+                        ? "L0 안전 설치 상태로 시작되었습니다"
+                        : activeBot.status === "paused"
+                          ? "봇이 일시 중지 상태입니다"
+                          : "일시 중지된 루틴이 있습니다"}
+                    </p>
+                    <p className="mt-0.5 text-foreground/80">
+                      자율 등급을 조정하거나 루틴·봇 상태를 활성화해 작업을 진행할 수 있습니다.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    data-testid="bot-guidance-permissions-btn"
+                    onClick={() => {
+                      setInspectorOpen(true);
+                      setInspectorTab("permissions");
+                    }}
+                    className={AF_BTN_SECONDARY}
+                  >
+                    자율 등급 설정
+                  </button>
+                  {activeBot.routines.length > 0 ? (
+                    <button
+                      type="button"
+                      data-testid="bot-guidance-routines-btn"
+                      onClick={() => {
+                        setInspectorOpen(true);
+                        setInspectorTab("routines");
+                      }}
+                      className={AF_BTN_SECONDARY}
+                    >
+                      루틴 확인
+                    </button>
+                  ) : null}
+                  {onToggleBotState ? (
+                    <button
+                      type="button"
+                      data-testid="bot-guidance-toggle-state-btn"
+                      onClick={() =>
+                        onToggleBotState(
+                          activeBot.botId,
+                          activeBot.status === "paused" ? "active" : "paused",
+                        )
+                      }
+                      className={AF_BTN_SECONDARY}
+                    >
+                      {activeBot.status === "paused" ? "Resume Bot" : "Pause Bot"}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+            {afProjects.length > 0 ? (
+              <div
+                data-testid="bot-start-coding-panel"
+                className="flex flex-col gap-2.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+              >
+                <div>
+                  <p className="text-xs font-semibold text-foreground">af 코딩 작업 위임 / 시작</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    선택한 프로젝트의 새 세션으로 이동해 실제 af 실행을 시작합니다.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="코딩 작업 대상 프로젝트"
+                    data-testid="bot-start-coding-project-select"
+                    value={effectiveProjectId}
+                    onChange={(event) => setSelectedProjectId(event.target.value)}
+                    className={`${AF_INPUT_CLASS} min-w-0 flex-1`}
+                  >
+                    {afProjects.map((project) => (
+                      <option key={project.id} value={project.id}>
+                        {project.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="bot-start-coding-btn"
+                    disabled={!effectiveProjectId}
+                    onClick={() => {
+                      if (effectiveProjectId) {
+                        onStartCodingSession?.(effectiveProjectId);
+                      }
+                    }}
+                    className={AF_BTN_ACTION}
+                  >
+                    af 코딩 세션 시작
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {activeBotCards.length === 0 ? (
               <div
                 className={`${AF_SURFACE_WELL} px-4 py-6 text-center text-xs text-muted-foreground`}
