@@ -12,6 +12,7 @@ import {
   type WorkspaceRequest,
 } from "@codeden/contracts";
 import { readScopeStatus } from "@codeden/providers";
+import { supportsHostRoleAfScope } from "../../af/pm-af";
 import { AfToolsError, isLoginShellPathApplied, readToolsLock } from "../../af/tools";
 import type { SandboxService } from "../../execution/sandboxes";
 import { codedenSystemPrompt, MCP_SERVER_NAME } from "../../mcp/prompt";
@@ -360,16 +361,14 @@ export class SessionLauncher {
   }
 
   private async open(runner: RunnerPort, session: Session, input: UserInput | undefined) {
-    assertAfScopeSupportedProvider(session);
     const afStateRoot =
       session.afScope && usesLockedAfProvider(session.provider)
         ? await this.deps.resolveAfStateRoot?.()
         : undefined;
     const refreshedScope = refreshRoleAfScope(session, afStateRoot);
     const effectiveSession =
-      refreshedScope && refreshedScope !== session.afScope
-        ? { ...session, afScope: refreshedScope }
-        : session;
+      refreshedScope !== session.afScope ? { ...session, afScope: refreshedScope } : session;
+    assertAfScopeSupportedProvider(effectiveSession);
     const proxyUrl = await this.resolveMcpProxyUrl(runner, effectiveSession);
     const token = proxyUrl
       ? this.deps.tokens.mint({
@@ -433,8 +432,8 @@ export class SessionLauncher {
     afStateRoot?: string,
     resolvedProxyUrl?: string | null,
   ): SessionOptions {
-    assertAfScopeSupportedProvider(session);
     const afScope = refreshRoleAfScope(session, afStateRoot);
+    assertAfScopeSupportedProvider({ provider: session.provider, afScope });
     const project = this.projectOf(session);
     const proxyUrl = resolvedProxyUrl ?? runnerForSession(this.deps, session.id).mcpProxyUrl();
     const mcpServers: McpServerConfig[] = [];
@@ -695,12 +694,13 @@ function refreshRoleAfScope(
   afStateRoot: string | undefined,
 ): Session["afScope"] {
   const scope = session.afScope;
-  if (
-    !scope ||
-    !afStateRoot ||
-    !isRoleSession(session.role) ||
-    !usesLockedAfProvider(session.provider)
-  ) {
+  if (!scope || !afStateRoot || !isRoleSession(session.role)) {
+    return scope;
+  }
+  if (!supportsHostRoleAfScope(afStateRoot)) {
+    return undefined;
+  }
+  if (!usesLockedAfProvider(session.provider)) {
     return scope;
   }
   try {

@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AfScope, Project, Session } from "@codeden/contracts";
 import { conflict } from "../services/errors";
 import { canonicalPath } from "./legacy-guard";
 import type { ProjectionDb, ProjectionProjectRecord } from "./projection-db";
-import { AF_PM_ROUTES, type AfInvokerLike, type AfResult, invokeAf } from "./routes-table";
-import { AfToolsError, diagnoseAfExit, isLoginShellPathApplied, readToolsLock } from "./tools";
+import { AF_PM_ROUTES, type AfInvokerLike, invokeAf } from "./routes-table";
+import { AfToolsError, isLoginShellPathApplied, readToolsLock } from "./tools";
 import type { PmStartPermission } from "./wake-provenance";
 
 export { renderAfStatusBoardSummary } from "./pm-summary";
@@ -114,42 +114,23 @@ export function isSessionCardCancelled(
   return false;
 }
 
-async function ensureRoleScopeInitialized(
-  stateRoot: string,
-  afInvoker: AfInvokerLike,
-): Promise<void> {
-  if (existsSync(join(stateRoot, "scope.json"))) return;
-  let result: AfResult;
+export function supportsHostRoleAfScope(
+  stateRoot: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!stateRoot || platform === "linux") return true;
+  let raw: string;
   try {
-    result = await invokeAf(afInvoker, {
-      argv: ["scope", "init"],
-      cwd: stateRoot,
-      kind: "write",
-      human: false,
-    });
-  } catch (error) {
-    if (
-      error instanceof AfToolsError &&
-      (error.code === "tools_lock_missing" || error.code === "af_not_executable")
-    ) {
-      return;
-    }
-    throw error;
+    raw = readFileSync(join(stateRoot, "scope.json"), "utf8");
+  } catch {
+    return true;
   }
-  if (!result.timedOut && result.code === 0) return;
-  const diagnostic = diagnoseAfExit(result);
-  if (diagnostic) {
-    throw new AfToolsError(diagnostic.code, diagnostic.message, diagnostic.hint);
+  try {
+    const parsed = JSON.parse(raw) as { grade?: unknown } | null;
+    return !(parsed && (parsed.grade === "D" || parsed.grade === "C"));
+  } catch {
+    return true;
   }
-  const detail = (result.stderr || result.stdout).trim();
-  throw new AfToolsError(
-    "no_scope",
-    detail ||
-      (result.timedOut
-        ? "af scope init timed out"
-        : `af scope init failed with exit code ${result.code}`),
-    "Run `af scope init` or `af doctor` to verify execution scope support.",
-  );
 }
 
 export async function resolveAfRoleScope(opts: {
@@ -158,7 +139,7 @@ export async function resolveAfRoleScope(opts: {
   projects: { get: (id: string) => Project };
   projectionDb?: ProjectionDb | null;
   resolveAfStateRoot?: () => Promise<string>;
-  afInvoker?: AfInvokerLike;
+  platform?: NodeJS.Platform;
 }): Promise<AfScope | undefined> {
   if (!opts.resolveAfStateRoot) {
     return undefined;
@@ -178,6 +159,9 @@ export async function resolveAfRoleScope(opts: {
   try {
     stateRoot = await opts.resolveAfStateRoot();
   } catch {
+    return undefined;
+  }
+  if (!supportsHostRoleAfScope(stateRoot, opts.platform)) {
     return undefined;
   }
   if (
@@ -201,9 +185,6 @@ export async function resolveAfRoleScope(opts: {
       throw error;
     }
     afPath = undefined;
-  }
-  if (opts.afInvoker) {
-    await ensureRoleScopeInitialized(stateRoot, opts.afInvoker);
   }
   const statusFile = join(
     stateRoot,
