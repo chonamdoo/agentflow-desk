@@ -216,6 +216,7 @@ describe("agy provider (external_only_policy)", () => {
         skills: false,
         liveAutonomy: false,
         readOnly: false,
+        oneShot: false,
       });
 
       let changes = 0;

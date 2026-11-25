@@ -157,6 +157,7 @@ describe("GenericAcpAdapter", () => {
       skills: false,
       liveAutonomy: false,
       readOnly: false,
+      oneShot: true,
     });
 
     process.env.FAKE_ACP_CAP_LOAD = "1";
@@ -185,6 +186,7 @@ describe("GenericAcpAdapter", () => {
       skills: false,
       liveAutonomy: false,
       readOnly: false,
+      oneShot: true,
     });
   });
 
