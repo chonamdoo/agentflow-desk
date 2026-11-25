@@ -92,21 +92,22 @@ export function ProjectSourcePicker({
           <button
             key={id}
             type="button"
+            aria-pressed={source === id}
             onClick={() => setSource(id)}
             className={cn(
-              "rounded-xl border p-3 text-left transition-colors",
+              "rounded-[var(--r-lg,12px)] border p-3.5 text-left transition-colors",
               source === id
-                ? "border-primary/50 bg-primary/[0.06]"
-                : "border-border hover:bg-accent/40",
+                ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
+                : "border-border bg-[var(--s1,var(--card))] hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--accent))]",
             )}
           >
             <Icon
               className={cn(
                 "mb-2 size-4",
-                source === id ? "text-primary" : "text-muted-foreground",
+                source === id ? "text-[var(--ember,var(--primary))]" : "text-muted-foreground",
               )}
             />
-            <div className="text-[13px] font-medium">{title}</div>
+            <div className="text-[13.5px] font-semibold">{title}</div>
             <div className="mt-0.5 text-2xs leading-snug text-muted-foreground">{desc}</div>
           </button>
         ))}

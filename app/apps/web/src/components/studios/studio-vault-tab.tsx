@@ -122,12 +122,12 @@ export function StudioVaultTab({
 
   return (
     <section data-testid="studio-vault-tab" className="flex flex-col gap-4">
-      <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+      <div className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <FileArchive className="size-4 text-muted-foreground" />
             <h2 className="text-sm font-semibold">창고 — 전체 산출물 & 미디어 보관함</h2>
-            <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+            <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-xs text-muted-foreground tabular-nums shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
               {filtered.length}개
             </span>
           </div>
@@ -142,7 +142,7 @@ export function StudioVaultTab({
                 setPendingSignOff(null);
               }}
               placeholder="파일명·스튜디오·사유로 찾기"
-              className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-3 text-xs outline-none focus-visible:border-ring"
+              className="h-8 w-full rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,var(--background))] pl-8 pr-3 text-xs outline-none focus-visible:border-ring"
             />
           </label>
         </div>
@@ -159,8 +159,8 @@ export function StudioVaultTab({
               className={cn(
                 "rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
                 categoryFilter === item.id
-                  ? "border-primary bg-primary text-primary-foreground"
-                  : "border-border bg-background text-muted-foreground hover:text-foreground",
+                  ? "border-transparent bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                  : "border-border bg-[var(--s1,var(--card))] text-muted-foreground hover:text-foreground",
               )}
             >
               {item.label}
@@ -180,8 +180,8 @@ export function StudioVaultTab({
               className={cn(
                 "rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
                 verificationFilter === item.id
-                  ? "border-foreground bg-foreground text-background"
-                  : "border-border bg-muted/40 text-muted-foreground hover:text-foreground",
+                  ? "border-transparent bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                  : "border-border bg-[var(--s2,var(--muted))] text-muted-foreground hover:text-foreground",
               )}
             >
               {item.label}
@@ -193,7 +193,7 @@ export function StudioVaultTab({
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
         <div className="flex flex-col gap-2">
           {filtered.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
+            <div className="rounded-[var(--r-xl,16px)] border border-dashed border-border bg-card/50 p-8 text-center text-xs text-muted-foreground">
               조건에 맞는 산출물이 없습니다.
             </div>
           ) : (
@@ -209,10 +209,10 @@ export function StudioVaultTab({
                     setSignOffError(null);
                   }}
                   className={cn(
-                    "flex items-center justify-between gap-3 rounded-xl border bg-card px-3.5 py-3 text-left transition-colors",
+                    "flex items-center justify-between gap-3 rounded-[var(--r-lg,12px)] border bg-card px-3.5 py-3 text-left shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))] transition-colors",
                     active
-                      ? "border-primary ring-2 ring-primary/20"
-                      : "border-border hover:bg-muted/40",
+                      ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))]"
+                      : "border-border hover:bg-[var(--s2,var(--accent))]",
                   )}
                 >
                   <div className="min-w-0">
@@ -224,12 +224,12 @@ export function StudioVaultTab({
                   </div>
                   <span
                     className={cn(
-                      "shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium",
+                      "shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
                       entry.deliverable.verified
-                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        ? "bg-status-done/12 text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]"
                         : entry.deliverable.verificationStatus === "recheck_requested"
-                          ? "bg-red-500/15 text-red-700 dark:text-red-300"
-                          : "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+                          ? "bg-status-failed/12 text-status-failed shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-failed)_28%,transparent)]"
+                          : "bg-status-waiting/12 text-status-waiting shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-waiting)_28%,transparent)]",
                     )}
                   >
                     {entry.deliverable.verified
@@ -246,7 +246,7 @@ export function StudioVaultTab({
 
         <aside
           data-testid="vault-metadata-inspector"
-          className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 text-xs"
+          className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 text-xs shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
         >
           {selectedEntry ? (
             <>
@@ -258,7 +258,7 @@ export function StudioVaultTab({
                   </h3>
                 </div>
                 {!selectedEntry.deliverable.verified && (
-                  <ShieldAlert className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <ShieldAlert className="size-4 shrink-0 text-status-waiting" />
                 )}
               </div>
               <dl className="grid grid-cols-[90px_minmax(0,1fr)] gap-y-2">
@@ -267,7 +267,7 @@ export function StudioVaultTab({
                 <dt className="text-muted-foreground">MIME</dt>
                 <dd className="font-mono">{selectedEntry.deliverable.mimeType}</dd>
                 <dt className="text-muted-foreground">크기</dt>
-                <dd>{formatBytes(selectedEntry.deliverable.sizeBytes)}</dd>
+                <dd className="tabular-nums">{formatBytes(selectedEntry.deliverable.sizeBytes)}</dd>
                 <dt className="text-muted-foreground">SHA-256</dt>
                 <dd className="break-all font-mono text-[11px]">
                   {selectedEntry.deliverable.sha256}
@@ -283,7 +283,7 @@ export function StudioVaultTab({
                 {selectedEntry.deliverable.unverifiedReason && (
                   <>
                     <dt className="text-muted-foreground">확인 사유</dt>
-                    <dd className="text-amber-800 dark:text-amber-300">
+                    <dd className="text-status-waiting">
                       {selectedEntry.deliverable.unverifiedReason}
                     </dd>
                   </>
@@ -322,7 +322,7 @@ export function StudioVaultTab({
                   {pendingSignOff && !readOnly && (
                     <div
                       data-testid="vault-signoff-confirm-panel"
-                      className="flex flex-col gap-2 rounded-md border border-border bg-muted/30 p-2.5"
+                      className="flex flex-col gap-2 rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] p-2.5 shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
                     >
                       <div className="flex items-center justify-between gap-2 text-[11px]">
                         <span className="font-semibold">
@@ -339,7 +339,7 @@ export function StudioVaultTab({
                         onChange={(e) => setReviewerName(e.target.value)}
                         disabled={submitting}
                         placeholder="검수자 이름 (필수)"
-                        className="h-7 rounded-md border border-border bg-background px-2 text-xs"
+                        className="h-7 rounded-[var(--r-md,9px)] border border-border bg-background px-2 text-xs"
                       />
                       <input
                         type="text"
@@ -348,10 +348,10 @@ export function StudioVaultTab({
                         onChange={(e) => setNoteText(e.target.value)}
                         disabled={submitting}
                         placeholder="검수 메모 (선택)"
-                        className="h-7 rounded-md border border-border bg-background px-2 text-xs"
+                        className="h-7 rounded-[var(--r-md,9px)] border border-border bg-background px-2 text-xs"
                       />
                       {signOffError && (
-                        <p role="alert" className="text-[11px] text-red-600 dark:text-red-400">
+                        <p role="alert" className="text-[11px] text-status-failed">
                           {signOffError}
                         </p>
                       )}

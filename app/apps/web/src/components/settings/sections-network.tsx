@@ -78,21 +78,24 @@ function AddressCard({ address, live }: { address: NetworkAddress; live: boolean
   const scannable = address.kind !== "local";
   return (
     <div
-      className={cn("flex items-center gap-4 px-4 py-3.5", !live && "opacity-60")}
+      className={cn(
+        "flex flex-col gap-2.5 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]",
+        !live && "opacity-60",
+      )}
       data-testid="network-address"
     >
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[13.5px] font-medium">{address.label}</span>
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[13.5px] font-semibold">{address.label}</span>
           {address.kind !== "local" && (
-            <span className="rounded border border-border px-1.5 py-px text-3xs text-muted-foreground">
+            <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-px text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
               {KIND_LABEL[address.kind]}
             </span>
           )}
         </div>
         <button
           type="button"
-          className="mt-1 flex max-w-full items-center gap-1.5 font-mono text-[12.5px] text-muted-foreground hover:text-foreground pointer-coarse:min-h-10"
+          className="mt-1.5 flex max-w-full items-center gap-1.5 font-mono text-[12px] text-muted-foreground hover:text-foreground pointer-coarse:min-h-10"
           onClick={() => void copyWithFeedback(address.url, "Address copied")}
           title="Copy address"
         >
@@ -100,15 +103,17 @@ function AddressCard({ address, live }: { address: NetworkAddress; live: boolean
           <Copy className="size-3 shrink-0" />
         </button>
         {address.kind === "local" && (
-          <p className="mt-1 text-2xs text-muted-foreground">Only works on this computer.</p>
+          <p className="mt-1.5 text-2xs text-muted-foreground">Only works on this computer.</p>
         )}
       </div>
       {scannable && (
-        <QrCode
-          value={address.url}
-          label={`QR code for ${address.url}`}
-          className="size-28 shrink-0 p-1 sm:size-32"
-        />
+        <div className="mt-auto flex justify-center rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] p-2 shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+          <QrCode
+            value={address.url}
+            label={`QR code for ${address.url}`}
+            className="size-28 shrink-0 p-1 sm:size-32"
+          />
+        </div>
       )}
     </div>
   );
@@ -129,9 +134,16 @@ function DeviceRow({
     <div className="flex items-center gap-3 px-4 py-3" data-testid="network-device">
       <Icon className="size-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1">
-        <div className="truncate text-[13.5px] font-medium" title={device.label}>
-          {deviceName(device.label)}
-          {device.current && <span className="ml-2 text-2xs text-primary">This device</span>}
+        <div
+          className="flex items-center gap-2 truncate text-[13.5px] font-medium"
+          title={device.label}
+        >
+          <span className="truncate">{deviceName(device.label)}</span>
+          {device.current && (
+            <span className="shrink-0 rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2 py-px text-3xs font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]">
+              This device
+            </span>
+          )}
         </div>
         <div className="truncate text-2xs text-muted-foreground">
           {device.address ?? "Unknown address"} · seen {ago(device.lastSeenAt)} · signed in{" "}
@@ -248,7 +260,16 @@ function TailscaleMobileSection({
         >
           <div className="flex items-center gap-2.5">
             <span
-              className="rounded border border-border px-2 py-0.5 text-2xs font-medium text-muted-foreground"
+              className={cn(
+                "inline-flex items-center rounded-full px-2.5 py-0.5 text-2xs font-medium",
+                tsStatus.state === "serve_ready" || tsStatus.state === "paired_active"
+                  ? "bg-status-done/12 text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]"
+                  : tsStatus.state === "pairing_open"
+                    ? "bg-status-running/12 text-status-running shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-running)_28%,transparent)]"
+                    : tsStatus.state === "degraded"
+                      ? "bg-status-failed/12 text-status-failed shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-failed)_28%,transparent)]"
+                      : "bg-[var(--s2,var(--muted))] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]",
+              )}
               data-testid="tailscale-state"
             >
               {TAILSCALE_STATE_LABEL[tsStatus.state]}
@@ -307,7 +328,7 @@ function TailscaleMobileSection({
 
               {pairing && (
                 <div
-                  className="flex flex-col gap-4 rounded-lg border border-primary/30 bg-primary/[0.04] p-4 sm:flex-row sm:items-center"
+                  className="flex flex-col gap-4 rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_35%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))] p-4 shadow-[var(--lift-2,inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_6px_18px_-6px_oklch(0_0_0/36%))] sm:flex-row sm:items-center"
                   data-testid="tailscale-pairing-card"
                 >
                   <QrCode
@@ -317,8 +338,8 @@ function TailscaleMobileSection({
                   />
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13px] font-medium">Scan with AgentFlow Mobile</span>
-                      <span className="rounded border border-border px-1.5 py-px text-3xs text-muted-foreground">
+                      <span className="text-[13px] font-semibold">Scan with AgentFlow Mobile</span>
+                      <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-px text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
                         {TAILSCALE_SCOPE_LABEL[pairing.scope]}
                       </span>
                     </div>
@@ -326,7 +347,7 @@ function TailscaleMobileSection({
                       Host: <span className="font-mono">{pairing.host}</span>
                     </p>
                     <code
-                      className="block truncate rounded bg-muted/60 px-2 py-1 font-mono text-2xs select-all"
+                      className="block truncate rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] px-2.5 py-1.5 font-mono text-2xs shadow-[inset_0_0_0_1px_var(--line,var(--border))] select-all"
                       data-testid="tailscale-pair-uri"
                     >
                       {pairing.qrUri}
@@ -501,9 +522,11 @@ export function NetworkSettings() {
             : "Where AgentFlow will answer once network access is on."
         }
       >
-        {addresses.map((a) => (
-          <AddressCard key={a.url} address={a} live={status.enabled || a.kind === "local"} />
-        ))}
+        <div className="grid gap-3 p-4 sm:grid-cols-3">
+          {addresses.map((a) => (
+            <AddressCard key={a.url} address={a} live={status.enabled || a.kind === "local"} />
+          ))}
+        </div>
         {status.candidates.length === 1 && (
           <p className="flex items-center gap-2 px-4 py-3 text-2xs text-muted-foreground">
             <Wifi className="size-3.5" /> This computer isn't on a network right now.

@@ -312,7 +312,11 @@ export function StudioHub({
   return (
     <div data-testid="studio-hub" className="flex flex-col gap-5">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
-        <div role="tablist" aria-label="스튜디오 상위 탐색" className="flex items-center gap-1.5">
+        <div
+          role="tablist"
+          aria-label="스튜디오 상위 탐색"
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[3px] shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
+        >
           {TOP_NAV_TABS.map((tab, index) => {
             const selected = activeTab === tab.id;
             return (
@@ -330,10 +334,10 @@ export function StudioHub({
                 onKeyDown={(e) => handleTabKeyDown(e, index)}
                 onClick={() => setActiveTab(tab.id)}
                 className={cn(
-                  "rounded-lg px-3 py-1.5 text-sm font-medium transition-colors",
+                  "rounded-full px-3.5 py-1 text-xs font-medium transition-colors",
                   selected
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                    ? "bg-[var(--s2,var(--card))] text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]"
+                    : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 {tab.label}
@@ -374,17 +378,17 @@ export function StudioHub({
                     className={cn(
                       "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
                       active
-                        ? "border-primary bg-primary text-primary-foreground"
-                        : "border-border bg-card text-foreground hover:bg-muted/60",
+                        ? "border-transparent bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                        : "border-border bg-[var(--s1,var(--card))] text-foreground hover:bg-[var(--s2,var(--accent))]",
                     )}
                   >
                     <span>{pill.label}</span>
                     <span
                       className={cn(
-                        "rounded-full px-1.5 py-0.2 text-[11px]",
+                        "rounded-full px-1.5 py-0.2 font-mono text-[11px] tabular-nums",
                         active
-                          ? "bg-primary-foreground/20 text-primary-foreground"
-                          : "bg-muted text-muted-foreground",
+                          ? "bg-[var(--action-ink,var(--background))]/18 text-[var(--action-ink,var(--background))]"
+                          : "bg-[var(--s2,var(--muted))] text-muted-foreground",
                       )}
                     >
                       {pill.count}
@@ -402,13 +406,13 @@ export function StudioHub({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="카테고리·채널·설명으로 찾기"
-                className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-3 text-xs outline-none focus-visible:border-ring"
+                className="h-8 w-full rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,var(--background))] pl-8 pr-3 text-xs outline-none focus-visible:border-ring"
               />
             </label>
           </div>
 
           {filteredStudios.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">
+            <div className="rounded-[var(--r-xl,16px)] border border-dashed border-border bg-card/50 p-10 text-center text-sm text-muted-foreground">
               검색 조건에 맞는 스튜디오가 없습니다.
             </div>
           ) : (
@@ -423,7 +427,7 @@ export function StudioHub({
                   <article
                     key={studio.id}
                     data-testid={`studio-card-${studio.id}`}
-                    className="group flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs transition-shadow hover:shadow-md"
+                    className="group flex flex-col overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))] transition-shadow hover:shadow-[var(--lift-2,inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_6px_18px_-6px_oklch(0_0_0/36%))]"
                   >
                     <button
                       type="button"
@@ -454,7 +458,7 @@ export function StudioHub({
                         {studio.activeCount > 0 && (
                           <span
                             data-testid={`studio-active-badge-${studio.id}`}
-                            className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-semibold text-white shadow-xs"
+                            className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-full bg-status-done px-2.5 py-0.5 text-[11px] font-semibold text-white shadow-xs"
                           >
                             진행 중 {studio.activeCount}
                           </span>
@@ -498,10 +502,10 @@ export function StudioHub({
           data-testid="studio-recipes-tab"
           className="flex flex-col gap-4"
         >
-          <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+          <div className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Bot className="size-4 text-primary" />
+                <Bot className="size-4 text-[var(--ember,var(--primary))]" />
                 <h2 className="text-sm font-semibold">
                   봇 레시피 카탈로그 ({filteredRecipes.length})
                 </h2>
@@ -514,7 +518,7 @@ export function StudioHub({
                   value={recipeSearch}
                   onChange={(e) => setRecipeSearch(e.target.value)}
                   placeholder="레시피·플랫폼·로캘로 찾기"
-                  className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-3 text-xs outline-none focus-visible:border-ring"
+                  className="h-8 w-full rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,var(--background))] pl-8 pr-3 text-xs outline-none focus-visible:border-ring"
                 />
               </label>
             </div>
@@ -524,7 +528,7 @@ export function StudioHub({
                 aria-label="레시피 카테고리"
                 value={recipeCategory}
                 onChange={(e) => setRecipeCategory(e.target.value as StudioCategory | "all")}
-                className="h-7 rounded-md border border-border bg-background px-2 text-xs"
+                className="h-7 rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,var(--background))] px-2 text-xs"
               >
                 <option value="all">전체 카테고리</option>
                 {(Object.keys(CATEGORY_LABELS) as StudioCategory[]).map((cat) => (
@@ -538,7 +542,7 @@ export function StudioHub({
                 aria-label="레시피 플랫폼"
                 value={recipePlatform}
                 onChange={(e) => setRecipePlatform(e.target.value)}
-                className="h-7 rounded-md border border-border bg-background px-2 text-xs"
+                className="h-7 rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,var(--background))] px-2 text-xs"
               >
                 <option value="all">전체 플랫폼</option>
                 {recipePlatforms.map((platform) => (
@@ -552,7 +556,7 @@ export function StudioHub({
                 aria-label="레시피 로캘"
                 value={recipeLocale}
                 onChange={(e) => setRecipeLocale(e.target.value)}
-                className="h-7 rounded-md border border-border bg-background px-2 text-xs"
+                className="h-7 rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,var(--background))] px-2 text-xs"
               >
                 <option value="all">전체 언어</option>
                 {recipeLocales.map((locale) => (
@@ -565,7 +569,7 @@ export function StudioHub({
           </div>
 
           {filteredRecipes.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border p-10 text-center text-xs text-muted-foreground">
+            <div className="rounded-[var(--r-xl,16px)] border border-dashed border-border bg-card/50 p-10 text-center text-xs text-muted-foreground">
               조건에 맞는 봇 레시피가 없습니다.
             </div>
           ) : (
@@ -574,16 +578,16 @@ export function StudioHub({
                 <article
                   key={recipe.id}
                   data-testid={`recipe-card-${recipe.id}`}
-                  className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 shadow-xs"
+                  className="flex flex-col gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                      <span className="inline-flex items-center rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-[11px] font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
                         {CATEGORY_LABELS[recipe.category]}
                       </span>
                       <h3 className="mt-1 text-sm font-semibold">{recipe.name}</h3>
                     </div>
-                    <span className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-[11px] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
                       <Globe className="size-3" />
                       {recipe.locales.join(" · ")}
                     </span>
@@ -595,7 +599,7 @@ export function StudioHub({
                     {recipe.targetPlatforms.map((platform) => (
                       <span
                         key={platform}
-                        className="rounded-md bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary"
+                        className="rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]"
                       >
                         {PLATFORM_LABELS[platform] ?? platform}
                       </span>
@@ -681,8 +685,8 @@ export function StudioHub({
                     className={cn(
                       "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
                       active
-                        ? "border-primary bg-primary text-primary-foreground"
-                        : "border-border bg-card text-foreground hover:bg-muted/60",
+                        ? "border-transparent bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                        : "border-border bg-[var(--s1,var(--card))] text-foreground hover:bg-[var(--s2,var(--accent))]",
                     )}
                   >
                     {sessionItem.title}
@@ -737,23 +741,35 @@ export function StudioHub({
           data-testid="studio-hq-tab"
           className="grid gap-3 sm:grid-cols-4"
         >
-          <div className="rounded-xl border border-border bg-card p-4">
-            <p className="text-xs text-muted-foreground">운영 스튜디오</p>
-            <p className="mt-1 text-2xl font-semibold">{counts.all}</p>
+          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+            <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
+              운영 스튜디오
+            </p>
+            <p className="mt-1.5 text-[25px] leading-tight font-[680] tracking-[-0.02em] tabular-nums">
+              {counts.all}
+            </p>
           </div>
-          <div className="rounded-xl border border-border bg-card p-4">
-            <p className="text-xs text-muted-foreground">진행 중 스튜디오</p>
-            <p className="mt-1 text-2xl font-semibold text-emerald-600 dark:text-emerald-400">
+          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+            <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
+              진행 중 스튜디오
+            </p>
+            <p className="mt-1.5 text-[25px] leading-tight font-[680] tracking-[-0.02em] text-status-done tabular-nums">
               {counts.active}
             </p>
           </div>
-          <div className="rounded-xl border border-border bg-card p-4">
-            <p className="text-xs text-muted-foreground">봇 레시피</p>
-            <p className="mt-1 text-2xl font-semibold">{recipes.length}</p>
+          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+            <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
+              봇 레시피
+            </p>
+            <p className="mt-1.5 text-[25px] leading-tight font-[680] tracking-[-0.02em] tabular-nums">
+              {recipes.length}
+            </p>
           </div>
-          <div className="rounded-xl border border-border bg-card p-4">
-            <p className="text-xs text-muted-foreground">확인 대기 산출물</p>
-            <p className="mt-1 text-2xl font-semibold text-amber-600 dark:text-amber-400">
+          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+            <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
+              확인 대기 산출물
+            </p>
+            <p className="mt-1.5 text-[25px] leading-tight font-[680] tracking-[-0.02em] text-status-waiting tabular-nums">
               {unverifiedTotal}
             </p>
           </div>

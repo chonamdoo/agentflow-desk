@@ -145,7 +145,7 @@ export function GeneralSettings() {
         {afState?.state_root_mismatch && (
           <div
             data-testid="af-state-root-mismatch"
-            className="mb-4 flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-500"
+            className="mx-4 mt-3.5 flex items-center gap-2 rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--status-waiting)_35%,transparent)] bg-[color-mix(in_oklch,var(--status-waiting)_10%,transparent)] p-3 text-xs text-status-waiting"
           >
             <AlertTriangle className="size-4 shrink-0" />
             <span>
@@ -161,7 +161,7 @@ export function GeneralSettings() {
             readOnly
             data-testid="af-state-root"
             value={afState?.state_root ?? afState?.host_state_root ?? "설정되지 않음"}
-            className="w-full rounded-md border border-border bg-muted px-3 py-1.5 font-mono text-xs text-muted-foreground outline-none"
+            className="w-full rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] px-3 py-1.5 font-mono text-xs text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))] outline-none"
           />
         </SettingRow>
       </SettingsSection>
@@ -215,12 +215,12 @@ export function ProviderSettings() {
                 <ProviderMark provider={p.id} className={cn("size-5", disabled && "opacity-40")} />
                 <span
                   className={cn(
-                    "rounded-full px-2 py-0.5 text-2xs",
+                    "inline-flex items-center rounded-full px-2.5 py-0.5 text-2xs font-medium",
                     disabled
-                      ? "bg-muted text-muted-foreground"
+                      ? "bg-[var(--s2,var(--muted))] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
                       : availability.ready
-                        ? "bg-status-done/12 text-status-done"
-                        : "bg-status-waiting/12 text-status-waiting",
+                        ? "bg-status-done/12 text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]"
+                        : "bg-status-waiting/12 text-status-waiting shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-waiting)_28%,transparent)]",
                   )}
                 >
                   {disabled ? "Disabled" : availability.ready ? "Ready" : availability.reason}
@@ -298,7 +298,7 @@ export function AutonomySettings() {
       title="Default permissions"
       description="From Read-only to Full, mapped onto each provider's native enforcement. Override per project, per session and per automation."
     >
-      <div className="grid gap-2 p-3">
+      <div className="grid gap-2.5 p-4 sm:grid-cols-2">
         {(Object.keys(AUTONOMY) as (keyof typeof AUTONOMY)[]).map((level) => {
           const a = AUTONOMY[level];
           const active = settings.autonomy.default === level;
@@ -306,24 +306,28 @@ export function AutonomySettings() {
             <button
               key={level}
               type="button"
+              aria-pressed={active}
               onClick={() => update({ autonomy: { default: level } })}
               className={cn(
-                "flex items-start gap-3 rounded-lg border p-3 text-left transition-colors",
-                active ? "border-primary/50 bg-primary/[0.06]" : "border-border hover:bg-accent/40",
+                "flex flex-col items-start gap-1.5 rounded-[var(--r-lg,12px)] border p-3.5 text-left transition-colors",
+                active
+                  ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
+                  : "border-border bg-[var(--s1,var(--card))] hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--accent))]",
               )}
             >
-              <a.icon className={cn("mt-0.5 size-4", a.tone)} />
-              <span>
-                <span className="block text-[13.5px] font-medium">
-                  {a.label}
-                  {level === "auto" && (
-                    <span className="ml-2 text-2xs font-normal text-muted-foreground">
-                      recommended
-                    </span>
-                  )}
-                </span>
-                <span className="block text-2xs text-muted-foreground">{a.description}</span>
+              <span className="flex w-full items-center gap-2 text-[13.5px] font-semibold">
+                <a.icon className={cn("size-4 shrink-0", a.tone)} />
+                <span>{a.label}</span>
+                {level === "auto" && (
+                  <span className="ml-auto rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2 py-px text-3xs font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]">
+                    recommended
+                  </span>
+                )}
               </span>
+              <span className="text-2xs leading-relaxed text-muted-foreground">
+                {a.description}
+              </span>
+              <code className="mt-1 font-mono text-3xs text-muted-foreground/75">{level}</code>
             </button>
           );
         })}

@@ -71,13 +71,16 @@ export function ImageSettings() {
         title="Image generation"
         description="Every agent gets one generate_image tool, routed to the engine you pick here."
       >
-        <div className="grid gap-2 p-4 sm:grid-cols-3" data-testid="image-engines">
+        <div className="grid gap-2.5 p-4 sm:grid-cols-3" data-testid="image-engines">
           {(engines.data?.engines ?? []).map((e) => (
-            <div key={e.id} className="rounded-lg border border-border bg-background/40 p-3">
+            <div
+              key={e.id}
+              className="rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+            >
               <div className="flex items-center gap-2 text-[13px] font-medium">
                 <StatusDot tone={e.available ? "done" : "idle"} /> {e.label}
                 {active?.engine === e.id && (
-                  <span className="ml-auto rounded-full bg-primary/12 px-1.5 text-3xs text-primary">
+                  <span className="ml-auto rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2 py-px text-3xs font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]">
                     active
                   </span>
                 )}

@@ -47,7 +47,11 @@ function BudgetRow({
         <span
           className={cn(
             "ml-auto text-2xs",
-            state === "ok" ? "text-muted-foreground" : "font-medium text-foreground",
+            state === "exceeded"
+              ? "font-semibold text-status-failed"
+              : state === "warning"
+                ? "font-semibold text-status-waiting"
+                : "text-muted-foreground",
           )}
         >
           {STATE_TEXT[state]}
@@ -61,7 +65,7 @@ function BudgetRow({
           <Trash2 />
         </Button>
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+      <div className="h-1.5 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))] shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
         <div
           className={cn("h-full rounded-full", STATE_BAR[state])}
           style={{ width: `${Math.min(100, percent)}%` }}
@@ -121,10 +125,10 @@ export function BudgetsPanel() {
 
   const list = budgets.data?.budgets ?? [];
   return (
-    <div className="rounded-xl border border-border bg-card px-4 py-3">
+    <div className="rounded-[var(--r-xl,16px)] border border-border bg-card px-4 py-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
       <div className="flex items-center gap-2">
         <BellRing className="size-4 text-muted-foreground" />
-        <h3 className="text-sm font-medium">Budgets and alerts</h3>
+        <h3 className="text-[14px] font-semibold tracking-[-0.01em]">Budgets and alerts</h3>
         {!adding && (
           <Button
             variant="outline"

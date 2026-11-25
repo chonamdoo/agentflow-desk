@@ -55,7 +55,7 @@ const fixLabel: Record<NonNullable<SetupCheck["fix"]>["kind"], string> = {
 
 function StateIcon({ state }: { state: RowState }) {
   const base =
-    "flex size-6 shrink-0 items-center justify-center rounded-full transition-all duration-300";
+    "flex size-[26px] shrink-0 items-center justify-center rounded-full transition-all duration-300";
   if (state === "checking")
     return (
       <span className={cn(base, "border border-border")}>
@@ -176,7 +176,7 @@ export function SetupChecklist() {
       <Fragment key={id}>
         {/* On phones the fix actions wrap onto their own line, under the reason. */}
         <div
-          className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 sm:flex-nowrap"
+          className="flex flex-wrap items-center gap-x-3.5 gap-y-2 px-5 py-3.5 sm:flex-nowrap"
           data-check={id}
         >
           <StateIcon state={state} />
@@ -184,7 +184,9 @@ export function SetupChecklist() {
             <div className="flex items-center gap-2 text-[13.5px] font-medium">
               {label}
               {providerIds.has(id) ? (
-                <span className="text-3xs font-normal text-muted-foreground">provider</span>
+                <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-px text-3xs font-normal text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+                  provider
+                </span>
               ) : null}
             </div>
             <div
@@ -233,17 +235,17 @@ export function SetupChecklist() {
   return (
     <>
       <div
-        className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card"
+        className="divide-y divide-border overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
         data-testid="setup-checklist"
       >
         {primaryRows.map(renderRow)}
       </div>
       {optionalRows.length > 0 ? (
         <details
-          className="group mt-3 overflow-hidden rounded-xl border border-border bg-card/60"
+          className="group mt-3 overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
           data-testid="setup-optional-providers"
         >
-          <summary className="flex cursor-pointer list-none select-none items-center justify-between gap-2 px-4 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+          <summary className="flex cursor-pointer list-none select-none items-center justify-between gap-2 px-5 py-3 text-xs font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
             <span className="flex items-center gap-1.5">
               <ChevronRight
                 className="size-3.5 shrink-0 transition-transform group-open:rotate-90"
@@ -252,7 +254,7 @@ export function SetupChecklist() {
               <span>Optional providers (OpenCode, Cursor, Gemini CLI)</span>
             </span>
             <span
-              className="rounded-full bg-muted px-2 py-0.5 text-2xs tabular-nums text-muted-foreground"
+              className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-2xs tabular-nums text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
               data-testid="setup-optional-providers-count"
             >
               {optionalRows.length}
@@ -263,18 +265,12 @@ export function SetupChecklist() {
           </div>
         </details>
       ) : null}
-      <div className="mt-2 flex items-start gap-3">
+      <div className="mt-3 flex items-start gap-3">
         <p className="flex-1 text-2xs text-muted-foreground">
           AgentFlow reuses your existing logins and never stores provider or GitHub credentials. At
           least one agent provider is required; GitHub is recommended.
         </p>
-        <Button
-          size="xs"
-          variant="ghost"
-          className="text-muted-foreground"
-          disabled={rechecking}
-          onClick={() => void recheck()}
-        >
+        <Button size="xs" variant="outline" disabled={rechecking} onClick={() => void recheck()}>
           <RefreshCw className={cn(rechecking && "animate-spin")} /> Re-check
         </Button>
       </div>

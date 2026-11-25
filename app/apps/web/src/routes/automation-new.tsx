@@ -164,7 +164,7 @@ export function NewAutomationPage({
         }
       />
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-        <div className="mx-auto w-full max-w-4xl space-y-3 px-6 py-6">
+        <div className="mx-auto w-full max-w-[920px] space-y-3 px-6 py-6">
           {draft ? (
             <>
               <AutomationForm

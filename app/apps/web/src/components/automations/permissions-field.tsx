@@ -38,8 +38,9 @@ export function PermissionsField({
               disabled={disabled || unavailable}
               onClick={() => onChange(level)}
               className={cn(
-                "flex flex-col items-start gap-1 rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors hover:border-primary/40 disabled:pointer-events-none disabled:opacity-55",
-                selected && "border-primary/60 bg-primary/[0.06] ring-1 ring-primary/30",
+                "flex flex-col items-start gap-1 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] px-3.5 py-3 text-left transition-colors hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--accent))] disabled:pointer-events-none disabled:opacity-55",
+                selected &&
+                  "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]",
               )}
             >
               <span className="flex items-center gap-1.5 text-[13px] font-medium">

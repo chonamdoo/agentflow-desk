@@ -58,15 +58,15 @@ export function ThinkPage() {
     <div className="flex min-h-0 flex-1 flex-col" data-testid="think-studio-page">
       <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-border px-4">
         <MobileNavButton />
-        <Lightbulb className="size-4 text-primary" />
-        <h1 className="text-[14px] font-medium">Think / Ideas</h1>
+        <Lightbulb className="size-4 text-[var(--ember,var(--primary))]" />
+        <h1 className="text-[14px] font-semibold tracking-[-0.01em]">Think / Ideas</h1>
         <span className="text-2xs text-muted-foreground">No repository required</span>
       </header>
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6">
-        <div className="mx-auto flex w-full max-w-[46rem] flex-col gap-5">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-8">
+        <div className="mx-auto flex w-full max-w-[736px] flex-col gap-5">
           <div
-            className="flex flex-wrap items-center gap-2"
+            className="inline-flex w-fit flex-wrap items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[3px] shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
             role="tablist"
             aria-label="Session mode"
           >
@@ -79,10 +79,10 @@ export function ThinkPage() {
                 data-testid={`everyday-mode-${option.id}`}
                 onClick={() => setSessionMode(option.id)}
                 className={cn(
-                  "rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
+                  "h-[28px] rounded-full px-3 text-xs font-medium transition-colors",
                   sessionMode === option.id
-                    ? "border-primary bg-primary/10 text-foreground"
-                    : "border-border text-muted-foreground hover:text-foreground",
+                    ? "bg-[var(--s2,var(--card))] text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]"
+                    : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 {option.label}
@@ -102,11 +102,16 @@ export function ThinkPage() {
                   className={cn(
                     "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors",
                     lens === option.id
-                      ? "border-primary bg-primary/10 font-medium text-foreground"
-                      : "border-border bg-card/60 text-muted-foreground hover:border-primary/40 hover:text-foreground",
+                      ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_10%,var(--s1,var(--card)))] font-medium text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
+                      : "border-border bg-[var(--s1,var(--card))] text-muted-foreground hover:border-[var(--line-2,var(--border))] hover:text-foreground",
                   )}
                 >
-                  <Sparkles className="size-3" />
+                  <Sparkles
+                    className={cn(
+                      "size-3",
+                      lens === option.id && "text-[var(--ember,var(--primary))]",
+                    )}
+                  />
                   {option.label}
                 </button>
               ))}
@@ -118,7 +123,7 @@ export function ThinkPage() {
             )}
           </div>
 
-          <div className="rounded-xl border border-border bg-card p-3 shadow-xs">
+          <div className="rounded-[var(--r-xl,16px)] border border-border bg-card p-5 shadow-[var(--lift-2,inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_6px_18px_-6px_oklch(0_0_0/36%))]">
             <textarea
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
@@ -133,7 +138,7 @@ export function ThinkPage() {
               data-testid="everyday-prompt-input"
               className="w-full resize-none bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             />
-            <div className="mt-2 flex items-center justify-between gap-2">
+            <div className="mt-3 flex items-center justify-between gap-2 border-t border-border pt-3">
               <span className="text-2xs text-muted-foreground">
                 Isolated scratch workspace · Read-only default
               </span>
@@ -150,22 +155,24 @@ export function ThinkPage() {
           </div>
 
           {threads.length > 0 && (
-            <section className="flex flex-col gap-2" aria-label="Recent thinking threads">
-              <h2 className="text-xs font-medium text-muted-foreground">Recent threads</h2>
-              <div className="flex flex-col gap-1">
+            <section className="flex flex-col gap-2.5" aria-label="Recent thinking threads">
+              <h2 className="text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+                Recent threads
+              </h2>
+              <div className="divide-y divide-border overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
                 {threads.slice(0, 12).map((session) => (
                   <Link
                     key={session.id}
                     to="/sessions/$sessionId"
                     params={{ sessionId: session.id }}
-                    className="flex items-center gap-2 rounded-lg border border-border/70 px-3 py-2 text-sm hover:border-primary/40 hover:bg-accent/40"
+                    className="flex items-center gap-2.5 px-4 py-3 text-sm transition-colors hover:bg-[var(--s2,var(--accent))]"
                   >
                     <StatusDot status={session.status} />
-                    <span className="min-w-0 flex-1 truncate">
+                    <span className="min-w-0 flex-1 truncate font-medium">
                       {session.title ?? session.purpose}
                     </span>
                     {session.lens && (
-                      <span className="shrink-0 text-2xs text-muted-foreground">
+                      <span className="shrink-0 rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 text-3xs text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
                         {everydayLensLabel(session.lens)}
                       </span>
                     )}

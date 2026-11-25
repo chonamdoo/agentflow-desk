@@ -20,7 +20,7 @@ function Segmented<T extends string>({
     <div
       role="tablist"
       aria-label={label}
-      className="flex items-center gap-0.5 rounded-lg border border-border bg-background/40 p-0.5 text-xs"
+      className="inline-flex items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[3px] text-xs shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
     >
       {options.map((o) => (
         <button
@@ -30,8 +30,9 @@ function Segmented<T extends string>({
           aria-selected={value === o.id}
           onClick={() => onChange(o.id)}
           className={cn(
-            "h-6 rounded-md px-2 whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground",
-            value === o.id && "bg-accent text-foreground",
+            "h-[26px] rounded-full px-2.5 whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground",
+            value === o.id &&
+              "bg-[var(--s2,var(--card))] font-medium text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]",
           )}
         >
           {o.label}
@@ -60,14 +61,16 @@ export function SpendCard({
   onPick: (key: string) => void;
 }) {
   return (
-    <section className="rounded-xl border border-border bg-card">
-      <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
-        <h2 className="mr-auto text-sm font-medium">
-          {metric === "cost" ? "Daily spend" : "Daily tokens"}
-          <span className="ml-2 text-2xs font-normal text-muted-foreground">
-            by {DIMENSION_LABELS[dimension].toLowerCase()} · click a bar for its sessions
-          </span>
-        </h2>
+    <section className="rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+      <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
+        <div className="mr-auto min-w-0">
+          <h2 className="text-[15.5px] font-semibold tracking-[-0.012em]">
+            {metric === "cost" ? "Daily spend" : "Daily tokens"}
+            <span className="ml-2 text-2xs font-normal tracking-normal text-muted-foreground">
+              by {DIMENSION_LABELS[dimension].toLowerCase()} · click a bar for its sessions
+            </span>
+          </h2>
+        </div>
         <Segmented
           label="Break down by"
           value={dimension}

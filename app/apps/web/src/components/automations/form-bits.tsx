@@ -57,7 +57,7 @@ export function Segmented<T extends string>({
   return (
     <fieldset
       aria-label={label}
-      className="flex w-fit min-w-0 items-center gap-0.5 rounded-lg border border-border bg-surface p-0.5 text-xs"
+      className="inline-flex w-fit min-w-0 items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[3px] text-xs shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
     >
       {options.map((o) => (
         <button
@@ -67,8 +67,9 @@ export function Segmented<T extends string>({
           disabled={disabled}
           onClick={() => onChange(o.id)}
           className={cn(
-            "flex h-7 items-center gap-1.5 rounded-md px-2.5 text-muted-foreground transition-colors hover:text-foreground disabled:pointer-events-none [&_svg]:size-3.5",
-            value === o.id && "bg-card text-foreground shadow-xs",
+            "flex h-[26px] items-center gap-1.5 rounded-full px-3 text-muted-foreground transition-colors hover:text-foreground disabled:pointer-events-none [&_svg]:size-3.5",
+            value === o.id &&
+              "bg-[var(--s2,var(--card))] font-medium text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]",
           )}
         >
           {o.icon}
@@ -92,11 +93,11 @@ export function EditorSection({
   aside?: ReactNode;
 }) {
   return (
-    <section className="rounded-xl border border-border bg-card">
-      <header className="flex items-start gap-3 border-b border-border px-4 py-2.5">
+    <section className="rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+      <header className="flex items-start gap-3 border-b border-border px-4 py-3">
         <div className="min-w-0 flex-1">
-          <h2 className="text-[13px] font-medium">{title}</h2>
-          {description && <p className="text-3xs text-muted-foreground">{description}</p>}
+          <h2 className="text-[13.5px] font-semibold tracking-[-0.006em]">{title}</h2>
+          {description && <p className="mt-0.5 text-3xs text-muted-foreground">{description}</p>}
         </div>
         {aside}
       </header>

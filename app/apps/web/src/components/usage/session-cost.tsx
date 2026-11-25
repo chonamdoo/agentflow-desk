@@ -82,7 +82,7 @@ export function SessionCostChip({
         <span
           data-testid="session-cost"
           className={cn(
-            "inline-flex h-6 items-center gap-1.5 rounded-md border border-border/80 px-2 text-2xs whitespace-nowrap text-muted-foreground tabular-nums",
+            "inline-flex h-6 items-center gap-1.5 rounded-full bg-[var(--s2,var(--card))] px-2.5 text-2xs whitespace-nowrap text-muted-foreground tabular-nums shadow-[inset_0_0_0_1px_var(--line,var(--border))]",
             className,
           )}
         >

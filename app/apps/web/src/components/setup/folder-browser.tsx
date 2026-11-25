@@ -38,7 +38,7 @@ export function FolderBrowser({
     : [];
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-card">
+    <div className="overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
       <div className="flex items-center gap-1 border-b border-border px-2 py-1.5">
         <Button
           variant="ghost"
@@ -112,8 +112,9 @@ export function FolderBrowser({
             <div
               key={e.path}
               className={cn(
-                "group flex h-8 w-full items-center rounded-md text-[13px] hover:bg-accent/70",
-                value === e.path && "bg-primary/10 ring-1 ring-primary/40",
+                "group flex h-8 w-full items-center rounded-[var(--r-md,9px)] text-[13px] hover:bg-[var(--s2,var(--accent))]",
+                value === e.path &&
+                  "bg-[color-mix(in_oklch,var(--ember,var(--primary))_10%,transparent)] ring-1 ring-[color-mix(in_oklch,var(--ember,var(--primary))_40%,transparent)]",
               )}
             >
               <button
@@ -123,13 +124,13 @@ export function FolderBrowser({
                 className="flex h-full min-w-0 flex-1 items-center gap-2 px-2 text-left"
               >
                 {e.isGitRepo ? (
-                  <FolderGit2 className="size-4 shrink-0 text-primary" />
+                  <FolderGit2 className="size-4 shrink-0 text-[var(--ember,var(--primary))]" />
                 ) : (
                   <Folder className="size-4 shrink-0 text-muted-foreground" />
                 )}
                 <span className="flex-1 truncate">{e.name}</span>
                 {e.isGitRepo && (
-                  <span className="rounded bg-muted px-1.5 text-3xs text-muted-foreground">
+                  <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-px text-3xs text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
                     git
                   </span>
                 )}

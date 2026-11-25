@@ -17,12 +17,12 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
   ];
   return (
     <section
-      className="rounded-xl border border-border bg-card px-4 py-3"
+      className="rounded-[var(--r-xl,16px)] border border-border bg-card px-4 py-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
       data-testid="project-spend"
     >
       <div className="flex items-center gap-2">
         <Coins className="size-4 text-muted-foreground" />
-        <h2 className="text-sm font-medium">
+        <h2 className="text-[14px] font-semibold tracking-[-0.01em]">
           {isApiEquivalent(data.billing) ? "API-equivalent spend" : "Spend"}
         </h2>
         {data.topModel && (
@@ -41,7 +41,9 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
       <div className="mt-3 flex flex-wrap items-end gap-x-8 gap-y-3">
         {stats.map((s) => (
           <div key={s.label}>
-            <div className="text-2xs text-muted-foreground">{s.label}</div>
+            <div className="text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
+              {s.label}
+            </div>
             <div className="text-lg font-semibold tabular-nums">
               {money(s.value, data.estimated)}
             </div>
@@ -59,8 +61,8 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
                 key={day}
                 title={`${longDay(day)}: ${money(v)}`}
                 className={cn(
-                  "flex-1 rounded-t-[3px] bg-primary/70 hover:bg-primary",
-                  v === 0 && "bg-muted",
+                  "flex-1 rounded-t-[3px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_72%,transparent)] transition-colors hover:bg-[var(--ember,var(--primary))]",
+                  v === 0 && "bg-[var(--sunk,var(--muted))]",
                 )}
                 style={{ height: `${v === 0 ? 6 : Math.max(10, (v / max) * 100)}%` }}
               />
@@ -73,7 +75,7 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
           {data.budgets.map((b) => (
             <div key={b.budget.id} className="flex items-center gap-2 tabular-nums">
               <span>{b.budget.period === "daily" ? "Daily" : "Monthly"} budget</span>
-              <span className="h-1 flex-1 overflow-hidden rounded-full bg-muted">
+              <span className="h-1 flex-1 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))] shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
                 <span
                   className={cn(
                     "block h-full rounded-full",

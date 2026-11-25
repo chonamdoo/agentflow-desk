@@ -142,14 +142,15 @@ export function TriggerEditor({
             disabled={disabled}
             onClick={() => switchTo(k.id)}
             className={cn(
-              "flex items-start gap-2.5 rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors hover:border-primary/40 disabled:pointer-events-none disabled:opacity-60",
-              trigger.type === k.id && "border-primary/60 bg-primary/[0.06] ring-1 ring-primary/30",
+              "flex items-start gap-2.5 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] px-3.5 py-3 text-left transition-colors hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--accent))] disabled:pointer-events-none disabled:opacity-60",
+              trigger.type === k.id &&
+                "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]",
             )}
           >
             <k.icon
               className={cn(
                 "mt-0.5 size-4 shrink-0 text-muted-foreground",
-                trigger.type === k.id && "text-primary",
+                trigger.type === k.id && "text-[var(--ember,var(--primary))]",
               )}
             />
             <span className="min-w-0">

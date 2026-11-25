@@ -34,7 +34,12 @@ export function NativeFolderField({
     return (
       <div className="space-y-2">
         <FolderBrowser value={value} onChange={onChange} />
-        <Button variant="link" size="xs" className="px-0" onClick={() => setBrowse(false)}>
+        <Button
+          variant="link"
+          size="xs"
+          className="px-0 text-[var(--ember,var(--primary))]"
+          onClick={() => setBrowse(false)}
+        >
           Use the system folder picker instead
         </Button>
       </div>
@@ -42,7 +47,7 @@ export function NativeFolderField({
   }
   return (
     <div className="space-y-2" data-testid="native-folder-field">
-      <div className="flex items-center gap-3 rounded-xl border border-border bg-card p-3">
+      <div className="flex items-center gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card px-4 py-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
         <FolderGit2 className="size-5 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
           {value ? (
@@ -57,7 +62,12 @@ export function NativeFolderField({
           <FolderOpen /> {value ? "Change..." : "Choose folder..."}
         </Button>
       </div>
-      <Button variant="link" size="xs" className="px-0" onClick={() => setBrowse(true)}>
+      <Button
+        variant="link"
+        size="xs"
+        className="px-0 text-[var(--ember,var(--primary))]"
+        onClick={() => setBrowse(true)}
+      >
         Browse folders in AgentFlow instead
       </Button>
     </div>
