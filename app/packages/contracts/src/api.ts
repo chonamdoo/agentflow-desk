@@ -761,6 +761,7 @@ export type InboxCounts = z.infer<typeof InboxCounts>;
 export const SetupToolId = z.enum([
   "claude",
   "codex",
+  "agy",
   "opencode",
   "cursor",
   "gemini",
@@ -775,7 +776,7 @@ export type SetupToolId = z.infer<typeof SetupToolId>;
  * Setup checks whose sign-in command the UI can run in its embedded terminal (`cursor` runs
  * `agent login`; `gemini` runs `gemini`, which asks how to sign in when it has no login).
  */
-export const LoginToolId = z.enum(["claude", "codex", "opencode", "cursor", "gemini", "gh"]);
+export const LoginToolId = z.enum(["claude", "codex", "agy", "opencode", "cursor", "gemini", "gh"]);
 export type LoginToolId = z.infer<typeof LoginToolId>;
 
 /** A command the UI runs in its embedded terminal to fix a check (§14 step 3). */

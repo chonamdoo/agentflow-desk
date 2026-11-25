@@ -49,6 +49,7 @@ export interface SetupServiceDeps {
 const ORDER: SetupToolId[] = [
   "claude",
   "codex",
+  "agy",
   "opencode",
   "cursor",
   "gemini",
@@ -61,6 +62,7 @@ const ORDER: SetupToolId[] = [
 export const PROVIDER_CHECKS: readonly SetupToolId[] = [
   "claude",
   "codex",
+  "agy",
   "opencode",
   "cursor",
   "gemini",

@@ -1,0 +1,172 @@
+import type { SetupStatus } from "@codeden/contracts";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  AgyLogo,
+  providerLogo,
+  providerMark,
+  providerTone,
+} from "@/components/common/provider-logos";
+import { SetupChecklist } from "@/components/setup/checklist";
+import { PROVIDER_NAMES } from "@/components/usage/format";
+import { colorSlots } from "@/components/usage/palette";
+import { createMockClient } from "@/lib/api/mock";
+import { renderWithClient } from "./utils";
+
+function makeSetupStatus(
+  overrides?: Partial<Record<string, "ok" | "warning" | "missing">>,
+): SetupStatus {
+  const stateOf = (id: string, fallback: "ok" | "warning" | "missing") =>
+    overrides?.[id] ?? fallback;
+  const check = (
+    id: SetupStatus["checks"][number]["id"],
+    label: string,
+    state: "ok" | "warning" | "missing",
+    fix?: NonNullable<SetupStatus["checks"][number]["fix"]>,
+  ): SetupStatus["checks"][number] => ({
+    id,
+    label,
+    installed: state !== "missing",
+    version: state === "missing" ? null : "1.0.0",
+    executablePath: state === "missing" ? null : `/usr/local/bin/${id}`,
+    loggedIn: state === "ok",
+    authMethod: state === "ok" ? "cli" : null,
+    account: null,
+    loginExpiresAt: null,
+    state,
+    message:
+      state === "ok"
+        ? "Signed in"
+        : state === "warning"
+          ? "Installed but not signed in"
+          : "Not installed",
+    fix: fix && state !== "ok" ? fix : null,
+    durationMs: 12,
+  });
+
+  return {
+    ready: true,
+    setupCompleted: false,
+    checkedAt: "2026-11-25T00:00:00.000Z",
+    warnings: [],
+    checks: [
+      check("claude", "Claude Code", stateOf("claude", "ok")),
+      check("codex", "Codex", stateOf("codex", "warning"), {
+        kind: "login",
+        command: "codex login",
+      }),
+      check("agy", "Antigravity (agy)", stateOf("agy", "ok")),
+      check("opencode", "OpenCode", stateOf("opencode", "missing"), {
+        kind: "install",
+        command: "npm i -g opencode-ai",
+      }),
+      check("cursor", "Cursor", stateOf("cursor", "missing"), {
+        kind: "install",
+        command: "curl cursor.sh",
+      }),
+      check("gemini", "Gemini CLI", stateOf("gemini", "warning"), {
+        kind: "login",
+        command: "gemini",
+      }),
+      check("gh", "GitHub CLI", stateOf("gh", "ok")),
+      check("git", "git identity", stateOf("git", "ok")),
+      check("browser", "Browser for agents", stateOf("browser", "ok")),
+    ],
+  };
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("AgyLogo and provider logo registry", () => {
+  it("registers monochrome AgyLogo, mark path, and tone for agy", () => {
+    expect(providerLogo("agy")).toBe(AgyLogo);
+    const marks = providerMark("agy");
+    expect(marks).toHaveLength(1);
+    expect(marks?.[0]?.fill).toBeNull();
+    expect(marks?.[0]?.d.length).toBeGreaterThan(10);
+    expect(providerTone("agy")).toEqual({ l: 0.74, c: 0.12, h: 215 });
+
+    const { container } = render(<AgyLogo className="size-5" />);
+    const svg = container.querySelector('svg[data-provider-logo="agy"]');
+    expect(svg).not.toBeNull();
+    expect(svg?.getAttribute("viewBox")).toBe("0 0 24 24");
+    expect(PROVIDER_NAMES.agy).toBe("Antigravity (agy)");
+    expect(colorSlots(["agy"]).get("agy")).toBe(5);
+  });
+});
+
+describe("SetupChecklist primary vs optional providers", () => {
+  it("renders claude, codex, and agy in main setup-checklist and keeps non-ok opencode/cursor/gemini collapsed in setup-optional-providers", async () => {
+    const client = createMockClient();
+    vi.spyOn(client, "getSetupStatus").mockResolvedValue(makeSetupStatus());
+
+    renderWithClient(<SetupChecklist />, client);
+
+    const mainList = await screen.findByTestId("setup-checklist");
+    await within(mainList).findByText("Antigravity (agy)");
+
+    expect(mainList.querySelector('[data-check="claude"]')).not.toBeNull();
+    expect(mainList.querySelector('[data-check="codex"]')).not.toBeNull();
+    expect(mainList.querySelector('[data-check="agy"]')).not.toBeNull();
+    expect(mainList.querySelector('[data-check="gh"]')).not.toBeNull();
+    expect(mainList.querySelector('[data-check="git"]')).not.toBeNull();
+    expect(mainList.querySelector('[data-check="browser"]')).not.toBeNull();
+
+    expect(mainList.querySelector('[data-check="opencode"]')).toBeNull();
+    expect(mainList.querySelector('[data-check="cursor"]')).toBeNull();
+    expect(mainList.querySelector('[data-check="gemini"]')).toBeNull();
+
+    const optionalDetails = screen.getByTestId("setup-optional-providers") as HTMLDetailsElement;
+    expect(optionalDetails.open).toBe(false);
+    expect(optionalDetails.textContent).toContain(
+      "Optional providers (OpenCode, Cursor, Gemini CLI)",
+    );
+    expect(screen.getByTestId("setup-optional-providers-count").textContent).toBe("3");
+    expect(optionalDetails.querySelector('[data-check="opencode"]')).not.toBeNull();
+    expect(optionalDetails.querySelector('[data-check="cursor"]')).not.toBeNull();
+    expect(optionalDetails.querySelector('[data-check="gemini"]')).not.toBeNull();
+
+    const installBtn = within(
+      optionalDetails.querySelector('[data-check="opencode"]') as HTMLElement,
+    ).getByRole("button", { name: "Install" });
+    fireEvent.click(installBtn);
+    expect(await screen.findByText(/Install · OpenCode/)).toBeTruthy();
+  });
+
+  it("promotes optional providers to setup-checklist when state is ok", async () => {
+    const client = createMockClient();
+    vi.spyOn(client, "getSetupStatus").mockResolvedValue(makeSetupStatus({ gemini: "ok" }));
+
+    renderWithClient(<SetupChecklist />, client);
+
+    const mainList = await screen.findByTestId("setup-checklist");
+    await within(mainList).findByText("Gemini CLI");
+
+    expect(mainList.querySelector('[data-check="gemini"]')).not.toBeNull();
+    expect(mainList.querySelector('[data-check="opencode"]')).toBeNull();
+    expect(mainList.querySelector('[data-check="cursor"]')).toBeNull();
+
+    const optionalDetails = screen.getByTestId("setup-optional-providers") as HTMLDetailsElement;
+    expect(optionalDetails.open).toBe(false);
+    expect(screen.getByTestId("setup-optional-providers-count").textContent).toBe("2");
+    expect(optionalDetails.querySelector('[data-check="gemini"]')).toBeNull();
+    expect(optionalDetails.querySelector('[data-check="opencode"]')).not.toBeNull();
+    expect(optionalDetails.querySelector('[data-check="cursor"]')).not.toBeNull();
+  });
+
+  it("omits setup-optional-providers when all optional providers are ok", async () => {
+    const client = createMockClient();
+    vi.spyOn(client, "getSetupStatus").mockResolvedValue(
+      makeSetupStatus({ opencode: "ok", cursor: "ok", gemini: "ok" }),
+    );
+
+    renderWithClient(<SetupChecklist />, client);
+
+    const mainList = await screen.findByTestId("setup-checklist");
+    await within(mainList).findByText("OpenCode");
+    expect(mainList.querySelector('[data-check="opencode"]')).not.toBeNull();
+    expect(mainList.querySelector('[data-check="cursor"]')).not.toBeNull();
+    expect(mainList.querySelector('[data-check="gemini"]')).not.toBeNull();
+    expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
+  });
+});

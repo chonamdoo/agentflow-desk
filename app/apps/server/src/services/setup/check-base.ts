@@ -1,5 +1,9 @@
 import type { SetupCheck, SetupCommand, SetupToolId } from "@codeden/contracts";
-import { cursorInstallCommand, GEMINI_INSTALL_COMMAND } from "@codeden/providers";
+import {
+  AGY_INSTALL_COMMAND,
+  cursorInstallCommand,
+  GEMINI_INSTALL_COMMAND,
+} from "@codeden/providers";
 import type { Exec } from "../exec";
 import type { BrowserProbe } from "./browsers";
 import type { Locate } from "./tool-lookup";
@@ -9,6 +13,7 @@ export const MIN_NODE_MAJOR = 24;
 const LABELS: Record<SetupToolId, string> = {
   claude: "Claude Code",
   codex: "Codex",
+  agy: "Antigravity (agy)",
   opencode: "OpenCode",
   cursor: "Cursor",
   gemini: "Gemini CLI",
@@ -25,6 +30,12 @@ export function installFix(id: SetupToolId, platform: NodeJS.Platform): SetupCom
       return { kind: "install", command: "npm install -g @anthropic-ai/claude-code" };
     case "codex":
       return { kind: "install", command: "npm install -g @openai/codex" };
+    case "agy":
+      return {
+        kind: "install",
+        command: AGY_INSTALL_COMMAND,
+        url: "https://antigravity.google/docs/getting-started",
+      };
     case "opencode":
       return {
         kind: "install",

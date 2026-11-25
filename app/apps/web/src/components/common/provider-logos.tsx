@@ -49,6 +49,9 @@ const geminiChevronPath =
 const geminiFramePath =
   "M19.608 0A4.392 4.392 0 0124 4.392v15.216A4.392 4.392 0 0119.608 24H4.392A4.392 4.392 0 010 19.608V4.392A4.392 4.392 0 014.392 0h15.216zM4.26 1.444A2.816 2.816 0 001.444 4.26v15.48a2.816 2.816 0 002.816 2.816h15.48a2.816 2.816 0 002.816-2.816V4.26a2.816 2.816 0 00-2.816-2.816H4.26z";
 
+const agyPath =
+  "M12 2.25L21.5 19.75H17.15L12 10.1L6.85 19.75H2.5L12 2.25ZM12 13.8L15.1 19.75H8.9L12 13.8Z";
+
 /** The Claude mark in its brand orange, which reads on both light and dark surfaces. */
 export function ClaudeLogo({ className }: LogoProps) {
   return (
@@ -130,9 +133,25 @@ export function GeminiLogo({ className }: LogoProps) {
   );
 }
 
+export function AgyLogo({ className }: LogoProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      xmlns="http://www.w3.org/2000/svg"
+      className={className}
+      data-provider-logo="agy"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d={agyPath} fill="currentColor" fillRule="evenodd" clipRule="evenodd" />
+    </svg>
+  );
+}
+
 const providerLogos: Readonly<Record<string, ComponentType<LogoProps>>> = {
   claude: ClaudeLogo,
   codex: CodexLogo,
+  agy: AgyLogo,
   opencode: OpenCodeLogo,
   cursor: CursorLogo,
   gemini: GeminiLogo,
@@ -158,6 +177,7 @@ export interface MarkPath {
 const providerMarks: Readonly<Record<string, readonly MarkPath[]>> = {
   claude: [{ d: claudePath, fill: "#D97757", evenOdd: false }],
   codex: [{ d: codexPath, fill: null, evenOdd: true }],
+  agy: [{ d: agyPath, fill: null, evenOdd: true }],
   opencode: [{ d: openCodePath, fill: null, evenOdd: true }],
   cursor: [{ d: cursorPath, fill: null, evenOdd: true }],
   gemini: [
@@ -192,6 +212,7 @@ export interface Tone {
 
 const providerTones: Readonly<Record<string, Tone>> = {
   claude: { l: 0.7, c: 0.11, h: 45 },
+  agy: { l: 0.74, c: 0.12, h: 215 },
   gemini: { l: 0.7, c: 0.1, h: 265 },
   codex: { l: 0.93, c: 0.005, h: 260 },
   cursor: { l: 0.42, c: 0.01, h: 260 },

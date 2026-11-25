@@ -191,6 +191,7 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
       const command = {
         claude: "claude auth login",
         codex: "codex login",
+        agy: "agy acp --login",
         opencode: "opencode auth login",
         cursor: "agent login",
         gemini: "gemini",

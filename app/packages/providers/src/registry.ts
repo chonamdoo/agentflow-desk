@@ -1,5 +1,6 @@
 import type { ProviderInfo } from "@codeden/contracts";
 import { type ProviderAdapter, providerInfo, type RefreshModelsOptions } from "./adapter";
+import { AgyAdapter } from "./agy/adapter";
 import { ClaudeAdapter } from "./claude/adapter";
 import { CodexAdapter } from "./codex/adapter";
 import { CursorAdapter } from "./cursor/adapter";
@@ -66,6 +67,7 @@ export function builtinProviders(): ProviderAdapter[] {
   return [
     new ClaudeAdapter(),
     new CodexAdapter(),
+    new AgyAdapter(),
     new OpenCodeAdapter(),
     new CursorAdapter(),
     new GeminiAdapter(),

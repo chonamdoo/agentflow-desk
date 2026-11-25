@@ -2,6 +2,7 @@ import type { SetupCheck, SetupStatus } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
+  ChevronRight,
   Copy,
   Download,
   Loader2,
@@ -35,13 +36,15 @@ type RowState = SetupCheck["state"] | "checking";
 const PENDING: { id: string; label: string }[] = [
   { id: "claude", label: "Claude Code" },
   { id: "codex", label: "Codex" },
-  { id: "opencode", label: "OpenCode" },
-  { id: "cursor", label: "Cursor" },
-  { id: "gemini", label: "Gemini CLI" },
+  { id: "agy", label: "Antigravity (agy)" },
   { id: "gh", label: "GitHub CLI" },
   { id: "git", label: "git identity" },
   { id: "browser", label: "Browser for agents" },
 ];
+
+const PRIMARY_CHECK_IDS = new Set(["claude", "codex", "agy", "gh", "git", "browser", "node"]);
+
+const OPTIONAL_PROVIDER_IDS = new Set(["opencode", "cursor", "gemini"]);
 
 const fixLabel: Record<NonNullable<SetupCheck["fix"]>["kind"], string> = {
   install: "Install",
@@ -148,74 +151,118 @@ export function SetupChecklist() {
     ? data.checks.map((c) => ({ id: c.id, label: c.label, check: c }))
     : PENDING;
 
+  const isPrimaryRow = (row: { id: string; check?: SetupCheck }): boolean => {
+    if (PRIMARY_CHECK_IDS.has(row.id)) return true;
+    if (OPTIONAL_PROVIDER_IDS.has(row.id)) return row.check?.state === "ok";
+    return true;
+  };
+
+  const primaryRows = rows.filter(isPrimaryRow);
+  const optionalRows = rows.filter((row) => !isPrimaryRow(row));
+
+  const renderRow = ({
+    id,
+    label,
+    check: c,
+  }: {
+    id: string;
+    label: string;
+    check?: SetupCheck;
+  }) => {
+    const state: RowState = !c || rechecking ? "checking" : c.state;
+    // A check that isn't ok shows its whole reason: that's what the user needs to read.
+    const needsAttention = state !== "ok" && state !== "checking";
+    return (
+      <Fragment key={id}>
+        {/* On phones the fix actions wrap onto their own line, under the reason. */}
+        <div
+          className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 sm:flex-nowrap"
+          data-check={id}
+        >
+          <StateIcon state={state} />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 text-[13.5px] font-medium">
+              {label}
+              {providerIds.has(id) ? (
+                <span className="text-3xs font-normal text-muted-foreground">provider</span>
+              ) : null}
+            </div>
+            <div
+              className={cn(
+                "text-2xs",
+                needsAttention ? "break-words" : "truncate",
+                state === "missing" || state === "error"
+                  ? "text-status-failed/90"
+                  : "text-muted-foreground",
+              )}
+              title={c?.message}
+            >
+              {state === "checking" ? "Checking…" : c?.message}
+            </div>
+            {c && needsAttention && <CheckDetails check={c} />}
+          </div>
+          {c?.fix && needsAttention && (
+            <div className="flex min-w-0 basis-full items-center gap-1.5 pl-9 sm:basis-auto sm:pl-0">
+              <Button
+                size="xs"
+                variant="ghost"
+                className="min-w-0 max-w-56 shrink font-mono text-muted-foreground"
+                title={c.fix.command}
+                onClick={() => void copyWithFeedback(c.fix?.command ?? "", "Command copied")}
+              >
+                <Copy /> <span className="truncate">{c.fix.command}</span>
+              </Button>
+              <Button size="sm" onClick={() => setFixing(c)}>
+                {c.fix.kind === "login" ? (
+                  <LogIn />
+                ) : c.fix.kind === "install" ? (
+                  <Download />
+                ) : (
+                  <Wrench />
+                )}
+                {fixLabel[c.fix.kind]}
+              </Button>
+            </div>
+          )}
+        </div>
+        {id === "claude" && c?.installed && <ClaudeSupportRow />}
+      </Fragment>
+    );
+  };
+
   return (
     <>
       <div
         className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card"
         data-testid="setup-checklist"
       >
-        {rows.map(({ id, label, check: c }) => {
-          const state: RowState = !c || rechecking ? "checking" : c.state;
-          // A check that isn't ok shows its whole reason: that's what the user needs to read.
-          const needsAttention = state !== "ok" && state !== "checking";
-          return (
-            <Fragment key={id}>
-              {/* On phones the fix actions wrap onto their own line, under the reason. */}
-              <div
-                className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 sm:flex-nowrap"
-                data-check={id}
-              >
-                <StateIcon state={state} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-[13.5px] font-medium">
-                    {label}
-                    {providerIds.has(id) ? (
-                      <span className="text-3xs font-normal text-muted-foreground">provider</span>
-                    ) : null}
-                  </div>
-                  <div
-                    className={cn(
-                      "text-2xs",
-                      needsAttention ? "break-words" : "truncate",
-                      state === "missing" || state === "error"
-                        ? "text-status-failed/90"
-                        : "text-muted-foreground",
-                    )}
-                    title={c?.message}
-                  >
-                    {state === "checking" ? "Checking…" : c?.message}
-                  </div>
-                  {c && needsAttention && <CheckDetails check={c} />}
-                </div>
-                {c?.fix && needsAttention && (
-                  <div className="flex min-w-0 basis-full items-center gap-1.5 pl-9 sm:basis-auto sm:pl-0">
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="min-w-0 max-w-56 shrink font-mono text-muted-foreground"
-                      title={c.fix.command}
-                      onClick={() => void copyWithFeedback(c.fix?.command ?? "", "Command copied")}
-                    >
-                      <Copy /> <span className="truncate">{c.fix.command}</span>
-                    </Button>
-                    <Button size="sm" onClick={() => setFixing(c)}>
-                      {c.fix.kind === "login" ? (
-                        <LogIn />
-                      ) : c.fix.kind === "install" ? (
-                        <Download />
-                      ) : (
-                        <Wrench />
-                      )}
-                      {fixLabel[c.fix.kind]}
-                    </Button>
-                  </div>
-                )}
-              </div>
-              {id === "claude" && c?.installed && <ClaudeSupportRow />}
-            </Fragment>
-          );
-        })}
+        {primaryRows.map(renderRow)}
       </div>
+      {optionalRows.length > 0 ? (
+        <details
+          className="group mt-3 overflow-hidden rounded-xl border border-border bg-card/60"
+          data-testid="setup-optional-providers"
+        >
+          <summary className="flex cursor-pointer list-none select-none items-center justify-between gap-2 px-4 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <span className="flex items-center gap-1.5">
+              <ChevronRight
+                className="size-3.5 shrink-0 transition-transform group-open:rotate-90"
+                aria-hidden="true"
+              />
+              <span>Optional providers (OpenCode, Cursor, Gemini CLI)</span>
+            </span>
+            <span
+              className="rounded-full bg-muted px-2 py-0.5 text-2xs tabular-nums text-muted-foreground"
+              data-testid="setup-optional-providers-count"
+            >
+              {optionalRows.length}
+            </span>
+          </summary>
+          <div className="divide-y divide-border border-t border-border">
+            {optionalRows.map(renderRow)}
+          </div>
+        </details>
+      ) : null}
       <div className="mt-2 flex items-start gap-3">
         <p className="flex-1 text-2xs text-muted-foreground">
           AgentFlow Desk reuses your existing logins and never stores provider or GitHub

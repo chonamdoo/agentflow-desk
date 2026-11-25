@@ -1,9 +1,10 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import type { ExecutableLookup } from "@codeden/providers";
+import { AGY_INSTALL_COMMAND, type ExecutableLookup } from "@codeden/providers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Exec, ExecResult } from "../src/services/exec";
+import { autoOrder } from "../src/services/sessions/provider-order";
 import {
   expiresWithin,
   parseClaudeAuth,
@@ -395,6 +396,133 @@ describe("SetupService", () => {
       command: "opencode auth login",
       args: ["auth", "login"],
     });
+    expect(setup.loginCommand("agy")).toEqual({
+      tool: "agy",
+      command: "agy acp --login",
+      args: ["acp", "--login"],
+    });
+  });
+
+  it("checks Antigravity (agy): models output, non-secret auth fallback, tool ordering, and provider autoOrder", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-agy-home-"));
+    try {
+      const run = async (
+        table: Record<string, Partial<ExecResult>>,
+        env: NodeJS.ProcessEnv = {},
+      ) => {
+        const status = await service(table, { userHome: home, env }).status();
+        return { status, check: status.checks.find((c) => c.id === "agy") };
+      };
+
+      const signedIn = await run({
+        "agy --version": { stdout: "agy 0.4.2" },
+        "agy models": { stdout: "gemini-4-neon-high\tGemini 4 Neon (High)\n" },
+      });
+      expect(signedIn.status.checks.map((c) => c.id)).toEqual([
+        "claude",
+        "codex",
+        "agy",
+        "opencode",
+        "cursor",
+        "gemini",
+        "gh",
+        "git",
+        "browser",
+        "node",
+      ]);
+      expect(signedIn.check).toMatchObject({
+        label: "Antigravity (agy)",
+        state: "ok",
+        installed: true,
+        version: "0.4.2",
+        loggedIn: true,
+        message: "Signed in",
+      });
+      expect(signedIn.status.ready).toBe(true);
+
+      const failedDespiteEnv = await run(
+        {
+          "agy --version": { stdout: "agy 0.4.2" },
+          "agy models": { code: 1, stderr: "not signed in" },
+        },
+        { AGY_API_KEY: "super-secret-value-never-leaked" },
+      );
+      expect(failedDespiteEnv.check).toMatchObject({
+        state: "missing",
+        installed: true,
+        loggedIn: false,
+        fix: { kind: "login", command: "/bin/agy acp --login" },
+      });
+      expect(failedDespiteEnv.check?.detail).toContain("not signed in");
+      expect(JSON.stringify(failedDespiteEnv.check)).not.toContain(
+        "super-secret-value-never-leaked",
+      );
+
+      const envFallback = await run(
+        {
+          "agy --version": { stdout: "agy 0.4.2" },
+          "agy models": { code: null, timedOut: true },
+        },
+        { AGY_API_KEY: "super-secret-value-never-leaked" },
+      );
+      expect(envFallback.check).toMatchObject({
+        state: "ok",
+        loggedIn: true,
+        authMethod: "agy_api_key",
+      });
+      expect(JSON.stringify(envFallback.check)).not.toContain("super-secret-value-never-leaked");
+
+      mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+      writeFileSync(
+        join(home, ".gemini", "antigravity-cli", "settings.json"),
+        JSON.stringify({ authMethod: "google-oauth" }),
+      );
+      const localInit = await run({
+        "agy --version": { stdout: "agy 0.4.2" },
+        "agy models": { code: null, timedOut: true },
+      });
+      expect(localInit.check).toMatchObject({
+        state: "warning",
+        installed: true,
+        loggedIn: null,
+        authMethod: "google-oauth",
+        fix: { kind: "login", command: "/bin/agy acp --login" },
+      });
+
+      rmSync(join(home, ".gemini"), { recursive: true, force: true });
+      const signedOut = await run({
+        "agy --version": { stdout: "agy 0.4.2" },
+        "agy models": { code: 1, stderr: "not logged in" },
+      });
+      expect(signedOut.check).toMatchObject({
+        state: "missing",
+        installed: true,
+        loggedIn: false,
+        fix: { kind: "login", command: "/bin/agy acp --login" },
+      });
+
+      const missing = await run({});
+      expect(missing.check).toMatchObject({
+        state: "missing",
+        installed: false,
+        fix: {
+          kind: "install",
+          command: AGY_INSTALL_COMMAND,
+          url: "https://antigravity.google/docs/getting-started",
+        },
+      });
+
+      expect(autoOrder(["gemini", "opencode", "agy", "codex", "claude", "cursor"])).toEqual([
+        "claude",
+        "codex",
+        "agy",
+        "opencode",
+        "cursor",
+        "gemini",
+      ]);
+    } finally {
+      removeTree(home);
+    }
   });
 });
 

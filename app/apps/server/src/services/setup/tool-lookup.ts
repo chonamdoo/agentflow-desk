@@ -34,6 +34,7 @@ export function execLocate(exec: Exec): Locate {
 export const LOGIN_COMMANDS = {
   claude: ["claude", "auth", "login"],
   codex: ["codex", "login"],
+  agy: ["agy", "acp", "--login"],
   opencode: ["opencode", "auth", "login"],
   cursor: ["agent", "login"],
   // Gemini CLI has no login command: started on its own, it asks how to sign in.
