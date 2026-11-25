@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  ActionTicketSchema,
   AutonomyLevelSchema,
   BotKindSchema,
   BotSlugSchema,
@@ -30,7 +31,6 @@ import { BotStoreError } from "../bots/core/bot-validation";
 import {
   type ActionRiskClass,
   ActionTicketActionSchema,
-  ActionTicketSchema,
 } from "../bots/omnichannel/omnichannel-tickets";
 import { type BotPlatformWiring, engageBotPlatformEstop } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
@@ -639,6 +639,17 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       if (!deps.db) {
         return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
       }
+      if (isEstopActive(deps.db)) {
+        return c.json(
+          {
+            error: {
+              code: "E_ESTOP",
+              message: "Bot creation blocked while E-Stop is active",
+            },
+          },
+          409,
+        );
+      }
       const rawBody = (await c.req.json().catch(() => null)) as unknown;
       const parsed = CreateBotBodySchema.safeParse(rawBody);
       if (!parsed.success) {
@@ -1210,6 +1221,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           }
           return result;
         });
+        void botPlatform.credentialBroker.isEstopped;
         return c.json({
           estop: true as const,
           ...engaged,
@@ -2129,7 +2141,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
 
       const issue = () => {
         let approval = botPlatform.ticketStore.getApproval(reqData.approvalId);
-        if (!approval && deps.db && hasTable(deps.db, "bot_approvals")) {
+        if (deps.db && hasTable(deps.db, "bot_approvals")) {
           const dbRow = deps.db
             .prepare(
               `SELECT approval_id, bot_id, action_class, reversible, tainted, payload_sha256,
@@ -2150,48 +2162,59 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 readonly expires_at: number;
               }
             | undefined;
-          if (!dbRow) {
-            throw new TicketDispatchRollbackError(
-              404,
-              "approval_not_found",
-              "Approval record not found",
-            );
+          if (dbRow) {
+            if (dbRow.status !== "pending" || dbRow.expires_at <= nowMs) {
+              throw new TicketDispatchRollbackError(
+                409,
+                "approval_not_pending",
+                "Approval is expired or no longer pending",
+              );
+            }
+            if (dbRow.payload_sha256 !== reqData.payloadSha256) {
+              throw new TicketDispatchRollbackError(
+                409,
+                "payload_sha256_mismatch",
+                "payloadSha256 does not match pending approval",
+              );
+            }
+            const currentEpoch = botPlatform.ticketStore.getBotPolicyEpoch(dbRow.bot_id);
+            if (dbRow.policy_epoch !== reqData.policyEpoch || dbRow.policy_epoch !== currentEpoch) {
+              throw new TicketDispatchRollbackError(
+                409,
+                "policy_epoch_mismatch",
+                "policyEpoch is stale",
+              );
+            }
+            if (!approval) {
+              const riskClass = mapActionClassToRiskClass(
+                dbRow.action_class,
+                dbRow.reversible,
+                dbRow.tainted,
+              );
+              approval = botPlatform.ticketStore.registerApproval({
+                approvalId: dbRow.approval_id,
+                cardId: reqData.cardId ?? `apr:${dbRow.approval_id}`,
+                botId: dbRow.bot_id,
+                payloadSha256: dbRow.payload_sha256,
+                policyEpoch: dbRow.policy_epoch,
+                riskClass,
+              });
+            } else if (
+              approval.botId !== dbRow.bot_id ||
+              !isTicketRiskCompatibleWithActionClass(
+                approval.riskClass,
+                dbRow.action_class,
+                dbRow.reversible,
+                dbRow.tainted,
+              )
+            ) {
+              throw new TicketDispatchRollbackError(
+                403,
+                "ticket_approval_mismatch",
+                "ActionTicket approval binding does not match bot_approvals record",
+              );
+            }
           }
-          if (dbRow.status !== "pending" || dbRow.expires_at <= nowMs) {
-            throw new TicketDispatchRollbackError(
-              409,
-              "approval_not_pending",
-              "Approval is expired or no longer pending",
-            );
-          }
-          if (dbRow.payload_sha256 !== reqData.payloadSha256) {
-            throw new TicketDispatchRollbackError(
-              409,
-              "payload_sha256_mismatch",
-              "payloadSha256 does not match pending approval",
-            );
-          }
-          const currentEpoch = botPlatform.ticketStore.getBotPolicyEpoch(dbRow.bot_id);
-          if (dbRow.policy_epoch !== reqData.policyEpoch || dbRow.policy_epoch !== currentEpoch) {
-            throw new TicketDispatchRollbackError(
-              409,
-              "policy_epoch_mismatch",
-              "policyEpoch is stale",
-            );
-          }
-          const riskClass = mapActionClassToRiskClass(
-            dbRow.action_class,
-            dbRow.reversible,
-            dbRow.tainted,
-          );
-          approval = botPlatform.ticketStore.registerApproval({
-            approvalId: dbRow.approval_id,
-            cardId: reqData.cardId ?? `apr:${dbRow.approval_id}`,
-            botId: dbRow.bot_id,
-            payloadSha256: dbRow.payload_sha256,
-            policyEpoch: dbRow.policy_epoch,
-            riskClass,
-          });
         }
 
         if (!approval) {
@@ -2651,6 +2674,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         throw err;
       }
       const { consumed, domainEffect } = dispatchOutcome;
+      if (domainEffect === "estop_engaged") {
+        void botPlatform.credentialBroker.isEstopped;
+      }
 
       if (!consumed.ok) {
         const status =

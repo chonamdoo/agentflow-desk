@@ -933,4 +933,158 @@ describe("bots HTTP routes & actor boundaries", () => {
       h.close();
     }
   });
+
+  it("blocks POST /api/bots during E-Stop, flushes credentialBroker grants on E-Stop, and cross-checks bot_approvals expiry on pre-registered tickets/issue", async () => {
+    const h = createHarness();
+    try {
+      const botStore = new BotStore(h.db, { skipSchemaInit: true });
+      botStore.createBot({
+        botId: "bot-reg-1",
+        slug: "bot-reg-1",
+        displayName: "Regression Target",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-reg-1"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+
+      const nowMs = Date.now();
+      const expSha = sha256Hex("pre-registered-expiring-action");
+      createApprovalRequestRecord(
+        h.db,
+        {
+          approvalId: "apr-prereg-exp",
+          botId: "bot-reg-1",
+          runId: "run-reg-1",
+          actionId: "mail.send",
+          actionClass: "send",
+          reversible: false,
+          tainted: false,
+          payloadSha256: expSha,
+          ttlSec: 300,
+        },
+        nowMs - 400_000,
+      );
+      h.botPlatform.ticketStore.registerApproval({
+        approvalId: "apr-prereg-exp",
+        cardId: "card-prereg-exp",
+        botId: "bot-reg-1",
+        payloadSha256: expSha,
+        policyEpoch: 1,
+        riskClass: "send",
+      });
+
+      const expiredIssueRes = await h.routes.request(
+        "/tickets/issue",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: "apr-prereg-exp",
+            action: "approve",
+            payloadSha256: expSha,
+            policyEpoch: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(expiredIssueRes.status).toBe(409);
+      expect(((await expiredIssueRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "approval_not_pending",
+      );
+
+      const deniedSha = sha256Hex("pre-registered-denied-action");
+      createApprovalRequestRecord(
+        h.db,
+        {
+          approvalId: "apr-prereg-denied",
+          botId: "bot-reg-1",
+          runId: "run-reg-2",
+          actionId: "mail.send",
+          actionClass: "send",
+          reversible: false,
+          tainted: false,
+          payloadSha256: deniedSha,
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+      h.botPlatform.ticketStore.registerApproval({
+        approvalId: "apr-prereg-denied",
+        cardId: "card-prereg-denied",
+        botId: "bot-reg-1",
+        payloadSha256: deniedSha,
+        policyEpoch: 1,
+        riskClass: "send",
+      });
+      h.db
+        .prepare(
+          "UPDATE bot_approvals SET status = 'denied' WHERE approval_id = 'apr-prereg-denied'",
+        )
+        .run();
+
+      const deniedIssueRes = await h.routes.request(
+        "/tickets/issue",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: "apr-prereg-denied",
+            action: "approve",
+            payloadSha256: deniedSha,
+            policyEpoch: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(deniedIssueRes.status).toBe(409);
+      expect(((await deniedIssueRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "approval_not_pending",
+      );
+
+      h.botPlatform.credentialBroker.issueToken({
+        botId: "bot-reg-1",
+        runId: "run-reg-1",
+        turnId: "turn-reg-1",
+        provider: "openai",
+        upstreamHost: "api.example.com",
+        secretValue: "sk-test-broker-secret-value-1234",
+        peerSocketId: "sock-reg-1",
+      });
+      expect(h.botPlatform.credentialBroker.activeGrantCount()).toBe(1);
+
+      const engageRes = await h.routes.request(
+        "/estop",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ active: true }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(engageRes.status).toBe(200);
+      expect(h.botPlatform.credentialBroker.activeGrantCount()).toBe(0);
+
+      const createDuringEstopRes = await h.routes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            slug: "blocked-during-estop",
+            displayName: "Blocked Bot",
+            role: "ops",
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(createDuringEstopRes.status).toBe(409);
+      expect(
+        ((await createDuringEstopRes.json()) as { error?: { code?: string } }).error?.code,
+      ).toBe("E_ESTOP");
+    } finally {
+      h.close();
+    }
+  });
 });
