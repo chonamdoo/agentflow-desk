@@ -1,0 +1,92 @@
+{
+  "protocolVersion": "2026-07-28",
+  "tasks": {
+    "createResponse": {
+      "resultType": "task",
+      "taskId": "task-2026-001",
+      "status": "working",
+      "statusMessage": "Running compliance check",
+      "createdAt": "2026-11-25T12:00:00.000Z",
+      "lastUpdatedAt": "2026-11-25T12:00:00.000Z",
+      "ttlMs": 120000,
+      "pollIntervalMs": 1500
+    },
+    "inputRequiredResponse": {
+      "resultType": "task",
+      "taskId": "task-2026-001",
+      "status": "input_required",
+      "ttlMs": 120000,
+      "inputRequests": [
+        {
+          "key": "confirm_scope",
+          "prompt": "Confirm target repository scope before proceeding."
+        }
+      ]
+    },
+    "updateRequest": {
+      "taskId": "task-2026-001",
+      "inputResponses": {
+        "confirm_scope": "approved"
+      }
+    },
+    "completeResponse": {
+      "resultType": "complete",
+      "taskId": "task-2026-001",
+      "status": "completed",
+      "ttlMs": null,
+      "isError": false
+    }
+  },
+  "skills": {
+    "discoverCapabilities": {
+      "resources": {},
+      "extensions": {
+        "io.modelcontextprotocol/skills": {
+          "directoryRead": true
+        }
+      }
+    },
+    "getResponse": {
+      "uri": "skill://remote/pr-review/SKILL.md",
+      "name": "pr-review",
+      "frontmatter": {
+        "title": "PR Review Checklist"
+      },
+      "resources": [
+        {
+          "uri": "skill://remote/pr-review/SKILL.md",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 128
+        }
+      ]
+    }
+  },
+  "files": {
+    "uploadRequiredResponse": {
+      "resultType": "upload_required",
+      "requestState": "opaque-state-token-do-not-log",
+      "uploads": [
+        {
+          "field": "report",
+          "url": "https://uploads.example.com/presigned/1",
+          "method": "PUT",
+          "credentials": "omit",
+          "maxBytes": 1048576
+        }
+      ]
+    },
+    "downloadMeta": {
+      "io.modelcontextprotocol/files": {
+        "downloads": [
+          {
+            "uri": "file://report.md",
+            "url": "https://downloads.example.com/report.md",
+            "mimeType": "text/markdown",
+            "size": 512,
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -61,6 +61,18 @@ interface ParityFixture {
     kind: string;
     spawnable: boolean;
   }>;
+  skillManifestCases: unknown[];
+  mcpRedactCases: unknown[];
+  shimReportCases: unknown[];
+  envelopeValidateCases: unknown[];
+  subscriptionStepCases: unknown[];
+  scopeUnknownCases: Array<{
+    provider: string;
+    scoped: boolean;
+    rustErrorCode: string;
+    tsTier: string;
+    tsAllowed: boolean;
+  }>;
 }
 
 const FIXTURE = JSON.parse(
@@ -102,7 +114,12 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
   });
 
   it("matches all envCases in agentEnv and buildProviderEnv", () => {
-    expect(FIXTURE.version).toBe(1);
+    expect(FIXTURE.version).toBe(2);
+    expect(Array.isArray(FIXTURE.skillManifestCases)).toBe(true);
+    expect(Array.isArray(FIXTURE.mcpRedactCases)).toBe(true);
+    expect(Array.isArray(FIXTURE.shimReportCases)).toBe(true);
+    expect(Array.isArray(FIXTURE.envelopeValidateCases)).toBe(true);
+    expect(Array.isArray(FIXTURE.subscriptionStepCases)).toBe(true);
     for (const tc of FIXTURE.envCases) {
       expect(
         agentEnv({}, tc.base, { allowKeys: tc.allowKeys, stripKeys: tc.stripKeys }),
@@ -128,6 +145,16 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
       expect(tier, tc.provider).toBe(tc.tier);
       const scope = tc.scoped ? SAMPLE_SCOPE : undefined;
       if (tc.allowed) {
+        expect(() => assertScopeSupported(tc.provider, tier, scope)).not.toThrow();
+      } else {
+        expect(() => assertScopeSupported(tc.provider, tier, scope)).toThrow(ProviderSessionError);
+      }
+    }
+    for (const tc of FIXTURE.scopeUnknownCases) {
+      const tier = scopeTierForProvider(tc.provider);
+      expect(tier, tc.provider).toBe(tc.tsTier);
+      const scope = tc.scoped ? SAMPLE_SCOPE : undefined;
+      if (tc.tsAllowed) {
         expect(() => assertScopeSupported(tc.provider, tier, scope)).not.toThrow();
       } else {
         expect(() => assertScopeSupported(tc.provider, tier, scope)).toThrow(ProviderSessionError);

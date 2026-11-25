@@ -38,6 +38,8 @@ export const MCP_REQUEST_HEADERS = [
   "content-type",
   "mcp-session-id",
   "mcp-protocol-version",
+  "mcp-method",
+  "mcp-name",
   "last-event-id",
 ] as const;
 

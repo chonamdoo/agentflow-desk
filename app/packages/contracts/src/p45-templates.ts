@@ -1,0 +1,161 @@
+import { z } from "zod";
+
+export const BOT_TEMPLATE_CATEGORIES = [
+  { id: "all", labelKo: "모두" },
+  { id: "coding", labelKo: "Coding" },
+  { id: "releases_ci", labelKo: "Releases & CI" },
+  { id: "support_triage", labelKo: "지원 및 분류" },
+  { id: "planning_docs", labelKo: "Planning & docs" },
+  { id: "ops", labelKo: "Ops" },
+  { id: "personal_assistant", labelKo: "개인 비서" },
+] as const;
+
+export const BotTemplateGalleryCategorySchema = z.enum([
+  "coding",
+  "releases_ci",
+  "support_triage",
+  "planning_docs",
+  "ops",
+  "personal_assistant",
+]);
+export type BotTemplateGalleryCategory = z.infer<typeof BotTemplateGalleryCategorySchema>;
+
+export const TemplateConnectorSlotSchema = z.strictObject({
+  slot: z.string().min(1).max(64),
+  displayName: z.string().min(1).max(120),
+  requirement: z.enum(["required", "any_of", "optional"]),
+  groupId: z.string().min(1).max(64).optional(),
+  state: z.enum(["connected", "not_connected", "permission_required"]).optional(),
+});
+export type TemplateConnectorSlot = z.infer<typeof TemplateConnectorSlotSchema>;
+
+export const TemplateBundledSkillRefSchema = z.strictObject({
+  skillId: z.string().min(1).max(128),
+  nameKo: z.string().min(1).max(120),
+});
+export type TemplateBundledSkillRef = z.infer<typeof TemplateBundledSkillRefSchema>;
+
+export const TemplateDefaultTriggerSchema = z.strictObject({
+  label: z.enum(["off", "first_chat"]),
+  whenKo: z.string().min(1).max(160),
+  routineId: z.string().min(1).max(128).optional(),
+});
+export type TemplateDefaultTrigger = z.infer<typeof TemplateDefaultTriggerSchema>;
+
+export const BotTemplateListingV1Schema = z.strictObject({
+  templateId: z.string().min(1).max(128),
+  packId: z.string().min(1).max(128),
+  packVersion: z.number().int().positive(),
+  galleryCategory: BotTemplateGalleryCategorySchema,
+  titleKo: z.string().min(1).max(120),
+  summaryKo: z.string().min(1).max(400),
+  source: z.enum(["builtin", "link"]),
+  sampleChatMd: z.string().min(1).max(8_192),
+  firstStepsKo: z.array(z.string().min(1).max(240)).min(1).max(6),
+  bundledSkills: z.array(TemplateBundledSkillRefSchema).default([]),
+  defaultTriggers: z.array(TemplateDefaultTriggerSchema).default([]),
+  integrations: z.array(TemplateConnectorSlotSchema).default([]),
+  needsSetup: z.boolean().optional(),
+});
+export type BotTemplateListingV1 = z.infer<typeof BotTemplateListingV1Schema>;
+
+export const FromALinkPreviewRequestSchema = z.strictObject({
+  url: z.string().min(1).max(2_048),
+  expectedSha256: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
+});
+export type FromALinkPreviewRequest = z.infer<typeof FromALinkPreviewRequestSchema>;
+
+export const FromALinkErrorCodeSchema = z.enum([
+  "scheme_not_allowed",
+  "non_public_host",
+  "redirect_blocked",
+  "manifest_too_large",
+  "sha256_mismatch",
+  "unverified_digest",
+  "invalid_pack",
+]);
+export type FromALinkErrorCode = z.infer<typeof FromALinkErrorCodeSchema>;
+
+export const FromALinkPreviewResultSchema = z.discriminatedUnion("ok", [
+  z.strictObject({
+    ok: z.literal(true),
+    intentId: z.string().min(1),
+    packId: z.string().min(1),
+    packVersion: z.number().int().positive(),
+    bundleSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    previewSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    policyEpoch: z.number().int().nonnegative(),
+    titleKo: z.string().min(1),
+    summaryKo: z.string().min(1),
+    autonomyLevel: z.literal(0),
+    routinesPaused: z.literal(true),
+    scriptsInert: z.literal(true),
+    warnings: z.array(z.string()).default([]),
+  }),
+  z.strictObject({
+    ok: z.literal(false),
+    code: FromALinkErrorCodeSchema,
+    messageKo: z.string().min(1).max(400),
+  }),
+]);
+export type FromALinkPreviewResult = z.infer<typeof FromALinkPreviewResultSchema>;
+
+export const BringItOverSourceSchema = z.strictObject({
+  sourceId: z.enum(["hermes", "local_markdown", "custom_dir"]),
+  label: z.string().min(1).max(120),
+  detected: z.boolean(),
+});
+export type BringItOverSource = z.infer<typeof BringItOverSourceSchema>;
+
+export const BringItOverImportSchema = z.strictObject({
+  sourceId: z.enum(["hermes", "local_markdown", "custom_dir"]),
+  intentId: z.string().min(1),
+  bundleSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  previewSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  importedFiles: z.array(z.string().min(1)).default([]),
+  skippedPaths: z.array(z.string().min(1)).default([]),
+  autonomyLevel: z.literal(0),
+  routinesPaused: z.literal(true),
+  scriptsInert: z.literal(true),
+});
+export type BringItOverImport = z.infer<typeof BringItOverImportSchema>;
+
+export const BotExecHostSchema = z.strictObject({
+  hostId: z.string().min(1).max(128),
+  kind: z.enum(["local", "ssh", "remote_agentflow"]),
+  label: z.string().min(1).max(120),
+  address: z.string().min(1).max(512).nullable().optional(),
+  state: z.enum(["ready", "server_required", "unreachable"]),
+  selectable: z.boolean(),
+});
+export type BotExecHost = z.infer<typeof BotExecHostSchema>;
+
+export const BotCreateOptionsSchema = z.strictObject({
+  asOf: z.number().int().nonnegative(),
+  hosts: z.array(BotExecHostSchema),
+  agents: z.array(
+    z.strictObject({
+      harness: z.string().min(1),
+      label: z.string().min(1),
+      tier: z.enum(["scoped", "unscoped"]),
+      installed: z.boolean(),
+    }),
+  ),
+  importCandidates: z.array(BringItOverSourceSchema),
+});
+export type BotCreateOptions = z.infer<typeof BotCreateOptionsSchema>;
+
+export const RoutineSafeDryRunResultSchema = z.strictObject({
+  ok: z.boolean(),
+  botId: z.string().min(1),
+  routineId: z.string().min(1),
+  runId: z.string().min(1),
+  routineRemainedPaused: z.boolean(),
+  externalWritesAttempted: z.literal(0),
+  state: z.enum(["DONE", "NEEDS_YOU", "FAILED", "ESTOPPED"]),
+  summary: z.string().max(4_000),
+});
+export type RoutineSafeDryRunResult = z.infer<typeof RoutineSafeDryRunResultSchema>;

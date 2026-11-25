@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "envCases": [
     {
       "name": "default_allowlist_and_blocked_host_vars",
@@ -420,6 +420,27 @@
       "providerId": null,
       "kind": "local_endpoint",
       "spawnable": false
+    }
+  ],
+  "skillManifestCases": [],
+  "mcpRedactCases": [],
+  "shimReportCases": [],
+  "envelopeValidateCases": [],
+  "subscriptionStepCases": [],
+  "scopeUnknownCases": [
+    {
+      "provider": "unknown-vendor",
+      "scoped": true,
+      "rustErrorCode": "unknown_provider",
+      "tsTier": "unscoped",
+      "tsAllowed": false
+    },
+    {
+      "provider": "fake",
+      "scoped": false,
+      "rustErrorCode": "unknown_provider",
+      "tsTier": "unscoped",
+      "tsAllowed": true
     }
   ]
 }

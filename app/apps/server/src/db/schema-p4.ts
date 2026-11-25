@@ -67,6 +67,9 @@ export const bots = sqliteTable(
     state: text("state").notNull().default("active"),
     parentBotId: text("parent_bot_id").references((): AnySQLiteColumn => bots.botId),
     expiresAt: integer("expires_at"),
+    execHostId: text("exec_host_id"),
+    originTemplateId: text("origin_template_id"),
+    avatarSeed: text("avatar_seed"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
@@ -612,11 +615,15 @@ export const triggerRoutineState = sqliteTable(
   "trigger_routine_state",
   {
     routineId: text("routine_id").primaryKey(),
+    botId: text("bot_id"),
     lastPrecheckSha256: text("last_precheck_sha256"),
     consecutivePrecheckFailures: integer("consecutive_precheck_failures").notNull().default(0),
     state: text("state").notNull(),
   },
-  (t) => [check("trigger_routine_state_chk", sql`${t.state} IN ('enabled','paused','needs_you')`)],
+  (t) => [
+    index("idx_trigger_routine_state_bot_routine").on(t.botId, t.routineId),
+    check("trigger_routine_state_chk", sql`${t.state} IN ('enabled','paused','needs_you')`),
+  ],
 );
 
 export const triggerTicks = sqliteTable("trigger_ticks", {
