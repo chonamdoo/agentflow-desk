@@ -8,6 +8,7 @@ import type {
   WalkthroughGraph,
   WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
+import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
@@ -96,6 +97,7 @@ export interface BotsPageProps {
   readonly initialInstallPreview?: PackInstallPreview | null;
   readonly onTicketDispatched?: (ticket: CardTicketDispatch) => void;
   readonly onHumanSteer?: (sessionId: string, message: string) => void;
+  readonly onOpenProjectNewSession?: (projectId: string) => void;
 }
 
 export function BotsPage({
@@ -112,6 +114,7 @@ export function BotsPage({
   initialInstallPreview = null,
   onTicketDispatched,
   onHumanSteer,
+  onOpenProjectNewSession,
 }: BotsPageProps = {}) {
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
   const [selectedBotId, setSelectedBotId] = useState<string>(initialBots[0]?.botId ?? "");
@@ -143,7 +146,10 @@ export function BotsPage({
   const [estopBusy, setEstopBusy] = useState(false);
   const [liveComputerFrame, setLiveComputerFrame] = useState<LiveComputerFrame | null>(null);
   const [liveComputerConnected, setLiveComputerConnected] = useState(false);
+  const [botFocusNonce, setBotFocusNonce] = useState(0);
 
+  const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
+  const pageScrollRef = useRef<HTMLDivElement>(null);
   const frameBlobLru = useMemo(() => new PreviewBlobLru({ maxEntries: 4 }), []);
   const mountedRef = useRef(true);
   const needsYouCardsRef = useRef(needsYouCards);
@@ -568,7 +574,9 @@ export function BotsPage({
         const createdItem = mapApiBotToRosterItem(result.bot);
         setBots((prev) => [...prev, createdItem]);
         setSelectedBotId(createdItem.botId);
+        setBotFocusNonce((n) => n + 1);
         setCreateModalOpen(false);
+        pageScrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
         triggerRefresh();
       });
     },
@@ -610,10 +618,27 @@ export function BotsPage({
         if (result.botId) {
           setSelectedBotId(result.botId);
         }
+        setBotFocusNonce((n) => n + 1);
+        pageScrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
         triggerRefresh();
       });
     },
     [installPreview, pendingPackFiles, triggerRefresh],
+  );
+
+  const handleStartCodingSession = useCallback(
+    (projectId: string) => {
+      if (onOpenProjectNewSession) {
+        onOpenProjectNewSession(projectId);
+        return;
+      }
+      if (router?.navigate) {
+        void router.navigate({ to: "/projects/$projectId/new", params: { projectId } });
+        return;
+      }
+      window.history.pushState(null, "", `/projects/${encodeURIComponent(projectId)}/new`);
+    },
+    [onOpenProjectNewSession, router],
   );
 
   const handleSelectLibraryEntry = useCallback((entry: BotLibraryEntry) => {
@@ -655,147 +680,151 @@ export function BotsPage({
   };
 
   return (
-    <div className="flex h-full flex-col gap-4 overflow-y-auto p-4" data-testid="bots-page">
-      <header className="flex flex-wrap items-center gap-2.5 rounded-xl border border-border bg-card px-4 py-2.5">
-        <MobileNavButton />
-        <div className="mr-auto flex items-center gap-2">
-          <h1 className="text-sm font-semibold text-foreground">Bot Workspace</h1>
-          <span className="rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-            {bots.length} bots
-          </span>
-        </div>
-        <button
-          type="button"
-          data-testid="open-create-bot-btn"
-          disabled={status?.estop === true}
-          onClick={() => {
-            setCreateError(null);
-            setCreateModalOpen(true);
-          }}
-          className="rounded-md border border-border bg-surface px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
-        >
-          + New Bot
-        </button>
-        <button
-          type="button"
-          data-testid="estop-toggle-btn"
-          disabled={estopBusy}
-          onClick={handleToggleEstop}
-          className={`rounded-md border px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-50 ${
-            status?.estop
-              ? "border-status-done/40 bg-status-done/15 text-status-done hover:bg-status-done/25"
-              : "border-destructive/50 bg-destructive/15 text-destructive hover:bg-destructive hover:text-white"
-          }`}
-        >
-          {status?.estop ? "Release E-STOP" : "Engage E-STOP"}
-        </button>
-      </header>
-
-      {status ? (
-        <div
-          className={`flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2 text-xs ${
-            status.estop
-              ? "border-destructive/50 bg-destructive/10 text-destructive"
-              : "border-border bg-surface text-muted-foreground"
-          }`}
-          data-testid="bots-status-bar"
-        >
-          <span className="font-semibold">E-STOP: {status.estop ? "ACTIVE" : "OFF"}</span>
-          <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
-          <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
-          {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
-          {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
-          {dispatchError ? (
-            <span data-testid="bots-dispatch-error" className="font-medium text-destructive">
-              {dispatchError}
+    <div ref={pageScrollRef} className="h-full overflow-y-auto" data-testid="bots-page">
+      <div className="flex flex-col gap-4 p-4">
+        <header className="flex flex-wrap items-center gap-2.5 rounded-xl border border-border bg-card px-4 py-2.5">
+          <MobileNavButton />
+          <div className="mr-auto flex items-center gap-2">
+            <h1 className="text-sm font-semibold text-foreground">Bot Workspace</h1>
+            <span className="rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+              {bots.length} bots
             </span>
-          ) : null}
-        </div>
-      ) : dispatchError ? (
-        <div
-          data-testid="bots-dispatch-error"
-          className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-        >
-          {dispatchError}
-        </div>
-      ) : null}
-
-      <BotWorkspace
-        bots={bots}
-        rooms={rooms}
-        needsYouCards={needsYouCards}
-        studios={studios}
-        afProjects={afProjects}
-        selectedBotId={effectiveSelectedBotId}
-        onSelectBot={setSelectedBotId}
-        onDispatchTicket={handleDispatchTicket}
-        onTakeControl={handleTakeControl}
-        onHandBackControl={handleHandBackControl}
-        onAutonomyChange={handleAutonomyChange}
-        onSubscribeComputerFrames={handleSubscribeComputerFrames}
-        liveComputerFrame={liveComputerFrame}
-        liveComputerConnected={liveComputerConnected}
-        onToggleBotState={handleToggleBotState}
-        onDeleteBot={handleDeleteBot}
-      />
-
-      <BotPackGallery
-        packs={packs}
-        installingPackId={installingPackId}
-        estopActive={status?.estop === true}
-        onPreviewPack={handlePreviewPack}
-      />
-
-      {libraryEntries.length > 0 ? (
-        <BotLibraryPanel entries={libraryEntries} onSelectEntry={handleSelectLibraryEntry} />
-      ) : null}
-
-      {activeBundle ? (
-        <div className="flex flex-col gap-2">
-          <div className="flex justify-end">
-            <button
-              type="button"
-              data-testid="close-page-viewer-btn"
-              onClick={() => setActiveBundle(null)}
-              className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
-            >
-              Close Page Viewer
-            </button>
           </div>
-          <BotPagesViewer bundle={activeBundle} />
-        </div>
-      ) : null}
+          <button
+            type="button"
+            data-testid="open-create-bot-btn"
+            disabled={status?.estop === true}
+            onClick={() => {
+              setCreateError(null);
+              setCreateModalOpen(true);
+            }}
+            className="rounded-md border border-border bg-surface px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+          >
+            + New Bot
+          </button>
+          <button
+            type="button"
+            data-testid="estop-toggle-btn"
+            disabled={estopBusy}
+            onClick={handleToggleEstop}
+            className={`rounded-md border px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-50 ${
+              status?.estop
+                ? "border-status-done/40 bg-status-done/15 text-status-done hover:bg-status-done/25"
+                : "border-destructive/50 bg-destructive/15 text-destructive hover:bg-destructive hover:text-white"
+            }`}
+          >
+            {status?.estop ? "Release E-STOP" : "Engage E-STOP"}
+          </button>
+        </header>
 
-      {activeWorktree ? (
-        <WorktreeCockpitPanel snapshot={activeWorktree} onHumanSteer={handleHumanSteer} />
-      ) : null}
+        {status ? (
+          <div
+            className={`flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2 text-xs ${
+              status.estop
+                ? "border-destructive/50 bg-destructive/10 text-destructive"
+                : "border-border bg-surface text-muted-foreground"
+            }`}
+            data-testid="bots-status-bar"
+          >
+            <span className="font-semibold">E-STOP: {status.estop ? "ACTIVE" : "OFF"}</span>
+            <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
+            <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
+            {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
+            {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
+            {dispatchError ? (
+              <span data-testid="bots-dispatch-error" className="font-medium text-destructive">
+                {dispatchError}
+              </span>
+            ) : null}
+          </div>
+        ) : dispatchError ? (
+          <div
+            data-testid="bots-dispatch-error"
+            className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {dispatchError}
+          </div>
+        ) : null}
 
-      {activeWalkthrough && !activeWorktree ? (
-        <WalkthroughSvgGraph
-          graph={activeWalkthrough}
-          selectedNodeId={selectedNodeId}
-          onSelectNode={setSelectedNodeId}
+        <BotWorkspace
+          bots={bots}
+          rooms={rooms}
+          needsYouCards={needsYouCards}
+          studios={studios}
+          afProjects={afProjects}
+          selectedBotId={effectiveSelectedBotId}
+          onSelectBot={setSelectedBotId}
+          onDispatchTicket={handleDispatchTicket}
+          onTakeControl={handleTakeControl}
+          onHandBackControl={handleHandBackControl}
+          onAutonomyChange={handleAutonomyChange}
+          onSubscribeComputerFrames={handleSubscribeComputerFrames}
+          liveComputerFrame={liveComputerFrame}
+          liveComputerConnected={liveComputerConnected}
+          onToggleBotState={handleToggleBotState}
+          onDeleteBot={handleDeleteBot}
+          focusBotTrigger={botFocusNonce}
+          onStartCodingSession={handleStartCodingSession}
         />
-      ) : null}
 
-      {installPreview ? (
-        <BotPackInstallerModal
-          preview={installPreview}
-          onConfirmInstall={handleConfirmPackInstall}
-          onCancel={() => {
-            setInstallPreview(null);
-            setPendingPackFiles(null);
-          }}
+        <BotPackGallery
+          packs={packs}
+          installingPackId={installingPackId}
+          estopActive={status?.estop === true}
+          onPreviewPack={handlePreviewPack}
         />
-      ) : null}
 
-      <BotCreateModal
-        open={createModalOpen}
-        busy={createBusy}
-        error={createError}
-        onSubmit={handleCreateBot}
-        onCancel={() => setCreateModalOpen(false)}
-      />
+        {libraryEntries.length > 0 ? (
+          <BotLibraryPanel entries={libraryEntries} onSelectEntry={handleSelectLibraryEntry} />
+        ) : null}
+
+        {activeBundle ? (
+          <div className="flex flex-col gap-2">
+            <div className="flex justify-end">
+              <button
+                type="button"
+                data-testid="close-page-viewer-btn"
+                onClick={() => setActiveBundle(null)}
+                className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
+              >
+                Close Page Viewer
+              </button>
+            </div>
+            <BotPagesViewer bundle={activeBundle} />
+          </div>
+        ) : null}
+
+        {activeWorktree ? (
+          <WorktreeCockpitPanel snapshot={activeWorktree} onHumanSteer={handleHumanSteer} />
+        ) : null}
+
+        {activeWalkthrough && !activeWorktree ? (
+          <WalkthroughSvgGraph
+            graph={activeWalkthrough}
+            selectedNodeId={selectedNodeId}
+            onSelectNode={setSelectedNodeId}
+          />
+        ) : null}
+
+        {installPreview ? (
+          <BotPackInstallerModal
+            preview={installPreview}
+            onConfirmInstall={handleConfirmPackInstall}
+            onCancel={() => {
+              setInstallPreview(null);
+              setPendingPackFiles(null);
+            }}
+          />
+        ) : null}
+
+        <BotCreateModal
+          open={createModalOpen}
+          busy={createBusy}
+          error={createError}
+          onSubmit={handleCreateBot}
+          onCancel={() => setCreateModalOpen(false)}
+        />
+      </div>
     </div>
   );
 }
