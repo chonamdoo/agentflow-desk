@@ -10,7 +10,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AfScope, SessionOptions } from "@codeden/contracts";
+import type {
+  AfScope,
+  SessionOptions,
+  ShimReportInput,
+  ShimReportOutput,
+  SubscriptionEvent,
+  SubscriptionState,
+} from "@codeden/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { ProviderSessionError } from "../src/adapter";
 import {
@@ -23,10 +30,19 @@ import { isProviderLoginFile } from "../src/policy/provider-logins";
 import { resolveAfProvider } from "../src/util/af-provider";
 import { agentEnv } from "../src/util/agent-env";
 import {
+  type EnvelopeKind,
+  EnvelopeValidateError,
+  validateEnvelope,
+} from "../src/util/envelope-validate";
+import {
   assertScopeSupported,
   buildProviderEnv,
   scopeTierForProvider,
 } from "../src/util/execution-envelope";
+import { redactMcpTarget } from "../src/util/mcp-redact";
+import { computeShimReport, ShimReportError } from "../src/util/shim-report";
+import { SkillManifestError, verifySkillManifest } from "../src/util/skill-manifest";
+import { SubscriptionFsmError, stepSubscription } from "../src/util/subscription-fsm";
 
 interface ParityFixture {
   version: number;
@@ -61,11 +77,43 @@ interface ParityFixture {
     kind: string;
     spawnable: boolean;
   }>;
-  skillManifestCases: unknown[];
-  mcpRedactCases: unknown[];
-  shimReportCases: unknown[];
-  envelopeValidateCases: unknown[];
-  subscriptionStepCases: unknown[];
+  skillManifestCases: Array<{
+    name: string;
+    manifest: unknown;
+    expectOk: boolean;
+    expectedUris: string[];
+    errorCode: string | null;
+  }>;
+  mcpRedactCases: Array<{
+    name: string;
+    input: Record<string, unknown>;
+    expected: Record<string, unknown>;
+  }>;
+  shimReportCases: Array<{
+    name: string;
+    input: ShimReportInput;
+    expectOk: boolean;
+    expected: ShimReportOutput | null;
+    errorCode: string | null;
+  }>;
+  envelopeValidateCases: Array<{
+    name: string;
+    kind: EnvelopeKind;
+    input: Record<string, unknown>;
+    expectOk: boolean;
+    expected: Record<string, unknown> | null;
+    errorCode: string | null;
+  }>;
+  subscriptionStepCases: Array<{
+    name: string;
+    state: string;
+    event: string;
+    expectOk: boolean;
+    nextState: string | null;
+    action: string | null;
+    reason: string | null;
+    errorCode: string | null;
+  }>;
   scopeUnknownCases: Array<{
     provider: string;
     scoped: boolean;
@@ -90,7 +138,7 @@ function sha256Hex(file: string): string {
   return createHash("sha256").update(readFileSync(file)).digest("hex");
 }
 
-function replacePlaceholders(value: unknown, map: Record<string, string>): unknown {
+function replacePlaceholders(value: unknown, map: Record<string, string | number>): unknown {
   if (typeof value === "string") return map[value] ?? value;
   if (Array.isArray(value)) return value.map((item) => replacePlaceholders(item, map));
   if (value && typeof value === "object") {
@@ -115,11 +163,6 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
 
   it("matches all envCases in agentEnv and buildProviderEnv", () => {
     expect(FIXTURE.version).toBe(2);
-    expect(Array.isArray(FIXTURE.skillManifestCases)).toBe(true);
-    expect(Array.isArray(FIXTURE.mcpRedactCases)).toBe(true);
-    expect(Array.isArray(FIXTURE.shimReportCases)).toBe(true);
-    expect(Array.isArray(FIXTURE.envelopeValidateCases)).toBe(true);
-    expect(Array.isArray(FIXTURE.subscriptionStepCases)).toBe(true);
     for (const tc of FIXTURE.envCases) {
       expect(
         agentEnv({}, tc.base, { allowKeys: tc.allowKeys, stripKeys: tc.stripKeys }),
@@ -139,7 +182,8 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
     }
   });
 
-  it("matches all scopeCases in scopeTierForProvider and assertScopeSupported", () => {
+  it("matches all 16 scopeCases and scopeUnknownCases in scopeTierForProvider and assertScopeSupported", () => {
+    expect(FIXTURE.scopeCases.length).toBe(16);
     for (const tc of FIXTURE.scopeCases) {
       const tier = scopeTierForProvider(tc.provider);
       expect(tier, tc.provider).toBe(tc.tier);
@@ -246,6 +290,144 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
         await expect(resolveAfProvider(opts, tc.provider, "1.0.0"), tc.name).rejects.toThrow(
           ProviderSessionError,
         );
+      }
+    }
+  });
+
+  it("matches all skillManifestCases in verifySkillManifest", () => {
+    const base = mkdtempSync(join(tmpdir(), "af-parity-skill-"));
+    dirs.push(base);
+    const skillRoot = join(base, "skill");
+    mkdirSync(join(skillRoot, "references"), { recursive: true });
+    const skillContent = "# Skill\nBody\n";
+    const refContent = "Reference guide\n";
+    const outsideContent = "outside secret";
+    const envContent = "SECRET=1\n";
+
+    writeFileSync(join(skillRoot, "SKILL.md"), skillContent);
+    writeFileSync(join(skillRoot, "references", "guide.md"), refContent);
+    writeFileSync(join(skillRoot, ".env"), envContent);
+    writeFileSync(join(base, "outside.txt"), outsideContent);
+    symlinkSync(join(base, "outside.txt"), join(skillRoot, "escape-link.md"));
+
+    const placeholders: Record<string, string | number> = {
+      "sha256:$SKILL_MD_SHA256": `sha256:${sha256Hex(join(skillRoot, "SKILL.md"))}`,
+      $SKILL_MD_SIZE: Buffer.byteLength(skillContent),
+      "sha256:$REF_GUIDE_SHA256": `sha256:${sha256Hex(join(skillRoot, "references", "guide.md"))}`,
+      $REF_GUIDE_SIZE: Buffer.byteLength(refContent),
+      "sha256:$OUTSIDE_SHA256": `sha256:${sha256Hex(join(base, "outside.txt"))}`,
+      $OUTSIDE_SIZE: Buffer.byteLength(outsideContent),
+      "sha256:$ENV_SHA256": `sha256:${sha256Hex(join(skillRoot, ".env"))}`,
+      $ENV_SIZE: Buffer.byteLength(envContent),
+    };
+
+    expect(FIXTURE.skillManifestCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.skillManifestCases) {
+      const manifestObj = replacePlaceholders(tc.manifest, placeholders) as Record<string, unknown>;
+      if (tc.expectOk) {
+        const result = verifySkillManifest(skillRoot, manifestObj);
+        expect(result.ok, tc.name).toBe(true);
+        expect(
+          result.verified.map((v) => v.uri),
+          tc.name,
+        ).toEqual(tc.expectedUris);
+      } else {
+        let caught: unknown;
+        try {
+          verifySkillManifest(skillRoot, manifestObj);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(SkillManifestError);
+        expect((caught as SkillManifestError).code, tc.name).toBe(tc.errorCode);
+      }
+    }
+  });
+
+  it("matches all mcpRedactCases in redactMcpTarget", () => {
+    expect(FIXTURE.mcpRedactCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.mcpRedactCases) {
+      const result = redactMcpTarget(tc.input);
+      expect(result, tc.name).toEqual(tc.expected);
+    }
+  });
+
+  it("matches all shimReportCases in computeShimReport", () => {
+    expect(FIXTURE.shimReportCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.shimReportCases) {
+      if (tc.expectOk) {
+        expect(computeShimReport(tc.input), tc.name).toEqual(tc.expected);
+      } else {
+        let caught: unknown;
+        try {
+          computeShimReport(tc.input);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(ShimReportError);
+        expect((caught as ShimReportError).code, tc.name).toBe(tc.errorCode);
+      }
+    }
+  });
+
+  it("matches all envelopeValidateCases in validateEnvelope", () => {
+    expect(FIXTURE.envelopeValidateCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.envelopeValidateCases) {
+      if (tc.expectOk) {
+        const result = validateEnvelope(tc.kind, tc.input);
+        const expected = tc.expected ?? {};
+        if (tc.kind === "subscription") {
+          expect(result, tc.name).toEqual({
+            ok: true,
+            kind: "subscription",
+            source: expected.source,
+            trust: expected.trust,
+            taint: expected.taint,
+            authorityCeiling: expected.authority_ceiling,
+          });
+        } else {
+          expect(result, tc.name).toEqual(expected);
+        }
+      } else {
+        let caught: unknown;
+        try {
+          validateEnvelope(tc.kind, tc.input);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(EnvelopeValidateError);
+        expect((caught as EnvelopeValidateError).code, tc.name).toBe(tc.errorCode);
+      }
+    }
+  });
+
+  it("matches all subscriptionStepCases in stepSubscription", () => {
+    expect(FIXTURE.subscriptionStepCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.subscriptionStepCases) {
+      if (tc.expectOk) {
+        expect(
+          stepSubscription({
+            state: tc.state as SubscriptionState,
+            event: tc.event as SubscriptionEvent,
+          }),
+          tc.name,
+        ).toEqual({
+          nextState: tc.nextState,
+          action: tc.action,
+          reason: tc.reason,
+        });
+      } else {
+        let caught: unknown;
+        try {
+          stepSubscription({
+            state: tc.state as SubscriptionState,
+            event: tc.event as SubscriptionEvent,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(SubscriptionFsmError);
+        expect((caught as SubscriptionFsmError).code, tc.name).toBe(tc.errorCode);
       }
     }
   });

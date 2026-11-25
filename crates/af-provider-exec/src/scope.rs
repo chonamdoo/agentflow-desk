@@ -21,7 +21,7 @@ impl ProviderTier {
 }
 
 pub fn tier_for_provider(provider: &str) -> Option<ProviderTier> {
-    match provider {
+    match provider.trim().to_ascii_lowercase().as_str() {
         "claude" | "codex" => Some(ProviderTier::Scoped),
         "gemini" | "cursor" | "grok" | "opencode" | "generic-acp" => Some(ProviderTier::Unscoped),
         "agy" => Some(ProviderTier::External),

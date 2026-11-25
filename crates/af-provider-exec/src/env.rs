@@ -137,35 +137,30 @@ pub fn is_secret_env_key(key: &str) -> bool {
     })
 }
 
-fn to_upper_set(keys: &BTreeSet<String>) -> BTreeSet<String> {
-    keys.iter().map(|key| key.to_uppercase()).collect()
+fn contains_ci(set: &BTreeSet<String>, key: &str) -> bool {
+    set.iter().any(|item| item.eq_ignore_ascii_case(key))
 }
 
-fn is_allowed_with_upper_sets(
-    key: &str,
-    allow_upper: &BTreeSet<String>,
-    strip_upper: &BTreeSet<String>,
-) -> bool {
+fn is_allowed_ci(key: &str, allow: &BTreeSet<String>, strip: &BTreeSet<String>) -> bool {
     if !is_valid_env_key(key) {
         return false;
     }
-    let upper = key.to_uppercase();
-    if strip_upper.contains(&upper) {
+    if contains_ci(strip, key) {
         return false;
     }
     if starts_with_ci(key, b"CODEDEN_")
         || starts_with_ci(key, b"AF_TEST_")
-        || BLOCKED_EXACT.contains(&upper.as_str())
+        || BLOCKED_EXACT.iter().any(|b| b.eq_ignore_ascii_case(key))
     {
         return false;
     }
-    if allow_upper.contains(&upper) {
+    if contains_ci(allow, key) {
         return true;
     }
     if is_secret_env_key(key) {
         return false;
     }
-    if ALLOWED_EXACT.contains(&upper.as_str()) {
+    if ALLOWED_EXACT.iter().any(|a| a.eq_ignore_ascii_case(key)) {
         return true;
     }
     ALLOWED_IDENT_PREFIXES
@@ -174,9 +169,7 @@ fn is_allowed_with_upper_sets(
 }
 
 pub fn should_keep_key(key: &str, allow: &BTreeSet<String>, strip: &BTreeSet<String>) -> bool {
-    let allow_upper = to_upper_set(allow);
-    let strip_upper = to_upper_set(strip);
-    is_allowed_with_upper_sets(key, &allow_upper, &strip_upper)
+    is_allowed_ci(key, allow, strip)
 }
 
 pub fn sanitize_map(
@@ -184,13 +177,9 @@ pub fn sanitize_map(
     allow: &BTreeSet<String>,
     strip: &BTreeSet<String>,
 ) -> BTreeMap<String, String> {
-    let allow_upper = to_upper_set(allow);
-    let strip_upper = to_upper_set(strip);
     let mut output = BTreeMap::new();
     for (key, value) in input {
-        if !is_valid_env_value(value)
-            || !is_allowed_with_upper_sets(key, &allow_upper, &strip_upper)
-        {
+        if !is_valid_env_value(value) || !is_allowed_ci(key, allow, strip) {
             continue;
         }
         output.insert(key.clone(), value.clone());
@@ -203,15 +192,11 @@ pub fn sanitize_to_json_string(
     allow: &BTreeSet<String>,
     strip: &BTreeSet<String>,
 ) -> String {
-    let allow_upper = to_upper_set(allow);
-    let strip_upper = to_upper_set(strip);
     let mut out = String::with_capacity(input.len() * 24 + 2);
     out.push('{');
     let mut first = true;
     for (key, value) in input {
-        if !is_valid_env_value(value)
-            || !is_allowed_with_upper_sets(key, &allow_upper, &strip_upper)
-        {
+        if !is_valid_env_value(value) || !is_allowed_ci(key, allow, strip) {
             continue;
         }
         if !first {
@@ -278,20 +263,24 @@ pub fn parse_env_json(raw: &str) -> ExecResult<BTreeMap<String, String>> {
     Ok(map)
 }
 
-pub fn read_bounded_utf8<R: Read>(mut reader: R) -> ExecResult<String> {
+pub fn read_bounded_utf8_with_limit<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    label: &str,
+) -> ExecResult<String> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         let count = reader
             .read(&mut chunk)
-            .map_err(|err| ExecError::io(format!("failed reading env json from stdin: {err}")))?;
+            .map_err(|err| ExecError::io(format!("failed reading {label} from stdin: {err}")))?;
         if count == 0 {
             break;
         }
-        if bytes.len() + count > MAX_ENV_JSON_BYTES {
+        if bytes.len() + count > max_bytes {
             return Err(ExecError::new(
                 "input_too_large",
-                format!("env json exceeds {MAX_ENV_JSON_BYTES} bytes"),
+                format!("{label} exceeds {max_bytes} bytes"),
                 2,
             ));
         }
@@ -304,6 +293,10 @@ pub fn read_bounded_utf8<R: Read>(mut reader: R) -> ExecResult<String> {
             2,
         )
     })
+}
+
+pub fn read_bounded_utf8<R: Read>(reader: R) -> ExecResult<String> {
+    read_bounded_utf8_with_limit(reader, MAX_ENV_JSON_BYTES, "env json")
 }
 
 pub fn to_json_object(env_map: &BTreeMap<String, String>) -> JsonValue {

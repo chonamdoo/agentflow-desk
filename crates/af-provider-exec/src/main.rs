@@ -7,13 +7,17 @@ use std::process::ExitCode;
 
 use af_provider_exec::bench::{self, BenchOptions};
 use af_provider_exec::env;
+use af_provider_exec::envelope;
 use af_provider_exec::error::{ExecError, ExecResult};
 use af_provider_exec::harness;
 use af_provider_exec::json::JsonValue;
 use af_provider_exec::lock::{self, VerifyLockRequest};
+use af_provider_exec::mcp_redact;
 use af_provider_exec::rpc;
 use af_provider_exec::scope;
 use af_provider_exec::sha256;
+use af_provider_exec::shim_report;
+use af_provider_exec::skill_manifest;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +49,11 @@ fn dispatch(args: &[String]) -> ExecResult<Option<String>> {
             run_frame_rpc(rest)?;
             Ok(None)
         }
+        "verify-skill-manifest" => run_verify_skill_manifest(rest).map(Some),
+        "redact-mcp-target" => run_redact_mcp_target(rest).map(Some),
+        "shim-report" => run_shim_report(rest).map(Some),
+        "validate-envelope" => run_validate_envelope(rest).map(Some),
+        "subscription-step" => run_subscription_step(rest).map(Some),
         "bench" => run_bench(rest).map(Some),
         "--help" | "-h" | "help" => Ok(Some(usage_summary().to_string())),
         "--version" | "-V" => Ok(Some(env!("CARGO_PKG_VERSION").to_string())),
@@ -56,7 +65,7 @@ fn dispatch(args: &[String]) -> ExecResult<Option<String>> {
 }
 
 fn usage_summary() -> &'static str {
-    "usage: af-provider-exec <sha256|verify-lock|check-scope|sanitize-env|resolve-harness|frame-rpc|bench> [options]"
+    "usage: af-provider-exec <sha256|verify-lock|check-scope|sanitize-env|resolve-harness|frame-rpc|verify-skill-manifest|redact-mcp-target|shim-report|validate-envelope|subscription-step|bench> [options]"
 }
 
 fn next_flag_value(args: &[String], index: &mut usize, flag: &str) -> ExecResult<String> {
@@ -354,4 +363,176 @@ fn run_bench(args: &[String]) -> ExecResult<String> {
 
     let report = bench::run_bench_with_options(&options)?;
     Ok(report.to_json_string())
+}
+
+fn run_verify_skill_manifest(args: &[String]) -> ExecResult<String> {
+    let mut root: Option<PathBuf> = None;
+    let mut use_stdin = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => {
+                root = Some(PathBuf::from(next_flag_value(args, &mut index, "--root")?));
+            }
+            "--stdin" => {
+                use_stdin = true;
+            }
+            flag => {
+                return Err(ExecError::invalid_args(format!(
+                    "unexpected argument '{flag}' for verify-skill-manifest"
+                )));
+            }
+        }
+        index += 1;
+    }
+
+    if !use_stdin {
+        return Err(ExecError::invalid_args(
+            "verify-skill-manifest requires --stdin",
+        ));
+    }
+    let root_dir =
+        root.ok_or_else(|| ExecError::invalid_args("verify-skill-manifest requires --root <abs>"))?;
+    let raw = env::read_bounded_utf8_with_limit(
+        io::stdin().lock(),
+        skill_manifest::MAX_SKILL_MANIFEST_BYTES,
+        "skill manifest",
+    )
+    .map_err(|err| ExecError::new("invalid_manifest", err.message, 2))?;
+    let out = skill_manifest::verify_skill_manifest_str(&root_dir, &raw)?;
+    Ok(out.to_json_string())
+}
+
+fn run_redact_mcp_target(args: &[String]) -> ExecResult<String> {
+    let mut use_stdin = false;
+    for arg in args {
+        match arg.as_str() {
+            "--stdin" => use_stdin = true,
+            flag => {
+                return Err(ExecError::invalid_args(format!(
+                    "unexpected argument '{flag}' for redact-mcp-target"
+                )));
+            }
+        }
+    }
+    if !use_stdin {
+        return Err(ExecError::invalid_args(
+            "redact-mcp-target requires --stdin",
+        ));
+    }
+    let raw = env::read_bounded_utf8_with_limit(
+        io::stdin().lock(),
+        mcp_redact::MAX_REDACT_INPUT_BYTES,
+        "redact record",
+    )?;
+    let out = mcp_redact::redact_mcp_target_str(&raw)?;
+    Ok(out.to_json_string())
+}
+
+fn run_shim_report(args: &[String]) -> ExecResult<String> {
+    let mut zero_days: Option<i64> = None;
+    let mut use_stdin = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--zero-days" => {
+                let raw = next_flag_value(args, &mut index, "--zero-days")?;
+                zero_days = Some(raw.parse::<i64>().map_err(|_| {
+                    ExecError::invalid_args(format!("invalid --zero-days '{raw}'"))
+                })?);
+            }
+            "--stdin" => {
+                use_stdin = true;
+            }
+            flag => {
+                return Err(ExecError::invalid_args(format!(
+                    "unexpected argument '{flag}' for shim-report"
+                )));
+            }
+        }
+        index += 1;
+    }
+
+    if !use_stdin {
+        return Err(ExecError::invalid_args("shim-report requires --stdin"));
+    }
+    let days =
+        zero_days.ok_or_else(|| ExecError::invalid_args("shim-report requires --zero-days <N>"))?;
+    let raw = env::read_bounded_utf8_with_limit(
+        io::stdin().lock(),
+        shim_report::MAX_SHIM_REPORT_BYTES,
+        "shim report",
+    )
+    .map_err(|err| ExecError::new("invalid_report_input", err.message, 2))?;
+    let out = shim_report::compute_shim_report(days, &raw)?;
+    Ok(out.to_json_string())
+}
+
+fn run_validate_envelope(args: &[String]) -> ExecResult<String> {
+    let mut kind: Option<String> = None;
+    let mut use_stdin = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--kind" => {
+                kind = Some(next_flag_value(args, &mut index, "--kind")?);
+            }
+            "--stdin" => {
+                use_stdin = true;
+            }
+            flag => {
+                return Err(ExecError::invalid_args(format!(
+                    "unexpected argument '{flag}' for validate-envelope"
+                )));
+            }
+        }
+        index += 1;
+    }
+
+    if !use_stdin {
+        return Err(ExecError::invalid_args(
+            "validate-envelope requires --stdin",
+        ));
+    }
+    let kind_str = kind.ok_or_else(|| {
+        ExecError::invalid_args("validate-envelope requires --kind extension|subscription")
+    })?;
+    let raw = env::read_bounded_utf8_with_limit(
+        io::stdin().lock(),
+        envelope::MAX_ENVELOPE_BYTES,
+        "envelope",
+    )
+    .map_err(|err| ExecError::new("invalid_envelope", err.message, 2))?;
+    let out = envelope::validate_envelope_str(&kind_str, &raw)?;
+    Ok(out.to_json_string())
+}
+
+fn run_subscription_step(args: &[String]) -> ExecResult<String> {
+    let mut use_stdin = false;
+    for arg in args {
+        match arg.as_str() {
+            "--stdin" => use_stdin = true,
+            flag => {
+                return Err(ExecError::invalid_args(format!(
+                    "unexpected argument '{flag}' for subscription-step"
+                )));
+            }
+        }
+    }
+    if !use_stdin {
+        return Err(ExecError::invalid_args(
+            "subscription-step requires --stdin",
+        ));
+    }
+    let raw = env::read_bounded_utf8_with_limit(
+        io::stdin().lock(),
+        envelope::MAX_ENVELOPE_BYTES,
+        "subscription step",
+    )
+    .map_err(|err| ExecError::new("invalid_envelope", err.message, 2))?;
+    let out = envelope::subscription_step_str(&raw)?;
+    Ok(out.to_json_string())
 }

@@ -138,7 +138,7 @@ function runNativeScopeCheck(
     const raw = String(err.stdout ?? "") || String(err.stderr ?? "");
     try {
       const parsed = JSON.parse(raw.trim()) as { code?: unknown; message?: unknown };
-      if (parsed.code === "unsupported") {
+      if (parsed.code === "unsupported" || (scoped && parsed.code === "unknown_provider")) {
         const message =
           typeof parsed.message === "string" && parsed.message.length > 0
             ? parsed.message

@@ -62,7 +62,8 @@ impl Sha256 {
         }
         let mut chunks = data.chunks_exact(64);
         for chunk in &mut chunks {
-            self.compress(chunk);
+            let block: &[u8; 64] = chunk.try_into().expect("exact 64-byte chunk");
+            self.compress(block);
         }
         let remainder = chunks.remainder();
         if !remainder.is_empty() {
@@ -93,7 +94,7 @@ impl Sha256 {
         digest
     }
 
-    fn compress(&mut self, chunk: &[u8]) {
+    fn compress(&mut self, chunk: &[u8; 64]) {
         let mut schedule = [0u32; 64];
         for (index, slot) in schedule.iter_mut().take(16).enumerate() {
             let offset = index * 4;
@@ -166,7 +167,7 @@ pub fn digest_hex(data: &[u8]) -> String {
 
 pub fn digest_reader<R: Read>(mut reader: R) -> ExecResult<String> {
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 65536];
+    let mut buffer = [0u8; 8192];
     loop {
         let read = reader
             .read(&mut buffer)
