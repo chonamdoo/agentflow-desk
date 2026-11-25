@@ -1033,6 +1033,66 @@
       "errorCode": "invalid_envelope"
     },
     {
+      "name": "accepts_extension_entry_255_utf8_bytes_multibyte",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한",
+        "shims": ["mcp_tasks_polyfill"]
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "extension",
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한",
+        "shims": ["mcp_tasks_polyfill"],
+        "metadata": {}
+      },
+      "errorCode": null
+    },
+    {
+      "name": "accepts_extension_entry_256_utf8_bytes_multibyte",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한a",
+        "shims": ["mcp_tasks_polyfill"]
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "extension",
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한a",
+        "shims": ["mcp_tasks_polyfill"],
+        "metadata": {}
+      },
+      "errorCode": null
+    },
+    {
+      "name": "rejects_extension_entry_259_utf8_bytes_multibyte",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한abcd",
+        "shims": ["mcp_tasks_polyfill"]
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
       "name": "subscription_watch_forces_taint_1_and_clamps_ceiling_to_1",
       "kind": "subscription",
       "input": {

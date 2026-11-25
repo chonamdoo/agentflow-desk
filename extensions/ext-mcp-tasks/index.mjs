@@ -41,6 +41,10 @@ export function normalizeTaskWirePayload(payload, protocolVersion) {
   };
 }
 
+function resolveDenialCode(outcome, fallbackCode) {
+  return typeof outcome?.code === "string" && outcome.code.length > 0 ? outcome.code : fallbackCode;
+}
+
 export function createExtension(host) {
   const shimId = "mcp_tasks_polyfill";
   return {
@@ -66,6 +70,15 @@ export function createExtension(host) {
           toolName: request.toolName,
           shimId,
         });
+        if (!created || (typeof created === "object" && created.ok === false)) {
+          const code = resolveDenialCode(created, "task_create_failed");
+          host.log({
+            capability: "io.modelcontextprotocol/tasks",
+            event: "shim_tasks_create",
+            code,
+          });
+          return { ok: false, shimId, code, metadata: host.metadata };
+        }
         host.log({
           capability: "io.modelcontextprotocol/tasks",
           event: "shim_tasks_create",
@@ -80,7 +93,13 @@ export function createExtension(host) {
           event: "shim_tasks_get",
           code: task ? "ok" : "not_found",
         });
-        return { ok: Boolean(task), shimId, task, metadata: host.metadata };
+        return {
+          ok: Boolean(task),
+          shimId,
+          task,
+          ...(task ? {} : { code: "not_found" }),
+          metadata: host.metadata,
+        };
       }
       if (op === "tasks/update") {
         const updated = await ledger.updateTask(
@@ -89,15 +108,50 @@ export function createExtension(host) {
           request.inputResponses ?? {},
           request,
         );
+        if (!updated || (typeof updated === "object" && updated.ok === false)) {
+          const code = resolveDenialCode(updated, "approval_denied");
+          host.log({
+            capability: "io.modelcontextprotocol/tasks",
+            event: "shim_tasks_update",
+            code,
+          });
+          return {
+            ok: false,
+            shimId,
+            code,
+            ...(typeof updated?.sendIntentId === "string"
+              ? { sendIntentId: updated.sendIntentId }
+              : {}),
+            metadata: host.metadata,
+          };
+        }
+        const task = typeof updated === "object" && "task" in updated ? updated.task : updated;
         host.log({
           capability: "io.modelcontextprotocol/tasks",
           event: "shim_tasks_update",
           code: "ok",
         });
-        return { ok: true, shimId, task: updated, metadata: host.metadata };
+        return {
+          ok: true,
+          shimId,
+          task,
+          ...(typeof updated === "object" && typeof updated.sendIntentId === "string"
+            ? { sendIntentId: updated.sendIntentId }
+            : {}),
+          metadata: host.metadata,
+        };
       }
       if (op === "tasks/cancel") {
         const cancelled = await ledger.cancelTask(request.serverId, request.taskId);
+        if (!cancelled || (typeof cancelled === "object" && cancelled.ok === false)) {
+          const code = resolveDenialCode(cancelled, "task_cancel_failed");
+          host.log({
+            capability: "io.modelcontextprotocol/tasks",
+            event: "shim_tasks_cancel",
+            code,
+          });
+          return { ok: false, shimId, code, metadata: host.metadata };
+        }
         host.log({
           capability: "io.modelcontextprotocol/tasks",
           event: "shim_tasks_cancel",

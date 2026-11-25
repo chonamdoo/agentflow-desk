@@ -68,6 +68,24 @@ fn usage_summary() -> &'static str {
     "usage: af-provider-exec <sha256|verify-lock|check-scope|sanitize-env|resolve-harness|frame-rpc|verify-skill-manifest|redact-mcp-target|shim-report|validate-envelope|subscription-step|bench> [options]"
 }
 
+fn unexpected_arg(flag: &str, cmd: &str) -> ExecError {
+    ExecError::invalid_args(format!("unexpected argument '{flag}' for {cmd}"))
+}
+
+fn require_stdin_only(args: &[String], cmd: &str) -> ExecResult<()> {
+    let mut use_stdin = false;
+    for arg in args {
+        match arg.as_str() {
+            "--stdin" => use_stdin = true,
+            flag => return Err(unexpected_arg(flag, cmd)),
+        }
+    }
+    if !use_stdin {
+        return Err(ExecError::invalid_args(format!("{cmd} requires --stdin")));
+    }
+    Ok(())
+}
+
 fn next_flag_value(args: &[String], index: &mut usize, flag: &str) -> ExecResult<String> {
     *index += 1;
     args.get(*index)
@@ -92,11 +110,7 @@ fn run_sha256(args: &[String]) -> ExecResult<String> {
             "--json" => {
                 as_json = true;
             }
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for sha256"
-                )));
-            }
+            flag => return Err(unexpected_arg(flag, "sha256")),
         }
         index += 1;
     }
@@ -142,11 +156,7 @@ fn run_verify_lock(args: &[String]) -> ExecResult<String> {
             "--provider" => {
                 provider = Some(next_flag_value(args, &mut index, "--provider")?);
             }
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for verify-lock"
-                )));
-            }
+            flag => return Err(unexpected_arg(flag, "verify-lock")),
         }
         index += 1;
     }
@@ -175,11 +185,7 @@ fn run_check_scope(args: &[String]) -> ExecResult<String> {
             "--scoped" => {
                 scoped = true;
             }
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for check-scope"
-                )));
-            }
+            flag => return Err(unexpected_arg(flag, "check-scope")),
         }
         index += 1;
     }
@@ -235,11 +241,7 @@ fn run_sanitize_env(args: &[String]) -> ExecResult<String> {
             "--strip" => collect_flag_keys(args, &mut index, "--strip", &mut strip)?,
             "--stdin" => force_stdin = true,
             "--from-env" => force_env = true,
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for sanitize-env"
-                )));
-            }
+            flag => return Err(unexpected_arg(flag, "sanitize-env")),
         }
         index += 1;
     }
@@ -275,11 +277,7 @@ fn run_resolve_harness(args: &[String]) -> ExecResult<String> {
                 let flag = args[index].as_str();
                 name = Some(next_flag_value(args, &mut index, flag)?);
             }
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for resolve-harness"
-                )));
-            }
+            flag => return Err(unexpected_arg(flag, "resolve-harness")),
         }
         index += 1;
     }
@@ -308,11 +306,7 @@ fn run_frame_rpc(args: &[String]) -> ExecResult<()> {
                     )));
                 }
             }
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for frame-rpc"
-                )));
-            }
+            flag => return Err(unexpected_arg(flag, "frame-rpc")),
         }
         index += 1;
     }
@@ -328,6 +322,8 @@ fn run_frame_rpc(args: &[String]) -> ExecResult<()> {
 fn run_bench(args: &[String]) -> ExecResult<String> {
     let mut options = BenchOptions::new(1000);
     options.enforce_speed_gate = !cfg!(debug_assertions);
+    let mut custom_runtimes = false;
+    let mut allow_missing_runtime = false;
     let mut index = 0;
 
     while index < args.len() {
@@ -340,6 +336,10 @@ fn run_bench(args: &[String]) -> ExecResult<String> {
             }
             "--require-runtime" => {
                 let raw = next_flag_value(args, &mut index, "--require-runtime")?;
+                if !custom_runtimes {
+                    options.require_runtimes.clear();
+                    custom_runtimes = true;
+                }
                 match raw.as_str() {
                     "node" | "bun" => options.require_runtimes.push(raw),
                     "all" => {
@@ -353,13 +353,16 @@ fn run_bench(args: &[String]) -> ExecResult<String> {
                     }
                 }
             }
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for bench"
-                )));
+            "--allow-missing-runtime" => {
+                allow_missing_runtime = true;
             }
+            flag => return Err(unexpected_arg(flag, "bench")),
         }
         index += 1;
+    }
+
+    if allow_missing_runtime {
+        options.require_runtimes.clear();
     }
 
     let report = bench::run_bench_with_options(&options)?;
@@ -379,11 +382,7 @@ fn run_verify_skill_manifest(args: &[String]) -> ExecResult<String> {
             "--stdin" => {
                 use_stdin = true;
             }
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for verify-skill-manifest"
-                )));
-            }
+            flag => return Err(unexpected_arg(flag, "verify-skill-manifest")),
         }
         index += 1;
     }
@@ -406,22 +405,7 @@ fn run_verify_skill_manifest(args: &[String]) -> ExecResult<String> {
 }
 
 fn run_redact_mcp_target(args: &[String]) -> ExecResult<String> {
-    let mut use_stdin = false;
-    for arg in args {
-        match arg.as_str() {
-            "--stdin" => use_stdin = true,
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for redact-mcp-target"
-                )));
-            }
-        }
-    }
-    if !use_stdin {
-        return Err(ExecError::invalid_args(
-            "redact-mcp-target requires --stdin",
-        ));
-    }
+    require_stdin_only(args, "redact-mcp-target")?;
     let raw = env::read_bounded_utf8_with_limit(
         io::stdin().lock(),
         mcp_redact::MAX_REDACT_INPUT_BYTES,
@@ -448,11 +432,7 @@ fn run_shim_report(args: &[String]) -> ExecResult<String> {
             "--stdin" => {
                 use_stdin = true;
             }
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for shim-report"
-                )));
-            }
+            flag => return Err(unexpected_arg(flag, "shim-report")),
         }
         index += 1;
     }
@@ -486,11 +466,7 @@ fn run_validate_envelope(args: &[String]) -> ExecResult<String> {
             "--stdin" => {
                 use_stdin = true;
             }
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for validate-envelope"
-                )));
-            }
+            flag => return Err(unexpected_arg(flag, "validate-envelope")),
         }
         index += 1;
     }
@@ -519,22 +495,7 @@ fn run_validate_envelope(args: &[String]) -> ExecResult<String> {
 }
 
 fn run_subscription_step(args: &[String]) -> ExecResult<String> {
-    let mut use_stdin = false;
-    for arg in args {
-        match arg.as_str() {
-            "--stdin" => use_stdin = true,
-            flag => {
-                return Err(ExecError::invalid_args(format!(
-                    "unexpected argument '{flag}' for subscription-step"
-                )));
-            }
-        }
-    }
-    if !use_stdin {
-        return Err(ExecError::invalid_args(
-            "subscription-step requires --stdin",
-        ));
-    }
+    require_stdin_only(args, "subscription-step")?;
     let raw = env::read_bounded_utf8_with_limit(
         io::stdin().lock(),
         envelope::MAX_ENVELOPE_BYTES,

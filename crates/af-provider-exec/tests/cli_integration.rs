@@ -1012,5 +1012,68 @@ fn cli_p5_subcommands_end_to_end() {
         r#"{"action":"close_now","next_state":"closing","reason":"aborted"}"#
     );
 
+    let entry_256 = format!("{}a", "한".repeat(85));
+    assert_eq!(entry_256.len(), 256);
+    let ok_256 = serde_env_cli(&entry_256);
+    assert!(ok_256.status.success());
+
+    let entry_259 = format!("{}abcd", "한".repeat(85));
+    assert_eq!(entry_259.chars().count(), 89);
+    assert_eq!(entry_259.len(), 259);
+    let bad_259 = serde_env_cli(&entry_259);
+    assert_eq!(bad_259.status.code(), Some(2));
+    let bad_259_json =
+        json::parse(String::from_utf8_lossy(&bad_259.stderr).trim()).expect("err json");
+    assert_eq!(
+        bad_259_json
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("invalid_envelope")
+    );
+
+    let missing_rt = Command::new(bin_path())
+        .args(["bench", "--iterations", "5"])
+        .env("PATH", "/nonexistent-bin-dir")
+        .output()
+        .expect("run bench without node/bun");
+    assert_eq!(missing_rt.status.code(), Some(2));
+    let missing_rt_json =
+        json::parse(String::from_utf8_lossy(&missing_rt.stderr).trim()).expect("err json");
+    assert_eq!(
+        missing_rt_json
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("runtime_unavailable")
+    );
+
+    let opt_out_rt = Command::new(bin_path())
+        .args(["bench", "--iterations", "5", "--allow-missing-runtime"])
+        .env("PATH", "/nonexistent-bin-dir")
+        .output()
+        .expect("run bench with --allow-missing-runtime");
+    assert!(opt_out_rt.status.success());
+
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn serde_env_cli(entry: &str) -> std::process::Output {
+    let payload = format!(
+        r#"{{"schema":1,"id":"ext-mcp-tasks","capability":"io.modelcontextprotocol/tasks","entry":"{entry}","shims":["mcp_tasks_polyfill"]}}"#
+    );
+    let mut child = Command::new(bin_path())
+        .args(["validate-envelope", "--kind", "extension", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn validate-envelope");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(payload.as_bytes())
+        .expect("write");
+    child.wait_with_output().expect("wait")
 }

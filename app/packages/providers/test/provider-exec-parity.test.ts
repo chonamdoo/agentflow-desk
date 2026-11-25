@@ -390,6 +390,14 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
 
   it("matches all envelopeValidateCases in validateEnvelope", () => {
     expect(FIXTURE.envelopeValidateCases.length).toBeGreaterThan(0);
+    const multibyteNames = FIXTURE.envelopeValidateCases
+      .filter((tc) => tc.name.includes("utf8_bytes_multibyte"))
+      .map((tc) => tc.name);
+    expect(multibyteNames).toEqual([
+      "accepts_extension_entry_255_utf8_bytes_multibyte",
+      "accepts_extension_entry_256_utf8_bytes_multibyte",
+      "rejects_extension_entry_259_utf8_bytes_multibyte",
+    ]);
     for (const tc of FIXTURE.envelopeValidateCases) {
       if (tc.expectOk) {
         const result = validateEnvelope(tc.kind, tc.input);

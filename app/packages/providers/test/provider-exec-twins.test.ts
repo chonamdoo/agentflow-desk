@@ -40,6 +40,9 @@ const PROVIDERS_DIST = resolve(import.meta.dirname, "../dist/index.js");
 const EXT_MCP_FILES_URL = pathToFileURL(
   resolve(import.meta.dirname, "../../../../extensions/ext-mcp-files/index.mjs"),
 ).href;
+const EXT_MCP_SKILLS_URL = pathToFileURL(
+  resolve(import.meta.dirname, "../../../../extensions/ext-mcp-skills/index.mjs"),
+).href;
 const EXT_MCP_TASKS_URL = pathToFileURL(
   resolve(import.meta.dirname, "../../../../extensions/ext-mcp-tasks/index.mjs"),
 ).href;
@@ -452,24 +455,119 @@ describe("Phase-5 TS twins and Rust af-provider-exec CLI integration", () => {
     const updateRes = await tasksExt.invoke(updateReq);
     expect(updateRes.ok).toBe(true);
     expect(capturedArgs).toEqual(["srv-1", "t-1", { ok: true }, updateReq]);
+
+    const deniedTasksExt = tasksMod.createExtension({
+      metadata: { scope: "test" },
+      shim: () => {},
+      log: () => {},
+      ports: {
+        taskLedger: {
+          updateTask: async () => ({
+            ok: false,
+            code: "not_consumable",
+            sendIntentId: "intent_1",
+          }),
+        },
+      },
+    });
+    const deniedUpdateRes = await deniedTasksExt.invoke(updateReq);
+    expect(deniedUpdateRes).toMatchObject({
+      ok: false,
+      shimId: "mcp_tasks_polyfill",
+      code: "not_consumable",
+      sendIntentId: "intent_1",
+    });
+
+    const skillsMod = (await import(EXT_MCP_SKILLS_URL)) as {
+      createExtension: (host: Record<string, unknown>) => {
+        invoke: (req: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      };
+    };
+    const skillCalls: string[] = [];
+    const skillsExt = skillsMod.createExtension({
+      metadata: { scope: "test" },
+      shim: () => {},
+      log: () => {},
+      ports: {
+        skillGate: {
+          listSkills: async () => {
+            skillCalls.push("native:skills/list");
+            return [];
+          },
+          stageSkillManifest: async () => {
+            skillCalls.push("native:skills/get");
+            return {};
+          },
+          listTools: async () => {
+            skillCalls.push("tools/list");
+            return { tools: [{ name: "get_skill" }] };
+          },
+          callTool: async (input: Record<string, unknown>) => {
+            skillCalls.push(`tools/call:${String(input.toolName)}`);
+            return { content: [{ type: "text", text: "# Skill" }] };
+          },
+          listResources: async () => {
+            skillCalls.push("resources/list");
+            return { resources: [{ uri: "skill://generic/SKILL.md", name: "generic" }] };
+          },
+          readSkillResource: async (input: Record<string, unknown>) => {
+            skillCalls.push(`resources/read:${String(input.uri)}`);
+            return [{ uri: input.uri, text: "# Skill" }];
+          },
+        },
+      },
+    });
+
+    const unavailableSkills = await skillsExt.invoke({
+      operation: "skills/list",
+      serverId: "srv-1",
+      capabilities: {},
+    });
+    expect(unavailableSkills).toMatchObject({ ok: false, code: "capability_unavailable" });
+    expect(skillCalls).toEqual([]);
+
+    const toolsSkillsList = await skillsExt.invoke({
+      operation: "skills/list",
+      serverId: "srv-1",
+      capabilities: { tools: {}, resources: {} },
+    });
+    expect(toolsSkillsList).toMatchObject({ ok: true, shimId: "mcp_skills_polyfill" });
+
+    const toolsSkillsGet = await skillsExt.invoke({
+      operation: "skills/get",
+      serverId: "srv-1",
+      skillUri: "skill://generic/SKILL.md",
+      capabilities: { tools: {} },
+    });
+    expect(toolsSkillsGet).toMatchObject({ ok: true, shimId: "mcp_skills_polyfill" });
+    expect(skillCalls).not.toContain("native:skills/list");
+    expect(skillCalls).not.toContain("native:skills/get");
+    expect(skillCalls).toContain("tools/list");
+    expect(skillCalls).toContain("tools/call:get_skill");
   });
 
   it("proves Rust bench beats compiled TS twins across all parity hotpaths and CLI wall-time", () => {
-    const res = runRustCli(["bench", "--iterations", "200", "--require-runtime", "all"]);
+    const res = runRustCli(["bench", "--iterations", "200"]);
     expect(res.status).toBe(0);
     const report = JSON.parse(res.stdout) as {
       ok: boolean;
-      rust: Record<string, { total_ms?: number }> & { total_ms: number; startup_ms: number };
+      rust: Record<string, { total_ms?: number }> & {
+        total_ms: number;
+        startup_ms: number;
+        sha256_cli_wall_ms: number;
+      };
       comparisons: {
         node: {
           available: boolean;
           startup_ms: number;
+          sha256_cli_wall_ms: number;
           in_process: { total_ms: number };
           per_path_speedup: Record<string, number>;
         };
         bun: {
           available: boolean;
           startup_ms: number;
+          sha256_cli_wall_ms: number;
           in_process: { total_ms: number };
           per_path_speedup: Record<string, number>;
         };
@@ -497,6 +595,10 @@ describe("Phase-5 TS twins and Rust af-provider-exec CLI integration", () => {
     expect(report.rust.total_ms).toBeLessThan(report.comparisons.bun.in_process.total_ms);
     expect(report.rust.startup_ms).toBeLessThan(report.comparisons.node.startup_ms);
     expect(report.rust.startup_ms).toBeLessThan(report.comparisons.bun.startup_ms);
+    expect(report.rust.sha256_cli_wall_ms).toBeLessThan(report.comparisons.node.sha256_cli_wall_ms);
+    expect(report.rust.sha256_cli_wall_ms).toBeLessThan(report.comparisons.bun.sha256_cli_wall_ms);
+    expect(report.comparisons.node.per_path_speedup.sha256_cli).toBeGreaterThan(1);
+    expect(report.comparisons.bun.per_path_speedup.sha256_cli).toBeGreaterThan(1);
     for (const key of [
       "sanitize_env",
       "frame_rpc",

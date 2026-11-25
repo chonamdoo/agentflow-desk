@@ -146,7 +146,7 @@ export function validateExtensionEnvelope(input: unknown): NormalizedExtensionEn
   const entry = root.entry;
   if (
     entry.length === 0 ||
-    entry.length > 256 ||
+    Buffer.byteLength(entry, "utf8") > 256 ||
     hasControlChars(entry) ||
     entry.startsWith("/") ||
     entry.includes("\\") ||
