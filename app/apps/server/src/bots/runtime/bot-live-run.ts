@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { ProviderCapabilities } from "@codeden/contracts";
 import type { BotRecord } from "@codeden/contracts/bots";
 import { isLocalEndpointHarness, resolveProviderIdForHarness } from "@codeden/providers";
+import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import { type RunnerPort, runnerErrorCode } from "../../services/runner-port";
 import { runnerOneShot } from "../../services/utility";
+import type { AfDelegationManager } from "../af-delegation/af-delegation";
 import { isEstopFlagActive } from "../core/bot-validation";
+import type { FakeHarness, FakeHarnessScriptEvent } from "../harness/fake-harness";
 import {
   type ArtifactVault,
   detectSecretLeaks,
@@ -17,6 +21,7 @@ import {
   createBotRunRuntime,
   type ExecuteBotRunOptions,
   executeL0NeedsYouGate,
+  hasSqliteTable,
   mapRoleToRunDomain,
   sha256Hex,
   startBotRunWithStep,
@@ -37,10 +42,20 @@ export interface BotModelBindingInfo {
   readonly endpoint: string | null;
 }
 
+export interface ExpectedBotBindingSpec {
+  readonly harness?: string;
+  readonly model?: string;
+  readonly providerId?: string;
+}
+
 export interface BotModelExecutionRequest {
   readonly bot: BotRecord;
   readonly binding: BotModelBindingInfo | null;
   readonly prompt: string;
+  readonly instructionsMd?: string;
+  readonly allowedMcpTools?: readonly string[];
+  readonly expectedBinding?: ExpectedBotBindingSpec;
+  readonly requiredCapabilities?: readonly string[];
   readonly projectId?: string;
   readonly signal?: AbortSignal;
 }
@@ -73,9 +88,24 @@ export interface CreateRunnerBotModelExecutorOptions {
   };
 }
 
+export interface BotCodingDelegationOptions {
+  readonly manager: AfDelegationManager;
+  readonly repoId: string;
+  readonly allowedRepoIds: readonly string[];
+  readonly task: string;
+  readonly acceptance: string;
+  readonly taint?: 0 | 1;
+  readonly ownerApprovalId?: string;
+}
+
 export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
   readonly modelExecutor?: BotModelExecutor;
   readonly maxConcurrentRuns?: number;
+  readonly instructionsMd?: string;
+  readonly allowedMcpTools?: readonly string[];
+  readonly expectedBinding?: ExpectedBotBindingSpec;
+  readonly requiredCapabilities?: readonly string[];
+  readonly codingDelegation?: BotCodingDelegationOptions;
 }
 
 export type ExecuteBotRunLiveResult =
@@ -279,6 +309,64 @@ function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
   });
 }
 
+function validateExpectedBindingAndCapabilities(opts: {
+  readonly target: { readonly providerId: string; readonly model?: string };
+  readonly binding: BotModelBindingInfo | null;
+  readonly expectedBinding?: ExpectedBotBindingSpec;
+  readonly allowedMcpTools?: readonly string[];
+  readonly requiredCapabilities?: readonly string[];
+  readonly capabilitiesByProvider: ReadonlyMap<string, ProviderCapabilities>;
+}): void {
+  const { target, binding, expectedBinding } = opts;
+  if (expectedBinding) {
+    if (
+      expectedBinding.harness !== undefined &&
+      binding?.harness.trim().toLowerCase() !== expectedBinding.harness.trim().toLowerCase()
+    ) {
+      throw new BotModelExecutionError(
+        "provider_binding_mismatch",
+        `Expected harness '${expectedBinding.harness}', got '${binding?.harness ?? "none"}'`,
+      );
+    }
+    if (
+      expectedBinding.model !== undefined &&
+      (target.model ?? binding?.model)?.trim() !== expectedBinding.model.trim()
+    ) {
+      throw new BotModelExecutionError(
+        "provider_binding_mismatch",
+        `Expected model '${expectedBinding.model}', got '${target.model ?? binding?.model ?? "none"}'`,
+      );
+    }
+    if (
+      expectedBinding.providerId !== undefined &&
+      target.providerId !== expectedBinding.providerId
+    ) {
+      throw new BotModelExecutionError(
+        "provider_binding_mismatch",
+        `Expected provider '${expectedBinding.providerId}', got '${target.providerId}'`,
+      );
+    }
+  }
+
+  const caps = opts.capabilitiesByProvider.get(target.providerId);
+  if (opts.allowedMcpTools && opts.allowedMcpTools.length > 0 && caps && caps.mcp === false) {
+    throw new BotModelExecutionError(
+      "capability_unavailable",
+      `Provider '${target.providerId}' does not support required capability 'mcp'`,
+    );
+  }
+  if (opts.requiredCapabilities && caps) {
+    for (const cap of opts.requiredCapabilities) {
+      if (caps[cap as keyof ProviderCapabilities] === false) {
+        throw new BotModelExecutionError(
+          "capability_unavailable",
+          `Provider '${target.providerId}' does not support required capability '${cap}'`,
+        );
+      }
+    }
+  }
+}
+
 export function createRunnerBotModelExecutor(
   runner: RunnerPort | undefined,
   options?: CreateRunnerBotModelExecutorOptions,
@@ -298,8 +386,12 @@ export function createRunnerBotModelExecutor(
   return {
     async execute(req: BotModelExecutionRequest): Promise<string> {
       const disabled = resolveDisabledProviders(options);
-      const rawAvailable = runner
-        .providers()
+      const runnerProviders = runner.providers();
+      const capabilitiesByProvider = new Map<string, ProviderCapabilities>();
+      for (const p of runnerProviders) {
+        capabilitiesByProvider.set(p.id, p.capabilities);
+      }
+      const rawAvailable = runnerProviders
         .map((p) => p.id)
         .filter((id) => !isTestOnlyProviderId(id));
       const available = oneShot
@@ -312,6 +404,14 @@ export function createRunnerBotModelExecutor(
         disabled,
         resolveUtilityModel(options),
       );
+      validateExpectedBindingAndCapabilities({
+        target,
+        binding: req.binding,
+        expectedBinding: req.expectedBinding,
+        allowedMcpTools: req.allowedMcpTools,
+        requiredCapabilities: req.requiredCapabilities,
+        capabilitiesByProvider,
+      });
       const model = req.binding ? target.model : (target.model ?? undefined);
       const oneShotRequestId = randomUUID();
       const onAbort = () => {
@@ -329,7 +429,7 @@ export function createRunnerBotModelExecutor(
         response = await awaitWithAbort(
           oneShot.oneShot(target.providerId, {
             prompt: req.prompt,
-            system: req.bot.role,
+            system: req.instructionsMd ?? req.bot.role,
             ...(model ? { model } : {}),
             timeoutMs: LIVE_BOT_ONESHOT_TIMEOUT_MS,
             oneShotRequestId,
@@ -420,7 +520,9 @@ function reconstructPersistedPrompt(runtime: BotRunRuntime, runId: string): stri
     try {
       const parsed = JSON.parse(ev.payloadJson) as { prompt?: unknown };
       if (typeof parsed.prompt === "string") parts.push(parsed.prompt);
-    } catch {}
+    } catch (err) {
+      void err;
+    }
   }
   return parts.join("");
 }
@@ -542,9 +644,513 @@ function terminalRunErrorResult(run: BotRunRecord): {
   };
 }
 
+export function resolveBotInstructionsMd(
+  db: DatabaseSync,
+  botId: string,
+  explicitInstructionsMd?: string,
+): string | undefined {
+  if (explicitInstructionsMd !== undefined) {
+    const trimmed = explicitInstructionsMd.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (!hasSqliteTable(db, "p45_install_intents")) {
+    return undefined;
+  }
+  const row = db
+    .prepare(
+      `SELECT pack_json FROM p45_install_intents
+       WHERE provisioned_bot_id = ? AND state = 'committed' AND pack_json IS NOT NULL
+       ORDER BY updated_at DESC LIMIT 1`,
+    )
+    .get(botId) as { pack_json?: string } | undefined;
+  if (!row?.pack_json) return undefined;
+  try {
+    const parsed = JSON.parse(row.pack_json) as {
+      instructionsMd?: unknown;
+      soulTemplate?: unknown;
+    };
+    if (typeof parsed.instructionsMd === "string" && parsed.instructionsMd.trim().length > 0) {
+      return parsed.instructionsMd.trim();
+    }
+    if (typeof parsed.soulTemplate === "string" && parsed.soulTemplate.trim().length > 0) {
+      return parsed.soulTemplate.trim();
+    }
+  } catch (err) {
+    void err;
+  }
+  return undefined;
+}
+
+export function resolveBotAllowedMcpTools(
+  db: DatabaseSync,
+  botId: string,
+  requestedTools?: readonly string[],
+): readonly string[] {
+  const granted = new Set<string>();
+  if (hasSqliteTable(db, "bot_capabilities")) {
+    const capRows = db
+      .prepare("SELECT capability FROM bot_capabilities WHERE bot_id = ?")
+      .all(botId) as Array<{ capability: string }>;
+    for (const r of capRows) {
+      if (r.capability.length > 0) granted.add(r.capability);
+    }
+  }
+  if (hasSqliteTable(db, "bot_connections")) {
+    const connRows = db
+      .prepare("SELECT connector_id FROM bot_connections WHERE bot_id = ?")
+      .all(botId) as Array<{ connector_id: string }>;
+    for (const r of connRows) {
+      if (r.connector_id.length > 0) granted.add(r.connector_id);
+    }
+  }
+  if (hasSqliteTable(db, "bot_skill_catalog")) {
+    const skillRows = db
+      .prepare("SELECT allowed_tools_json FROM bot_skill_catalog WHERE bot_id = ?")
+      .all(botId) as Array<{ allowed_tools_json: string }>;
+    for (const r of skillRows) {
+      try {
+        const arr = JSON.parse(r.allowed_tools_json) as unknown[];
+        for (const item of arr) {
+          if (typeof item === "string" && item.length > 0) granted.add(item);
+        }
+      } catch (err) {
+        void err;
+      }
+    }
+  }
+
+  if (!requestedTools) {
+    return [...granted].sort();
+  }
+  const hasWildcard = granted.has("*");
+  const allowed: string[] = [];
+  for (const tool of requestedTools) {
+    const prefix = tool.split(".")[0] ?? tool;
+    if (!hasWildcard && !granted.has(tool) && !granted.has(prefix)) {
+      throw new BotModelExecutionError(
+        "capability_unavailable",
+        `Bot '${botId}' is not granted MCP tool '${tool}'`,
+      );
+    }
+    allowed.push(tool);
+  }
+  return [...new Set(allowed)].sort();
+}
+
+export function createFakeHarnessModelExecutor(opts: {
+  readonly harness: FakeHarness;
+  readonly scriptEvents?: readonly FakeHarnessScriptEvent[];
+  readonly scriptJsonl?: string;
+  readonly allowedProviders?: readonly string[];
+  readonly availableCapabilities?: Readonly<Record<string, boolean>>;
+  readonly onToolCall?: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<unknown> | unknown;
+  readonly onSessionStarted?: (info: {
+    readonly sessionId: string;
+    readonly runId: string;
+    readonly request: BotModelExecutionRequest;
+  }) => void;
+}): BotModelExecutor {
+  return {
+    async execute(req: BotModelExecutionRequest): Promise<string> {
+      if (req.expectedBinding?.harness && req.binding?.harness !== req.expectedBinding.harness) {
+        throw new BotModelExecutionError(
+          "provider_binding_mismatch",
+          `Expected harness '${req.expectedBinding.harness}', got '${req.binding?.harness ?? "none"}'`,
+        );
+      }
+      if (req.expectedBinding?.model && req.binding?.model !== req.expectedBinding.model) {
+        throw new BotModelExecutionError(
+          "provider_binding_mismatch",
+          `Expected model '${req.expectedBinding.model}', got '${req.binding?.model ?? "none"}'`,
+        );
+      }
+      if (req.binding && opts.allowedProviders) {
+        const providerId = resolveProviderIdForHarness(req.binding.harness) ?? req.binding.harness;
+        if (!opts.allowedProviders.includes(providerId)) {
+          throw new BotModelExecutionError(
+            "provider_binding_mismatch",
+            `Bound provider '${providerId}' is unavailable; silent fallback forbidden`,
+          );
+        }
+      }
+      if (req.requiredCapabilities && opts.availableCapabilities) {
+        for (const cap of req.requiredCapabilities) {
+          if (opts.availableCapabilities[cap] !== true) {
+            throw new BotModelExecutionError(
+              "capability_unavailable",
+              `Required capability '${cap}' unavailable`,
+            );
+          }
+        }
+      }
+      if (req.allowedMcpTools && req.allowedMcpTools.length > 0 && opts.availableCapabilities) {
+        if (opts.availableCapabilities.mcp === false) {
+          throw new BotModelExecutionError(
+            "capability_unavailable",
+            "Required capability 'mcp' unavailable",
+          );
+        }
+      }
+
+      const session = await opts.harness.start({
+        runId: `fake_${randomUUID().replaceAll("-", "")}`,
+        botId: req.bot.botId,
+        scriptEvents: opts.scriptEvents,
+        scriptJsonl: opts.scriptJsonl,
+      });
+      opts.onSessionStarted?.({
+        sessionId: session.sessionId,
+        runId: session.runId,
+        request: req,
+      });
+
+      const onAbort = () => {
+        void opts.harness.cancel(session.sessionId);
+      };
+      if (req.signal) {
+        if (req.signal.aborted) {
+          onAbort();
+          throw new BotModelExecutionError("E_ESTOP", "Bot execution aborted by E-Stop");
+        }
+        req.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      try {
+        const systemSection = req.instructionsMd ?? req.bot.role;
+        const toolsSection =
+          req.allowedMcpTools && req.allowedMcpTools.length > 0
+            ? `\nAllowed MCP Tools: ${req.allowedMcpTools.join(", ")}`
+            : "";
+        let nextPrompt = `${systemSection}${toolsSection}\n\n${req.prompt}`;
+        const outputs: string[] = [];
+
+        while (true) {
+          const turn = await awaitWithAbort(
+            opts.harness.send(session.sessionId, nextPrompt),
+            req.signal,
+          );
+          if (turn.cancelled) {
+            throw new BotModelExecutionError("E_ESTOP", "FakeHarness session cancelled");
+          }
+          if (turn.event) {
+            if (turn.event.type === "error") {
+              throw new BotModelExecutionError(turn.event.gateId, turn.event.message);
+            }
+            if (turn.event.type === "assistant_text") {
+              outputs.push(turn.event.text);
+            } else if (turn.event.type === "deliverable_draft") {
+              outputs.push(turn.event.content);
+            } else if (turn.event.type === "tool_call") {
+              if (
+                req.allowedMcpTools &&
+                !req.allowedMcpTools.includes(turn.event.toolName) &&
+                !req.allowedMcpTools.includes("*")
+              ) {
+                throw new BotModelExecutionError(
+                  "capability_unavailable",
+                  `Tool '${turn.event.toolName}' is not in bot allowedMcpTools`,
+                );
+              }
+              const toolRes = opts.onToolCall
+                ? await opts.onToolCall(turn.event.toolName, turn.event.args)
+                : { ok: true };
+              nextPrompt = JSON.stringify(toolRes);
+              if (!turn.done) continue;
+            }
+          }
+          if (turn.done) break;
+          nextPrompt = "continue";
+        }
+
+        const joined = outputs.join("\n").trim();
+        if (joined.length === 0) {
+          throw new BotModelExecutionError(
+            "empty_model_response",
+            "FakeHarness produced no output",
+          );
+        }
+        return joined;
+      } finally {
+        req.signal?.removeEventListener("abort", onAbort);
+      }
+    },
+  };
+}
+
+export async function executeBotCodingDelegation(opts: {
+  readonly db: DatabaseSync;
+  readonly botId: string;
+  readonly actorId: string;
+  readonly delegation: BotCodingDelegationOptions;
+  readonly prompt?: string;
+  readonly vault?: ArtifactVault;
+  readonly broadcaster?: BotRealtimeBroadcaster;
+  readonly now?: () => number;
+}): Promise<ExecuteBotRunLiveResult> {
+  const nowFn = opts.now ?? Date.now;
+  const validated = validateRunnableBot(opts.db, opts.botId, nowFn());
+  if (!validated.ok) return validated;
+  const { bot } = validated;
+
+  const vault = opts.vault ?? new MemoryArtifactVault();
+  const runtime = createBotRunRuntime(opts.db, vault, nowFn);
+  const runId = `run_${randomUUID().replaceAll("-", "")}`;
+  const chainId = `chain_${randomUUID().replaceAll("-", "")}`;
+  const stepId = `step_${randomUUID().replaceAll("-", "")}`;
+  const prompt = (opts.prompt ?? opts.delegation.task).trim();
+
+  runInSavepointTx(opts.db, () => {
+    runtime.createRun({
+      runId,
+      botId: bot.botId,
+      domain: mapRoleToRunDomain(bot.role),
+      chainId,
+      rootPrincipal: opts.actorId,
+      taint: opts.delegation.taint === 1,
+      authorityCeiling: bot.autonomyLevel,
+      policyEpoch: bot.policyEpoch,
+    });
+    appendPromptChunks(runtime, runId, prompt, opts.delegation.repoId);
+    runtime.transitionRun(runId, "RUNNING", { reasonCode: "coding_delegation_started" });
+    runtime.planStep({
+      stepId,
+      runId,
+      kind: "af_delegate",
+      actionClass: "af_delegate",
+      sideEffect: true,
+      inputSha256: sha256Hex(prompt),
+    });
+    runtime.startStep(stepId);
+    runtime.transitionRun(runId, "WAITING_DELEGATION", {
+      reasonCode: "af_delegation_requested",
+    });
+  });
+
+  const started = await opts.delegation.manager.delegate({
+    botId: bot.botId,
+    runId,
+    stepId,
+    repoId: opts.delegation.repoId,
+    allowedRepoIds: opts.delegation.allowedRepoIds,
+    task: opts.delegation.task,
+    acceptance: opts.delegation.acceptance,
+    taint: opts.delegation.taint ?? 0,
+    autonomyLevel: bot.autonomyLevel,
+    ownerApprovalId: opts.delegation.ownerApprovalId,
+  });
+
+  if (started.outcome === "ask") {
+    const needsRun = runInSavepointTx(opts.db, () => {
+      const paused = runtime.transitionRun(runId, "NEEDS_YOU", {
+        reasonCode: started.reason,
+        metadata: { repoId: started.repoId, taskSha256: started.taskSha256 },
+      });
+      runtime.appendEvent(runId, "run.outcome", {
+        state: paused.state,
+        reasonCode: started.reason,
+        repoId: started.repoId,
+      });
+      return paused;
+    });
+    opts.broadcaster?.emitBotStatusChanged({
+      botId: bot.botId,
+      runId,
+      previousState: "WAITING_DELEGATION",
+      state: needsRun.state,
+      reason: started.reason,
+    });
+    return {
+      ok: true,
+      bot,
+      run: {
+        runId: needsRun.runId,
+        botId: needsRun.botId,
+        state: needsRun.state,
+        prompt,
+        summary: `Approval required (${started.reason})`,
+        createdAt: needsRun.createdAt,
+        updatedAt: needsRun.updatedAt,
+      },
+    };
+  }
+
+  if (started.outcome === "denied") {
+    const targetState = started.reason === "estop_active" ? "ESTOPPED" : "FAILED";
+    const deniedRun = runInSavepointTx(opts.db, () => {
+      runtime.failStep(stepId, "af_delegate", started.reason);
+      const r = runtime.transitionRun(runId, targetState, { reasonCode: started.reason });
+      runtime.appendEvent(runId, "run.outcome", {
+        state: r.state,
+        errorCode: started.reason,
+      });
+      return r;
+    });
+    opts.broadcaster?.emitBotStatusChanged({
+      botId: bot.botId,
+      runId: deniedRun.runId,
+      previousState: "WAITING_DELEGATION",
+      state: deniedRun.state,
+      reason: started.reason,
+    });
+    return {
+      ok: false,
+      status: 409,
+      code: started.reason,
+      message: `Coding delegation denied: ${started.reason}`,
+    };
+  }
+
+  const verified = await opts.delegation.manager.verifyCompletion(started.delegation.delegationId);
+  if (verified.status !== "DONE_VERIFIED") {
+    if (verified.status === "RUNNING") {
+      return {
+        ok: true,
+        bot,
+        run: {
+          runId,
+          botId: bot.botId,
+          state: "WAITING_DELEGATION",
+          prompt,
+          summary: `Delegated af run ${started.delegation.afRunId ?? ""} running`,
+          createdAt: nowFn(),
+          updatedAt: nowFn(),
+        },
+      };
+    }
+    const targetState =
+      verified.status === "CANCELLED"
+        ? "ESTOPPED"
+        : verified.status === "NEEDS_YOU"
+          ? "NEEDS_YOU"
+          : "FAILED";
+    const endRun = runInSavepointTx(opts.db, () => {
+      if (targetState !== "NEEDS_YOU") {
+        runtime.failStep(stepId, "af_delegate", verified.reason);
+      }
+      const r = runtime.transitionRun(runId, targetState, { reasonCode: verified.reason });
+      runtime.appendEvent(runId, "run.outcome", {
+        state: r.state,
+        errorCode: verified.reason,
+      });
+      return r;
+    });
+    return {
+      ok: false,
+      status: targetState === "ESTOPPED" ? 409 : 502,
+      code: verified.reason,
+      message: `Coding delegation ${endRun.state}: ${verified.reason}`,
+    };
+  }
+
+  const { artifactSha256: _receiptSha, ...receiptPayload } = verified.receipt;
+  const receiptJson = JSON.stringify(receiptPayload);
+  const stored = storeDeliverableArtifact(
+    vault,
+    `deliv_${randomUUID().replaceAll("-", "")}`,
+    receiptJson,
+  );
+  const doneSummary = `af run ${verified.receipt.afRunId} verified via run.done`;
+  const doneRun = runInSavepointTx(opts.db, () => {
+    runtime.completeStep(stepId, {
+      outputSha256: verified.receipt.compositeArtifactSha256,
+      outputRef: stored.vaultRef,
+    });
+    const delivId = `deliv_${randomUUID().replaceAll("-", "")}`;
+    runtime.registerDeliverableDraft({
+      deliverableId: delivId,
+      runId,
+      stepId,
+      issuer: "desk",
+      type: "af_run",
+      vaultRef: stored.vaultRef,
+      artifactSha256: stored.sha256,
+      required: true,
+      signoffRequired: false,
+    });
+    const validation = runtime.validateDeliverable(delivId, {
+      trustedAfVerification: {
+        runDoneVerified: true,
+        tamperGatePassed: true,
+        stepId: verified.receipt.stepId,
+        afRunId: verified.receipt.afRunId,
+        repoId: verified.receipt.repoId,
+        headCommitSha: verified.receipt.headCommitSha,
+        runDoneEventSha256: verified.receipt.runDoneEventSha256,
+        tamperVerdictSha256: verified.receipt.tamperVerdictSha256,
+        scopeExecOutputSha256: verified.receipt.scopeExecOutputSha256,
+        ...(verified.receipt.evidence.visualEvidenceSha256 !== undefined
+          ? { visualEvidenceSha256: verified.receipt.evidence.visualEvidenceSha256 }
+          : {}),
+      },
+    });
+    if (!validation.result.pass) {
+      throw new Error(
+        `af_run deliverable validation failed: ${validation.result.findings.map((f) => f.code).join(",")}`,
+      );
+    }
+    runtime.sealDeliverable(delivId);
+    runtime.transitionRun(runId, "RUNNING", { reasonCode: "af_delegation_returned" });
+    runtime.transitionRun(runId, "VERIFYING", { reasonCode: "af_run_done_verified" });
+    const r = runtime.transitionRun(runId, "DONE", {
+      reasonCode: "af_run_done",
+      metadata: {
+        delegationId: verified.delegation.delegationId,
+        afRunId: verified.receipt.afRunId,
+        runDoneEventSha256: verified.receipt.runDoneEventSha256,
+        summary: doneSummary,
+      },
+    });
+    runtime.appendEvent(runId, "run.outcome", {
+      state: r.state,
+      summary: doneSummary,
+      delegationId: verified.delegation.delegationId,
+      afRunId: verified.receipt.afRunId,
+      runDoneEventSha256: verified.receipt.runDoneEventSha256,
+    });
+    return r;
+  });
+
+  opts.broadcaster?.emitBotStatusChanged({
+    botId: bot.botId,
+    runId: doneRun.runId,
+    previousState: "WAITING_DELEGATION",
+    state: doneRun.state,
+    reason: "af_run_done",
+  });
+
+  return {
+    ok: true,
+    bot,
+    run: {
+      runId: doneRun.runId,
+      botId: doneRun.botId,
+      state: doneRun.state,
+      prompt,
+      summary: doneSummary,
+      createdAt: doneRun.createdAt,
+      updatedAt: doneRun.updatedAt,
+    },
+  };
+}
+
 export async function executeBotRunLive(
   opts: ExecuteBotRunLiveOptions,
 ): Promise<ExecuteBotRunLiveResult> {
+  if (opts.codingDelegation) {
+    return executeBotCodingDelegation({
+      db: opts.db,
+      botId: opts.botId,
+      actorId: opts.actorId,
+      delegation: opts.codingDelegation,
+      prompt: opts.prompt,
+      vault: opts.vault,
+      broadcaster: opts.broadcaster,
+      now: opts.now,
+    });
+  }
   const { db, botId, actorId } = opts;
   const prompt = opts.prompt.trim();
   const projectId = opts.projectId?.trim() || undefined;
@@ -686,10 +1292,16 @@ export async function executeBotRunLive(
           endpoint: bindingRecord.endpoint,
         };
       }
+      const instructionsMd = resolveBotInstructionsMd(db, bot.botId, opts.instructionsMd);
+      const allowedMcpTools = resolveBotAllowedMcpTools(db, bot.botId, opts.allowedMcpTools);
       const rawOutput = await modelExecutor.execute({
         bot,
         binding,
         prompt,
+        ...(instructionsMd !== undefined ? { instructionsMd } : {}),
+        ...(allowedMcpTools.length > 0 ? { allowedMcpTools } : {}),
+        ...(opts.expectedBinding ? { expectedBinding: opts.expectedBinding } : {}),
+        ...(opts.requiredCapabilities ? { requiredCapabilities: opts.requiredCapabilities } : {}),
         projectId,
         signal: abortController.signal,
       });

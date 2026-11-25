@@ -10,6 +10,12 @@ import {
   type WorkflowRunRecord,
 } from "@codeden/contracts/bots";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
+import type { OutboundMcpClient } from "../mcp-client";
+import {
+  type HandleMcpTasksEstopResult,
+  McpTasksRuntime,
+  type ReconcileRestoreMcpTasksResult,
+} from "../mcp-tasks";
 import type { ArtifactVault } from "../receipts/receipt-validators";
 import { BotRunRuntime } from "../runtime/run-fsm";
 import { ProgressiveSkillLoader } from "../scenarios/progressive-skill-loader";
@@ -24,12 +30,17 @@ import type {
 } from "../scenarios/scenario-ports";
 import { SkillCatalogStore } from "../scenarios/skill-catalog-store";
 import { createFsSkillTreeReader } from "../scenarios/skill-tree-verify";
+import type { SubscriptionManager } from "../subscriptions";
 import {
   type CatalogToolGrantPort,
   LazyToolCatalog,
   type RegisteredCatalogTool,
 } from "../tool-catalog/lazy-tool-catalog";
-import { type ClaimedOutboxItem, OccurrenceOutbox } from "../watches/occurrence-outbox";
+import {
+  type ClaimedOutboxItem,
+  isRoutineActiveForOutboxDispatch,
+  OccurrenceOutbox,
+} from "../watches/occurrence-outbox";
 import { HandoffDispatch } from "../workflows/handoff-dispatch";
 import type { WorkflowExecutionOutcome, WorkflowRunner } from "../workflows/workflow-runner";
 
@@ -107,6 +118,11 @@ export interface P45RunDriverOptions {
   readonly scratchRoot?: string;
   readonly catalogTools?: readonly RegisteredCatalogTool[];
   readonly pollIntervalMs?: number;
+  readonly localTaskPollIntervalMs?: number;
+  readonly mcpClient?: OutboundMcpClient;
+  readonly mcpTasksRuntime?: McpTasksRuntime;
+  readonly isShimAvailable?: (shimId: string) => boolean;
+  readonly subscriptions?: SubscriptionManager;
   readonly consumerOwnerId?: string;
   readonly onOccurrenceClaimed?: (
     item: ClaimedOutboxItem,
@@ -130,6 +146,9 @@ export class P45RunDriver {
   private readonly clock: ClockPort;
   private readonly pollIntervalMs: number;
   private readonly consumerOwnerId: string;
+  private readonly mcpTasksRuntime?: McpTasksRuntime;
+  private readonly isShimAvailable?: (shimId: string) => boolean;
+  private readonly subscriptions?: SubscriptionManager;
   private readonly onOccurrenceClaimed?: (
     item: ClaimedOutboxItem,
   ) => OccurrenceDispatchOutcome | Promise<OccurrenceDispatchOutcome>;
@@ -279,8 +298,44 @@ export class P45RunDriver {
     }
     this.pollIntervalMs = opts.pollIntervalMs ?? 5_000;
     this.consumerOwnerId = opts.consumerOwnerId ?? "desk-run-driver";
+    this.isShimAvailable = opts.isShimAvailable;
+    this.subscriptions = opts.subscriptions;
+    this.mcpTasksRuntime =
+      opts.mcpTasksRuntime ??
+      (opts.mcpClient
+        ? new McpTasksRuntime({
+            db: this.db,
+            mcpClient: opts.mcpClient,
+            localPollIntervalMs: opts.localTaskPollIntervalMs ?? this.pollIntervalMs,
+            isShimAvailable: opts.isShimAvailable,
+            now: () => this.clock.nowMs(),
+          })
+        : undefined);
     this.onOccurrenceClaimed = opts.onOccurrenceClaimed;
     this.onRunQueued = opts.onRunQueued;
+  }
+
+  getMcpTasksRuntime(): McpTasksRuntime | undefined {
+    return this.mcpTasksRuntime;
+  }
+
+  getSubscriptions(): SubscriptionManager | undefined {
+    return this.subscriptions;
+  }
+
+  async handleEstop(): Promise<HandleMcpTasksEstopResult | null> {
+    this.subscriptions?.abortAll("estop");
+    if (!this.mcpTasksRuntime) {
+      return null;
+    }
+    return this.mcpTasksRuntime.handleEstop();
+  }
+
+  reconcileMcpTasksOnRestore(): ReconcileRestoreMcpTasksResult | null {
+    if (!this.mcpTasksRuntime) {
+      return null;
+    }
+    return this.mcpTasksRuntime.reconcileOnRestore();
   }
 
   getSkillLoader(): ProgressiveSkillLoader {
@@ -339,6 +394,9 @@ export class P45RunDriver {
     const occ = item.occurrence;
     if (this.runRuntime.getRun(occ.runId)) {
       return "completed";
+    }
+    if (!isRoutineActiveForOutboxDispatch(this.db, occ.botId, occ.routineId)) {
+      return "failed";
     }
     const botRow = this.db
       .prepare("SELECT policy_epoch, state FROM bots WHERE bot_id = ?")
@@ -504,7 +562,9 @@ export class P45RunDriver {
         if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
           initialState = parsed as Record<string, unknown>;
         }
-      } catch {}
+      } catch {
+        initialState = {};
+      }
       let execResult: WorkflowExecutionOutcome;
       try {
         execResult = await this.workflowRunner.startRun({
@@ -553,6 +613,7 @@ export class P45RunDriver {
     readonly dispatchedHandoffs: number;
     readonly advancedQueuedRuns: number;
     readonly progressedWorkflows: number;
+    readonly polledMcpTasks: number;
   }> {
     if (this.draining || this.estop.isEstopped()) {
       return {
@@ -562,6 +623,7 @@ export class P45RunDriver {
         dispatchedHandoffs: 0,
         advancedQueuedRuns: 0,
         progressedWorkflows: 0,
+        polledMcpTasks: 0,
       };
     }
     this.draining = true;
@@ -625,6 +687,15 @@ export class P45RunDriver {
         }
       }
 
+      let polledMcpTasks = 0;
+      if (this.mcpTasksRuntime && !this.estop.isEstopped()) {
+        const mcpRes = await this.mcpTasksRuntime.pollDueTasks({
+          maxBatch: 25,
+          isShimAvailable: this.isShimAvailable,
+        });
+        polledMcpTasks = mcpRes.polled;
+      }
+
       return {
         claimedDeliveries,
         completedDeliveries,
@@ -632,6 +703,7 @@ export class P45RunDriver {
         dispatchedHandoffs,
         advancedQueuedRuns,
         progressedWorkflows,
+        polledMcpTasks,
       };
     } finally {
       this.draining = false;

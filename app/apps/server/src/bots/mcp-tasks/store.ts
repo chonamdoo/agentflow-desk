@@ -1,0 +1,388 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import type {
+  McpProtocolVersion,
+  McpSendIntentState,
+  McpTaskRecord,
+  McpTaskStatus,
+} from "@codeden/contracts";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
+import { runInSavepointTx } from "../runtime/run-fsm";
+
+export interface RawBotMcpTaskRow {
+  readonly server_id: string;
+  readonly task_id: string;
+  readonly bot_id: string;
+  readonly run_id: string;
+  readonly step_id: string;
+  readonly tool_name: string;
+  readonly route_mode: "native" | "shim";
+  readonly shim_id: string | null;
+  readonly protocol_version: McpProtocolVersion;
+  readonly status: McpTaskStatus;
+  readonly status_message: string | null;
+  readonly ttl_ms: number | null;
+  readonly remote_poll_interval_ms: number | null;
+  readonly effective_poll_interval_ms: number;
+  readonly next_poll_at: number;
+  readonly expires_at: number | null;
+  readonly input_requests_json: string | null;
+  readonly needs_you_card_id: string | null;
+  readonly send_intent_id: string | null;
+  readonly send_intent_state: McpSendIntentState | null;
+  readonly send_intent_payload_sha256: string | null;
+  readonly stop_requested_at: number | null;
+  readonly result_sha256: string | null;
+  readonly result_is_error: number;
+  readonly error_json: string | null;
+  readonly created_at: number;
+  readonly updated_at: number;
+  readonly terminal_at: number | null;
+}
+
+export function computeEffectivePollIntervalMs(
+  remotePollIntervalMs: number | null | undefined,
+  localPollIntervalMs: number,
+): number {
+  const remote =
+    typeof remotePollIntervalMs === "number" && Number.isFinite(remotePollIntervalMs)
+      ? Math.max(0, Math.floor(remotePollIntervalMs))
+      : 250;
+  const local = Number.isFinite(localPollIntervalMs) ? Math.floor(localPollIntervalMs) : 250;
+  return Math.max(250, remote, local);
+}
+
+export function canonicalJsonSha256(value: unknown): string {
+  const sortValue = (v: unknown): unknown => {
+    if (v === null || typeof v !== "object") return v;
+    if (Array.isArray(v)) return v.map(sortValue);
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+      out[k] = sortValue((v as Record<string, unknown>)[k]);
+    }
+    return out;
+  };
+  return createHash("sha256")
+    .update(JSON.stringify(sortValue(value)), "utf8")
+    .digest("hex");
+}
+
+export function mapBotMcpTaskRow(row: RawBotMcpTaskRow): McpTaskRecord {
+  return {
+    serverId: row.server_id,
+    taskId: row.task_id,
+    botId: row.bot_id,
+    runId: row.run_id,
+    stepId: row.step_id,
+    toolName: row.tool_name,
+    routeMode: row.route_mode,
+    shimId: row.shim_id,
+    protocolVersion: row.protocol_version,
+    status: row.status,
+    statusMessage: row.status_message,
+    ttlMs: row.ttl_ms,
+    remotePollIntervalMs: row.remote_poll_interval_ms,
+    effectivePollIntervalMs: row.effective_poll_interval_ms,
+    nextPollAt: row.next_poll_at,
+    expiresAt: row.expires_at,
+    inputRequestsJson: row.input_requests_json,
+    needsYouCardId: row.needs_you_card_id,
+    sendIntentId: row.send_intent_id,
+    sendIntentState: row.send_intent_state,
+    sendIntentPayloadSha256: row.send_intent_payload_sha256,
+    stopRequestedAt: row.stop_requested_at,
+    resultSha256: row.result_sha256,
+    resultIsError: row.result_is_error === 1,
+    errorJson: row.error_json,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    terminalAt: row.terminal_at,
+  };
+}
+
+export function isTerminalTaskStatus(status: McpTaskStatus): boolean {
+  return status === "completed" || status === "failed" || status === "stopped";
+}
+
+export function ensureBotMcpTasksSchema(db: DatabaseSync, skipSchemaInit = false): void {
+  bootstrapBotSchemaIfMissing(
+    db,
+    ["bot_mcp_tasks"],
+    (database) => {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS bot_mcp_tasks (
+          server_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+          run_id TEXT NOT NULL REFERENCES bot_runs(run_id),
+          step_id TEXT NOT NULL,
+          tool_name TEXT NOT NULL,
+          route_mode TEXT NOT NULL CHECK (route_mode IN ('native', 'shim')),
+          shim_id TEXT,
+          protocol_version TEXT NOT NULL CHECK (protocol_version IN ('2025-11-25', '2026-07-28')),
+          status TEXT NOT NULL CHECK (status IN ('working', 'input_required', 'completed', 'failed', 'stopped')),
+          status_message TEXT,
+          ttl_ms INTEGER CHECK (ttl_ms IS NULL OR ttl_ms > 0),
+          remote_poll_interval_ms INTEGER CHECK (remote_poll_interval_ms IS NULL OR remote_poll_interval_ms >= 0),
+          effective_poll_interval_ms INTEGER NOT NULL CHECK (effective_poll_interval_ms >= 250),
+          next_poll_at INTEGER NOT NULL,
+          expires_at INTEGER,
+          input_requests_json TEXT CHECK (input_requests_json IS NULL OR json_valid(input_requests_json)),
+          needs_you_card_id TEXT,
+          send_intent_id TEXT,
+          send_intent_state TEXT CHECK (send_intent_state IS NULL OR send_intent_state IN ('pending', 'sent', 'acked', 'reconcile_required')),
+          send_intent_payload_sha256 TEXT,
+          stop_requested_at INTEGER,
+          result_sha256 TEXT CHECK (result_sha256 IS NULL OR (length(result_sha256) = 64 AND result_sha256 NOT GLOB '*[^0-9a-f]*')),
+          result_is_error INTEGER NOT NULL DEFAULT 0 CHECK (result_is_error IN (0, 1)),
+          error_json TEXT CHECK (error_json IS NULL OR json_valid(error_json)),
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          terminal_at INTEGER,
+          PRIMARY KEY (server_id, task_id),
+          CHECK ((status IN ('completed', 'failed', 'stopped')) = (terminal_at IS NOT NULL))
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_mcp_tasks_poll ON bot_mcp_tasks(status, next_poll_at);
+        CREATE INDEX IF NOT EXISTS idx_bot_mcp_tasks_run ON bot_mcp_tasks(run_id, status);
+      `);
+    },
+    { skipSchemaInit },
+  );
+}
+
+export class McpTasksStore {
+  readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync, opts: { readonly skipSchemaInit?: boolean } = {}) {
+    this.db = db;
+    ensureBotMcpTasksSchema(db, opts.skipSchemaInit === true);
+  }
+
+  insertTaskInTx(record: McpTaskRecord): McpTaskRecord {
+    return runInSavepointTx(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO bot_mcp_tasks (
+            server_id, task_id, bot_id, run_id, step_id, tool_name, route_mode, shim_id,
+            protocol_version, status, status_message, ttl_ms, remote_poll_interval_ms,
+            effective_poll_interval_ms, next_poll_at, expires_at, input_requests_json,
+            needs_you_card_id, send_intent_id, send_intent_state, send_intent_payload_sha256,
+            stop_requested_at, result_sha256, result_is_error, error_json, created_at, updated_at, terminal_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.serverId,
+          record.taskId,
+          record.botId,
+          record.runId,
+          record.stepId,
+          record.toolName,
+          record.routeMode,
+          record.shimId,
+          record.protocolVersion,
+          record.status,
+          record.statusMessage,
+          record.ttlMs,
+          record.remotePollIntervalMs,
+          record.effectivePollIntervalMs,
+          record.nextPollAt,
+          record.expiresAt,
+          record.inputRequestsJson,
+          record.needsYouCardId,
+          record.sendIntentId,
+          record.sendIntentState,
+          record.sendIntentPayloadSha256,
+          record.stopRequestedAt,
+          record.resultSha256,
+          record.resultIsError ? 1 : 0,
+          record.errorJson,
+          record.createdAt,
+          record.updatedAt,
+          record.terminalAt,
+        );
+      return record;
+    });
+  }
+
+  getTask(serverId: string, taskId: string): McpTaskRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM bot_mcp_tasks WHERE server_id = ? AND task_id = ?")
+      .get(serverId, taskId) as unknown as RawBotMcpTaskRow | undefined;
+    return row ? mapBotMcpTaskRow(row) : null;
+  }
+
+  listTasksForRun(runId: string): readonly McpTaskRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM bot_mcp_tasks WHERE run_id = ? ORDER BY created_at ASC")
+      .all(runId) as unknown as RawBotMcpTaskRow[];
+    return rows.map(mapBotMcpTaskRow);
+  }
+
+  listDueTasks(nowMs: number, limit = 25): readonly McpTaskRecord[] {
+    const capped = Math.max(1, Math.min(25, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_mcp_tasks
+         WHERE terminal_at IS NULL
+           AND stop_requested_at IS NULL
+           AND (
+             (status = 'working' AND next_poll_at <= ?)
+             OR send_intent_state = 'reconcile_required'
+             OR (expires_at IS NOT NULL AND expires_at <= ?)
+           )
+         ORDER BY next_poll_at ASC
+         LIMIT ?`,
+      )
+      .all(nowMs, nowMs, capped) as unknown as RawBotMcpTaskRow[];
+    return rows.map(mapBotMcpTaskRow);
+  }
+
+  listActiveForEstop(): readonly McpTaskRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_mcp_tasks
+         WHERE terminal_at IS NULL AND stop_requested_at IS NULL
+         ORDER BY created_at ASC`,
+      )
+      .all() as unknown as RawBotMcpTaskRow[];
+    return rows.map(mapBotMcpTaskRow);
+  }
+
+  listStopRequestedNonTerminal(): readonly McpTaskRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_mcp_tasks
+         WHERE terminal_at IS NULL AND stop_requested_at IS NOT NULL
+         ORDER BY created_at ASC`,
+      )
+      .all() as unknown as RawBotMcpTaskRow[];
+    return rows.map(mapBotMcpTaskRow);
+  }
+
+  markStopRequestedIfUnset(serverId: string, taskId: string, nowMs: number): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE bot_mcp_tasks
+         SET stop_requested_at = ?, updated_at = ?
+         WHERE server_id = ? AND task_id = ? AND terminal_at IS NULL AND stop_requested_at IS NULL`,
+      )
+      .run(nowMs, nowMs, serverId, taskId);
+    return Number(res.changes) === 1;
+  }
+
+  markStoppedIfNonTerminal(serverId: string, taskId: string, nowMs: number): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE bot_mcp_tasks
+         SET status = 'stopped',
+             stop_requested_at = COALESCE(stop_requested_at, ?),
+             terminal_at = ?,
+             updated_at = ?
+         WHERE server_id = ? AND task_id = ? AND terminal_at IS NULL`,
+      )
+      .run(nowMs, nowMs, nowMs, serverId, taskId);
+    return Number(res.changes) === 1;
+  }
+
+  applyPollUpdateIfNonTerminal(input: {
+    readonly serverId: string;
+    readonly taskId: string;
+    readonly status: McpTaskStatus;
+    readonly statusMessage: string | null;
+    readonly remotePollIntervalMs: number | null;
+    readonly effectivePollIntervalMs: number;
+    readonly nextPollAt: number;
+    readonly inputRequestsJson: string | null;
+    readonly needsYouCardId: string | null;
+    readonly sendIntentState: McpSendIntentState | null;
+    readonly resultSha256: string | null;
+    readonly resultIsError: boolean;
+    readonly errorJson: string | null;
+    readonly nowMs: number;
+  }): boolean {
+    const terminalAt = isTerminalTaskStatus(input.status) ? input.nowMs : null;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_mcp_tasks
+         SET status = ?,
+             status_message = ?,
+             remote_poll_interval_ms = ?,
+             effective_poll_interval_ms = ?,
+             next_poll_at = ?,
+             input_requests_json = ?,
+             needs_you_card_id = ?,
+             send_intent_state = ?,
+             result_sha256 = ?,
+             result_is_error = ?,
+             error_json = ?,
+             updated_at = ?,
+             terminal_at = ?
+         WHERE server_id = ? AND task_id = ? AND terminal_at IS NULL`,
+      )
+      .run(
+        input.status,
+        input.statusMessage,
+        input.remotePollIntervalMs,
+        input.effectivePollIntervalMs,
+        input.nextPollAt,
+        input.inputRequestsJson,
+        input.needsYouCardId,
+        input.sendIntentState,
+        input.resultSha256,
+        input.resultIsError ? 1 : 0,
+        input.errorJson,
+        input.nowMs,
+        terminalAt,
+        input.serverId,
+        input.taskId,
+      );
+    return Number(res.changes) === 1;
+  }
+
+  bumpNextPollIfNonTerminal(
+    serverId: string,
+    taskId: string,
+    nextPollAt: number,
+    nowMs: number,
+  ): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE bot_mcp_tasks
+         SET next_poll_at = ?, updated_at = ?
+         WHERE server_id = ? AND task_id = ? AND terminal_at IS NULL`,
+      )
+      .run(nextPollAt, nowMs, serverId, taskId);
+    return Number(res.changes) === 1;
+  }
+
+  transitionSendIntentState(input: {
+    readonly serverId: string;
+    readonly taskId: string;
+    readonly sendIntentId: string;
+    readonly fromStates: readonly McpSendIntentState[];
+    readonly toState: McpSendIntentState;
+    readonly nowMs: number;
+  }): boolean {
+    if (input.fromStates.length === 0) return false;
+    const placeholders = input.fromStates.map(() => "?").join(", ");
+    const res = this.db
+      .prepare(
+        `UPDATE bot_mcp_tasks
+         SET send_intent_state = ?, updated_at = ?
+         WHERE server_id = ?
+           AND task_id = ?
+           AND send_intent_id = ?
+           AND send_intent_state IN (${placeholders})
+           AND terminal_at IS NULL`,
+      )
+      .run(
+        input.toState,
+        input.nowMs,
+        input.serverId,
+        input.taskId,
+        input.sendIntentId,
+        ...input.fromStates,
+      );
+    return Number(res.changes) === 1;
+  }
+}

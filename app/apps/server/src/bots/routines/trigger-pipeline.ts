@@ -86,6 +86,7 @@ export type PrecheckExecutionResult =
 export type PrecheckExecutor = (
   routine: RoutineConfig,
   envelope: TriggerEnvelope,
+  signal?: AbortSignal,
 ) => Promise<PrecheckExecutionResult>;
 
 export interface FramedTurnInput {
@@ -108,6 +109,7 @@ export interface IncomingTriggerRequest {
   dmarcAligned?: boolean;
   pairedOwner?: boolean;
   mcpSessionVerified?: boolean;
+  signal?: AbortSignal;
 }
 
 export type TriggerTickResultKind =
@@ -153,7 +155,8 @@ export type TriggerIngestOutcome =
         | "rate_limited"
         | "inflight_limit"
         | "precheck_error"
-        | "queue_failed";
+        | "queue_failed"
+        | "subscription_aborted";
       routineState?: "enabled" | "paused" | "needs_you";
     };
 
@@ -511,6 +514,9 @@ export class TriggerPipeline {
   }
 
   async ingest(req: IncomingTriggerRequest): Promise<TriggerIngestOutcome> {
+    if (req.signal?.aborted) {
+      return { accepted: false, status: 409, code: "subscription_aborted" };
+    }
     const state = this.routines.get(req.routineId);
     if (!state) {
       return { accepted: false, status: 404, code: "routine_not_found" };
@@ -589,10 +595,14 @@ export class TriggerPipeline {
           precheckRes = { ok: false, reason: "error" };
         } else {
           try {
-            precheckRes = await this.opts.precheck(state.config, envelope);
+            precheckRes = await this.opts.precheck(state.config, envelope, req.signal);
           } catch {
             precheckRes = { ok: false, reason: "error" };
           }
+        }
+        if (req.signal?.aborted) {
+          state.inFlightRunIds.delete(runId);
+          return { accepted: false, status: 409, code: "subscription_aborted" };
         }
         if (!precheckRes.ok) {
           state.inFlightRunIds.delete(runId);
@@ -635,6 +645,11 @@ export class TriggerPipeline {
         payloadText,
         payloadSha256: payloadRef,
       });
+
+      if (req.signal?.aborted) {
+        state.inFlightRunIds.delete(runId);
+        return { accepted: false, status: 409, code: "subscription_aborted" };
+      }
 
       let effectiveRunId = runId;
       if (this.opts.outbox) {
