@@ -27,7 +27,7 @@ import {
   codexSandboxPolicy,
   toCodexInput,
 } from "./config";
-import { archiveThread, archiveThreadOnce } from "./history";
+import { archiveThread, archiveThreadOnce, isThreadNotFound } from "./history";
 import { CodexEventMapper } from "./mapper";
 import { startAppServer } from "./process";
 import type { ServerNotification } from "./protocol";
@@ -248,15 +248,31 @@ export class CodexSession implements ProviderSession {
 
   async steer(input: UserInput): Promise<void> {
     const turnId = this.mapper.currentTurnId;
-    if (!turnId || !this.rpc) throw new ProviderSessionError("no_turn", "No turn is running");
+    const rpc = this.rpc;
+    if (!turnId || !rpc) throw new ProviderSessionError("no_turn", "No turn is running");
     this.clearIdleTimer();
     const clientUserMessageId = this.mapper.clientMessageId(input);
-    await this.rpc.request("turn/steer", {
-      threadId: this.threadId(),
-      input: toCodexInput(input),
-      expectedTurnId: turnId,
-      ...(clientUserMessageId ? { clientUserMessageId } : {}),
-    });
+    try {
+      await rpc.request("turn/steer", {
+        threadId: this.threadId(),
+        input: toCodexInput(input),
+        expectedTurnId: turnId,
+        ...(clientUserMessageId ? { clientUserMessageId } : {}),
+      });
+    } catch (error) {
+      if (isThreadNotFound(error) && this.mapper.currentTurnId === turnId) {
+        this.openedOn = undefined;
+        this.parked = rpc.isClosed ? undefined : { rpc, archived: Promise.resolve(false) };
+        this.broker.cancelAll();
+        this.mapper.endAll({
+          type: "failed",
+          code: "thread_not_found",
+          kind: "fatal",
+          message: error instanceof Error ? error.message : "Codex thread not found",
+        });
+      }
+      throw error;
+    }
   }
 
   /**

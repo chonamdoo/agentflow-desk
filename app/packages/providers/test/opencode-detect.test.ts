@@ -6,6 +6,7 @@ import { OpenCodeAdapter } from "../src/opencode/adapter";
 import { authFromProbe, detectOpenCode } from "../src/opencode/detect";
 import { cheapUtilityModel } from "../src/opencode/models";
 import { probeOpenCode } from "../src/opencode/probe";
+import { CATALOG_SETTLE_POLLS } from "../src/opencode/ready";
 
 const fake = {
   kind: "node-script" as const,
@@ -48,7 +49,10 @@ describe("OpenCode detection", () => {
 
   it("asks for a provider when none is configured", async () => {
     process.env.FAKE_OPENCODE_MODE = "no-providers";
-    const status = await detectOpenCode({ executable: fake, probe: (exe) => probeOpenCode(exe) });
+    const status = await detectOpenCode({
+      executable: fake,
+      probe: (exe) => probeOpenCode(exe, { timeoutMs: 4_000 }),
+    });
     expect(status.loggedIn).toBe(false);
     expect(status.issues[0]).toMatchObject({
       code: "not_logged_in",
@@ -173,7 +177,7 @@ describe("OpenCode model discovery", () => {
       const modelCalls = readFileSync(log, "utf8")
         .split("\n")
         .filter((l) => l.includes('"/api/model"') && !l.includes("/api/model/default"));
-      expect(modelCalls).toHaveLength(3);
+      expect(modelCalls).toHaveLength(2 + CATALOG_SETTLE_POLLS);
     } finally {
       delete process.env.FAKE_OPENCODE_LOG;
     }
