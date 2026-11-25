@@ -5,6 +5,7 @@ export {
   type AgyAdapterOptions,
 } from "./adapter";
 export {
+  AGY_EXTERNAL_ONLY_POLICY_MESSAGE,
   AGY_INSTALL_COMMAND,
   AGY_LOGIN_COMMAND,
   type AgyAuth,
@@ -17,6 +18,8 @@ export {
 export { agyModelInfos, fallbackAgyModels, parseAgyModelsOutput } from "./models";
 export {
   AGY_ACP_ARGS,
+  AGY_EXTERNAL_ONLY_MESSAGE,
+  AGY_EXTERNAL_ONLY_POLICY,
   type AgyModelsFetchResult,
   type AgyProbe,
   fetchAgyModels,
