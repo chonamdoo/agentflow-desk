@@ -502,7 +502,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
       slider.fill("2"),
     ]);
     await expect(slider).toHaveValue("2");
-    await expect(inspector.getByText("L2 Bounded")).toBeVisible();
+    await expect(inspector.locator("label").getByText("L2 Bounded")).toBeVisible();
     await expect(page.getByTestId("bot-thread-view")).toContainText("L2 ·");
   });
 
