@@ -89,28 +89,25 @@ export function ConfigFilesView({
   const showFile = !phone || !showList;
 
   return (
-    <div className="flex min-h-0 flex-1 overflow-hidden rounded-xl border border-border bg-card">
-      {/* Hidden rather than unmounted, so each side keeps its scroll position and draft. */}
+    <div className="flex min-h-0 flex-1 overflow-hidden rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]">
       <aside
         hidden={!showList}
         className={cn(
-          "flex flex-col",
-          phone ? "min-w-0 flex-1" : "w-72 shrink-0 border-r border-border",
+          "flex flex-col bg-[var(--sunk,var(--panel))]",
+          phone ? "min-w-0 flex-1" : "w-80 shrink-0 border-r border-[var(--line,var(--border))]",
         )}
       >
         {create && (
-          <div className="border-b border-border p-2">
-            <Button
-              size="sm"
-              variant="outline"
-              className="w-full"
-              onClick={() => setCreating(true)}
-            >
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--line,var(--border))] px-3.5 py-2.5">
+            <span className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+              {create === "skill" ? "Skills" : "Subagents"}
+            </span>
+            <Button size="sm" variant="outline" onClick={() => setCreating(true)}>
               <Plus /> New {create === "skill" ? "skill" : "subagent"}
             </Button>
           </div>
         )}
-        <div className="min-h-0 flex-1 overflow-y-auto p-2 scroll-thin">
+        <div className="min-h-0 flex-1 overflow-y-auto p-3 scroll-thin">
           {files.isLoading && (
             <div className="space-y-2 p-2">
               {[0, 1, 2, 3].map((i) => (
@@ -125,19 +122,21 @@ export function ConfigFilesView({
             const group = list.filter((f) => f.provider === p.id);
             if (group.length === 0) return null;
             return (
-              <div key={p.id} className="mb-3">
-                <div className="flex items-center gap-2 px-2 py-1.5 text-2xs font-medium text-muted-foreground">
+              <div key={p.id} className="mb-4 last:mb-0">
+                <div className="flex items-center gap-2 px-2 pb-1.5 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
                   <ProviderMark provider={p.id} /> {p.label}
                 </div>
-                {group.map((f) => (
-                  <FileRow
-                    key={fileKey(f)}
-                    file={f}
-                    active={current ? fileKey(current) === fileKey(f) : false}
-                    onSelect={() => open(fileKey(f))}
-                    addon={rowAddon?.(f)}
-                  />
-                ))}
+                <div className="divide-y divide-[var(--line,var(--border))] overflow-hidden rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+                  {group.map((f) => (
+                    <FileRow
+                      key={fileKey(f)}
+                      file={f}
+                      active={current ? fileKey(current) === fileKey(f) : false}
+                      onSelect={() => open(fileKey(f))}
+                      addon={rowAddon?.(f)}
+                    />
+                  ))}
+                </div>
               </div>
             );
           })}
@@ -145,7 +144,7 @@ export function ConfigFilesView({
             <p className="p-3 text-xs text-muted-foreground">{emptyText}</p>
           )}
           {files.data?.autoMemoryDir && kinds.includes("auto_memory") && (
-            <p className="mt-2 flex items-start gap-1.5 px-2 text-3xs break-all text-muted-foreground/80">
+            <p className="mt-3 flex items-start gap-1.5 px-2 font-mono text-[10px] break-all text-muted-foreground/80">
               <FolderOpen className="mt-px size-3 shrink-0" /> Auto memory:{" "}
               {files.data.autoMemoryDir}
             </p>
@@ -198,15 +197,19 @@ function FileRow({
   const label = f.kind === "skill" || f.kind === "subagent" ? f.name : f.path;
   return (
     <div
-      className={cn("flex items-start rounded-md hover:bg-accent/60", active && "bg-accent")}
+      className={cn(
+        "flex items-center transition-colors hover:bg-[var(--s2,var(--secondary))]/65",
+        active && "bg-[var(--s2,var(--secondary))]",
+      )}
       data-muted={addon?.muted ? "true" : undefined}
     >
       <button
         type="button"
         onClick={onSelect}
         data-config-path={f.path}
+        aria-current={active ? "true" : undefined}
         className={cn(
-          "flex min-w-0 flex-1 items-start gap-2 rounded-md px-2 py-1.5 text-left",
+          "flex min-w-0 flex-1 items-start gap-2.5 px-3.5 py-2.5 text-left",
           addon?.muted && "opacity-55",
         )}
       >
@@ -216,21 +219,26 @@ function FileRow({
           <FilePlus2 className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/60" />
         )}
         <span className="min-w-0 flex-1">
-          <span className={cn("block truncate text-[13px]", !f.exists && "text-muted-foreground")}>
+          <span
+            className={cn(
+              "block truncate text-[12.5px] font-medium",
+              !f.exists && "text-muted-foreground",
+            )}
+          >
             {label}
           </span>
-          <span className="block truncate text-3xs text-muted-foreground">
+          <span className="mt-0.5 block truncate text-[10.5px] text-muted-foreground">
             {f.description ?? (f.root === "home" ? `~/${f.path}` : f.path)}
           </span>
         </span>
-        <span className="mt-0.5 flex shrink-0 flex-col items-end gap-0.5 text-3xs">
+        <span className="mt-0.5 flex shrink-0 flex-col items-end gap-0.5 font-mono text-[10px]">
           <span className={scopeTone[f.scope]}>{scopeLabel[f.scope]}</span>
           {f.onDemand && <span className="text-muted-foreground">on demand</span>}
           {f.kind === "auto_memory" && <span className="text-muted-foreground">auto</span>}
           {addon?.chip}
         </span>
       </button>
-      {addon?.end && <span className="flex shrink-0 items-center py-2 pr-2">{addon.end}</span>}
+      {addon?.end && <span className="flex shrink-0 items-center py-2 pr-3">{addon.end}</span>}
     </div>
   );
 }

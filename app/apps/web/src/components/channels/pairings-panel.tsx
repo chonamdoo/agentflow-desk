@@ -1,5 +1,12 @@
 import { KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useState } from "react";
+import {
+  AF_SURFACE_CARD,
+  AF_SURFACE_WELL,
+  TONE_VARS,
+  tonePillStyle,
+  toneSurfaceStyle,
+} from "@/components/bots/bot-design-tokens";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -136,7 +143,8 @@ export function PairingsPanel({
     <section className="flex flex-col gap-4" data-testid="channels-pairings-section">
       {error ? (
         <div
-          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          style={toneSurfaceStyle("failed")}
+          className="rounded-[12px] px-3.5 py-2.5 text-xs font-medium text-[var(--failed,var(--status-failed))]"
           data-testid="pairings-error-banner"
         >
           {error}
@@ -145,11 +153,12 @@ export function PairingsPanel({
 
       {issuedToken ? (
         <div
-          className="flex flex-col gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs"
+          style={toneSurfaceStyle("done")}
+          className="flex flex-col gap-2 rounded-[12px] p-3.5 text-xs"
           data-testid="pairing-issued-token-banner"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="font-medium text-emerald-700 dark:text-emerald-300">
+            <span className="font-semibold" style={{ color: TONE_VARS.done }}>
               Channel paired for {issuedToken.displayName} — copy this token now (shown once)
             </span>
             <Button type="button" size="xs" variant="ghost" onClick={() => setIssuedToken(null)}>
@@ -157,7 +166,7 @@ export function PairingsPanel({
             </Button>
           </div>
           <code
-            className="break-all rounded bg-background/80 px-2 py-1 font-mono text-[11px]"
+            className="break-all rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 font-mono text-[11px]"
             data-testid="pairing-issued-token-value"
           >
             {issuedToken.token}
@@ -165,10 +174,10 @@ export function PairingsPanel({
         </div>
       ) : null}
 
-      <div className="rounded-lg border border-border bg-card p-4">
+      <div className={`p-4 ${AF_SURFACE_CARD}`}>
         <div className="mb-3 flex items-center gap-2">
           <Plus className="size-4 text-muted-foreground" />
-          <h2 className="text-sm font-semibold">Request Channel Pairing</h2>
+          <h2 className="text-[14px] font-semibold tracking-tight">Request Channel Pairing</h2>
         </div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           <div className="flex flex-col gap-1">
@@ -180,7 +189,7 @@ export function PairingsPanel({
               data-testid="pairing-provider-select"
               value={provider}
               onChange={(e) => setProvider(e.target.value as ChannelProvider)}
-              className="h-9 rounded-md border border-input bg-background px-2.5 text-xs"
+              className="h-9 rounded-[9px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-2.5 text-xs"
             >
               {PROVIDERS.map((item) => (
                 <option key={item} value={item}>
@@ -223,13 +232,14 @@ export function PairingsPanel({
               <button
                 key={scope}
                 type="button"
+                aria-pressed={active}
                 data-testid={`pairing-scope-${scope}`}
                 onClick={() => toggleScope(scope)}
                 className={cn(
-                  "rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
+                  "rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors",
                   active
-                    ? "border-primary bg-primary/15 text-primary"
-                    : "border-border text-muted-foreground hover:text-foreground",
+                    ? "border-transparent bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                    : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground hover:text-foreground",
                 )}
               >
                 {scope}
@@ -257,6 +267,7 @@ export function PairingsPanel({
             data-testid="pairing-request-submit"
             onClick={() => void handleRequest()}
             disabled={busy}
+            className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:opacity-90"
           >
             Create Pairing Request
           </Button>
@@ -264,10 +275,10 @@ export function PairingsPanel({
       </div>
 
       {pending.length > 0 ? (
-        <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.04] p-4">
-          <div className="mb-2 flex items-center gap-2">
-            <KeyRound className="size-4 text-amber-500" />
-            <h3 className="text-sm font-semibold">
+        <div style={toneSurfaceStyle("needs")} className="rounded-[16px] p-4">
+          <div className="mb-2.5 flex items-center gap-2">
+            <KeyRound className="size-4" style={{ color: TONE_VARS.needs }} />
+            <h3 className="text-[14px] font-semibold">
               Pending Local Confirmations ({pending.length})
             </h3>
           </div>
@@ -276,13 +287,13 @@ export function PairingsPanel({
               <div
                 key={item.pairingId}
                 data-testid={`pending-pairing-${item.pairingId}`}
-                className="flex flex-col gap-2 rounded-md border border-border bg-card p-3 sm:flex-row sm:items-center sm:justify-between"
+                className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3 sm:flex-row sm:items-center sm:justify-between"
               >
                 <div className="flex flex-col gap-0.5 text-xs">
-                  <span className="font-medium">
+                  <span className="font-semibold">
                     {item.displayName} ({item.provider}:{item.senderId})
                   </span>
-                  <span className="text-muted-foreground">
+                  <span className="font-mono text-[11px] text-muted-foreground">
                     Scopes: {item.requestedScopes.join(", ")} · Expires {item.expiresAt}
                   </span>
                 </div>
@@ -302,6 +313,7 @@ export function PairingsPanel({
                     data-testid={`confirm-pairing-btn-${item.pairingId}`}
                     onClick={() => void handleConfirm(item.pairingId)}
                     disabled={busy}
+                    className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:opacity-90"
                   >
                     <ShieldCheck className="mr-1 size-3.5" />
                     Confirm Locally
@@ -313,8 +325,10 @@ export function PairingsPanel({
         </div>
       ) : null}
 
-      <div className="rounded-lg border border-border bg-card p-4">
-        <h3 className="mb-3 text-sm font-semibold">Paired Channels ({pairings.length})</h3>
+      <div className={`p-4 ${AF_SURFACE_CARD}`}>
+        <h3 className="mb-3 text-[14px] font-semibold tracking-tight">
+          Paired Channels ({pairings.length})
+        </h3>
         {pairings.length === 0 ? (
           <p className="text-xs text-muted-foreground" data-testid="pairings-empty">
             No paired channels yet. Create a pairing request above and confirm it locally.
@@ -327,21 +341,17 @@ export function PairingsPanel({
                 <div
                   key={record.id}
                   data-testid={`paired-record-${record.id}`}
-                  className="flex flex-col gap-2 rounded-md border border-border p-3 sm:flex-row sm:items-center sm:justify-between"
+                  className={`${AF_SURFACE_WELL} flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between`}
                 >
                   <div className="flex flex-col gap-0.5 text-xs">
                     <div className="flex items-center gap-2">
-                      <span className="font-medium">{record.displayName}</span>
-                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                      <span className="font-semibold">{record.displayName}</span>
+                      <span className="rounded-[6px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-1.5 py-0.5 font-mono text-[11px]">
                         {record.provider}:{record.senderId}
                       </span>
                       <span
-                        className={cn(
-                          "rounded-full px-2 py-0.5 text-[10px] font-medium",
-                          isRevoked
-                            ? "bg-destructive/15 text-destructive"
-                            : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
-                        )}
+                        style={tonePillStyle(isRevoked ? "failed" : "done")}
+                        className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
                       >
                         {isRevoked ? "Revoked" : "Active"}
                       </span>
@@ -352,7 +362,7 @@ export function PairingsPanel({
                         ? ` · Projects: ${record.allowedProjects.join(", ")}`
                         : " · All projects"}
                     </span>
-                    <span className="text-[11px] text-muted-foreground">
+                    <span className="font-mono text-[10.5px] text-muted-foreground">
                       Expires {record.expiresAt}
                     </span>
                   </div>

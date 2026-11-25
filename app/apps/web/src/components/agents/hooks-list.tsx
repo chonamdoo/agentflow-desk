@@ -28,7 +28,8 @@ import { HookDialog, hookTarget, PROVIDER_LABELS, SCOPE_LABELS } from "./hook-di
 import { hookSummary, isEditableHook } from "./hook-form";
 import { PatchDialog } from "./patch-dialog";
 
-const chip = "rounded-full border border-border px-1.5 py-px text-3xs text-muted-foreground";
+const chip =
+  "rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-px text-3xs text-muted-foreground";
 
 const sourceKey = (s: Pick<HookSource, "provider" | "scope" | "projectId">) =>
   `${s.provider}:${s.scope}:${s.projectId ?? ""}`;
@@ -153,9 +154,9 @@ export function HooksList({ projectId }: { projectId: string | null }) {
             <section
               key={sourceKey(source)}
               data-hook-source={source.scope}
-              className="overflow-hidden rounded-xl border border-border bg-card"
+              className="overflow-hidden rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]"
             >
-              <header className="flex items-center gap-2 border-b border-border bg-muted/30 px-4 py-2">
+              <header className="flex items-center gap-2 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-4 py-2.5">
                 <ProviderMark provider={source.provider} className="size-4" />
                 <span className="text-[13px] font-medium">{SCOPE_LABELS[source.scope]}</span>
                 <span className="min-w-0 flex-1 truncate font-mono text-3xs text-muted-foreground">

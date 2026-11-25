@@ -1,4 +1,12 @@
 import { type FormEvent, useState } from "react";
+import { BotCharacter } from "./bot-character";
+import {
+  AF_BTN_ACTION,
+  AF_BTN_SECONDARY,
+  AF_INPUT_CLASS,
+  ToneBadge,
+  toneSurfaceStyle,
+} from "./bot-design-tokens";
 
 export interface CreateBotFormValues {
   readonly displayName: string;
@@ -67,26 +75,35 @@ export function BotCreateModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]">
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Create Bot"
         data-testid="bot-create-modal"
-        className="flex w-full max-w-lg flex-col gap-3 rounded-xl border border-border bg-card p-5 text-foreground shadow-lg"
+        className="flex w-full max-w-lg flex-col gap-3.5 rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)]"
       >
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold">New Bot</h2>
-          <span className="rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <BotCharacter
+              seed={displayName || effectiveSlug || "new-bot"}
+              state="IDLE"
+              size={28}
+              ground="var(--s1, var(--card))"
+            />
+            <h2 className="text-[15.5px] font-semibold tracking-tight">New Bot</h2>
+          </div>
+          <ToneBadge tone="needs" glyph="shield">
             Default L0 Safe Start
-          </span>
+          </ToneBadge>
         </div>
 
         {error ? (
           <div
             role="alert"
             data-testid="bot-create-error"
-            className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            style={toneSurfaceStyle("failed")}
+            className="rounded-[12px] px-3 py-2 text-xs text-[var(--failed,var(--status-failed))]"
           >
             {error}
           </div>
@@ -94,19 +111,19 @@ export function BotCreateModal({
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-3 text-xs">
           <label className="flex flex-col gap-1">
-            <span className="font-medium text-muted-foreground">Display Name</span>
+            <span className="font-semibold text-muted-foreground">Display Name</span>
             <input
               type="text"
               aria-label="Bot display name"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
               placeholder="Research Ops"
-              className="rounded-md border border-input bg-surface px-2.5 py-1.5 text-foreground"
+              className={AF_INPUT_CLASS}
             />
           </label>
 
           <label className="flex flex-col gap-1">
-            <span className="font-medium text-muted-foreground">Slug</span>
+            <span className="font-semibold text-muted-foreground">Slug</span>
             <input
               type="text"
               aria-label="Bot slug"
@@ -116,30 +133,30 @@ export function BotCreateModal({
                 setSlug(e.target.value);
               }}
               placeholder="research-ops"
-              className="rounded-md border border-input bg-surface px-2.5 py-1.5 font-mono text-foreground"
+              className={`${AF_INPUT_CLASS} font-mono`}
             />
           </label>
 
           <label className="flex flex-col gap-1">
-            <span className="font-medium text-muted-foreground">Role</span>
+            <span className="font-semibold text-muted-foreground">Role</span>
             <input
               type="text"
               aria-label="Bot role"
               value={role}
               onChange={(e) => setRole(e.target.value)}
               placeholder="Monitors feeds and prepares grounded briefs"
-              className="rounded-md border border-input bg-surface px-2.5 py-1.5 text-foreground"
+              className={AF_INPUT_CLASS}
             />
           </label>
 
           <div className="grid grid-cols-3 gap-2">
             <label className="flex flex-col gap-1">
-              <span className="font-medium text-muted-foreground">Kind</span>
+              <span className="font-semibold text-muted-foreground">Kind</span>
               <select
                 aria-label="Bot kind"
                 value={kind}
                 onChange={(e) => setKind(e.target.value as "primary" | "specialist")}
-                className="rounded-md border border-input bg-surface px-2 py-1.5 text-foreground"
+                className={AF_INPUT_CLASS}
               >
                 <option value="specialist">Specialist</option>
                 <option value="primary">Primary</option>
@@ -147,12 +164,12 @@ export function BotCreateModal({
             </label>
 
             <label className="flex flex-col gap-1">
-              <span className="font-medium text-muted-foreground">Autonomy</span>
+              <span className="font-semibold text-muted-foreground">Autonomy</span>
               <select
                 aria-label="Initial autonomy level"
                 value={autonomyLevel}
                 onChange={(e) => setAutonomyLevel(Number(e.target.value) as 0 | 1 | 2 | 3)}
-                className="rounded-md border border-input bg-surface px-2 py-1.5 text-foreground"
+                className={AF_INPUT_CLASS}
               >
                 <option value={0}>L0 Ask</option>
                 <option value={1}>L1 Draft</option>
@@ -162,12 +179,12 @@ export function BotCreateModal({
             </label>
 
             <label className="flex flex-col gap-1">
-              <span className="font-medium text-muted-foreground">Exec Tier</span>
+              <span className="font-semibold text-muted-foreground">Exec Tier</span>
               <select
                 aria-label="Execution tier"
                 value={execTier}
                 onChange={(e) => setExecTier(Number(e.target.value) as 1 | 2)}
-                className="rounded-md border border-input bg-surface px-2 py-1.5 text-foreground"
+                className={AF_INPUT_CLASS}
               >
                 <option value={1}>Tier 1</option>
                 <option value={2}>Tier 2</option>
@@ -176,30 +193,22 @@ export function BotCreateModal({
           </div>
 
           <label className="flex flex-col gap-1">
-            <span className="font-medium text-muted-foreground">Instructions (Optional)</span>
+            <span className="font-semibold text-muted-foreground">Instructions (Optional)</span>
             <textarea
               aria-label="Bot instructions"
               rows={3}
               value={instructionsMd}
               onChange={(e) => setInstructionsMd(e.target.value)}
               placeholder="SOUL / operating instructions..."
-              className="rounded-md border border-input bg-surface px-2.5 py-1.5 text-foreground"
+              className={AF_INPUT_CLASS}
             />
           </label>
 
           <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={onCancel}
-              className="rounded-md border border-border bg-surface px-3 py-1.5 font-medium text-foreground hover:bg-accent"
-            >
+            <button type="button" onClick={onCancel} className={AF_BTN_SECONDARY}>
               Cancel
             </button>
-            <button
-              type="submit"
-              disabled={!canSubmit}
-              className="rounded-md border border-primary bg-primary px-3 py-1.5 font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-            >
+            <button type="submit" disabled={!canSubmit} className={AF_BTN_ACTION}>
               {busy ? "Creating..." : "Create Bot"}
             </button>
           </div>

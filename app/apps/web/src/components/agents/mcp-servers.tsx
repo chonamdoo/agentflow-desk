@@ -14,7 +14,7 @@ import { McpTestResultView, useMcpTest } from "./mcp-test-result";
 import { PatchDialog } from "./patch-dialog";
 
 const scopeChip =
-  "rounded-full border border-border px-1.5 py-px text-3xs capitalize text-muted-foreground";
+  "rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-px text-3xs capitalize text-muted-foreground";
 const providerLabel = { claude: "Claude Code", codex: "Codex", codeden: "AgentFlow" };
 
 const entryKey = (s: McpServerEntry) => `${s.provider}:${s.scope}:${s.projectId ?? ""}:${s.name}`;
@@ -73,7 +73,7 @@ export function McpServers({ projectId }: { projectId: string | null }) {
           <Plus /> Add server
         </Button>
       </div>
-      <div className="overflow-hidden rounded-xl border border-border bg-card">
+      <div className="overflow-hidden rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]">
         {list.isLoading && <Skeleton className="m-3 h-10" />}
         {list.error && <p className="p-4 text-xs text-status-failed">{list.error.message}</p>}
         {list.data && servers.length === 0 && (

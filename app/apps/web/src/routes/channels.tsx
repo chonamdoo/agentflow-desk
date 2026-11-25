@@ -106,29 +106,34 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         }
       />
 
-      <div className="flex items-center gap-1 border-b border-border px-4 py-2 sm:px-5">
-        {CHANNEL_TABS.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            data-testid={`channels-tab-${tab.id}`}
-            onClick={() => setActiveTab(tab.id)}
-            className={cn(
-              "rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-              activeTab === tab.id
-                ? "bg-primary/15 text-primary"
-                : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
-            )}
-          >
-            {tab.label}
-          </button>
-        ))}
+      <div className="flex items-center gap-0.5 border-b border-[var(--line,var(--border))] px-4 sm:px-6">
+        {CHANNEL_TABS.map((tab) => {
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              data-testid={`channels-tab-${tab.id}`}
+              aria-current={active ? "page" : undefined}
+              onClick={() => setActiveTab(tab.id)}
+              style={
+                active ? { boxShadow: "inset 0 -2px 0 var(--ember, var(--primary))" } : undefined
+              }
+              className={cn(
+                "px-3.5 py-2.5 text-[12.5px] whitespace-nowrap transition-colors hover:text-foreground",
+                active ? "font-semibold text-foreground" : "font-normal text-muted-foreground",
+              )}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+      <div className="flex-1 overflow-y-auto p-4 sm:p-6">
         {loadError ? (
           <div
-            className="mb-4 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            className="mb-4 rounded-[12px] border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_38%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_10%,transparent)] px-3.5 py-2.5 text-xs text-[var(--failed,var(--status-failed))]"
             data-testid="channels-load-error"
           >
             {loadError}

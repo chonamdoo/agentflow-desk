@@ -69,40 +69,52 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
           </Select>
         }
       />
-      <div className="flex min-h-0 flex-1 flex-col px-4 pt-4 pb-6 sm:px-6">
-        <div className="mb-4 flex shrink-0 items-center gap-1 border-b border-border scroll-thin max-md:overflow-x-auto">
-          {AGENT_TABS.map((t) => (
-            <button
-              key={t.id}
-              ref={tab === t.id ? revealTab : undefined}
-              type="button"
-              onClick={() => go({ tab: t.id })}
-              className={cn(
-                "-mb-px shrink-0 border-b-2 px-3 py-2 text-[13px] whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground",
-                tab === t.id ? "border-primary text-foreground" : "border-transparent",
-              )}
-            >
-              {t.label}
-            </button>
-          ))}
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex shrink-0 items-center gap-0.5 border-b border-[var(--line,var(--border))] px-4 scroll-thin max-md:overflow-x-auto sm:px-6">
+          {AGENT_TABS.map((t) => {
+            const active = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                ref={active ? revealTab : undefined}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => go({ tab: t.id })}
+                style={
+                  active ? { boxShadow: "inset 0 -2px 0 var(--ember, var(--primary))" } : undefined
+                }
+                className={cn(
+                  "shrink-0 px-3.5 py-2.5 text-[12.5px] whitespace-nowrap transition-colors hover:text-foreground",
+                  active ? "font-semibold text-foreground" : "font-normal text-muted-foreground",
+                )}
+              >
+                {t.label}
+              </button>
+            );
+          })}
         </div>
-        {tab === "memory" && <MemoryEditor projectId={scope} />}
-        {tab === "skills" && <SkillsView projectId={scope} />}
-        {tab === "subagents" && <SubagentsView projectId={scope} />}
-        {tab === "mcp" && (
-          <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-            <div className="mx-auto max-w-4xl">
-              <McpServers projectId={scope} />
+        <div className="flex min-h-0 flex-1 flex-col px-4 pt-4 pb-4 sm:px-6">
+          {tab === "memory" && <MemoryEditor projectId={scope} />}
+          {tab === "skills" && <SkillsView projectId={scope} />}
+          {tab === "subagents" && <SubagentsView projectId={scope} />}
+          {tab === "mcp" && (
+            <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+              <div className="mx-auto max-w-4xl">
+                <McpServers projectId={scope} />
+              </div>
             </div>
-          </div>
-        )}
-        {tab === "hooks" && (
-          <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-            <div className="mx-auto max-w-4xl">
-              <HooksList projectId={scope} />
+          )}
+          {tab === "hooks" && (
+            <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+              <div className="mx-auto max-w-4xl">
+                <HooksList projectId={scope} />
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
+        <footer className="flex h-7 shrink-0 items-center border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 font-mono text-[10px] text-muted-foreground sm:px-6">
+          네이티브 파일을 그 자리에서 고칩니다 · 저장 전 Diff, 덮어쓰기 전 백업
+        </footer>
       </div>
     </>
   );

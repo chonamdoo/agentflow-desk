@@ -1,5 +1,12 @@
 import { Send, Ticket, Trash2 } from "lucide-react";
 import { useState } from "react";
+import {
+  AF_SURFACE_CARD,
+  StatusGlyph,
+  TONE_VARS,
+  tonePillStyle,
+  toneSurfaceStyle,
+} from "@/components/bots/bot-design-tokens";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -138,7 +145,8 @@ export function ActionTicketsPanel({
     <section className="flex flex-col gap-4" data-testid="channels-tickets-section">
       {error ? (
         <div
-          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          style={toneSurfaceStyle("failed")}
+          className="rounded-[12px] px-3.5 py-2.5 text-xs font-medium text-[var(--failed,var(--status-failed))]"
           data-testid="tickets-error-banner"
         >
           {error}
@@ -146,18 +154,21 @@ export function ActionTicketsPanel({
       ) : null}
       {notice ? (
         <div
-          className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          style={toneSurfaceStyle("done")}
+          className="rounded-[12px] px-3.5 py-2.5 text-xs font-medium"
           data-testid="tickets-notice-banner"
         >
-          {notice}
+          <span style={{ color: TONE_VARS.done }}>{notice}</span>
         </div>
       ) : null}
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div className="flex flex-col gap-2 rounded-lg border border-border bg-card p-4">
+        <div className={`flex flex-col gap-2.5 p-4 ${AF_SURFACE_CARD}`}>
           <div className="flex items-center gap-2">
             <Ticket className="size-4 text-muted-foreground" />
-            <h2 className="text-sm font-semibold">ActionTicket Queue ({tickets.length})</h2>
+            <h2 className="text-[14px] font-semibold tracking-tight">
+              ActionTicket Queue ({tickets.length})
+            </h2>
           </div>
           {tickets.length === 0 ? (
             <p className="text-xs text-muted-foreground" data-testid="tickets-empty">
@@ -172,29 +183,26 @@ export function ActionTicketsPanel({
                   <button
                     key={ticket.actionId}
                     type="button"
+                    aria-current={isSelected ? "true" : undefined}
                     data-testid={`ticket-row-${ticket.actionId}`}
                     onClick={() => setSelectedTicketId(ticket.actionId)}
                     className={cn(
-                      "flex flex-col gap-1 rounded-md border p-3 text-left text-xs transition-colors",
+                      "flex flex-col gap-1 rounded-[12px] border p-3 text-left text-xs transition-colors",
                       isSelected
-                        ? "border-primary bg-primary/5"
-                        : "border-border hover:bg-muted/40",
+                        ? "border-foreground/30 bg-[var(--s2,var(--secondary))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
+                        : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] hover:bg-[var(--s2,var(--secondary))]/70",
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <code className="font-mono text-[11px] font-medium">{ticket.actionId}</code>
+                      <code className="font-mono text-[11px] font-semibold">{ticket.actionId}</code>
                       <span
-                        className={cn(
-                          "rounded-full px-2 py-0.5 text-[10px] font-medium",
-                          isConsumed
-                            ? "bg-muted text-muted-foreground"
-                            : "bg-amber-500/15 text-amber-600 dark:text-amber-400",
-                        )}
+                        style={tonePillStyle(isConsumed ? "idle" : "needs")}
+                        className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
                       >
                         {isConsumed ? "Consumed" : "Pending"}
                       </span>
                     </div>
-                    <span className="text-muted-foreground">
+                    <span className="font-mono text-[11px] text-muted-foreground">
                       {ticket.provider} · {ticket.project}/{ticket.run} · {ticket.op}
                     </span>
                   </button>
@@ -204,51 +212,85 @@ export function ActionTicketsPanel({
           )}
         </div>
 
-        <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4">
-          <h3 className="text-sm font-semibold">Ticket Inspection</h3>
+        <div className={`flex flex-col gap-3 p-4 ${AF_SURFACE_CARD}`}>
+          <h3 className="text-[14px] font-semibold tracking-tight">Ticket Inspection</h3>
           {selectedTicket ? (
-            <div className="flex flex-col gap-2 text-xs" data-testid="ticket-detail-panel">
-              <div className="grid grid-cols-2 gap-2 rounded-md bg-muted/40 p-3">
-                <div>
-                  <div className="text-muted-foreground">Action ID</div>
-                  <code className="font-mono text-[11px]">{selectedTicket.actionId}</code>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Operation</div>
-                  <div className="font-medium">{selectedTicket.op}</div>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Provider / Channel</div>
+            <div className="flex flex-col gap-3 text-xs" data-testid="ticket-detail-panel">
+              <div
+                className="rounded-[12px] bg-[var(--s2,var(--secondary))] p-3.5"
+                style={{
+                  boxShadow:
+                    "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, var(--fg, var(--foreground)) 20%, transparent)",
+                }}
+              >
+                <p className="mb-2.5 flex items-center gap-1.5 text-[10px] font-bold tracking-[0.1em] text-foreground/80 uppercase">
+                  <StatusGlyph kind="shield" className="size-3.5" />
+                  <span>AgentFlow 검증 티켓 · CAS single-use</span>
+                </p>
+                <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    {selectedTicket.provider}:{selectedTicket.channelId}
+                    <div className="text-[10.5px] font-semibold text-muted-foreground">
+                      Action ID
+                    </div>
+                    <code className="font-mono text-[11px] text-foreground">
+                      {selectedTicket.actionId}
+                    </code>
                   </div>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Project / Run</div>
                   <div>
-                    {selectedTicket.project} / {selectedTicket.run}
+                    <div className="text-[10.5px] font-semibold text-muted-foreground">
+                      Operation
+                    </div>
+                    <div className="font-mono text-[11px] font-semibold text-foreground">
+                      {selectedTicket.op}
+                    </div>
                   </div>
-                </div>
-                <div className="col-span-2">
-                  <div className="text-muted-foreground">Action Key</div>
-                  <code className="break-all font-mono text-[11px]">
-                    {selectedTicket.actionKey}
-                  </code>
-                </div>
-                <div className="col-span-2">
-                  <div className="text-muted-foreground">Channel Command</div>
-                  <code
-                    className="font-mono text-[11px]"
-                    data-testid="ticket-detail-command"
-                  >{`/approve ${selectedTicket.actionId}`}</code>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Expires</div>
-                  <div>{selectedTicket.expiresAt}</div>
-                </div>
-                <div>
-                  <div className="text-muted-foreground">Consumed</div>
-                  <div>{selectedTicket.consumedAt ?? "Not yet consumed"}</div>
+                  <div>
+                    <div className="text-[10.5px] font-semibold text-muted-foreground">
+                      Provider / Channel
+                    </div>
+                    <div className="font-mono text-[11px] text-foreground">
+                      {selectedTicket.provider}:{selectedTicket.channelId}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10.5px] font-semibold text-muted-foreground">
+                      Project / Run
+                    </div>
+                    <div className="font-mono text-[11px] text-foreground">
+                      {selectedTicket.project} / {selectedTicket.run}
+                    </div>
+                  </div>
+                  <div className="col-span-2">
+                    <div className="text-[10.5px] font-semibold text-muted-foreground">
+                      Action Key
+                    </div>
+                    <code className="break-all font-mono text-[11px] text-foreground">
+                      {selectedTicket.actionKey}
+                    </code>
+                  </div>
+                  <div className="col-span-2">
+                    <div className="text-[10.5px] font-semibold text-muted-foreground">
+                      Channel Command
+                    </div>
+                    <code
+                      className="mt-1 inline-block rounded-[7px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2 py-1 font-mono text-[11px] text-foreground"
+                      data-testid="ticket-detail-command"
+                    >{`/approve ${selectedTicket.actionId}`}</code>
+                  </div>
+                  <div>
+                    <div className="text-[10.5px] font-semibold text-muted-foreground">Expires</div>
+                    <div className="font-mono text-[11px] text-foreground">
+                      {selectedTicket.expiresAt}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10.5px] font-semibold text-muted-foreground">
+                      Consumed
+                    </div>
+                    <div className="font-mono text-[11px] text-foreground">
+                      {selectedTicket.consumedAt ?? "Not yet consumed"}
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -262,6 +304,7 @@ export function ActionTicketsPanel({
                       data-testid="ticket-deliver-card-btn"
                       onClick={() => void handleDeliver(selectedTicket)}
                       disabled={busy}
+                      className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:opacity-90"
                     >
                       <Send className="mr-1 size-3.5" />
                       Deliver Card to {selectedTicket.provider}
@@ -289,7 +332,7 @@ export function ActionTicketsPanel({
         </div>
       </div>
 
-      <div className="rounded-lg border border-border bg-card p-4">
+      <div className={`p-4 ${AF_SURFACE_CARD}`}>
         <h3 className="mb-3 text-sm font-semibold">Issue Channel ActionTicket</h3>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           <div className="flex flex-col gap-1">
