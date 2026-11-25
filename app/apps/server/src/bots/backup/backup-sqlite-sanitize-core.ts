@@ -6,10 +6,13 @@ export interface SqliteSanitizationContext {
   readonly saturationDays: readonly string[];
   readonly liveMap: ReadonlyMap<string, number>;
   readonly liveEstopActive: boolean;
+  readonly liveEstopEpoch: number;
   readonly unifiedNextEpochs: Map<string, number>;
   readonly expectedRoomEpochs: Map<string, number>;
   readonly bumpedBotEpochs: Record<string, number>;
   readonly bumpedRoomEpochs: Record<string, number>;
+  expectedEstopActive: boolean;
+  expectedEstopEpoch: number;
   voidedApprovals: number;
   voidedTickets: number;
   uncertainVaultUses: number;
@@ -248,22 +251,45 @@ export function sanitizeCoreTablesInTx(
 
   if (tables.has("bot_runs")) {
     requireSqliteColumns(db, "bot_runs", ["state"]);
+    let backupEstopActive = false;
+    if (tables.has("desk_flags")) {
+      const estopRow = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+        | { value?: string }
+        | undefined;
+      backupEstopActive = estopRow?.value === "1";
+    }
+    const effectiveEstopActive = ctx.liveEstopActive || backupEstopActive;
+    const targetRunState = effectiveEstopActive ? "ESTOPPED" : "NEEDS_YOU";
     const res = db
       .prepare(
         `UPDATE bot_runs
-         SET state = 'ESTOPPED'
+         SET state = ?
          WHERE state NOT IN ('DONE','NEEDS_YOU','FAILED','CANCELLED','ESTOPPED','QUIET_SKIP')`,
       )
-      .run();
-    ctx.estoppedRuns += Number(res.changes);
+      .run(targetRunState);
+    if (effectiveEstopActive) {
+      ctx.estoppedRuns += Number(res.changes);
+    }
   }
 
   if (tables.has("bot_run_steps")) {
-    requireSqliteColumns(db, "bot_run_steps", ["state"]);
-    const res = db
-      .prepare("UPDATE bot_run_steps SET state = 'uncertain' WHERE state = 'executing'")
-      .run();
-    ctx.uncertainRunSteps += Number(res.changes);
+    const stepCols = requireSqliteColumns(db, "bot_run_steps", ["state"]);
+    if (stepCols.has("side_effect")) {
+      const uncertainRes = db
+        .prepare(
+          "UPDATE bot_run_steps SET state = 'uncertain' WHERE state = 'executing' AND side_effect = 1",
+        )
+        .run();
+      ctx.uncertainRunSteps += Number(uncertainRes.changes);
+      db.prepare(
+        "UPDATE bot_run_steps SET state = 'failed' WHERE state = 'executing' AND side_effect = 0",
+      ).run();
+    } else {
+      const res = db
+        .prepare("UPDATE bot_run_steps SET state = 'uncertain' WHERE state = 'executing'")
+        .run();
+      ctx.uncertainRunSteps += Number(res.changes);
+    }
   }
 
   for (const useTable of ["vault_uses", "credential_uses"] as const) {

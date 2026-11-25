@@ -1,6 +1,6 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { ArrowUp } from "lucide-react";
+import { ArrowUp, Lock } from "lucide-react";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { toInputAttachments } from "@/components/composer/attachments";
@@ -61,6 +61,7 @@ export function StartComposer({
   projectId: string | null;
 }) {
   const client = useClient();
+  const project = useProject(projectId);
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
   const { setText, clear } = useComposerStore.getState();
@@ -91,6 +92,19 @@ export function StartComposer({
         <span className="px-2 text-2xs text-muted-foreground">
           The first message starts the {role === "orchestrator" ? "orchestrator" : "PM"}.
         </span>
+      }
+      footer={
+        <div
+          className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+          data-testid="execution-location-bar"
+        >
+          <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
+            <Lock className="size-2.5" />
+            {role === "orchestrator"
+              ? "Read-only · No worktree"
+              : `Read-only · ${project?.name ?? "Project"}`}
+          </span>
+        </div>
       }
     >
       <Button

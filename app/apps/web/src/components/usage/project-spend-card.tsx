@@ -1,10 +1,9 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, Coins } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { Meter } from "@/components/ui/design-system";
 import { useProjectSpend } from "./api";
 import { isApiEquivalent, localToday, longDay, money, shiftDay } from "./format";
 
-/** Project home spend card: today, 7 days and month to date, a 14-day trend and budgets. */
 export function ProjectSpendCard({ projectId }: { projectId: string }) {
   const { data } = useProjectSpend(projectId);
   if (!data) return null;
@@ -16,24 +15,21 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
     { label: "This month", value: data.monthUsd },
   ];
   return (
-    <section
-      className="rounded-[var(--r-xl,16px)] border border-border bg-card px-4 py-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
-      data-testid="project-spend"
-    >
+    <section className="card px-4 py-3.5" data-testid="project-spend">
       <div className="flex items-center gap-2">
-        <Coins className="size-4 text-muted-foreground" />
-        <h2 className="text-[14px] font-semibold tracking-[-0.01em]">
+        <Coins className="size-4 text-fg4" />
+        <h2 className="t-ui font-semibold text-fg">
           {isApiEquivalent(data.billing) ? "API-equivalent spend" : "Spend"}
         </h2>
         {data.topModel && (
-          <span className="text-2xs text-muted-foreground">
+          <span className="text-2xs text-fg3">
             mostly <span className="font-mono">{data.topModel}</span>
           </span>
         )}
         <Link
           to="/reports"
           search={{ project: projectId }}
-          className="ml-auto inline-flex items-center gap-1 text-2xs text-muted-foreground hover:text-foreground"
+          className="ml-auto inline-flex items-center gap-1 text-2xs text-fg3 hover:text-fg"
         >
           Full report <ArrowRight className="size-3" />
         </Link>
@@ -41,54 +37,46 @@ export function ProjectSpendCard({ projectId }: { projectId: string }) {
       <div className="mt-3 flex flex-wrap items-end gap-x-8 gap-y-3">
         {stats.map((s) => (
           <div key={s.label}>
-            <div className="text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-              {s.label}
-            </div>
-            <div className="text-lg font-semibold tabular-nums">
+            <div className="caps text-3xs font-semibold text-fg4">{s.label}</div>
+            <div className="text-lg font-semibold text-fg tabular-nums">
               {money(s.value, data.estimated)}
             </div>
           </div>
         ))}
         <div
-          className="ml-auto flex h-10 min-w-40 flex-1 items-end gap-0.5 sm:max-w-72"
+          className="chart ml-auto min-w-40 flex-1 sm:max-w-72"
+          style={{ blockSize: "40px", paddingTop: 0 }}
           role="img"
           aria-label="Daily spend over the last 14 days"
         >
           {data.dailyUsd.map((v, i) => {
             const day = shiftDay(first, i);
             return (
-              <div
-                key={day}
-                title={`${longDay(day)}: ${money(v)}`}
-                className={cn(
-                  "flex-1 rounded-t-[3px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_72%,transparent)] transition-colors hover:bg-[var(--ember,var(--primary))]",
-                  v === 0 && "bg-[var(--sunk,var(--muted))]",
+              <div key={day} className="b">
+                {v > 0 && (
+                  <i
+                    title={`${longDay(day)}: ${money(v)}`}
+                    className="block rounded-t-[3px] bg-[var(--running)]"
+                    style={{ blockSize: `${Math.max(10, (v / max) * 100)}%` }}
+                  />
                 )}
-                style={{ height: `${v === 0 ? 6 : Math.max(10, (v / max) * 100)}%` }}
-              />
+              </div>
             );
           })}
         </div>
       </div>
       {data.budgets.length > 0 && (
-        <div className="mt-3 space-y-1 border-t border-border pt-2 text-2xs text-muted-foreground">
+        <div className="mt-3 space-y-1.5 border-t border-line pt-2.5 text-2xs text-fg3">
           {data.budgets.map((b) => (
             <div key={b.budget.id} className="flex items-center gap-2 tabular-nums">
               <span>{b.budget.period === "daily" ? "Daily" : "Monthly"} budget</span>
-              <span className="h-1 flex-1 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))] shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
-                <span
-                  className={cn(
-                    "block h-full rounded-full",
-                    b.state === "exceeded"
-                      ? "bg-status-failed"
-                      : b.state === "warning"
-                        ? "bg-status-waiting"
-                        : "bg-status-done",
-                  )}
-                  style={{ width: `${Math.min(100, b.percent)}%` }}
-                />
-              </span>
-              <span>
+              <Meter
+                value={Math.min(100, Math.round(b.percent))}
+                max={100}
+                tone={b.state === "exceeded" ? "failed" : b.state === "warning" ? "needs" : "done"}
+                className="flex-1"
+              />
+              <span className="font-mono text-fg2">
                 {money(b.spentUsd)} / {money(b.budget.limitUsd)}
               </span>
             </div>

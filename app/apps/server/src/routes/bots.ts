@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { RoutineSafeDryRunResultSchema } from "@codeden/contracts";
 import {
   ActionTicketSchema,
   AutonomyLevelSchema,
@@ -13,12 +14,16 @@ import {
   GuardModeSchema,
   ImportBundleFileSchema,
   ImportFormatSchema,
+  P45_SKILL_LIMITS,
   P45DeliverableTypeSchema,
   Sha256HexSchema,
   VaultRefSchema,
 } from "@codeden/contracts/bots";
+import { scopeTierForProvider } from "@codeden/providers";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
+import type { ProjectionDb } from "../af/projection-db";
+import { isNonExternalAgentProvider } from "../bots/board/work-board-service";
 import { SqliteEstopStore } from "../bots/box/harness-gate";
 import { TakeoverTransitionError } from "../bots/computer/takeover-fsm";
 import {
@@ -28,14 +33,20 @@ import {
 } from "../bots/core/bot-approvals-store";
 import { loadBotCapabilities, loadBotConnections, loadBotGuards } from "../bots/core/bot-snapshot";
 import { BotStore } from "../bots/core/bot-store";
-import { BotStoreError } from "../bots/core/bot-validation";
+import {
+  BotStoreError,
+  isEstopFlagActive as isBotEstopFlagActive,
+} from "../bots/core/bot-validation";
+import { validateSelectableExecHost } from "../bots/hosts/exec-hosts";
 import {
   type ActionRiskClass,
   ActionTicketActionSchema,
 } from "../bots/omnichannel/omnichannel-tickets";
 import { type BotPlatformWiring, engageBotPlatformEstop } from "../bots/p45-wiring/adapters";
-import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
+import { type P45RunDriver, pollDueScheduledBotRoutines } from "../bots/p45-wiring/run-driver";
+import { MemoryArtifactVault } from "../bots/receipts/receipt-validators";
 import {
+  BotModelExecutionError,
   createRunnerBotModelExecutor,
   executeBotRunLive,
   listBotRuns,
@@ -43,12 +54,27 @@ import {
   toggleBotRoutine,
 } from "../bots/runtime/bot-dispatch";
 import {
+  finalizeCodingDelegationOutcome,
+  resolveBotInstructionsMd,
+} from "../bots/runtime/bot-live-run";
+import {
+  appendPromptChunks,
+  buildPromptPreview,
+  createBotRunRuntime,
+  mapRoleToRunDomain,
+  storeDeliverableArtifact,
+} from "../bots/runtime/bot-run-shared";
+import {
   BotRunRuntime,
   computeNeedsYouResumePayloadSha256,
   InvalidRunTransitionError,
   runInSavepointTx,
 } from "../bots/runtime/run-fsm";
 import { BUILTIN_SCENARIO_PACKS } from "../bots/scenarios/builtin-packs";
+import {
+  CONNECTOR_REQUIRED_CAPABILITIES,
+  getFirstChatOnboardingProposal,
+} from "../bots/scenarios/builtin-template-catalog";
 import { ProgressiveSkillLoader } from "../bots/scenarios/progressive-skill-loader";
 import {
   approveOwnerInstallApproval,
@@ -56,20 +82,38 @@ import {
   createOwnerInstallApproval,
   ScenarioImporter,
 } from "../bots/scenarios/scenario-importer";
+import { defaultP45SecretScanner, sha256Hex } from "../bots/scenarios/scenario-ports";
 import { ScenarioStore } from "../bots/scenarios/scenario-store";
-import { SkillCatalogStore } from "../bots/scenarios/skill-catalog-store";
+import {
+  type BotSkillCatalogRecord,
+  SkillCatalogStore,
+} from "../bots/scenarios/skill-catalog-store";
+import { parseSkillMarkdown } from "../bots/scenarios/skill-frontmatter";
+import { createFsSkillTreeReader } from "../bots/scenarios/skill-tree-verify";
 import {
   type BotWorktreeManager,
   BotWorktreeManagerError,
 } from "../bots/worktrees/bot-worktree-manager";
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
+import type { McpTokenStore } from "../mcp/tokens";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
-import type { RunnerPort } from "../services/runner-port";
+import { cronError, nextOccurrence } from "../services/automations/cron";
+import type { RunnerPort, RunnerRouter } from "../services/runner-port";
 import type { SettingsStore } from "../settings-store";
+import { createBotsTemplatesRoutes } from "./bots-templates";
 
 export interface BotRouteActor {
   readonly kind: "desktop_owner" | "mobile_owner" | "mobile_readonly";
   readonly id: string;
+}
+
+export interface RoutineScheduleEntry {
+  readonly botId: string;
+  readonly routineId: string;
+  readonly cron: string | null;
+  readonly timezone: string;
+  readonly nextRunAtMs: number | null;
+  readonly paused: boolean;
 }
 
 export interface BotsRoutesDeps {
@@ -79,13 +123,48 @@ export interface BotsRoutesDeps {
   readonly worktreeManager?: BotWorktreeManager;
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly runner?: RunnerPort;
+  readonly runners?: RunnerRouter;
+  readonly mcpTokens?: Pick<McpTokenStore, "mint" | "revoke">;
+  readonly resolveHostRunner?: (hostId: string) => RunnerPort | null | undefined;
+  readonly onRoutineScheduleUpdated?: (entry: RoutineScheduleEntry) => void;
   readonly settings?: Pick<SettingsStore, "get">;
+  readonly projectionDb?: ProjectionDb | null | (() => ProjectionDb | null | undefined);
+  readonly homeDir?: string;
+  readonly getDoctorScope?: () =>
+    | { readonly grade?: string; readonly containment?: string }
+    | undefined;
+  readonly dryRunPrecheck?: (input: {
+    readonly botId: string;
+    readonly routineId: string;
+    readonly promptText: string;
+  }) => Promise<{ readonly ok: boolean; readonly summary?: string }>;
+  readonly dryRunHarness?: (input: {
+    readonly botId: string;
+    readonly routineId: string;
+    readonly promptText: string;
+    readonly autonomyLevel: number;
+  }) => Promise<{
+    readonly summary: string;
+    readonly requestedWriteAction?: {
+      readonly actionId: string;
+      readonly actionClass: "write_external" | "send" | "write_scoped" | "draft_local";
+      readonly reversible: boolean;
+      readonly reason: string;
+    } | null;
+  }>;
   readonly resolveActor: (c: Context) => BotRouteActor | undefined;
 }
 
 const RESERVED_BOT_SUBPATHS = new Set<string>([
   "status",
   "packs",
+  "templates",
+  "role-packs",
+  "create-options",
+  "draft",
+  "import",
+  "hosts",
+  "board",
   "approvals",
   "estop",
   "tickets",
@@ -124,6 +203,8 @@ const ConnectionInputSchema = z
     toolManifestSha256: Sha256HexSchema,
     verifiedReadOnly: z.boolean().default(false),
     vaultRef: VaultRefSchema.nullable().default(null),
+    endpointUrl: z.string().trim().url().max(2048).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
   })
   .strict();
 
@@ -141,6 +222,11 @@ const CreateBotBodySchema = z
     bindingId: z.string().trim().min(1).max(128).nullable().optional(),
     parentBotId: z.string().trim().min(1).max(128).nullable().optional(),
     expiresAt: z.number().int().positive().nullable().optional(),
+    avatarSeed: z.string().trim().min(1).max(64).optional(),
+    execHostId: z.string().trim().min(1).max(128).default("local"),
+    agentHarness: z.string().trim().min(1).max(128).optional(),
+    model: z.string().trim().min(1).max(160).optional(),
+    originTemplateId: z.string().trim().min(1).max(128).nullable().optional(),
     capabilities: z.array(CapabilityInputSchema).optional(),
     guards: z.array(GuardInputSchema).optional(),
   })
@@ -175,6 +261,7 @@ const IssueDesktopTicketBodySchema = z
     action: ActionTicketActionSchema,
     payloadSha256: Sha256HexSchema,
     policyEpoch: z.number().int().min(1),
+    biometricVerified: z.boolean().optional(),
   })
   .strict();
 
@@ -182,6 +269,7 @@ const PreviewInstallBodySchema = z.object({
   format: ImportFormatSchema,
   files: z.array(ImportBundleFileSchema).min(1),
   gitCommit: z.string().optional(),
+  botId: z.string().trim().min(1).max(128).optional(),
 });
 
 const CreateInstallApprovalBodySchema = z.object({
@@ -209,6 +297,122 @@ function hasTable(db: DatabaseSync, tableName: string): boolean {
       .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?")
       .get(tableName),
   );
+}
+
+function hasTableColumn(db: DatabaseSync, tableName: string, columnName: string): boolean {
+  if (!hasTable(db, tableName)) return false;
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+    readonly name: string;
+  }>;
+  return cols.some((c) => c.name === columnName);
+}
+
+function hasOtherBotRoutineOwnership(db: DatabaseSync, botId: string, routineId: string): boolean {
+  if (hasTable(db, "bot_watch_cursors")) {
+    const otherCursor = db
+      .prepare(
+        "SELECT 1 AS hit FROM bot_watch_cursors WHERE routine_id = ? AND bot_id != ? LIMIT 1",
+      )
+      .get(routineId, botId);
+    if (otherCursor) return true;
+  }
+  if (
+    hasTable(db, "trigger_routine_state") &&
+    hasTableColumn(db, "trigger_routine_state", "bot_id")
+  ) {
+    const otherState = db
+      .prepare(
+        "SELECT 1 AS hit FROM trigger_routine_state WHERE routine_id = ? AND bot_id IS NOT NULL AND bot_id != ? LIMIT 1",
+      )
+      .get(routineId, botId);
+    if (otherState) return true;
+  }
+  return false;
+}
+
+function hasBotOwnedOccurrenceOrCursor(
+  db: DatabaseSync,
+  botId: string,
+  routineId: string,
+): boolean {
+  if (hasTable(db, "bot_watch_cursors")) {
+    const cursor = db
+      .prepare("SELECT 1 AS hit FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ? LIMIT 1")
+      .get(botId, routineId);
+    if (cursor) return true;
+  }
+  if (hasTable(db, "bot_occurrences")) {
+    const occ = db
+      .prepare("SELECT 1 AS hit FROM bot_occurrences WHERE bot_id = ? AND routine_id = ? LIMIT 1")
+      .get(botId, routineId);
+    if (occ) return true;
+  }
+  return false;
+}
+
+function resolveBotRoutineId(db: DatabaseSync, botId: string, routineId: string): string | null {
+  const candidates = routineId.startsWith(`${botId}:`)
+    ? [routineId, routineId.slice(botId.length + 1)]
+    : [routineId, `${botId}:${routineId}`];
+  if (hasTable(db, "bot_watch_cursors")) {
+    for (const candidate of candidates) {
+      const hit = db
+        .prepare(
+          "SELECT routine_id FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ? LIMIT 1",
+        )
+        .get(botId, candidate) as { readonly routine_id: string } | undefined;
+      if (hit) return hit.routine_id;
+    }
+  }
+  if (hasTable(db, "trigger_routine_state")) {
+    const hasBotIdCol = hasTableColumn(db, "trigger_routine_state", "bot_id");
+    for (const candidate of candidates) {
+      if (hasBotIdCol) {
+        const ownedHit = db
+          .prepare(
+            "SELECT routine_id FROM trigger_routine_state WHERE bot_id = ? AND routine_id = ? LIMIT 1",
+          )
+          .get(botId, candidate) as { readonly routine_id: string } | undefined;
+        if (ownedHit) return ownedHit.routine_id;
+
+        const legacyHit = db
+          .prepare(
+            "SELECT routine_id FROM trigger_routine_state WHERE bot_id IS NULL AND routine_id = ? LIMIT 1",
+          )
+          .get(candidate) as { readonly routine_id: string } | undefined;
+        if (
+          legacyHit &&
+          !hasOtherBotRoutineOwnership(db, botId, candidate) &&
+          (candidate.startsWith(`${botId}:`) || hasBotOwnedOccurrenceOrCursor(db, botId, candidate))
+        ) {
+          return legacyHit.routine_id;
+        }
+      } else if (
+        candidate.startsWith(`${botId}:`) ||
+        (!hasOtherBotRoutineOwnership(db, botId, candidate) &&
+          hasBotOwnedOccurrenceOrCursor(db, botId, candidate))
+      ) {
+        const hit = db
+          .prepare("SELECT routine_id FROM trigger_routine_state WHERE routine_id = ? LIMIT 1")
+          .get(candidate) as { readonly routine_id: string } | undefined;
+        if (hit) return hit.routine_id;
+      }
+    }
+  }
+  return null;
+}
+
+function parseWatermarkRoutineMeta(rawJson: string | null | undefined): Record<string, unknown> {
+  if (!rawJson) return {};
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    const meta = parsed.routineMeta;
+    return typeof meta === "object" && meta !== null && !Array.isArray(meta)
+      ? (meta as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 function mapActionClassToRiskClass(
@@ -304,6 +508,640 @@ function readEstopEpoch(db: DatabaseSync): number {
   }
 }
 
+const WEEKDAY_TOKEN_TO_CRON: Readonly<Record<string, string>> = {
+  sun: "0",
+  sunday: "0",
+  "0": "0",
+  "7": "0",
+  일: "0",
+  mon: "1",
+  monday: "1",
+  "1": "1",
+  월: "1",
+  tue: "2",
+  tuesday: "2",
+  "2": "2",
+  화: "2",
+  wed: "3",
+  wednesday: "3",
+  "3": "3",
+  수: "3",
+  thu: "4",
+  thursday: "4",
+  "4": "4",
+  목: "4",
+  fri: "5",
+  friday: "5",
+  "5": "5",
+  금: "5",
+  sat: "6",
+  saturday: "6",
+  "6": "6",
+  토: "6",
+};
+
+function buildCronFromScheduleInput(
+  prevMeta: Record<string, unknown>,
+  patch: {
+    readonly cron?: string;
+    readonly cronExpr?: string;
+    readonly scheduleMode?: string;
+    readonly timeOfDay?: string;
+    readonly daysOfWeek?: readonly string[];
+  },
+): string | null {
+  const explicitCron = patch.cronExpr ?? patch.cron;
+  if (explicitCron !== undefined) {
+    return explicitCron.trim() || null;
+  }
+  const mode =
+    patch.scheduleMode ??
+    (typeof prevMeta.scheduleMode === "string" ? prevMeta.scheduleMode : undefined);
+  if (!mode) {
+    return typeof prevMeta.cron === "string" ? prevMeta.cron : null;
+  }
+  if (mode === "off" || mode === "first_chat") {
+    return null;
+  }
+  if (mode === "interval") {
+    return typeof prevMeta.cron === "string" && prevMeta.cron.trim()
+      ? prevMeta.cron.trim()
+      : "0 * * * *";
+  }
+  const rawTime =
+    patch.timeOfDay ?? (typeof prevMeta.timeOfDay === "string" ? prevMeta.timeOfDay : "09:00");
+  const timeMatch = /^(\d{1,2}):(\d{2})$/.exec(rawTime.trim());
+  const hour = timeMatch ? Math.min(23, Math.max(0, Number.parseInt(timeMatch[1] ?? "9", 10))) : 9;
+  const minute = timeMatch
+    ? Math.min(59, Math.max(0, Number.parseInt(timeMatch[2] ?? "0", 10)))
+    : 0;
+  if (mode === "daily") {
+    return `${minute} ${hour} * * *`;
+  }
+  if (mode === "weekly") {
+    const rawDays =
+      patch.daysOfWeek ??
+      (Array.isArray(prevMeta.daysOfWeek)
+        ? prevMeta.daysOfWeek.filter((d): d is string => typeof d === "string")
+        : []);
+    const cronDays = [
+      ...new Set(
+        rawDays
+          .map((d) => WEEKDAY_TOKEN_TO_CRON[d.trim().toLowerCase()])
+          .filter((v): v is string => typeof v === "string"),
+      ),
+    ];
+    const dow = cronDays.length > 0 ? cronDays.join(",") : "1-5";
+    return `${minute} ${hour} * * ${dow}`;
+  }
+  return typeof prevMeta.cron === "string" ? prevMeta.cron : null;
+}
+
+function writeBotDeskFlagValue(db: DatabaseSync, key: string, value: string): void {
+  if (!hasTable(db, "desk_flags")) return;
+  db.prepare(
+    `INSERT INTO desk_flags (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).run(key, value, Date.now());
+}
+
+function readBotDeskFlagValue(db: DatabaseSync, key: string): string | null {
+  if (!hasTable(db, "desk_flags")) return null;
+  const row = db.prepare("SELECT value FROM desk_flags WHERE key = ?").get(key) as
+    | { readonly value?: string }
+    | undefined;
+  return typeof row?.value === "string" ? row.value : null;
+}
+
+function readBotProviderPreference(
+  db: DatabaseSync,
+  botId: string,
+): { readonly harness: string | null; readonly model: string | null } | null {
+  const raw = readBotDeskFlagValue(db, `bot_pref:${botId}`);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { harness?: unknown; model?: unknown };
+    return {
+      harness: typeof parsed.harness === "string" ? parsed.harness : null,
+      model: typeof parsed.model === "string" ? parsed.model : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeEpochMs(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  if (value === 0) return 0;
+  return value < 1e11 ? Math.round(value * 1000) : Math.round(value);
+}
+
+function readPolicyEpoch(db?: DatabaseSync): number {
+  if (!db || !hasTable(db, "desk_flags")) return 1;
+  const row = db
+    .prepare(
+      "SELECT value FROM desk_flags WHERE key IN ('policy_epoch', 'estop_epoch') ORDER BY CASE key WHEN 'policy_epoch' THEN 0 ELSE 1 END LIMIT 1",
+    )
+    .get() as { readonly value?: string } | undefined;
+  const parsed = row?.value ? Number.parseInt(row.value, 10) : 1;
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
+}
+
+function resolveSavedBotInstructionsMd(db: DatabaseSync, botId: string): string | undefined {
+  const soulFlag = readBotDeskFlagValue(db, `bot_soul:${botId}`);
+  if (soulFlag && soulFlag.trim().length > 0) {
+    return soulFlag.trim();
+  }
+  return resolveBotInstructionsMd(db, botId);
+}
+
+function resolveBotExecHostId(db: DatabaseSync, botId: string): string {
+  if (!hasTableColumn(db, "bots", "exec_host_id")) return "local";
+  const row = db.prepare("SELECT exec_host_id FROM bots WHERE bot_id = ?").get(botId) as
+    | { readonly exec_host_id?: string | null }
+    | undefined;
+  return row?.exec_host_id?.trim() || "local";
+}
+
+function resolveBotExecRunner(
+  db: DatabaseSync,
+  botId: string,
+  deps: BotsRoutesDeps,
+):
+  | { readonly ok: true; readonly hostId: string; readonly runner: RunnerPort | undefined }
+  | {
+      readonly ok: false;
+      readonly status: 409;
+      readonly code: "host_unavailable";
+      readonly message: string;
+    } {
+  const hostId = resolveBotExecHostId(db, botId);
+  if (hostId === "local" || hostId === "local-mac") {
+    return { ok: true, hostId: "local", runner: deps.runners?.home() ?? deps.runner };
+  }
+  const hostCheck = validateSelectableExecHost(db, hostId);
+  if (!hostCheck.ok) {
+    return {
+      ok: false,
+      status: 409,
+      code: "host_unavailable",
+      message: `Execution host '${hostId}' is not ready`,
+    };
+  }
+  const fromResolver = deps.resolveHostRunner?.(hostId) ?? undefined;
+  const fromRouter = deps.runners ? deps.runners.forRunnerId(hostId) : undefined;
+  const matchedRouter = fromRouter && fromRouter.runnerId() === hostId ? fromRouter : undefined;
+  const matchedDefault = deps.runner && deps.runner.runnerId() === hostId ? deps.runner : undefined;
+  const hostRunner = fromResolver ?? matchedRouter ?? matchedDefault;
+  if (!hostRunner?.isConnected()) {
+    return {
+      ok: false,
+      status: 409,
+      code: "host_unavailable",
+      message: `Execution host '${hostId}' runner is not connected`,
+    };
+  }
+  return { ok: true, hostId, runner: hostRunner };
+}
+
+function isCapabilityScopeGranted(scopeJson: string): boolean {
+  try {
+    const parsed = JSON.parse(scopeJson) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return false;
+    if (
+      parsed.allowed === false ||
+      parsed.granted === false ||
+      parsed.enabled === false ||
+      parsed.revoked === true
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function listVerifiedConnectorSlots(
+  db: DatabaseSync,
+  targetBotId?: string | null,
+): Array<{ readonly slot: string; readonly credentialed: boolean }> {
+  const cleanBotId = targetBotId?.trim();
+  if (!cleanBotId || !hasTable(db, "bot_connections")) return [];
+  const capByBot = new Map<string, Set<string>>();
+  if (hasTable(db, "bot_capabilities")) {
+    const capRows = db
+      .prepare("SELECT bot_id, capability, scope_json FROM bot_capabilities WHERE bot_id = ?")
+      .all(cleanBotId) as Array<{
+      readonly bot_id: string;
+      readonly capability: string;
+      readonly scope_json: string;
+    }>;
+    for (const r of capRows) {
+      if (!isCapabilityScopeGranted(r.scope_json)) continue;
+      let set = capByBot.get(r.bot_id);
+      if (!set) {
+        set = new Set<string>();
+        capByBot.set(r.bot_id, set);
+      }
+      set.add(r.capability);
+    }
+  }
+  const connRows = db
+    .prepare("SELECT bot_id, connector_id, vault_ref FROM bot_connections WHERE bot_id = ?")
+    .all(cleanBotId) as Array<{
+    readonly bot_id: string;
+    readonly connector_id: string;
+    readonly vault_ref: string | null;
+  }>;
+  const slotStatus = new Map<string, boolean>();
+  for (const row of connRows) {
+    const caps = capByBot.get(row.bot_id);
+    const reqCaps = CONNECTOR_REQUIRED_CAPABILITIES[row.connector_id] ?? [];
+    const hasCaps = Boolean(
+      caps && caps.size > 0 && reqCaps.every((requiredCap) => caps.has(requiredCap)),
+    );
+    const verified = row.vault_ref !== null && hasCaps;
+    slotStatus.set(row.connector_id, Boolean(slotStatus.get(row.connector_id) || verified));
+  }
+  return [...slotStatus.entries()].map(([slot, credentialed]) => ({ slot, credentialed }));
+}
+
+function listBotRoutineIdsForAbort(db: DatabaseSync, botId: string): string[] {
+  const ids = new Set<string>();
+  if (hasTable(db, "bot_watch_cursors")) {
+    const rows = db
+      .prepare("SELECT routine_id FROM bot_watch_cursors WHERE bot_id = ?")
+      .all(botId) as Array<{ readonly routine_id: string }>;
+    for (const r of rows) ids.add(r.routine_id);
+  }
+  if (hasTable(db, "trigger_routine_state")) {
+    const hasBotIdCol = hasTableColumn(db, "trigger_routine_state", "bot_id");
+    const rows = hasBotIdCol
+      ? (db
+          .prepare(
+            "SELECT routine_id FROM trigger_routine_state WHERE bot_id = ? OR (bot_id IS NULL AND routine_id LIKE ?)",
+          )
+          .all(botId, `${botId}:%`) as Array<{ readonly routine_id: string }>)
+      : (db
+          .prepare("SELECT routine_id FROM trigger_routine_state WHERE routine_id LIKE ?")
+          .all(`${botId}:%`) as Array<{ readonly routine_id: string }>);
+    for (const r of rows) ids.add(r.routine_id);
+  }
+  return [...ids];
+}
+
+function resolveProjectionDbDep(
+  dep?: ProjectionDb | null | (() => ProjectionDb | null | undefined),
+): ProjectionDb | null {
+  const resolved = typeof dep === "function" ? dep() : dep;
+  return resolved?.isInitialized() ? resolved : null;
+}
+
+function resolveServerGuaranteeGrade(
+  deps: BotsRoutesDeps,
+  _db?: DatabaseSync,
+): {
+  readonly grade: "A" | "B" | "C" | "D";
+  readonly containment: string;
+  readonly labelKo: string;
+} {
+  const doctor = deps.getDoctorScope?.();
+  const projectionDb = resolveProjectionDbDep(deps.projectionDb);
+  let projGrade: string | undefined;
+  let projContainment: string | undefined;
+  if (projectionDb) {
+    const dump = projectionDb.dumpSnapshot();
+    for (const p of dump.projects) {
+      const meta = projectionDb.getBoardMeta(p.id);
+      if (meta?.scope?.grade) {
+        projGrade = meta.scope.grade;
+        projContainment =
+          typeof meta.scope.containment === "string" ? meta.scope.containment : undefined;
+        break;
+      }
+    }
+  }
+  const rawGrade = (doctor?.grade ?? projGrade ?? "D").trim().toUpperCase();
+  const grade: "A" | "B" | "C" | "D" =
+    rawGrade === "A" || rawGrade === "B" || rawGrade === "C" || rawGrade === "D" ? rawGrade : "D";
+  const containment = doctor?.containment ?? projContainment ?? "none";
+  const osPrefix = process.platform === "darwin" ? "macOS" : process.platform;
+  const labelKo =
+    grade === "D" ? `Grade D · ${osPrefix} 격리 없음` : `Grade ${grade} · ${containment}`;
+  return { grade, containment, labelKo };
+}
+
+function resolveBotActiveStopReason(
+  db: DatabaseSync,
+  bot: { readonly botId: string; readonly state: string },
+  estopActive: boolean,
+  estopEpoch: number,
+  projectionDb: ProjectionDb | null,
+) {
+  if (estopActive || bot.state === "estopped") {
+    return { kind: "estop" as const, estopEpoch };
+  }
+  if (hasTable(db, "bot_runs")) {
+    const latestRun = db
+      .prepare(
+        `SELECT run_id, state, tokens_used, token_budget
+           FROM bot_runs
+          WHERE bot_id = ?
+          ORDER BY updated_at DESC, rowid DESC
+          LIMIT 1`,
+      )
+      .get(bot.botId) as
+      | {
+          readonly run_id: string;
+          readonly state: string;
+          readonly tokens_used: number;
+          readonly token_budget: number;
+        }
+      | undefined;
+    if (latestRun) {
+      let reasonCode: string | null = null;
+      let retryAt: number | null = null;
+      let capability: string | null = null;
+      if (hasTable(db, "bot_run_events")) {
+        const ev = db
+          .prepare(
+            `SELECT payload_json FROM bot_run_events
+              WHERE run_id = ? AND type = 'run.state_changed'
+              ORDER BY seq DESC LIMIT 1`,
+          )
+          .get(latestRun.run_id) as { readonly payload_json?: string } | undefined;
+        if (ev?.payload_json) {
+          try {
+            const parsed = JSON.parse(ev.payload_json) as {
+              reasonCode?: unknown;
+              metadata?: { retryAt?: unknown; capability?: unknown };
+            };
+            if (typeof parsed.reasonCode === "string") reasonCode = parsed.reasonCode;
+            if (typeof parsed.metadata?.retryAt === "number") {
+              retryAt = normalizeEpochMs(parsed.metadata.retryAt);
+            }
+            if (typeof parsed.metadata?.capability === "string") {
+              capability = parsed.metadata.capability;
+            }
+          } catch {
+            reasonCode = null;
+          }
+        }
+      }
+      if (capability) {
+        return { kind: "capability_unavailable" as const, capability };
+      }
+      if (
+        reasonCode === "budget_halt" ||
+        reasonCode === "token_budget_exceeded" ||
+        (latestRun.token_budget > 0 && latestRun.tokens_used >= latestRun.token_budget)
+      ) {
+        return {
+          kind: "budget_halt" as const,
+          messageKo: "설정된 작업 토큰 예산 한도에 도달했습니다.",
+        };
+      }
+      if (reasonCode === "provider_backoff") {
+        return {
+          kind: "provider_backoff" as const,
+          retryAt,
+          autoResumeEligible: retryAt !== null,
+        };
+      }
+    }
+  }
+  if (projectionDb && hasTable(db, "af_delegations")) {
+    const del = db
+      .prepare(
+        `SELECT repo_id, af_run_id FROM af_delegations
+          WHERE bot_id = ? ORDER BY COALESCE(observed_at, 0) DESC LIMIT 1`,
+      )
+      .get(bot.botId) as
+      | { readonly repo_id: string; readonly af_run_id: string | null }
+      | undefined;
+    if (del) {
+      const meta = projectionDb.getBoardMeta(del.repo_id);
+      if (meta?.control?.hold?.mode === "pause") {
+        return { kind: "human_hold" as const, mode: "paused" as const };
+      }
+      if (del.af_run_id) {
+        const dump = projectionDb.dumpSnapshot();
+        const afRun = dump.runs.find((r) => r.project === del.repo_id && r.run === del.af_run_id);
+        if (afRun?.row.waiting?.kind === "provider_backoff") {
+          const retryAt = normalizeEpochMs(afRun.row.waiting.retry_at);
+          return {
+            kind: "provider_backoff" as const,
+            retryAt,
+            autoResumeEligible: retryAt !== null,
+          };
+        }
+        if (afRun?.row.waiting_on === "budget") {
+          return {
+            kind: "budget_halt" as const,
+            messageKo: "설정된 작업 토큰 예산 한도에 도달했습니다.",
+          };
+        }
+      }
+    }
+  }
+  if (bot.state === "paused") {
+    return { kind: "human_hold" as const, mode: "paused" as const };
+  }
+  return null;
+}
+
+function resolveBotReviewReceipt(
+  db: DatabaseSync,
+  botId: string,
+  deliverables: ReadonlyArray<{
+    readonly deliverableId: string;
+    readonly runId: string;
+    readonly type: string;
+    readonly artifactSha256: string;
+    readonly receiptState: string;
+    readonly signoffRequired: boolean;
+    readonly signoffApprovalId: string | null;
+  }>,
+  projectionDb: ProjectionDb | null,
+) {
+  const verifiedScope: Array<{
+    readonly check: string;
+    readonly gitSha: string;
+    readonly artifactSha256?: string;
+    readonly environment: string;
+    readonly result: string;
+  }> = [];
+  const unverifiedScope: Array<{
+    readonly check: string;
+    readonly reason: string;
+    readonly artifactSha256?: string;
+  }> = [];
+
+  const receiptGitShaByDeliverableId = new Map<string, string>();
+  const receiptGitShaByRunId = new Map<string, string>();
+  if (hasTable(db, "bot_verification_receipts")) {
+    const receiptRows = db
+      .prepare(
+        `SELECT run_id, deliverable_id, git_sha, verified_scope_json, unverified_scope_json
+           FROM bot_verification_receipts
+          WHERE bot_id = ?
+          ORDER BY created_at DESC
+          LIMIT 10`,
+      )
+      .all(botId) as Array<{
+      readonly run_id: string;
+      readonly deliverable_id: string | null;
+      readonly git_sha: string;
+      readonly verified_scope_json: string;
+      readonly unverified_scope_json: string;
+    }>;
+    for (const r of receiptRows) {
+      if (/^[0-9a-f]{7,40}$/.test(r.git_sha)) {
+        if (r.deliverable_id && !receiptGitShaByDeliverableId.has(r.deliverable_id)) {
+          receiptGitShaByDeliverableId.set(r.deliverable_id, r.git_sha);
+        }
+        if (!receiptGitShaByRunId.has(r.run_id)) {
+          receiptGitShaByRunId.set(r.run_id, r.git_sha);
+        }
+      }
+      try {
+        const parsedVerified = JSON.parse(r.verified_scope_json) as Array<Record<string, unknown>>;
+        if (Array.isArray(parsedVerified)) {
+          for (const entry of parsedVerified) {
+            if (
+              typeof entry?.check === "string" &&
+              typeof entry?.gitSha === "string" &&
+              typeof entry?.environment === "string" &&
+              typeof entry?.result === "string"
+            ) {
+              verifiedScope.push({
+                check: entry.check,
+                gitSha: entry.gitSha,
+                environment: entry.environment,
+                result: entry.result,
+              });
+            }
+          }
+        }
+      } catch (err) {
+        console.error("Failed to parse verified_scope_json", err);
+      }
+      try {
+        const parsedUnverified = JSON.parse(r.unverified_scope_json) as Array<
+          Record<string, unknown>
+        >;
+        if (Array.isArray(parsedUnverified)) {
+          for (const entry of parsedUnverified) {
+            if (typeof entry?.check === "string" && typeof entry?.reason === "string") {
+              unverifiedScope.push({ check: entry.check, reason: entry.reason });
+            }
+          }
+        }
+      } catch (err) {
+        console.error("Failed to parse unverified_scope_json", err);
+      }
+    }
+  }
+
+  const worktreeShaByRunId = new Map<string, string>();
+  if (hasTable(db, "bot_worktrees")) {
+    const wtRows = db
+      .prepare(
+        "SELECT run_id, commit_sha FROM bot_worktrees WHERE bot_id = ? ORDER BY updated_at DESC LIMIT 20",
+      )
+      .all(botId) as Array<{ readonly run_id: string; readonly commit_sha?: string | null }>;
+    for (const wt of wtRows) {
+      if (
+        !worktreeShaByRunId.has(wt.run_id) &&
+        typeof wt.commit_sha === "string" &&
+        /^[0-9a-f]{7,40}$/.test(wt.commit_sha)
+      ) {
+        worktreeShaByRunId.set(wt.run_id, wt.commit_sha);
+      }
+    }
+  }
+
+  for (const d of deliverables) {
+    if (d.receiptState === "SEALED") {
+      const ownGitSha =
+        receiptGitShaByDeliverableId.get(d.deliverableId) ??
+        receiptGitShaByRunId.get(d.runId) ??
+        worktreeShaByRunId.get(d.runId) ??
+        null;
+      const validArtifactSha256 = /^[0-9a-f]{64}$/i.test(d.artifactSha256)
+        ? d.artifactSha256
+        : undefined;
+      if (ownGitSha) {
+        const deliverableCheck = `deliverable:${d.deliverableId}`;
+        if (!verifiedScope.some((entry) => entry.check === deliverableCheck)) {
+          verifiedScope.push({
+            check: deliverableCheck,
+            gitSha: ownGitSha.slice(0, 12),
+            ...(validArtifactSha256 ? { artifactSha256: validArtifactSha256 } : {}),
+            environment: d.type,
+            result: d.signoffRequired && !d.signoffApprovalId ? "sealed_pending_signoff" : "sealed",
+          });
+        }
+      } else {
+        unverifiedScope.push({
+          check: `deliverable:${d.deliverableId}`,
+          reason: "no_git_sha",
+          ...(validArtifactSha256 ? { artifactSha256: validArtifactSha256 } : {}),
+        });
+      }
+      if (d.signoffRequired && !d.signoffApprovalId) {
+        unverifiedScope.push({
+          check: `signoff:${d.deliverableId}`,
+          reason: "소유자 서명 확인 대기 중",
+        });
+      }
+    } else {
+      unverifiedScope.push({
+        check: `deliverable:${d.deliverableId}`,
+        reason: `아직 봉인되지 않음 (${d.receiptState})`,
+      });
+    }
+  }
+
+  if (hasTable(db, "af_delegations")) {
+    const delegations = db
+      .prepare("SELECT repo_id, af_run_id, status FROM af_delegations WHERE bot_id = ? LIMIT 10")
+      .all(botId) as Array<{
+      readonly repo_id: string;
+      readonly af_run_id: string | null;
+      readonly status: string;
+    }>;
+    for (const del of delegations) {
+      const meta = projectionDb?.getBoardMeta(del.repo_id);
+      const pr = del.af_run_id ? meta?.prs?.find((p) => p.run === del.af_run_id) : undefined;
+      if (pr && pr.merged === true && /^[0-9a-f]{7,40}$/.test(pr.sha)) {
+        verifiedScope.push({
+          check: `review:${del.repo_id}`,
+          gitSha: pr.sha.slice(0, 12),
+          environment: "merged_pr",
+          result: del.status,
+        });
+      } else if (pr && !pr.merged) {
+        unverifiedScope.push({
+          check: `review:${del.repo_id}`,
+          reason: `열린 PR 검증 대기 (${del.status})`,
+        });
+      } else {
+        unverifiedScope.push({
+          check: `review:${del.repo_id}`,
+          reason: `AF 위임 상태 (${del.status})`,
+        });
+      }
+    }
+  }
+
+  if (verifiedScope.length === 0 && unverifiedScope.length === 0) {
+    return null;
+  }
+  return { verifiedScope, unverifiedScope };
+}
+
 const HandbackObservationSchema = z.object({
   url: z.string().trim().min(1).max(2048),
   title: z.string().max(512).optional(),
@@ -350,13 +1188,290 @@ const WorkspaceScanBodySchema = z.object({
 const RunBotBodySchema = z.object({
   prompt: z.string().trim().min(1).max(10_000),
   projectId: z.string().trim().min(1).max(128).optional(),
+  skillName: z.string().trim().min(1).max(128).optional(),
+  dryRun: z.boolean().optional(),
 });
 
-const PatchRoutineBodySchema = z.object({
-  paused: z.boolean(),
-});
+const PatchRoutineBodySchema = z
+  .object({
+    paused: z.boolean().optional(),
+    title: z.string().trim().min(1).max(160).optional(),
+    promptMd: z.string().trim().min(1).max(16384).optional(),
+    cron: z.string().trim().min(1).max(120).optional(),
+    cronExpr: z.string().trim().min(1).max(120).optional(),
+    timezone: z.string().trim().min(1).max(64).optional(),
+    scheduleMode: z.enum(["daily", "weekly", "interval", "off", "first_chat"]).optional(),
+    timeOfDay: z.string().trim().max(16).optional(),
+    daysOfWeek: z.array(z.string().trim().min(1).max(16)).max(7).optional(),
+  })
+  .refine(
+    (data) =>
+      data.paused !== undefined ||
+      data.title !== undefined ||
+      data.promptMd !== undefined ||
+      data.cron !== undefined ||
+      data.cronExpr !== undefined ||
+      data.timezone !== undefined ||
+      data.scheduleMode !== undefined ||
+      data.timeOfDay !== undefined ||
+      data.daysOfWeek !== undefined,
+    { message: "At least one routine field is required" },
+  );
+
+interface ResolvedPinnedSkillRun {
+  readonly catalog: BotSkillCatalogRecord;
+  readonly instructionsMd: string;
+  readonly instructionsBytes: number;
+}
+
+function resolvePinnedBotSkillForRun(opts: {
+  readonly db: DatabaseSync;
+  readonly botId: string;
+  readonly skillQuery: string;
+  readonly homeDir?: string;
+  readonly skillTreeFs?: ReturnType<typeof createFsSkillTreeReader>;
+}):
+  | { readonly ok: true; readonly skill: ResolvedPinnedSkillRun }
+  | {
+      readonly ok: false;
+      readonly status: 404 | 409;
+      readonly code: string;
+      readonly message: string;
+    } {
+  const query = opts.skillQuery.trim();
+  if (!query || !hasTable(opts.db, "bot_skill_catalog")) {
+    return {
+      ok: false,
+      status: 404,
+      code: "skill_not_pinned",
+      message: `Skill '${opts.skillQuery}' is not pinned for bot '${opts.botId}'`,
+    };
+  }
+  const catalogStore = new SkillCatalogStore(opts.db, { skipSchemaInit: true });
+  const allSkills = catalogStore.listSkillsForBot(opts.botId);
+  const exactIdMatch = allSkills.find((s) => s.skillId === query);
+  let catalog: BotSkillCatalogRecord | undefined = exactIdMatch;
+  if (!catalog) {
+    const nameMatches = allSkills.filter((s) => s.name.toLowerCase() === query.toLowerCase());
+    if (nameMatches.length > 1) {
+      return {
+        ok: false,
+        status: 409,
+        code: "skill_ambiguous",
+        message: `Multiple pinned skills match '${query}' for bot '${opts.botId}'`,
+      };
+    }
+    catalog = nameMatches[0];
+  }
+  if (!catalog) {
+    return {
+      ok: false,
+      status: 404,
+      code: "skill_not_pinned",
+      message: `Skill '${opts.skillQuery}' is not pinned for bot '${opts.botId}'`,
+    };
+  }
+  const skillMdEntry = catalog.manifest.find(
+    (e) => e.relPath === "SKILL.md" && e.role === "skill_md",
+  );
+  if (!skillMdEntry) {
+    return {
+      ok: false,
+      status: 409,
+      code: "skill_pin_mismatch",
+      message: `Pinned skill '${catalog.skillId}' is missing SKILL.md manifest entry`,
+    };
+  }
+
+  let skillMdBytes: Buffer | null = null;
+  const fsReader =
+    opts.skillTreeFs ??
+    (opts.homeDir ? createFsSkillTreeReader(join(opts.homeDir, "bots")) : undefined);
+  const skillRoot = fsReader?.resolveSkillRoot(opts.botId, catalog.skillId) ?? null;
+  if (fsReader && skillRoot) {
+    const treeCheck = fsReader.verifyTree(skillRoot, catalog.treeSha256, catalog.manifest);
+    if (treeCheck.ok) {
+      const readRes = fsReader.readFileNoFollow(
+        skillRoot,
+        "SKILL.md",
+        P45_SKILL_LIMITS.maxFrontmatterBytes + P45_SKILL_LIMITS.maxInstructionsBytes + 1024,
+      );
+      if (!readRes.ok || readRes.sha256 !== skillMdEntry.sha256) {
+        return {
+          ok: false,
+          status: 409,
+          code: "skill_pin_mismatch",
+          message: `Pinned skill '${catalog.skillId}' digest mismatch`,
+        };
+      }
+      skillMdBytes = readRes.bytes;
+    } else if (treeCheck.reason !== "skill_root_missing") {
+      return {
+        ok: false,
+        status: 409,
+        code: "skill_pin_mismatch",
+        message: `Pinned skill '${catalog.skillId}' failed tree verification (${treeCheck.reason})`,
+      };
+    }
+  }
+
+  if (!skillMdBytes && hasTable(opts.db, "bot_skill_staging")) {
+    const stagedRow = opts.db
+      .prepare(
+        `SELECT files_json
+           FROM bot_skill_staging
+          WHERE bot_id = ? AND tree_sha256 = ? AND status = 'promoted'
+          ORDER BY updated_at DESC
+          LIMIT 1`,
+      )
+      .get(opts.botId, catalog.treeSha256) as { readonly files_json?: string } | undefined;
+    if (stagedRow?.files_json) {
+      try {
+        const parsedEnv = JSON.parse(stagedRow.files_json) as {
+          readonly files?: ReadonlyArray<{
+            readonly relPath?: unknown;
+            readonly sha256?: unknown;
+            readonly contentBase64?: unknown;
+          }>;
+        };
+        const fileEntry = parsedEnv.files?.find((f) => f.relPath === "SKILL.md");
+        if (typeof fileEntry?.contentBase64 === "string") {
+          const buf = Buffer.from(fileEntry.contentBase64, "base64");
+          if (sha256Hex(buf) !== skillMdEntry.sha256) {
+            return {
+              ok: false,
+              status: 409,
+              code: "skill_pin_mismatch",
+              message: `Promoted skill '${catalog.skillId}' SKILL.md digest mismatch`,
+            };
+          }
+          skillMdBytes = buf;
+        }
+      } catch {
+        skillMdBytes = null;
+      }
+    }
+  }
+
+  if (!skillMdBytes) {
+    return {
+      ok: false,
+      status: 409,
+      code: "skill_instructions_unavailable",
+      message: `Verified instructions for pinned skill '${catalog.skillId}' are unavailable`,
+    };
+  }
+
+  let parsedMd: ReturnType<typeof parseSkillMarkdown>;
+  try {
+    parsedMd = parseSkillMarkdown(skillMdBytes);
+  } catch {
+    return {
+      ok: false,
+      status: 409,
+      code: "skill_pin_mismatch",
+      message: `Pinned skill '${catalog.skillId}' has invalid SKILL.md`,
+    };
+  }
+  if (!defaultP45SecretScanner.scan(parsedMd.instructionsMd).clean) {
+    return {
+      ok: false,
+      status: 409,
+      code: "skill_secret_detected",
+      message: `Pinned skill '${catalog.skillId}' contains blocked secret content`,
+    };
+  }
+  return {
+    ok: true,
+    skill: {
+      catalog,
+      instructionsMd: parsedMd.instructionsMd,
+      instructionsBytes: parsedMd.instructionsBytes,
+    },
+  };
+}
 
 export function createBotsRoutes(deps: BotsRoutesDeps) {
+  const isEstopActive = (db: DatabaseSync): boolean => {
+    try {
+      const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+        | { value?: string }
+        | undefined;
+      return row?.value === "1";
+    } catch {
+      return true;
+    }
+  };
+  let schedulePollTimer: ReturnType<typeof setInterval> | null = null;
+  let schedulePolling = false;
+  const stopSchedulePoller = (): void => {
+    if (schedulePollTimer) {
+      clearInterval(schedulePollTimer);
+      schedulePollTimer = null;
+    }
+  };
+  const hasEnabledCronSchedules = (db: DatabaseSync): boolean => {
+    if (!hasTable(db, "bot_watch_cursors") || !hasTable(db, "bots")) return false;
+    const rows = db
+      .prepare(
+        `SELECT c.watermark_json
+           FROM bot_watch_cursors c
+           JOIN bots b ON b.bot_id = c.bot_id
+          WHERE b.state = 'active' AND c.watch_disabled = 0
+          LIMIT 50`,
+      )
+      .all() as Array<{ readonly watermark_json: string }>;
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.watermark_json) as {
+          readonly routineMeta?: { readonly cron?: unknown; readonly cronExpr?: unknown };
+        };
+        const cron = parsed?.routineMeta?.cron ?? parsed?.routineMeta?.cronExpr;
+        if (typeof cron === "string" && cron.trim().length > 0) {
+          return true;
+        }
+      } catch (err) {
+        console.error("Failed to parse bot_watch_cursors watermark_json", err);
+      }
+    }
+    return false;
+  };
+  const runSchedulePollTick = async (): Promise<void> => {
+    if (schedulePolling || !deps.db || !deps.botPlatform) return;
+    if (isEstopActive(deps.db) || !hasEnabledCronSchedules(deps.db)) {
+      stopSchedulePoller();
+      return;
+    }
+    schedulePolling = true;
+    try {
+      await pollDueScheduledBotRoutines({
+        db: deps.db,
+        subscriptions: deps.botPlatform.subscriptions,
+        triggerPipeline: deps.botPlatform.triggerPipeline,
+        nowMs: Date.now(),
+        isEstopped: () => (deps.db ? isEstopActive(deps.db) : true),
+      });
+    } finally {
+      schedulePolling = false;
+    }
+  };
+  const ensureSchedulePoller = (): void => {
+    if (deps.runDriver || !deps.db || !deps.botPlatform) return;
+    if (isEstopActive(deps.db) || !hasEnabledCronSchedules(deps.db)) {
+      stopSchedulePoller();
+      return;
+    }
+    if (schedulePollTimer) return;
+    schedulePollTimer = setInterval(() => {
+      void runSchedulePollTick().catch((err) => {
+        console.error("Bot routine schedule poll failed", err);
+      });
+    }, 5_000);
+    schedulePollTimer.unref?.();
+  };
+  if (deps.db && deps.botPlatform && !deps.runDriver) {
+    ensureSchedulePoller();
+  }
   const requireReadActor = (c: Context): BotRouteActor | Response => {
     const actor = deps.resolveActor(c);
     if (!actor) {
@@ -401,20 +1516,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
     return actor;
   };
 
-  const isEstopActive = (db: DatabaseSync): boolean => {
-    try {
-      const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
-        | { value?: string }
-        | undefined;
-      return row?.value === "1";
-    } catch {
-      return true;
-    }
-  };
-
   const buildImporter = (
     db: DatabaseSync,
-    explicitBindingId: string | null = null,
+    _explicitBindingId: string | null = null,
+    targetBotId: string | null = null,
   ): ScenarioImporter => {
     const scenarioStore = new ScenarioStore(db, { skipSchemaInit: true });
     const botStore = new BotStore(db, { skipSchemaInit: true });
@@ -469,46 +1574,69 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             soulSha256,
             autonomyLevel: 0,
             execTier: packRec.pack.execTier,
-            bindingId: explicitBindingId,
+            bindingId: null,
           });
+          if (hasTableColumn(db, "bots", "origin_template_id")) {
+            db.prepare("UPDATE bots SET origin_template_id = ? WHERE bot_id = ?").run(
+              packRec.pack.packId,
+              created.bot.botId,
+            );
+          }
+          writeBotDeskFlagValue(
+            db,
+            `bot_soul:${created.bot.botId}`,
+            packRec.pack.instructionsMd || packRec.pack.summary,
+          );
           const nowMs = Date.now();
+          const routineStateHasBotId = hasTableColumn(db, "trigger_routine_state", "bot_id");
           for (const routine of packRec.pack.routines) {
+            const scopedRoutineId = `${created.bot.botId}:${routine.routineId}`;
+            const routineMetaJson = JSON.stringify({
+              routineMeta: {
+                catalogRoutineId: routine.routineId,
+                title: routine.title,
+                promptMd: routine.promptMd,
+                triggerKind: routine.triggerKind,
+                cron: routine.cron ?? null,
+                timezone: routine.timezone ?? null,
+              },
+            });
             if (hasTable(db, "bot_watch_cursors")) {
               db.prepare(
                 `INSERT OR IGNORE INTO bot_watch_cursors (
                    watch_id, bot_id, routine_id, baseline_recorded, change_seq,
                    last_digest_sha256, watermark_json, consecutive_errors,
                    needs_you_card_id, watch_disabled, updated_at
-                 ) VALUES (?, ?, ?, 0, 0, NULL, '{}', 0, NULL, ?, ?)`,
+                 ) VALUES (?, ?, ?, 0, 0, NULL, ?, 0, NULL, ?, ?)`,
               ).run(
                 `rt_${created.bot.botId}_${routine.routineId}`,
                 created.bot.botId,
-                routine.routineId,
+                scopedRoutineId,
+                routineMetaJson,
                 routine.paused ? 1 : 0,
                 nowMs,
               );
             }
             if (hasTable(db, "trigger_routine_state")) {
-              db.prepare(
-                `INSERT OR IGNORE INTO trigger_routine_state (
-                   routine_id, last_precheck_sha256, consecutive_precheck_failures, state
-                 ) VALUES (?, NULL, 0, ?)`,
-              ).run(routine.routineId, routine.paused ? "paused" : "enabled");
+              if (routineStateHasBotId) {
+                db.prepare(
+                  `INSERT OR IGNORE INTO trigger_routine_state (
+                     routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state
+                   ) VALUES (?, ?, NULL, 0, ?)`,
+                ).run(scopedRoutineId, created.bot.botId, routine.paused ? "paused" : "enabled");
+              } else {
+                db.prepare(
+                  `INSERT OR IGNORE INTO trigger_routine_state (
+                     routine_id, last_precheck_sha256, consecutive_precheck_failures, state
+                   ) VALUES (?, NULL, 0, ?)`,
+                ).run(scopedRoutineId, routine.paused ? "paused" : "enabled");
+              }
             }
           }
           return { botId: created.bot.botId, replayed: false };
         },
         listConnectorSlots() {
-          const rows = db
-            .prepare("SELECT DISTINCT connector_id, vault_ref FROM bot_connections")
-            .all() as unknown as Array<{
-            readonly connector_id: string;
-            readonly vault_ref: string | null;
-          }>;
-          return rows.map((row) => ({
-            slot: row.connector_id,
-            credentialed: row.vault_ref !== null,
-          }));
+          return listVerifiedConnectorSlots(db, targetBotId);
         },
       },
       estop: deps.botPlatform?.ports.estop ?? { isEstopped: () => isEstopActive(db) },
@@ -541,25 +1669,49 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       if (actor instanceof Response) return actor;
       const estop = deps.db ? isEstopActive(deps.db) : false;
       const estopEpoch = deps.db ? readEstopEpoch(deps.db) : 0;
+      const policyEpoch = readPolicyEpoch(deps.db);
+      const guaranteeGrade = resolveServerGuaranteeGrade(deps, deps.db);
       return c.json({
         estop,
         estopEpoch,
+        policyEpoch,
+        guaranteeGrade,
         runDriverRunning: deps.runDriver?.isRunning() ?? false,
         classBEnabled: deps.runDriver?.isClassBEnabled() ?? false,
+        classBDisabled:
+          deps.botPlatform?.extensionHost.isClassBDisabled ?? process.env.AFDESK_B_OFF === "1",
+        loadedExtensions:
+          deps.botPlatform?.extensionHost.listLoaded().map((ext) => ext.manifest.id) ?? [],
         arbiterOwner: deps.botPlatform?.arbiter.getOwner() ?? null,
         takeoverState: deps.botPlatform?.takeover.getState() ?? null,
         activeBrokerGrants: deps.botPlatform?.credentialBroker.activeGrantCount() ?? 0,
         afBridgeReady: Boolean(deps.botPlatform?.afBridge),
       });
     })
+    .route(
+      "/",
+      createBotsTemplatesRoutes({
+        db: deps.db,
+        runner: deps.runner,
+        homeDir: deps.homeDir,
+        projectionDb: deps.projectionDb ?? undefined,
+        resolveActor: deps.resolveActor,
+        buildImporter: (database, targetBotId) =>
+          buildImporter(database, null, targetBotId ?? null),
+      }),
+    )
     .get("/", (c) => {
       const actor = requireReadActor(c);
       if (actor instanceof Response) return actor;
       if (!deps.db) return c.json({ bots: [] });
       const includeArchived = c.req.query("includeArchived") === "true";
+      const hasExecHost = hasTableColumn(deps.db, "bots", "exec_host_id");
+      const extraCols = hasExecHost
+        ? ", exec_host_id AS execHostId, origin_template_id AS originTemplateId, avatar_seed AS avatarSeed"
+        : "";
       const sql = includeArchived
-        ? "SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, soul_sha256 AS soulSha256, autonomy_level AS autonomyLevel, exec_tier AS execTier, binding_id AS bindingId, policy_epoch AS policyEpoch, state, parent_bot_id AS parentBotId, expires_at AS expiresAt, created_at AS createdAt, updated_at AS updatedAt FROM bots ORDER BY created_at ASC LIMIT 200"
-        : "SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, soul_sha256 AS soulSha256, autonomy_level AS autonomyLevel, exec_tier AS execTier, binding_id AS bindingId, policy_epoch AS policyEpoch, state, parent_bot_id AS parentBotId, expires_at AS expiresAt, created_at AS createdAt, updated_at AS updatedAt FROM bots WHERE state != 'archived' ORDER BY created_at ASC LIMIT 200";
+        ? `SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, soul_sha256 AS soulSha256, autonomy_level AS autonomyLevel, exec_tier AS execTier, binding_id AS bindingId, policy_epoch AS policyEpoch, state, parent_bot_id AS parentBotId, expires_at AS expiresAt, created_at AS createdAt, updated_at AS updatedAt${extraCols} FROM bots ORDER BY created_at ASC LIMIT 200`
+        : `SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, soul_sha256 AS soulSha256, autonomy_level AS autonomyLevel, exec_tier AS execTier, binding_id AS bindingId, policy_epoch AS policyEpoch, state, parent_bot_id AS parentBotId, expires_at AS expiresAt, created_at AS createdAt, updated_at AS updatedAt${extraCols} FROM bots WHERE state != 'archived' ORDER BY created_at ASC LIMIT 200`;
       const bots = deps.db.prepare(sql).all();
       return c.json({ bots });
     })
@@ -599,13 +1751,42 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
+      const effectiveOriginTemplateId = parsed.data.originTemplateId?.trim() || null;
+      const enforcedAutonomyLevel = effectiveOriginTemplateId ? 0 : parsed.data.autonomyLevel;
+      const enforcedBindingId = effectiveOriginTemplateId ? null : (parsed.data.bindingId ?? null);
+      const enforcedCapabilities = effectiveOriginTemplateId ? [] : parsed.data.capabilities;
+      if (
+        parsed.data.agentHarness &&
+        (!isNonExternalAgentProvider(parsed.data.agentHarness) ||
+          scopeTierForProvider(parsed.data.agentHarness) === "external")
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "external_only_policy",
+              message: "외부 에이전트는 봇 실행기로 선택할 수 없습니다",
+            },
+          },
+          403,
+        );
+      }
+      const hostCheck = validateSelectableExecHost(deps.db, parsed.data.execHostId);
+      if (!hostCheck.ok) {
+        return c.json(
+          {
+            error: {
+              code: hostCheck.code,
+              message: "선택한 실행 컴퓨터를 사용할 수 없습니다.",
+            },
+          },
+          400,
+        );
+      }
+      const instructionsText = parsed.data.instructionsMd;
       const soulSha256 =
         parsed.data.soulSha256 ??
         createHash("sha256")
-          .update(
-            parsed.data.instructionsMd ?? `${parsed.data.displayName}:${parsed.data.role}`,
-            "utf8",
-          )
+          .update(instructionsText ?? `${parsed.data.displayName}:${parsed.data.role}`, "utf8")
           .digest("hex");
       const botStore = new BotStore(deps.db, { skipSchemaInit: true });
       try {
@@ -616,14 +1797,35 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           kind: parsed.data.kind,
           role: parsed.data.role,
           soulSha256,
-          autonomyLevel: parsed.data.autonomyLevel,
+          autonomyLevel: enforcedAutonomyLevel,
           execTier: parsed.data.execTier,
-          bindingId: parsed.data.bindingId ?? null,
+          bindingId: enforcedBindingId,
           parentBotId: parsed.data.parentBotId ?? null,
           expiresAt: parsed.data.expiresAt ?? null,
-          capabilities: parsed.data.capabilities,
+          capabilities: enforcedCapabilities,
           guards: parsed.data.guards,
         });
+        if (instructionsText !== undefined) {
+          writeBotDeskFlagValue(deps.db, `bot_soul:${result.bot.botId}`, instructionsText);
+        }
+        if (parsed.data.agentHarness !== undefined || parsed.data.model !== undefined) {
+          writeBotDeskFlagValue(
+            deps.db,
+            `bot_pref:${result.bot.botId}`,
+            JSON.stringify({
+              harness: parsed.data.agentHarness ?? null,
+              model: parsed.data.model ?? null,
+            }),
+          );
+        }
+        const avatarSeed = parsed.data.avatarSeed ?? result.bot.slug;
+        if (hasTableColumn(deps.db, "bots", "exec_host_id")) {
+          deps.db
+            .prepare(
+              "UPDATE bots SET exec_host_id = ?, origin_template_id = ?, avatar_seed = ? WHERE bot_id = ?",
+            )
+            .run(parsed.data.execHostId, effectiveOriginTemplateId, avatarSeed, result.bot.botId);
+        }
         deps.broadcaster?.emitBotUpdated({
           botId: result.bot.botId,
           slug: result.bot.slug,
@@ -632,7 +1834,26 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           policyEpoch: result.bot.policyEpoch,
           action: "created",
         });
-        return c.json({ bot: result.bot, warnings: result.warnings }, 201);
+        return c.json(
+          {
+            bot: {
+              ...result.bot,
+              execHostId: parsed.data.execHostId,
+              originTemplateId: effectiveOriginTemplateId,
+              avatarSeed,
+              ...(instructionsText !== undefined ? { instructionsMd: instructionsText } : {}),
+              providerPreference:
+                parsed.data.agentHarness || parsed.data.model
+                  ? {
+                      harness: parsed.data.agentHarness ?? null,
+                      model: parsed.data.model ?? null,
+                    }
+                  : null,
+            },
+            warnings: result.warnings,
+          },
+          201,
+        );
       } catch (err) {
         if (err instanceof BotStoreError) {
           return c.json(
@@ -1155,6 +2376,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       }
 
       if (deps.botPlatform) {
+        stopSchedulePoller();
         const botPlatform = deps.botPlatform;
         const engaged = runInSavepointTx(db, () => {
           const result = engageBotPlatformEstop({ db, botPlatform, nowMs });
@@ -1165,6 +2387,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           }
           return result;
         });
+        const mcpTaskEstop = deps.runDriver
+          ? await deps.runDriver.handleEstop()
+          : await botPlatform.mcpTasksRuntime.handleEstop();
         void botPlatform.credentialBroker.isEstopped;
         deps.broadcaster?.emitEstopChanged({
           active: true,
@@ -1175,10 +2400,12 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         return c.json({
           estop: true as const,
           ...engaged,
+          ...(mcpTaskEstop ? { mcpTaskEstop } : {}),
           actorKind: actor.kind,
         });
       }
 
+      stopSchedulePoller();
       const engaged = runInSavepointTx(db, () => {
         const estopStore = new SqliteEstopStore(db, { now: () => nowMs });
         let beforeEpoch = 0;
@@ -1369,21 +2596,138 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const modelExecutor = createRunnerBotModelExecutor(deps.runner, {
+      const botId = c.req.param("botId");
+      let workingPrompt = parsed.data.prompt.trim();
+      let isDryRun = parsed.data.dryRun === true;
+      const dryRunMatch = /^\/dry-run(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
+      if (dryRunMatch) {
+        isDryRun = true;
+        workingPrompt = (dryRunMatch[1] ?? "").trim();
+        if (!workingPrompt) {
+          return c.json(
+            {
+              error: {
+                code: "invalid_bot_run",
+                message: "Dry-run task prompt is required after /dry-run",
+              },
+            },
+            400,
+          );
+        }
+      }
+      if (/^\/(?:pause|resume|status|skills)(?:\s|$)/i.test(workingPrompt)) {
+        return c.json(
+          {
+            error: {
+              code: "slash_command_not_runnable",
+              message: "Slash control commands must invoke their dedicated bot endpoints",
+            },
+          },
+          400,
+        );
+      }
+      let requestedSkillName = parsed.data.skillName?.trim() || undefined;
+      const skillSlashMatch = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
+      if (skillSlashMatch) {
+        const slashSkill = skillSlashMatch[1]?.trim() ?? "";
+        if (requestedSkillName && requestedSkillName !== slashSkill) {
+          return c.json(
+            {
+              error: {
+                code: "skill_mismatch",
+                message: `Requested skillName '${requestedSkillName}' does not match '/skill:${slashSkill}'`,
+              },
+            },
+            400,
+          );
+        }
+        requestedSkillName = slashSkill;
+        workingPrompt = (skillSlashMatch[2] ?? "").trim() || `Execute pinned skill '${slashSkill}'`;
+      }
+
+      let resolvedSkill: ResolvedPinnedSkillRun | undefined;
+      if (requestedSkillName) {
+        const skillRes = resolvePinnedBotSkillForRun({
+          db: deps.db,
+          botId,
+          skillQuery: requestedSkillName,
+          homeDir: deps.homeDir,
+          skillTreeFs: deps.botPlatform?.ports.skillTreeFs,
+        });
+        if (!skillRes.ok) {
+          return c.json(
+            { error: { code: skillRes.code, message: skillRes.message } },
+            skillRes.status,
+          );
+        }
+        resolvedSkill = skillRes.skill;
+      }
+
+      const hostResolution = resolveBotExecRunner(deps.db, botId, deps);
+      if (!hostResolution.ok) {
+        return c.json(
+          { error: { code: hostResolution.code, message: hostResolution.message } },
+          hostResolution.status,
+        );
+      }
+      if (isDryRun && !hostResolution.runner) {
+        return c.json(
+          {
+            error: {
+              code: "runner_unavailable",
+              message: "No connected runner is available for safe dry-run",
+            },
+          },
+          503,
+        );
+      }
+      const baseInstructionsMd = resolveSavedBotInstructionsMd(deps.db, botId);
+      const skillInstructionsBlock = resolvedSkill
+        ? `## Pinned Skill: ${resolvedSkill.catalog.name} (${resolvedSkill.catalog.skillId})\n${resolvedSkill.instructionsMd}`
+        : undefined;
+      const instructionsMd =
+        baseInstructionsMd && skillInstructionsBlock
+          ? `${baseInstructionsMd}\n\n${skillInstructionsBlock}`
+          : (skillInstructionsBlock ?? baseInstructionsMd);
+      const modelExecutor = createRunnerBotModelExecutor(hostResolution.runner, {
         ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+        ...(deps.mcpTokens ? { mcpTokens: deps.mcpTokens } : {}),
       });
+      const effectivePrompt = isDryRun
+        ? `[READ-ONLY DRY-RUN] Never perform external writes; propose writes if required.\n\n${workingPrompt}`
+        : workingPrompt;
+      const allowedMcpTools = isDryRun
+        ? []
+        : resolvedSkill
+          ? resolvedSkill.catalog.allowedTools.includes("*")
+            ? undefined
+            : resolvedSkill.catalog.allowedTools
+          : undefined;
       const result = await executeBotRunLive({
         db: deps.db,
-        botId: c.req.param("botId"),
-        prompt: parsed.data.prompt,
+        botId,
+        prompt: effectivePrompt,
         projectId: parsed.data.projectId,
         actorId: actor.id,
         vault: deps.botPlatform?.ports.vault,
         broadcaster: deps.broadcaster,
         modelExecutor,
+        ...(instructionsMd !== undefined ? { instructionsMd } : {}),
+        ...(allowedMcpTools !== undefined ? { allowedMcpTools } : {}),
       });
       if (!result.ok) {
         return c.json({ error: { code: result.code, message: result.message } }, result.status);
+      }
+      if (resolvedSkill && hasTable(deps.db, "bot_run_skill_activations")) {
+        const catalogStore = new SkillCatalogStore(deps.db, { skipSchemaInit: true });
+        catalogStore.appendActivation({
+          runId: result.run.runId,
+          botId,
+          skillId: resolvedSkill.catalog.skillId,
+          treeSha256: resolvedSkill.catalog.treeSha256,
+          instructionsBytes: resolvedSkill.instructionsBytes,
+          activatedAt: Date.now(),
+        });
       }
       return c.json({ run: result.run }, 201);
     })
@@ -1406,21 +2750,660 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const result = toggleBotRoutine({
-        db: deps.db,
-        botId: c.req.param("botId"),
-        routineId: c.req.param("routineId"),
-        paused: parsed.data.paused,
-        broadcaster: deps.broadcaster,
-      });
-      if (!result.ok) {
-        return c.json({ error: { code: result.code, message: result.message } }, result.status);
+      const db = deps.db;
+      const botId = c.req.param("botId");
+      const rawRoutineId = c.req.param("routineId");
+      const resolvedRoutineId = resolveBotRoutineId(db, botId, rawRoutineId);
+      if (!resolvedRoutineId) {
+        return c.json(
+          {
+            error: {
+              code: "routine_not_found",
+              message: `Routine '${rawRoutineId}' not found for bot '${botId}'`,
+            },
+          },
+          404,
+        );
       }
+
+      const hasMetaUpdate =
+        parsed.data.title !== undefined ||
+        parsed.data.promptMd !== undefined ||
+        parsed.data.cron !== undefined ||
+        parsed.data.cronExpr !== undefined ||
+        parsed.data.timezone !== undefined ||
+        parsed.data.scheduleMode !== undefined ||
+        parsed.data.timeOfDay !== undefined ||
+        parsed.data.daysOfWeek !== undefined;
+
+      if (
+        hasTable(db, "trigger_routine_state") &&
+        hasTableColumn(db, "trigger_routine_state", "bot_id")
+      ) {
+        db.prepare(
+          "UPDATE trigger_routine_state SET bot_id = ? WHERE routine_id = ? AND bot_id IS NULL",
+        ).run(botId, resolvedRoutineId);
+      }
+
+      let computedCron: string | null = null;
+      let nextRunAtMs: number | null = null;
+      let resolvedTimezone = parsed.data.timezone ?? "Asia/Seoul";
+      let updatedMeta: Record<string, unknown> = {};
+      if (hasMetaUpdate && hasTable(db, "bot_watch_cursors")) {
+        const cursorRow = db
+          .prepare(
+            "SELECT watermark_json, watch_disabled FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ?",
+          )
+          .get(botId, resolvedRoutineId) as
+          | { readonly watermark_json?: string; readonly watch_disabled?: number }
+          | undefined;
+        let existingWatermark: Record<string, unknown> = {};
+        if (cursorRow?.watermark_json) {
+          try {
+            existingWatermark = JSON.parse(cursorRow.watermark_json) as Record<string, unknown>;
+          } catch {
+            existingWatermark = {};
+          }
+        }
+        const prevMeta = parseWatermarkRoutineMeta(cursorRow?.watermark_json);
+        if (
+          parsed.data.timezone === undefined &&
+          typeof prevMeta.timezone === "string" &&
+          prevMeta.timezone.trim()
+        ) {
+          resolvedTimezone = prevMeta.timezone.trim();
+        }
+        computedCron = buildCronFromScheduleInput(prevMeta, parsed.data);
+        if (computedCron) {
+          const invalidCron = cronError(computedCron, resolvedTimezone);
+          if (invalidCron) {
+            return c.json({ error: { code: "invalid_routine_patch", message: invalidCron } }, 400);
+          }
+          nextRunAtMs =
+            nextOccurrence(computedCron, resolvedTimezone, new Date())?.getTime() ?? null;
+        }
+        updatedMeta = {
+          ...prevMeta,
+          ...(parsed.data.title !== undefined ? { title: parsed.data.title } : {}),
+          ...(parsed.data.promptMd !== undefined ? { promptMd: parsed.data.promptMd } : {}),
+          cron: computedCron,
+          cronExpr: computedCron,
+          timezone: resolvedTimezone,
+          nextRunAtMs,
+          ...(parsed.data.scheduleMode !== undefined
+            ? { scheduleMode: parsed.data.scheduleMode }
+            : {}),
+          ...(parsed.data.timeOfDay !== undefined ? { timeOfDay: parsed.data.timeOfDay } : {}),
+          ...(parsed.data.daysOfWeek !== undefined ? { daysOfWeek: parsed.data.daysOfWeek } : {}),
+        };
+        const nextWatermarkJson = JSON.stringify({
+          ...existingWatermark,
+          routineMeta: updatedMeta,
+        });
+        if (cursorRow) {
+          db.prepare(
+            "UPDATE bot_watch_cursors SET watermark_json = ?, updated_at = ? WHERE bot_id = ? AND routine_id = ?",
+          ).run(nextWatermarkJson, Date.now(), botId, resolvedRoutineId);
+        } else {
+          db.prepare(
+            `INSERT INTO bot_watch_cursors (
+               watch_id, bot_id, routine_id, baseline_recorded, change_seq,
+               last_digest_sha256, watermark_json, consecutive_errors,
+               needs_you_card_id, watch_disabled, updated_at
+             ) VALUES (?, ?, ?, 0, 0, NULL, ?, 0, NULL, 1, ?)`,
+          ).run(
+            `rt_${botId}_${resolvedRoutineId}`.slice(0, 128),
+            botId,
+            resolvedRoutineId,
+            nextWatermarkJson,
+            Date.now(),
+          );
+        }
+
+        const currentWatchPaused = cursorRow ? Number(cursorRow.watch_disabled) === 1 : true;
+        const effectivePaused =
+          parsed.data.paused !== undefined ? parsed.data.paused : currentWatchPaused;
+        const scheduleEntry: RoutineScheduleEntry = {
+          botId,
+          routineId: resolvedRoutineId,
+          cron: computedCron,
+          timezone: resolvedTimezone,
+          nextRunAtMs,
+          paused: effectivePaused,
+        };
+        deps.onRoutineScheduleUpdated?.(scheduleEntry);
+
+        if (deps.botPlatform?.triggerPipeline) {
+          const existingPipeline = deps.botPlatform.triggerPipeline.getRoutine(resolvedRoutineId);
+          const pipelineState: "enabled" | "paused" | "needs_you" = effectivePaused
+            ? "paused"
+            : "enabled";
+          deps.botPlatform.triggerPipeline.registerRoutine({
+            botId,
+            routineId: resolvedRoutineId,
+            instruction:
+              typeof updatedMeta.promptMd === "string"
+                ? updatedMeta.promptMd
+                : (existingPipeline?.instruction ?? resolvedRoutineId),
+            authorityCeiling: existingPipeline?.authorityCeiling ?? 0,
+            state: pipelineState,
+            ...(existingPipeline?.hasPrecheck ? { hasPrecheck: existingPipeline.hasPrecheck } : {}),
+            ...(typeof updatedMeta.title === "string"
+              ? { precheckRef: updatedMeta.title }
+              : existingPipeline?.precheckRef
+                ? { precheckRef: existingPipeline.precheckRef }
+                : {}),
+          });
+          deps.botPlatform.triggerPipeline.setRoutineState(resolvedRoutineId, pipelineState);
+        }
+        ensureSchedulePoller();
+      }
+
+      if (parsed.data.paused !== undefined) {
+        const result = toggleBotRoutine({
+          db,
+          botId,
+          routineId: resolvedRoutineId,
+          paused: parsed.data.paused,
+          broadcaster: deps.broadcaster,
+        });
+        if (!result.ok) {
+          return c.json({ error: { code: result.code, message: result.message } }, result.status);
+        }
+        deps.botPlatform?.triggerPipeline.setRoutineState(
+          resolvedRoutineId,
+          result.paused ? "paused" : "enabled",
+        );
+        if (result.paused) {
+          deps.botPlatform?.subscriptions.abortRoutine(resolvedRoutineId, "routine_paused");
+        }
+        if (!hasMetaUpdate && hasTable(db, "bot_watch_cursors")) {
+          const cursorAfter = db
+            .prepare(
+              "SELECT watermark_json FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ?",
+            )
+            .get(botId, resolvedRoutineId) as { readonly watermark_json?: string } | undefined;
+          const metaAfter = parseWatermarkRoutineMeta(cursorAfter?.watermark_json);
+          const cronAfter =
+            typeof metaAfter.cron === "string" && metaAfter.cron.trim()
+              ? metaAfter.cron.trim()
+              : typeof metaAfter.cronExpr === "string" && metaAfter.cronExpr.trim()
+                ? metaAfter.cronExpr.trim()
+                : null;
+          const tzAfter =
+            typeof metaAfter.timezone === "string" && metaAfter.timezone.trim()
+              ? metaAfter.timezone.trim()
+              : "Asia/Seoul";
+          const nextAfter =
+            typeof metaAfter.nextRunAtMs === "number"
+              ? metaAfter.nextRunAtMs
+              : cronAfter
+                ? (nextOccurrence(cronAfter, tzAfter, new Date())?.getTime() ?? null)
+                : null;
+          deps.onRoutineScheduleUpdated?.({
+            botId,
+            routineId: resolvedRoutineId,
+            cron: cronAfter,
+            timezone: tzAfter,
+            nextRunAtMs: nextAfter,
+            paused: result.paused,
+          });
+        }
+        ensureSchedulePoller();
+        return c.json({
+          routineId: result.routineId,
+          state: result.state,
+          paused: result.paused,
+          ...(hasMetaUpdate ? { cron: computedCron, nextRunAtMs } : {}),
+        });
+      }
+
+      const row = hasTable(db, "bot_watch_cursors")
+        ? (db
+            .prepare(
+              "SELECT watch_disabled FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ?",
+            )
+            .get(botId, resolvedRoutineId) as { readonly watch_disabled: number } | undefined)
+        : undefined;
+      const paused = row ? Number(row.watch_disabled) === 1 : true;
       return c.json({
-        routineId: result.routineId,
-        state: result.state,
-        paused: result.paused,
+        routineId: resolvedRoutineId,
+        state: paused ? "paused" : "active",
+        paused,
+        ...(hasMetaUpdate ? { cron: computedCron, nextRunAtMs } : {}),
       });
+    })
+    .post("/:botId/onboarding/first-chat/accept", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const db = deps.db;
+      const nowMs = Date.now();
+      if (isBotEstopFlagActive(db) || isEstopActive(db)) {
+        return c.json(
+          { error: { code: "E_ESTOP", message: "Onboarding blocked while E-Stop is active" } },
+          409,
+        );
+      }
+      const botId = c.req.param("botId");
+      const botStore = new BotStore(db, { skipSchemaInit: true, now: () => nowMs });
+      const bot = botStore.getBot(botId);
+      if (!bot) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+      if (bot.state === "archived") {
+        return c.json({ error: { code: "bot_archived", message: "Bot is archived" } }, 409);
+      }
+
+      const rawBody = (await c.req.json().catch(() => ({}))) as { templateId?: unknown } | null;
+      let originTemplateId: string | null =
+        typeof rawBody?.templateId === "string" && rawBody.templateId.trim()
+          ? rawBody.templateId.trim()
+          : null;
+      if (!originTemplateId && hasTableColumn(db, "bots", "origin_template_id")) {
+        const extra = db
+          .prepare("SELECT origin_template_id FROM bots WHERE bot_id = ?")
+          .get(botId) as { readonly origin_template_id?: string | null } | undefined;
+        originTemplateId = extra?.origin_template_id ?? null;
+      }
+      const proposal = getFirstChatOnboardingProposal(originTemplateId);
+      if (!proposal) {
+        return c.json(
+          { error: { code: "proposal_not_found", message: "First chat proposal unavailable" } },
+          404,
+        );
+      }
+      const scopedRoutineId = `${botId}:${proposal.suggestedRoutine.routineId}`;
+      const cron = buildCronFromScheduleInput(
+        {},
+        {
+          cron: proposal.suggestedRoutine.cron ?? undefined,
+          scheduleMode: proposal.suggestedRoutine.cron ? "weekly" : "first_chat",
+          timeOfDay: "09:00",
+          daysOfWeek: ["mon", "tue", "wed", "thu", "fri"],
+        },
+      );
+      const routineMetaJson = JSON.stringify({
+        routineMeta: {
+          catalogRoutineId: proposal.suggestedRoutine.routineId,
+          title: proposal.suggestedRoutine.title,
+          promptMd: proposal.suggestedRoutine.promptMd,
+          triggerKind: proposal.suggestedRoutine.triggerKind,
+          cron,
+          scheduleMode: proposal.suggestedRoutine.cron ? "weekly" : "first_chat",
+          timeOfDay: "09:00",
+          daysOfWeek: ["mon", "tue", "wed", "thu", "fri"],
+        },
+      });
+      runInSavepointTx(db, () => {
+        if (hasTable(db, "bot_watch_cursors")) {
+          db.prepare(
+            `INSERT OR IGNORE INTO bot_watch_cursors (
+               watch_id, bot_id, routine_id, baseline_recorded, change_seq,
+               last_digest_sha256, watermark_json, consecutive_errors,
+               needs_you_card_id, watch_disabled, updated_at
+             ) VALUES (?, ?, ?, 0, 0, NULL, ?, 0, NULL, 1, ?)`,
+          ).run(
+            `rt_${botId}_${proposal.suggestedRoutine.routineId}`,
+            botId,
+            scopedRoutineId,
+            routineMetaJson,
+            nowMs,
+          );
+        }
+        if (hasTable(db, "trigger_routine_state")) {
+          const hasBotIdCol = hasTableColumn(db, "trigger_routine_state", "bot_id");
+          if (hasBotIdCol) {
+            db.prepare(
+              `INSERT OR IGNORE INTO trigger_routine_state (
+                 routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state
+               ) VALUES (?, ?, NULL, 0, 'paused')`,
+            ).run(scopedRoutineId, botId);
+          } else {
+            db.prepare(
+              `INSERT OR IGNORE INTO trigger_routine_state (
+                 routine_id, last_precheck_sha256, consecutive_precheck_failures, state
+               ) VALUES (?, NULL, 0, 'paused')`,
+            ).run(scopedRoutineId);
+          }
+        }
+      });
+      deps.broadcaster?.emitBotUpdated({
+        botId: bot.botId,
+        slug: bot.slug,
+        displayName: bot.displayName,
+        state: bot.state,
+        policyEpoch: bot.policyEpoch,
+        action: "updated",
+      });
+      return c.json(
+        {
+          accepted: true as const,
+          botId,
+          routineId: scopedRoutineId,
+          paused: true as const,
+          state: "paused" as const,
+          cron,
+          title: proposal.suggestedRoutine.title,
+        },
+        201,
+      );
+    })
+    .post("/:botId/routines/:routineId/run", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const db = deps.db;
+      const nowMs = Date.now();
+      if (isBotEstopFlagActive(db) || isEstopActive(db)) {
+        return c.json(
+          { error: { code: "E_ESTOP", message: "Safe dry-run blocked while E-Stop is active" } },
+          409,
+        );
+      }
+      const botId = c.req.param("botId");
+      const rawRoutineId = c.req.param("routineId");
+      const botStore = new BotStore(db, { skipSchemaInit: true, now: () => nowMs });
+      const bot = botStore.getBot(botId);
+      if (!bot) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+      if (bot.state === "archived") {
+        return c.json(
+          { error: { code: "bot_archived", message: "Archived bot routines cannot run" } },
+          409,
+        );
+      }
+      if (bot.state === "estopped") {
+        return c.json({ error: { code: "E_ESTOP", message: "Bot is estopped" } }, 409);
+      }
+      const resolvedRoutineId = resolveBotRoutineId(db, botId, rawRoutineId);
+      if (!resolvedRoutineId) {
+        return c.json(
+          {
+            error: {
+              code: "routine_not_found",
+              message: `Routine '${rawRoutineId}' not found for bot '${botId}'`,
+            },
+          },
+          404,
+        );
+      }
+
+      const cursorRow = hasTable(db, "bot_watch_cursors")
+        ? (db
+            .prepare(
+              "SELECT watch_disabled, watermark_json FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ?",
+            )
+            .get(botId, resolvedRoutineId) as
+            | { readonly watch_disabled: number; readonly watermark_json: string }
+            | undefined)
+        : undefined;
+      const triggerRow = hasTable(db, "trigger_routine_state")
+        ? ((hasTableColumn(db, "trigger_routine_state", "bot_id")
+            ? db
+                .prepare(
+                  "SELECT state FROM trigger_routine_state WHERE routine_id = ? AND (bot_id = ? OR bot_id IS NULL) LIMIT 1",
+                )
+                .get(resolvedRoutineId, botId)
+            : db
+                .prepare("SELECT state FROM trigger_routine_state WHERE routine_id = ?")
+                .get(resolvedRoutineId)) as { readonly state: string } | undefined)
+        : undefined;
+      const wasPaused = cursorRow
+        ? Number(cursorRow.watch_disabled) === 1
+        : triggerRow?.state === "paused";
+      const meta = parseWatermarkRoutineMeta(cursorRow?.watermark_json);
+      const routineTitle =
+        typeof meta.title === "string" && meta.title.trim() ? meta.title.trim() : resolvedRoutineId;
+      const promptText =
+        typeof meta.promptMd === "string" && meta.promptMd.trim()
+          ? meta.promptMd.trim()
+          : `[안전 테스트 실행] ${routineTitle}`;
+
+      if (deps.dryRunPrecheck) {
+        const pre = await deps.dryRunPrecheck({
+          botId: bot.botId,
+          routineId: resolvedRoutineId,
+          promptText,
+        });
+        if (!pre.ok) {
+          const skipRunId = `run_dry_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+          const payload = RoutineSafeDryRunResultSchema.parse({
+            ok: true,
+            botId: bot.botId,
+            routineId: resolvedRoutineId,
+            runId: skipRunId,
+            routineRemainedPaused: wasPaused,
+            externalWritesAttempted: 0,
+            state: "DONE",
+            summary: pre.summary ?? `사전 확인 변화 없음 (${routineTitle})`,
+          });
+          return c.json(payload, 201);
+        }
+      }
+
+      let harnessOutcome: {
+        readonly summary: string;
+        readonly interceptedWriteCount?: number;
+        readonly requestedWriteAction?: {
+          readonly actionId: string;
+          readonly actionClass: "write_external" | "send" | "write_scoped" | "draft_local";
+          readonly reversible: boolean;
+          readonly reason: string;
+        } | null;
+      };
+      if (deps.dryRunHarness) {
+        harnessOutcome = await deps.dryRunHarness({
+          botId: bot.botId,
+          routineId: resolvedRoutineId,
+          promptText,
+          autonomyLevel: bot.autonomyLevel,
+        });
+      } else {
+        const hostResolution = resolveBotExecRunner(db, bot.botId, deps);
+        if (!hostResolution.ok) {
+          return c.json(
+            { error: { code: hostResolution.code, message: hostResolution.message } },
+            hostResolution.status,
+          );
+        }
+        if (!hostResolution.runner) {
+          return c.json(
+            {
+              error: {
+                code: "runner_unavailable",
+                message: "No connected runner is available for safe dry-run",
+              },
+            },
+            503,
+          );
+        }
+        const executor = createRunnerBotModelExecutor(hostResolution.runner, {
+          ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+          ...(deps.mcpTokens ? { mcpTokens: deps.mcpTokens } : {}),
+        });
+        if (!executor) {
+          return c.json(
+            {
+              error: {
+                code: "runner_unavailable",
+                message: "No connected runner executor is available for safe dry-run",
+              },
+            },
+            503,
+          );
+        }
+        const binding = bot.bindingId ? botStore.getProviderBinding(bot.bindingId) : null;
+        const instructionsMd = resolveSavedBotInstructionsMd(db, bot.botId);
+        try {
+          const liveOut = await executor.execute({
+            bot,
+            binding: binding
+              ? {
+                  harness: binding.harness,
+                  model: binding.model,
+                  authMode: binding.authMode,
+                  endpoint: binding.endpoint ?? null,
+                }
+              : null,
+            prompt: `[READ-ONLY DRY-RUN] Never perform external writes; propose writes if required.\n\n${promptText}`,
+            allowedMcpTools: [],
+            ...(instructionsMd !== undefined ? { instructionsMd } : {}),
+          });
+          const outputText = liveOut.trim() || buildPromptPreview(promptText, 120);
+          harnessOutcome = {
+            summary: `읽기 전용 테스트 실행 완료 (${routineTitle}): "${buildPromptPreview(outputText, 120)}". 외부 쓰기·발송 0건.`,
+            interceptedWriteCount: 0,
+            requestedWriteAction: null,
+          };
+        } catch (err) {
+          const errCode =
+            err instanceof BotModelExecutionError
+              ? err.code
+              : typeof (err as { code?: unknown })?.code === "string"
+                ? (err as { code: string }).code
+                : "";
+          if (
+            errCode === "capability_unavailable" ||
+            errCode === "tool_blocked" ||
+            errCode === "external_write_blocked"
+          ) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            harnessOutcome = {
+              summary: `안전 테스트 실행 중 외부 작업 도구가 차단되어 확인 요청을 생성했습니다 (${routineTitle}): ${errMsg}`,
+              interceptedWriteCount: 1,
+              requestedWriteAction: {
+                actionId: `dry_run:${resolvedRoutineId}`,
+                actionClass: "write_external",
+                reversible: true,
+                reason: errMsg,
+              },
+            };
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      const writeAttempt = harnessOutcome.requestedWriteAction ?? null;
+      const interceptedWriteRequests =
+        harnessOutcome.interceptedWriteCount ?? (writeAttempt ? 1 : 0);
+      const finalState = writeAttempt ? ("NEEDS_YOU" as const) : ("DONE" as const);
+      const runId = `run_dry_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const chainId = `dry:${resolvedRoutineId}:${nowMs}`;
+      const summary = harnessOutcome.summary;
+
+      if (hasTable(db, "bot_runs")) {
+        const dryVault = new MemoryArtifactVault();
+        const runtime = createBotRunRuntime(db, dryVault, () => nowMs);
+        runInSavepointTx(db, () => {
+          runtime.createRun({
+            runId,
+            botId: bot.botId,
+            domain: mapRoleToRunDomain(bot.role),
+            chainId,
+            rootPrincipal: actor.id,
+            taint: false,
+            authorityCeiling: bot.autonomyLevel,
+            policyEpoch: bot.policyEpoch,
+          });
+          appendPromptChunks(runtime, runId, promptText);
+          runtime.transitionRun(runId, "PRECHECK", { reasonCode: "routine_dry_run_precheck" });
+          runtime.transitionRun(runId, "RUNNING", { reasonCode: "routine_dry_run_execute" });
+          if (finalState === "DONE") {
+            const sourceSha256 = createHash("sha256").update(promptText, "utf8").digest("hex");
+            const quote = promptText.slice(0, Math.min(promptText.length, 160));
+            const deliverableId = `deliv_${randomUUID().replaceAll("-", "")}`;
+            const stored = storeDeliverableArtifact(
+              dryVault,
+              deliverableId,
+              JSON.stringify({
+                title: `Dry-run report for ${routineTitle}`,
+                summary,
+                citations: [{ sourceSha256, quote }],
+              }),
+            );
+            runtime.registerDeliverableDraft({
+              deliverableId,
+              runId,
+              type: "research_report",
+              vaultRef: stored.vaultRef,
+              artifactSha256: stored.sha256,
+              required: true,
+              signoffRequired: false,
+            });
+            runtime.validateDeliverable(deliverableId, {
+              minSources: 1,
+              sourceLedger: { [sourceSha256]: promptText },
+            });
+            runtime.sealDeliverable(deliverableId);
+            runtime.transitionRun(runId, "VERIFYING", { reasonCode: "routine_dry_run_verify" });
+          }
+          runtime.transitionRun(runId, finalState, {
+            reasonCode: writeAttempt
+              ? "routine_dry_run_write_intercepted"
+              : "routine_dry_run_readonly_done",
+            metadata: {
+              routineId: resolvedRoutineId,
+              dryRun: true,
+              externalWritesAttempted: 0,
+              interceptedWriteRequests,
+              summary,
+            },
+          });
+          runtime.appendEvent(runId, "run.outcome", {
+            state: finalState,
+            summary,
+            dryRun: true,
+            externalWritesAttempted: 0,
+            interceptedWriteRequests,
+            routineId: resolvedRoutineId,
+          });
+          if (writeAttempt && bot.state === "active" && hasTable(db, "bot_approvals")) {
+            createApprovalRequestRecord(
+              db,
+              {
+                botId: bot.botId,
+                runId,
+                actionId: writeAttempt.actionId,
+                actionClass: writeAttempt.actionClass,
+                reversible: writeAttempt.reversible,
+                tainted: false,
+                payloadSha256: createHash("sha256").update(summary, "utf8").digest("hex"),
+                ttlSec: 600,
+              },
+              nowMs,
+            );
+          }
+        });
+      }
+
+      deps.broadcaster?.emitBotStatusChanged({
+        botId: bot.botId,
+        runId,
+        previousState: bot.state,
+        state: finalState,
+        reason: writeAttempt
+          ? "routine_dry_run_write_intercepted"
+          : "routine_dry_run_readonly_done",
+      });
+
+      const payload = RoutineSafeDryRunResultSchema.parse({
+        ok: true,
+        botId: bot.botId,
+        routineId: resolvedRoutineId,
+        runId,
+        routineRemainedPaused: wasPaused,
+        externalWritesAttempted: 0,
+        state: finalState,
+        summary,
+      });
+      return c.json(payload, 201);
     })
     .get("/:botId", async (c, next) => {
       const botId = c.req.param("botId");
@@ -1499,7 +3482,32 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           }))
         : [];
 
-      const routines = loadBotRoutinesSummary(db, botId);
+      const baseRoutines = loadBotRoutinesSummary(db, botId);
+      const watermarkMetaByRoutine = new Map<string, Record<string, unknown>>();
+      if (hasTable(db, "bot_watch_cursors")) {
+        const cursorRows = db
+          .prepare("SELECT routine_id, watermark_json FROM bot_watch_cursors WHERE bot_id = ?")
+          .all(botId) as Array<{ readonly routine_id: string; readonly watermark_json?: string }>;
+        for (const row of cursorRows) {
+          watermarkMetaByRoutine.set(row.routine_id, parseWatermarkRoutineMeta(row.watermark_json));
+        }
+      }
+      const routines = baseRoutines.map((r) => {
+        const meta = watermarkMetaByRoutine.get(r.routineId);
+        return {
+          ...r,
+          ...(typeof meta?.title === "string" ? { title: meta.title } : {}),
+          ...(typeof meta?.promptMd === "string" ? { promptMd: meta.promptMd } : {}),
+          ...(typeof meta?.cron === "string" || meta?.cron === null ? { cron: meta.cron } : {}),
+          ...(typeof meta?.scheduleMode === "string" ? { scheduleMode: meta.scheduleMode } : {}),
+          ...(typeof meta?.timeOfDay === "string" ? { timeOfDay: meta.timeOfDay } : {}),
+          ...(Array.isArray(meta?.daysOfWeek)
+            ? {
+                daysOfWeek: meta.daysOfWeek.filter((d): d is string => typeof d === "string"),
+              }
+            : {}),
+        };
+      });
 
       const deliverables = hasTable(db, "bot_deliverables")
         ? (
@@ -1612,11 +3620,78 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         activeRunCount = Number(activeCountRow?.cnt ?? 0);
       }
 
-      return c.json({
+      let enrichedBot: Record<string, unknown> = { ...bot };
+      if (hasTableColumn(db, "bots", "exec_host_id")) {
+        const extraRow = db
+          .prepare(
+            "SELECT exec_host_id AS execHostId, origin_template_id AS originTemplateId, avatar_seed AS avatarSeed FROM bots WHERE bot_id = ?",
+          )
+          .get(botId) as
+          | {
+              readonly execHostId?: string;
+              readonly originTemplateId?: string | null;
+              readonly avatarSeed?: string | null;
+            }
+          | undefined;
+        if (extraRow) {
+          enrichedBot = {
+            ...bot,
+            execHostId: extraRow.execHostId ?? "local",
+            originTemplateId: extraRow.originTemplateId ?? null,
+            avatarSeed: extraRow.avatarSeed ?? bot.slug,
+          };
+        }
+      }
+
+      const estopActive = isEstopActive(db);
+      const estopEpoch = readEstopEpoch(db);
+      const projectionDb = resolveProjectionDbDep(deps.projectionDb);
+      const guaranteeGrade = resolveServerGuaranteeGrade(deps, db);
+      const activeStopReason = resolveBotActiveStopReason(
+        db,
         bot,
+        estopActive,
+        estopEpoch,
+        projectionDb,
+      );
+      const reviewReceipt = resolveBotReviewReceipt(db, botId, deliverables, projectionDb);
+      const instructionsMd = readBotDeskFlagValue(db, `bot_soul:${botId}`);
+      const providerPreference = readBotProviderPreference(db, botId);
+      const originTemplateId =
+        typeof enrichedBot.originTemplateId === "string" ? enrichedBot.originTemplateId : null;
+      const proposal = getFirstChatOnboardingProposal(originTemplateId);
+      const firstChatProposal = proposal
+        ? {
+            templateId: proposal.templateId,
+            routineId: proposal.suggestedRoutine.routineId,
+            title: proposal.suggestedRoutine.title,
+            promptMd: proposal.suggestedRoutine.promptMd,
+            cron: proposal.suggestedRoutine.cron ?? "0 9 * * 1-5",
+            scheduleMode: "weekly" as const,
+            timeOfDay: "09:00",
+            daysOfWeek: ["mon", "tue", "wed", "thu", "fri"] as const,
+            summaryKo: proposal.whenKo,
+            accepted: routines.some(
+              (r) =>
+                r.routineId === `${botId}:${proposal.suggestedRoutine.routineId}` ||
+                r.routineId === proposal.suggestedRoutine.routineId,
+            ),
+          }
+        : null;
+
+      return c.json({
+        bot: enrichedBot,
         providerBinding,
+        providerPreference,
+        instructionsMd,
         currentRunId,
         computerState: deriveComputerState(deps.botPlatform?.takeover.getState() ?? null),
+        guaranteeGrade,
+        estopActive,
+        estopEpoch,
+        activeStopReason,
+        reviewReceipt,
+        firstChatProposal,
         ephemeralSessions,
         memoryNotes,
         guards,
@@ -1711,11 +3786,31 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             patch.connections !== undefined;
           let epochBumped = false;
           if (hasPermissionChange) {
+            const normalizedConnections = patch.connections?.map((conn) => {
+              let vaultRef = conn.vaultRef;
+              if (!vaultRef && conn.endpointUrl && deps.botPlatform) {
+                const payload = JSON.stringify({
+                  serverId: conn.connectorId,
+                  url: conn.endpointUrl,
+                  ...(conn.headers ? { headers: conn.headers } : {}),
+                });
+                const rawRef = deps.botPlatform.ports.vault.put(
+                  Buffer.from(payload, "utf8"),
+                ).vaultRef;
+                vaultRef = rawRef.startsWith("vault:") ? rawRef : `vault:${rawRef}`;
+              }
+              return {
+                connectorId: conn.connectorId,
+                toolManifestSha256: conn.toolManifestSha256,
+                verifiedReadOnly: conn.verifiedReadOnly,
+                vaultRef,
+              };
+            });
             botStore.updatePermissions(botId, {
               autonomyLevel: patch.autonomyLevel,
               capabilities: patch.capabilities,
               guards: patch.guards,
-              connections: patch.connections,
+              connections: normalizedConnections,
             });
             epochBumped = true;
           }
@@ -1795,6 +3890,27 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           });
         }
 
+        if (patch.connections && patch.connections.length > 0 && deps.botPlatform) {
+          for (const conn of patch.connections) {
+            if (conn.endpointUrl) {
+              try {
+                await deps.botPlatform.discoverAndRegisterMcpEndpoint(conn.connectorId, {
+                  url: conn.endpointUrl,
+                  ...(conn.headers ? { headers: conn.headers } : {}),
+                });
+              } catch (err) {
+                console.warn(
+                  `MCP connector discovery failed for '${conn.connectorId}': ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            }
+          }
+          await deps.botPlatform.discoverBotConnectionMcpEndpoints({
+            botId,
+            log: (msg) => console.warn(msg),
+          });
+        }
+
         return c.json({ bot: updated });
       } catch (err) {
         if (err instanceof BotStoreError) {
@@ -1827,6 +3943,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const botId = c.req.param("botId");
       const botStore = new BotStore(db, { skipSchemaInit: true });
       try {
+        const routineIdsToAbort = listBotRoutineIdsForAbort(db, botId);
         const archivedOutcome = runInSavepointTx(db, () => {
           const prior = botStore.getBot(botId);
           const result = botStore.archiveBot(botId);
@@ -1835,6 +3952,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           }
           return { previousState: prior?.state ?? null, bot: result };
         });
+        for (const rid of routineIdsToAbort) {
+          deps.botPlatform?.subscriptions.abortRoutine(rid, "bot_archived");
+        }
         deps.broadcaster?.emitBotUpdated({
           botId: archivedOutcome.bot.botId,
           slug: archivedOutcome.bot.slug,
@@ -1878,14 +3998,16 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const importer = buildImporter(deps.db);
+      const importer = buildImporter(deps.db, null, parsed.data.botId ?? null);
+      const policyEpoch = readPolicyEpoch(deps.db);
       const preview = importer.previewInstall({
         ownerId: actor.id,
         format: parsed.data.format,
         files: parsed.data.files,
         gitCommit: parsed.data.gitCommit,
+        policyEpoch,
       });
-      return c.json(preview);
+      return c.json({ ...preview, policyEpoch });
     })
     .post("/packs/install-approvals", async (c) => {
       const actor = requireDesktopOwner(c);
@@ -1917,12 +4039,25 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
+      const livePolicyEpoch = readPolicyEpoch(deps.db);
+      const requestedPolicyEpoch = parsed.data.policyEpoch ?? livePolicyEpoch;
+      if (requestedPolicyEpoch < livePolicyEpoch) {
+        return c.json(
+          {
+            error: {
+              code: "E_POLICY_EPOCH_STALE",
+              message: `Install approval policyEpoch (${requestedPolicyEpoch}) is older than live policyEpoch (${livePolicyEpoch})`,
+            },
+          },
+          409,
+        );
+      }
       const approval = createOwnerInstallApproval(deps.db, {
         ownerId: actor.id,
         intentId: parsed.data.intentId,
         payloadSha256: parsed.data.payloadSha256,
         approvalId: parsed.data.approvalId,
-        policyEpoch: parsed.data.policyEpoch,
+        policyEpoch: requestedPolicyEpoch,
         ttlMs: parsed.data.ttlMs,
         nowMs: Date.now(),
       });
@@ -2007,11 +4142,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       if (!rawBody || typeof rawBody !== "object") {
         return c.json({ error: { code: "invalid_request", message: "JSON body required" } }, 400);
       }
-      const { bindingId: rawBindingId, ...commitBody } = rawBody;
-      const explicitBindingId =
-        typeof rawBindingId === "string" && rawBindingId.trim().length > 0
-          ? rawBindingId.trim()
-          : null;
+      const { bindingId: _ignoredBindingId, ...commitBody } = rawBody;
+      void _ignoredBindingId;
       const parsed = CommitInstallRequestSchema.safeParse({
         ...commitBody,
         ownerId: actor.id,
@@ -2027,7 +4159,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const importer = buildImporter(deps.db, explicitBindingId);
+      const importer = buildImporter(deps.db, null);
       const result = importer.commitInstall(parsed.data);
       if (result.status === "rejected") {
         const status = result.code === "E_INTENT_NOT_FOUND" ? 404 : 409;
@@ -2233,7 +4365,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       }
     })
     .post("/tickets/issue", async (c) => {
-      const actor = requireDesktopOwner(c);
+      const actor = requireMutatingActor(c);
       if (actor instanceof Response) return actor;
       if (!deps.botPlatform) {
         return c.json(
@@ -2268,6 +4400,18 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
 
       const botPlatform = deps.botPlatform;
       const reqData = parsed.data;
+      if (actor.kind === "mobile_owner" && reqData.biometricVerified !== true) {
+        return c.json(
+          {
+            error: {
+              code: "biometric_verification_required",
+              message: "Biometric verification is required for remote mobile approval",
+            },
+          },
+          403,
+        );
+      }
+      const ticketChannel = actor.kind === "desktop_owner" ? "desktop" : "mobile";
       const nowMs = Date.now();
 
       const issue = () => {
@@ -2388,7 +4532,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         return botPlatform.ticketStore.issueTicket({
           approvalId: approval.approvalId,
           action: reqData.action,
-          channel: "desktop",
+          channel: ticketChannel,
           deviceBinding: actor.id,
         });
       };
@@ -2856,20 +5000,71 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             }
           } else if (consumed.action === "pause_routine" || consumed.action === "run_less_often") {
             let pausedCount = 0;
+            const resolvedRoutineId = resolveBotRoutineId(db, botId, cardId);
+            const abortedIds = new Set<string>();
+            if (resolvedRoutineId) {
+              abortedIds.add(resolvedRoutineId);
+            }
             if (hasTable(db, "trigger_routine_state")) {
-              const upd = db
-                .prepare("UPDATE trigger_routine_state SET state = 'paused' WHERE routine_id = ?")
-                .run(cardId);
+              const hasBotIdCol = hasTableColumn(db, "trigger_routine_state", "bot_id");
+              const targetRoutineId = resolvedRoutineId ?? cardId;
+              const upd = hasBotIdCol
+                ? db
+                    .prepare(
+                      hasTable(db, "bot_watch_cursors")
+                        ? `UPDATE trigger_routine_state
+                              SET state = 'paused'
+                            WHERE routine_id = ?
+                              AND (bot_id = ? OR (bot_id IS NULL AND NOT EXISTS (
+                                SELECT 1 FROM bot_watch_cursors
+                                 WHERE routine_id = trigger_routine_state.routine_id AND bot_id != ?
+                              )))`
+                        : "UPDATE trigger_routine_state SET state = 'paused' WHERE routine_id = ? AND (bot_id = ? OR bot_id IS NULL)",
+                    )
+                    .run(
+                      ...(hasTable(db, "bot_watch_cursors")
+                        ? [targetRoutineId, botId, botId]
+                        : [targetRoutineId, botId]),
+                    )
+                : db
+                    .prepare(
+                      hasTable(db, "bot_watch_cursors")
+                        ? `UPDATE trigger_routine_state
+                              SET state = 'paused'
+                            WHERE routine_id = ?
+                              AND NOT EXISTS (
+                                SELECT 1 FROM bot_watch_cursors
+                                 WHERE routine_id = trigger_routine_state.routine_id AND bot_id != ?
+                              )`
+                        : "UPDATE trigger_routine_state SET state = 'paused' WHERE routine_id = ?",
+                    )
+                    .run(
+                      ...(hasTable(db, "bot_watch_cursors")
+                        ? [targetRoutineId, botId]
+                        : [targetRoutineId]),
+                    );
               pausedCount += Number(upd.changes);
+              if (Number(upd.changes) > 0) abortedIds.add(targetRoutineId);
             }
             if (hasTable(db, "bot_watch_cursors")) {
+              const cursorTargets = db
+                .prepare(
+                  `SELECT routine_id FROM bot_watch_cursors
+                    WHERE bot_id = ? AND (routine_id = ? OR watch_id = ? OR needs_you_card_id = ?)`,
+                )
+                .all(botId, resolvedRoutineId ?? cardId, cardId, cardId) as Array<{
+                readonly routine_id: string;
+              }>;
+              for (const row of cursorTargets) {
+                abortedIds.add(row.routine_id);
+              }
               const specific = db
                 .prepare(
                   `UPDATE bot_watch_cursors
                       SET watch_disabled = 1, updated_at = ?
                     WHERE bot_id = ? AND (routine_id = ? OR watch_id = ? OR needs_you_card_id = ?)`,
                 )
-                .run(nowMs, botId, cardId, cardId, cardId);
+                .run(nowMs, botId, resolvedRoutineId ?? cardId, cardId, cardId);
               pausedCount += Number(specific.changes);
             }
             if (pausedCount === 0) {
@@ -2878,6 +5073,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 "routine_not_found",
                 "Target routine or watch not found for pause ticket",
               );
+            }
+            for (const rid of abortedIds) {
+              deps.botPlatform?.subscriptions.abortRoutine(rid, "ticket_pause_routine");
             }
             domainEffect = "routine_paused";
           }
@@ -2898,6 +5096,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       }
       const { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch } = dispatchOutcome;
       if (domainEffect === "estop_engaged") {
+        await (deps.runDriver
+          ? deps.runDriver.handleEstop()
+          : botPlatform.mcpTasksRuntime.handleEstop());
         void botPlatform.credentialBroker.isEstopped;
       }
 
@@ -3020,24 +5221,22 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const delegationId = c.req.param("delegationId");
       try {
         const result = await deps.botPlatform.delegationManager.verifyCompletion(delegationId);
-        if (result.status === "DONE_VERIFIED" && result.receipt) {
-          deps.broadcaster?.emitDeliverableSealed({
-            deliverableId: result.delegation.delegationId,
-            botId: result.delegation.botId,
-            runId: result.delegation.runId,
-            stepId: result.delegation.stepId,
-            type: "af_run",
-            artifactSha256: result.receipt.artifactSha256,
-            sealedSha256: result.receipt.compositeArtifactSha256,
-            sealedAt: new Date(result.delegation.observedAt ?? Date.now()).toISOString(),
-          });
-        } else if (result.status === "FAILED" || result.status === "CANCELLED") {
-          deps.broadcaster?.emitBotStatusChanged({
-            botId: result.delegation.botId,
-            runId: result.delegation.runId,
-            state: result.status,
-            reason: result.reason,
-          });
+        if (deps.db && result.status !== "RUNNING") {
+          const botStore = new BotStore(deps.db, { skipSchemaInit: true });
+          const bot = botStore.getBot(result.delegation.botId);
+          if (bot) {
+            finalizeCodingDelegationOutcome({
+              db: deps.db,
+              bot,
+              runId: result.delegation.runId,
+              stepId: result.delegation.stepId,
+              prompt: `Coding delegation ${result.delegation.delegationId}`,
+              verified: result,
+              vault: deps.botPlatform.ports.vault,
+              broadcaster: deps.broadcaster,
+              now: () => result.delegation.observedAt ?? Date.now(),
+            });
+          }
         }
         return c.json(result);
       } catch (err) {

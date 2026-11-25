@@ -1,4 +1,4 @@
-import { type BotRealtimeEvent, isBotEnvelope } from "@codeden/contracts";
+import { type BotRealtimeEvent, isBotEnvelope, type WorkBoardSnapshot } from "@codeden/contracts";
 import type {
   BotLibraryEntry,
   CompiledPageBundle,
@@ -13,6 +13,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
+import {
+  acceptFirstChatOnboarding,
+  fetchWorkBoardSnapshot,
+} from "@/components/bots/bot-templates-api";
 import {
   type BotRoomSummary,
   type BotRosterItem,
@@ -51,6 +55,7 @@ import { WorktreeCockpitPanel } from "@/components/bots/p45-worktrees/WorktreeCo
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { serverOrigin } from "@/lib/api";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { useConnectionStore } from "@/stores/connection";
 
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
 const MAX_RECENT_BOT_EVENTS = 64;
@@ -154,6 +159,10 @@ export function BotsPage({
   const [botFocusNonce, setBotFocusNonce] = useState(0);
   const [botRunsByBotId, setBotRunsByBotId] = useState<Record<string, BotRunSummaryRow[]>>({});
   const [runBusy, setRunBusy] = useState(false);
+  const [pendingPackPolicyEpoch, setPendingPackPolicyEpoch] = useState<number | null>(null);
+  const [boardSnapshot, setBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
+  const socketState = useConnectionStore((s) => s.socket);
+  const prevSocketStateRef = useRef(socketState);
 
   const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
   const pageScrollRef = useRef<HTMLDivElement>(null);
@@ -310,6 +319,22 @@ export function BotsPage({
 
   const triggerRefresh = useCallback(() => {
     void loadHydration();
+    void fetchWorkBoardSnapshot()
+      .then((snap) => {
+        if (
+          mountedRef.current &&
+          snap &&
+          typeof snap.epoch === "number" &&
+          Array.isArray(snap.rows)
+        ) {
+          if (snap.epoch > 0) {
+            setBoardSnapshot(snap);
+          } else {
+            setBoardSnapshot(snap);
+          }
+        }
+      })
+      .catch(() => undefined);
     const currentBotId = effectiveSelectedBotIdRef.current;
     if (currentBotId) {
       void loadBotScope(currentBotId);
@@ -347,6 +372,7 @@ export function BotsPage({
           setStatus((prev) => ({
             estop: event.payload.active,
             estopEpoch: event.payload.estopEpoch,
+            guaranteeGrade: prev?.guaranteeGrade,
             runDriverRunning: prev?.runDriverRunning ?? false,
             classBEnabled: prev?.classBEnabled ?? false,
             arbiterOwner: prev?.arbiterOwner ?? null,
@@ -438,8 +464,33 @@ export function BotsPage({
   }, [handleLiveBotEvent]);
 
   useEffect(() => {
+    const prev = prevSocketStateRef.current;
+    prevSocketStateRef.current = socketState;
+    if (prev !== "open" && socketState === "open") {
+      triggerRefresh();
+    }
+  }, [socketState, triggerRefresh]);
+
+  useEffect(() => {
     const controller = new AbortController();
     void loadHydration(controller.signal);
+    void fetchWorkBoardSnapshot()
+      .then((snap) => {
+        if (
+          mountedRef.current &&
+          !controller.signal.aborted &&
+          snap &&
+          typeof snap.epoch === "number" &&
+          Array.isArray(snap.rows)
+        ) {
+          if (snap.epoch > 0) {
+            setBoardSnapshot(snap);
+          } else {
+            setBoardSnapshot(snap);
+          }
+        }
+      })
+      .catch(() => undefined);
     return () => controller.abort();
   }, [loadHydration]);
 
@@ -708,6 +759,7 @@ export function BotsPage({
         return;
       }
       setPendingPackFiles(result.files);
+      setPendingPackPolicyEpoch(result.policyEpoch);
       setInstallPreview(result.preview);
     });
   }, []);
@@ -719,10 +771,13 @@ export function BotsPage({
         return;
       }
       setDispatchError(null);
+      const resolvedPolicyEpoch =
+        pendingPackPolicyEpoch ?? status?.policyEpoch ?? status?.estopEpoch;
       void approveAndCommitPackInstall({
         intentId,
         previewSha256: installPreview.previewSha256,
         files: pendingPackFiles,
+        ...(typeof resolvedPolicyEpoch === "number" ? { policyEpoch: resolvedPolicyEpoch } : {}),
       }).then((result) => {
         if (!result.ok) {
           setDispatchError(result.error);
@@ -732,6 +787,7 @@ export function BotsPage({
         hydrationAbortRef.current?.abort();
         setInstallPreview(null);
         setPendingPackFiles(null);
+        setPendingPackPolicyEpoch(null);
         if (result.botId) {
           setSelectedBotId(result.botId);
           effectiveSelectedBotIdRef.current = result.botId;
@@ -741,7 +797,14 @@ export function BotsPage({
         triggerRefresh();
       });
     },
-    [installPreview, pendingPackFiles, triggerRefresh],
+    [
+      installPreview,
+      pendingPackFiles,
+      pendingPackPolicyEpoch,
+      status?.estopEpoch,
+      status?.policyEpoch,
+      triggerRefresh,
+    ],
   );
 
   const handleStartCodingSession = useCallback(
@@ -800,11 +863,13 @@ export function BotsPage({
   return (
     <div ref={pageScrollRef} className="h-full overflow-y-auto" data-testid="bots-page">
       <div className="flex flex-col gap-4 p-4">
-        <header className="sticky top-0 z-20 flex flex-wrap items-center gap-2.5 rounded-xl border border-border bg-card/90 px-4 py-2.5 backdrop-blur">
+        <header className="sticky top-0 z-20 flex flex-wrap items-center gap-2.5 rounded-[14px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/95 px-4 py-2.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] backdrop-blur">
           <MobileNavButton />
           <div className="mr-auto flex items-center gap-2">
-            <h1 className="text-sm font-semibold text-foreground">Bot Workspace</h1>
-            <span className="rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+            <h1 className="break-keep text-[15px] font-semibold tracking-tight text-foreground">
+              Bot Workspace
+            </h1>
+            <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
               {bots.length} bots
             </span>
           </div>
@@ -817,7 +882,7 @@ export function BotsPage({
               setCreateNonce((n) => n + 1);
               setCreateModalOpen(true);
             }}
-            className="rounded-md border border-border bg-surface px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+            className="inline-flex items-center justify-center rounded-[9px] border-0 bg-[var(--action,var(--foreground))] px-3 py-1 text-xs font-semibold text-[var(--action-ink,var(--background))] transition-opacity hover:opacity-90 disabled:opacity-45"
           >
             + New Bot
           </button>
@@ -826,10 +891,10 @@ export function BotsPage({
             data-testid="estop-toggle-btn"
             disabled={estopBusy}
             onClick={handleToggleEstop}
-            className={`rounded-md border px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-50 ${
+            className={`rounded-[9px] border px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-50 ${
               status?.estop
-                ? "border-status-done/40 bg-status-done/15 text-status-done hover:bg-status-done/25"
-                : "border-destructive/50 bg-destructive/15 text-destructive hover:bg-destructive hover:text-white"
+                ? "border-[color-mix(in_oklch,var(--done,var(--status-done))_45%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_16%,transparent)] text-[var(--done,var(--status-done))] hover:opacity-90"
+                : "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_45%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] text-[var(--failed,var(--status-failed))] hover:bg-[var(--failed,var(--status-failed))] hover:text-white"
             }`}
           >
             {status?.estop ? "Release E-STOP" : "Engage E-STOP"}
@@ -848,10 +913,19 @@ export function BotsPage({
             <span className="font-semibold">E-STOP: {status.estop ? "ACTIVE" : "OFF"}</span>
             {status.estop ? (
               <>
-                <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
-                <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
-                {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
-                {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
+                <span>모든 봇 실행이 긴급 정지되었습니다.</span>
+                <details
+                  data-diagnostics-drawer="true"
+                  className="text-[11px] text-muted-foreground"
+                >
+                  <summary className="cursor-pointer select-none font-medium">진단 정보</summary>
+                  <div className="mt-1 flex flex-wrap gap-3 font-mono">
+                    <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
+                    <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
+                    {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
+                    {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
+                  </div>
+                </details>
               </>
             ) : null}
             {dispatchError ? (
@@ -898,13 +972,41 @@ export function BotsPage({
           estopActive={status?.estop === true}
           onRunBot={handleRunBot}
           onToggleRoutine={handleToggleRoutine}
+          boardSnapshot={boardSnapshot}
+          guaranteeGrade={status?.guaranteeGrade ?? null}
+          estopEpoch={status?.estopEpoch ?? 0}
+          onAcceptFirstChatProposal={(botId, templateId) => {
+            void acceptFirstChatOnboarding(botId, templateId)
+              .then(() => {
+                triggerRefresh();
+              })
+              .catch((err) => {
+                setDispatchError(
+                  err instanceof Error ? err.message : "첫 대화 루틴 추가에 실패했습니다.",
+                );
+              });
+          }}
+          onRefreshWorkspace={triggerRefresh}
         />
 
         <BotPackGallery
           packs={packs}
+          selectedBotId={effectiveSelectedBotId}
           installingPackId={installingPackId}
           estopActive={status?.estop === true}
           onPreviewPack={handlePreviewPack}
+          onOpenCreateBot={() => {
+            setCreateError(null);
+            setCreateNonce((n) => n + 1);
+            setCreateModalOpen(true);
+          }}
+          onTemplateCommitted={(botId) => {
+            if (botId) {
+              setSelectedBotId(botId);
+              effectiveSelectedBotIdRef.current = botId;
+            }
+            triggerRefresh();
+          }}
         />
 
         {libraryEntries.length > 0 ? (

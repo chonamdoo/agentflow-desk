@@ -5,6 +5,7 @@ import { BotCreateModal } from "@/components/bots/bot-create-modal";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { fetchBotsInitialHydration } from "@/components/bots/bots-api";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
+import { renderWithClient } from "./utils";
 
 const HEX = "a".repeat(64);
 
@@ -132,7 +133,7 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     const onToggleRoutine = vi.fn();
     const onOpenCreateBot = vi.fn();
 
-    render(
+    renderWithClient(
       <BotWorkspace
         bots={[makeBot()]}
         rooms={[]}
@@ -169,12 +170,14 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     expect(permissionsPanel.textContent).toContain("항상 물어보기");
     expect(permissionsPanel.textContent).toContain("초안만 작성 (추천)");
     expect(permissionsPanel.textContent).toContain("허용 범위 자동");
-    expect(permissionsPanel.textContent).toContain("전부 자동 실행");
+    expect(permissionsPanel.textContent).toContain("팀 위임 실행");
     expect(permissionsPanel.textContent).not.toContain("Action Guards");
     expect(permissionsPanel.textContent).not.toContain("Capabilities");
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Routines" }));
-    expect(within(inspector).queryByTestId("routine-test-run-daily-triage")).toBeNull();
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
+    const routinesDisclosure = within(inspector).getByTestId("inspector-disclosure-routines");
+    fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
+    expect(within(inspector).getByTestId("routine-test-run-daily-triage")).toBeTruthy();
     const toggleBtn = within(inspector).getByTestId("routine-toggle-daily-triage");
     fireEvent.click(toggleBtn);
     expect(onToggleRoutine).toHaveBeenCalledWith("bot-ux-1", "daily-triage", false);
@@ -209,7 +212,7 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     expect(details).not.toBeNull();
     expect(details?.open).toBe(false);
     expect(screen.getByTestId("pack-bundle-sha").textContent).toBe(HEX);
-    const confirmBtn = within(modal).getByRole("button", { name: "Confirm L0 Install" });
+    const confirmBtn = within(modal).getByRole("button", { name: "안전 모드로 추가" });
     expect(confirmBtn.textContent).toBe("안전 모드로 추가");
   });
 });

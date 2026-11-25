@@ -9,6 +9,8 @@ import {
 } from "@codeden/providers";
 import { describe, expect, it, vi } from "vitest";
 import { executeCommand, type RunnerCore } from "../src/commands";
+import { ServerConnection } from "../src/connection";
+import { handleMcpRequest } from "../src/mcp/proxy";
 import { SessionHost } from "../src/session-host";
 
 describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abort propagation", () => {
@@ -271,5 +273,380 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
       oneShotRequestId: "req-abort-1",
     });
     expect(secondAbort).toEqual({ aborted: false });
+  });
+
+  it("enforces allowedMcpTools strictly in ephemeral one-shot and forwards [] vs list to utilityModel", async () => {
+    const receivedAllowed: Array<readonly string[] | undefined> = [];
+    const trackingUtility: UtilityModel = {
+      providerId: "fake",
+      defaultModel: "small",
+      runOneShot: async (req) => {
+        receivedAllowed.push(req.allowedMcpTools);
+        return "ok";
+      },
+    };
+    let scopedSessionOpts: SessionOptions | undefined;
+    class ScopedUtilityProvider extends FakeProvider {
+      utilityModel(): UtilityModel {
+        return trackingUtility;
+      }
+      override async openSession(opts: SessionOptions): Promise<ProviderSession> {
+        scopedSessionOpts = opts;
+        return {
+          resumeToken: () => undefined,
+          events: (async function* () {
+            yield { type: "turn.started", threadId: "t-util", turnId: "turn-util" };
+            yield {
+              type: "item.completed",
+              threadId: "t-util",
+              turnId: "turn-util",
+              item: {
+                id: "m-util",
+                kind: "assistant_message",
+                status: "completed",
+                text: "scoped-ok",
+              },
+            };
+            yield { type: "turn.completed", threadId: "t-util", turnId: "turn-util" };
+          })(),
+          send: async () => {},
+          interrupt: async () => {},
+          respond: async () => {},
+          close: async () => {},
+        };
+      }
+    }
+    const utilRegistry = new ProviderRegistry([new ScopedUtilityProvider()]);
+    const utilHost = new SessionHost(utilRegistry, () => {});
+    const utilCore = {
+      host: utilHost,
+      registry: utilRegistry,
+      mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
+    } as unknown as RunnerCore;
+
+    await executeCommand(utilCore, {
+      name: "provider.oneShot",
+      providerId: "fake",
+      prompt: "no tools",
+      allowedMcpTools: [],
+    });
+    await executeCommand(utilCore, {
+      name: "provider.oneShot",
+      providerId: "fake",
+      prompt: "unrestricted",
+    });
+    expect(receivedAllowed).toEqual([[], undefined]);
+    expect(scopedSessionOpts).toBeUndefined();
+
+    await executeCommand(utilCore, {
+      name: "provider.oneShot",
+      providerId: "fake",
+      prompt: "scoped tools",
+      allowedMcpTools: ["docs.read"],
+    });
+    expect(receivedAllowed).toEqual([[], undefined]);
+    expect(scopedSessionOpts?.mcpServers).toEqual([
+      {
+        transport: "http",
+        name: "codeden",
+        url: "http://127.0.0.1:4555/mcp",
+        trusted: false,
+      },
+    ]);
+    expect(scopedSessionOpts?.autonomy).toBe("supervised");
+    expect(scopedSessionOpts?.readOnly).toBe(true);
+
+    let capturedOpts: SessionOptions | undefined;
+    let interrupted = false;
+    let closed = false;
+    const recordedResponses: Array<{ requestId: string; response: unknown }> = [];
+    const makeToolEmittingAdapter = (
+      toolName: string,
+      opts: { emitApproval?: boolean } = {},
+    ): ProviderAdapter => ({
+      id: "grok",
+      displayName: "Grok",
+      detect: async () => {
+        throw new Error("unused");
+      },
+      capabilities: (): ProviderCapabilities => ({
+        resume: true,
+        steer: false,
+        interrupt: true,
+        approvals: true,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: false,
+        mcp: true,
+        skills: false,
+        oneShot: true,
+      }),
+      models: () => [{ id: "grok-3", label: "Grok 3", efforts: [], isDefault: true }],
+      openSession: async (sessionOpts): Promise<ProviderSession> => {
+        capturedOpts = sessionOpts;
+        const events: AgentEvent[] = [
+          { type: "turn.started", threadId: "t1", turnId: "turn1" },
+          ...(opts.emitApproval
+            ? [
+                {
+                  type: "item.started" as const,
+                  threadId: "t1",
+                  turnId: "turn1",
+                  item: {
+                    id: "approval-req-1",
+                    kind: "approval_request" as const,
+                    requestId: "req-1",
+                    action: "tool" as const,
+                    title: `Run ${toolName}`,
+                    toolName,
+                    status: "in_progress" as const,
+                    options: ["allow_once" as const, "deny" as const],
+                  },
+                },
+              ]
+            : []),
+          {
+            type: "item.started",
+            threadId: "t1",
+            turnId: "turn1",
+            item: {
+              id: "tc1",
+              kind: "tool_call",
+              toolKind: "mcp",
+              toolName,
+              server: "codeden",
+              tool: toolName,
+              status: "in_progress",
+            },
+          },
+          {
+            type: "item.completed",
+            threadId: "t1",
+            turnId: "turn1",
+            item: {
+              id: "m1",
+              kind: "assistant_message",
+              status: "completed",
+              text: "Done",
+            },
+          },
+          { type: "turn.completed", threadId: "t1", turnId: "turn1" },
+        ];
+        return {
+          events: (async function* () {
+            for (const ev of events) yield ev;
+          })(),
+          send: async () => {},
+          interrupt: async () => {
+            interrupted = true;
+          },
+          respond: async (requestId, response) => {
+            recordedResponses.push({ requestId, response });
+          },
+          close: async () => {
+            closed = true;
+          },
+          resumeToken: () => undefined,
+        };
+      },
+    });
+
+    const emptyRegistry = new ProviderRegistry([makeToolEmittingAdapter("docs.read")]);
+    const emptyCore = {
+      host: new SessionHost(emptyRegistry, () => {}),
+      registry: emptyRegistry,
+      mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
+    } as unknown as RunnerCore;
+    await expect(
+      executeCommand(emptyCore, {
+        name: "provider.oneShot",
+        providerId: "grok",
+        prompt: "try tool with empty allowlist",
+        allowedMcpTools: [],
+      }),
+    ).rejects.toThrow(/capability_unavailable/);
+    expect(capturedOpts?.mcpServers).toEqual([]);
+    expect(interrupted).toBe(true);
+    expect(closed).toBe(true);
+
+    interrupted = false;
+    closed = false;
+    recordedResponses.length = 0;
+    const allowRegistry = new ProviderRegistry([
+      makeToolEmittingAdapter("mcp__codeden__docs.read", { emitApproval: true }),
+    ]);
+    const allowCore = {
+      host: new SessionHost(allowRegistry, () => {}),
+      registry: allowRegistry,
+      mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
+    } as unknown as RunnerCore;
+    await expect(
+      executeCommand(allowCore, {
+        name: "provider.oneShot",
+        providerId: "grok",
+        prompt: "permitted tool",
+        allowedMcpTools: ["docs.read"],
+      }),
+    ).resolves.toEqual({ text: "Done", model: "grok-3" });
+    expect(interrupted).toBe(false);
+    expect(recordedResponses).toEqual([
+      {
+        requestId: "req-1",
+        response: { kind: "approval", decision: "allow_once", decidedBy: "policy" },
+      },
+    ]);
+
+    recordedResponses.length = 0;
+    const denyRegistry = new ProviderRegistry([
+      makeToolEmittingAdapter("shell.exec", { emitApproval: true }),
+    ]);
+    const denyCore = {
+      host: new SessionHost(denyRegistry, () => {}),
+      registry: denyRegistry,
+      mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
+    } as unknown as RunnerCore;
+    await expect(
+      executeCommand(denyCore, {
+        name: "provider.oneShot",
+        providerId: "grok",
+        prompt: "disallowed tool",
+        allowedMcpTools: ["docs.read"],
+      }),
+    ).rejects.toThrow(/capability_unavailable/);
+    expect(interrupted).toBe(true);
+    expect(recordedResponses[0]?.requestId).toBe("req-1");
+    expect(recordedResponses[0]?.response).toMatchObject({
+      kind: "approval",
+      decision: "deny",
+      decidedBy: "policy",
+    });
+  });
+
+  it("forwards scoped mcpToken as Authorization Bearer through ServerConnection so handleMcpRequest succeeds", async () => {
+    let capturedOpts: SessionOptions | undefined;
+    const mcpAdapter: ProviderAdapter = {
+      id: "grok",
+      displayName: "Grok",
+      detect: async () => {
+        throw new Error("unused");
+      },
+      capabilities: (): ProviderCapabilities => ({
+        resume: true,
+        steer: false,
+        interrupt: true,
+        approvals: true,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: false,
+        mcp: true,
+        skills: false,
+        oneShot: true,
+      }),
+      models: () => [{ id: "grok-3", label: "Grok 3", efforts: [], isDefault: true }],
+      openSession: async (sessionOpts): Promise<ProviderSession> => {
+        capturedOpts = sessionOpts;
+        return {
+          resumeToken: () => undefined,
+          events: (async function* () {
+            yield { type: "turn.started", threadId: "t-mcp", turnId: "turn-mcp" };
+            yield {
+              type: "item.completed",
+              threadId: "t-mcp",
+              turnId: "turn-mcp",
+              item: {
+                id: "m-mcp",
+                kind: "assistant_message",
+                status: "completed",
+                text: "mcp-auth-ok",
+              },
+            };
+            yield { type: "turn.completed", threadId: "t-mcp", turnId: "turn-mcp" };
+          })(),
+          send: async () => {},
+          interrupt: async () => {},
+          respond: async () => {},
+          close: async () => {},
+        };
+      },
+    };
+
+    const registry = new ProviderRegistry([mcpAdapter]);
+    const host = new SessionHost(registry, () => {});
+    const core = {
+      host,
+      registry,
+      mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
+    } as unknown as RunnerCore;
+
+    const sent: unknown[] = [];
+    const conn = new ServerConnection(
+      {
+        readyState: 1,
+        send: (data: string) => {
+          sent.push(JSON.parse(data));
+        },
+        close: () => {},
+      } as never,
+      core,
+      () => {},
+    );
+
+    await conn.handle({
+      type: "command",
+      id: "req-mcp-tok-1",
+      command: {
+        name: "provider.oneShot",
+        providerId: "grok",
+        prompt: "call desk mcp",
+        allowedMcpTools: ["docs.read"],
+        mcpToken: "cdm_scoped_bot_token_1234567890",
+      },
+    });
+
+    expect(sent).toEqual([
+      {
+        type: "result",
+        id: "req-mcp-tok-1",
+        ok: true,
+        result: { text: "mcp-auth-ok", model: "grok-3" },
+      },
+    ]);
+
+    const serverEntry = capturedOpts?.mcpServers?.[0];
+    expect(serverEntry).toEqual({
+      transport: "http",
+      name: "codeden",
+      url: "http://127.0.0.1:4555/mcp",
+      headers: { Authorization: "Bearer cdm_scoped_bot_token_1234567890" },
+      trusted: false,
+    });
+
+    let forwardedAuth: string | null = null;
+    const proxyRes = await handleMcpRequest(
+      new Request("http://127.0.0.1:4555/mcp", {
+        method: "POST",
+        headers: serverEntry?.transport === "http" ? serverEntry.headers : undefined,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      }),
+      {
+        forward: async (req) => {
+          forwardedAuth = req.headers.get("authorization");
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      },
+    );
+    expect(proxyRes.status).toBe(200);
+    expect(forwardedAuth).toBe("Bearer cdm_scoped_bot_token_1234567890");
   });
 });

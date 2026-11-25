@@ -232,7 +232,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
 
       <div
         data-testid={`desk-action-summary-${card.cardId}`}
-        className="rounded-[12px] bg-[var(--s2,var(--secondary))] p-3"
+        className="authority rounded-[12px] bg-[var(--s2,var(--secondary))] p-3"
         style={{
           boxShadow:
             "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, var(--fg, var(--foreground)) 20%, transparent)",
@@ -242,10 +242,10 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
           <StatusGlyph kind="shield" className="size-3.5 shrink-0" />
           <span>AgentFlow 검증 요약 · ActionDescriptor 직접 생성</span>
         </p>
-        <div className="mb-2 text-[13px] leading-[19px] font-medium text-foreground">
+        <div className="mb-2 break-keep text-[13px] leading-[19px] font-medium text-foreground">
           {verifiedSummary}
         </div>
-        <dl className="grid grid-cols-[minmax(0,118px)_minmax(0,1fr)] gap-x-3 gap-y-1 text-[11px] leading-[15px]">
+        <dl className="kv text-[11px] leading-[15px]">
           <dt className="font-semibold text-muted-foreground">tool (class)</dt>
           <dd className="font-mono break-all text-foreground">
             {card.descriptor.tool}{" "}
@@ -290,7 +290,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
       {card.botExplanation ? (
         <div
           data-testid={`bot-explanation-${card.cardId}`}
-          className="rounded-[12px] border border-dashed border-foreground/25 bg-foreground/[0.04] p-3 font-mono text-[11px] leading-[1.65] whitespace-pre-wrap text-muted-foreground"
+          className="bot-prose rounded-[12px] border border-dashed border-foreground/25 bg-foreground/[0.04] p-3 font-mono text-[11px] leading-[1.65] whitespace-pre-wrap text-muted-foreground"
         >
           <span className="mb-1.5 block font-sans text-[10px] leading-[13px] font-bold tracking-[0.1em] text-muted-foreground/80 uppercase">
             봇이 쓴 글 (참고용, 판정 입력 아님)

@@ -49,7 +49,7 @@ export function ExportMenu({ automationId }: { automationId: string }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button size="sm" variant="outline">
+        <Button size="sm" variant="outline" className="btn sm">
           <Share2 /> Export <ChevronDown className="opacity-60" />
         </Button>
       </DropdownMenuTrigger>
@@ -81,7 +81,13 @@ export function ExportAllButton({ projectId }: { projectId: string }) {
     onError: (e) => toast.error("Couldn't export", { description: e.message }),
   });
   return (
-    <Button size="sm" variant="ghost" onClick={() => exp.mutate()} disabled={exp.isPending}>
+    <Button
+      size="sm"
+      variant="outline"
+      className="btn sm"
+      onClick={() => exp.mutate()}
+      disabled={exp.isPending}
+    >
       <FileArchive /> Export all
     </Button>
   );

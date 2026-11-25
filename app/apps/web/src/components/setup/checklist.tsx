@@ -8,11 +8,12 @@ import {
   Loader2,
   LogIn,
   RefreshCw,
+  Terminal,
   TriangleAlert,
   Wrench,
   X,
 } from "lucide-react";
-import { Fragment, useState } from "react";
+import { type CSSProperties, Fragment, useState } from "react";
 import { toast } from "sonner";
 import { TerminalView } from "@/components/on-demand";
 import { Button } from "@/components/ui/button";
@@ -23,6 +24,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { PROVIDER_NAMES } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
 import { platform } from "@/lib/platform";
@@ -31,12 +33,12 @@ import { cn } from "@/lib/utils";
 import { ClaudeSupportRow } from "./claude-support";
 
 type RowState = SetupCheck["state"] | "checking";
+type MarkResult = "ok" | "no" | "warn" | "idle" | "skip";
 
-/** Placeholder rows while the first detection runs. */
 const PENDING: { id: string; label: string }[] = [
   { id: "claude", label: "Claude Code" },
   { id: "codex", label: "Codex" },
-  { id: "agy", label: "Antigravity (agy)" },
+  { id: "agy", label: PROVIDER_NAMES.agy ?? "agy" },
   { id: "gh", label: "GitHub CLI" },
   { id: "git", label: "git identity" },
   { id: "browser", label: "Browser for agents" },
@@ -53,30 +55,26 @@ const fixLabel: Record<NonNullable<SetupCheck["fix"]>["kind"], string> = {
   configure: "Set up",
 };
 
+function markResult(state: RowState): MarkResult {
+  if (state === "checking") return "idle";
+  if (state === "ok") return "ok";
+  if (state === "warning") return "warn";
+  return "no";
+}
+
 function StateIcon({ state }: { state: RowState }) {
-  const base =
-    "flex size-[26px] shrink-0 items-center justify-center rounded-full transition-all duration-300";
-  if (state === "checking")
-    return (
-      <span className={cn(base, "border border-border")}>
-        <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
-      </span>
-    );
-  if (state === "ok")
-    return (
-      <span className={cn(base, "bg-status-done/15 text-status-done")}>
-        <Check className="size-3.5" strokeWidth={3} />
-      </span>
-    );
-  if (state === "warning")
-    return (
-      <span className={cn(base, "bg-status-waiting/15 text-status-waiting")}>
-        <TriangleAlert className="size-3.5" />
-      </span>
-    );
+  const result = markResult(state);
   return (
-    <span className={cn(base, "bg-status-failed/12 text-status-failed")}>
-      <X className="size-3.5" strokeWidth={3} />
+    <span className="mk shrink-0 transition-all duration-300" data-r={result}>
+      {state === "checking" ? (
+        <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+      ) : state === "ok" ? (
+        <Check className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
+      ) : state === "warning" ? (
+        <TriangleAlert className="size-3.5" aria-hidden="true" />
+      ) : (
+        <X className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
+      )}
     </span>
   );
 }
@@ -159,6 +157,9 @@ export function SetupChecklist() {
 
   const primaryRows = rows.filter(isPrimaryRow);
   const optionalRows = rows.filter((row) => !isPrimaryRow(row));
+  const primaryFixableChecks = primaryRows
+    .map((row) => row.check)
+    .filter((check): check is SetupCheck => Boolean(check && check.state !== "ok" && check.fix));
 
   const renderRow = ({
     id,
@@ -170,32 +171,23 @@ export function SetupChecklist() {
     check?: SetupCheck;
   }) => {
     const state: RowState = !c || rechecking ? "checking" : c.state;
-    // A check that isn't ok shows its whole reason: that's what the user needs to read.
     const needsAttention = state !== "ok" && state !== "checking";
     return (
       <Fragment key={id}>
-        {/* On phones the fix actions wrap onto their own line, under the reason. */}
-        <div
-          className="flex flex-wrap items-center gap-x-3.5 gap-y-2 px-5 py-3.5 sm:flex-nowrap"
-          data-check={id}
-        >
+        <div className="wrow max-sm:flex max-sm:flex-wrap max-sm:gap-y-2" data-check={id}>
           <StateIcon state={state} />
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 text-[13.5px] font-medium">
-              {label}
+            <div className="t-ui flex items-center gap-2 font-medium text-foreground">
+              <span>{label}</span>
               {providerIds.has(id) ? (
-                <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-px text-3xs font-normal text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
-                  provider
-                </span>
+                <span className="t-3xs ink4 font-normal">provider</span>
               ) : null}
             </div>
             <div
               className={cn(
-                "text-2xs",
+                "t-2xs mt-0.5",
                 needsAttention ? "break-words" : "truncate",
-                state === "missing" || state === "error"
-                  ? "text-status-failed/90"
-                  : "text-muted-foreground",
+                state === "missing" || state === "error" ? "text-status-failed/90" : "ink3",
               )}
               title={c?.message}
             >
@@ -203,8 +195,8 @@ export function SetupChecklist() {
             </div>
             {c && needsAttention && <CheckDetails check={c} />}
           </div>
-          {c?.fix && needsAttention && (
-            <div className="flex min-w-0 basis-full items-center gap-1.5 pl-9 sm:basis-auto sm:pl-0">
+          {c?.fix && needsAttention ? (
+            <div className="flex min-w-0 basis-full items-center gap-2 pl-10 sm:basis-auto sm:pl-0">
               <Button
                 size="xs"
                 variant="ghost"
@@ -225,6 +217,8 @@ export function SetupChecklist() {
                 {fixLabel[c.fix.kind]}
               </Button>
             </div>
+          ) : (
+            <span />
           )}
         </div>
         {id === "claude" && c?.installed && <ClaudeSupportRow />}
@@ -234,39 +228,84 @@ export function SetupChecklist() {
 
   return (
     <>
-      <div
-        className="divide-y divide-border overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
-        data-testid="setup-checklist"
-      >
+      <div className="wlist" data-testid="setup-checklist">
         {primaryRows.map(renderRow)}
       </div>
       {optionalRows.length > 0 ? (
-        <details
-          className="group mt-3 overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
-          data-testid="setup-optional-providers"
-        >
-          <summary className="flex cursor-pointer list-none select-none items-center justify-between gap-2 px-5 py-3 text-xs font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
-            <span className="flex items-center gap-1.5">
-              <ChevronRight
-                className="size-3.5 shrink-0 transition-transform group-open:rotate-90"
-                aria-hidden="true"
-              />
-              <span>Optional providers (OpenCode, Cursor, Gemini CLI)</span>
+        <details className="wlist group mt-3" data-testid="setup-optional-providers">
+          <summary className="wrow cursor-pointer list-none select-none text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <ChevronRight
+              className="ic size-4 shrink-0 transition-transform group-open:rotate-90"
+              aria-hidden="true"
+            />
+            <span className="t-ui font-medium text-foreground">
+              Optional providers (OpenCode, Cursor, Gemini CLI)
             </span>
             <span
-              className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-2xs tabular-nums text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
+              className="chip t-3xs py-px px-2 tabular-nums"
               data-testid="setup-optional-providers-count"
             >
               {optionalRows.length}
             </span>
           </summary>
-          <div className="divide-y divide-border border-t border-border">
-            {optionalRows.map(renderRow)}
-          </div>
+          <div className="border-t border-[var(--line)]">{optionalRows.map(renderRow)}</div>
         </details>
       ) : null}
-      <div className="mt-3 flex items-start gap-3">
-        <p className="flex-1 text-2xs text-muted-foreground">
+      {data && !data.ready ? (
+        <div
+          className="card mt-4 p-4"
+          style={{
+            boxShadow:
+              "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--failed) 32%, transparent)",
+          }}
+          data-testid="setup-no-providers-notice"
+        >
+          <div className="flex items-start gap-2.5">
+            <TriangleAlert
+              className="mt-0.5 size-4 shrink-0 text-[var(--failed)]"
+              aria-hidden="true"
+            />
+            <p className="t-2xs ink2 leading-relaxed">
+              No agent provider is ready yet. AgentFlow can still open, but runs cannot start until
+              at least one provider is installed and signed in. Use <strong>Skip setup</strong> to
+              enter now and return to First-run setup anytime from Settings.
+            </p>
+          </div>
+        </div>
+      ) : data && primaryFixableChecks.length > 0 ? (
+        <div
+          className="banner mt-4 rounded-[var(--r-lg)]"
+          style={{
+            boxShadow:
+              "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--needs) 32%, transparent)",
+          }}
+          data-testid="setup-terminal-hint"
+        >
+          {primaryFixableChecks.slice(0, 2).map((check) => (
+            <div key={check.id} className="banner-row flex-wrap sm:flex-nowrap">
+              <span
+                className="chip shrink-0"
+                data-tone=""
+                style={{ "--tone": "var(--needs)" } as CSSProperties}
+              >
+                <Terminal className="size-3.5" aria-hidden="true" />
+                <span>Terminal</span>
+              </span>
+              <span className="txt">{check.label}</span>
+              <code className="cmd">$ {check.fix?.command}</code>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => void copyWithFeedback(check.fix?.command ?? "", "Command copied")}
+              >
+                <Copy /> Copy
+              </Button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      <div className="mt-4 flex items-start gap-4">
+        <p className="t-2xs ink3 max-w-[62ch] flex-1">
           AgentFlow reuses your existing logins and never stores provider or GitHub credentials. At
           least one agent provider is required; GitHub is recommended.
         </p>

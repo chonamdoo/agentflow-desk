@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiRequestError, useClient } from "@/lib/api";
+import { DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
 import {
   type CommentAnchor,
   captureRange,
@@ -39,6 +40,7 @@ import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
 import { type ReviewComment, sessionComments, useDiffReviewStore } from "@/stores/diff-review";
 import { useResolvedTheme } from "@/stores/theme";
+import { CollapsedFile, MoreFiles } from "./diff-collapsed";
 import { CompareLegend, CompareMenuItems, sessionName } from "./diff-compare";
 import { DiffLinePicker } from "./diff-line-picker";
 import {
@@ -149,6 +151,16 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   // Until it's loaded, none are on screen, so the review bar offers a way to every open one.
   const ready = !isLoading && !failed;
   const anchors = useReviewAnchors(sessionId, scopeKey, ready ? files : null);
+  const [page, setPage] = useState<{ key: string; shown: number }>({
+    key: "",
+    shown: DIFF_LIMITS.filesPerPage,
+  });
+  const listKey = `${sessionId}\0${scopeKey}`;
+  const shown = page.key === listKey ? page.shown : DIFF_LIMITS.filesPerPage;
+  const drawn = useMemo(
+    () => visibleFiles(files, shown, (f) => anchors.byPath.has(f.path)),
+    [files, shown, anchors],
+  );
   const body = useRef<HTMLDivElement>(null);
   const [reveal, setReveal] = useState<string | null>(null);
   const show = useCallback(
@@ -329,7 +341,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
           </EmptyState>
         ) : (
           <div className="space-y-3 p-2">
-            {files.map((f) => (
+            {drawn.map((f) => (
               <FilePatch
                 key={f.path}
                 sessionId={sessionId}
@@ -342,6 +354,13 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
                 onRestore={canRestore ? () => restore.mutate([f.path]) : undefined}
               />
             ))}
+            {drawn.length < files.length && (
+              <MoreFiles
+                drawn={drawn.length}
+                total={files.length}
+                onMore={() => setPage({ key: listKey, shown: shown + DIFF_LIMITS.filesPerPage })}
+              />
+            )}
           </div>
         )}
       </div>
@@ -372,9 +391,9 @@ function FilePatch({
   onRestore?: () => void;
 }) {
   const card = useCommentButtonLabels();
-  // Lines picked with the line numbers; otherwise the open comment's lines stay highlighted.
+  const [opened, setOpened] = useState(() => !isLargePatch(file));
+  const open = opened || annotations.length > 0;
   const [picked, setPicked] = useState<SelectedLineRange | null>(null);
-  // Its id is watched, not its text, so typing doesn't re-render the diff.
   const editingId = useDiffReviewStore(
     (s) =>
       sessionComments(s, sessionId).findLast(
@@ -386,13 +405,11 @@ function FilePatch({
     (selected: SelectedLineRange) => {
       const { range, quote } = captureRange(file.patch, selected);
       useDiffReviewStore.getState().start(sessionId, { path: file.path, scopeKey, range, quote });
-      // The view reports the selection again right after this call; let it go.
       queueMicrotask(() => setPicked(null));
     },
     [sessionId, scopeKey, file.path, file.patch],
   );
-  // In the file's header, laid out with its name and counts rather than over them.
-  const pickLines = commentable && !file.binary;
+  const pickLines = commentable && !file.binary && open;
   const actions =
     pickLines || onRestore ? (
       <div className="flex items-center gap-1">
@@ -434,6 +451,8 @@ function FilePatch({
           </span>
           {actions}
         </div>
+      ) : !open ? (
+        <CollapsedFile file={file} actions={actions} onOpen={() => setOpened(true)} />
       ) : (
         <PatchDiff
           patch={file.patch}

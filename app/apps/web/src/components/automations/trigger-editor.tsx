@@ -133,7 +133,7 @@ export function TriggerEditor({
   };
   return (
     <div className="space-y-4">
-      <fieldset className="grid gap-2 sm:grid-cols-3" aria-label="When it runs">
+      <fieldset className="grid gap-2.5 sm:grid-cols-3" aria-label="When it runs">
         {KINDS.filter((k) => allowCron || k.id !== "cron").map((k) => (
           <button
             key={k.id}
@@ -142,20 +142,18 @@ export function TriggerEditor({
             disabled={disabled}
             onClick={() => switchTo(k.id)}
             className={cn(
-              "flex items-start gap-2.5 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] px-3.5 py-3 text-left transition-colors hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--accent))] disabled:pointer-events-none disabled:opacity-60",
-              trigger.type === k.id &&
-                "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]",
+              "pick !flex items-start gap-2.5 !px-3.5 !py-3 transition-colors hover:bg-[var(--s2)] disabled:pointer-events-none disabled:opacity-55",
             )}
           >
             <k.icon
               className={cn(
-                "mt-0.5 size-4 shrink-0 text-muted-foreground",
-                trigger.type === k.id && "text-[var(--ember,var(--primary))]",
+                "ic mt-0.5 size-4 shrink-0",
+                trigger.type === k.id ? "text-[var(--ember)]" : "text-fg4",
               )}
             />
             <span className="min-w-0">
-              <span className="block text-[13px] font-medium">{k.label}</span>
-              <span className="block text-3xs text-muted-foreground">{k.help}</span>
+              <span className="block t-ui font-medium text-fg">{k.label}</span>
+              <span className="block t-3xs ink3">{k.help}</span>
             </span>
           </button>
         ))}

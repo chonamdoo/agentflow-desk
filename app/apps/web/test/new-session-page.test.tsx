@@ -193,6 +193,18 @@ describe("the New session draft", () => {
     expect(await screen.findByText("/release")).toBeTruthy();
     expect(list).toHaveBeenCalledWith(PROJECT, expect.any(String));
   });
+
+  it("displays all five pre-flight dimensions before sending", async () => {
+    await openDraft(createMockClient());
+    const preflight = await screen.findByTestId("new-session-preflight");
+    expect(preflight.querySelector('[data-preflight="location"]')?.textContent).toContain(
+      "New worktree",
+    );
+    expect(preflight.querySelector('[data-preflight="model"]')).not.toBeNull();
+    expect(preflight.querySelector('[data-preflight="permission"]')).not.toBeNull();
+    expect(preflight.querySelector('[data-preflight="plan"]')).not.toBeNull();
+    expect(preflight.querySelector('[data-preflight="checks"]')).not.toBeNull();
+  });
 });
 
 /**

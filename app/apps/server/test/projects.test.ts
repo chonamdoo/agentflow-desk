@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,6 +8,7 @@ import { type Database, openDatabase } from "../src/db/client";
 import { EventStore } from "../src/events/store";
 import { ServiceError } from "../src/services/errors";
 import { resolveTool, runTool } from "../src/services/exec";
+import { cloneDestination, repositoryKey } from "../src/services/projects/clone-destination";
 import {
   detectPackageManager,
   normalizeCloneUrl,
@@ -119,6 +120,137 @@ describe("ProjectService", () => {
     await expect(
       service.create({ source: { type: "clone", url: pathToFileURL(origin).href } }),
     ).rejects.toMatchObject({ code: "destination_exists" });
+  });
+});
+
+describe("cloning into a folder that already exists", () => {
+  const bareRemote = (name: string) => {
+    const work = join(dir, `${name}-work`);
+    mkdirSync(work);
+    git(work, "init", "-q", "-b", "main");
+    git(
+      work,
+      "-c",
+      "user.email=t@e.st",
+      "-c",
+      "user.name=T",
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      "init",
+    );
+    const bare = join(dir, `${name}.git`);
+    execFileSync("git", ["clone", "-q", "--bare", work, bare], { stdio: "pipe" });
+    return pathToFileURL(bare).href;
+  };
+  const dest = () => join(dir, "clones", "app");
+
+  it("normalizes comparable repository keys without matching misleading URLs", () => {
+    expect(repositoryKey("https://github.com/Octo/Demo.git")).toBe("github.com/octo/demo");
+    expect(repositoryKey("git@github.com:octo/demo")).toBe("github.com/octo/demo");
+    expect(repositoryKey("https://other.example?name@github.com/octo/demo.git")).not.toBe(
+      "github.com/octo/demo",
+    );
+    expect(repositoryKey("https://user:tok@gitlab.com/org/repo.git/")).toBe(
+      "https://gitlab.com/org/repo",
+    );
+  });
+
+  it("adds an existing clone of the same repository instead of cloning again", async () => {
+    const url = bareRemote("app");
+    execFileSync("git", ["clone", "-q", url, dest()], { stdio: "pipe" });
+    writeFileSync(join(dest(), "local-only.txt"), "kept");
+
+    const created = await service.create({ source: { type: "clone", url, path: dest() } });
+    expect(created.project.path).toBe(dest());
+    expect(existsSync(join(dest(), "local-only.txt"))).toBe(true);
+    await expect(
+      service.create({ source: { type: "clone", url, path: dest() } }),
+    ).rejects.toMatchObject({ code: "project_exists" });
+  });
+
+  it("counts ssh and https forms of a GitHub repository as the same", async () => {
+    mkdirSync(dest(), { recursive: true });
+    git(dest(), "init", "-q");
+    git(dest(), "remote", "add", "origin", "git@github.com:Octo/Demo.git");
+
+    const created = await service.create({
+      source: { type: "clone", url: "https://github.com/octo/demo", path: dest() },
+    });
+    expect(created.project).toMatchObject({ kind: "github", path: dest() });
+  });
+
+  it("refuses a folder holding another repository, and says which", async () => {
+    mkdirSync(dest(), { recursive: true });
+    git(dest(), "init", "-q");
+    git(dest(), "remote", "add", "origin", "https://github.com/other/repo.git");
+
+    await expect(
+      service.create({ source: { type: "clone", url: "octo/demo", path: dest() } }),
+    ).rejects.toMatchObject({
+      code: "destination_exists",
+      message: `${dest()} already exists and holds a clone of other/repo. Choose another folder, or add it as a local folder.`,
+    });
+  });
+
+  it("refuses a non-empty folder that is not a git checkout", async () => {
+    mkdirSync(dest(), { recursive: true });
+    writeFileSync(join(dest(), "notes.txt"), "mine");
+
+    await expect(
+      service.create({ source: { type: "clone", url: bareRemote("app"), path: dest() } }),
+    ).rejects.toMatchObject({
+      code: "destination_exists",
+      message: expect.stringContaining("already exists and is not empty. Choose another folder"),
+    });
+    expect(service.list()).toEqual([]);
+  });
+
+  it("refuses symlinks, non-directory .git, misleading remotes, and multiple origin URLs", async () => {
+    const target = join(dir, "symlink-target");
+    mkdirSync(target, { recursive: true });
+    git(target, "init", "-q");
+    git(target, "remote", "add", "origin", "https://github.com/octo/demo.git");
+    mkdirSync(join(dir, "clones"), { recursive: true });
+    symlinkSync(target, dest(), "dir");
+
+    await expect(
+      cloneDestination(runTool, dest(), "https://github.com/octo/demo.git"),
+    ).rejects.toMatchObject({ code: "destination_exists" });
+
+    const multi = join(dir, "clones", "multi");
+    mkdirSync(multi, { recursive: true });
+    git(multi, "init", "-q");
+    git(multi, "remote", "add", "origin", "https://github.com/octo/demo.git");
+    git(
+      multi,
+      "config",
+      "--local",
+      "--add",
+      "remote.origin.url",
+      "https://github.com/other/repo.git",
+    );
+    await expect(
+      cloneDestination(runTool, multi, "https://github.com/octo/demo.git"),
+    ).rejects.toMatchObject({ code: "destination_exists" });
+
+    const misleading = join(dir, "clones", "misleading");
+    mkdirSync(misleading, { recursive: true });
+    git(misleading, "init", "-q");
+    git(
+      misleading,
+      "remote",
+      "add",
+      "origin",
+      "https://other.example?name@github.com/octo/demo.git",
+    );
+    await expect(
+      cloneDestination(runTool, misleading, "https://github.com/octo/demo.git"),
+    ).rejects.toMatchObject({
+      code: "destination_exists",
+      message: expect.stringContaining("holds a clone of https://***@github.com/octo/demo.git"),
+    });
   });
 });
 

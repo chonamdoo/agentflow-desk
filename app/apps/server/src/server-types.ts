@@ -13,6 +13,7 @@ import type { SignedWebhookIngress } from "./channels/webhook-ingress";
 import type { Database } from "./db/client";
 import type { EventStore } from "./events/store";
 import type { ExecutionBackend } from "./execution/backend";
+import type { ExtensionHost } from "./extensions/host";
 import type { NetworkAccess } from "./network/access";
 import type { InterfaceMap } from "./network/addresses";
 import type { TailscaleServeAdapterOptions } from "./network/tailscale";
@@ -156,6 +157,8 @@ export interface StartServerOptions {
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   prObserver?: AfPrObserver;
   hostId?: string | (() => string | Promise<string>);
+  extensionsDir?: string;
+  classBEnabled?: boolean;
   testMode?: boolean;
   log?: (message: string) => void;
 }
@@ -182,6 +185,7 @@ export interface RunningServer {
   afGuard?: AfLegacyRouteGuard;
   botPlatform?: BotPlatformWiring;
   botRunDriver?: P45RunDriver;
+  extensionHost?: ExtensionHost;
   projector?: Projector;
   broadcastResync?: (
     reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",

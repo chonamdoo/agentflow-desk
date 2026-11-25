@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "ext-mcp-files",
+  "capability": "io.modelcontextprotocol/files",
+  "entry": "./index.mjs",
+  "shims": ["mcp_files_polyfill"],
+  "metadata": {
+    "polyfillVersion": 1,
+    "protocolVersions": ["2025-11-25", "2026-07-28"]
+  }
+}

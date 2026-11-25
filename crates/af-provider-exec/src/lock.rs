@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 #[cfg(unix)]
@@ -246,19 +247,21 @@ pub fn is_forbidden_secret_path_with_login_dirs(path: &Path, login_dirs: &[PathB
         }
     }
 
-    let mut prev_lower: Option<String> = None;
+    let mut prev_lower = String::new();
+    let mut lower = String::new();
     for component in path.components() {
         let Component::Normal(segment) = component else {
-            prev_lower = None;
+            prev_lower.clear();
             continue;
         };
-        let lower = segment.to_string_lossy().to_ascii_lowercase();
+        lower.clear();
+        for ch in segment.to_string_lossy().chars() {
+            lower.push(ch.to_ascii_lowercase());
+        }
         if FORBIDDEN_EXACT_SEGMENTS.contains(&lower.as_str()) {
             return true;
         }
-        if let Some(prev) = prev_lower.as_deref()
-            && is_forbidden_folder_file(prev, &lower)
-        {
+        if !prev_lower.is_empty() && is_forbidden_folder_file(&prev_lower, &lower) {
             return true;
         }
         if is_forbidden_env_segment(&lower) {
@@ -276,14 +279,16 @@ pub fn is_forbidden_secret_path_with_login_dirs(path: &Path, login_dirs: &[PathB
         {
             return true;
         }
-        prev_lower = Some(lower);
+        std::mem::swap(&mut prev_lower, &mut lower);
     }
     false
 }
 
+static ENV_LOGIN_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
 pub fn is_forbidden_secret_path(path: &Path) -> bool {
-    let login_dirs = collect_env_login_dirs();
-    is_forbidden_secret_path_with_login_dirs(path, &login_dirs)
+    let login_dirs = ENV_LOGIN_DIRS.get_or_init(collect_env_login_dirs);
+    is_forbidden_secret_path_with_login_dirs(path, login_dirs)
 }
 
 fn is_valid_sha256_hex(value: &str) -> bool {
@@ -348,7 +353,7 @@ pub fn open_verified_regular_file(
             2,
         )
     })?;
-    if is_forbidden_secret_path(&canonical) {
+    if canonical != path && is_forbidden_secret_path(&canonical) {
         return Err(ExecError::new(
             "forbidden_path",
             format!(
@@ -467,18 +472,20 @@ fn verify_executable_file(
     };
 
     verify_open_file_identity(&file, &canonical_path, &identity)?;
-    let declared_meta = fs::metadata(&declared_path).map_err(|err| {
-        ExecError::io(format!("failed to stat {}: {err}", declared_path.display()))
-    })?;
-    if FileIdentity::from_metadata(&declared_meta) != identity {
-        return Err(ExecError::new(
-            "file_changed",
-            format!(
-                "declared path {} changed during verification",
-                declared_path.display()
-            ),
-            2,
-        ));
+    if declared_path != canonical_path {
+        let declared_meta = fs::metadata(&declared_path).map_err(|err| {
+            ExecError::io(format!("failed to stat {}: {err}", declared_path.display()))
+        })?;
+        if FileIdentity::from_metadata(&declared_meta) != identity {
+            return Err(ExecError::new(
+                "file_changed",
+                format!(
+                    "declared path {} changed during verification",
+                    declared_path.display()
+                ),
+                2,
+            ));
+        }
     }
 
     Ok(VerifiedExecutable {
@@ -523,7 +530,7 @@ fn read_lock_file(state_root: &Path) -> ExecResult<String> {
             2,
         )
     })?;
-    if is_forbidden_secret_path(&canonical_root) {
+    if canonical_root != state_root && is_forbidden_secret_path(&canonical_root) {
         return Err(ExecError::new(
             "forbidden_path",
             format!(

@@ -1,8 +1,19 @@
+import type { RateLimitWindow } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useRouterState } from "@tanstack/react-router";
-import { AlertCircle, AlertTriangle, Lock, Search, Shield, Square } from "lucide-react";
-import { useState } from "react";
+import {
+  Activity,
+  AlertCircle,
+  AlertTriangle,
+  ArrowUpDown,
+  Lock,
+  Search,
+  Shield,
+  Square,
+} from "lucide-react";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
+import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
 import { type BotsStatusPayload, postToggleEstop } from "@/components/bots/bots-api";
 import { Hotkey } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
@@ -14,8 +25,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { isMockMode, serverOrigin } from "@/lib/api";
-import { statusTone } from "@/lib/format";
+import { usageKeys, useUsageApi } from "@/components/usage/api";
+import { PROVIDER_NAMES } from "@/components/usage/format";
+import { isMockMode, serverOrigin, useClient } from "@/lib/api";
+import { statusTone, until } from "@/lib/format";
 import { useSnapshot } from "@/lib/queries";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -23,6 +36,7 @@ import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
 
 const BOTS_STATUS_KEY = ["shell", "bots-status"] as const;
+const REMAINING_WARN_THRESHOLD = 20;
 
 async function fetchShellBotsStatus(): Promise<BotsStatusPayload | null> {
   try {
@@ -114,7 +128,7 @@ export function AmbientTopBar({
           {estopActive ? (
             <span
               data-testid="ambient-estop-latched"
-              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-2xs font-semibold text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_36%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)]"
+              className="inline-flex items-center gap-1.5 rounded-full bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] px-2.5 py-0.5 text-2xs font-semibold text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_36%,transparent)]"
             >
               <AlertTriangle className="size-3 shrink-0" />
               <span>E-Stop latched</span>
@@ -207,7 +221,7 @@ export function AmbientTopBar({
               "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-2xs font-semibold transition-colors",
               estopActive
                 ? "bg-[var(--failed,var(--status-failed))] text-white shadow-xs hover:opacity-90"
-                : "text-[var(--failed,var(--status-failed))] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_38%,transparent)] hover:bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_22%,transparent)]",
+                : "bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_38%,transparent)] hover:bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_22%,transparent)]",
             )}
           >
             <Square className="size-2.5 fill-current" />
@@ -292,6 +306,51 @@ export function AmbientTopBar({
   );
 }
 
+interface QuotaSummary {
+  provider: string;
+  label: string;
+  remainingPercent: number | null;
+  usedPercent: number | null;
+  status: RateLimitWindow["status"];
+  windowLabel: string;
+  resetsAt: string | null;
+}
+
+function summarizeProviderQuotas(windows: readonly RateLimitWindow[]): QuotaSummary[] {
+  const byProvider = new Map<string, RateLimitWindow>();
+  for (const w of windows) {
+    if (w.stale) continue;
+    const prev = byProvider.get(w.provider);
+    if (!prev) {
+      byProvider.set(w.provider, w);
+      continue;
+    }
+    const prevUsed = prev.usedPercent ?? (prev.status === "limited" ? 100 : -1);
+    const nextUsed = w.usedPercent ?? (w.status === "limited" ? 100 : -1);
+    if (nextUsed > prevUsed) {
+      byProvider.set(w.provider, w);
+    }
+  }
+  return Array.from(byProvider.values()).map((w) => {
+    const usedPercent =
+      w.usedPercent !== null
+        ? Math.max(0, Math.min(100, Math.round(w.usedPercent)))
+        : w.status === "limited"
+          ? 100
+          : null;
+    const remainingPercent = usedPercent !== null ? Math.max(0, 100 - usedPercent) : null;
+    return {
+      provider: w.provider,
+      label: PROVIDER_NAMES[w.provider] ?? w.provider,
+      remainingPercent,
+      usedPercent,
+      status: w.status,
+      windowLabel: w.label,
+      resetsAt: w.resetsAt,
+    };
+  });
+}
+
 function footerHint(pathname: string): string {
   if (pathname === "/") {
     return "Orchestrator is read-only · code changes happen in worker sessions";
@@ -305,18 +364,157 @@ function footerHint(pathname: string): string {
   return "Single-core ledger verified · UI never invents state";
 }
 
-export function AmbientStatusFooter() {
+export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boolean } = {}) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const socket = useConnectionStore((s) => s.socket);
+  const client = useClient();
+  const usageApi = useUsageApi();
+  const { data: snapshot } = useSnapshot();
+  const [showUsed, setShowUsed] = useState(false);
+
+  const shouldFetchQuota =
+    enableLiveQuota ?? (import.meta.env.MODE !== "test" || client.kind === "mock");
+
+  const rateLimits = useQuery({
+    queryKey: usageKeys.limits,
+    queryFn: () => usageApi.limits(),
+    enabled: shouldFetchQuota,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const quotas = useMemo(
+    () => summarizeProviderQuotas(rateLimits.data?.windows ?? []),
+    [rateLimits.data?.windows],
+  );
+
+  const openInboxCount = snapshot?.inbox.filter((i) => i.status === "open").length ?? 0;
+  const activeAgentSessions =
+    snapshot?.sessions.filter(
+      (s) => !s.archivedAt && s.role === "agent" && statusTone[s.status] === "running",
+    ).length ?? 0;
+  const activeAfRuns =
+    snapshot?.af?.runs?.filter((r) => r.card_state === "WORKING" || r.card_state === "QUEUED")
+      .length ?? 0;
+  const activeRuns = Math.max(activeAgentSessions, activeAfRuns);
+
+  const scopeGrades =
+    snapshot?.af?.projects
+      ?.map((p) => (p as { scope?: { grade?: string } }).scope?.grade)
+      .filter((g): g is string => Boolean(g)) ?? [];
+  const limitedGrade =
+    scopeGrades.find((g) => g === "C" || g === "D") ?? snapshot?.af?.scope?.grade ?? null;
+
+  const dotColor =
+    socket === "open" ? "var(--done)" : socket === "connecting" ? "var(--needs)" : "var(--failed)";
+  const connectionLabel =
+    socket === "open" ? "Ready" : socket === "connecting" ? "Connecting" : "Offline";
+
   return (
     <footer
       data-testid="ambient-footer"
-      className="hidden h-7 shrink-0 items-center justify-between gap-3 border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 font-mono text-3xs text-muted-foreground sm:flex"
+      className="statusbar hidden h-[30px] shrink-0 font-mono sm:flex"
     >
-      <span className="truncate">{footerHint(pathname)}</span>
-      <span className="shrink-0 opacity-75">
-        {socket === "open" ? "live" : socket === "connecting" ? "connecting" : "offline"}
+      <span className="sb" data-testid="statusbar-connection">
+        <span className="dot" style={{ background: dotColor }} />
+        <span>{connectionLabel}</span>
       </span>
+
+      {limitedGrade && (
+        <span
+          className="sb"
+          data-testid="statusbar-grade"
+          title="Containment grade for active scopes"
+        >
+          <Shield className="size-3 text-fg3" />
+          <span>Grade {limitedGrade}</span>
+        </span>
+      )}
+
+      {quotas.length > 0 && (
+        <>
+          <button
+            type="button"
+            data-testid="statusbar-quota-mode"
+            onClick={() => setShowUsed((prev) => !prev)}
+            title={
+              showUsed
+                ? "Showing used quota — click to switch to remaining %"
+                : "Showing remaining quota — click to switch to used %"
+            }
+            className="sb cursor-pointer border-0 bg-transparent p-0 text-fg4 transition-colors hover:text-fg2"
+          >
+            <span>{showUsed ? "Used" : "Remaining"}</span>
+            <ArrowUpDown className="size-2.5" />
+          </button>
+
+          {quotas.map((quota) => {
+            const isOut = quota.status === "limited" || quota.remainingPercent === 0;
+            const isWarn =
+              !isOut &&
+              (quota.status === "warning" ||
+                (quota.remainingPercent !== null &&
+                  quota.remainingPercent <= REMAINING_WARN_THRESHOLD));
+            const displayPct = showUsed ? quota.usedPercent : quota.remainingPercent;
+            const resetNote = quota.resetsAt ? ` · resets ${until(quota.resetsAt)}` : "";
+            const titleText =
+              quota.remainingPercent !== null
+                ? `${quota.label} (${quota.windowLabel}): ${quota.remainingPercent}% remaining${resetNote}`
+                : `${quota.label} (${quota.windowLabel}): ${quota.status}${resetNote}`;
+
+            return (
+              <Link
+                key={quota.provider}
+                to="/reports"
+                data-testid={`statusbar-quota-${quota.provider}`}
+                data-warn={isWarn ? "" : undefined}
+                data-out={isOut ? "" : undefined}
+                title={titleText}
+                className="q transition-opacity hover:opacity-90"
+              >
+                <span className="nm">{quota.label}</span>
+                {displayPct !== null ? (
+                  <>
+                    <span className="bar">
+                      <i style={{ inlineSize: `${displayPct}%` }} />
+                    </span>
+                    <span className="tabular-nums">{displayPct}%</span>
+                  </>
+                ) : (
+                  <span>{isOut ? "0%" : "—"}</span>
+                )}
+              </Link>
+            );
+          })}
+        </>
+      )}
+
+      <span className="hidden min-w-0 flex-1 truncate text-center text-fg4/80 xl:inline">
+        {footerHint(pathname)}
+      </span>
+      <span className="flex-1 xl:hidden" />
+
+      {openInboxCount > 0 && (
+        <Link
+          to="/inbox"
+          data-testid="statusbar-needs-you"
+          className="sb transition-opacity hover:opacity-90"
+          style={{ color: "var(--needs)" }}
+        >
+          <AlertCircle className="size-3 shrink-0" />
+          <span className="tabular-nums">Needs you {openInboxCount}</span>
+        </Link>
+      )}
+
+      <span
+        data-testid="statusbar-working-count"
+        className={cn("sb tabular-nums", activeRuns > 0 ? "text-fg2" : "text-fg4")}
+      >
+        <Activity className="size-3 shrink-0" />
+        <span>Working {activeRuns}</span>
+      </span>
+
+      <AfGlobalHoldButton variant="statusbar" activeRuns={activeRuns} limitedGrade={limitedGrade} />
     </footer>
   );
 }

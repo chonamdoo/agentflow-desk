@@ -77,12 +77,19 @@ export interface PlanDeps {
  * otherwise the app starts one. A stale or unreadable lock means start.
  */
 export async function planServer(home: string, deps: PlanDeps = defaultDeps): Promise<ServerPlan> {
+  const lock = liveLock(home, deps);
+  if (!lock) return { kind: "start" };
+  return (await deps.healthy(lock.port)) ? { kind: "attach", lock } : { kind: "start" };
+}
+
+export async function mayReconnect(home: string, deps: PlanDeps = defaultDeps): Promise<boolean> {
+  const lock = liveLock(home, deps);
+  return lock === null || (await deps.healthy(lock.port));
+}
+
+function liveLock(home: string, deps: PlanDeps): ServerLock | null {
   const parsed = ServerLock.safeParse(deps.readLock(homeFiles(home).serverLock));
-  if (!parsed.success) return { kind: "start" };
-  if (!deps.isAlive(parsed.data.pid)) return { kind: "start" };
-  return (await deps.healthy(parsed.data.port))
-    ? { kind: "attach", lock: parsed.data }
-    : { kind: "start" };
+  return parsed.success && deps.isAlive(parsed.data.pid) ? parsed.data : null;
 }
 
 /** The install token, or null when the home has none yet (the server creates it). */

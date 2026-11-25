@@ -52,18 +52,14 @@ export function NeedActions({
         {need.label}
       </span>
       {need.kind === "merge" && prUrl && (
-        <Button
-          size="xs"
-          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-          onClick={() => platform.openExternal(prUrl)}
-        >
+        <Button size="xs" variant="action" onClick={() => platform.openExternal(prUrl)}>
           <ExternalLink /> Open PR
         </Button>
       )}
       {(need.kind === "retry" || need.kind === "retry_or_dismiss") && (
         <Button
           size="xs"
-          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+          variant="action"
           onClick={() => retry.mutate()}
           disabled={busy}
           aria-label={`Retry ${name}`}
@@ -83,22 +79,14 @@ export function NeedActions({
         </Button>
       )}
       {need.kind === "answer" && card.sessionId && (
-        <Button
-          size="xs"
-          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-          asChild
-        >
+        <Button size="xs" variant="action" asChild>
           <Link to="/sessions/$sessionId" params={{ sessionId: card.sessionId }}>
             <MessageCircleQuestion /> Answer
           </Link>
         </Button>
       )}
       {need.kind === "approve_spec" && (
-        <Button
-          size="xs"
-          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-          asChild
-        >
+        <Button size="xs" variant="action" asChild>
           <Link
             to="/projects/$projectId/factory/$itemId"
             params={{ projectId, itemId: card.item.id }}

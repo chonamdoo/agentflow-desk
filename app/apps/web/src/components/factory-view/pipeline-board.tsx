@@ -1,7 +1,7 @@
 import type { FactoryStatus } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, UserRound } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { InfoHint } from "@/components/common/info-hint";
 import { FactoryGuideLink } from "@/components/factory/factory-guide";
 import { GUIDE_ANCHOR } from "@/lib/factory-guide";
@@ -23,10 +23,8 @@ import {
 } from "./stages";
 import { ViewCardButton } from "./view-card";
 
-/**
- * Announces card moves politely ("#142 moved to Reviewing.") as the status changes; nothing on
- * the first render, so opening the view doesn't read every card out.
- */
+const NEEDS_TONE = { "--tone": "var(--needs)" } as CSSProperties;
+
 function useMoveAnnouncement(pipeline: ViewPipeline): string {
   const before = useRef<Map<string, ViewPlace> | null>(null);
   const [message, setMessage] = useState("");
@@ -54,14 +52,13 @@ function Cards({
   cards: ViewCard[];
   now: number;
   onOpen: (card: ViewCard) => void;
-  /** "Nothing here", with a link to the guide's section about this stage. */
   empty?: { text: string; guide: string };
 }) {
   if (cards.length === 0)
     return empty ? (
-      <p className="px-1 py-2 text-2xs text-muted-foreground/70">
+      <p className="px-1 py-2 text-2xs text-fg4">
         {empty.text} ·{" "}
-        <FactoryGuideLink section={empty.guide} className="text-muted-foreground">
+        <FactoryGuideLink section={empty.guide} className="text-fg3">
           how it works
         </FactoryGuideLink>
       </p>
@@ -77,7 +74,6 @@ function Cards({
   );
 }
 
-/** One stage: a labelled region, a column on wide screens and a collapsible section below. */
 function Stage({
   label,
   hint,
@@ -99,11 +95,11 @@ function Stage({
     <span className="flex min-w-0 items-center gap-1.5">
       <span
         id={headingId}
-        className="text-3xs leading-tight font-semibold uppercase tracking-[0.06em] text-[var(--fg3,var(--muted-foreground))]"
+        className="text-3xs leading-tight font-semibold uppercase tracking-[0.09em] text-fg3"
       >
         {label}
       </span>
-      <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-1.5 font-mono text-[10px] leading-4 text-[var(--fg3,var(--muted-foreground))] tabular-nums">
+      <span className="rounded-full bg-[var(--s2)] px-1.5 font-mono text-[10px] leading-4 text-fg3 tabular-nums shadow-[inset_0_0_0_1px_var(--line)]">
         {count}
       </span>
     </span>
@@ -112,22 +108,22 @@ function Stage({
     return (
       <section
         aria-labelledby={headingId}
-        className="relative flex min-h-0 min-w-0 flex-col rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--surface))]/80 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+        className="lane relative flex min-h-0 min-w-0 flex-col p-0"
         data-testid="factory-view-stage"
         data-stage={label}
       >
         {!last && (
           <ChevronRight
-            className="absolute top-2.5 -right-[11px] z-10 size-3.5 rounded-full bg-[var(--bg,var(--background))] text-[var(--fg4,var(--muted-foreground))]"
+            className="absolute top-2.5 -right-[11px] z-10 size-3.5 rounded-full bg-[var(--bg)] text-fg4"
             aria-hidden
           />
         )}
-        <header className="flex min-h-10 shrink-0 items-center gap-1 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/40 px-2.5 py-1.5">
+        <h4 className="mb-0 flex min-h-10 shrink-0 items-center gap-1 border-b border-[var(--line)] bg-[var(--sunk)]/40 px-2.5 py-1.5">
           {heading}
           <InfoHint label={label} className="ml-auto shrink-0">
             {hint}
           </InfoHint>
-        </header>
+        </h4>
         <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-2 scroll-thin">
           {children}
         </div>
@@ -136,7 +132,7 @@ function Stage({
   return (
     <section
       aria-labelledby={headingId}
-      className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--surface))]/80 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      className="lane p-0"
       data-testid="factory-view-stage"
       data-stage={label}
     >
@@ -147,10 +143,7 @@ function Stage({
         onClick={() => setOpen((o) => !o)}
       >
         <ChevronDown
-          className={cn(
-            "size-3.5 text-muted-foreground transition-transform",
-            !open && "-rotate-90",
-          )}
+          className={cn("size-3.5 text-fg3 transition-transform", !open && "-rotate-90")}
           aria-hidden
         />
         {heading}
@@ -160,10 +153,6 @@ function Stage({
   );
 }
 
-/**
- * The lane of work waiting on a person (`factoryNeed`): PRs to merge, stopped work to retry or
- * dismiss, agents' questions. Each card says what it needs and offers the action.
- */
 function NeedsYou({
   cards,
   now,
@@ -180,9 +169,9 @@ function NeedsYou({
   const headingId = useId();
   if (cards.length === 0)
     return (
-      <p className="flex items-center gap-1.5 px-1 text-2xs text-muted-foreground">
+      <p className="flex items-center gap-1.5 px-1 text-2xs text-fg3">
         <UserRound className="size-3" aria-hidden /> Nothing waits on you.
-        <FactoryGuideLink section={GUIDE_ANCHOR.needsYou} className="text-muted-foreground">
+        <FactoryGuideLink section={GUIDE_ANCHOR.needsYou} className="text-fg3">
           What lands here?
         </FactoryGuideLink>
       </p>
@@ -191,21 +180,18 @@ function NeedsYou({
     <section
       aria-labelledby={headingId}
       className={cn(
-        "flex flex-col rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_7%,var(--s1,var(--card)))] p-2.5 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]",
+        "card flex flex-col border-[color-mix(in_oklch,var(--needs)_38%,transparent)] bg-[color-mix(in_oklch,var(--needs)_6%,var(--s1))] p-3",
         wide && "max-h-[min(34vh,20rem)] shrink-0",
       )}
       data-testid="factory-view-needs-you"
     >
-      <h2
-        id={headingId}
-        className="mb-2 flex items-center gap-1.5 px-1 text-[12px] font-semibold text-[var(--needs,var(--status-waiting))]"
-      >
-        <UserRound className="size-3.5 shrink-0" aria-hidden />
-        <span className="whitespace-nowrap">{NEEDS_YOU_LABEL}</span>
-        <span className="rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_14%,transparent)] px-1.5 font-mono text-[10px] leading-4 tabular-nums">
-          {cards.length}
+      <h2 id={headingId} className="mb-2.5 flex flex-wrap items-center gap-2 px-0.5 text-[12px]">
+        <span className="badge" style={NEEDS_TONE}>
+          <UserRound className="size-3 shrink-0" aria-hidden />
+          <span className="whitespace-nowrap">{NEEDS_YOU_LABEL}</span>
+          <span className="font-mono tabular-nums">{cards.length}</span>
         </span>
-        <span className="hidden truncate font-normal text-muted-foreground sm:inline">
+        <span className="hidden truncate text-2xs font-normal text-fg3 sm:inline">
           Work only a person can move on: merge, retry or dismiss, answer, or approve a spec
         </span>
         <FactoryGuideLink
@@ -217,7 +203,7 @@ function NeedsYou({
       </h2>
       <ul
         className={cn(
-          "grid gap-1.5",
+          "grid gap-2",
           wide ? "min-h-0 grid-cols-4 overflow-y-auto scroll-thin" : "grid-cols-1 sm:grid-cols-2",
         )}
         data-testid="factory-view-needs-you-list"
@@ -250,7 +236,7 @@ function ScopeBanner({
         role="status"
         data-testid="factory-view-scope-banner"
         data-scope="refreshing"
-        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface/60 px-3 py-2 text-xs text-muted-foreground"
+        className="card flat flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs text-fg3"
       >
         <span>Refreshing factory pipeline...</span>
       </div>
@@ -262,11 +248,11 @@ function ScopeBanner({
         role="status"
         data-testid="factory-view-scope-banner"
         data-scope="project-active"
-        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/[0.04] px-3 py-2 text-xs"
+        className="card flat flex flex-wrap items-center justify-between gap-2 border-[color-mix(in_oklch,var(--running)_34%,transparent)] bg-[color-mix(in_oklch,var(--running)_6%,var(--s1))] px-3.5 py-2 text-xs"
       >
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="font-medium text-foreground">No factory-owned work in progress</span>
-          <span className="text-muted-foreground">
+          <span className="font-medium text-fg">No factory-owned work in progress</span>
+          <span className="text-fg3">
             · {activeProjectSessionsCount} active project session
             {activeProjectSessionsCount === 1 ? "" : "s"} outside the factory
           </span>
@@ -274,7 +260,7 @@ function ScopeBanner({
         <Link
           to="/projects/$projectId"
           params={{ projectId }}
-          className="shrink-0 font-medium text-primary hover:underline"
+          className="shrink-0 font-medium text-fg underline decoration-[var(--line-2)] underline-offset-2 hover:decoration-current"
         >
           View project activity
         </Link>
@@ -286,7 +272,7 @@ function ScopeBanner({
       role="status"
       data-testid="factory-view-scope-banner"
       data-scope="idle"
-      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface/60 px-3 py-2 text-xs text-muted-foreground"
+      className="card flat flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs text-fg3"
     >
       <span>No active project work</span>
     </div>
@@ -299,11 +285,13 @@ function SupersededStrip({ items }: { items: ViewSupersededItem[] }) {
     <section
       aria-label="Stopped and superseded items"
       data-testid="factory-view-superseded"
-      className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border/80 bg-surface/40 px-3 py-1.5 text-2xs text-muted-foreground"
+      className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--refusal)_28%,transparent)] bg-[var(--s1)] px-3 py-1.5 text-2xs text-fg3"
     >
-      <span className="font-medium">Stopped / superseded ({items.length})</span>
+      <span className="font-medium text-[var(--refusal)]">
+        Stopped / superseded ({items.length})
+      </span>
       {items.map((entry) => (
-        <span key={entry.item.id} className="truncate">
+        <span key={entry.item.id} className="truncate font-mono text-3xs">
           {cardNumber(entry.item)} · {entry.label}
         </span>
       ))}
@@ -311,7 +299,6 @@ function SupersededStrip({ items }: { items: ViewSupersededItem[] }) {
   );
 }
 
-/** The Factory view's pipeline: Intake → Identify type → Building → Reviewing → Merge queue → Merged. */
 export function PipelineBoard({
   f,
   pipeline,
@@ -361,8 +348,6 @@ export function PipelineBoard({
       />
       <SupersededStrip items={pipeline.superseded} />
       <div
-        // Six columns that never squeeze a card below a readable width: past that the pipeline
-        // scrolls sideways instead.
         className={cn(
           wide
             ? "grid min-h-[20rem] flex-1 grid-cols-[repeat(6,minmax(9rem,1fr))] gap-2 overflow-x-auto scroll-thin"
@@ -397,7 +382,7 @@ export function PipelineBoard({
                 />
                 {stage.id === "intake" && ignored > 0 && (
                   <p
-                    className="px-1 text-[10px] text-status-waiting"
+                    className="px-1 text-[10px] text-[var(--refusal)]"
                     title="Issues from authors who aren't trusted. Let them in from the factory panel."
                   >
                     {ignored} ignored (untrusted authors)

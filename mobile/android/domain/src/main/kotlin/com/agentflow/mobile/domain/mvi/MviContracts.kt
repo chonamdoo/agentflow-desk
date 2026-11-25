@@ -1,0 +1,381 @@
+package com.agentflow.mobile.domain.mvi
+
+import com.agentflow.mobile.core.agui.AgUiStreamState
+import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.HostProbeResult
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.PairingParseResult
+import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.PairingUriParser
+import com.agentflow.mobile.core.model.VpnTransportState
+
+data class Reduction<S, E>(
+    val state: S,
+    val effects: List<E> = emptyList(),
+)
+
+interface MviReducer<S, I, E> {
+    fun reduce(state: S, intent: I): Reduction<S, E>
+}
+
+data class HomeUiState(
+    val isLoading: Boolean = false,
+    val snapshot: DeskSnapshot? = null,
+    val activeHost: HostProfile? = null,
+    val vpnState: VpnTransportState = VpnTransportState(),
+    val errorMessage: String? = null,
+)
+
+sealed interface HomeUiIntent {
+    data object Refresh : HomeUiIntent
+    data class SnapshotLoaded(val snapshot: DeskSnapshot) : HomeUiIntent
+    data class LoadFailed(val message: String) : HomeUiIntent
+    data class HostChanged(val host: HostProfile?, val vpn: VpnTransportState) : HomeUiIntent
+    data class OpenBotLive(val botId: String) : HomeUiIntent
+    data class OpenSessionDiff(val sessionId: String) : HomeUiIntent
+    data object OpenGlobalHalt : HomeUiIntent
+}
+
+sealed interface HomeUiEffect {
+    data class NavigateToBotLive(val botId: String) : HomeUiEffect
+    data class NavigateToSessionDiff(val sessionId: String) : HomeUiEffect
+    data object ShowGlobalHaltSheet : HomeUiEffect
+}
+
+object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
+    override fun reduce(state: HomeUiState, intent: HomeUiIntent): Reduction<HomeUiState, HomeUiEffect> =
+        when (intent) {
+            HomeUiIntent.Refresh -> Reduction(state.copy(isLoading = true, errorMessage = null))
+            is HomeUiIntent.SnapshotLoaded -> Reduction(
+                state.copy(isLoading = false, snapshot = intent.snapshot, errorMessage = null),
+            )
+            is HomeUiIntent.LoadFailed -> Reduction(
+                state.copy(isLoading = false, errorMessage = intent.message),
+            )
+            is HomeUiIntent.HostChanged -> Reduction(
+                state.copy(activeHost = intent.host, vpnState = intent.vpn),
+            )
+            is HomeUiIntent.OpenBotLive -> Reduction(state, listOf(HomeUiEffect.NavigateToBotLive(intent.botId)))
+            is HomeUiIntent.OpenSessionDiff -> Reduction(state, listOf(HomeUiEffect.NavigateToSessionDiff(intent.sessionId)))
+            HomeUiIntent.OpenGlobalHalt -> Reduction(state, listOf(HomeUiEffect.ShowGlobalHaltSheet))
+        }
+}
+
+data class InboxUiState(
+    val isLoading: Boolean = false,
+    val approvals: List<BotApprovalItem> = emptyList(),
+    val pendingApprovalIds: Set<String> = emptySet(),
+    val awaitingSnapshotIds: Set<String> = emptySet(),
+    val lastOutcome: ApprovalOutcome? = null,
+    val rejectDraftById: Map<String, String> = emptyMap(),
+    val errorMessage: String? = null,
+)
+
+sealed interface InboxUiIntent {
+    data object Refresh : InboxUiIntent
+    data class Loaded(val items: List<BotApprovalItem>) : InboxUiIntent
+    data class LoadFailed(val message: String) : InboxUiIntent
+    data class UpdateRejectDraft(val approvalId: String, val reason: String) : InboxUiIntent
+    data class RequestDecision(val item: BotApprovalItem, val scope: ApprovalScopeChoice) : InboxUiIntent
+    data class DecisionSubmitted(val approvalId: String) : InboxUiIntent
+    data class DecisionCompleted(val outcome: ApprovalOutcome) : InboxUiIntent
+}
+
+sealed interface InboxUiEffect {
+    data class RequireBiometric(val item: BotApprovalItem, val scope: ApprovalScopeChoice) : InboxUiEffect
+    data class ExecuteDecision(
+        val item: BotApprovalItem,
+        val scope: ApprovalScopeChoice,
+        val rejectionReason: String?,
+        val biometricVerified: Boolean,
+    ) : InboxUiEffect
+    data class ShowMessage(val message: String, val isRefusal: Boolean) : InboxUiEffect
+}
+
+object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
+    override fun reduce(state: InboxUiState, intent: InboxUiIntent): Reduction<InboxUiState, InboxUiEffect> =
+        when (intent) {
+            InboxUiIntent.Refresh -> Reduction(state.copy(isLoading = true, errorMessage = null))
+            is InboxUiIntent.Loaded -> Reduction(
+                state.copy(
+                    isLoading = false,
+                    approvals = intent.items,
+                    awaitingSnapshotIds = state.awaitingSnapshotIds.intersect(intent.items.map { it.approvalId }.toSet()),
+                    errorMessage = null,
+                ),
+            )
+            is InboxUiIntent.LoadFailed -> Reduction(state.copy(isLoading = false, errorMessage = intent.message))
+            is InboxUiIntent.UpdateRejectDraft -> Reduction(
+                state.copy(rejectDraftById = state.rejectDraftById + (intent.approvalId to intent.reason)),
+            )
+            is InboxUiIntent.RequestDecision -> {
+                val actionClass = intent.item.descriptor.actionClass
+                if (intent.scope == ApprovalScopeChoice.ALWAYS && !actionClass.allowsAlwaysPromotion) {
+                    Reduction(
+                        state,
+                        listOf(InboxUiEffect.ShowMessage("이 작업 종류는 항상 허용 승격이 금지되어 있습니다", isRefusal = true)),
+                    )
+                } else {
+                    Reduction(state, listOf(InboxUiEffect.RequireBiometric(intent.item, intent.scope)))
+                }
+            }
+            is InboxUiIntent.DecisionSubmitted -> Reduction(
+                state.copy(pendingApprovalIds = state.pendingApprovalIds + intent.approvalId),
+            )
+            is InboxUiIntent.DecisionCompleted -> {
+                val nextAwaiting = if (intent.outcome.accepted) {
+                    state.awaitingSnapshotIds + intent.outcome.approvalId
+                } else {
+                    state.awaitingSnapshotIds
+                }
+                Reduction(
+                    state.copy(
+                        pendingApprovalIds = state.pendingApprovalIds - intent.outcome.approvalId,
+                        awaitingSnapshotIds = nextAwaiting,
+                        lastOutcome = intent.outcome,
+                    ),
+                    listOf(
+                        InboxUiEffect.ShowMessage(
+                            message = intent.outcome.detail,
+                            isRefusal = intent.outcome.exitCode.isRefusal,
+                        ),
+                    ),
+                )
+            }
+        }
+}
+
+data class BotLiveUiState(
+    val bot: BotSummary? = null,
+    val streamState: AgUiStreamState = AgUiStreamState(),
+    val genUiBlocks: List<GenUiGateResult> = emptyList(),
+    val isLiveAttached: Boolean = false,
+)
+
+sealed interface BotLiveUiIntent {
+    data class BotLoaded(val bot: BotSummary) : BotLiveUiIntent
+    data class StreamUpdated(val stream: AgUiStreamState) : BotLiveUiIntent
+    data class GenUiEvaluated(val results: List<GenUiGateResult>) : BotLiveUiIntent
+}
+
+sealed interface BotLiveUiEffect {
+    data class OpenApprovalInbox(val approvalId: String) : BotLiveUiEffect
+}
+
+object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEffect> {
+    override fun reduce(state: BotLiveUiState, intent: BotLiveUiIntent): Reduction<BotLiveUiState, BotLiveUiEffect> =
+        when (intent) {
+            is BotLiveUiIntent.BotLoaded -> Reduction(state.copy(bot = intent.bot))
+            is BotLiveUiIntent.StreamUpdated -> Reduction(
+                state.copy(streamState = intent.stream, isLiveAttached = true),
+            )
+            is BotLiveUiIntent.GenUiEvaluated -> Reduction(state.copy(genUiBlocks = intent.results))
+        }
+}
+
+data class PendingPairingConfirmation(
+    val rawPayload: String,
+    val payload: PairingPayload,
+    val existingProfile: HostProfile? = null,
+    val activeProfile: HostProfile? = null,
+) {
+    val willOverwriteExistingProfile: Boolean
+        get() = existingProfile != null
+
+    val willSwitchActiveHost: Boolean
+        get() = activeProfile != null && activeProfile.baseUrl != payload.primaryBaseUrl
+}
+
+data class ConnectionUiState(
+    val profiles: List<HostProfile> = emptyList(),
+    val activeProfile: HostProfile? = null,
+    val vpnState: VpnTransportState = VpnTransportState(),
+    val manualHostInput: String = "",
+    val manualNameInput: String = "",
+    val manualTokenInput: String = "",
+    val pairingInput: String = "",
+    val pendingPairingConfirmation: PendingPairingConfirmation? = null,
+    val lastProbe: HostProbeResult? = null,
+    val isBusy: Boolean = false,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+)
+
+sealed interface ConnectionUiIntent {
+    data class ProfilesUpdated(
+        val profiles: List<HostProfile>,
+        val active: HostProfile?,
+        val vpn: VpnTransportState,
+    ) : ConnectionUiIntent
+    data class UpdateManualHost(val value: String) : ConnectionUiIntent
+    data class UpdateManualName(val value: String) : ConnectionUiIntent
+    data class UpdateManualToken(val value: String) : ConnectionUiIntent
+    data class UpdatePairingInput(val value: String) : ConnectionUiIntent
+    data class IncomingPairingDeepLink(val rawPayload: String) : ConnectionUiIntent
+    data object ConfirmPendingPairing : ConnectionUiIntent
+    data object DismissPendingPairing : ConnectionUiIntent
+    data object BeginWork : ConnectionUiIntent
+    data class ProbeCompleted(val result: HostProbeResult) : ConnectionUiIntent
+    data class OperationSucceeded(val message: String) : ConnectionUiIntent
+    data class OperationFailed(val message: String) : ConnectionUiIntent
+}
+
+sealed interface ConnectionUiEffect {
+    data class Notify(val message: String) : ConnectionUiEffect
+    data class ExecutePairing(val payload: PairingPayload) : ConnectionUiEffect
+}
+
+object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, ConnectionUiEffect> {
+    override fun reduce(
+        state: ConnectionUiState,
+        intent: ConnectionUiIntent,
+    ): Reduction<ConnectionUiState, ConnectionUiEffect> =
+        when (intent) {
+            is ConnectionUiIntent.ProfilesUpdated -> Reduction(
+                state.copy(
+                    profiles = intent.profiles,
+                    activeProfile = intent.active,
+                    vpnState = intent.vpn,
+                ),
+            )
+            is ConnectionUiIntent.UpdateManualHost -> Reduction(state.copy(manualHostInput = intent.value, errorMessage = null))
+            is ConnectionUiIntent.UpdateManualName -> Reduction(state.copy(manualNameInput = intent.value))
+            is ConnectionUiIntent.UpdateManualToken -> Reduction(state.copy(manualTokenInput = intent.value))
+            is ConnectionUiIntent.UpdatePairingInput -> Reduction(state.copy(pairingInput = intent.value, errorMessage = null))
+            is ConnectionUiIntent.IncomingPairingDeepLink -> {
+                when (val parsed = PairingUriParser.parse(intent.rawPayload)) {
+                    is PairingParseResult.Failure -> Reduction(
+                        state.copy(
+                            pendingPairingConfirmation = null,
+                            errorMessage = parsed.reason,
+                            statusMessage = null,
+                        ),
+                        listOf(ConnectionUiEffect.Notify(parsed.reason)),
+                    )
+                    is PairingParseResult.Success -> {
+                        val payload = parsed.payload
+                        val hostName = payload.primaryBaseUrl.substringAfter("://").substringBefore("/")
+                        val derivedId = "pair-${hostName.replace(":", "-").replace(".", "-")}"
+                        val existing = state.profiles.firstOrNull { profile ->
+                            profile.id == derivedId ||
+                                profile.baseUrl == payload.primaryBaseUrl ||
+                                (!payload.environmentId.isNullOrBlank() && profile.environmentId == payload.environmentId)
+                        }
+                        Reduction(
+                            state.copy(
+                                pairingInput = intent.rawPayload,
+                                pendingPairingConfirmation = PendingPairingConfirmation(
+                                    rawPayload = intent.rawPayload,
+                                    payload = payload,
+                                    existingProfile = existing,
+                                    activeProfile = state.activeProfile,
+                                ),
+                                errorMessage = null,
+                                statusMessage = null,
+                            ),
+                        )
+                    }
+                }
+            }
+            ConnectionUiIntent.ConfirmPendingPairing -> {
+                val pending = state.pendingPairingConfirmation
+                if (pending == null) {
+                    Reduction(state)
+                } else {
+                    Reduction(
+                        state.copy(
+                            pendingPairingConfirmation = null,
+                            isBusy = true,
+                            errorMessage = null,
+                            statusMessage = null,
+                        ),
+                        listOf(ConnectionUiEffect.ExecutePairing(pending.payload)),
+                    )
+                }
+            }
+            ConnectionUiIntent.DismissPendingPairing -> Reduction(
+                state.copy(pendingPairingConfirmation = null),
+            )
+            ConnectionUiIntent.BeginWork -> Reduction(state.copy(isBusy = true, errorMessage = null, statusMessage = null))
+            is ConnectionUiIntent.ProbeCompleted -> Reduction(
+                state.copy(
+                    isBusy = false,
+                    lastProbe = intent.result,
+                    statusMessage = if (intent.result.reachable) "호스트 응답 확인 (${intent.result.latencyMs}ms)" else null,
+                    errorMessage = if (intent.result.reachable) null else intent.result.errorMessage,
+                ),
+            )
+            is ConnectionUiIntent.OperationSucceeded -> Reduction(
+                state.copy(
+                    isBusy = false,
+                    pendingPairingConfirmation = null,
+                    statusMessage = intent.message,
+                    errorMessage = null,
+                    pairingInput = "",
+                ),
+                listOf(ConnectionUiEffect.Notify(intent.message)),
+            )
+            is ConnectionUiIntent.OperationFailed -> Reduction(
+                state.copy(
+                    isBusy = false,
+                    pendingPairingConfirmation = null,
+                    errorMessage = intent.message,
+                ),
+                listOf(ConnectionUiEffect.Notify(intent.message)),
+            )
+        }
+}
+
+data class GlobalHaltUiState(
+    val estop: EstopState = EstopState(active = false),
+    val releaseStepOneConfirmed: Boolean = false,
+    val isSubmitting: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+sealed interface GlobalHaltUiIntent {
+    data class SyncState(val estop: EstopState) : GlobalHaltUiIntent
+    data object ConfirmReleaseStepOne : GlobalHaltUiIntent
+    data object ResetReleaseFlow : GlobalHaltUiIntent
+    data object SubmitStarted : GlobalHaltUiIntent
+    data class SubmitFailed(val message: String) : GlobalHaltUiIntent
+}
+
+sealed interface GlobalHaltUiEffect {
+    data object RequestBiometricRelease : GlobalHaltUiEffect
+}
+
+object GlobalHaltReducer : MviReducer<GlobalHaltUiState, GlobalHaltUiIntent, GlobalHaltUiEffect> {
+    override fun reduce(
+        state: GlobalHaltUiState,
+        intent: GlobalHaltUiIntent,
+    ): Reduction<GlobalHaltUiState, GlobalHaltUiEffect> =
+        when (intent) {
+            is GlobalHaltUiIntent.SyncState -> Reduction(
+                state.copy(
+                    estop = intent.estop,
+                    releaseStepOneConfirmed = false,
+                    isSubmitting = false,
+                    errorMessage = null,
+                ),
+            )
+            GlobalHaltUiIntent.ConfirmReleaseStepOne -> Reduction(
+                state.copy(releaseStepOneConfirmed = true, errorMessage = null),
+            )
+            GlobalHaltUiIntent.ResetReleaseFlow -> Reduction(
+                state.copy(releaseStepOneConfirmed = false, errorMessage = null),
+            )
+            GlobalHaltUiIntent.SubmitStarted -> Reduction(
+                state.copy(isSubmitting = true, errorMessage = null),
+            )
+            is GlobalHaltUiIntent.SubmitFailed -> Reduction(
+                state.copy(isSubmitting = false, errorMessage = intent.message),
+            )
+        }
+}

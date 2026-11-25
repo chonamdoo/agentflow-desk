@@ -69,49 +69,52 @@ export function ArchivedSessionsList({ projectId }: { projectId: string }) {
   );
 }
 
-/** A project's agent sessions; archived ones get an Unarchive action. */
 export function SessionsList({ sessions }: { sessions: Session[] }) {
   return (
-    <div className="overflow-hidden rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
+    <div className="lst">
       {sessions.map((s) => (
         <div
           key={s.id}
           data-session-id={s.id}
-          className="relative grid grid-cols-[16px_minmax(0,1fr)_96px_110px_auto] items-center gap-3 border-b border-[var(--line,var(--border))] px-3.5 py-2.5 text-[13px] transition-colors last:border-0 hover:bg-[var(--s2,var(--accent))]/70"
+          className="lrow relative text-[13px] transition-colors hover:bg-[var(--s2)]/70"
         >
-          <StatusDot status={s.status} />
+          <span className="g flex items-center justify-center">
+            <StatusDot status={s.status} />
+          </span>
           <span className="min-w-0">
             <span className="flex items-center gap-2">
-              {/* The link covers the whole row; buttons above it stay clickable. */}
               <Link
                 to="/sessions/$sessionId"
                 params={{ sessionId: s.id }}
-                className="truncate font-medium outline-none after:absolute after:inset-0 focus-visible:after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring"
+                className="truncate font-medium text-[var(--fg)] outline-none after:absolute after:inset-0 focus-visible:after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring"
               >
                 {s.title ?? s.purpose}
               </Link>
               {s.issue && <IssueBadge issue={s.issue} />}
               {s.pr && <PrBadge pr={s.pr} />}
             </span>
-            <span className="block truncate font-mono text-3xs text-muted-foreground">
+            <span className="mt-0.5 block truncate font-mono text-3xs text-[var(--fg4)]">
               {s.workKey}
               {s.branch && ` · ${s.branch}`}
             </span>
           </span>
-          <span className="text-2xs text-muted-foreground">{statusLabel[s.status]}</span>
-          <span className="flex items-center gap-1.5 text-2xs text-muted-foreground">
-            <ProviderMark provider={s.provider} /> {startedBy[s.startedBy.kind]}
-          </span>
-          {s.archivedAt && s.role !== "agent" ? (
-            // An earlier PM conversation stays archived: a newer one holds the role (§8.1).
-            <span className="text-right text-2xs text-muted-foreground">Read-only</span>
-          ) : s.archivedAt ? (
-            <UnarchiveButton session={s} />
-          ) : (
-            <span className="w-11 text-right text-2xs text-muted-foreground tabular-nums">
-              {ageShort(s.updatedAt)}
+          <span className="flex shrink-0 items-center gap-3">
+            <span className="hidden text-2xs text-[var(--fg3)] sm:inline">
+              {statusLabel[s.status]}
             </span>
-          )}
+            <span className="hidden items-center gap-1.5 text-2xs text-[var(--fg4)] md:flex">
+              <ProviderMark provider={s.provider} /> {startedBy[s.startedBy.kind]}
+            </span>
+            {s.archivedAt && s.role !== "agent" ? (
+              <span className="text-right text-2xs text-[var(--fg4)]">Read-only</span>
+            ) : s.archivedAt ? (
+              <UnarchiveButton session={s} />
+            ) : (
+              <span className="w-11 text-right font-mono text-2xs text-[var(--fg4)] tabular-nums">
+                {ageShort(s.updatedAt)}
+              </span>
+            )}
+          </span>
         </div>
       ))}
     </div>

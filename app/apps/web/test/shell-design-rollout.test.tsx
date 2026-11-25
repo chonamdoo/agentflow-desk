@@ -1,12 +1,17 @@
-import type { InboxItem } from "@codeden/contracts";
+import type { InboxItem, RateLimitsResponse } from "@codeden/contracts";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { InboxEntry } from "@/components/inbox/inbox-entry";
-import { AmbientTopBar } from "@/components/shell/ambient-bar";
+import { AmbientStatusFooter, AmbientTopBar } from "@/components/shell/ambient-bar";
+import { BotGlyph } from "@/components/shell/bot-glyph";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { Logo } from "@/components/shell/logo";
+import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { mockUsageApi } from "@/components/usage/mock-data";
 import { createMockClient } from "@/lib/api/mock";
 import { HomePage } from "@/routes/home";
+import { InboxPage } from "@/routes/inbox";
 import { NewSessionPage } from "@/routes/new-session";
 import { SearchPage } from "@/routes/search";
 import { useUiStore } from "@/stores/ui";
@@ -168,5 +173,172 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     });
     const preflight = await screen.findByTestId("new-session-preflight");
     expect(preflight.textContent).toContain("New worktree");
+  });
+
+  it("renders AmbientStatusFooter quota remaining % with warn/out states and dimmed stop when idle", async () => {
+    const base = createMockClient();
+    const now = new Date().toISOString();
+    const limitsPayload: RateLimitsResponse = {
+      windows: [
+        {
+          provider: "claude",
+          windowId: "5h",
+          label: "5h",
+          status: "warning",
+          usedPercent: 86,
+          usedPercentAt: now,
+          resetsAt: null,
+          observedAt: now,
+          stale: false,
+        },
+        {
+          provider: "codex",
+          windowId: "5h",
+          label: "5h",
+          status: "limited",
+          usedPercent: 100,
+          usedPercentAt: now,
+          resetsAt: null,
+          observedAt: now,
+          stale: false,
+        },
+      ],
+      warnPercent: 80,
+      billing: {},
+    };
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue(limitsPayload);
+    const client = {
+      ...base,
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          sessions: snap.sessions.map((s) =>
+            s.status === "running" || s.status === "starting"
+              ? { ...s, status: "idle" as const }
+              : s,
+          ),
+        };
+      },
+    };
+
+    renderWithClient(<AmbientStatusFooter enableLiveQuota />, client, { withRouter: true });
+
+    const claudeMeter = await screen.findByTestId("statusbar-quota-claude");
+    expect(claudeMeter.textContent).toContain("14%");
+    expect(claudeMeter.hasAttribute("data-warn")).toBe(true);
+
+    const codexMeter = await screen.findByTestId("statusbar-quota-codex");
+    expect(codexMeter.textContent).toContain("0%");
+    expect(codexMeter.hasAttribute("data-out")).toBe(true);
+
+    fireEvent.click(screen.getByTestId("statusbar-quota-mode"));
+    expect(claudeMeter.textContent).toContain("86%");
+
+    const stopBtn = await screen.findByTestId("statusbar-stop-trigger");
+    expect(stopBtn.getAttribute("data-idle")).toBe("true");
+    fireEvent.click(stopBtn);
+    expect(await screen.findByTestId("statusbar-stop-empty")).toBeTruthy();
+  });
+
+  it("splits Sidebar into collapsible Orchestrator and Bots branches, keeps Channels visible, and relocates global stop", async () => {
+    window.localStorage.removeItem("agentflow.sidebarBranches.v1");
+    renderWithClient(<Sidebar width={260} />, createMockClient(), { withRouter: true });
+
+    expect(await screen.findByTestId("sidebar-orchestrator")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-bots")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-channels")).toBeTruthy();
+    expect(screen.queryByTestId("af-global-hold-button")).toBeNull();
+    expect(screen.queryByTestId("statusbar-stop-trigger")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("sidebar-toggle-orchestrator"));
+    expect(screen.queryByTestId("sidebar-orchestrator")).toBeNull();
+    expect(screen.getByTestId("sidebar-bots")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-channels")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("sidebar-toggle-bots"));
+    expect(screen.queryByTestId("sidebar-bots")).toBeNull();
+    expect(screen.getByTestId("sidebar-channels")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("sidebar-toggle-orchestrator"));
+    fireEvent.click(screen.getByTestId("sidebar-toggle-bots"));
+    expect(screen.getByTestId("sidebar-orchestrator")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-bots")).toBeTruthy();
+  });
+
+  it("consolidates BotGlyph onto canonical notched BotCharacter with small optical master", () => {
+    const view = renderWithClient(
+      <BotGlyph silhouette="triangle" eyeState="needs" size={18} showPip />,
+    );
+    const root = view.container.querySelector('[data-slot="bot-character"]');
+    expect(root?.getAttribute("data-silhouette")).toBe("tri");
+    expect(root?.getAttribute("data-state")).toBe("NEEDS_YOU");
+    expect(root?.getAttribute("data-compact")).toBe("true");
+    expect(view.container.querySelector("svg")?.getAttribute("data-master")).toBe("small");
+    expect(view.container.querySelectorAll("svg")).toHaveLength(1);
+  });
+
+  it("renders Inbox 3-pane inspector, 9 kinds breakdown, and strict authority vs bot-prose separation", async () => {
+    const now = new Date().toISOString();
+    const afItem: InboxItem = {
+      id: "af:act-1",
+      kind: "approval",
+      status: "open",
+      priority: "high",
+      notify: "needs_you",
+      title: "Approve migration script",
+      body: "Bot proposed running prisma migrate deploy.",
+      projectId: null,
+      sessionId: null,
+      threadId: null,
+      itemId: null,
+      requestId: null,
+      issue: null,
+      pr: null,
+      automationRunId: null,
+      createdAt: now,
+      updatedAt: now,
+      resolvedAt: null,
+      resolution: {
+        af: {
+          op: "act",
+          body: { action_key: "act-1", run_id: "run-9" },
+          action: { op: "approve", label: "Approve" },
+        },
+      },
+    };
+    const afView = renderWithClient(<AfInboxCard item={afItem} />, createMockClient(), {
+      withRouter: true,
+    });
+    expect((await afView.findByTestId("af-readonly-badge")).textContent).toContain(
+      "af · read-only",
+    );
+    expect(afView.container.querySelector('[data-authority="verified"]')).toBeTruthy();
+    expect(afView.container.querySelector('[data-authority="untrusted-bot-text"]')).toBeTruthy();
+    afView.unmount();
+
+    renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });
+    const inspector = await screen.findByTestId("inbox-inspector");
+    expect(within(inspector).getByTestId("inbox-inspector-af-badge")).toBeTruthy();
+    const breakdown = within(inspector).getByTestId("inbox-kind-breakdown");
+    expect(breakdown.querySelectorAll("[data-inbox-kind]")).toHaveLength(9);
+  });
+
+  it("renders SearchPage .lst hit rows and interactive match-location word chips", async () => {
+    renderWithClient(<SearchPage q="request-id guard" filters={{}} />, createMockClient(), {
+      withRouter: true,
+    });
+    const list = await screen.findByTestId("search-results-list");
+    expect(list.className).toContain("lst");
+    expect(list.querySelector(".lrow")).toBeTruthy();
+
+    const chips = await screen.findByTestId("search-location-chips");
+    const chipButtons = within(chips).getAllByRole("button");
+    expect(chipButtons.length).toBeGreaterThanOrEqual(2);
+    const firstLocationChip = chipButtons[1];
+    if (firstLocationChip) {
+      fireEvent.click(firstLocationChip);
+      expect(firstLocationChip.getAttribute("aria-pressed")).toBe("true");
+    }
   });
 });

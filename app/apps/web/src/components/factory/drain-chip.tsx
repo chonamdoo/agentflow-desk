@@ -1,11 +1,10 @@
 import { drainText, type FactoryStatus } from "@codeden/contracts";
 import { Hourglass } from "lucide-react";
+import type { CSSProperties } from "react";
 import { InfoHint } from "@/components/common/info-hint";
 
-/**
- * The kill switch's drain on the factory panel and the Factory view (`FactoryStatus.drain`):
- * "Draining: 2 items in flight". Nothing new starts, and the loop stops once they finish.
- */
+const NEEDS_TONE = { "--tone": "var(--needs)" } as CSSProperties;
+
 export function DrainChip({ f }: { f: FactoryStatus }) {
   if (!f.drain) return null;
   const paused = f.loopState === "paused";
@@ -14,7 +13,9 @@ export function DrainChip({ f }: { f: FactoryStatus }) {
     : "";
   return (
     <span
-      className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full bg-status-waiting/12 px-2 py-0.5 text-2xs font-medium text-status-waiting"
+      className="chip max-w-full min-w-0 py-0.5"
+      data-tone=""
+      style={NEEDS_TONE}
       data-testid="factory-drain"
     >
       <Hourglass className="size-3 shrink-0" aria-hidden />

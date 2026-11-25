@@ -114,7 +114,7 @@ export function ConfigFileEditor({
   const exists = content.data?.exists ?? file.exists;
   return (
     <div hidden={hidden} className="flex min-w-0 flex-1 flex-col" data-testid="config-file-editor">
-      <div className="flex min-h-12 shrink-0 items-center gap-2 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 py-1.5 max-md:h-auto max-md:flex-wrap max-md:gap-y-1 max-md:px-2">
+      <div className="flex min-h-12 shrink-0 items-center gap-2 border-b border-line bg-s1 px-4 py-1.5 max-md:h-auto max-md:flex-wrap max-md:gap-y-1 max-md:px-2">
         {onBack && (
           <Button
             size="icon-sm"
@@ -127,24 +127,20 @@ export function ConfigFileEditor({
           </Button>
         )}
         <code
-          className="truncate font-mono text-[11.5px] text-muted-foreground max-md:min-w-0 max-md:flex-1 max-md:break-all max-md:whitespace-normal"
+          className="truncate font-mono text-2xs text-fg3 max-md:min-w-0 max-md:flex-1 max-md:break-all max-md:whitespace-normal"
           title={file.absolutePath}
         >
           {file.absolutePath}
         </code>
-        {!exists && (
-          <span className="shrink-0 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
-            new file
-          </span>
-        )}
+        {!exists && <span className="chip shrink-0 px-2 py-0.5 font-mono text-3xs">new file</span>}
         {dirty && (
           <span
-            className="size-1.5 shrink-0 rounded-full bg-[var(--needs,var(--status-waiting))]"
+            className="size-1.5 shrink-0 rounded-full bg-[var(--needs)]"
             title="Unsaved changes"
           />
         )}
         <span aria-hidden className="hidden max-md:block max-md:basis-full" />
-        <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
+        <span className="ml-auto shrink-0 font-mono text-3xs text-fg4">
           {file.modifiedAt ? `edited ${ageShort(file.modifiedAt)} ago` : ""}
         </span>
         <Button
@@ -170,30 +166,32 @@ export function ConfigFileEditor({
           size="xs"
           disabled={!dirty}
           onClick={() => void openReview()}
-          className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:opacity-90"
+          className="border-0 bg-action text-action-ink hover:opacity-90"
         >
           <Save /> Review & save
         </Button>
       </div>
-      <div className="min-h-0 flex-1 bg-[var(--sunk,var(--panel))]">
-        {content.data ? (
-          <CodeEditor
-            docKey={`${file.absolutePath}-${content.dataUpdatedAt}`}
-            path={file.path}
-            value={draft}
-            onChange={setDraft}
-            onSave={() => dirty && void openReview()}
-            placeholder={placeholder ?? "Write instructions every session should follow…"}
-          />
-        ) : content.error ? (
-          <p className="p-5 text-xs text-status-failed">{errorText(content.error)}</p>
-        ) : (
-          <div className="space-y-2 p-5">
-            {[0, 1, 2].map((i) => (
-              <Skeleton key={i} className="h-4" style={{ width: `${70 - i * 15}%` }} />
-            ))}
-          </div>
-        )}
+      <div className="min-h-0 flex-1 bg-sunk p-3">
+        <div className="term h-full overflow-hidden p-0">
+          {content.data ? (
+            <CodeEditor
+              docKey={`${file.absolutePath}-${content.dataUpdatedAt}`}
+              path={file.path}
+              value={draft}
+              onChange={setDraft}
+              onSave={() => dirty && void openReview()}
+              placeholder={placeholder ?? "Write instructions every session should follow…"}
+            />
+          ) : content.error ? (
+            <p className="p-5 text-xs text-[var(--failed)]">{errorText(content.error)}</p>
+          ) : (
+            <div className="space-y-2 p-5">
+              {[0, 1, 2].map((i) => (
+                <Skeleton key={i} className="h-4" style={{ width: `${70 - i * 15}%` }} />
+              ))}
+            </div>
+          )}
+        </div>
       </div>
       <PatchDialog
         open={review}

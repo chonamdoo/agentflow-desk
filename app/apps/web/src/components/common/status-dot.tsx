@@ -5,12 +5,12 @@ import { cn } from "@/lib/utils";
 type ExtendedTone = Tone | "needs" | "refusal" | "sealed" | "human" | "merged" | "taint";
 
 const toneClass: Record<ExtendedTone, string> = {
-  running: "bg-status-running",
-  waiting: "bg-status-waiting",
+  running: "bg-running",
+  waiting: "bg-needs",
   needs: "bg-needs",
-  done: "bg-status-done",
-  failed: "bg-status-failed",
-  idle: "bg-status-idle/70",
+  done: "bg-done",
+  failed: "bg-failed",
+  idle: "bg-idle/70",
   refusal: "bg-refusal",
   sealed: "bg-sealed",
   human: "bg-human",
@@ -29,15 +29,20 @@ export function StatusDot({
 }) {
   const t = tone ?? (status ? statusTone[status] : "idle");
   return (
-    <span className={cn("relative inline-flex size-2 shrink-0", className)} aria-hidden>
+    <span
+      data-slot="status-dot"
+      data-tone={t}
+      className={cn("relative inline-flex size-2 shrink-0", className)}
+      aria-hidden
+    >
       {t === "running" && (
-        <span className="absolute inset-0 animate-ping rounded-full bg-status-running/60 [animation-duration:1.8s]" />
+        <span className="absolute inset-0 animate-ping rounded-full bg-running/60 [animation-duration:1.8s]" />
       )}
       <span
         className={cn(
           "relative inline-block size-2 rounded-full",
           toneClass[t],
-          (t === "waiting" || t === "needs") && "ring-[3px] ring-status-waiting/20",
+          (t === "waiting" || t === "needs") && "ring-[3px] ring-needs/20",
         )}
       />
     </span>

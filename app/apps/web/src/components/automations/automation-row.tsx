@@ -1,102 +1,117 @@
 import type { AutomationListItem } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { Clock, Hand, Pause, Play, Zap } from "lucide-react";
+import type { CSSProperties } from "react";
 import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import { stateIn, switchValue } from "@/lib/automations";
 import { ago, until } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { OriginBadges } from "./detail-actions";
-import { describeTrigger, RUN_STATUS, SKIP_REASON } from "./meta";
+import { ToggleSwitch } from "./form-bits";
+import { describeTrigger, RUN_STATUS, SKIP_REASON, TRIGGER_TYPE_LABEL } from "./meta";
 import type { useAutomationActions } from "./use-automation-actions";
 
 export const triggerIcon = { cron: Clock, event: Zap, manual: Hand };
 
-/** One automation in a project: trigger, next and last run, run now and its switch (§10). */
 export function AutomationRow({
   item,
   projectId,
   actions,
   compact = false,
+  globalEnabled = true,
+  projectEnabled = true,
 }: {
   item: AutomationListItem;
   projectId: string;
   actions: ReturnType<typeof useAutomationActions>;
   compact?: boolean;
+  globalEnabled?: boolean;
+  projectEnabled?: boolean;
 }) {
   const a = item.automation;
   const state = stateIn(item, projectId);
   const on = switchValue(item, projectId);
   const Icon = triggerIcon[a.trigger.type];
   const last = item.lastRun;
-  const blocked = on && state && !state.enabled;
+  const effectivelyEnabled = Boolean(state?.enabled) && globalEnabled && projectEnabled;
+  const layerBlockMessage = !on
+    ? null
+    : !globalEnabled
+      ? "off globally — won't run"
+      : !projectEnabled || (state && !state.enabled)
+        ? "off for this project — won't run"
+        : null;
+
   return (
     <div
-      className="group flex items-center gap-3 border-b border-border px-4 py-3.5 transition-colors last:border-0 hover:bg-[var(--s2,var(--accent))]/50"
+      className="lrow group transition-colors hover:bg-[var(--s2)]/50"
       data-testid="automation-row"
       data-automation={a.id}
+      data-trigger-type={a.trigger.type}
     >
       <span
         className={cn(
-          "flex size-7 shrink-0 items-center justify-center rounded-[var(--r-md,9px)] border border-border bg-[var(--s2,var(--surface))] text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]",
-          state?.enabled &&
-            "border-[color-mix(in_oklch,var(--ember,var(--primary))_35%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_10%,transparent)] text-[var(--ember,var(--primary))]",
+          "g flex size-6 items-center justify-center rounded-[var(--r-sm)]",
+          effectivelyEnabled && "text-[var(--ember)]",
         )}
       >
-        <Icon className="size-3.5" />
+        <Icon className="size-4" />
       </span>
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
           <Link
             to="/projects/$projectId/automations/$automationId"
             params={{ projectId, automationId: a.id }}
-            className="truncate text-[12.5px] font-semibold tracking-[-0.005em] hover:underline"
+            className="truncate t-ui font-semibold text-fg hover:underline"
           >
             {a.name}
           </Link>
+          <span className="chip t-3xs py-0.5 px-2" data-trigger-chip={a.trigger.type}>
+            {TRIGGER_TYPE_LABEL[a.trigger.type]}
+          </span>
           <OriginBadges item={item} />
           {state?.paused && (
-            <span className="rounded-full bg-status-idle/15 px-2 py-0.5 text-3xs font-semibold text-status-idle shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-idle)_30%,transparent)]">
+            <span
+              className="chip t-3xs py-0.5 px-2"
+              data-tone="idle"
+              style={{ "--tone": "var(--idle)" } as CSSProperties}
+            >
               Paused
             </span>
           )}
           {state?.enabledOverride != null && (
-            <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-semibold text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
-              Project override
-            </span>
+            <span className="chip t-3xs py-0.5 px-2">Project override</span>
           )}
         </div>
-        {!compact && a.description && (
-          <p className="mt-0.5 truncate text-2xs text-muted-foreground">{a.description}</p>
-        )}
-        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted-foreground">
+        {!compact && a.description && <p className="mt-1 truncate t-2xs ink3">{a.description}</p>}
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 t-2xs ink3">
           <span>{describeTrigger(a.trigger)}</span>
           {state?.nextRunAt && (
-            <span className="text-foreground/75">
+            <span className="text-fg2">
               · next {until(state.nextRunAt)}
-              {state.skipNextAt === state.nextRunAt && " (skipped)"}
+              {state.skipNextAt === state.nextRunAt && (
+                <span className="text-[var(--refusal)]"> (skipped)</span>
+              )}
             </span>
           )}
-          {blocked && <span className="text-status-waiting">· off for this project</span>}
-          {last && (
+          {layerBlockMessage && (
             <span
-              className="flex items-center gap-1.5 text-3xs text-muted-foreground/85"
-              title={last.purpose}
+              className="text-[var(--refusal)]"
+              data-testid="layer-blocked-notice"
+              data-tone="refusal"
             >
-              ·{" "}
-              {last.status === "skipped" ? (
-                <span
-                  aria-hidden="true"
-                  className="inline-block size-1.5 shrink-0 rounded-full bg-[var(--refusal,oklch(0.50_0.05_250))] dark:bg-[var(--refusal,oklch(0.705_0.05_250))]"
-                />
-              ) : (
-                <StatusDot tone={RUN_STATUS[last.status].tone} className="size-1.5" />
-              )}
+              · {layerBlockMessage}
+            </span>
+          )}
+          {last && (
+            <span className="flex items-center gap-1.5 t-3xs ink4" title={last.purpose}>
+              · <StatusDot tone={RUN_STATUS[last.status].tone} className="size-1.5" />
               <span
+                data-tone={RUN_STATUS[last.status].tone}
                 className={cn(
-                  last.status === "skipped" &&
-                    "text-[var(--refusal,oklch(0.50_0.05_250))] dark:text-[var(--refusal,oklch(0.705_0.05_250))]",
+                  last.status === "skipped" && "text-[var(--refusal)]",
+                  last.status === "failed" && "text-[var(--failed)]",
                 )}
               >
                 {RUN_STATUS[last.status].label}
@@ -107,32 +122,34 @@ export function AutomationRow({
           )}
         </div>
       </div>
-      {!compact && state?.enabled && a.trigger.type !== "manual" && (
+      <div className="flex items-center gap-2">
+        {!compact && state?.enabled && a.trigger.type !== "manual" && (
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            className="text-fg3 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 touch:opacity-100"
+            aria-label={state.paused ? `Resume ${a.name}` : `Pause ${a.name}`}
+            onClick={() => actions.pause.mutate({ id: a.id, paused: !state.paused })}
+          >
+            {state.paused ? <Play /> : <Pause />}
+          </Button>
+        )}
         <Button
-          size="icon-xs"
-          variant="ghost"
-          className="text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100 touch:opacity-100"
-          aria-label={state.paused ? `Resume ${a.name}` : `Pause ${a.name}`}
-          onClick={() => actions.pause.mutate({ id: a.id, paused: !state.paused })}
+          size="sm"
+          variant="outline"
+          className="btn sm"
+          disabled={actions.run.isPending || a.action.type === "triage"}
+          title={a.action.type === "triage" ? "Triage runs when an issue opens" : "Run now"}
+          onClick={() => actions.run.mutate({ id: a.id, name: a.name })}
         >
-          {state.paused ? <Play /> : <Pause />}
+          <Play /> Run
         </Button>
-      )}
-      <Button
-        size="sm"
-        variant="outline"
-        className="h-7 text-2xs"
-        disabled={actions.run.isPending || a.action.type === "triage"}
-        title={a.action.type === "triage" ? "Triage runs when an issue opens" : "Run now"}
-        onClick={() => actions.run.mutate({ id: a.id, name: a.name })}
-      >
-        <Play /> Run
-      </Button>
-      <Switch
-        checked={on}
-        onCheckedChange={(enabled) => actions.toggle.mutate({ item, enabled })}
-        aria-label={`Enable ${a.name}`}
-      />
+        <ToggleSwitch
+          checked={on}
+          onCheckedChange={(enabled) => actions.toggle.mutate({ item, enabled })}
+          aria-label={`Enable ${a.name}`}
+        />
+      </div>
     </div>
   );
 }

@@ -120,10 +120,12 @@ export function ReviewDecisionBadge({ decision }: { decision: ReviewDecision }) 
 }
 
 const stateTone: Record<GitHubPrRef["state"], string> = {
-  draft: "border-border text-muted-foreground",
-  open: "border-status-done/30 bg-status-done/10 text-status-done",
-  merged: "border-chart-4/30 bg-chart-4/10 text-chart-4",
-  closed: "border-status-failed/30 bg-status-failed/10 text-status-failed",
+  draft: "border-[var(--line-2)] text-[var(--fg3)]",
+  open: "border-[color-mix(in_oklch,var(--done)_34%,transparent)] bg-[color-mix(in_oklch,var(--done)_12%,transparent)] text-[var(--done)]",
+  merged:
+    "border-[color-mix(in_oklch,var(--merged)_34%,transparent)] bg-[color-mix(in_oklch,var(--merged)_12%,transparent)] text-[var(--merged)]",
+  closed:
+    "border-[color-mix(in_oklch,var(--refusal)_34%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_12%,transparent)] text-[var(--refusal)]",
 };
 
 export function PrStateBadge({ state }: { state: GitHubPrRef["state"] }) {
@@ -134,16 +136,10 @@ export function PrStateBadge({ state }: { state: GitHubPrRef["state"] }) {
   );
 }
 
-/** A GitHub label chip. */
 export function LabelChip({ name }: { name: string }) {
-  return (
-    <span className="rounded-full bg-muted px-1.5 py-px text-3xs whitespace-nowrap text-muted-foreground">
-      {name}
-    </span>
-  );
+  return <span className="chip t-3xs whitespace-nowrap py-0.5">{name}</span>;
 }
 
-/** "Not connected" / "local-only" placeholder for GitHub views. */
 export function GithubUnavailable({
   connection,
   localOnly,
@@ -162,14 +158,14 @@ export function GithubUnavailable({
   return (
     <div
       className={cn(
-        "flex flex-col items-center gap-2 rounded-xl border border-dashed border-border px-6 py-8 text-center",
+        "flex flex-col items-center gap-2 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-6 py-8 text-center",
         className,
       )}
       data-testid="github-unavailable"
     >
-      <GitPullRequest className="size-5 text-muted-foreground" />
-      <p className="text-sm font-medium">{title}</p>
-      <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">{body}</p>
+      <GitPullRequest className="size-5 text-[var(--fg4)]" />
+      <p className="text-sm font-medium text-[var(--fg)]">{title}</p>
+      <p className="max-w-sm text-xs leading-relaxed text-[var(--fg3)]">{body}</p>
       {action}
     </div>
   );

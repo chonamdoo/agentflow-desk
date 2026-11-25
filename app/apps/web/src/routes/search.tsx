@@ -1,10 +1,12 @@
 import type { Role, TranscriptSearchHit } from "@codeden/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Loader2, SearchX, TextSearch } from "lucide-react";
+import type * as React from "react";
 import { useEffect, useRef, useState } from "react";
 import { EmptyState, Hotkey } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { SnippetText } from "@/components/search/snippet-text";
+import { FilterChip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -38,9 +40,23 @@ const ROLES: { value: Role; label: string }[] = [
   { value: "orchestrator", label: "Orchestrator" },
 ];
 
-function Badge({ children }: { children: string }) {
+const SEARCHABLE_LOCATIONS = [
+  "Message",
+  "Reply",
+  "Command",
+  "File",
+  "Tool",
+  "Plan",
+  "Approval",
+  "Question",
+] as const;
+
+function HitBadge({ children }: { children: string }) {
   return (
-    <span className="shrink-0 rounded-full bg-[var(--s2,var(--secondary))] px-2 py-px font-mono text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+    <span
+      className="badge plain shrink-0"
+      style={{ "--tone": "var(--idle)" } as React.CSSProperties}
+    >
       {children}
     </span>
   );
@@ -49,12 +65,13 @@ function Badge({ children }: { children: string }) {
 function HitRow({ hit }: { hit: TranscriptSearchHit }) {
   const session = useSession(hit.sessionId);
   const project = useProject(session?.projectId);
+  const locationLabel = hitKindLabel(hit);
   return (
     <Link
       to="/sessions/$sessionId"
       params={{ sessionId: hit.sessionId }}
       search={hitLinkSearch(hit)}
-      className="block px-4 py-3.5 transition-colors hover:bg-[var(--s2,var(--accent))]/65 focus-visible:bg-[var(--s2,var(--accent))]/65 focus-visible:outline-none"
+      className="lrow block px-4 py-3.5 no-underline focus-visible:bg-[var(--s2,var(--accent))]/65 focus-visible:outline-none"
     >
       <div className="flex min-w-0 items-center gap-2 text-[12.5px]">
         {session && <StatusDot status={session.status} />}
@@ -66,8 +83,8 @@ function HitRow({ hit }: { hit: TranscriptSearchHit }) {
             {project.name}
           </span>
         )}
-        <Badge>{(session && roleBadge(session.role)) ?? "Agent"}</Badge>
-        {session?.archivedAt && <Badge>Archived</Badge>}
+        <HitBadge>{(session && roleBadge(session.role)) ?? "Agent"}</HitBadge>
+        {session?.archivedAt && <HitBadge>Archived</HitBadge>}
         <span
           className="ml-auto shrink-0 pl-2 font-mono text-3xs text-muted-foreground tabular-nums"
           title={hit.ts}
@@ -75,10 +92,8 @@ function HitRow({ hit }: { hit: TranscriptSearchHit }) {
           {ago(hit.ts)}
         </span>
       </div>
-      <div className="mt-2 flex min-w-0 items-baseline gap-2.5 text-2xs leading-relaxed">
-        <span className="w-16 shrink-0 font-mono text-3xs font-semibold text-muted-foreground/75 uppercase">
-          {hitKindLabel(hit)}
-        </span>
+      <div className="mt-2 flex min-w-0 items-center gap-2.5 text-2xs leading-relaxed">
+        <span className="chip shrink-0 font-mono text-3xs uppercase">{locationLabel}</span>
         <SnippetText
           parts={hit.snippet}
           className="line-clamp-2 font-mono text-2xs text-muted-foreground"
@@ -91,13 +106,31 @@ function HitRow({ hit }: { hit: TranscriptSearchHit }) {
 function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }) {
   const { hits, query, error, searching, hasMore, loadingMore, loadMore } =
     useTranscriptSearchPages(q, { ...filters, limit: PAGE });
+  const [locationState, setLocationState] = useState<{ q: string; value: string }>({
+    q,
+    value: ALL,
+  });
+  const locationFilter = locationState.q === q ? locationState.value : ALL;
+  const setLocationFilter = (value: string) => setLocationState({ q, value });
 
   if (!q.trim()) {
     return (
-      <EmptyState icon={<TextSearch />} title="Search every transcript" className="py-16">
-        Find what was asked, answered or run in any session, archived ones included: a message, a
-        command, a file path.
-      </EmptyState>
+      <div className="space-y-4">
+        <EmptyState icon={<TextSearch />} title="Search every transcript" className="py-16">
+          Find what was asked, answered or run in any session, archived ones included: a message, a
+          command, a file path.
+        </EmptyState>
+        <div
+          className="flex flex-wrap items-center justify-center gap-1.5"
+          data-testid="search-location-chips"
+        >
+          {SEARCHABLE_LOCATIONS.map((label) => (
+            <span key={label} className="chip font-mono text-3xs">
+              {label}
+            </span>
+          ))}
+        </div>
+      </div>
     );
   }
   if (!canSearchTranscripts(q)) {
@@ -137,13 +170,40 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
       </EmptyState>
     );
   }
+
+  const locationCounts = new Map<string, number>();
+  for (const hit of hits) {
+    const label = hitKindLabel(hit);
+    locationCounts.set(label, (locationCounts.get(label) ?? 0) + 1);
+  }
+  const activeLocation =
+    locationFilter !== ALL && locationCounts.has(locationFilter) ? locationFilter : ALL;
+  const visibleHits =
+    activeLocation === ALL ? hits : hits.filter((hit) => hitKindLabel(hit) === activeLocation);
+
   return (
     <div className={searching ? "opacity-70 transition-opacity" : undefined}>
-      <div
-        data-testid="search-results-list"
-        className="divide-y divide-[var(--line,var(--border))] overflow-hidden rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
-      >
-        {hits.map((hit) => (
+      {locationCounts.size > 0 && (
+        <div
+          className="mb-3 flex flex-wrap items-center gap-1.5"
+          data-testid="search-location-chips"
+        >
+          <FilterChip pressed={activeLocation === ALL} onClick={() => setLocationFilter(ALL)}>
+            All locations · {hits.length}
+          </FilterChip>
+          {[...locationCounts.entries()].map(([label, count]) => (
+            <FilterChip
+              key={label}
+              pressed={activeLocation === label}
+              onClick={() => setLocationFilter(label)}
+            >
+              {label} · {count}
+            </FilterChip>
+          ))}
+        </div>
+      )}
+      <div data-testid="search-results-list" className="lst">
+        {visibleHits.map((hit) => (
           <HitRow key={`${hit.sessionId}:${hit.itemId}`} hit={hit} />
         ))}
       </div>
@@ -159,7 +219,6 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
   );
 }
 
-/** The `/search` URL parameters for a query and its filters. */
 function toSearch(q: string, f: TranscriptSearchFilters) {
   return {
     q: q || undefined,
@@ -169,7 +228,6 @@ function toSearch(q: string, f: TranscriptSearchFilters) {
   };
 }
 
-/** Project, role and archived filters for the results. */
 function Filters({
   filters,
   onChange,
@@ -226,28 +284,23 @@ function Filters({
   );
 }
 
-/**
- * Transcript search results (§13): every match for `q`, newest first, a page at a time, with
- * its session, project, role, archived state, a highlighted snippet and when it was said.
- * Filters by project and role and can leave out archived sessions. A match opens its session
- * there (and a subagent's thread at the item).
- */
 export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearchFilters }) {
   const navigate = useNavigate();
   const [text, setText] = useState(q);
+  const textRef = useRef(text);
+  textRef.current = text;
   const settled = useDebouncedValue(text, 250);
   const lastSettled = useRef(settled);
 
-  // Typing updates the URL once it settles; back and forward update the box.
   useEffect(() => {
     if (settled === lastSettled.current) return;
     lastSettled.current = settled;
     if (settled.trim() === q) return;
     void navigate({ to: "/search", search: toSearch(settled.trim(), filters), replace: true });
   }, [settled, q, filters, navigate]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only follow outside URL changes.
+
   useEffect(() => {
-    if (q !== text.trim()) setText(q);
+    if (q !== textRef.current.trim()) setText(q);
   }, [q]);
 
   return (

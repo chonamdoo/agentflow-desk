@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type BotCardItem, type CardTicketDispatch, safeAfHref } from "@/components/bots/bot-cards";
 import {
@@ -7,6 +8,8 @@ import {
   type BotCharacterState,
 } from "@/components/bots/bot-character";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
 
 afterEach(() => {
   cleanup();
@@ -212,6 +215,12 @@ const SAMPLE_CARDS: BotCardItem[] = [
   },
 ];
 
+function withClientWrapper(children: ReactNode) {
+  return <ClientProvider client={createMockClient()}>{children}</ClientProvider>;
+}
+
+const clientWrapper = ({ children }: { children: ReactNode }) => withClientWrapper(children);
+
 describe("P4-7 BotWorkspace & BotCardView", () => {
   it("renders 4 sidebar groups with Work collapsed by default, separates Desk ActionDescriptor summary from bot prose, renders af items link-only, and exercises all 7 Inspector tabs", () => {
     const dispatched: CardTicketDispatch[] = [];
@@ -251,6 +260,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         onAutonomyChange={autonomySpy}
         onSubscribeComputerFrames={subscribeSpy}
       />,
+      { wrapper: clientWrapper },
     );
 
     expect(screen.getByTestId("sidebar-group-needs-you")).toBeTruthy();
@@ -322,9 +332,13 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     });
 
     const inspector = screen.getByTestId("bot-inspector");
-    expect(within(inspector).getAllByRole("tab")).toHaveLength(7);
+    expect(within(inspector).getAllByRole("tab")).toHaveLength(3);
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Live Computer" }));
+    fireEvent.click(screen.getByRole("button", { name: /Chief of Staff/ }));
+    expect(subscribeSpy).toHaveBeenCalledTimes(0);
+    expect(screen.getByTestId("live-computer-banner")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
     expect(subscribeSpy).toHaveBeenCalledTimes(1);
     expect(subscribeSpy).toHaveBeenCalledWith("bot-chief");
 
@@ -347,36 +361,64 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     expect(subscribeSpy).toHaveBeenCalledTimes(1);
     expect(unsubscribeSpy).toHaveBeenCalledTimes(0);
 
-    fireEvent.click(within(inspector).getByRole("button", { name: "Take control" }));
+    const livePanel = screen.getByTestId("live-computer-panel");
+    expect(within(livePanel).getByTestId("live-computer-fsm-states").children).toHaveLength(6);
+    fireEvent.click(within(livePanel).getByRole("button", { name: "Take control" }));
     expect(takeControlSpy).toHaveBeenCalledWith("bot-chief");
-    fireEvent.click(within(inspector).getByRole("button", { name: "Hand back" }));
+    fireEvent.click(within(livePanel).getByRole("button", { name: "Hand back" }));
     expect(handBackSpy).toHaveBeenCalledWith("bot-chief");
+
+    fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
+    expect(screen.queryByTestId("live-computer-panel")).toBeNull();
+    expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
+    expect(subscribeSpy).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: /Needs you/ }));
+    expect(unsubscribeSpy).toHaveBeenCalledTimes(2);
 
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     expect(screen.queryByTestId("bot-inspector")).toBeNull();
-    expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     const reopenedInspector = screen.getByTestId("bot-inspector");
-    expect(subscribeSpy).toHaveBeenCalledTimes(2);
 
-    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Memory Notes" }));
-    expect(unsubscribeSpy).toHaveBeenCalledTimes(2);
-    expect(screen.getByTestId("inspector-panel-memory_notes").textContent).toContain("quarantined");
+    const memoryDisclosure = within(reopenedInspector).getByTestId(
+      "inspector-disclosure-memory",
+    ) as HTMLDetailsElement;
+    expect(memoryDisclosure.open).toBe(false);
+    fireEvent.click(memoryDisclosure.querySelector("summary") as HTMLElement);
+    expect(memoryDisclosure.textContent).toContain("quarantined");
+
+    const routinesDisclosure = within(reopenedInspector).getByTestId(
+      "inspector-disclosure-routines",
+    ) as HTMLDetailsElement;
+    expect(routinesDisclosure.open).toBe(false);
+    fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
+    expect(within(reopenedInspector).getByTestId("inspector-panel-routines").textContent).toContain(
+      "unchanged_hash",
+    );
+
+    const libraryDisclosure = within(reopenedInspector).getByTestId(
+      "inspector-disclosure-library",
+    ) as HTMLDetailsElement;
+    expect(libraryDisclosure.open).toBe(false);
+    fireEvent.click(libraryDisclosure.querySelector("summary") as HTMLElement);
+    expect(libraryDisclosure.textContent).toContain("vault:stripe-readonly");
+
+    const usageDisclosure = within(reopenedInspector).getByTestId(
+      "inspector-disclosure-usage",
+    ) as HTMLDetailsElement;
+    expect(usageDisclosure.open).toBe(false);
+    fireEvent.click(usageDisclosure.querySelector("summary") as HTMLElement);
+    expect(usageDisclosure.textContent).toContain("polling_smell");
 
     fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Permissions" }));
+    expect(within(reopenedInspector).getByTestId("autonomy-level-bar")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Autonomy level"), { target: { value: "1" } });
     expect(autonomySpy).toHaveBeenCalledWith("bot-chief", 1);
 
-    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Routines" }));
-    expect(screen.getByTestId("inspector-panel-routines").textContent).toContain("unchanged_hash");
-
-    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Library / Vault" }));
-    expect(screen.getByTestId("inspector-panel-library_vault").textContent).toContain(
-      "vault:stripe-readonly",
-    );
-
-    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Usage" }));
-    expect(screen.getByTestId("inspector-panel-usage").textContent).toContain("polling_smell");
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "History" }));
+    expect(screen.getByTestId("inspector-panel-history").textContent).toContain("unchanged_hash");
   });
 
   it("blocks unsafe af href schemes including protocol-relative URLs and keeps delegation/af cards strictly link-only even when questionOptions are present", () => {
@@ -412,6 +454,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         afProjects={[]}
         onDispatchTicket={() => {}}
       />,
+      { wrapper: clientWrapper },
     );
 
     const card = screen.getByTestId("bot-card-card-stealth-delegation");
@@ -452,6 +495,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
             testId={`char-state-${state}`}
           />
         ))}
+        <BotCharacter seed="compact-bot" state="WORKING" size={18} testId="char-compact" />
       </div>,
     );
 
@@ -463,6 +507,11 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     const blindfold = screen.getByTestId("char-state-HUMAN_CONTROL");
     expect(blindfold.getAttribute("data-bot-state")).toBe("HUMAN_CONTROL");
     expect(blindfold.querySelector('rect[width="52"][height="15"]')).toBeTruthy();
+    expect(blindfold.querySelector("circle.af-bot-notch")).toBeTruthy();
+    expect(blindfold.querySelector("circle.af-bot-pip")).toBeTruthy();
+    expect(
+      screen.getByTestId("char-compact").querySelector('svg[data-master="small"]'),
+    ).toBeTruthy();
     cleanup();
 
     const humanBot: BotRosterItem = {
@@ -485,6 +534,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         afProjects={[]}
         onDispatchTicket={() => {}}
       />,
+      { wrapper: clientWrapper },
     );
 
     expect(screen.getByTestId("sidebar-bot-avatar-bot-chief")).toBeTruthy();
@@ -493,12 +543,14 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     expect(roomView.textContent).toContain("무한 반복 방지");
     expect(roomView.textContent).toContain("보안 실행 기록");
     expect(roomView.textContent).toContain("taint=1 전파");
+    expect(within(roomView).getByTestId("room-fsm-states").children).toHaveLength(7);
+    expect(within(roomView).getByTestId("room-anti-loop-banner")).toBeTruthy();
 
-    const inspector = screen.getByTestId("bot-inspector");
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Live Computer" }));
-    const computerPanel = screen.getByTestId("inspector-panel-live_computer");
+    fireEvent.click(screen.getByRole("button", { name: /Chief of Staff/ }));
+    fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
+    const computerPanel = screen.getByTestId("live-computer-panel");
     expect(computerPanel.textContent).toContain("입력 소유자: 사람 — 봇 관측 완전 차단");
-    expect(computerPanel.textContent).toContain("InputArbiter 소유권");
+    expect(computerPanel.textContent).toContain("제어권 상태");
     expect(screen.getByTestId("live-computer-bot-avatar").getAttribute("data-bot-state")).toBe(
       "HUMAN_CONTROL",
     );

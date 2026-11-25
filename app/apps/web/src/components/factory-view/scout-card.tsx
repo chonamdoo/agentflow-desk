@@ -1,6 +1,7 @@
 import type { ScoutStatus } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { Check, Radar } from "lucide-react";
+import type { CSSProperties } from "react";
 import { HeldFollowUps } from "@/components/factory/held-follow-ups";
 import { AREA_LABEL } from "@/components/factory/meta";
 import { until } from "@/lib/format";
@@ -13,22 +14,25 @@ const PHASE_LABEL: Record<ScoutStatus["phase"], string> = {
   filing: "Filing issues",
 };
 
-/**
- * The dark factory's scout on the Intake stage: its round, its area reviewers, its findings and
- * the review follow-ups held for it.
- */
+const DONE_TONE = { "--tone": "var(--done)" } as CSSProperties;
+const RUNNING_TONE = { "--tone": "var(--running)" } as CSSProperties;
+
 export function ScoutCard({ scout, projectId }: { scout: ScoutStatus; projectId: string }) {
   const active = scout.phase !== "idle";
   return (
     <div
       className={cn(
-        "rounded-lg border border-dashed px-2.5 py-2 text-2xs",
-        active ? "border-primary/40 bg-primary/[0.04]" : "border-border",
+        "card border-dashed px-2.5 py-2 text-2xs",
+        active &&
+          "border-[color-mix(in_oklch,var(--running)_42%,transparent)] bg-[color-mix(in_oklch,var(--running)_6%,var(--s1))]",
       )}
       data-testid="factory-view-scout"
     >
       <div className="flex items-center gap-1.5">
-        <Radar className={cn("size-3.5", active ? "text-primary" : "text-muted-foreground")} />
+        <Radar
+          className={cn("size-3.5", active ? "text-[var(--running)]" : "text-fg4")}
+          aria-hidden
+        />
         {scout.sessionId ? (
           <Link
             to="/sessions/$sessionId"
@@ -40,11 +44,11 @@ export function ScoutCard({ scout, projectId }: { scout: ScoutStatus; projectId:
         ) : (
           <span className="text-[12px] font-medium">Scout</span>
         )}
-        <span className="text-muted-foreground">
+        <span className="font-mono text-3xs text-fg4">
           {active ? `round ${scout.rounds}` : `${scout.rounds} rounds`}
         </span>
       </div>
-      <div className="mt-0.5 text-muted-foreground">
+      <div className="mt-0.5 text-fg3">
         {PHASE_LABEL[scout.phase]}
         {active && ` · ${scout.findings} found · ${scout.filed} filed`}
         {!active && scout.nextRoundAt && ` · next ${until(scout.nextRoundAt)}`}
@@ -56,7 +60,9 @@ export function ScoutCard({ scout, projectId }: { scout: ScoutStatus; projectId:
               <Link
                 to="/sessions/$sessionId"
                 params={{ sessionId: l.sessionId }}
-                className="flex items-center gap-1 rounded-full border border-border bg-surface px-1.5 text-[10px] leading-4 hover:border-primary/50"
+                className="chip px-1.5 py-0.5 text-[10px] leading-4"
+                data-tone={l.reported || l.active ? "" : undefined}
+                style={l.reported ? DONE_TONE : l.active ? RUNNING_TONE : undefined}
                 title={
                   l.reported
                     ? "Reported its findings"
@@ -66,12 +72,14 @@ export function ScoutCard({ scout, projectId }: { scout: ScoutStatus; projectId:
                 }
               >
                 {l.reported ? (
-                  <Check className="size-2.5 text-status-done" />
+                  <Check className="size-2.5" aria-hidden />
                 ) : (
                   <span
                     className={cn(
                       "size-1.5 rounded-full",
-                      l.active ? "bg-status-running motion-safe:animate-pulse" : "bg-status-idle",
+                      l.active
+                        ? "bg-[var(--running)] motion-safe:animate-pulse"
+                        : "bg-[var(--idle)]",
                     )}
                   />
                 )}

@@ -201,14 +201,27 @@ export interface SqliteRestoreSanitizationReport {
   saturatedGuardLedgers: number;
 }
 
+export interface LiveServerLockProof {
+  readonly lockPath: string;
+}
+
+export interface LiveSafetyStateSnapshot {
+  readonly epochs: ReadonlyMap<string, number>;
+  readonly estopActive: boolean;
+  readonly estopEpoch: number;
+}
+
 export interface RestoreEncryptedBackupOptions {
   bundleFilePath: string;
   targetDir: string;
   liveHomeDir?: string;
+  liveServerLock?: LiveServerLockProof;
+  liveSafetyStateReader?: () => LiveSafetyStateSnapshot;
   passphrase?: string;
   keychainKey?: Buffer;
   livePolicyEpochs?: Readonly<Record<string, number>>;
   liveEstopActive?: boolean;
+  liveEstopEpoch?: number;
   postRestoreState?: RestoreSafetySnapshot;
 }
 

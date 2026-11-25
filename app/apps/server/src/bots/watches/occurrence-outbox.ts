@@ -709,4 +709,144 @@ export class OccurrenceOutbox {
       occurrenceId: row.occurrence_id,
     }));
   }
+
+  closeInactiveDeliveryWithoutRetry(input: {
+    readonly deliveryId: string;
+    readonly consumerId: string;
+    readonly nowMs: number;
+  }): boolean {
+    return this.failDelivery({
+      deliveryId: input.deliveryId,
+      consumerId: input.consumerId,
+      nowMs: input.nowMs,
+      retryable: false,
+    });
+  }
+}
+
+export function isRoutineActiveForOutboxDispatch(
+  db: DatabaseSync,
+  botId: string,
+  routineId: string,
+): boolean {
+  const hasTable = (name: string): boolean =>
+    Boolean(
+      db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+    );
+
+  const hasColumn = (table: string, column: string): boolean => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    return cols.some((col) => col.name === column);
+  };
+
+  if (hasTable("bots")) {
+    const botRow = db.prepare("SELECT state FROM bots WHERE bot_id = ?").get(botId) as
+      | { state?: string }
+      | undefined;
+    if (botRow?.state !== "active") {
+      return false;
+    }
+  }
+
+  let foundRoutineRecord = false;
+
+  if (hasTable("trigger_routine_state")) {
+    const hasBotIdCol = hasColumn("trigger_routine_state", "bot_id");
+    let triggerRow: { state?: string } | undefined;
+    if (hasBotIdCol) {
+      triggerRow = db
+        .prepare(
+          "SELECT state FROM trigger_routine_state WHERE bot_id = ? AND routine_id = ? LIMIT 1",
+        )
+        .get(botId, routineId) as { state?: string } | undefined;
+      if (!triggerRow) {
+        const legacyRow = db
+          .prepare(
+            "SELECT state FROM trigger_routine_state WHERE routine_id = ? AND bot_id IS NULL LIMIT 1",
+          )
+          .get(routineId) as { state?: string } | undefined;
+        if (legacyRow) {
+          const ownedByOther =
+            (hasTable("bot_routines") &&
+              Boolean(
+                db
+                  .prepare(
+                    "SELECT 1 FROM bot_routines WHERE routine_id = ? AND bot_id != ? LIMIT 1",
+                  )
+                  .get(routineId, botId),
+              )) ||
+            (hasTable("bot_watch_cursors") &&
+              Boolean(
+                db
+                  .prepare(
+                    "SELECT 1 FROM bot_watch_cursors WHERE routine_id = ? AND bot_id != ? LIMIT 1",
+                  )
+                  .get(routineId, botId),
+              ));
+          const ownedByBot =
+            !ownedByOther &&
+            (routineId.startsWith(`${botId}:`) ||
+              (hasTable("bot_routines") &&
+                Boolean(
+                  db
+                    .prepare(
+                      "SELECT 1 FROM bot_routines WHERE routine_id = ? AND bot_id = ? LIMIT 1",
+                    )
+                    .get(routineId, botId),
+                )) ||
+              (hasTable("bot_watch_cursors") &&
+                Boolean(
+                  db
+                    .prepare(
+                      "SELECT 1 FROM bot_watch_cursors WHERE routine_id = ? AND bot_id = ? LIMIT 1",
+                    )
+                    .get(routineId, botId),
+                )));
+          if (ownedByBot) {
+            triggerRow = legacyRow;
+          }
+        }
+      }
+    } else {
+      triggerRow = db
+        .prepare("SELECT state FROM trigger_routine_state WHERE routine_id = ?")
+        .get(routineId) as { state?: string } | undefined;
+    }
+    if (triggerRow) {
+      foundRoutineRecord = true;
+      if (triggerRow.state !== "enabled") {
+        return false;
+      }
+    }
+  }
+
+  if (hasTable("bot_watch_cursors")) {
+    const watchRow = db
+      .prepare(
+        "SELECT watch_disabled FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ? LIMIT 1",
+      )
+      .get(botId, routineId) as { watch_disabled?: number } | undefined;
+    if (watchRow) {
+      foundRoutineRecord = true;
+      if (watchRow.watch_disabled === 1) {
+        return false;
+      }
+    }
+  }
+
+  if (hasTable("bot_routines")) {
+    const routineRow = db
+      .prepare(
+        "SELECT state, watch_disabled FROM bot_routines WHERE bot_id = ? AND routine_id = ? LIMIT 1",
+      )
+      .get(botId, routineId) as { state?: string; watch_disabled?: number } | undefined;
+    if (routineRow) {
+      foundRoutineRecord = true;
+      if (routineRow.state !== "active" || routineRow.watch_disabled === 1) {
+        return false;
+      }
+    }
+  }
+
+  return foundRoutineRecord;
 }

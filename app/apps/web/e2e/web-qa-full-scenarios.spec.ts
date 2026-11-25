@@ -452,7 +452,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     const modal = page.getByTestId("bot-pack-installer-modal");
     await expect(modal).toBeVisible();
     await modal.getByRole("checkbox").check();
-    await modal.getByRole("button", { name: "Confirm L0 Install" }).click();
+    await modal.getByRole("button", { name: "안전 모드로 추가" }).click();
     await expect(modal).toBeHidden();
     const thread = page.getByTestId("bot-thread-view");
     await expect(thread).toBeVisible();

@@ -1,7 +1,7 @@
 import type { ProjectSource } from "@codeden/contracts";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { FolderOpen, GitBranch } from "lucide-react";
+import { FolderOpen, GitBranch, Info } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -17,7 +17,6 @@ import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { platform } from "@/lib/platform";
 import { snapshotQuery } from "@/lib/snapshot-query";
-import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 import { FolderBrowser } from "./folder-browser";
 import { NativeFolderField } from "./native-folder-field";
@@ -77,7 +76,7 @@ export function ProjectSourcePicker({
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-2">
+      <div className="grid grid-cols-2 gap-3.5">
         {(
           [
             ["folder", FolderOpen, "Local folder", "Choose a repository on this machine."],
@@ -94,21 +93,11 @@ export function ProjectSourcePicker({
             type="button"
             aria-pressed={source === id}
             onClick={() => setSource(id)}
-            className={cn(
-              "rounded-[var(--r-lg,12px)] border p-3.5 text-left transition-colors",
-              source === id
-                ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
-                : "border-border bg-[var(--s1,var(--card))] hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--accent))]",
-            )}
+            className="pick transition-colors hover:bg-[var(--s2)]"
           >
-            <Icon
-              className={cn(
-                "mb-2 size-4",
-                source === id ? "text-[var(--ember,var(--primary))]" : "text-muted-foreground",
-              )}
-            />
-            <div className="text-[13.5px] font-semibold">{title}</div>
-            <div className="mt-0.5 text-2xs leading-snug text-muted-foreground">{desc}</div>
+            <Icon className="ic size-5" aria-hidden="true" />
+            <div className="t-ui mt-3 font-semibold text-foreground">{title}</div>
+            <div className="t-2xs ink3 mt-1 leading-snug">{desc}</div>
           </button>
         ))}
       </div>
@@ -126,6 +115,15 @@ export function ProjectSourcePicker({
           className="font-mono text-[13px]"
           autoFocus
         />
+      )}
+      {valid && (
+        <div className="card flex items-start gap-2.5 p-3.5">
+          <Info className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <p className="t-2xs ink3 leading-relaxed">
+            Adding a project does not start a run. It only registers the repository; work starts
+            when you send your first message.
+          </p>
+        </div>
       )}
       <div className="flex items-center justify-end gap-3">
         {pendingProjectId ? (

@@ -108,6 +108,28 @@ export {
   type RoomState,
 } from "@/components/ui/fsm";
 export {
+  GENUI_ALLOWED_KINDS,
+  GENUI_FORBIDDEN_KINDS,
+  type GenUiAllowedKind,
+  type GenUiBlock,
+  type GenUiChoiceItem,
+  type GenUiChoiceListBlock,
+  type GenUiForbiddenKind,
+  type GenUiFormBlock,
+  type GenUiFormField,
+  GenUiFrame,
+  type GenUiFrameProps,
+  type GenUiPreviewCardBlock,
+  type GenUiProgressGroupBlock,
+  type GenUiProgressItem,
+  GenUiSurface,
+  type GenUiSurfaceProps,
+  type GenUiTableBlock,
+  type GenUiToggleGroupBlock,
+  type GenUiToggleItem,
+  type GenUiUnknownBlock,
+} from "@/components/ui/genui";
+export {
   ContainmentGradeBanner,
   type ContainmentGradeBannerProps,
   GlobalHaltControl,

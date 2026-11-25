@@ -9,14 +9,61 @@ import {
   ShieldAlert,
   XCircle,
 } from "lucide-react";
+import type * as React from "react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { AuthoritySummary } from "@/components/ui/authority";
+import { Badge, type DsStatusTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import type { KeyValueItem } from "@/components/ui/card";
 import { useClient } from "@/lib/api";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { afPendingMessage } from "./af-feedback";
 import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-scope-badge";
 import { AfTextDecision } from "./af-text-decision";
+
+function kindTone(kind: string): DsStatusTone {
+  switch (kind) {
+    case "pr_review":
+      return "done";
+    case "run_failed":
+    case "attach_failed":
+      return "failed";
+    case "conflict":
+    case "setup_change":
+    case "cleanup_failed":
+      return "refusal";
+    case "message":
+      return "idle";
+    default:
+      return "needs";
+  }
+}
+
+function kindLabel(kind: string): string {
+  switch (kind) {
+    case "approval":
+      return "승인 요청";
+    case "question":
+      return "질문 / 결정";
+    case "spec_approval":
+      return "규격 승인";
+    case "run_failed":
+      return "실행 실패";
+    case "pr_review":
+      return "PR 준비됨";
+    case "cleanup_failed":
+      return "정리 실패";
+    case "setup_change":
+      return "설정 변경";
+    case "attach_failed":
+      return "세션 연결 실패";
+    case "conflict":
+      return "파일 충돌";
+    default:
+      return kind;
+  }
+}
 
 export function AfInboxCard({ item }: { item: InboxItem }) {
   const client = useClient();
@@ -34,6 +81,10 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
     (item.projectId
       ? afState?.projects.find((p) => p.id === item.projectId)?.scope?.grade
       : undefined) ?? afState?.scope?.grade;
+  const conflictFiles =
+    item.kind === "conflict" && Array.isArray(afPayload?.files)
+      ? afPayload.files.filter((f): f is string => typeof f === "string")
+      : [];
 
   const handleAction = async (overrideBody?: Record<string, unknown>) => {
     if (!op || !body) return false;
@@ -61,67 +112,90 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
     }
   };
 
-  const kindLabel = () => {
-    const kind = item.kind as string;
-    switch (kind) {
-      case "approval":
-        return "승인 요청";
-      case "question":
-        return "질문 / 결정";
-      case "spec_approval":
-        return "규격 승인";
-      case "run_failed":
-        return "실행 실패";
-      case "pr_review":
-        return "PR 준비됨";
-      case "cleanup_failed":
-        return "정리 실패";
-      case "attach_failed":
-        return "세션 연결 실패";
-      case "conflict":
-        return "파일 충돌";
-      default:
-        return item.kind;
-    }
-  };
+  const tone = kindTone(item.kind);
+  const summaryItems: KeyValueItem[] = [
+    { key: "kind", label: "Kind", value: <span className="mono">{item.kind}</span> },
+    ...(op
+      ? [
+          {
+            key: "op",
+            label: "Action",
+            value: (
+              <span className="mono">
+                af {op}
+                {typeof action?.op === "string" ? ` · ${action.op}` : ""}
+              </span>
+            ),
+          },
+        ]
+      : []),
+    ...(projectGrade
+      ? [
+          {
+            key: "grade",
+            label: "Scope",
+            value: <span className="mono">Grade {projectGrade}</span>,
+          },
+        ]
+      : []),
+    ...(typeof body?.run_id === "string"
+      ? [{ key: "run", label: "Run", value: <span className="mono">{body.run_id}</span> }]
+      : []),
+    ...(typeof body?.card_id === "string"
+      ? [{ key: "card", label: "Card", value: <span className="mono">{body.card_id}</span> }]
+      : []),
+  ];
 
   return (
     <div
       data-testid={`af-inbox-entry-${item.id}`}
-      className="rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_28%,var(--line,var(--border)))] bg-[var(--s1,var(--card))] p-4 space-y-3 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      className="space-y-3 rounded-[var(--r-xl,16px)] border bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      style={{
+        borderColor: `color-mix(in oklch, var(--${tone}) 30%, var(--line, var(--border)))`,
+      }}
     >
-      <div className="flex items-center gap-2">
-        <span className="inline-flex items-center rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2 py-0.5 font-mono text-3xs font-medium uppercase text-[var(--needs,var(--status-waiting))]">
-          {kindLabel()}
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge tone={tone}>{kindLabel(item.kind)}</Badge>
+        <h3 className="min-w-0 flex-1 text-sm font-semibold text-[var(--fg,var(--foreground))]">
+          {item.title}
+        </h3>
+        <span
+          data-testid="af-readonly-badge"
+          className="badge plain"
+          style={{ "--tone": "var(--idle)" } as React.CSSProperties}
+        >
+          af · read-only
         </span>
-        <h3 className="text-sm font-semibold text-[var(--fg,var(--foreground))]">{item.title}</h3>
       </div>
 
-      {item.body && (
-        <p className="text-xs text-[var(--fg3,var(--muted-foreground))] whitespace-pre-wrap leading-relaxed">
-          {item.body}
-        </p>
-      )}
-
-      {item.kind === "conflict" &&
-        Array.isArray(afPayload?.files) &&
-        afPayload.files.length > 0 && (
+      <AuthoritySummary
+        heading="AgentFlow verified summary · ActionDescriptor"
+        items={summaryItems}
+      >
+        {conflictFiles.length > 0 && (
           <div
             data-testid="af-inbox-conflict-files"
-            className="flex flex-wrap gap-1.5 font-mono text-3xs text-[var(--needs,var(--status-waiting))]"
+            className="mt-2.5 flex flex-wrap gap-1.5 font-mono text-3xs"
           >
-            {afPayload.files
-              .filter((f): f is string => typeof f === "string")
-              .map((file) => (
-                <span
-                  key={file}
-                  className="rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2 py-0.5"
-                >
-                  {file}
-                </span>
-              ))}
+            {conflictFiles.map((file) => (
+              <span
+                key={file}
+                className="chip"
+                style={{ "--tone": "var(--refusal)" } as React.CSSProperties}
+              >
+                {file}
+              </span>
+            ))}
           </div>
         )}
+      </AuthoritySummary>
+
+      {item.body && (
+        <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
+          <span className="bh">Bot text (reference only · not verified input)</span>
+          <p className="m-0 whitespace-pre-wrap break-words">{item.body}</p>
+        </div>
+      )}
 
       {bestEffortNotice && (
         <div
@@ -224,6 +298,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
               size="sm"
               disabled={busy}
               data-testid="af-inbox-publish"
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               onClick={() => void handleAction()}
             >
               <GitPullRequest className="mr-1.5 size-3.5" />

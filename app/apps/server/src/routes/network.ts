@@ -1,5 +1,7 @@
 import {
   type AuthStatus,
+  MOBILE_SESSION_DAYS,
+  MobileScope,
   PairExchangeRequest,
   SetNetworkAccessRequest,
   SetNetworkPasswordRequest,
@@ -11,6 +13,7 @@ import {
 } from "@codeden/contracts";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { z } from "zod";
 import { type AfdeskFlags, isAfdeskFeatureEnabled } from "../afdesk-flags";
 import type { NetworkAccess } from "../network/access";
 import { getRequestMobileSession } from "../network/ingress";
@@ -18,14 +21,30 @@ import { PasswordRuleError } from "../network/store";
 import { TailscaleCliError } from "../network/tailscale";
 import type { TailscaleMobileManager } from "../network/tailscale-mobile";
 import { isRemoteRequest, isTailscaleIngress, peerAddress } from "../security";
-import { badRequest, forbidden, notFound, ServiceError } from "../services/errors";
+import { badRequest, conflict, forbidden, notFound, ServiceError } from "../services/errors";
+import {
+  buildMobilePairPayload,
+  isAllowedTailscaleOrigin,
+  type MobilePairCredential,
+  probeTailscaleStatus,
+  type TailscaleProbeResult,
+} from "../services/network/tailscale";
 import { tokensEqual } from "../token";
 import { featureDisabledResponse, featureGateMiddleware } from "./feature-guard";
 import { jsonBody } from "./validate";
 
+const MobilePairRequestSchema = z
+  .object({
+    scope: MobileScope.default("mobile:standard"),
+    deviceLabel: z.string().trim().min(1).max(120).optional(),
+    mode: z.enum(["auto", "exchange", "token"]).default("auto"),
+  })
+  .strict();
+
 export interface NetworkRouteContext {
   network: NetworkAccess;
   tailscale?: TailscaleMobileManager;
+  probeTailscale?: () => Promise<TailscaleProbeResult>;
   /** Remote session cookie name (includes the port). */
   sessionCookie: () => string;
   /** Install-token cookie name, to tell whether a local browser is signed in. */
@@ -56,6 +75,88 @@ function resolvePairExchangePeerKey(c: Context): string {
   if (forwarded) return `xff:${forwarded}`;
   const addr = peerAddress(c).trim().toLowerCase();
   return addr ? `ip:${addr}` : "unknown";
+}
+
+function requireLocalOwnerAuth(c: Context, ctx: NetworkRouteContext): Response | null {
+  const authHeader = c.req.header("authorization");
+  const bearer = authHeader?.toLowerCase().startsWith("bearer ")
+    ? authHeader.slice(7).trim()
+    : undefined;
+  const cookie = getCookie(c, ctx.tokenCookie());
+  if (!tokensEqual(bearer, ctx.token) && !tokensEqual(cookie, ctx.token)) {
+    return c.json(
+      {
+        error: {
+          code: "unauthorized",
+          message: "Local owner authentication is required.",
+        },
+      },
+      401,
+    );
+  }
+  return null;
+}
+
+function validateMobilePairOrigin(
+  c: Context,
+  ctx: NetworkRouteContext,
+  probe: TailscaleProbeResult,
+): Response | null {
+  c.header("Vary", "Origin");
+  const origin = c.req.header("origin");
+  if (origin === undefined) return null;
+  const lanHosts = ctx.network
+    .candidates()
+    .filter((entry) => entry.kind === "lan")
+    .map((entry) => entry.host);
+  const serveStatus = ctx.tailscale?.status() ?? null;
+  const allowed = isAllowedTailscaleOrigin(origin, {
+    expectedOrigin: ctx.tailscale?.expectedOrigin() ?? null,
+    magicDnsName: serveStatus?.magicDnsName ?? probe.magicDnsName,
+    servePort: serveStatus?.servePort,
+    tailscaleIps: probe.tailscaleIps,
+    serverPort: ctx.network.port,
+    lanHosts,
+  });
+  if (!allowed) {
+    return c.json(
+      {
+        error: {
+          code: "forbidden_origin",
+          message: "Origin is not allowed for Tailscale mobile pairing.",
+        },
+      },
+      403,
+    );
+  }
+  c.header("Access-Control-Allow-Origin", origin);
+  c.header("Access-Control-Allow-Headers", "Authorization, Content-Type");
+  c.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  return null;
+}
+
+function resolvePairingBoundHost(ctx: NetworkRouteContext, probe: TailscaleProbeResult): string {
+  const serveHost = ctx.tailscale?.expectedHost();
+  if (serveHost) return serveHost;
+  if (probe.connected && probe.magicDnsName) {
+    return probe.httpsServeEnabled
+      ? probe.magicDnsName
+      : `${probe.magicDnsName}:${ctx.network.port}`;
+  }
+  if (probe.connected && probe.tailscaleIpv4) {
+    return `${probe.tailscaleIpv4}:${ctx.network.port}`;
+  }
+  const lan = ctx.network.candidates().find((entry) => entry.kind === "lan");
+  if (lan) return `${lan.host}:${ctx.network.port}`;
+  return `127.0.0.1:${ctx.network.port}`;
+}
+
+function extractEnvFromQrUri(qrUri: string): string | undefined {
+  try {
+    return new URL(qrUri).searchParams.get("env") ?? undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function setNoStore(c: Context): void {
@@ -166,9 +267,114 @@ export function networkRoutes(ctx: NetworkRouteContext) {
       ctx.tailscale?.revokeAllSessions();
       return c.json(statusFor(c));
     })
-    .get("/tailscale", tailscaleGuard, (c) => {
+    .get("/tailscale", tailscaleGuard, async (c) => {
       requireLocal(c);
-      return c.json(requireTailscale(ctx).status());
+      const status = requireTailscale(ctx).status();
+      const wantProbe = c.req.query("probe");
+      if (wantProbe === "1" || wantProbe === "true") {
+        setNoStore(c);
+        const vpn = await (ctx.probeTailscale ?? probeTailscaleStatus)();
+        return c.json({ ...status, vpn });
+      }
+      return c.json(status);
+    })
+    .get("/tailscale/probe", async (c) => {
+      requireLocal(c);
+      const unauthorized = requireLocalOwnerAuth(c, ctx);
+      if (unauthorized) return unauthorized;
+      setNoStore(c);
+      const probe = await (ctx.probeTailscale ?? probeTailscaleStatus)();
+      return c.json(probe);
+    })
+    .get("/mobile-pair", async (c) => {
+      requireLocal(c);
+      const unauthorized = requireLocalOwnerAuth(c, ctx);
+      if (unauthorized) return unauthorized;
+      setNoStore(c);
+      const probe = await (ctx.probeTailscale ?? probeTailscaleStatus)();
+      const originDenied = validateMobilePairOrigin(c, ctx, probe);
+      if (originDenied) return originDenied;
+      return c.json(
+        buildMobilePairPayload({
+          probe,
+          serveStatus: ctx.tailscale?.status() ?? null,
+          networkCandidates: network.candidates(),
+          serverPort: network.port,
+          token: null,
+          pairing: null,
+        }),
+      );
+    })
+    .post("/mobile-pair", async (c) => {
+      requireLocal(c);
+      const unauthorized = requireLocalOwnerAuth(c, ctx);
+      if (unauthorized) return unauthorized;
+      setNoStore(c);
+      const raw = await c.req.json().catch(() => ({}));
+      const parsed = MobilePairRequestSchema.safeParse(raw);
+      if (!parsed.success) {
+        throw badRequest("Invalid mobile pairing request.");
+      }
+      const probe = await (ctx.probeTailscale ?? probeTailscaleStatus)();
+      const originDenied = validateMobilePairOrigin(c, ctx, probe);
+      if (originDenied) return originDenied;
+      const { scope, deviceLabel, mode } = parsed.data;
+      const serveEnabled = ctx.tailscale?.enabled === true;
+      const useExchange = mode === "exchange" || (mode === "auto" && serveEnabled);
+      if (useExchange) {
+        if (!ctx.tailscale || !serveEnabled) {
+          throw conflict(
+            "Enable Tailscale Serve before requesting exchange pairing.",
+            "tailscale_not_enabled",
+          );
+        }
+        const opened = await ctx.tailscale.openPairing({ scope });
+        const pairing: MobilePairCredential = {
+          mode: "exchange",
+          scope: opened.scope,
+          host: opened.host,
+          expiresAt: opened.expiresAt,
+          pairId: opened.pairId,
+          code: opened.code,
+          env: extractEnvFromQrUri(opened.qrUri),
+          qrUri: opened.qrUri,
+        };
+        return c.json(
+          buildMobilePairPayload({
+            probe,
+            serveStatus: ctx.tailscale.status(),
+            networkCandidates: network.candidates(),
+            serverPort: network.port,
+            token: null,
+            pairing,
+          }),
+        );
+      }
+      const boundHost = resolvePairingBoundHost(ctx, probe);
+      const { token, session } = network.store.createSession({
+        label: deviceLabel ?? "AgentFlow Mobile",
+        address: "mobile-pair",
+        scope,
+        boundHost,
+        ttlDays: MOBILE_SESSION_DAYS,
+      });
+      const pairing: MobilePairCredential = {
+        mode: "token",
+        scope,
+        host: boundHost,
+        expiresAt: session.expiresAt,
+        sessionId: session.id,
+      };
+      return c.json(
+        buildMobilePairPayload({
+          probe,
+          serveStatus: ctx.tailscale?.status() ?? null,
+          networkCandidates: network.candidates(),
+          serverPort: network.port,
+          token,
+          pairing,
+        }),
+      );
     })
     .post("/tailscale/enable", tailscaleGuard, async (c) => {
       requireLocal(c);

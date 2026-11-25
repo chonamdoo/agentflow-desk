@@ -169,4 +169,36 @@ describe("SetupChecklist primary vs optional providers", () => {
     expect(mainList.querySelector('[data-check="gemini"]')).not.toBeNull();
     expect(screen.queryByTestId("setup-optional-providers")).toBeNull();
   });
+
+  it("renders wlist/wrow/mk status attributes, terminal hint banner, and no-provider failure notice", async () => {
+    const client = createMockClient();
+    vi.spyOn(client, "getSetupStatus").mockResolvedValue(makeSetupStatus());
+
+    renderWithClient(<SetupChecklist />, client);
+
+    const mainList = await screen.findByTestId("setup-checklist");
+    await within(mainList).findByText("Codex");
+    expect(mainList.classList.contains("wlist")).toBe(true);
+    expect(mainList.querySelector('[data-check="claude"] .mk')?.getAttribute("data-r")).toBe("ok");
+    expect(mainList.querySelector('[data-check="codex"] .mk')?.getAttribute("data-r")).toBe("warn");
+    const hint = await screen.findByTestId("setup-terminal-hint");
+    expect(hint.textContent).toContain("codex login");
+  });
+
+  it("shows no-provider guidance card when setup status is not ready", async () => {
+    const client = createMockClient();
+    const unready: SetupStatus = {
+      ...makeSetupStatus({ claude: "missing", codex: "missing", agy: "missing" }),
+      ready: false,
+    };
+    vi.spyOn(client, "getSetupStatus").mockResolvedValue(unready);
+
+    renderWithClient(<SetupChecklist />, client);
+
+    const mainList = await screen.findByTestId("setup-checklist");
+    await within(mainList).findByText("Claude Code");
+    expect(mainList.querySelector('[data-check="claude"] .mk')?.getAttribute("data-r")).toBe("no");
+    const notice = await screen.findByTestId("setup-no-providers-notice");
+    expect(notice.textContent).toMatch(/Skip setup/i);
+  });
 });

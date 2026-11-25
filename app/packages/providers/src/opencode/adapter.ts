@@ -17,6 +17,7 @@ import { fallbackOpenCodeModels, modelEfforts } from "./models";
 import { OpenCodeUtilityModel } from "./one-shot";
 import { guardPluginDir } from "./plugin";
 import { type OpenCodeProbe, probeOpenCode } from "./probe";
+import type { CatalogPolling } from "./ready";
 import { OpenCodeSession } from "./session";
 
 export const OPENCODE_PROVIDER_ID = "opencode";
@@ -57,6 +58,7 @@ export interface OpenCodeAdapterOptions {
   modelPollIntervalMs?: number;
   /** Skip the env-guard plugin (tests with a fake server). */
   noGuardPlugin?: boolean;
+  catalog?: CatalogPolling;
 }
 
 /** OpenCode through a private `opencode serve` per session, over its v2 HTTP API (§7.2). */
@@ -155,16 +157,21 @@ export class OpenCodeAdapter implements ProviderAdapter {
   }
 
   utilityModel(): UtilityModel {
-    return new OpenCodeUtilityModel(() => this.executable());
+    return new OpenCodeUtilityModel(() => this.executable(), this.options.catalog);
+  }
+
+  private probeOptions() {
+    return {
+      timeoutMs: this.options.probeTimeoutMs,
+      modelWaitMs: this.options.modelWaitMs,
+      modelPollIntervalMs: this.options.modelPollIntervalMs,
+      ...(this.options.catalog ? { catalog: this.options.catalog } : {}),
+    };
   }
 
   /** One probe at a time; its models replace the catalog. Rejects on failure. */
   private probe(exe: ResolvedCommand): Promise<OpenCodeProbe> {
-    this.probing ??= probeOpenCode(exe, {
-      timeoutMs: this.options.probeTimeoutMs,
-      modelWaitMs: this.options.modelWaitMs,
-      modelPollIntervalMs: this.options.modelPollIntervalMs,
-    })
+    this.probing ??= probeOpenCode(exe, this.probeOptions())
       .then(
         (result) => {
           if (result.models.length) this.setModels(result.models, exe);

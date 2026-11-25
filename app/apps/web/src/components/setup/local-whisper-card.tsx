@@ -23,12 +23,15 @@ export function LocalWhisperCard({ recommended }: { recommended: boolean }) {
   const model = local.data?.models.find((m) => m.id === dictation.local.model);
   const supported = local.data?.supported ?? true;
   return (
-    <div className="px-5 py-3.5" data-testid="local-whisper-card">
-      <div className="flex items-center gap-3.5">
-        <Cpu className="size-4 text-muted-foreground" />
-        <div className="flex-1">
-          <div className="text-[13.5px] font-medium">Use local Whisper for dictation</div>
-          <div className="text-2xs text-muted-foreground">
+    <div
+      className="shadow-[inset_0_-1px_0_var(--line)] last:shadow-none"
+      data-testid="local-whisper-card"
+    >
+      <div className="wrow !shadow-none">
+        <Cpu className="ic size-5" aria-hidden="true" />
+        <div className="min-w-0">
+          <div className="t-ui font-medium text-foreground">Use local Whisper for dictation</div>
+          <div className="t-2xs ink3 mt-0.5">
             {!supported
               ? (local.data?.unsupportedReason ?? "Not available on this machine.")
               : recommended
@@ -49,7 +52,7 @@ export function LocalWhisperCard({ recommended }: { recommended: boolean }) {
         />
       </div>
       {using && (
-        <div className="mt-3 flex flex-col gap-3 pl-7">
+        <div className="flex flex-col gap-3 pr-5 pb-4 pl-[60px]">
           <WhisperModelSelect
             status={local.data}
             value={dictation.local.model}

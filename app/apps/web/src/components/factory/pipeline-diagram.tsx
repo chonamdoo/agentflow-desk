@@ -119,10 +119,9 @@ function Node({
   return (
     <div
       className={cn(
-        "relative flex min-h-[64px] min-w-0 flex-col items-center gap-1.5 rounded-xl border bg-[var(--s1,var(--card))] px-2 pt-3.5 pb-2 text-center shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]",
-        active
-          ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_48%,transparent)] bg-[var(--s2,var(--card))] shadow-[0_0_0_3px_color-mix(in_oklch,var(--ember,var(--primary))_10%,transparent)]"
-          : "border-[var(--line,var(--border))]",
+        "node flex min-h-[64px] min-w-0 flex-col items-center gap-1.5 text-center",
+        active &&
+          "shadow-[inset_0_1px_0_var(--hl-2),inset_0_0_0_1px_color-mix(in_oklch,var(--running)_48%,transparent),var(--lift-1)]",
         className,
       )}
       data-testid="pipeline-node"

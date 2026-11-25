@@ -1,0 +1,577 @@
+import { cn } from "cn";
+import * as React from "react";
+import { BotProse } from "@/components/ui/authority";
+import { BotCharacter } from "@/components/ui/bot-character";
+import { Button } from "@/components/ui/button";
+import { DsIcon } from "@/components/ui/ds-icon";
+
+export const GENUI_ALLOWED_KINDS = [
+  "form",
+  "choice_list",
+  "progress_group",
+  "table",
+  "preview_card",
+  "toggle_group",
+] as const;
+
+export type GenUiAllowedKind = (typeof GENUI_ALLOWED_KINDS)[number];
+
+export const GENUI_FORBIDDEN_KINDS = [
+  "approval_button",
+  "card_state_badge",
+  "cost_metric",
+  "gate_result",
+  "authority_chrome",
+] as const;
+
+export type GenUiForbiddenKind = (typeof GENUI_FORBIDDEN_KINDS)[number];
+
+export interface GenUiFormField {
+  name: string;
+  label: string;
+  value?: string;
+  placeholder?: string;
+  required?: boolean;
+}
+
+export interface GenUiFormBlock {
+  kind: "form";
+  id?: string;
+  title?: string;
+  fields: readonly GenUiFormField[];
+  submitLabel?: string;
+  reviewNote?: string;
+}
+
+export interface GenUiChoiceItem {
+  id: string;
+  label: string;
+  detail?: string;
+  selected?: boolean;
+}
+
+export interface GenUiChoiceListBlock {
+  kind: "choice_list";
+  id?: string;
+  title?: string;
+  items: readonly GenUiChoiceItem[];
+}
+
+export interface GenUiProgressItem {
+  id: string;
+  label: string;
+  detail?: string;
+  percent: number;
+  statusLabel?: string;
+  done?: boolean;
+}
+
+export interface GenUiProgressGroupBlock {
+  kind: "progress_group";
+  id?: string;
+  title?: string;
+  timestamp?: string;
+  items: readonly GenUiProgressItem[];
+}
+
+export interface GenUiTableBlock {
+  kind: "table";
+  id?: string;
+  title?: string;
+  columns: readonly string[];
+  rows: readonly (readonly string[])[];
+}
+
+export interface GenUiPreviewCardBlock {
+  kind: "preview_card";
+  id?: string;
+  title: string;
+  description?: string;
+  url?: string;
+  statusText?: string;
+  live?: boolean;
+}
+
+export interface GenUiToggleItem {
+  id: string;
+  label: string;
+  detail?: string;
+  enabled: boolean;
+}
+
+export interface GenUiToggleGroupBlock {
+  kind: "toggle_group";
+  id?: string;
+  title?: string;
+  items: readonly GenUiToggleItem[];
+}
+
+export interface GenUiUnknownBlock {
+  kind: string;
+  id?: string;
+  title?: string;
+  text?: string;
+  fallbackText?: string;
+}
+
+type GenUiAllowedBlock =
+  | GenUiFormBlock
+  | GenUiChoiceListBlock
+  | GenUiProgressGroupBlock
+  | GenUiTableBlock
+  | GenUiPreviewCardBlock
+  | GenUiToggleGroupBlock;
+
+export type GenUiBlock = GenUiAllowedBlock | GenUiUnknownBlock;
+
+const FORBIDDEN_APPROVAL_LABEL_RE = /(?:승인|허용|확인|approve|allow|confirm)/i;
+
+function isAllowedBlock(block: GenUiBlock): block is GenUiAllowedBlock {
+  switch (block.kind) {
+    case "form":
+      return "fields" in block && Array.isArray(block.fields);
+    case "choice_list":
+    case "progress_group":
+    case "toggle_group":
+      return "items" in block && Array.isArray(block.items);
+    case "table":
+      return (
+        "columns" in block &&
+        Array.isArray(block.columns) &&
+        "rows" in block &&
+        Array.isArray(block.rows)
+      );
+    case "preview_card":
+      return "title" in block && typeof block.title === "string";
+    default:
+      return false;
+  }
+}
+
+function safeSubmitLabel(requested: string | undefined, locale: "ko" | "en"): string {
+  const fallback = locale === "en" ? "Send to review" : "보내기";
+  const trimmed = requested?.trim();
+  if (!trimmed || FORBIDDEN_APPROVAL_LABEL_RE.test(trimmed)) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+function isSafeHttpUrl(url: string | undefined): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function buildFallbackText(block: GenUiUnknownBlock, locale: "ko" | "en"): string {
+  const body = block.fallbackText ?? block.text ?? block.title;
+  if (body && body.trim().length > 0) {
+    return body;
+  }
+  return locale === "en"
+    ? `Unsupported agent UI block (${block.kind}) rendered as plain text.`
+    : `허용 목록 밖의 에이전트 UI(${block.kind})를 일반 텍스트로 표시했습니다.`;
+}
+
+export interface GenUiFrameProps extends React.ComponentProps<"section"> {
+  agentName: string;
+  hue?: string;
+  live?: boolean;
+  locale?: "ko" | "en";
+}
+
+export function GenUiFrame({
+  agentName,
+  hue,
+  live = false,
+  locale = "ko",
+  className,
+  style,
+  children,
+  ...props
+}: GenUiFrameProps) {
+  const resolvedStyle = hue ? ({ "--genui-hue": hue, ...style } as React.CSSProperties) : style;
+
+  return (
+    <section
+      data-slot="genui-frame"
+      data-authority="agent-rendered"
+      data-agent-name={agentName}
+      className={cn("genui", className)}
+      style={resolvedStyle}
+      {...props}
+    >
+      <p data-slot="genui-provenance" className="genui-head">
+        <DsIcon name="layers" size={13} />
+        {locale === "en" ? (
+          <span>
+            Rendered by <span className="by">{agentName}</span>
+          </span>
+        ) : (
+          <span>
+            이 영역은 <span className="by">{agentName}</span>가 그렸습니다
+          </span>
+        )}
+        {live && (
+          <span className="live">
+            <i aria-hidden="true" />
+            <span>{locale === "en" ? "Live" : "실시간"}</span>
+          </span>
+        )}
+      </p>
+      {children}
+    </section>
+  );
+}
+
+function GenUiFormRenderer({
+  block,
+  locale,
+  onSubmitReview,
+}: {
+  block: GenUiFormBlock;
+  locale: "ko" | "en";
+  onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
+}) {
+  const [values, setValues] = React.useState<Record<string, string>>(() =>
+    Object.fromEntries(block.fields.map((field) => [field.name, field.value ?? ""])),
+  );
+
+  const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    onSubmitReview?.({ blockId: block.id, values: { ...values } });
+  };
+
+  return (
+    <form data-slot="genui-form" onSubmit={handleSubmit} className="flex flex-col gap-3">
+      {block.title && <p className="t-ui text-fg">{block.title}</p>}
+      {block.fields.map((field) => (
+        <label key={field.name} className="grid gap-1.5">
+          <span className="t-3xs text-fg4">{field.label}</span>
+          <input
+            type="text"
+            name={field.name}
+            required={field.required}
+            placeholder={field.placeholder}
+            value={values[field.name] ?? ""}
+            onChange={(event) =>
+              setValues((prev) => ({ ...prev, [field.name]: event.target.value }))
+            }
+            className="in"
+          />
+        </label>
+      ))}
+      <div className="mt-1 flex items-center gap-3">
+        <span className="flex-1 t-3xs text-fg4">
+          {block.reviewNote ??
+            (locale === "en"
+              ? "Submits to an approval card before executing"
+              : "보내면 승인 카드로 올라갑니다")}
+        </span>
+        <Button type="submit" variant="action" size="sm">
+          {safeSubmitLabel(block.submitLabel, locale)}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function GenUiChoiceListRenderer({
+  block,
+  onSelectChoice,
+}: {
+  block: GenUiChoiceListBlock;
+  onSelectChoice?: (choiceId: string, blockId?: string) => void;
+}) {
+  const [selectedId, setSelectedId] = React.useState<string | undefined>(
+    () => block.items.find((item) => item.selected)?.id,
+  );
+
+  return (
+    <div data-slot="genui-choice-list" className="flex flex-col gap-1.5">
+      {block.title && <p className="mb-1.5 t-ui text-fg">{block.title}</p>}
+      {block.items.map((item) => {
+        const active = selectedId === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            aria-pressed={active}
+            onClick={() => {
+              setSelectedId(item.id);
+              onSelectChoice?.(item.id, block.id);
+            }}
+            className={cn(
+              "flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-3 py-2 text-left transition-colors",
+              active
+                ? "bg-s2 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--genui-hue,var(--agent-2))_50%,transparent)]"
+                : "bg-transparent hover:bg-s2/60",
+            )}
+          >
+            <span
+              className="shrink-0"
+              style={{ color: active ? "var(--genui-hue, var(--agent-2))" : "var(--fg4)" }}
+            >
+              <DsIcon name={active ? "check" : "idle"} size={15} />
+            </span>
+            <span className="grid min-w-0 flex-1 gap-0.5">
+              <span className="t-2xs text-fg">{item.label}</span>
+              {item.detail && <span className="t-3xs text-fg4">{item.detail}</span>}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function GenUiProgressGroupRenderer({
+  block,
+  agentName,
+  locale,
+}: {
+  block: GenUiProgressGroupBlock;
+  agentName: string;
+  locale: "ko" | "en";
+}) {
+  return (
+    <div data-slot="genui-progress-group">
+      {(block.title || block.timestamp) && (
+        <div className="mb-2.5 flex items-center gap-2">
+          {block.title && <p className="flex-1 t-ui text-fg">{block.title}</p>}
+          {block.timestamp && <span className="t-3xs text-fg4">{block.timestamp}</span>}
+        </div>
+      )}
+      {block.items.map((item) => {
+        const pct = Math.max(0, Math.min(100, Math.round(item.percent)));
+        const done = item.done ?? pct >= 100;
+        const pctText =
+          item.statusLabel ?? (done ? (locale === "en" ? "Done" : "완료") : `${pct}%`);
+        return (
+          <div key={item.id} className="genui-progress">
+            <span className="justify-self-center">
+              <BotCharacter
+                seed={`${agentName}:${item.id}`}
+                size={20}
+                ground="s1"
+                showPip={false}
+                state={done ? "READY_TO_MERGE" : "WORKING"}
+              />
+            </span>
+            <span className="grid min-w-0 gap-0.5">
+              <span className="t-2xs text-fg2">{item.label}</span>
+              {item.detail && <span className="t-3xs text-fg4">{item.detail}</span>}
+            </span>
+            <span className="mono t-2xs text-fg3">{pctText}</span>
+            <span
+              className="genui-bar"
+              role="progressbar"
+              aria-valuenow={pct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <i style={{ inlineSize: `${pct}%` }} data-done={done ? "true" : undefined} />
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function uniqueKeys(items: readonly string[]): string[] {
+  const seen = new Map<string, number>();
+  return items.map((raw) => {
+    const count = (seen.get(raw) ?? 0) + 1;
+    seen.set(raw, count);
+    return count === 1 ? raw : `${raw}#${count}`;
+  });
+}
+
+function GenUiTableRenderer({ block }: { block: GenUiTableBlock }) {
+  const columnKeys = uniqueKeys(block.columns);
+  const rowKeys = uniqueKeys(block.rows.map((row) => row.join("\u001f")));
+
+  return (
+    <div data-slot="genui-table">
+      {block.title && <p className="mb-2.5 t-ui text-fg">{block.title}</p>}
+      <div className="overflow-x-auto">
+        <table className="dt">
+          <thead>
+            <tr>
+              {block.columns.map((column, colIdx) => (
+                <th key={columnKeys[colIdx]}>{column}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {block.rows.map((row, rowIdx) => {
+              const cellKeys = uniqueKeys(row);
+              return (
+                <tr key={rowKeys[rowIdx]}>
+                  {row.map((cell, cellIdx) => (
+                    <td key={`${rowKeys[rowIdx]}:${cellKeys[cellIdx]}`}>{cell}</td>
+                  ))}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function GenUiPreviewCardRenderer({ block }: { block: GenUiPreviewCardBlock }) {
+  const safeHref = isSafeHttpUrl(block.url) ? block.url : undefined;
+  return (
+    <div data-slot="genui-preview-card" className="genui-preview">
+      <div className="genui-preview-media">
+        <DsIcon name="files" size={20} />
+      </div>
+      <div className="p-3">
+        <div className="flex items-center gap-2">
+          <span className="flex-1 t-ui text-fg">{block.title}</span>
+          {block.statusText && <span className="t-3xs text-fg3">{block.statusText}</span>}
+        </div>
+        {block.description && <p className="mt-1.5 t-2xs text-fg3">{block.description}</p>}
+        {block.url && (
+          <p className="mt-2 t-2xs" style={{ color: "var(--genui-hue, var(--agent-2))" }}>
+            {safeHref ? (
+              <a href={safeHref} target="_blank" rel="noopener noreferrer" className="underline">
+                {block.url}
+              </a>
+            ) : (
+              block.url
+            )}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function GenUiToggleGroupRenderer({
+  block,
+  locale,
+  onToggle,
+}: {
+  block: GenUiToggleGroupBlock;
+  locale: "ko" | "en";
+  onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
+}) {
+  const [states, setStates] = React.useState<Record<string, boolean>>(() =>
+    Object.fromEntries(block.items.map((item) => [item.id, item.enabled])),
+  );
+  const enabledCount = block.items.filter((item) => states[item.id] ?? item.enabled).length;
+
+  return (
+    <div data-slot="genui-toggle-group">
+      {block.title && (
+        <div className="mb-1.5 flex items-center gap-2">
+          <span className="flex-1 t-ui text-fg">{block.title}</span>
+          <span className="t-3xs text-fg4">
+            {locale === "en" ? `${enabledCount} on` : `${enabledCount}개 켜짐`}
+          </span>
+        </div>
+      )}
+      {block.items.map((item) => {
+        const checked = states[item.id] ?? item.enabled;
+        return (
+          <div key={item.id} className="genui-toggle-row">
+            <span className="grid min-w-0 flex-1 gap-0.5">
+              <span className="t-2xs text-fg">{item.label}</span>
+              {item.detail && <span className="t-3xs text-fg4">{item.detail}</span>}
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={checked}
+              aria-label={item.label}
+              className="genui-switch"
+              onClick={() => {
+                const next = !checked;
+                setStates((prev) => ({ ...prev, [item.id]: next }));
+                onToggle?.(item.id, next, block.id);
+              }}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export interface GenUiSurfaceProps
+  extends Omit<React.ComponentProps<"section">, "children" | "onSubmit" | "onToggle"> {
+  agentName: string;
+  block: GenUiBlock;
+  hue?: string;
+  locale?: "ko" | "en";
+  onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
+  onSelectChoice?: (choiceId: string, blockId?: string) => void;
+  onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
+}
+
+export function GenUiSurface({
+  agentName,
+  block,
+  hue,
+  locale = "ko",
+  onSubmitReview,
+  onSelectChoice,
+  onToggle,
+  ...props
+}: GenUiSurfaceProps) {
+  if (!isAllowedBlock(block)) {
+    const unknownBlock = block as GenUiUnknownBlock;
+    const heading =
+      locale === "en"
+        ? `Plain text fallback (${unknownBlock.kind})`
+        : `일반 텍스트로 전환됨 (${unknownBlock.kind})`;
+    return (
+      <GenUiFrame
+        agentName={agentName}
+        hue={hue}
+        locale={locale}
+        data-genui-kind={unknownBlock.kind}
+        data-genui-fallback="true"
+        {...props}
+      >
+        <BotProse heading={heading} text={buildFallbackText(unknownBlock, locale)} />
+      </GenUiFrame>
+    );
+  }
+
+  const live = block.kind === "preview_card" && Boolean(block.live);
+
+  return (
+    <GenUiFrame
+      agentName={agentName}
+      hue={hue}
+      live={live}
+      locale={locale}
+      data-genui-kind={block.kind}
+      {...props}
+    >
+      {block.kind === "form" && (
+        <GenUiFormRenderer block={block} locale={locale} onSubmitReview={onSubmitReview} />
+      )}
+      {block.kind === "choice_list" && (
+        <GenUiChoiceListRenderer block={block} onSelectChoice={onSelectChoice} />
+      )}
+      {block.kind === "progress_group" && (
+        <GenUiProgressGroupRenderer block={block} agentName={agentName} locale={locale} />
+      )}
+      {block.kind === "table" && <GenUiTableRenderer block={block} />}
+      {block.kind === "preview_card" && <GenUiPreviewCardRenderer block={block} />}
+      {block.kind === "toggle_group" && (
+        <GenUiToggleGroupRenderer block={block} locale={locale} onToggle={onToggle} />
+      )}
+    </GenUiFrame>
+  );
+}

@@ -29,6 +29,10 @@ export {
 export * from "./registry";
 export * from "./replay";
 export {
+  type VerifiedToolsLock,
+  verifyToolsLock,
+} from "./util/af-provider";
+export {
   type AgentEnvFilterOptions,
   agentEnv,
   isAllowedAgentEnvKey,
@@ -42,6 +46,19 @@ export {
 } from "./util/attachment-encoding";
 export { brokenInstallMessage } from "./util/detect-exe";
 export { type DiskStat, DiskWorkspace, tempPathFor } from "./util/disk-workspace";
+export {
+  type EnvelopeKind,
+  EnvelopeValidateError,
+  type EnvelopeValidateErrorCode,
+  type NormalizedExtensionEnvelope,
+  type NormalizedSubscriptionEnvelope,
+  SUBSCRIPTION_SOURCES,
+  type SubscriptionEnvelopeSource,
+  type SubscriptionEnvelopeTrust,
+  validateEnvelope,
+  validateExtensionEnvelope,
+  validateSubscriptionEnvelope,
+} from "./util/envelope-validate";
 export {
   isElectronRuntime,
   logSpawn,
@@ -60,13 +77,24 @@ export {
   type PreparedSpawnInput,
   type ProviderEnvOptions,
   type ProviderScopeTier,
+  type ResolveNativeExecOptions,
   resolveNativeProviderExec,
+  resolveNativeProviderExecInfo,
   SCOPE_TIER_BY_PROVIDER,
   scopeTierForProvider,
   spawnPreparedProcess,
   spawnWithEnvelope,
   stripPathIfPinned,
 } from "./util/execution-envelope";
+export {
+  DEFAULT_MAX_RPC_LINE_BYTES,
+  FrameRpcError,
+  type FrameRpcErrorCode,
+  frameRpcLines,
+  MAX_ALLOWED_RPC_LINE_BYTES,
+  validateJsonRpcFrame,
+  validateJsonRpcLine,
+} from "./util/frame-rpc";
 export { noAutoMaintenanceOverrides, withNoAutoMaintenanceEnv } from "./util/git-env";
 export { acquireInstallLock, type InstallLockOptions } from "./util/install-lock";
 export { type KnownLocationOptions, knownLocations } from "./util/known-locations";
@@ -89,6 +117,13 @@ export {
   sanitizePosixPath,
   usesLoginShellPath,
 } from "./util/login-shell-path";
+export {
+  MAX_MCP_REDACT_INPUT_BYTES,
+  McpRedactError,
+  type McpRedactErrorCode,
+  type RedactedMcpTarget,
+  redactMcpTarget,
+} from "./util/mcp-redact";
 export { resolveNpm } from "./util/npm";
 export { npmFailure, type RunNpmOptions, runNpm } from "./util/npm-run";
 export {
@@ -108,6 +143,31 @@ export {
   shellSyntax,
 } from "./util/shell-command";
 export { inspectFile, shimTarget } from "./util/shim";
+export {
+  computeShimReport,
+  MAX_SHIM_ZERO_DAYS,
+  ShimReportError,
+  type ShimReportErrorCode,
+} from "./util/shim-report";
+export {
+  MAX_SKILL_FILE_BYTES,
+  MAX_SKILL_MANIFEST_BYTES,
+  MAX_SKILL_RESOURCES,
+  SkillManifestError,
+  type SkillManifestErrorCode,
+  verifySkillManifest,
+} from "./util/skill-manifest";
+export {
+  fromSubscriptionStepWire,
+  SubscriptionFsmError,
+  type SubscriptionFsmErrorCode,
+  type SubscriptionStepAction,
+  type SubscriptionStepInput,
+  type SubscriptionStepWireOutput,
+  stepSubscription,
+  subscriptionStep,
+  toSubscriptionStepWire,
+} from "./util/subscription-fsm";
 export {
   expandWindowsVars,
   parseRegQuery,

@@ -15,6 +15,8 @@ export interface BotEventStoreSink {
   append(newEvents: NewEvent[]): RawEventEnvelope[];
 }
 
+export type BotRealtimeListener = (event: BotRealtimeEvent) => void;
+
 export interface BotRealtimeBroadcasterOptions {
   readonly hub: BotRealtimeSink;
   readonly store?: BotEventStoreSink;
@@ -27,12 +29,24 @@ export class BotRealtimeBroadcaster {
   private readonly store: BotEventStoreSink | undefined;
   private readonly persist: boolean;
   private readonly now: () => string;
+  private readonly listeners = new Set<BotRealtimeListener>();
 
   constructor(opts: BotRealtimeBroadcasterOptions) {
     this.hub = opts.hub;
     this.store = opts.store;
     this.persist = opts.persist ?? opts.store !== undefined;
     this.now = opts.now ?? (() => new Date().toISOString());
+  }
+
+  subscribe(listener: BotRealtimeListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  getListenerCount(): number {
+    return this.listeners.size;
   }
 
   emit<T extends BotEventType>(type: T, payload: BotEventPayloadInputMap[T]): BotRealtimeEvent {
@@ -53,6 +67,13 @@ export class BotRealtimeBroadcaster {
       ]);
     }
     this.hub.broadcastBotEvent(event);
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event);
+      } catch (err) {
+        console.error("BotRealtimeBroadcaster listener failed", err);
+      }
+    }
     return event;
   }
 

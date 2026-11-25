@@ -36,7 +36,7 @@ export function ScoutNode({
   const roundHint = <InfoHint label="rounds">{ROUND_HELP}</InfoHint>;
   return (
     <div
-      className="relative flex min-h-[64px] w-[132px] shrink-0 flex-col items-center gap-1 rounded-lg border border-foreground/30 bg-card px-2 pt-3.5 pb-2 text-center"
+      className="node flex min-h-[64px] w-[132px] shrink-0 flex-col items-center gap-1 text-center"
       data-testid="pipeline-scout"
     >
       <Badge kind="scout" hint={SCOUT_HELP} />

@@ -74,6 +74,7 @@ export interface RoutineConfig {
 
 export interface PersistedRoutineRuntimeState {
   routineId: string;
+  botId?: string | null;
   lastPrecheckSha256: string | null;
   consecutivePrecheckFailures: number;
   state: RoutineConfig["state"];
@@ -86,6 +87,7 @@ export type PrecheckExecutionResult =
 export type PrecheckExecutor = (
   routine: RoutineConfig,
   envelope: TriggerEnvelope,
+  signal?: AbortSignal,
 ) => Promise<PrecheckExecutionResult>;
 
 export interface FramedTurnInput {
@@ -108,6 +110,7 @@ export interface IncomingTriggerRequest {
   dmarcAligned?: boolean;
   pairedOwner?: boolean;
   mcpSessionVerified?: boolean;
+  signal?: AbortSignal;
 }
 
 export type TriggerTickResultKind =
@@ -153,15 +156,17 @@ export type TriggerIngestOutcome =
         | "rate_limited"
         | "inflight_limit"
         | "precheck_error"
-        | "queue_failed";
+        | "queue_failed"
+        | "subscription_aborted";
       routineState?: "enabled" | "paused" | "needs_you";
     };
 
 export interface TriggerDedupStorePort {
   hasActiveDedupKey(key: string, now: number): boolean;
   pruneExpiredDedup(now: number): void;
-  getRoutineState(routineId: string): PersistedRoutineRuntimeState | undefined;
+  getRoutineState(routineId: string, botId?: string): PersistedRoutineRuntimeState | undefined;
   saveRoutineState(state: PersistedRoutineRuntimeState): void;
+  deleteRoutineState?(routineId: string, botId?: string): void;
   commitOutcome(input: {
     dedupKeys: readonly string[];
     expiresAt: number;
@@ -170,6 +175,17 @@ export interface TriggerDedupStorePort {
   }): void;
   recordTick(tick: TriggerTickRecord): void;
   listTicks(routineId?: string): TriggerTickRecord[];
+}
+
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+  return cols.some((col) => col.name === column);
+}
+
+function hasTable(db: DatabaseSync, table: string): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?").get(table),
+  );
 }
 
 export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
@@ -196,6 +212,7 @@ export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
           );
           CREATE TABLE IF NOT EXISTS trigger_routine_state (
             routine_id TEXT PRIMARY KEY,
+            bot_id TEXT,
             last_precheck_sha256 TEXT,
             consecutive_precheck_failures INTEGER NOT NULL DEFAULT 0,
             state TEXT NOT NULL CHECK (state IN ('enabled', 'paused', 'needs_you'))
@@ -212,6 +229,44 @@ export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
       },
       { skipSchemaInit: opts.skipSchemaInit },
     );
+    if (!opts.skipSchemaInit && hasTable(this.db, "trigger_routine_state")) {
+      if (!hasColumn(this.db, "trigger_routine_state", "bot_id")) {
+        this.db.exec("ALTER TABLE trigger_routine_state ADD COLUMN bot_id TEXT");
+      }
+      this.backfillLegacyRoutineBotIds();
+    }
+  }
+
+  private backfillLegacyRoutineBotIds(): void {
+    const nullRows = this.db
+      .prepare("SELECT routine_id FROM trigger_routine_state WHERE bot_id IS NULL")
+      .all() as Array<{ routine_id: string }>;
+    if (nullRows.length === 0) return;
+    const hasRoutines = hasTable(this.db, "bot_routines");
+    const hasWatchCursors = hasTable(this.db, "bot_watch_cursors");
+    if (!hasRoutines && !hasWatchCursors) return;
+    const updateStmt = this.db.prepare(
+      "UPDATE trigger_routine_state SET bot_id = ? WHERE routine_id = ? AND bot_id IS NULL",
+    );
+    for (const row of nullRows) {
+      const owners = new Set<string>();
+      if (hasRoutines) {
+        const rOwners = this.db
+          .prepare("SELECT DISTINCT bot_id FROM bot_routines WHERE routine_id = ?")
+          .all(row.routine_id) as Array<{ bot_id: string }>;
+        for (const o of rOwners) owners.add(o.bot_id);
+      }
+      if (hasWatchCursors) {
+        const wOwners = this.db
+          .prepare("SELECT DISTINCT bot_id FROM bot_watch_cursors WHERE routine_id = ?")
+          .all(row.routine_id) as Array<{ bot_id: string }>;
+        for (const o of wOwners) owners.add(o.bot_id);
+      }
+      if (owners.size === 1) {
+        const onlyBotId = [...owners][0];
+        if (onlyBotId) updateStmt.run(onlyBotId, row.routine_id);
+      }
+    }
   }
 
   hasActiveDedupKey(key: string, now: number): boolean {
@@ -230,14 +285,23 @@ export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
     this.db.prepare("DELETE FROM trigger_dedup_keys WHERE expires_at <= ?").run(now);
   }
 
-  getRoutineState(routineId: string): PersistedRoutineRuntimeState | undefined {
-    const row = this.db
-      .prepare(
-        "SELECT routine_id, last_precheck_sha256, consecutive_precheck_failures, state FROM trigger_routine_state WHERE routine_id = ?",
-      )
-      .get(routineId) as
+  getRoutineState(routineId: string, botId?: string): PersistedRoutineRuntimeState | undefined {
+    const row = (
+      botId
+        ? this.db
+            .prepare(
+              "SELECT routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state FROM trigger_routine_state WHERE routine_id = ? AND (bot_id = ? OR bot_id IS NULL)",
+            )
+            .get(routineId, botId)
+        : this.db
+            .prepare(
+              "SELECT routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state FROM trigger_routine_state WHERE routine_id = ?",
+            )
+            .get(routineId)
+    ) as
       | {
           routine_id: string;
+          bot_id: string | null;
           last_precheck_sha256: string | null;
           consecutive_precheck_failures: number;
           state: RoutineConfig["state"];
@@ -246,6 +310,7 @@ export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
     if (!row) return undefined;
     return {
       routineId: row.routine_id,
+      botId: row.bot_id,
       lastPrecheckSha256: row.last_precheck_sha256,
       consecutivePrecheckFailures: row.consecutive_precheck_failures,
       state: row.state,
@@ -255,14 +320,33 @@ export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
   saveRoutineState(state: PersistedRoutineRuntimeState): void {
     this.db
       .prepare(
-        "INSERT INTO trigger_routine_state(routine_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, ?, ?, ?) ON CONFLICT(routine_id) DO UPDATE SET last_precheck_sha256 = excluded.last_precheck_sha256, consecutive_precheck_failures = excluded.consecutive_precheck_failures, state = excluded.state",
+        `INSERT INTO trigger_routine_state(routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(routine_id) DO UPDATE SET
+           bot_id = COALESCE(excluded.bot_id, trigger_routine_state.bot_id),
+           last_precheck_sha256 = excluded.last_precheck_sha256,
+           consecutive_precheck_failures = excluded.consecutive_precheck_failures,
+           state = excluded.state`,
       )
       .run(
         state.routineId,
+        state.botId ?? null,
         state.lastPrecheckSha256,
         state.consecutivePrecheckFailures,
         state.state,
       );
+  }
+
+  deleteRoutineState(routineId: string, botId?: string): void {
+    if (botId) {
+      this.db
+        .prepare(
+          "DELETE FROM trigger_routine_state WHERE routine_id = ? AND (bot_id = ? OR bot_id IS NULL)",
+        )
+        .run(routineId, botId);
+      return;
+    }
+    this.db.prepare("DELETE FROM trigger_routine_state WHERE routine_id = ?").run(routineId);
   }
 
   commitOutcome(input: {
@@ -358,6 +442,9 @@ export interface TriggerPipelineOptions {
   precheck?: PrecheckExecutor;
   store?: TriggerDedupStorePort;
   outbox?: TriggerOutboxBridgePort;
+  subscriptions?: {
+    abortRoutine(routineId: string, reason?: string): number;
+  };
   onRunQueued?: (
     runId: string,
     envelope: TriggerEnvelope,
@@ -458,7 +545,7 @@ export class TriggerPipeline {
   }
 
   registerRoutine(config: RoutineConfig): void {
-    const persisted = this.store?.getRoutineState(config.routineId);
+    const persisted = this.store?.getRoutineState(config.routineId, config.botId);
     const runtime: RoutineRuntimeState = {
       config: {
         ...config,
@@ -469,12 +556,13 @@ export class TriggerPipeline {
       inFlightRunIds: new Set(),
     };
     this.routines.set(config.routineId, runtime);
-    if (!persisted && this.store) {
+    if (!persisted?.botId && this.store) {
       this.store.saveRoutineState({
         routineId: config.routineId,
-        lastPrecheckSha256: null,
-        consecutivePrecheckFailures: 0,
-        state: config.state,
+        botId: config.botId,
+        lastPrecheckSha256: runtime.lastPrecheckSha256,
+        consecutivePrecheckFailures: runtime.consecutivePrecheckFailures,
+        state: runtime.config.state,
       });
     }
   }
@@ -485,11 +573,26 @@ export class TriggerPipeline {
     st.config.state = state;
     this.store?.saveRoutineState({
       routineId,
+      botId: st.config.botId,
       lastPrecheckSha256: st.lastPrecheckSha256,
       consecutivePrecheckFailures: st.consecutivePrecheckFailures,
       state,
     });
+    if (state !== "enabled") {
+      this.opts.subscriptions?.abortRoutine(
+        routineId,
+        state === "paused" ? "routine_paused" : "routine_needs_you",
+      );
+    }
     return true;
+  }
+
+  deleteRoutine(routineId: string): boolean {
+    const existing = this.routines.get(routineId);
+    const existed = this.routines.delete(routineId);
+    this.store?.deleteRoutineState?.(routineId, existing?.config.botId);
+    this.opts.subscriptions?.abortRoutine(routineId, "routine_deleted");
+    return existed;
   }
 
   getRoutine(routineId: string): RoutineConfig | undefined {
@@ -511,6 +614,9 @@ export class TriggerPipeline {
   }
 
   async ingest(req: IncomingTriggerRequest): Promise<TriggerIngestOutcome> {
+    if (req.signal?.aborted) {
+      return { accepted: false, status: 409, code: "subscription_aborted" };
+    }
     const state = this.routines.get(req.routineId);
     if (!state) {
       return { accepted: false, status: 404, code: "routine_not_found" };
@@ -589,10 +695,14 @@ export class TriggerPipeline {
           precheckRes = { ok: false, reason: "error" };
         } else {
           try {
-            precheckRes = await this.opts.precheck(state.config, envelope);
+            precheckRes = await this.opts.precheck(state.config, envelope, req.signal);
           } catch {
             precheckRes = { ok: false, reason: "error" };
           }
+        }
+        if (req.signal?.aborted) {
+          state.inFlightRunIds.delete(runId);
+          return { accepted: false, status: 409, code: "subscription_aborted" };
         }
         if (!precheckRes.ok) {
           state.inFlightRunIds.delete(runId);
@@ -635,6 +745,11 @@ export class TriggerPipeline {
         payloadText,
         payloadSha256: payloadRef,
       });
+
+      if (req.signal?.aborted) {
+        state.inFlightRunIds.delete(runId);
+        return { accepted: false, status: 409, code: "subscription_aborted" };
+      }
 
       let effectiveRunId = runId;
       if (this.opts.outbox) {
@@ -714,6 +829,7 @@ export class TriggerPipeline {
   ): void {
     const persistedState: PersistedRoutineRuntimeState = {
       routineId: state.config.routineId,
+      botId: state.config.botId,
       lastPrecheckSha256: state.lastPrecheckSha256,
       consecutivePrecheckFailures: state.consecutivePrecheckFailures,
       state: state.config.state,
@@ -743,6 +859,7 @@ export class TriggerPipeline {
     }
     this.store?.saveRoutineState({
       routineId: state.config.routineId,
+      botId: state.config.botId,
       lastPrecheckSha256: state.lastPrecheckSha256,
       consecutivePrecheckFailures: state.consecutivePrecheckFailures,
       state: state.config.state,

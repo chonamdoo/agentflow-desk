@@ -1,0 +1,39 @@
+{
+  "protocolVersion": "2025-11-25",
+  "tasks": {
+    "createResponse": {
+      "task": {
+        "taskId": "task-2025-001",
+        "status": "working",
+        "statusMessage": "Collecting repository diagnostics",
+        "createdAt": "2026-11-25T12:00:00.000Z",
+        "lastUpdatedAt": "2026-11-25T12:00:00.000Z",
+        "ttl": 60000,
+        "pollInterval": 1000
+      }
+    },
+    "resultMethod": "tasks/result",
+    "resultResponse": {
+      "content": [{ "type": "text", "text": "Diagnostics completed." }],
+      "isError": false
+    }
+  },
+  "skills": {
+    "resourcesReadRequest": {
+      "uri": "skill://builtin/status-brief/SKILL.md"
+    },
+    "resourcesReadResponse": {
+      "contents": [
+        {
+          "uri": "skill://builtin/status-brief/SKILL.md",
+          "mimeType": "text/markdown",
+          "text": "# Status Brief\nSummarize open work without external writes."
+        }
+      ]
+    }
+  },
+  "files": {
+    "capabilityAdvertised": false,
+    "expectedGateMode": "extension"
+  }
+}

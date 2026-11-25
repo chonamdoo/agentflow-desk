@@ -6,7 +6,7 @@ import type { OpenCodeClient } from "./client";
 import { modelRef } from "./config";
 import { cheapUtilityModel } from "./models";
 import type { OcModelRef } from "./protocol";
-import { readProviderCatalog } from "./ready";
+import { type CatalogPolling, readProviderCatalog } from "./ready";
 import { OpenCodeServer } from "./server";
 
 /** Empty string = no model chosen in Settings: a cheap one is picked (`cheapUtilityModel`). */
@@ -23,9 +23,17 @@ export class OpenCodeUtilityModel implements UtilityModel {
   readonly providerId = "opencode";
   readonly defaultModel = OPENCODE_UTILITY_MODEL;
 
-  constructor(private readonly resolveExecutable: () => ResolvedCommand | undefined) {}
+  constructor(
+    private readonly resolveExecutable: () => ResolvedCommand | undefined,
+    private readonly catalog: CatalogPolling = {},
+  ) {}
 
   async runOneShot(request: OneShotRequest): Promise<string> {
+    if (request.allowedMcpTools && request.allowedMcpTools.length > 0) {
+      throw new Error(
+        "capability_unavailable: utilityModel does not support allowedMcpTools; use a scoped session",
+      );
+    }
     const exe = this.resolveExecutable();
     if (!exe) throw new Error("OpenCode is not installed");
     const { signal, dispose } = oneShotSignal(request);
@@ -34,7 +42,7 @@ export class OpenCodeUtilityModel implements UtilityModel {
       server = await OpenCodeServer.start(exe, { cwd: tmpdir(), signal });
       const model = explicitModel(request.model)
         ? modelRef(request.model)
-        : await cheapModel(server.client, signal);
+        : await cheapModel(server.client, signal, this.catalog);
       const prompt = request.system
         ? `${request.system.trim()}\n\n---\n\n${request.prompt}`
         : request.prompt;
@@ -60,9 +68,10 @@ export class OpenCodeUtilityModel implements UtilityModel {
 async function cheapModel(
   client: OpenCodeClient,
   signal: AbortSignal,
+  polling: CatalogPolling,
 ): Promise<OcModelRef | undefined> {
   try {
-    const catalog = await readProviderCatalog(client, signal);
+    const catalog = await readProviderCatalog(client, signal, polling);
     return cheapUtilityModel(catalog.models, catalog.defaultModel);
   } catch (error) {
     if (signal.aborted) throw error;

@@ -1,0 +1,383 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0DE4F2CC973E34A8794B56F6 /* AgentFlowDomain in Frameworks */ = {isa = PBXBuildFile; productRef = 2030C8B42096531DC14659BE /* AgentFlowDomain */; };
+		6B7933A75F42FCF5BD3724AB /* AgentFlowAGUI in Frameworks */ = {isa = PBXBuildFile; productRef = D145692755DC582539A8C96C /* AgentFlowAGUI */; };
+		87918798547F1C21566B8F33 /* AgentFlowData in Frameworks */ = {isa = PBXBuildFile; productRef = 76724C86DDD8207897CE1B12 /* AgentFlowData */; };
+		8DA732CC5DE1FBFC424381C1 /* AgentFlowApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95A439A647FD4DC462744BE /* AgentFlowApp.swift */; };
+		DC9B7B87D7298B9A9B26407D /* AgentFlowFeatures in Frameworks */ = {isa = PBXBuildFile; productRef = 8D6E1B311B572C2D67CF8493 /* AgentFlowFeatures */; };
+		EAE3D026061EA417AFC44E7E /* RootTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91236003260653C775EAD54 /* RootTabView.swift */; };
+		F0B137AF87E2ACBC1BFCF3C7 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D56FD297B09256535331A0AE /* Assets.xcassets */; };
+		FB513E898637A8A8EDF2604F /* AgentFlowDesignSystem in Frameworks */ = {isa = PBXBuildFile; productRef = 7CD3333153FEC45DEB219E0F /* AgentFlowDesignSystem */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		5FB9FC63A5577140B446B4AC /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		775053CE7D14D16ED31EC4D6 /* AgentFlowKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = AgentFlowKit; path = Packages/AgentFlowKit; sourceTree = SOURCE_ROOT; };
+		7FA87B13A6F00394B6F9534A /* AgentFlow.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AgentFlow.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D56FD297B09256535331A0AE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		E91236003260653C775EAD54 /* RootTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootTabView.swift; sourceTree = "<group>"; };
+		F95A439A647FD4DC462744BE /* AgentFlowApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentFlowApp.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		B27D4027723DF773B4014A60 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0DE4F2CC973E34A8794B56F6 /* AgentFlowDomain in Frameworks */,
+				6B7933A75F42FCF5BD3724AB /* AgentFlowAGUI in Frameworks */,
+				87918798547F1C21566B8F33 /* AgentFlowData in Frameworks */,
+				FB513E898637A8A8EDF2604F /* AgentFlowDesignSystem in Frameworks */,
+				DC9B7B87D7298B9A9B26407D /* AgentFlowFeatures in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A2AB541AA4E65536CD14393A /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				7FA87B13A6F00394B6F9534A /* AgentFlow.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		B7A75995099EFD6131CF0D44 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				775053CE7D14D16ED31EC4D6 /* AgentFlowKit */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
+		D86B617D90747EA9CC93CCB9 = {
+			isa = PBXGroup;
+			children = (
+				E150ADE05688B2E1E7B42C87 /* AgentFlowApp */,
+				B7A75995099EFD6131CF0D44 /* Packages */,
+				A2AB541AA4E65536CD14393A /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		E150ADE05688B2E1E7B42C87 /* AgentFlowApp */ = {
+			isa = PBXGroup;
+			children = (
+				F95A439A647FD4DC462744BE /* AgentFlowApp.swift */,
+				D56FD297B09256535331A0AE /* Assets.xcassets */,
+				5FB9FC63A5577140B446B4AC /* Info.plist */,
+				E91236003260653C775EAD54 /* RootTabView.swift */,
+			);
+			path = AgentFlowApp;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		CCA33F1967BB721183E82F88 /* AgentFlow */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 209C035CD9E752248A87F559 /* Build configuration list for PBXNativeTarget "AgentFlow" */;
+			buildPhases = (
+				76A2BA65B899683041137A51 /* Sources */,
+				60ADC4EE3C4958ED9F55D8B5 /* Resources */,
+				B27D4027723DF773B4014A60 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AgentFlow;
+			packageProductDependencies = (
+				2030C8B42096531DC14659BE /* AgentFlowDomain */,
+				D145692755DC582539A8C96C /* AgentFlowAGUI */,
+				76724C86DDD8207897CE1B12 /* AgentFlowData */,
+				7CD3333153FEC45DEB219E0F /* AgentFlowDesignSystem */,
+				8D6E1B311B572C2D67CF8493 /* AgentFlowFeatures */,
+			);
+			productName = AgentFlow;
+			productReference = 7FA87B13A6F00394B6F9534A /* AgentFlow.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		08245FA5430767EB7BD03400 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					CCA33F1967BB721183E82F88 = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 4436698D36BAD8AFA0D97130 /* Build configuration list for PBXProject "AgentFlow" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = D86B617D90747EA9CC93CCB9;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				A3F80E02F6CFA91863E22F00 /* XCLocalSwiftPackageReference "Packages/AgentFlowKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A2AB541AA4E65536CD14393A /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				CCA33F1967BB721183E82F88 /* AgentFlow */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		60ADC4EE3C4958ED9F55D8B5 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F0B137AF87E2ACBC1BFCF3C7 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		76A2BA65B899683041137A51 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8DA732CC5DE1FBFC424381C1 /* AgentFlowApp.swift in Sources */,
+				EAE3D026061EA417AFC44E7E /* RootTabView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		36D93F02F6BE9AD38FB993B2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		37D74672B6A429DAB13F0EBC /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		48F4E2AEFD3D0F78E7368833 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AgentFlowApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.agentflow.ios;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		6BE9D6F6698B8F49BFF26FCB /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AgentFlowApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.agentflow.ios;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		209C035CD9E752248A87F559 /* Build configuration list for PBXNativeTarget "AgentFlow" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				48F4E2AEFD3D0F78E7368833 /* Debug */,
+				6BE9D6F6698B8F49BFF26FCB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		4436698D36BAD8AFA0D97130 /* Build configuration list for PBXProject "AgentFlow" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				36D93F02F6BE9AD38FB993B2 /* Debug */,
+				37D74672B6A429DAB13F0EBC /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A3F80E02F6CFA91863E22F00 /* XCLocalSwiftPackageReference "Packages/AgentFlowKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/AgentFlowKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		2030C8B42096531DC14659BE /* AgentFlowDomain */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AgentFlowDomain;
+		};
+		76724C86DDD8207897CE1B12 /* AgentFlowData */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AgentFlowData;
+		};
+		7CD3333153FEC45DEB219E0F /* AgentFlowDesignSystem */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AgentFlowDesignSystem;
+		};
+		8D6E1B311B572C2D67CF8493 /* AgentFlowFeatures */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AgentFlowFeatures;
+		};
+		D145692755DC582539A8C96C /* AgentFlowAGUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AgentFlowAGUI;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 08245FA5430767EB7BD03400 /* Project object */;
+}

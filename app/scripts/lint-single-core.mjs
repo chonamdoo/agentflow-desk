@@ -1,6 +1,6 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, extname, join, posix, relative, resolve } from "node:path";
+import { basename, dirname, extname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 let cachedParseSync = null;
@@ -33,6 +33,8 @@ export const SINGLE_CORE_RULES = Object.freeze([
   "no-af-spawn-outside-bridge",
   "no-agent-flow-write",
   "no-direct-af-import-in-bots",
+  "no-static-extension-import",
+  "no-extension-process-or-core-import",
 ]);
 
 const AF_SPAWN_ALLOWLIST = new Set([
@@ -149,23 +151,36 @@ function shouldCheckFile(relPosix) {
     return false;
   }
   if (PACKAGE_TEST_DIR_RE.test(relPosix)) return false;
-  if (!relPosix.startsWith("apps/") && !relPosix.startsWith("packages/")) return false;
+  if (
+    !relPosix.startsWith("apps/") &&
+    !relPosix.startsWith("packages/") &&
+    !relPosix.startsWith("extensions/")
+  ) {
+    return false;
+  }
   return CHECKED_EXTENSIONS.has(extname(relPosix));
 }
 
-function collectScopedSourceFiles(rootDir, currentDir = rootDir, out = []) {
+function collectScopedSourceFiles(rootDir, currentDir = rootDir, out = [], relBase = rootDir) {
   for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
     const fullPath = join(currentDir, entry.name);
-    const relPosix = relative(rootDir, fullPath).replaceAll("\\", "/");
+    const relPosix = relative(relBase, fullPath).replaceAll("\\", "/");
     if (entry.isDirectory()) {
       if (GLOBAL_SKIP_DIRS.has(entry.name)) continue;
       if (PACKAGE_TEST_DIR_RE.test(`${relPosix}/`)) continue;
-      collectScopedSourceFiles(rootDir, fullPath, out);
+      collectScopedSourceFiles(rootDir, fullPath, out, relBase);
       continue;
     }
     if (!entry.isFile()) continue;
     if (shouldCheckFile(relPosix)) {
       out.push({ fullPath, relPosix });
+    }
+  }
+  if (currentDir === rootDir && basename(rootDir) === "app") {
+    const parentRoot = resolve(rootDir, "..");
+    const siblingExtensions = join(parentRoot, "extensions");
+    if (existsSync(siblingExtensions) && statSync(siblingExtensions).isDirectory()) {
+      collectScopedSourceFiles(rootDir, siblingExtensions, out, parentRoot);
     }
   }
   return out;
@@ -502,6 +517,39 @@ function registerPatternBindings(
   }
 }
 
+function isExtensionPath(relPosix) {
+  return relPosix.startsWith("extensions/");
+}
+
+function specifierTargetsBuiltinExtension(specifier, relPosix) {
+  if (typeof specifier !== "string") return false;
+  const trimmed = specifier.trim().replaceAll("\\", "/");
+  if (!trimmed) return false;
+  if (/(?:^|\/)extensions\/ext-mcp-[a-z0-9-]+(?:\/|$)/i.test(trimmed)) return true;
+  if (/^ext-mcp-(?:tasks|skills|files)(?:\/|$)/i.test(trimmed)) return true;
+  if (trimmed.startsWith(".")) {
+    const resolved = posix.normalize(posix.join(dirname(relPosix), trimmed));
+    if (/(?:^|\/)extensions\/ext-mcp-[a-z0-9-]+(?:\/|$)/i.test(resolved)) return true;
+  }
+  return false;
+}
+
+function specifierForbiddenInExtension(specifier, relPosix) {
+  if (typeof specifier !== "string") return false;
+  const trimmed = specifier.trim().replaceAll("\\", "/");
+  if (!trimmed) return false;
+  if (PROCESS_MODULE_SPECIFIER_RE.test(trimmed)) return true;
+  if (/^(?:node:)?sqlite$/i.test(trimmed)) return true;
+  if (/^@codeden\/server(?:\/|$)/i.test(trimmed)) return true;
+  if (/(?:^|\/)apps\/(?:server|runner|cli|desktop|web)(?:\/|$)/i.test(trimmed)) return true;
+  if (specifierTargetsAfModule(trimmed, relPosix)) return true;
+  if (trimmed.startsWith(".")) {
+    const resolved = posix.normalize(posix.join(dirname(relPosix), trimmed));
+    if (!resolved.startsWith("extensions/")) return true;
+  }
+  return false;
+}
+
 function isBotsPath(relPosix) {
   return /(?:^|\/)bots\//.test(relPosix);
 }
@@ -559,6 +607,32 @@ export function scanSourceForSingleCore(source, relPosix, opts = {}) {
       ) {
         violations.push({
           rule: "no-direct-af-import-in-bots",
+          file: relPosix,
+          line: lineNumberAt(source, stmt.start ?? 0),
+          detail: spec,
+        });
+      }
+
+      if (
+        enabledRules.has("no-static-extension-import") &&
+        !isExtensionPath(relPosix) &&
+        specifierTargetsBuiltinExtension(spec, relPosix)
+      ) {
+        violations.push({
+          rule: "no-static-extension-import",
+          file: relPosix,
+          line: lineNumberAt(source, stmt.start ?? 0),
+          detail: spec,
+        });
+      }
+
+      if (
+        enabledRules.has("no-extension-process-or-core-import") &&
+        isExtensionPath(relPosix) &&
+        specifierForbiddenInExtension(spec, relPosix)
+      ) {
+        violations.push({
+          rule: "no-extension-process-or-core-import",
           file: relPosix,
           line: lineNumberAt(source, stmt.start ?? 0),
           detail: spec,
@@ -788,6 +862,46 @@ export function scanSourceForSingleCore(source, relPosix, opts = {}) {
             line: lineNumberAt(source, node.start ?? 0),
             detail: hit,
           });
+        }
+      }
+    }
+
+    if (
+      (enabledRules.has("no-static-extension-import") && !isExtensionPath(relPosix)) ||
+      (enabledRules.has("no-extension-process-or-core-import") && isExtensionPath(relPosix))
+    ) {
+      const dynamicTarget =
+        node.type === "ImportExpression"
+          ? node.source
+          : node.type === "CallExpression" &&
+              unwrapExpr(node.callee)?.type === "Identifier" &&
+              requireNames.has(unwrapExpr(node.callee).name)
+            ? node.arguments?.[0]
+            : null;
+      if (dynamicTarget) {
+        const fragments = [];
+        collectStringFragments(dynamicTarget, constBindings, fragments);
+        if (enabledRules.has("no-static-extension-import") && !isExtensionPath(relPosix)) {
+          const hit = fragments.find((f) => specifierTargetsBuiltinExtension(f, relPosix));
+          if (hit) {
+            violations.push({
+              rule: "no-static-extension-import",
+              file: relPosix,
+              line: lineNumberAt(source, node.start ?? 0),
+              detail: hit,
+            });
+          }
+        }
+        if (enabledRules.has("no-extension-process-or-core-import") && isExtensionPath(relPosix)) {
+          const hit = fragments.find((f) => specifierForbiddenInExtension(f, relPosix));
+          if (hit) {
+            violations.push({
+              rule: "no-extension-process-or-core-import",
+              file: relPosix,
+              line: lineNumberAt(source, node.start ?? 0),
+              detail: hit,
+            });
+          }
         }
       }
     }

@@ -1,5 +1,5 @@
-import { File, Folder, Sparkles, SquareSlash } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { Box, File, Folder, Lock, SquareSlash } from "lucide-react";
+import { useEffect, useMemo, useRef } from "react";
 import { cn } from "@/lib/utils";
 import type { Trigger } from "./trigger";
 
@@ -7,12 +7,39 @@ export interface Suggestion {
   id: string;
   label: string;
   description?: string;
+  argumentHint?: string;
+  group?: "command" | "skill";
   icon: "file" | "dir" | "command" | "skill";
-  /** Text inserted in place of the trigger. */
   insert: string;
+  disabledReason?: string;
 }
 
-const icons = { file: File, dir: Folder, command: SquareSlash, skill: Sparkles };
+const isSlashSuggestion = (item: Suggestion): boolean =>
+  item.group === "command" ||
+  item.group === "skill" ||
+  item.icon === "command" ||
+  item.icon === "skill";
+
+const resolveSlashGroup = (item: Suggestion): "command" | "skill" =>
+  item.group ?? (item.icon === "skill" ? "skill" : "command");
+
+export function orderSuggestions(items: readonly Suggestion[]): Suggestion[] {
+  if (!items.some(isSlashSuggestion)) {
+    return items.slice();
+  }
+  const commands: Suggestion[] = [];
+  const skills: Suggestion[] = [];
+  for (const item of items) {
+    if (resolveSlashGroup(item) === "skill") {
+      skills.push(item);
+    } else {
+      commands.push(item);
+    }
+  }
+  return [...commands, ...skills];
+}
+
+const icons = { file: File, dir: Folder, command: SquareSlash, skill: Box };
 /** What a screen reader hears after an option's label. */
 const kinds = { file: "file", dir: "folder", command: "command", skill: "skill" };
 
@@ -53,17 +80,19 @@ export function SuggestionMenu({
   title,
   items,
   active,
+  isSlash = false,
   onHover,
   onPick,
 }: {
-  /** The listbox's DOM id, which the composer box controls. */
   id: string;
   title: string;
   items: Suggestion[];
   active: number;
+  isSlash?: boolean;
   onHover: (i: number) => void;
   onPick: (s: Suggestion) => void;
 }) {
+  const orderedItems = useMemo(() => orderSuggestions(items), [items]);
   const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     listRef.current
@@ -72,10 +101,10 @@ export function SuggestionMenu({
   }, [active]);
 
   return (
-    <div className="absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-xl border border-border bg-popover shadow-xl animate-rise">
+    <div className="absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-[var(--r-xl,14px)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--popover))] shadow-[var(--lift-3,0_12px_36px_-8px_oklch(0_0_0/58%))] animate-rise">
       <div
         id={`${id}-title`}
-        className="border-b border-border px-3 py-1.5 text-3xs font-medium tracking-wider text-muted-foreground uppercase"
+        className="border-b border-[var(--line,var(--border))] px-3 py-1.5 text-3xs font-medium tracking-wider text-[var(--fg3,var(--muted-foreground))] uppercase"
       >
         {title}
       </div>
@@ -84,61 +113,180 @@ export function SuggestionMenu({
         id={id}
         role="listbox"
         aria-labelledby={`${id}-title`}
-        className="max-h-64 overflow-y-auto p-1 scroll-thin"
+        className="max-h-72 overflow-y-auto p-1.5 scroll-thin"
       >
-        {items.length === 0 && (
-          <div className="px-2.5 py-2 text-xs text-muted-foreground">No matches</div>
+        {orderedItems.length === 0 && (
+          <div className="space-y-0.5 px-2.5 py-2 text-xs text-[var(--fg3,var(--muted-foreground))]">
+            <p>No matches</p>
+            {isSlash && (
+              <p className="text-3xs text-[var(--fg4,var(--muted-foreground))]">
+                Manage commands and skills in Settings › Agents.
+              </p>
+            )}
+          </div>
         )}
-        {items.map((s, i) => {
-          const Icon = icons[s.icon];
-          const optionId = suggestionOptionId(id, s);
-          return (
-            <div
-              key={s.id}
-              id={optionId}
-              role="option"
-              tabIndex={-1}
-              aria-selected={i === active}
-              aria-label={`${s.label}, ${kinds[s.icon]}`}
-              aria-describedby={s.description ? `${optionId}-description` : undefined}
-              data-index={i}
-              onMouseEnter={() => onHover(i)}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                onPick(s);
-              }}
-              className={cn(
-                "flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px]",
-                i === active && "bg-accent",
-              )}
-            >
-              <Icon
+        {(() => {
+          const indexed = orderedItems.map((item, index) => ({ item, index }));
+          const hasSlashEntries = indexed.some(({ item }) => isSlashSuggestion(item));
+
+          const renderRow = (s: Suggestion, i: number) => {
+            const Icon = icons[s.icon];
+            const optionId = suggestionOptionId(id, s);
+            const isSlashEntry =
+              s.group === "command" ||
+              s.group === "skill" ||
+              s.icon === "command" ||
+              s.icon === "skill";
+            const accessibleLabel = `${isSlashEntry ? s.insert : s.label}, ${kinds[s.icon]}`;
+            const detailText = s.disabledReason ?? s.description;
+
+            if (isSlashEntry) {
+              const disabled = Boolean(s.disabledReason);
+              return (
+                <div
+                  key={`${s.icon}:${s.id}`}
+                  id={optionId}
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={i === active}
+                  aria-disabled={disabled || undefined}
+                  aria-label={accessibleLabel}
+                  aria-describedby={detailText ? `${optionId}-description` : undefined}
+                  data-index={i}
+                  onMouseEnter={() => onHover(i)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    if (!disabled) onPick(s);
+                  }}
+                  className={cn(
+                    "flex flex-col gap-0.5 rounded-[var(--r-md,8px)] px-2.5 py-2 text-[13px] transition-colors",
+                    disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+                    i === active && "bg-[var(--s3,var(--accent))]",
+                  )}
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {disabled ? (
+                      <Lock className="size-3.5 shrink-0 text-[var(--fg4,var(--muted-foreground))]" />
+                    ) : (
+                      <Icon
+                        className={cn(
+                          "size-3.5 shrink-0",
+                          s.icon === "skill"
+                            ? "text-[var(--fg2,var(--foreground))]"
+                            : "text-[var(--fg3,var(--muted-foreground))]",
+                        )}
+                      />
+                    )}
+                    <span className="truncate font-mono text-[12.5px] font-medium text-[var(--fg,var(--foreground))]">
+                      {s.label}
+                    </span>
+                    {s.argumentHint && (
+                      <span className="shrink-0 truncate font-mono text-2xs text-[var(--fg4,var(--muted-foreground))]">
+                        {s.argumentHint}
+                      </span>
+                    )}
+                  </div>
+                  {detailText && (
+                    <span
+                      id={`${optionId}-description`}
+                      title={detailText}
+                      className="line-clamp-2 pl-5 text-xs leading-[1.45] text-[var(--fg3,var(--muted-foreground))]"
+                    >
+                      {detailText}
+                    </span>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={`${s.icon}:${s.id}`}
+                id={optionId}
+                role="option"
+                tabIndex={-1}
+                aria-selected={i === active}
+                aria-label={accessibleLabel}
+                aria-describedby={s.description ? `${optionId}-description` : undefined}
+                data-index={i}
+                onMouseEnter={() => onHover(i)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onPick(s);
+                }}
                 className={cn(
-                  "size-3.5 shrink-0",
-                  s.icon === "skill" ? "text-primary" : "text-muted-foreground",
-                )}
-              />
-              {/* The name keeps its width (up to most of the row); a long description is cut. */}
-              <span
-                className={cn(
-                  "max-w-[70%] shrink-0 truncate",
-                  (s.icon === "file" || s.icon === "dir") && "font-mono text-[12px]",
+                  "flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px]",
+                  i === active && "bg-accent",
                 )}
               >
-                {s.label}
-              </span>
-              {s.description && (
+                <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+                {/* The name keeps its width (up to most of the row); a long description is cut. */}
                 <span
-                  id={`${optionId}-description`}
-                  title={s.description}
-                  className="ml-auto min-w-0 truncate pl-3 text-2xs text-muted-foreground"
+                  className={cn(
+                    "max-w-[70%] shrink-0 truncate",
+                    (s.icon === "file" || s.icon === "dir") && "font-mono text-[12px]",
+                  )}
                 >
-                  {s.description}
+                  {s.label}
                 </span>
-              )}
-            </div>
+                {s.description && (
+                  <span
+                    id={`${optionId}-description`}
+                    title={s.description}
+                    className="ml-auto min-w-0 truncate pl-3 text-2xs text-muted-foreground"
+                  >
+                    {s.description}
+                  </span>
+                )}
+              </div>
+            );
+          };
+
+          if (!hasSlashEntries) {
+            return indexed.map(({ item, index }) => renderRow(item, index));
+          }
+
+          const commandEntries = indexed.filter(
+            ({ item }) => resolveSlashGroup(item) === "command",
           );
-        })}
+          const skillEntries = indexed.filter(({ item }) => resolveSlashGroup(item) === "skill");
+
+          return (
+            <>
+              {commandEntries.length > 0 && (
+                <fieldset
+                  aria-label="명령어"
+                  className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
+                >
+                  <div
+                    aria-hidden="true"
+                    className="px-2.5 pt-1.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground"
+                  >
+                    명령어
+                  </div>
+                  {commandEntries.map(({ item, index }) => renderRow(item, index))}
+                </fieldset>
+              )}
+              {skillEntries.length > 0 && (
+                <fieldset
+                  aria-label="스킬"
+                  className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
+                >
+                  <div
+                    aria-hidden="true"
+                    className={cn(
+                      "px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground",
+                      commandEntries.length > 0 ? "pt-2.5" : "pt-1.5",
+                    )}
+                  >
+                    스킬
+                  </div>
+                  {skillEntries.map(({ item, index }) => renderRow(item, index))}
+                </fieldset>
+              )}
+            </>
+          );
+        })()}
       </div>
     </div>
   );

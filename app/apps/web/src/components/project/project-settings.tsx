@@ -52,7 +52,10 @@ export function ProjectSettings({ project }: { project: Project }) {
           )
         }
       >
-        <div className="rounded-lg border border-border px-1 py-0.5" data-testid="project-agent">
+        <div
+          className="rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-1 py-0.5"
+          data-testid="project-agent"
+        >
           <ModelPicker
             providers={providers}
             align="end"

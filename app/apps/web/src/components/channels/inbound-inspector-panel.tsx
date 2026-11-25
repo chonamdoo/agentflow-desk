@@ -1,13 +1,7 @@
 import { Activity, Play, ShieldCheck, ShieldOff } from "lucide-react";
 import { useState } from "react";
-import {
-  AF_SURFACE_CARD,
-  AF_SURFACE_WELL,
-  TONE_VARS,
-  tonePillStyle,
-  toneSurfaceStyle,
-} from "@/components/bots/bot-design-tokens";
 import { Button } from "@/components/ui/button";
+import { Badge, Chip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -73,40 +67,36 @@ export function InboundInspectorPanel({
 
   return (
     <section className="flex flex-col gap-4" data-testid="channels-inbound-section">
-      <div className={`p-4 ${AF_SURFACE_CARD}`}>
-        <h2 className="mb-3 text-[14px] font-semibold tracking-tight">
+      <div className="card p-4">
+        <h2 className="t-ui mb-3 font-semibold text-fg">
           Webhook Endpoints & Signature Verification
         </h2>
-        <div className="overflow-x-auto rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]">
-          <table className="w-full text-left text-xs">
+        <div className="well overflow-x-auto">
+          <table className="dt">
             <thead>
-              <tr className="border-b border-[var(--line-2,var(--border))] text-[10px] tracking-[0.07em] text-muted-foreground uppercase">
-                <th className="px-3.5 py-2.5 font-bold">Provider</th>
-                <th className="px-3.5 py-2.5 font-bold">Webhook URL</th>
-                <th className="px-3.5 py-2.5 font-bold">Signature Header</th>
-                <th className="px-3.5 py-2.5 font-bold">Status</th>
+              <tr>
+                <th>Provider</th>
+                <th>Webhook URL</th>
+                <th>Signature Header</th>
+                <th>Status</th>
               </tr>
             </thead>
             <tbody>
               {connectors.map((item) => (
-                <tr
-                  key={item.provider}
-                  className="border-b border-[var(--line,var(--border))] last:border-0"
-                  data-testid={`webhook-status-row-${item.provider}`}
-                >
-                  <td className="px-3.5 py-2.5 font-semibold">
+                <tr key={item.provider} data-testid={`webhook-status-row-${item.provider}`}>
+                  <td className="font-semibold text-fg">
                     {MESSENGER_PROVIDER_LABELS[item.provider]}
                   </td>
-                  <td className="px-3.5 py-2.5 font-mono text-[11px] text-muted-foreground">
+                  <td className="font-mono text-2xs text-fg3">
                     {`${serverOrigin}${item.webhookPath}`}
                   </td>
-                  <td className="px-3.5 py-2.5 font-mono text-[11px]">{item.signatureHeader}</td>
-                  <td className="px-3.5 py-2.5">
-                    <span className="inline-flex items-center gap-1.5">
+                  <td className="font-mono text-2xs text-fg2">{item.signatureHeader}</td>
+                  <td>
+                    <span className="inline-flex items-center gap-1.5 text-fg2">
                       {item.signatureVerified ? (
-                        <ShieldCheck className="size-3.5" style={{ color: TONE_VARS.done }} />
+                        <ShieldCheck className="size-3.5 text-[var(--done)]" />
                       ) : (
-                        <ShieldOff className="size-3.5" style={{ color: TONE_VARS.refusal }} />
+                        <ShieldOff className="size-3.5 text-[var(--refusal)]" />
                       )}
                       {item.configured
                         ? item.signatureVerified
@@ -122,14 +112,11 @@ export function InboundInspectorPanel({
         </div>
       </div>
 
-      <div className={`p-4 ${AF_SURFACE_CARD}`}>
-        <h3 className="mb-3 text-[14px] font-semibold tracking-tight">
-          Offline Inbound Command Gate Tester
-        </h3>
+      <div className="card p-4">
+        <h3 className="t-ui mb-3 font-semibold text-fg">Offline Inbound Command Gate Tester</h3>
         {error ? (
           <div
-            style={toneSurfaceStyle("failed")}
-            className="mb-3 rounded-[12px] px-3 py-2 text-xs text-[var(--failed,var(--status-failed))]"
+            className="mb-3 rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-xs text-[var(--failed)]"
             data-testid="inbound-test-error"
           >
             {error}
@@ -145,7 +132,7 @@ export function InboundInspectorPanel({
               data-testid="inbound-test-provider"
               value={provider}
               onChange={(e) => setProvider(e.target.value as ChannelProvider)}
-              className="h-9 rounded-[9px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-2.5 text-xs"
+              className="in h-9 px-2.5 text-xs"
             >
               <option value="telegram">telegram</option>
               <option value="slack">slack</option>
@@ -196,7 +183,7 @@ export function InboundInspectorPanel({
             data-testid="inbound-test-run-btn"
             onClick={() => void handleSimulate()}
             disabled={busy}
-            className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:opacity-90"
+            className="border-0 bg-action text-action-ink hover:opacity-90"
           >
             <Play className="mr-1 size-3.5" />
             Evaluate Command Gate
@@ -204,74 +191,63 @@ export function InboundInspectorPanel({
         </div>
 
         {result ? (
-          <div
-            className={`${AF_SURFACE_WELL} mt-3 p-3.5 text-xs`}
-            data-testid="inbound-test-result"
-          >
+          <div className="well mt-3 p-3.5 text-xs" data-testid="inbound-test-result">
             <div className="mb-2.5 flex flex-wrap items-center gap-2">
-              <span
-                style={tonePillStyle(result.wouldAllow ? "done" : "failed")}
-                className="rounded-full px-2.5 py-0.5 font-semibold"
+              <Badge
+                tone={result.wouldAllow ? "done" : "failed"}
+                icon={result.wouldAllow ? "check" : "blocked"}
                 data-testid="inbound-test-verdict"
               >
                 {result.wouldAllow ? "Would Allow" : "Blocked / Untrusted"}
-              </span>
-              <span className="font-mono text-[11px]">Kind: {result.parsedCommand.kind}</span>
-              <span className="font-mono text-[11px]">
+              </Badge>
+              <span className="font-mono text-2xs text-fg2">Kind: {result.parsedCommand.kind}</span>
+              <span className="font-mono text-2xs text-fg2">
                 Sender paired: {result.senderPaired ? "yes" : "no"}
               </span>
-              <span
-                style={tonePillStyle("taint")}
-                className="rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold"
-              >
+              <Badge tone="taint" icon="warn">
                 Provenance: {result.taggedMessage.source} (untrusted)
-              </span>
+              </Badge>
             </div>
-            <pre className="max-h-48 overflow-auto rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-2.5 font-mono text-[11px]">
-              {formattedCommandJson}
-            </pre>
+            <pre className="term max-h-48 overflow-auto p-2.5 text-2xs">{formattedCommandJson}</pre>
           </div>
         ) : null}
       </div>
 
-      <div className={`p-4 ${AF_SURFACE_CARD}`}>
+      <div className="card p-4">
         <div className="mb-2.5 flex items-center gap-2">
-          <Activity className="size-4 text-muted-foreground" />
-          <h3 className="text-[14px] font-semibold tracking-tight">
+          <Activity className="size-4 text-fg4" />
+          <h3 className="t-ui font-semibold text-fg">
             Recent Connector Events ({recentEvents.length})
           </h3>
         </div>
         {recentEvents.length === 0 ? (
-          <p className="text-xs text-muted-foreground" data-testid="connector-events-empty">
+          <p className="text-xs text-fg3" data-testid="connector-events-empty">
             No connector events recorded yet.
           </p>
         ) : (
-          <div className="flex flex-col gap-1.5 text-xs">
+          <div className="lst text-xs">
             {recentEvents.slice(0, 15).map((event) => (
               <div
                 key={event.id}
                 data-testid={`connector-event-${event.id}`}
-                className={`${AF_SURFACE_WELL} flex items-center justify-between gap-2 px-3 py-2`}
+                style={{ gridTemplateColumns: "minmax(0, 1fr) auto" }}
+                className="lrow py-2.5"
               >
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-[11px] font-semibold">{event.provider}</span>
-                  <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[10px]">
-                    {event.direction}
-                  </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-2xs font-semibold text-fg">{event.provider}</span>
+                  <Chip className="px-2 py-0.5 font-mono text-3xs">{event.direction}</Chip>
                   <span
                     className={cn(
-                      "text-[11px]",
+                      "text-2xs",
                       event.outcome === "rejected"
-                        ? "font-medium text-[var(--failed,var(--status-failed))]"
-                        : "text-muted-foreground",
+                        ? "font-medium text-[var(--failed)]"
+                        : "text-fg3",
                     )}
                   >
                     {event.detail}
                   </span>
                 </div>
-                <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
-                  {event.at}
-                </span>
+                <span className="shrink-0 font-mono text-3xs text-fg4">{event.at}</span>
               </div>
             ))}
           </div>

@@ -293,6 +293,14 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
   it("imports all 5 formats with sanitization, BotMRR multi-agent loss report, plugin.json stdio MCP blocking, and owner-scoped two-phase idempotent commit", () => {
     const db = new DatabaseSync(":memory:");
     const store = new ScenarioStore(db);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS p45_install_intent_raw (
+        intent_id TEXT PRIMARY KEY REFERENCES p45_install_intents(intent_id) ON DELETE CASCADE,
+        policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
+        pack_version INTEGER CHECK (pack_version IS NULL OR pack_version >= 1),
+        raw_files_json TEXT NOT NULL CHECK (json_valid(raw_files_json))
+      );
+    `);
     const approvals = createSqlApprovalPort(db);
     let nowMs = 1_700_000_000_000;
     let estopped = false;
@@ -558,6 +566,21 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
     expect(botmrrPreview.pack?.setupNoteMd).toContain("[REDACTED_SECRET]");
     const persistedBotmrr = store.getInstallIntent(botmrrPreview.intentId);
     expect(JSON.stringify(persistedBotmrr?.pack)).not.toContain(secretToken);
+    const hasRawTable = Boolean(
+      db
+        .prepare(
+          "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'p45_install_intent_raw'",
+        )
+        .get(),
+    );
+    expect(hasRawTable).toBe(true);
+    const botmrrRawRows = db
+      .prepare("SELECT raw_files_json FROM p45_install_intent_raw WHERE intent_id = ?")
+      .all(botmrrPreview.intentId) as Array<{ raw_files_json: string }>;
+    expect(JSON.stringify(botmrrRawRows)).not.toContain(secretToken);
+    expect(JSON.stringify(botmrrRawRows)).not.toContain(
+      Buffer.from(secretToken, "utf8").toString("base64"),
+    );
 
     const longKey = `extra_${"k".repeat(300)}`;
     const grokPreview = importer.previewInstall({
@@ -734,7 +757,17 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         policyEpoch: 1,
         files: badPluginFiles,
       }),
-    ).toEqual({ status: "rejected", code: "E_BLOCKER_FINDING" });
+    ).toEqual({ status: "rejected", code: "E_INTENT_NOT_FOUND" });
+    expect(
+      db
+        .prepare("SELECT COUNT(*) AS n FROM p45_install_intents WHERE intent_id = ?")
+        .get(badPluginPreview.intentId),
+    ).toEqual({ n: 0 });
+    expect(
+      db
+        .prepare("SELECT COUNT(*) AS n FROM p45_install_intent_raw WHERE intent_id = ?")
+        .get(badPluginPreview.intentId),
+    ).toEqual({ n: 0 });
 
     const dupSkillDirPlugin = importer.previewInstall({
       ownerId: "owner-1",

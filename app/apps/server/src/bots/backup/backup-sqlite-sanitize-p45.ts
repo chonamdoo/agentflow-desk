@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import type { SqliteRestoreSanitizationReport } from "./backup-constants-and-schemas";
@@ -85,9 +86,29 @@ function sanitizeP45TablesInTx(
       .run();
     ctx.voidedApprovals += Number(res.changes);
   }
+  if (tables.has("bot_mcp_tasks")) {
+    db.prepare(
+      "UPDATE bot_mcp_tasks SET send_intent_state = 'reconcile_required', updated_at = ? WHERE terminal_at IS NULL",
+    ).run(ctx.nowMs);
+  }
 
   if (tables.has("desk_flags")) {
     const flagCols = requireSqliteColumns(db, "desk_flags", ["key", "value"]);
+    const backupEstopRow = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+      | { value?: string }
+      | undefined;
+    const backupEpochRow = db
+      .prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'")
+      .get() as { value?: string } | undefined;
+    const parsedBackupEpoch =
+      backupEpochRow?.value !== undefined ? Number(backupEpochRow.value) : 0;
+    const backupEstopEpoch =
+      Number.isSafeInteger(parsedBackupEpoch) && parsedBackupEpoch >= 0 ? parsedBackupEpoch : 0;
+    const mergedEstopActive = ctx.liveEstopActive || backupEstopRow?.value === "1";
+    const nextEstopEpoch = Math.max(ctx.liveEstopEpoch, backupEstopEpoch) + 1;
+    ctx.expectedEstopActive = mergedEstopActive;
+    ctx.expectedEstopEpoch = nextEstopEpoch;
+
     const upsertFlag = flagCols.has("updated_at")
       ? db.prepare(
           `INSERT INTO desk_flags (key, value, updated_at)
@@ -99,12 +120,17 @@ function sanitizeP45TablesInTx(
            VALUES (?, ?)
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         );
+    const generationId = randomUUID();
     if (flagCols.has("updated_at")) {
       upsertFlag.run("post_restore_sanitized", "1", ctx.nowMs);
-      if (ctx.liveEstopActive) upsertFlag.run("estop", "1", ctx.nowMs);
+      upsertFlag.run("post_restore_generation", generationId, ctx.nowMs);
+      upsertFlag.run("estop_epoch", String(nextEstopEpoch), ctx.nowMs);
+      if (mergedEstopActive) upsertFlag.run("estop", "1", ctx.nowMs);
     } else {
       upsertFlag.run("post_restore_sanitized", "1");
-      if (ctx.liveEstopActive) upsertFlag.run("estop", "1");
+      upsertFlag.run("post_restore_generation", generationId);
+      upsertFlag.run("estop_epoch", String(nextEstopEpoch));
+      if (mergedEstopActive) upsertFlag.run("estop", "1");
     }
   }
 }
@@ -212,6 +238,13 @@ function verifyP45TablesReadOnly(
     "SELECT COUNT(*) AS cnt FROM bot_watch_cursors WHERE watch_disabled != 1",
     "Post-restore verification failed: enabled bot_watch_cursors remain",
   );
+  assertZeroRows(
+    verifyDb,
+    tables,
+    "bot_mcp_tasks",
+    "SELECT COUNT(*) AS cnt FROM bot_mcp_tasks WHERE terminal_at IS NULL AND (send_intent_state IS NULL OR send_intent_state != 'reconcile_required')",
+    "Post-restore verification failed: unreconciled bot_mcp_tasks remain",
+  );
 
   if (tables.has("desk_flags")) {
     const sanitizedFlag = verifyDb
@@ -220,7 +253,13 @@ function verifyP45TablesReadOnly(
     if (sanitizedFlag?.value !== "1") {
       throw new Error("Post-restore verification failed: post_restore_sanitized flag not set");
     }
-    if (ctx.liveEstopActive) {
+    const epochFlag = verifyDb
+      .prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'")
+      .get() as { value: string } | undefined;
+    if (epochFlag?.value !== String(ctx.expectedEstopEpoch)) {
+      throw new Error("Post-restore verification failed: estop_epoch mismatch");
+    }
+    if (ctx.expectedEstopActive) {
       const estopFlag = verifyDb
         .prepare("SELECT value FROM desk_flags WHERE key = 'estop'")
         .get() as { value: string } | undefined;
@@ -235,6 +274,7 @@ export async function sanitizeAndVerifyRestoredDeskDb(
   stagedDeskDbPath: string,
   liveMap: ReadonlyMap<string, number>,
   liveEstopActive: boolean,
+  liveEstopEpoch = 0,
 ): Promise<SqliteRestoreSanitizationReport> {
   const isSqlite = await isSqliteDatabaseFile(stagedDeskDbPath);
   if (!isSqlite) {
@@ -247,10 +287,13 @@ export async function sanitizeAndVerifyRestoredDeskDb(
     saturationDays: restoreSaturationDayKeys(nowMs),
     liveMap,
     liveEstopActive,
+    liveEstopEpoch,
     unifiedNextEpochs: new Map<string, number>(),
     expectedRoomEpochs: new Map<string, number>(),
     bumpedBotEpochs: {},
     bumpedRoomEpochs: {},
+    expectedEstopActive: liveEstopActive,
+    expectedEstopEpoch: liveEstopEpoch + 1,
     voidedApprovals: 0,
     voidedTickets: 0,
     uncertainVaultUses: 0,
@@ -271,17 +314,18 @@ export async function sanitizeAndVerifyRestoredDeskDb(
     assertQuickCheckOk(db);
 
     const tables = listSqliteTables(db);
+    let inTx = false;
     db.exec("BEGIN IMMEDIATE");
+    inTx = true;
     try {
       sanitizeCoreTablesInTx(db, tables, ctx);
       sanitizeP45TablesInTx(db, tables, ctx);
       db.exec("COMMIT");
+      inTx = false;
       db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     } catch (txErr) {
-      try {
+      if (inTx) {
         db.exec("ROLLBACK");
-      } catch {
-        undefined;
       }
       throw txErr;
     }

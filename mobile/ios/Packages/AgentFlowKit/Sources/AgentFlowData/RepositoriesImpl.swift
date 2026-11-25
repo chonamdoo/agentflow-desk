@@ -1,0 +1,504 @@
+import AgentFlowAGUI
+import AgentFlowDomain
+import Factory
+import Foundation
+
+public actor RemoteProfileStore: ConnectionRepository {
+    private let defaultsKey = "agentflow.remote.profiles.v1"
+    private let activeKey = "agentflow.remote.activeProfileId.v1"
+    private let tokenStore: any SecureTokenStore
+    private let apiClient: AgentFlowAPIClient
+    private let vpnMonitor: TailscaleNetworkMonitor
+    private var profiles: [RemoteHostProfile]
+    private var activeId: String?
+
+    public init(
+        tokenStore: any SecureTokenStore = KeychainTokenStore(),
+        apiClient: AgentFlowAPIClient = AgentFlowAPIClient(),
+        vpnMonitor: TailscaleNetworkMonitor = TailscaleNetworkMonitor()
+    ) {
+        self.tokenStore = tokenStore
+        self.apiClient = apiClient
+        self.vpnMonitor = vpnMonitor
+        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+           let decoded = try? JSONDecoder().decode([RemoteHostProfile].self, from: data) {
+            self.profiles = decoded
+        } else {
+            self.profiles = []
+        }
+        self.activeId = UserDefaults.standard.string(forKey: activeKey)
+    }
+
+    public func loadProfiles() async -> [RemoteHostProfile] {
+        profiles
+    }
+
+    public func activeProfile() async -> RemoteHostProfile? {
+        if let activeId, let match = profiles.first(where: { $0.id == activeId }) {
+            return match
+        }
+        return profiles.first
+    }
+
+    public func bearerToken(for profileId: String) -> String? {
+        tokenStore.loadToken(forKey: "token.\(profileId)")
+    }
+
+    public func saveProfile(_ profile: RemoteHostProfile, bearerToken: String?) async throws {
+        if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+            profiles[idx] = profile
+        } else {
+            profiles.insert(profile, at: 0)
+        }
+        if activeId == nil {
+            activeId = profile.id
+        }
+        persist()
+        if let bearerToken, !bearerToken.isEmpty {
+            try tokenStore.saveToken(bearerToken, forKey: "token.\(profile.id)")
+        }
+    }
+
+    public func selectProfile(id: String) async throws -> RemoteHostProfile {
+        guard let profile = profiles.first(where: { $0.id == id }) else {
+            throw DomainError.noActiveProfile
+        }
+        activeId = profile.id
+        persist()
+        return profile
+    }
+
+    public func deleteProfile(id: String) async throws {
+        profiles.removeAll { $0.id == id }
+        tokenStore.deleteToken(forKey: "token.\(id)")
+        if activeId == id {
+            activeId = profiles.first?.id
+        }
+        persist()
+    }
+
+    public func checkHealth(profile: RemoteHostProfile) async throws -> ServerHealth {
+        let rawToken = bearerToken(for: profile.id)
+        let isSecureTransport = profile.transport == .loopback || profile.baseURL.scheme?.lowercased() == "https"
+        let token = isSecureTransport ? rawToken : nil
+        return try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/health",
+            bearerToken: token
+        )
+    }
+
+    public func exchangePairing(
+        payload: PairingPayload,
+        deviceLabel: String
+    ) async throws -> (profile: RemoteHostProfile, bearerToken: String) {
+        guard let code = payload.pairingCode else {
+            throw DomainError.invalidInput("Pairing code is missing.")
+        }
+        let body = PairExchangeRequestDTO(
+            code: code,
+            deviceLabel: deviceLabel,
+            env: payload.environmentId ?? "default"
+        )
+        let response: PairExchangeResponseDTO = try await apiClient.post(
+            baseURL: payload.primaryURL,
+            path: "/api/auth/pair/exchange",
+            body: body
+        )
+        let resolvedScope = MobileScope(rawValue: response.scope) ?? payload.scope
+        let canonicalId = RemoteHostProfile.canonicalProfileId(for: payload.primaryURL)
+        let label = response.boundHost.isEmpty
+            ? (payload.primaryURL.host ?? "AgentFlow Desk")
+            : response.boundHost
+        let profile = RemoteHostProfile(
+            id: canonicalId,
+            label: label,
+            baseURL: payload.primaryURL,
+            tailscaleHost: payload.tailscaleHost ?? response.boundHost,
+            lanHost: payload.lanHost,
+            environmentId: response.hostId,
+            scope: resolvedScope,
+            agUiStreamTemplate: payload.agUiStreamTemplate,
+            lastVerifiedVersion: response.serverVersion,
+            lastCheckedAt: Date()
+        )
+        return (profile, response.sessionToken)
+    }
+
+    public func currentVpnStatus() async -> VpnInterfaceStatus {
+        await vpnMonitor.currentStatus()
+    }
+
+    private func persist() {
+        if let encoded = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(encoded, forKey: defaultsKey)
+        }
+        UserDefaults.standard.set(activeId, forKey: activeKey)
+    }
+}
+
+public final class LiveAgentFlowRepository: BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
+    private let apiClient: AgentFlowAPIClient
+    private let profileStore: RemoteProfileStore
+
+    public init(apiClient: AgentFlowAPIClient, profileStore: RemoteProfileStore) {
+        self.apiClient = apiClient
+        self.profileStore = profileStore
+    }
+
+    private func activeContext() async throws -> (profile: RemoteHostProfile, token: String?) {
+        guard let profile = await profileStore.activeProfile() else {
+            throw DomainError.noActiveProfile
+        }
+        let token = await profileStore.bearerToken(for: profile.id)
+        return (profile, token)
+    }
+
+    private func encodedSegment(_ value: String, field: String) throws -> String {
+        guard let encoded = RemoteHostProfile.encodePathSegment(value) else {
+            throw DomainError.invalidInput("Invalid \(field).")
+        }
+        return encoded
+    }
+
+    public func fetchBots() async throws -> [BotSummary] {
+        let (profile, token) = try await activeContext()
+        let dto: BotsListResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots",
+            bearerToken: token
+        )
+        return dto.bots.map(DtoMapper.mapBot)
+    }
+
+    public func fetchDeliverables(botId: String) async throws -> [DeliverableReceipt] {
+        let (profile, token) = try await activeContext()
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let dto: BotDetailResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)",
+            bearerToken: token
+        )
+        return DtoMapper.mapDeliverables(dto)
+    }
+
+    public func fetchRunDiff(runId: String) async throws -> [DiffFile] {
+        let (profile, token) = try await activeContext()
+        let encodedRun = try encodedSegment(runId, field: "runId")
+        let dto: SessionDiffResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedRun)/diff",
+            body: SessionDiffScopeRequestDTO(kind: "session"),
+            bearerToken: token
+        )
+        return DtoMapper.mapDiffFiles(dto)
+    }
+
+    public func sendBotPrompt(botId: String, prompt: String) async throws -> String {
+        let (profile, token) = try await activeContext()
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let response: BotRunPromptResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)/runs",
+            body: BotRunPromptRequestDTO(prompt: prompt),
+            bearerToken: token
+        )
+        return response.runId ?? UUID().uuidString
+    }
+
+    public func fetchPendingApprovals() async throws -> [ApprovalRequest] {
+        let (profile, token) = try await activeContext()
+        let dto: ApprovalsListResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/approvals",
+            queryItems: [URLQueryItem(name: "status", value: "pending")],
+            bearerToken: token
+        )
+        let cardByApprovalId: [String: ApprovalsListResponseDTO.NeedsYouCardDTO] =
+            (dto.cards ?? []).reduce(into: [:]) { acc, card in
+                acc[card.approvalId] = card
+            }
+        var results = dto.approvals.map { item in
+            DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
+        }
+        if let inboxItems: [InboxItemDTO] = try? await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/inbox",
+            queryItems: [URLQueryItem(name: "status", value: "open")],
+            bearerToken: token
+        ) {
+            let approvalInboxItems = inboxItems
+                .filter { $0.kind == "approval" }
+                .map(DtoMapper.mapInboxApproval)
+            results.append(contentsOf: approvalInboxItems)
+        }
+        return results
+    }
+
+    public func submitApprovalDecision(
+        approval: ApprovalRequest,
+        decision: ApprovalResolution,
+        biometricAttested: Bool
+    ) async throws -> ApprovalOutcome {
+        let (profile, token) = try await activeContext()
+        switch approval.source {
+        case .decisionInbox:
+            let encodedId = try encodedSegment(approval.id, field: "approvalId")
+            let mappedDecision: String
+            switch decision {
+            case .approve:
+                mappedDecision = "allow_session"
+            case .narrowScope:
+                mappedDecision = "allow_once"
+            case .deny:
+                mappedDecision = "deny"
+            }
+            do {
+                let response: ResolveInboxResponseDTO = try await apiClient.post(
+                    baseURL: profile.baseURL,
+                    path: "/api/inbox/\(encodedId)/resolve",
+                    body: ResolveInboxRequestDTO(
+                        response: RuntimeApprovalResponseDTO(
+                            kind: "approval",
+                            decision: mappedDecision,
+                            decidedBy: "user"
+                        ),
+                        status: "resolved"
+                    ),
+                    bearerToken: token
+                )
+                return ApprovalOutcome(
+                    approvalId: approval.id,
+                    decision: decision,
+                    acceptedByServer: response.status == "resolved" || response.id != nil,
+                    refusalCode: nil,
+                    message: "Resolved on Desk; awaiting next authoritative snapshot."
+                )
+            } catch DomainError.serverRefused(let code, let message) {
+                return ApprovalOutcome(
+                    approvalId: approval.id,
+                    decision: decision,
+                    acceptedByServer: false,
+                    refusalCode: code,
+                    message: message
+                )
+            }
+
+        case .botApproval:
+            let ticketAction = decision == .deny ? "deny" : "approve"
+            do {
+                let issued: IssueTicketResponseDTO = try await apiClient.post(
+                    baseURL: profile.baseURL,
+                    path: "/api/bots/tickets/issue",
+                    body: IssueTicketRequestDTO(
+                        approvalId: approval.id,
+                        cardId: approval.cardId,
+                        action: ticketAction,
+                        payloadSha256: approval.payloadSha256,
+                        policyEpoch: approval.policyEpoch,
+                        biometricVerified: biometricAttested
+                    ),
+                    bearerToken: token
+                )
+                let dispatched: DispatchTicketResponseDTO = try await apiClient.post(
+                    baseURL: profile.baseURL,
+                    path: "/api/bots/tickets/dispatch",
+                    body: DispatchTicketRequestDTO(kind: "ticket", ticket: issued.ticket),
+                    bearerToken: token
+                )
+                return ApprovalOutcome(
+                    approvalId: approval.id,
+                    decision: decision,
+                    acceptedByServer: dispatched.dispatched,
+                    refusalCode: nil,
+                    message: dispatched.domainEffect ?? "Dispatched signed approval ticket to Desk."
+                )
+            } catch DomainError.serverRefused(let code, let message) {
+                return mapTicketRefusalOutcome(
+                    approvalId: approval.id,
+                    decision: decision,
+                    code: code,
+                    message: message
+                )
+            }
+        }
+    }
+
+    private func mapTicketRefusalOutcome(
+        approvalId: String,
+        decision: ApprovalResolution,
+        code: String,
+        message: String
+    ) -> ApprovalOutcome {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isGenericStatus = trimmed.isEmpty || trimmed.hasPrefix("Server returned status ")
+        let detail: String
+        switch code {
+        case "biometric_verification_required":
+            detail = isGenericStatus
+                ? "Biometric verification is required for remote mobile approval."
+                : trimmed
+        case "mobile_readonly", "mobile_scope_denied":
+            detail = isGenericStatus
+                ? "Read-only mobile session cannot approve or deny bot actions."
+                : trimmed
+        case "desktop_owner_required":
+            detail = isGenericStatus
+                ? "This bot approval requires the desktop owner session."
+                : trimmed
+        default:
+            detail = trimmed.isEmpty ? "Server refused approval (\(code))." : trimmed
+        }
+        return ApprovalOutcome(
+            approvalId: approvalId,
+            decision: decision,
+            acceptedByServer: false,
+            refusalCode: code,
+            message: detail
+        )
+    }
+
+    public func fetchProjects() async throws -> [ProjectSummary] {
+        let (profile, token) = try await activeContext()
+        let snapshot: SnapshotResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/snapshot",
+            bearerToken: token
+        )
+        return (snapshot.projects ?? []).map {
+            ProjectSummary(
+                id: $0.id,
+                name: $0.name,
+                path: $0.path,
+                activeSessions: 0,
+                needsYouCount: 0,
+                cardState: .idle
+            )
+        }
+    }
+
+    public func fetchIssues(projectId: String) async throws -> [IssueSummary] {
+        let (profile, token) = try await activeContext()
+        let encodedProject = try encodedSegment(projectId, field: "projectId")
+        let dto: GithubIssuesResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/projects/\(encodedProject)/github/issues",
+            queryItems: [
+                URLQueryItem(name: "state", value: "open"),
+                URLQueryItem(name: "limit", value: "50")
+            ],
+            bearerToken: token
+        )
+        return DtoMapper.mapIssues(dto)
+    }
+
+    public func sendOrchestratorPrompt(_ prompt: String) async throws -> OrchestratorMessage {
+        let (profile, token) = try await activeContext()
+        let response: OrchestratorPromptResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/orchestration/orchestrator/messages",
+            body: OrchestratorPromptRequestDTO(text: prompt),
+            bearerToken: token
+        )
+        return OrchestratorMessage(
+            id: response.id ?? UUID().uuidString,
+            role: .orchestrator,
+            text: response.text ?? "Queued on Desk Orchestrator.",
+            timestamp: Date()
+        )
+    }
+
+    public func fetchEstopState() async throws -> EstopState {
+        let (profile, token) = try await activeContext()
+        let dto: EstopResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/status",
+            bearerToken: token
+        )
+        return EstopState(active: dto.isEstopActive, estopEpoch: dto.estopEpoch ?? 0, reason: dto.reason, updatedAt: Date())
+    }
+
+    public func engageEstop(reason: String) async throws -> EstopState {
+        let (profile, token) = try await activeContext()
+        let dto: EstopResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/estop",
+            body: EstopEngageRequestDTO(active: true, reason: reason),
+            bearerToken: token
+        )
+        return EstopState(active: dto.isEstopActive, estopEpoch: dto.estopEpoch ?? 0, reason: dto.reason, updatedAt: Date())
+    }
+
+    public func releaseEstop(confirmationToken: String) async throws -> EstopState {
+        _ = confirmationToken
+        let (profile, token) = try await activeContext()
+        let dto: EstopResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/estop",
+            body: EstopReleaseRequestDTO(active: false, reason: "Mobile biometric release confirmed"),
+            bearerToken: token
+        )
+        return EstopState(active: dto.isEstopActive, estopEpoch: dto.estopEpoch ?? 0, reason: dto.reason, updatedAt: Date())
+    }
+}
+
+public extension Container {
+    var apiClient: Factory<AgentFlowAPIClient> {
+        self { AgentFlowAPIClient() }.singleton
+    }
+
+    var tokenStore: Factory<any SecureTokenStore> {
+        self { KeychainTokenStore() }.singleton
+    }
+
+    var tailscaleMonitor: Factory<TailscaleNetworkMonitor> {
+        self { TailscaleNetworkMonitor() }.singleton
+    }
+
+    var biometricAuthenticator: Factory<any BiometricAuthenticator> {
+        self { LocalBiometricAuthenticator() }.singleton
+    }
+
+    var remoteProfileStore: Factory<RemoteProfileStore> {
+        self {
+            RemoteProfileStore(
+                tokenStore: self.tokenStore(),
+                apiClient: self.apiClient(),
+                vpnMonitor: self.tailscaleMonitor()
+            )
+        }.singleton
+    }
+
+    var connectionRepository: Factory<any ConnectionRepository> {
+        self { self.remoteProfileStore() }.singleton
+    }
+
+    var liveRepository: Factory<LiveAgentFlowRepository> {
+        self {
+            LiveAgentFlowRepository(
+                apiClient: self.apiClient(),
+                profileStore: self.remoteProfileStore()
+            )
+        }.singleton
+    }
+
+    var botRepository: Factory<any BotRepository> {
+        self { self.liveRepository() }.singleton
+    }
+
+    var inboxRepository: Factory<any InboxRepository> {
+        self { self.liveRepository() }.singleton
+    }
+
+    var projectRepository: Factory<any ProjectRepository> {
+        self { self.liveRepository() }.singleton
+    }
+
+    var estopRepository: Factory<any EstopRepository> {
+        self { self.liveRepository() }.singleton
+    }
+
+    var agUiStreamClient: Factory<any AgUiStreamingClient> {
+        self { URLSessionAgUiStreamClient() }.singleton
+    }
+}

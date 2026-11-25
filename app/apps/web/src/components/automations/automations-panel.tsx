@@ -1,24 +1,34 @@
+import type { AutomationTrigger } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle, Plus, RefreshCw, Sparkles, Workflow } from "lucide-react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { automationKeys, useAutomations, useProjectAutomationSettings } from "@/lib/automations";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { AutomationRow } from "./automation-row";
+import { AutomationRow, triggerIcon } from "./automation-row";
+import { ToggleSwitch } from "./form-bits";
+import { TRIGGER_TYPE_LABEL } from "./meta";
 import { RunConflictCard } from "./run-conflict";
 import { useAutomationActions } from "./use-automation-actions";
 
-/** The global switch, this project's switch and a reload of automation files. */
+const TRIGGER_FILTERS: { id: AutomationTrigger["type"] | "all"; label: string }[] = [
+  { id: "all", label: "All triggers" },
+  { id: "cron", label: TRIGGER_TYPE_LABEL.cron },
+  { id: "event", label: TRIGGER_TYPE_LABEL.event },
+  { id: "manual", label: TRIGGER_TYPE_LABEL.manual },
+];
+
 export function AutomationSwitches({ projectId }: { projectId: string }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const globalOn = useSnapshotData((s) => s.settings.automations.enabled, false);
   const settings = useProjectAutomationSettings(projectId);
+  const projectOn = settings.data?.enabled ?? true;
   const refresh = () => void queryClient.invalidateQueries({ queryKey: automationKeys.all });
   const setGlobal = useMutation({
     mutationFn: (enabled: boolean) => client.updateSettings({ automations: { enabled } }),
@@ -38,27 +48,37 @@ export function AutomationSwitches({ projectId }: { projectId: string }) {
     },
   });
   return (
-    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-[var(--r-lg,12px)] border border-border bg-card px-4 py-2.5 text-2xs shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+    <div
+      className="card flex flex-wrap items-center gap-x-5 gap-y-2.5 rounded-[var(--r-lg)] px-4 py-3 t-2xs"
+      data-testid="automation-switches"
+    >
       <div className="flex items-center gap-2.5">
-        <Switch
+        <span className="ink2">All projects</span>
+        <ToggleSwitch
           checked={globalOn}
           onCheckedChange={(v) => setGlobal.mutate(v)}
           aria-label="Automations on globally"
         />
-        <span className="font-medium text-foreground/85">All projects</span>
       </div>
       <div className={cn("flex items-center gap-2.5", !globalOn && "opacity-55")}>
-        <Switch
-          checked={settings.data?.enabled ?? true}
+        <span className="ink2">This project</span>
+        <ToggleSwitch
+          checked={projectOn}
           onCheckedChange={(v) => setProject.mutate(v)}
           aria-label="Automations on for this project"
         />
-        <span className="font-medium text-foreground/85">This project</span>
       </div>
+      {(!globalOn || !projectOn) && (
+        <span className="t-3xs text-[var(--refusal)]" data-tone="refusal">
+          {!globalOn
+            ? "Global switch off — no automations will fire"
+            : "Project switch off — this project is paused"}
+        </span>
+      )}
       <Button
         size="sm"
         variant="outline"
-        className="ml-auto h-7 text-2xs"
+        className="btn sm ml-auto"
         onClick={() => reload.mutate()}
         disabled={reload.isPending}
       >
@@ -68,10 +88,6 @@ export function AutomationSwitches({ projectId }: { projectId: string }) {
   );
 }
 
-/**
- * A project's automations with their switches, run now and schedule state (§10). `compact`
- * is the project-home card: no switches header, links to the full page.
- */
 export function AutomationsPanel({
   projectId,
   compact = false,
@@ -81,8 +97,12 @@ export function AutomationsPanel({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const globalOn = useSnapshotData((s) => s.settings.automations.enabled, false);
+  const projectSettings = useProjectAutomationSettings(projectId);
+  const projectOn = projectSettings.data?.enabled ?? true;
   const { data, isLoading } = useAutomations(projectId);
   const actions = useAutomationActions(projectId);
+  const [triggerFilter, setTriggerFilter] = useState<AutomationTrigger["type"] | "all">("all");
   const starter = useMutation({
     mutationFn: () => client.automations.starterSet(projectId, false),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: automationKeys.all }),
@@ -93,22 +113,37 @@ export function AutomationsPanel({
       Number(b.states[0]?.enabled ?? false) - Number(a.states[0]?.enabled ?? false) ||
       a.automation.name.localeCompare(b.automation.name),
   );
+  const visible =
+    triggerFilter === "all"
+      ? sorted
+      : sorted.filter((item) => item.automation.trigger.type === triggerFilter);
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3.5">
       {!compact && <AutomationSwitches projectId={projectId} />}
-      {data?.errors.map((e) => (
-        <div
-          key={e.path}
-          className="flex items-start gap-2.5 rounded-[var(--r-xl,16px)] border border-status-failed/30 bg-card px-4 py-3 text-2xs shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+      {!compact && items.length > 0 && (
+        <fieldset
+          className="flex flex-wrap items-center gap-2"
+          aria-label="Filter by trigger type"
+          data-testid="trigger-type-filters"
         >
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-failed" />
-          <span className="min-w-0">
-            <code className="font-mono font-semibold text-status-failed">{e.path}</code>
-            <span className="mt-1 block text-muted-foreground">{e.message}</span>
-          </span>
-        </div>
-      ))}
+          {TRIGGER_FILTERS.map((f) => {
+            const Icon = f.id === "all" ? null : triggerIcon[f.id];
+            return (
+              <button
+                key={f.id}
+                type="button"
+                aria-pressed={triggerFilter === f.id}
+                onClick={() => setTriggerFilter(f.id)}
+                className="chip"
+              >
+                {Icon && <Icon className="size-3.5" />}
+                <span>{f.label}</span>
+              </button>
+            );
+          })}
+        </fieldset>
+      )}
       {actions.conflict && (
         <RunConflictCard
           conflict={actions.conflict}
@@ -117,14 +152,14 @@ export function AutomationsPanel({
         />
       )}
       {!isLoading && items.length === 0 ? (
-        <div className="rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+        <div className="card">
           <EmptyState
             icon={<Workflow />}
             title="No automations yet"
             className="py-14"
             action={
               <div className="flex flex-wrap justify-center gap-2">
-                <Button size="sm" asChild>
+                <Button size="sm" variant="action" className="btn action sm" asChild>
                   <Link to="/projects/$projectId/automations/new" params={{ projectId }}>
                     <Plus /> New automation
                   </Link>
@@ -132,12 +167,13 @@ export function AutomationsPanel({
                 <Button
                   size="sm"
                   variant="outline"
+                  className="btn sm"
                   onClick={() => starter.mutate()}
                   disabled={starter.isPending}
                 >
                   <Sparkles /> Add the starter set
                 </Button>
-                <Button size="sm" variant="outline" asChild>
+                <Button size="sm" variant="outline" className="btn sm" asChild>
                   <Link
                     to="/projects/$projectId/automations"
                     params={{ projectId }}
@@ -153,21 +189,36 @@ export function AutomationsPanel({
           </EmptyState>
         </div>
       ) : (
-        <div
-          className="overflow-hidden rounded-[var(--r-lg,12px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
-          data-testid="automations-list"
-        >
-          {sorted.map((item) => (
-            <AutomationRow
-              key={item.automation.id}
-              item={item}
-              projectId={projectId}
-              actions={actions}
-              compact={compact}
-            />
-          ))}
+        <div className="lst" data-testid="automations-list">
+          {visible.length === 0 ? (
+            <p className="px-4 py-8 text-center t-2xs ink3">No automations match this trigger.</p>
+          ) : (
+            visible.map((item) => (
+              <AutomationRow
+                key={item.automation.id}
+                item={item}
+                projectId={projectId}
+                actions={actions}
+                compact={compact}
+                globalEnabled={globalOn}
+                projectEnabled={projectOn}
+              />
+            ))
+          )}
         </div>
       )}
+      {data?.errors.map((e) => (
+        <div
+          key={e.path}
+          className="card flex items-start gap-2.5 p-4 t-2xs shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_28%,transparent)]"
+        >
+          <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--failed)]" />
+          <span className="min-w-0">
+            <code className="font-mono font-semibold text-[var(--failed)]">{e.path}</code>
+            <span className="mt-1 block ink3">{e.message}</span>
+          </span>
+        </div>
+      ))}
     </div>
   );
 }

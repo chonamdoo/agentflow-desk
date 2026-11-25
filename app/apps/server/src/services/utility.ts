@@ -2,6 +2,7 @@ import {
   type FollowupSuggestion,
   READ_ALOUD_FULL_MAX_CHARS,
   READ_ALOUD_SUMMARY_MAX_CHARS,
+  type RunnerCommandOf,
   type Session,
   type Settings,
   type SpeechSummaryResponse,
@@ -95,6 +96,8 @@ export interface OneShotPort {
       timeoutMs?: number;
       sessionId?: string;
       oneShotRequestId?: string;
+      allowedMcpTools?: readonly string[];
+      mcpToken?: string;
     },
   ): Promise<string>;
   abort?(oneShotRequestId: string): Promise<void>;
@@ -104,13 +107,17 @@ export interface OneShotPort {
 
 export function runnerOneShot(runner: RunnerPort): OneShotPort {
   return {
-    oneShot: async (providerId, req) =>
-      (
-        await runner.request(
-          { name: "provider.oneShot", providerId, ...req },
-          (req.timeoutMs ?? 60_000) + 5_000,
-        )
-      ).text,
+    oneShot: async (providerId, req) => {
+      const { allowedMcpTools, mcpToken, ...rest } = req;
+      const command = {
+        name: "provider.oneShot" as const,
+        providerId,
+        ...rest,
+        ...(allowedMcpTools !== undefined ? { allowedMcpTools: [...allowedMcpTools] } : {}),
+        ...(mcpToken ? { mcpToken } : {}),
+      } as RunnerCommandOf<"provider.oneShot">;
+      return (await runner.request(command, (req.timeoutMs ?? 60_000) + 5_000)).text;
+    },
     abort: async (oneShotRequestId) => {
       await runner.request({ name: "provider.oneShot.abort", oneShotRequestId }, 5_000);
     },

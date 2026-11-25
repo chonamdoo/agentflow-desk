@@ -33,6 +33,7 @@ export function AfCardList({
   const afState = useSnapshotData((s) => s.af, undefined);
   const [pending, setPending] = useState(() => new Set<string>());
   const [startCard, setStartCard] = useState<AfCard | null | undefined>(undefined);
+  const [startRefusal, setStartRefusal] = useState<string | null>(null);
   const [hasShownStartNotice, setHasShownStartNotice] = useState(false);
   const [trackedProjectId, setTrackedProjectId] = useState(projectId);
   const [bestEffortNotice, setBestEffortNotice] = useState<{
@@ -43,6 +44,7 @@ export function AfCardList({
   if (trackedProjectId !== projectId) {
     setTrackedProjectId(projectId);
     setStartCard(undefined);
+    setStartRefusal(null);
     setHasShownStartNotice(false);
     setBestEffortNotice(null);
   }
@@ -53,6 +55,9 @@ export function AfCardList({
   const prMap = new Map((project?.prs ?? []).map((pr) => [pr.run, pr]));
   const capacity = project?.capacity ?? null;
   const queuedCount = cards.filter((card) => card.card_state === "QUEUED").length;
+  const activeCards = cards.filter((card) =>
+    ["WORKING", "QUEUED", "NEEDS_YOU", "IDLE", "PAUSED"].includes(card.card_state.toUpperCase()),
+  );
   const empty = cards.length === 0 && runs.length === 0;
   const scopeGrade =
     project?.scope?.grade ??
@@ -77,6 +82,7 @@ export function AfCardList({
           }
         : null;
       if (diagTarget) recordUiCancelClick(diagTarget);
+      if (op === "start") setStartRefusal(null);
       setPending((current) => new Set(current).add(key));
       try {
         const result = await client.afOp(op, body);
@@ -102,9 +108,9 @@ export function AfCardList({
         }
         return result.code === 0;
       } catch (err) {
-        toast.error("조작 실패", {
-          description: err instanceof Error ? err.message : String(err),
-        });
+        const description = err instanceof Error ? err.message : String(err);
+        if (op === "start") setStartRefusal(description);
+        toast.error("조작 실패", { description });
         return false;
       } finally {
         setPending((current) => {
@@ -120,8 +126,11 @@ export function AfCardList({
       size="sm"
       variant="outline"
       data-testid="af-action-new-task"
-      className="border-[var(--line-2,var(--border))] bg-[var(--s2,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] hover:bg-[var(--s3,var(--accent))]"
-      onClick={() => setStartCard(null)}
+      className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--s3)]"
+      onClick={() => {
+        setStartRefusal(null);
+        setStartCard(null);
+      }}
     >
       <Plus className="mr-1 size-3" />새 작업 시작
     </Button>
@@ -130,7 +139,7 @@ export function AfCardList({
   const capacityBadge = capacity ? (
     <span
       data-testid="af-capacity-badge"
-      className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-2xs tabular-nums text-[var(--fg3,var(--muted-foreground))]"
+      className="chip t-3xs py-0.5 font-mono tabular-nums text-[var(--fg3)]"
     >
       동시 실행: {capacity.counted} /{" "}
       {capacity.max_live_runs === 0 ? "무제한" : capacity.max_live_runs}
@@ -145,7 +154,7 @@ export function AfCardList({
           key={bestEffortNotice.seq}
           role="alert"
           data-testid="af-best-effort-notice"
-          className="mb-3 flex items-start justify-between gap-3 rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-4 py-3 text-xs text-[var(--needs,var(--status-waiting))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+          className="mb-3 flex items-start justify-between gap-3 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-4 py-3 text-xs text-[var(--needs)] shadow-[var(--lift-1)]"
         >
           <div className="flex items-start gap-2">
             <ShieldAlert className="mt-0.5 size-4 shrink-0" />
@@ -165,19 +174,17 @@ export function AfCardList({
       {empty ? (
         <div
           data-testid="af-cards-empty"
-          className="rounded-xl border border-dashed border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-4 py-8 text-center text-xs text-[var(--fg3,var(--muted-foreground))] space-y-3"
+          className="space-y-3 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-8 text-center text-xs text-[var(--fg3)]"
         >
           <p>등록된 AgentFlow 작업(카드)이 없습니다.</p>
           {capacityBadge && <div className="flex justify-center">{capacityBadge}</div>}
           {startButton}
         </div>
       ) : (
-        <div className="space-y-3" data-testid="af-card-list">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2">
-            <div className="flex items-center gap-2">
-              <span className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
-                작업 카드 목록
-              </span>
+        <div className="lst" data-testid="af-card-list">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--sunk)] px-4 py-2.5 [box-shadow:inset_0_-1px_0_var(--line)]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="t-3xs caps text-[var(--fg4)]">작업 카드 목록</span>
               {capacityBadge}
             </div>
             {startButton}
@@ -205,7 +212,10 @@ export function AfCardList({
                 containment={project?.scope?.containment ?? afState?.scope?.containment}
                 selectedRunId={selectedRunId}
                 onSelectRun={onSelectRun}
-                onRestart={() => setStartCard(card)}
+                onRestart={() => {
+                  setStartRefusal(null);
+                  setStartCard(card);
+                }}
                 busy={pending.has(actionKey) || cancelBusy}
                 cancelBusy={cancelBusy}
                 executeAf={executeAf(actionKey, cancelKey, card)}
@@ -220,11 +230,16 @@ export function AfCardList({
           projectId={projectId}
           card={startCard}
           presets={afState?.presets}
+          activeCards={activeCards}
+          refusalMessage={startRefusal}
           busy={pending.has(startKey)}
           bestEffortNotice={bestEffortEnv && !hasShownStartNotice}
           executeAf={executeAf(startKey)}
           onOpenChange={(open) => {
-            if (!open) setStartCard(undefined);
+            if (!open) {
+              setStartRefusal(null);
+              setStartCard(undefined);
+            }
           }}
         />
       )}

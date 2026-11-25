@@ -279,7 +279,7 @@ class Lexer {
         return text;
       }
       if (c === "\\" && this.dialect !== "powershell" && next && '"\\$`\n'.includes(next)) {
-        text += next;
+        text += next === "\\" && this.escapes === "keep" ? "\\\\" : next;
         this.i += 2;
       } else if (c === "`" && this.dialect !== "posix" && next !== undefined) {
         text += next;

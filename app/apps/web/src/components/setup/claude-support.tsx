@@ -55,39 +55,37 @@ function message(status: ClaudeSdkStatus | undefined): string {
   }
 }
 
-/** The checklist row under Claude Code. */
 export function ClaudeSupportRow() {
   const { data } = useClaudeSdkStatus(true);
   const install = useInstallClaudeSdk();
   const state = data?.state;
-  const base =
-    "flex size-[26px] shrink-0 items-center justify-center rounded-full transition-all duration-300";
+  const markState =
+    state === "ready"
+      ? "ok"
+      : state === "failed"
+        ? "no"
+        : state === "installing" || !data
+          ? "idle"
+          : "skip";
   return (
-    <div className="flex items-center gap-3.5 px-5 py-3.5 pl-11" data-check="claude-sdk">
-      {state === "ready" ? (
-        <span className={cn(base, "bg-status-done/15 text-status-done")}>
-          <Check className="size-3.5" strokeWidth={3} />
-        </span>
-      ) : state === "failed" ? (
-        <span className={cn(base, "bg-status-failed/12 text-status-failed")}>
-          <X className="size-3.5" strokeWidth={3} />
-        </span>
-      ) : state === "installing" || !data ? (
-        <span className={cn(base, "border border-border")}>
-          <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
-        </span>
-      ) : (
-        <span className={cn(base, "border border-border text-muted-foreground")}>
-          <Download className="size-3.5" />
-        </span>
-      )}
+    <div className="wrow sub" data-check="claude-sdk">
+      <span className="mk shrink-0 transition-all duration-300" data-r={markState}>
+        {state === "ready" ? (
+          <Check className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
+        ) : state === "failed" ? (
+          <X className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
+        ) : state === "installing" || !data ? (
+          <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+        ) : (
+          <Download className="size-3.5" aria-hidden="true" />
+        )}
+      </span>
       <div className="min-w-0 flex-1">
-        <div className="text-[13.5px] font-medium">Claude Code support</div>
-        {/* Wraps rather than truncates: on a phone a cut-off line hides what will happen. */}
+        <div className="t-ui font-medium text-foreground">Claude Code support</div>
         <div
           className={cn(
-            "text-2xs break-words",
-            state === "failed" ? "text-status-failed/90" : "text-muted-foreground",
+            "t-2xs mt-0.5 break-words",
+            state === "failed" ? "text-status-failed/90" : "ink3",
           )}
           title={message(data)}
           data-testid="claude-sdk-message"
@@ -95,15 +93,16 @@ export function ClaudeSupportRow() {
           {message(data)}
         </div>
       </div>
-      {state === "failed" && (
+      {state === "failed" ? (
         <Button size="sm" variant="outline" onClick={() => void install()}>
           <RotateCw /> Retry
         </Button>
-      )}
-      {state === "missing" && (
+      ) : state === "missing" ? (
         <Button size="xs" variant="ghost" onClick={() => void install()}>
           <Download /> Install now
         </Button>
+      ) : (
+        <span />
       )}
     </div>
   );

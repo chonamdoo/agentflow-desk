@@ -22,7 +22,7 @@ describe("ProviderMark", () => {
     const { mark, logo } = markOf("codex");
     expect(logo?.getAttribute("data-provider-logo")).toBe("codex");
     expect(logo?.querySelector("path")?.getAttribute("fill")).toBe("currentColor");
-    expect(mark.className).toContain("text-foreground");
+    expect(mark.className).toContain("text-fg");
     expect(mark.textContent).toBe("");
   });
 

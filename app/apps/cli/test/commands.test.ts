@@ -13,7 +13,7 @@ it.each(["SIGINT", "SIGTERM"] as const)("exits 1 when closing after %s fails", a
   const home = mkdtempSync(join(tmpdir(), "codeden-cli-close-"));
   const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
   const on = vi.spyOn(process, "on");
-  vi.spyOn(console, "log").mockImplementation(() => {});
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
   const args = ["--home", home, "--no-open"];
   const close = vi.fn().mockRejectedValue(new Error("close failed"));
   vi.mocked(startServer).mockResolvedValue({
@@ -25,8 +25,10 @@ it.each(["SIGINT", "SIGTERM"] as const)("exits 1 when closing after %s fails", a
     void runCommand(args, parseCli(args));
     await expect.poll(() => on.mock.calls.some(([event]) => event === signal)).toBe(true);
     const handler = on.mock.calls.find(([event]) => event === signal)?.[1];
-    handler?.();
+    handler?.(signal);
+    handler?.(signal);
     expect(close).toHaveBeenCalledOnce();
+    expect(log).toHaveBeenCalledWith(`Received ${signal}; stopping the server.`);
     await expect.poll(() => exit.mock.calls.at(-1)?.[0]).toBe(1);
   } finally {
     for (const [event, listener] of on.mock.calls) process.off(event, listener);

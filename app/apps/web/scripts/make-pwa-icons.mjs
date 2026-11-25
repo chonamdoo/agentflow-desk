@@ -1,40 +1,35 @@
-// Renders the AgentFlow mark (public/favicon.svg) into the web app manifest icons:
-//   public/icons/icon-192.png, icon-512.png          rounded tile ("any")
-//   public/icons/maskable-192.png, maskable-512.png  full-bleed, mark inside the safe zone
-//   public/apple-touch-icon.png                      180px, full-bleed (iOS rounds it)
-// Needs Playwright's Chromium (`pnpm --filter @codeden/web exec playwright install chromium`).
-// Run with `pnpm --filter @codeden/web icons`; the outputs are committed.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { chromium } from "@playwright/test";
 
 const root = resolve(import.meta.dirname, "..");
-/** The dark theme's `--background` token (oklch(0.165 0.008 264)). */
-const BG = "#0d0e12";
-const AMBER = "#f59e0b";
+const BG = "#0B0D12";
+const EMBER = "#F5A93C";
+const SQUIRCLE_PATH =
+  "M512 0C204.8 0 102.4 0 51.2 51.2 0 102.4 0 204.8 0 512s0 409.6 51.2 460.8C102.4 1024 204.8 1024 512 1024s409.6 0 460.8-51.2C1024 921.6 1024 819.2 1024 512s0-409.6-51.2-460.8C921.6 0 819.2 0 512 0Z";
+const MONOGRAM_PATH =
+  "M478 190h68a44 44 0 0 1 41 28l196 520a40 40 0 0 1-37 54h-40a44 44 0 0 1-41-28L512 400 359 764a44 44 0 0 1-41 28h-40a40 40 0 0 1-37-54l196-520a44 44 0 0 1 41-28Z";
 
-/** The mark in a 32-unit box (same path as public/favicon.svg). */
 const mark = `
-  <path d="M13.6 6.2L18.4 6.2L27.6 25.8L22.6 25.8L16.0 11.2L9.4 25.8L4.4 25.8ZM14.0 20.6H18.0V25.8H14.0Z" fill="${AMBER}" fill-rule="evenodd"/>`;
+  <path d="${MONOGRAM_PATH}" fill="${EMBER}"/>
+  <rect x="372" y="588" width="280" height="90" rx="45" fill="${EMBER}"/>`;
 
-/** The mark on its rounded tile with transparent corners. */
-const tile = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="7.2" fill="${BG}"/>${mark}
+const tile = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <path d="${SQUIRCLE_PATH}" fill="${BG}"/>${mark}
 </svg>`;
 
-/** Full-bleed background; the mark scaled to `scale` of the side, centred. */
-const fullBleed = (scale) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" fill="${BG}"/>
-  <g transform="translate(${16 - 16 * scale} ${16 - 16 * scale}) scale(${scale})">${mark}</g>
+const fullBleed = (scale) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" fill="${BG}"/>
+  <g transform="translate(512 512) scale(${scale}) translate(-512 -512)">${mark}
+  </g>
 </svg>`;
 
 const outputs = [
   ["public/icons/icon-192.png", tile, 192],
   ["public/icons/icon-512.png", tile, 512],
-  // Maskable icons are cropped to a circle of 80% of the side: keep the mark well inside it.
   ["public/icons/maskable-192.png", fullBleed(0.72), 192],
   ["public/icons/maskable-512.png", fullBleed(0.72), 512],
-  ["public/apple-touch-icon.png", fullBleed(0.8), 180],
+  ["public/apple-touch-icon.png", fullBleed(1), 180],
 ];
 
 const browser = await chromium.launch(

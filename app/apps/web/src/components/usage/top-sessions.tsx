@@ -35,49 +35,37 @@ export function TopSessionsTable({
     return <p className="py-8 text-center text-xs text-muted-foreground">{empty}</p>;
   }
   return (
-    <Table className="text-xs" data-testid="top-sessions">
+    <Table className="dt" data-testid="top-sessions">
       <TableHeader>
         <TableRow className="hover:bg-transparent">
-          <TableHead className="h-8 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Session
-          </TableHead>
-          <TableHead className="h-8 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Model
-          </TableHead>
-          <TableHead className="h-8 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Started by
-          </TableHead>
-          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Turns
-          </TableHead>
-          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Tokens
-          </TableHead>
-          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Cost
-          </TableHead>
+          <TableHead>Session</TableHead>
+          <TableHead>Model</TableHead>
+          <TableHead>Started by</TableHead>
+          <TableHead className="text-right">Turns</TableHead>
+          <TableHead className="text-right">Tokens</TableHead>
+          <TableHead className="text-right">Cost</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
         {sessions.slice(0, limit).map((s) => (
           <TableRow key={s.sessionId}>
-            <TableCell className="max-w-80 py-2">
+            <TableCell className="max-w-80">
               <Link
                 to="/sessions/$sessionId"
                 params={{ sessionId: s.sessionId }}
-                className="block truncate font-medium hover:underline"
+                className="t-ui block truncate text-fg hover:underline"
               >
                 {s.title}
               </Link>
-              <span className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+              <span className="flex items-center gap-1.5 text-3xs text-fg4">
                 {s.projectName ?? (s.role === "orchestrator" ? "Orchestrator" : "No project")}
-                <span className="text-muted-foreground/50">·</span>
+                <span className="opacity-50">·</span>
                 {ago(s.lastAt)}
                 {s.pr && (
                   <span className="inline-flex items-center gap-0.5">
-                    <span className="text-muted-foreground/50">·</span>
+                    <span className="opacity-50">·</span>
                     {s.pr.state === "merged" ? (
-                      <GitMerge className="size-3 text-status-done" />
+                      <GitMerge className="size-3 text-[var(--done)]" />
                     ) : (
                       <GitPullRequest className="size-3" />
                     )}
@@ -86,22 +74,16 @@ export function TopSessionsTable({
                 )}
               </span>
             </TableCell>
-            <TableCell className="py-2">
-              <span className="inline-flex items-center gap-1.5 font-mono text-2xs text-muted-foreground">
+            <TableCell>
+              <span className="inline-flex items-center gap-1.5 font-mono text-3xs text-fg3">
                 <ProviderMark provider={s.provider} className="size-3.5 text-[8px]" />
                 {s.model}
               </span>
             </TableCell>
-            <TableCell className="py-2 text-muted-foreground">{SOURCE_LABELS[s.source]}</TableCell>
-            <TableCell className="py-2 text-right text-muted-foreground tabular-nums">
-              {s.turns}
-            </TableCell>
-            <TableCell className="py-2 text-right text-muted-foreground tabular-nums">
-              {tokens(s.tokens)}
-            </TableCell>
-            <TableCell className="py-2 text-right font-mono font-medium tabular-nums">
-              {money(s.costUsd, s.estimated)}
-            </TableCell>
+            <TableCell className="text-fg3">{SOURCE_LABELS[s.source]}</TableCell>
+            <TableCell className="num text-fg2">{s.turns}</TableCell>
+            <TableCell className="num text-fg2">{tokens(s.tokens)}</TableCell>
+            <TableCell className="num font-medium">{money(s.costUsd, s.estimated)}</TableCell>
           </TableRow>
         ))}
       </TableBody>

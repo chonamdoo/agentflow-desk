@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "envCases": [
     {
       "name": "default_allowlist_and_blocked_host_vars",
@@ -341,14 +341,19 @@
     { "provider": "claude", "scoped": true, "allowed": true, "tier": "scoped" },
     { "provider": "claude", "scoped": false, "allowed": true, "tier": "scoped" },
     { "provider": "codex", "scoped": true, "allowed": true, "tier": "scoped" },
-    { "provider": "gemini", "scoped": false, "allowed": true, "tier": "unscoped" },
+    { "provider": "codex", "scoped": false, "allowed": true, "tier": "scoped" },
     { "provider": "gemini", "scoped": true, "allowed": false, "tier": "unscoped" },
+    { "provider": "gemini", "scoped": false, "allowed": true, "tier": "unscoped" },
     { "provider": "cursor", "scoped": true, "allowed": false, "tier": "unscoped" },
+    { "provider": "cursor", "scoped": false, "allowed": true, "tier": "unscoped" },
     { "provider": "grok", "scoped": true, "allowed": false, "tier": "unscoped" },
+    { "provider": "grok", "scoped": false, "allowed": true, "tier": "unscoped" },
     { "provider": "opencode", "scoped": true, "allowed": false, "tier": "unscoped" },
+    { "provider": "opencode", "scoped": false, "allowed": true, "tier": "unscoped" },
     { "provider": "generic-acp", "scoped": true, "allowed": false, "tier": "unscoped" },
-    { "provider": "agy", "scoped": false, "allowed": false, "tier": "external" },
-    { "provider": "agy", "scoped": true, "allowed": false, "tier": "external" }
+    { "provider": "generic-acp", "scoped": false, "allowed": true, "tier": "unscoped" },
+    { "provider": "agy", "scoped": true, "allowed": false, "tier": "external" },
+    { "provider": "agy", "scoped": false, "allowed": false, "tier": "external" }
   ],
   "harnessCases": [
     {
@@ -420,6 +425,1172 @@
       "providerId": null,
       "kind": "local_endpoint",
       "spawnable": false
+    }
+  ],
+  "skillManifestCases": [
+    {
+      "name": "valid_sorted_resources",
+      "manifest": {
+        "resources": [
+          {
+            "uri": "references/guide.md",
+            "digest": "sha256:$REF_GUIDE_SHA256",
+            "size": "$REF_GUIDE_SIZE"
+          },
+          { "uri": "SKILL.md", "digest": "sha256:$SKILL_MD_SHA256", "size": "$SKILL_MD_SIZE" }
+        ]
+      },
+      "expectOk": true,
+      "expectedUris": ["SKILL.md", "references/guide.md"],
+      "errorCode": null
+    },
+    {
+      "name": "rejects_dynamic_resources",
+      "manifest": { "resources": "dynamic" },
+      "expectOk": false,
+      "expectedUris": [],
+      "errorCode": "invalid_manifest"
+    },
+    {
+      "name": "rejects_parent_traversal",
+      "manifest": {
+        "resources": [
+          { "uri": "../outside.txt", "digest": "sha256:$OUTSIDE_SHA256", "size": "$OUTSIDE_SIZE" }
+        ]
+      },
+      "expectOk": false,
+      "expectedUris": [],
+      "errorCode": "path_escape"
+    },
+    {
+      "name": "rejects_symlink_escape",
+      "manifest": {
+        "resources": [
+          { "uri": "escape-link.md", "digest": "sha256:$OUTSIDE_SHA256", "size": "$OUTSIDE_SIZE" }
+        ]
+      },
+      "expectOk": false,
+      "expectedUris": [],
+      "errorCode": "path_escape"
+    },
+    {
+      "name": "rejects_forbidden_secret_file",
+      "manifest": {
+        "resources": [{ "uri": ".env", "digest": "sha256:$ENV_SHA256", "size": "$ENV_SIZE" }]
+      },
+      "expectOk": false,
+      "expectedUris": [],
+      "errorCode": "forbidden_path"
+    },
+    {
+      "name": "rejects_size_mismatch",
+      "manifest": {
+        "resources": [{ "uri": "SKILL.md", "digest": "sha256:$SKILL_MD_SHA256", "size": 99999 }]
+      },
+      "expectOk": false,
+      "expectedUris": [],
+      "errorCode": "size_mismatch"
+    },
+    {
+      "name": "rejects_sha256_mismatch",
+      "manifest": {
+        "resources": [
+          {
+            "uri": "SKILL.md",
+            "digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "size": "$SKILL_MD_SIZE"
+          }
+        ]
+      },
+      "expectOk": false,
+      "expectedUris": [],
+      "errorCode": "sha256_mismatch"
+    },
+    {
+      "name": "rejects_duplicate_uri",
+      "manifest": {
+        "resources": [
+          { "uri": "SKILL.md", "digest": "sha256:$SKILL_MD_SHA256", "size": "$SKILL_MD_SIZE" },
+          { "uri": "SKILL.md", "digest": "sha256:$SKILL_MD_SHA256", "size": "$SKILL_MD_SIZE" }
+        ]
+      },
+      "expectOk": false,
+      "expectedUris": [],
+      "errorCode": "invalid_manifest"
+    }
+  ],
+  "mcpRedactCases": [
+    {
+      "name": "projects_allowlist_and_strips_nested_secrets",
+      "input": {
+        "capability": "io.modelcontextprotocol/files",
+        "event": "upload_complete",
+        "bytes": 4096,
+        "status_class": "2xx",
+        "code": "ok",
+        "url": "https://files.example.com/put?X-Sig=SECRET_CANARY",
+        "headers": { "Authorization": "Bearer TOP_SECRET" },
+        "form": { "token": "FORM_SECRET" },
+        "requestState": "opaque-req-state-secret",
+        "nested": {
+          "url": "https://nested.example.com/leak",
+          "headers": { "Cookie": "session=abc" },
+          "inlineBytes": "AQIDBA=="
+        }
+      },
+      "expected": {
+        "capability": "io.modelcontextprotocol/files",
+        "event": "upload_complete",
+        "bytes": 4096,
+        "status_class": "2xx",
+        "code": "ok",
+        "target_ref": "6042e0e212b37f6f"
+      }
+    },
+    {
+      "name": "strips_inline_bytes_string_and_raw_url_target_ref",
+      "input": {
+        "capability": "io.modelcontextprotocol/files",
+        "event": "download_failed",
+        "bytes": "raw-inline-bytes-should-drop",
+        "status_class": "4xx",
+        "code": "redirect_blocked",
+        "target_ref": "https://raw-url-must-not-pass",
+        "requestState": "secret-state"
+      },
+      "expected": {
+        "capability": "io.modelcontextprotocol/files",
+        "event": "download_failed",
+        "status_class": "4xx",
+        "code": "redirect_blocked"
+      }
+    },
+    {
+      "name": "preserves_valid_16_hex_target_ref_without_url",
+      "input": {
+        "event": "discover",
+        "target_ref": "0123456789abcdef"
+      },
+      "expected": {
+        "event": "discover",
+        "target_ref": "0123456789abcdef"
+      }
+    },
+    {
+      "name": "normalizes_integer_float_bytes_1_0",
+      "input": {
+        "event": "upload",
+        "bytes": 1.0
+      },
+      "expected": {
+        "event": "upload",
+        "bytes": 1
+      }
+    },
+    {
+      "name": "drops_non_integer_float_bytes_1_5",
+      "input": {
+        "event": "upload",
+        "bytes": 1.5
+      },
+      "expected": {
+        "event": "upload"
+      }
+    },
+    {
+      "name": "drops_negative_and_null_bytes",
+      "input": {
+        "event": "upload",
+        "bytes": -1
+      },
+      "expected": {
+        "event": "upload"
+      }
+    },
+    {
+      "name": "strips_explicit_null_bytes",
+      "input": {
+        "event": "upload",
+        "bytes": null
+      },
+      "expected": {
+        "event": "upload"
+      }
+    },
+    {
+      "name": "normalizes_negative_zero_bytes",
+      "input": {
+        "event": "upload",
+        "bytes": -0
+      },
+      "expected": {
+        "event": "upload",
+        "bytes": 0
+      }
+    }
+  ],
+  "shimReportCases": [
+    {
+      "name": "oracle_o9_separates_zero_traffic_incomplete_gap_active_unknown_and_candidate",
+      "input": {
+        "today": "2026-11-25",
+        "zeroDays": 3,
+        "minEvaluations": 10,
+        "registry": [
+          {
+            "shimId": "shim_candidate",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "polyfill"
+          },
+          {
+            "shimId": "shim_zero_traffic",
+            "capability": "io.modelcontextprotocol/skills",
+            "category": "mcp_shim"
+          },
+          {
+            "shimId": "shim_incomplete",
+            "capability": "io.modelcontextprotocol/files",
+            "category": "polyfill"
+          },
+          {
+            "shimId": "shim_gap",
+            "capability": "io.modelcontextprotocol/files",
+            "category": "prompt_shim"
+          },
+          {
+            "shimId": "shim_low_eval",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "provider_quirk"
+          },
+          {
+            "shimId": "shim_active",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "mcp_shim"
+          }
+        ],
+        "rows": [
+          {
+            "shimId": "shim_candidate",
+            "bucketDay": "2026-11-22",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "polyfill",
+            "evaluations": 10,
+            "bypassed": 10,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_candidate",
+            "bucketDay": "2026-11-23",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "polyfill",
+            "evaluations": 12,
+            "bypassed": 12,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_candidate",
+            "bucketDay": "2026-11-24",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "polyfill",
+            "evaluations": 14,
+            "bypassed": 14,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_candidate",
+            "bucketDay": "2026-11-25",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "polyfill",
+            "evaluations": 2,
+            "bypassed": 2,
+            "firings": 0,
+            "bucketComplete": false,
+            "lastFiredAt": null
+          },
+
+          {
+            "shimId": "shim_incomplete",
+            "bucketDay": "2026-11-22",
+            "capability": "io.modelcontextprotocol/files",
+            "category": "polyfill",
+            "evaluations": 20,
+            "bypassed": 20,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_incomplete",
+            "bucketDay": "2026-11-23",
+            "capability": "io.modelcontextprotocol/files",
+            "category": "polyfill",
+            "evaluations": 20,
+            "bypassed": 20,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_incomplete",
+            "bucketDay": "2026-11-24",
+            "capability": "io.modelcontextprotocol/files",
+            "category": "polyfill",
+            "evaluations": 20,
+            "bypassed": 20,
+            "firings": 0,
+            "bucketComplete": false,
+            "lastFiredAt": null
+          },
+
+          {
+            "shimId": "shim_gap",
+            "bucketDay": "2026-11-21",
+            "capability": "io.modelcontextprotocol/files",
+            "category": "prompt_shim",
+            "evaluations": 20,
+            "bypassed": 20,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_gap",
+            "bucketDay": "2026-11-22",
+            "capability": "io.modelcontextprotocol/files",
+            "category": "prompt_shim",
+            "evaluations": 20,
+            "bypassed": 20,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_gap",
+            "bucketDay": "2026-11-24",
+            "capability": "io.modelcontextprotocol/files",
+            "category": "prompt_shim",
+            "evaluations": 20,
+            "bypassed": 20,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+
+          {
+            "shimId": "shim_low_eval",
+            "bucketDay": "2026-11-22",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "provider_quirk",
+            "evaluations": 10,
+            "bypassed": 10,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_low_eval",
+            "bucketDay": "2026-11-23",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "provider_quirk",
+            "evaluations": 9,
+            "bypassed": 9,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_low_eval",
+            "bucketDay": "2026-11-24",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "provider_quirk",
+            "evaluations": 10,
+            "bypassed": 10,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+
+          {
+            "shimId": "shim_active",
+            "bucketDay": "2026-11-22",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "mcp_shim",
+            "evaluations": 15,
+            "bypassed": 14,
+            "firings": 1,
+            "bucketComplete": true,
+            "lastFiredAt": 1795500000
+          },
+          {
+            "shimId": "shim_active",
+            "bucketDay": "2026-11-23",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "mcp_shim",
+            "evaluations": 15,
+            "bypassed": 15,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_active",
+            "bucketDay": "2026-11-24",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "mcp_shim",
+            "evaluations": 15,
+            "bypassed": 15,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+
+          {
+            "shimId": "unregistered_shim",
+            "bucketDay": "2026-11-24",
+            "capability": "io.modelcontextprotocol/tasks",
+            "category": "mcp_shim",
+            "evaluations": 5,
+            "bypassed": 0,
+            "firings": 5,
+            "bucketComplete": true,
+            "lastFiredAt": 1795501000
+          }
+        ]
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "windowDays": 3,
+        "candidates": ["shim_candidate"],
+        "insufficientExposure": [
+          "shim_gap",
+          "shim_incomplete",
+          "shim_low_eval",
+          "shim_zero_traffic"
+        ],
+        "unknownShims": ["unregistered_shim"]
+      },
+      "errorCode": null
+    },
+    {
+      "name": "month_boundary_consecutive_days_non_leap_feb",
+      "input": {
+        "today": "2026-03-01",
+        "zeroDays": 3,
+        "minEvaluations": 5,
+        "registry": [
+          {
+            "shimId": "shim_feb",
+            "capability": "io.modelcontextprotocol/skills",
+            "category": "polyfill"
+          }
+        ],
+        "rows": [
+          {
+            "shimId": "shim_feb",
+            "bucketDay": "2026-02-26",
+            "capability": "io.modelcontextprotocol/skills",
+            "category": "polyfill",
+            "evaluations": 5,
+            "bypassed": 5,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_feb",
+            "bucketDay": "2026-02-27",
+            "capability": "io.modelcontextprotocol/skills",
+            "category": "polyfill",
+            "evaluations": 6,
+            "bypassed": 6,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          },
+          {
+            "shimId": "shim_feb",
+            "bucketDay": "2026-02-28",
+            "capability": "io.modelcontextprotocol/skills",
+            "category": "polyfill",
+            "evaluations": 7,
+            "bypassed": 7,
+            "firings": 0,
+            "bucketComplete": true,
+            "lastFiredAt": null
+          }
+        ]
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "windowDays": 3,
+        "candidates": ["shim_feb"],
+        "insufficientExposure": [],
+        "unknownShims": []
+      },
+      "errorCode": null
+    },
+    {
+      "name": "rejects_zero_window_days",
+      "input": {
+        "today": "2026-11-25",
+        "zeroDays": 0,
+        "minEvaluations": 5,
+        "registry": [],
+        "rows": []
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_args"
+    },
+    {
+      "name": "rejects_non_leap_feb_29",
+      "input": {
+        "today": "2026-02-29",
+        "zeroDays": 1,
+        "minEvaluations": 5,
+        "registry": [],
+        "rows": []
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_report_input"
+    }
+  ],
+  "envelopeValidateCases": [
+    {
+      "name": "valid_extension_envelope_with_opaque_metadata",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "./index.mjs",
+        "shims": ["mcp_tasks_polyfill"],
+        "metadata": { "opaqueFlag": true, "tier": "class-b" }
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "extension",
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "./index.mjs",
+        "shims": ["mcp_tasks_polyfill"],
+        "metadata": { "opaqueFlag": true, "tier": "class-b" }
+      },
+      "errorCode": null
+    },
+    {
+      "name": "rejects_untrusted_extension_envelope",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-skills",
+        "capability": "io.modelcontextprotocol/skills",
+        "entry": "./index.mjs",
+        "shims": ["mcp_skills_polyfill"],
+        "trust": "untrusted"
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "unsupported"
+    },
+    {
+      "name": "rejects_extension_capability_mismatch",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-files",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "./index.mjs",
+        "shims": ["mcp_files_polyfill"]
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "unsupported"
+    },
+    {
+      "name": "rejects_extension_entry_traversal",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-files",
+        "capability": "io.modelcontextprotocol/files",
+        "entry": "../outside.mjs",
+        "shims": ["mcp_files_polyfill"]
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "accepts_extension_entry_255_utf8_bytes_multibyte",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한",
+        "shims": ["mcp_tasks_polyfill"]
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "extension",
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한",
+        "shims": ["mcp_tasks_polyfill"],
+        "metadata": {}
+      },
+      "errorCode": null
+    },
+    {
+      "name": "accepts_extension_entry_256_utf8_bytes_multibyte",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한a",
+        "shims": ["mcp_tasks_polyfill"]
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "extension",
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한a",
+        "shims": ["mcp_tasks_polyfill"],
+        "metadata": {}
+      },
+      "errorCode": null
+    },
+    {
+      "name": "rejects_extension_entry_259_utf8_bytes_multibyte",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한한abcd",
+        "shims": ["mcp_tasks_polyfill"]
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "subscription_watch_forces_taint_1_and_clamps_ceiling_to_1",
+      "kind": "subscription",
+      "input": {
+        "source": "watch",
+        "trust": "trusted",
+        "taint": 0,
+        "authority_ceiling": 3
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "watch",
+        "trust": "trusted",
+        "taint": 1,
+        "authority_ceiling": 1
+      },
+      "errorCode": null
+    },
+    {
+      "name": "subscription_untrusted_webhook_clamps_ceiling_to_1",
+      "kind": "subscription",
+      "input": {
+        "source": "webhook",
+        "trust": "untrusted",
+        "authority_ceiling": 2
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "webhook",
+        "trust": "untrusted",
+        "taint": 1,
+        "authority_ceiling": 1
+      },
+      "errorCode": null
+    },
+    {
+      "name": "subscription_sticky_taint_cannot_be_cleared",
+      "kind": "subscription",
+      "input": {
+        "source": "manual",
+        "trust": "trusted",
+        "taint": 1,
+        "authority_ceiling": 3
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "manual",
+        "trust": "trusted",
+        "taint": 1,
+        "authority_ceiling": 1
+      },
+      "errorCode": null
+    },
+    {
+      "name": "subscription_trusted_schedule_preserves_ceiling_2",
+      "kind": "subscription",
+      "input": {
+        "source": "schedule",
+        "trust": "trusted",
+        "taint": 0,
+        "authority_ceiling": 2
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "schedule",
+        "trust": "trusted",
+        "taint": 0,
+        "authority_ceiling": 2
+      },
+      "errorCode": null
+    },
+    {
+      "name": "subscription_rejects_unknown_source",
+      "kind": "subscription",
+      "input": {
+        "source": "cron_magic",
+        "trust": "trusted",
+        "authority_ceiling": 1
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "unsupported"
+    },
+    {
+      "name": "subscription_rejects_out_of_range_ceiling",
+      "kind": "subscription",
+      "input": {
+        "source": "email",
+        "trust": "trusted",
+        "authority_ceiling": 4
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "subscription_rejects_conflicting_camel_and_snake_ceiling",
+      "kind": "subscription",
+      "input": {
+        "source": "schedule",
+        "trust": "trusted",
+        "authority_ceiling": 1,
+        "authorityCeiling": 3
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "subscription_rejects_duplicate_equal_camel_and_snake_ceiling",
+      "kind": "subscription",
+      "input": {
+        "source": "schedule",
+        "trust": "trusted",
+        "authority_ceiling": 2,
+        "authorityCeiling": 2
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "subscription_rejects_explicit_null_authority_ceiling",
+      "kind": "subscription",
+      "input": {
+        "source": "schedule",
+        "trust": "trusted",
+        "authority_ceiling": null
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "subscription_rejects_explicit_null_camel_authority_ceiling",
+      "kind": "subscription",
+      "input": {
+        "source": "schedule",
+        "trust": "trusted",
+        "authorityCeiling": null
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "subscription_rejects_explicit_null_taint",
+      "kind": "subscription",
+      "input": {
+        "source": "schedule",
+        "trust": "trusted",
+        "taint": null
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "subscription_rejects_explicit_null_trust",
+      "kind": "subscription",
+      "input": {
+        "source": "schedule",
+        "trust": null
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "subscription_rejects_explicit_null_source",
+      "kind": "subscription",
+      "input": {
+        "source": null,
+        "trust": "trusted"
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "subscription_accepts_camel_ceiling_float_integer_2_0",
+      "kind": "subscription",
+      "input": {
+        "source": "schedule",
+        "trust": "trusted",
+        "authorityCeiling": 2.0
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "schedule",
+        "trust": "trusted",
+        "taint": 0,
+        "authority_ceiling": 2
+      },
+      "errorCode": null
+    },
+    {
+      "name": "subscription_rejects_fractional_ceiling_1_5",
+      "kind": "subscription",
+      "input": {
+        "source": "schedule",
+        "trust": "trusted",
+        "authority_ceiling": 1.5
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "extension_rejects_explicit_null_trust",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "./index.mjs",
+        "shims": ["mcp_tasks_polyfill"],
+        "trust": null
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "extension_rejects_explicit_null_metadata",
+      "kind": "extension",
+      "input": {
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "./index.mjs",
+        "shims": ["mcp_tasks_polyfill"],
+        "metadata": null
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "extension_rejects_fractional_schema_1_5",
+      "kind": "extension",
+      "input": {
+        "schema": 1.5,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "./index.mjs",
+        "shims": ["mcp_tasks_polyfill"]
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "extension_accepts_float_integer_schema_1_0",
+      "kind": "extension",
+      "input": {
+        "schema": 1.0,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "./index.mjs",
+        "shims": ["mcp_tasks_polyfill"]
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "extension",
+        "schema": 1,
+        "id": "ext-mcp-tasks",
+        "capability": "io.modelcontextprotocol/tasks",
+        "entry": "./index.mjs",
+        "shims": ["mcp_tasks_polyfill"],
+        "metadata": {}
+      },
+      "errorCode": null
+    }
+  ],
+  "subscriptionStepCases": [
+    {
+      "name": "open_push_delivers",
+      "state": "open",
+      "event": "push",
+      "expectOk": true,
+      "nextState": "open",
+      "action": "deliver",
+      "reason": "open",
+      "errorCode": null
+    },
+    {
+      "name": "open_abort_begins_closing",
+      "state": "open",
+      "event": "abort",
+      "expectOk": true,
+      "nextState": "closing",
+      "action": "close_now",
+      "reason": "aborted",
+      "errorCode": null
+    },
+    {
+      "name": "open_handler_settled_closes_naturally",
+      "state": "open",
+      "event": "handler_settled",
+      "expectOk": true,
+      "nextState": "closed",
+      "action": "noop",
+      "reason": "handler_settled",
+      "errorCode": null
+    },
+    {
+      "name": "closing_push_drops_aborted",
+      "state": "closing",
+      "event": "push",
+      "expectOk": true,
+      "nextState": "closing",
+      "action": "drop_aborted",
+      "reason": "closing_aborted",
+      "errorCode": null
+    },
+    {
+      "name": "closing_abort_is_idempotent_noop",
+      "state": "closing",
+      "event": "abort",
+      "expectOk": true,
+      "nextState": "closing",
+      "action": "noop",
+      "reason": "already_closing",
+      "errorCode": null
+    },
+    {
+      "name": "closing_handler_settled_completes_close",
+      "state": "closing",
+      "event": "handler_settled",
+      "expectOk": true,
+      "nextState": "closed",
+      "action": "noop",
+      "reason": "handler_settled",
+      "errorCode": null
+    },
+    {
+      "name": "closed_push_drops_closed",
+      "state": "closed",
+      "event": "push",
+      "expectOk": true,
+      "nextState": "closed",
+      "action": "drop_closed",
+      "reason": "closed",
+      "errorCode": null
+    },
+    {
+      "name": "closed_abort_is_idempotent_noop",
+      "state": "closed",
+      "event": "abort",
+      "expectOk": true,
+      "nextState": "closed",
+      "action": "noop",
+      "reason": "already_closed",
+      "errorCode": null
+    },
+    {
+      "name": "closed_handler_settled_rejects_double_settle",
+      "state": "closed",
+      "event": "handler_settled",
+      "expectOk": false,
+      "nextState": null,
+      "action": null,
+      "reason": null,
+      "errorCode": "invalid_transition"
+    },
+    {
+      "name": "unknown_state_rejects_invalid_envelope",
+      "state": "paused",
+      "event": "push",
+      "expectOk": false,
+      "nextState": null,
+      "action": null,
+      "reason": null,
+      "errorCode": "invalid_envelope"
+    }
+  ],
+  "scopeUnknownCases": [
+    {
+      "provider": "unknown-vendor",
+      "scoped": true,
+      "rustErrorCode": "unknown_provider",
+      "tsTier": "unscoped",
+      "tsAllowed": false
+    },
+    {
+      "provider": "unknown-vendor",
+      "scoped": false,
+      "rustErrorCode": "unknown_provider",
+      "tsTier": "unscoped",
+      "tsAllowed": true
+    },
+    {
+      "provider": "fake",
+      "scoped": false,
+      "rustErrorCode": "unknown_provider",
+      "tsTier": "unscoped",
+      "tsAllowed": true
+    },
+    {
+      "provider": "fake",
+      "scoped": true,
+      "rustErrorCode": "unknown_provider",
+      "tsTier": "unscoped",
+      "tsAllowed": false
+    }
+  ],
+  "frameRpcCases": [
+    {
+      "name": "frames_request_notification_and_responses_skipping_noise_with_crlf",
+      "raw": "noise line\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\r\n\r\n[\"not-object\"]\r\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":[\"a\"]}\n{\"jsonrpc\":\"2.0\",\"id\":\"r1\",\"result\":{\"ok\":true}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n",
+      "maxLineBytes": 4096,
+      "expectOk": true,
+      "expectedFrames": [
+        { "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } },
+        { "jsonrpc": "2.0", "method": "session/update", "params": ["a"] },
+        { "jsonrpc": "2.0", "id": "r1", "result": { "ok": true } },
+        { "jsonrpc": "2.0", "id": 2, "error": { "code": -32601, "message": "method not found" } }
+      ],
+      "errorCode": null
+    },
+    {
+      "name": "drops_invalid_jsonrpc_shapes_in_stream",
+      "raw": "{\"id\":1,\"method\":\"missing_version\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bad\",\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{},\"error\":{\"code\":-1,\"message\":\"both\"}}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1.5,\"message\":\"float\"}}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":9007199254740992,\"message\":\"unsafe_int\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":123}\n",
+      "maxLineBytes": 4096,
+      "expectOk": true,
+      "expectedFrames": [],
+      "errorCode": null
+    },
+    {
+      "name": "rejects_line_exceeding_max_line_bytes",
+      "raw": "{\"jsonrpc\":\"2.0\",\"method\":\"initialize_long_name\"}\n",
+      "maxLineBytes": 32,
+      "expectOk": false,
+      "expectedFrames": [],
+      "errorCode": "line_too_long"
+    }
+  ],
+  "envFakeBoundaryCases": [
+    {
+      "name": "fake_harness_allowlist_vitest_only_vs_rust_always_blocked",
+      "base": {
+        "PATH": "/usr/bin:/bin",
+        "FAKE_CODEX_BIN": "/tmp/fake-codex",
+        "FAKE_OPENCODE_URL": "http://127.0.0.1:4321",
+        "FAKE_ACP_MODE": "stub",
+        "FAKE_GEMINI_BIN": "/tmp/fake-gemini",
+        "FAKE_NPM_REGISTRY": "http://127.0.0.1:4873",
+        "FAKE_CODEX_API_KEY": "sk-fake-secret",
+        "FAKE_NPM_TOKEN": "tok-fake-secret",
+        "FAKE_UNKNOWN_BIN": "/tmp/fake-unknown"
+      },
+      "allowKeys": [],
+      "stripKeys": [],
+      "expectedRust": {
+        "PATH": "/usr/bin:/bin"
+      },
+      "expectedTsNonVitest": {
+        "PATH": "/usr/bin:/bin"
+      },
+      "expectedTsVitest": {
+        "PATH": "/usr/bin:/bin",
+        "FAKE_CODEX_BIN": "/tmp/fake-codex",
+        "FAKE_OPENCODE_URL": "http://127.0.0.1:4321",
+        "FAKE_ACP_MODE": "stub",
+        "FAKE_GEMINI_BIN": "/tmp/fake-gemini",
+        "FAKE_NPM_REGISTRY": "http://127.0.0.1:4873"
+      }
+    },
+    {
+      "name": "fake_harness_strip_keys_blocks_even_under_vitest",
+      "base": {
+        "PATH": "/usr/bin:/bin",
+        "FAKE_CODEX_BIN": "/tmp/fake-codex",
+        "FAKE_NPM_REGISTRY": "http://127.0.0.1:4873"
+      },
+      "allowKeys": [],
+      "stripKeys": ["FAKE_CODEX_BIN"],
+      "expectedRust": {
+        "PATH": "/usr/bin:/bin"
+      },
+      "expectedTsNonVitest": {
+        "PATH": "/usr/bin:/bin"
+      },
+      "expectedTsVitest": {
+        "PATH": "/usr/bin:/bin",
+        "FAKE_NPM_REGISTRY": "http://127.0.0.1:4873"
+      }
     }
   ]
 }

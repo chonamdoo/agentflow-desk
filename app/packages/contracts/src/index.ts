@@ -4,6 +4,7 @@
  */
 export * from "./af-diagnostics";
 export * from "./af-incidents";
+export * from "./ag-ui";
 export * from "./agent-config";
 export * from "./agent-config-hooks";
 export * from "./agent-config-loaded";
@@ -48,6 +49,9 @@ export * from "./mcp-status";
 export * from "./network";
 export * from "./orchestration";
 export * from "./orchestration-api";
+export * from "./p5-board";
+export * from "./p5-mcp-ext";
+export * from "./p45-templates";
 export * from "./project-config";
 export * from "./projects-api";
 export * from "./provider";

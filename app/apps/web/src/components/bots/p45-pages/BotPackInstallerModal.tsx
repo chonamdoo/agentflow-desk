@@ -34,11 +34,20 @@ export function BotPackInstallerModal({
 }: BotPackInstallerModalProps) {
   const previewKey = `${preview.intentId}:${preview.previewSha256}`;
   const [confirmedPreviewKey, setConfirmedPreviewKey] = useState<string | null>(null);
+  const [showFullHashes, setShowFullHashes] = useState(false);
+  const [copiedHashKey, setCopiedHashKey] = useState<"bundle" | "preview" | null>(null);
   const ownerConfirmed = confirmedPreviewKey === previewKey;
   const hasBlockers = preview.blockers.length > 0;
   const canConfirm = ownerConfirmed && !hasBlockers;
   const keyedWarnings = buildKeyedMessages("warn", preview.lossReport.warnings);
   const keyedBlockers = buildKeyedMessages("blocker", preview.blockers);
+
+  const handleCopyHash = (key: "bundle" | "preview", value: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(value).catch(() => undefined);
+    }
+    setCopiedHashKey(key);
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]">
@@ -47,56 +56,99 @@ export function BotPackInstallerModal({
         aria-modal="true"
         aria-label={`Install ${preview.packName}`}
         data-testid="bot-pack-installer-modal"
-        className="flex max-h-[85vh] w-full max-w-xl flex-col gap-3.5 overflow-y-auto rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)]"
+        className="flex max-h-[85vh] w-full max-w-[640px] flex-col gap-3.5 overflow-y-auto rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)]"
       >
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[15.5px] font-semibold tracking-tight">{preview.packName} 추가</h2>
+          <h2 className="break-keep text-[15.5px] font-semibold tracking-tight">
+            {preview.packName} 추가
+          </h2>
           <ToneBadge tone="needs" glyph="shield">
             안전 모드
           </ToneBadge>
         </div>
 
-        <p className="text-xs leading-[1.55] text-muted-foreground">
+        <p className="break-keep text-xs leading-[1.55] text-muted-foreground">
           안전 모드로 추가됩니다. 실행 전 항상 확인하며 예약 작업은 일시정지 상태로 시작합니다.
         </p>
 
-        <details className="rounded-[12px] bg-[var(--s2,var(--secondary))] p-3">
+        <details
+          data-diagnostics-drawer="true"
+          className="rounded-[12px] bg-[var(--s2,var(--secondary))] p-3"
+        >
           <summary className="flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-foreground/85">
             <StatusGlyph kind="shield" className="size-3.5" />
             <span>상세 검증 정보 보기</span>
           </summary>
-          <div className="mt-2.5">
-            <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-              AgentFlow 검증 매니페스트
-            </p>
-            <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
-              <dt className="font-semibold text-muted-foreground">Format</dt>
-              <dd className="font-mono text-foreground">{preview.sourceFormat}</dd>
-              <dt className="font-semibold text-muted-foreground">Bundle SHA-256</dt>
-              <dd data-testid="pack-bundle-sha" className="truncate font-mono text-foreground">
-                {preview.bundleSha256}
-              </dd>
-              <dt className="font-semibold text-muted-foreground">Preview SHA-256</dt>
-              <dd data-testid="pack-preview-sha" className="truncate font-mono text-foreground">
-                {preview.previewSha256}
-              </dd>
-              <dt className="font-semibold text-muted-foreground">Autonomy Level</dt>
-              <dd className="font-mono font-semibold text-foreground">
-                L{preview.targetAutonomyLevel}
-              </dd>
-              <dt className="font-semibold text-muted-foreground">Routines</dt>
-              <dd className="font-mono text-foreground">
-                {preview.routinesPaused ? "Paused" : "Active"}
-              </dd>
-              <dt className="font-semibold text-muted-foreground">Scripts</dt>
-              <dd className="font-mono text-foreground">
-                {preview.scriptsInert ? "Inert" : "Executable"}
-              </dd>
-              <dt className="font-semibold text-muted-foreground">Enabled Capabilities</dt>
-              <dd className="font-mono text-foreground">{preview.enabledCapabilities.length}</dd>
-              <dt className="font-semibold text-muted-foreground">Skills Count</dt>
-              <dd className="font-mono text-foreground">{preview.skillsCount}</dd>
-            </dl>
+          <div className="mt-2.5 flex flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+                AgentFlow 검증 매니페스트
+              </p>
+              <button
+                type="button"
+                data-testid="pack-hash-expand-toggle"
+                onClick={() => setShowFullHashes((prev) => !prev)}
+                className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[10px]`}
+              >
+                {showFullHashes ? "해시 접기" : "전체 해시 펼치기"}
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <dl className="kv text-[11px]">
+                <dt className="font-semibold text-muted-foreground">Format</dt>
+                <dd className="font-mono text-foreground">{preview.sourceFormat}</dd>
+                <dt className="font-semibold text-muted-foreground">Bundle SHA-256</dt>
+                <dd className="flex items-start justify-between gap-2 font-mono text-foreground">
+                  <span
+                    data-testid="pack-bundle-sha"
+                    className={showFullHashes ? "break-all" : "truncate"}
+                  >
+                    {preview.bundleSha256}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Bundle SHA-256 복사"
+                    onClick={() => handleCopyHash("bundle", preview.bundleSha256)}
+                    className="shrink-0 rounded-[6px] border border-[var(--line,var(--border))] px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                  >
+                    {copiedHashKey === "bundle" ? "복사됨" : "복사"}
+                  </button>
+                </dd>
+                <dt className="font-semibold text-muted-foreground">Preview SHA-256</dt>
+                <dd className="flex items-start justify-between gap-2 font-mono text-foreground">
+                  <span
+                    data-testid="pack-preview-sha"
+                    className={showFullHashes ? "break-all" : "truncate"}
+                  >
+                    {preview.previewSha256}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Preview SHA-256 복사"
+                    onClick={() => handleCopyHash("preview", preview.previewSha256)}
+                    className="shrink-0 rounded-[6px] border border-[var(--line,var(--border))] px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                  >
+                    {copiedHashKey === "preview" ? "복사됨" : "복사"}
+                  </button>
+                </dd>
+                <dt className="font-semibold text-muted-foreground">Autonomy Level</dt>
+                <dd className="font-mono font-semibold text-foreground">
+                  L{preview.targetAutonomyLevel}
+                </dd>
+                <dt className="font-semibold text-muted-foreground">Routines</dt>
+                <dd className="font-mono text-foreground">
+                  {preview.routinesPaused ? "Paused" : "Active"}
+                </dd>
+                <dt className="font-semibold text-muted-foreground">Scripts</dt>
+                <dd className="font-mono text-foreground">
+                  {preview.scriptsInert ? "비활성" : "실행 가능"}
+                </dd>
+                <dt className="font-semibold text-muted-foreground">Enabled Capabilities</dt>
+                <dd className="font-mono text-foreground">{preview.enabledCapabilities.length}</dd>
+                <dt className="font-semibold text-muted-foreground">Skills Count</dt>
+                <dd className="font-mono text-foreground">{preview.skillsCount}</dd>
+              </dl>
+            </div>
           </div>
         </details>
 
@@ -150,19 +202,28 @@ export function BotPackInstallerModal({
           <span>실행 전 항상 확인하고 예약 작업은 일시정지 상태로 추가합니다</span>
         </label>
 
-        <div className="flex items-center justify-end gap-2 pt-1">
-          <button type="button" onClick={onCancel} className={AF_BTN_SECONDARY}>
-            취소
-          </button>
-          <button
-            type="button"
-            aria-label="Confirm L0 Install"
-            disabled={!canConfirm}
-            onClick={() => onConfirmInstall(preview.intentId)}
-            className={AF_BTN_ACTION}
-          >
-            안전 모드로 추가
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <span className="text-[11px] text-muted-foreground">
+            {!ownerConfirmed && !hasBlockers
+              ? "위 확인 항목을 선택하면 추가할 수 있습니다."
+              : hasBlockers
+                ? "차단 항목을 먼저 해결해야 합니다."
+                : ""}
+          </span>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={onCancel} className={AF_BTN_SECONDARY}>
+              취소
+            </button>
+            <button
+              type="button"
+              aria-label="안전 모드로 추가"
+              disabled={!canConfirm}
+              onClick={() => onConfirmInstall(preview.intentId)}
+              className={AF_BTN_ACTION}
+            >
+              안전 모드로 추가
+            </button>
+          </div>
         </div>
       </div>
     </div>

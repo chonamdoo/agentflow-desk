@@ -8,7 +8,6 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
-import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { fileKey, type RowAddon } from "./config-files-view";
 import { PatchDialog } from "./patch-dialog";
@@ -83,19 +82,21 @@ export function useSkillSwitches(projectId: string | null) {
     return {
       muted: !skill.enabled,
       chip: label ? (
-        <span className="text-muted-foreground" title={title}>
+        <span className="text-fg3" title={title}>
           {label}
         </span>
       ) : undefined,
       end: (
-        <Switch
-          size="sm"
-          className="pointer-coarse:after:-inset-y-3.5"
-          checked={skill.enabled}
-          onCheckedChange={(on) => void ask(skill, on)}
+        <button
+          type="button"
+          role="switch"
+          aria-checked={skill.enabled}
+          data-on={skill.enabled ? "" : undefined}
+          onClick={() => void ask(skill, !skill.enabled)}
           aria-label={`${skill.name}: ${skill.enabled ? "on" : "off"}`}
           title={title}
           data-testid="skill-switch"
+          className="tgl"
         />
       ),
     };

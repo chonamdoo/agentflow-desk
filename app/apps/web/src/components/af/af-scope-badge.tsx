@@ -1,6 +1,6 @@
 import type { AfProjectState, AfRun, AfState } from "@codeden/contracts";
 import { ShieldAlert, ShieldCheck } from "lucide-react";
-import { cn } from "@/lib/utils";
+import type { CSSProperties } from "react";
 
 export const BEST_EFFORT_NOTICE =
   "이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다.";
@@ -18,10 +18,13 @@ export function isBestEffortStdout(stdout: string | null | undefined): boolean {
   for (const line of stdout.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) continue;
+    let parsed: { guarantee?: unknown } | null = null;
     try {
-      const parsed = JSON.parse(trimmed) as { guarantee?: unknown };
-      if (parsed.guarantee === "best_effort") return true;
-    } catch {}
+      parsed = JSON.parse(trimmed) as { guarantee?: unknown };
+    } catch {
+      parsed = null;
+    }
+    if (parsed?.guarantee === "best_effort") return true;
   }
   return false;
 }
@@ -68,12 +71,9 @@ export function AfScopeHeaderBadge({ info }: { info: AfScopeHeaderInfo }) {
       <span
         data-testid="af-header-grade"
         data-grade={info.grade ?? ""}
-        className={cn(
-          "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]",
-          bestEffort
-            ? "border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] text-[var(--needs,var(--status-waiting))]"
-            : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-[var(--fg2,var(--secondary-foreground))]",
-        )}
+        data-tone={bestEffort ? "" : undefined}
+        style={bestEffort ? ({ "--tone": "var(--needs)" } as CSSProperties) : undefined}
+        className="chip t-3xs py-0.5"
       >
         <Icon className="size-3 shrink-0" />
         scope.grade: {info.grade ?? "미확인"}
@@ -81,19 +81,18 @@ export function AfScopeHeaderBadge({ info }: { info: AfScopeHeaderInfo }) {
       <span
         data-testid="af-header-containment"
         data-containment={info.containment ?? ""}
-        className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 text-[var(--fg3,var(--secondary-foreground))]"
+        data-tone=""
+        style={{ "--tone": "var(--idle)" } as CSSProperties}
+        className="chip t-3xs py-0.5"
       >
         containment: {info.containment ?? "미확인"}
       </span>
       <span
         data-testid="af-header-recovery-timer"
         data-recovery-timer={info.timer === null ? "" : String(info.timer)}
-        className={cn(
-          "inline-flex items-center rounded-full border px-2 py-0.5",
-          info.timer === true
-            ? "border-[color-mix(in_oklch,var(--done,var(--status-done))_34%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] text-[var(--done,var(--status-done))]"
-            : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-[var(--fg3,var(--secondary-foreground))]",
-        )}
+        data-tone={info.timer === true ? "" : undefined}
+        style={info.timer === true ? ({ "--tone": "var(--done)" } as CSSProperties) : undefined}
+        className="chip t-3xs py-0.5"
       >
         recovery.timer: {timerText}
       </span>

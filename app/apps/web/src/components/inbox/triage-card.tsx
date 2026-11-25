@@ -9,16 +9,10 @@ import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { platform } from "@/lib/platform";
 
-/** "Should I take this on? #12 Fix the login" -> the issue title part. */
 function questionOf(item: InboxItem): string {
   return item.title.replace(/^Should I take this on\?\s*/, "") || item.title;
 }
 
-/**
- * A triage decision (§10, §11.1): the PM classified a new issue as ready and asks whether to
- * take it on. Shows its classification and rationale; accept starts a session for the issue,
- * decline closes the decision with an optional reason.
- */
 export function TriageCard({ item }: { item: InboxItem }) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -72,7 +66,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
           Should I take this on?
         </span>
         <span
-          className="ml-auto rounded-full px-2 py-px font-medium text-[var(--done,var(--status-done))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--done,var(--status-done))_28%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_14%,transparent)]"
+          className="ml-auto rounded-full bg-[color-mix(in_oklch,var(--done,var(--status-done))_14%,transparent)] px-2 py-px font-medium text-[var(--done,var(--status-done))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--done,var(--status-done))_28%,transparent)]"
           data-testid="triage-classification"
           title="The PM's triage classification"
         >
@@ -97,14 +91,9 @@ export function TriageCard({ item }: { item: InboxItem }) {
           )}
         </div>
         {item.body && (
-          <div className="rounded-[var(--r-lg,12px)] border border-dashed border-foreground/20 bg-foreground/[0.03] px-3 py-2.5">
-            <div className="text-3xs font-bold tracking-[0.1em] text-muted-foreground/80 uppercase">
-              PM's rationale
-            </div>
-            <p
-              className="mt-1.5 font-mono text-2xs leading-relaxed text-muted-foreground"
-              data-testid="triage-rationale"
-            >
+          <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
+            <span className="bh">PM's rationale</span>
+            <p className="m-0 whitespace-pre-wrap break-words" data-testid="triage-rationale">
               {item.body}
             </p>
           </div>
@@ -139,7 +128,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
           <div className="flex flex-wrap items-center gap-1.5">
             <Button
               size="sm"
-              className="bg-foreground text-background hover:bg-foreground/90"
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               onClick={() => accept.mutate()}
               disabled={busy}
             >

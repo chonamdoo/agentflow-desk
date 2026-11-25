@@ -10,7 +10,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AfScope, SessionOptions } from "@codeden/contracts";
+import type {
+  AfScope,
+  SessionOptions,
+  ShimReportInput,
+  ShimReportOutput,
+  SubscriptionEvent,
+  SubscriptionState,
+} from "@codeden/contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { ProviderSessionError } from "../src/adapter";
 import {
@@ -23,10 +30,20 @@ import { isProviderLoginFile } from "../src/policy/provider-logins";
 import { resolveAfProvider } from "../src/util/af-provider";
 import { agentEnv } from "../src/util/agent-env";
 import {
+  type EnvelopeKind,
+  EnvelopeValidateError,
+  validateEnvelope,
+} from "../src/util/envelope-validate";
+import {
   assertScopeSupported,
   buildProviderEnv,
   scopeTierForProvider,
 } from "../src/util/execution-envelope";
+import { FrameRpcError, frameRpcLines } from "../src/util/frame-rpc";
+import { redactMcpTarget } from "../src/util/mcp-redact";
+import { computeShimReport, ShimReportError } from "../src/util/shim-report";
+import { SkillManifestError, verifySkillManifest } from "../src/util/skill-manifest";
+import { SubscriptionFsmError, stepSubscription } from "../src/util/subscription-fsm";
 
 interface ParityFixture {
   version: number;
@@ -61,6 +78,67 @@ interface ParityFixture {
     kind: string;
     spawnable: boolean;
   }>;
+  skillManifestCases: Array<{
+    name: string;
+    manifest: unknown;
+    expectOk: boolean;
+    expectedUris: string[];
+    errorCode: string | null;
+  }>;
+  mcpRedactCases: Array<{
+    name: string;
+    input: Record<string, unknown>;
+    expected: Record<string, unknown>;
+  }>;
+  shimReportCases: Array<{
+    name: string;
+    input: ShimReportInput;
+    expectOk: boolean;
+    expected: ShimReportOutput | null;
+    errorCode: string | null;
+  }>;
+  envelopeValidateCases: Array<{
+    name: string;
+    kind: EnvelopeKind;
+    input: Record<string, unknown>;
+    expectOk: boolean;
+    expected: Record<string, unknown> | null;
+    errorCode: string | null;
+  }>;
+  subscriptionStepCases: Array<{
+    name: string;
+    state: string;
+    event: string;
+    expectOk: boolean;
+    nextState: string | null;
+    action: string | null;
+    reason: string | null;
+    errorCode: string | null;
+  }>;
+  scopeUnknownCases: Array<{
+    provider: string;
+    scoped: boolean;
+    rustErrorCode: string;
+    tsTier: string;
+    tsAllowed: boolean;
+  }>;
+  frameRpcCases: Array<{
+    name: string;
+    raw: string;
+    maxLineBytes: number;
+    expectOk: boolean;
+    expectedFrames: unknown[];
+    errorCode: string | null;
+  }>;
+  envFakeBoundaryCases: Array<{
+    name: string;
+    base: Record<string, string>;
+    allowKeys: string[];
+    stripKeys: string[];
+    expectedRust: Record<string, string>;
+    expectedTsNonVitest: Record<string, string>;
+    expectedTsVitest: Record<string, string>;
+  }>;
 }
 
 const FIXTURE = JSON.parse(
@@ -78,7 +156,7 @@ function sha256Hex(file: string): string {
   return createHash("sha256").update(readFileSync(file)).digest("hex");
 }
 
-function replacePlaceholders(value: unknown, map: Record<string, string>): unknown {
+function replacePlaceholders(value: unknown, map: Record<string, string | number>): unknown {
   if (typeof value === "string") return map[value] ?? value;
   if (Array.isArray(value)) return value.map((item) => replacePlaceholders(item, map));
   if (value && typeof value === "object") {
@@ -102,7 +180,7 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
   });
 
   it("matches all envCases in agentEnv and buildProviderEnv", () => {
-    expect(FIXTURE.version).toBe(1);
+    expect(FIXTURE.version).toBe(2);
     for (const tc of FIXTURE.envCases) {
       expect(
         agentEnv({}, tc.base, { allowKeys: tc.allowKeys, stripKeys: tc.stripKeys }),
@@ -122,12 +200,23 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
     }
   });
 
-  it("matches all scopeCases in scopeTierForProvider and assertScopeSupported", () => {
+  it("matches all 16 scopeCases and scopeUnknownCases in scopeTierForProvider and assertScopeSupported", () => {
+    expect(FIXTURE.scopeCases.length).toBe(16);
     for (const tc of FIXTURE.scopeCases) {
       const tier = scopeTierForProvider(tc.provider);
       expect(tier, tc.provider).toBe(tc.tier);
       const scope = tc.scoped ? SAMPLE_SCOPE : undefined;
       if (tc.allowed) {
+        expect(() => assertScopeSupported(tc.provider, tier, scope)).not.toThrow();
+      } else {
+        expect(() => assertScopeSupported(tc.provider, tier, scope)).toThrow(ProviderSessionError);
+      }
+    }
+    for (const tc of FIXTURE.scopeUnknownCases) {
+      const tier = scopeTierForProvider(tc.provider);
+      expect(tier, tc.provider).toBe(tc.tsTier);
+      const scope = tc.scoped ? SAMPLE_SCOPE : undefined;
+      if (tc.tsAllowed) {
         expect(() => assertScopeSupported(tc.provider, tier, scope)).not.toThrow();
       } else {
         expect(() => assertScopeSupported(tc.provider, tier, scope)).toThrow(ProviderSessionError);
@@ -219,6 +308,201 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
         await expect(resolveAfProvider(opts, tc.provider, "1.0.0"), tc.name).rejects.toThrow(
           ProviderSessionError,
         );
+      }
+    }
+  });
+
+  it("matches all skillManifestCases in verifySkillManifest", () => {
+    const base = mkdtempSync(join(tmpdir(), "af-parity-skill-"));
+    dirs.push(base);
+    const skillRoot = join(base, "skill");
+    mkdirSync(join(skillRoot, "references"), { recursive: true });
+    const skillContent = "# Skill\nBody\n";
+    const refContent = "Reference guide\n";
+    const outsideContent = "outside secret";
+    const envContent = "SECRET=1\n";
+
+    writeFileSync(join(skillRoot, "SKILL.md"), skillContent);
+    writeFileSync(join(skillRoot, "references", "guide.md"), refContent);
+    writeFileSync(join(skillRoot, ".env"), envContent);
+    writeFileSync(join(base, "outside.txt"), outsideContent);
+    symlinkSync(join(base, "outside.txt"), join(skillRoot, "escape-link.md"));
+
+    const placeholders: Record<string, string | number> = {
+      "sha256:$SKILL_MD_SHA256": `sha256:${sha256Hex(join(skillRoot, "SKILL.md"))}`,
+      $SKILL_MD_SIZE: Buffer.byteLength(skillContent),
+      "sha256:$REF_GUIDE_SHA256": `sha256:${sha256Hex(join(skillRoot, "references", "guide.md"))}`,
+      $REF_GUIDE_SIZE: Buffer.byteLength(refContent),
+      "sha256:$OUTSIDE_SHA256": `sha256:${sha256Hex(join(base, "outside.txt"))}`,
+      $OUTSIDE_SIZE: Buffer.byteLength(outsideContent),
+      "sha256:$ENV_SHA256": `sha256:${sha256Hex(join(skillRoot, ".env"))}`,
+      $ENV_SIZE: Buffer.byteLength(envContent),
+    };
+
+    expect(FIXTURE.skillManifestCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.skillManifestCases) {
+      const manifestObj = replacePlaceholders(tc.manifest, placeholders) as Record<string, unknown>;
+      if (tc.expectOk) {
+        const result = verifySkillManifest(skillRoot, manifestObj);
+        expect(result.ok, tc.name).toBe(true);
+        expect(
+          result.verified.map((v) => v.uri),
+          tc.name,
+        ).toEqual(tc.expectedUris);
+      } else {
+        let caught: unknown;
+        try {
+          verifySkillManifest(skillRoot, manifestObj);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(SkillManifestError);
+        expect((caught as SkillManifestError).code, tc.name).toBe(tc.errorCode);
+      }
+    }
+  });
+
+  it("matches all mcpRedactCases in redactMcpTarget", () => {
+    expect(FIXTURE.mcpRedactCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.mcpRedactCases) {
+      const result = redactMcpTarget(tc.input);
+      expect(result, tc.name).toEqual(tc.expected);
+    }
+  });
+
+  it("matches all shimReportCases in computeShimReport", () => {
+    expect(FIXTURE.shimReportCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.shimReportCases) {
+      if (tc.expectOk) {
+        expect(computeShimReport(tc.input), tc.name).toEqual(tc.expected);
+      } else {
+        let caught: unknown;
+        try {
+          computeShimReport(tc.input);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(ShimReportError);
+        expect((caught as ShimReportError).code, tc.name).toBe(tc.errorCode);
+      }
+    }
+  });
+
+  it("matches all envelopeValidateCases in validateEnvelope", () => {
+    expect(FIXTURE.envelopeValidateCases.length).toBeGreaterThan(0);
+    const multibyteNames = FIXTURE.envelopeValidateCases
+      .filter((tc) => tc.name.includes("utf8_bytes_multibyte"))
+      .map((tc) => tc.name);
+    expect(multibyteNames).toEqual([
+      "accepts_extension_entry_255_utf8_bytes_multibyte",
+      "accepts_extension_entry_256_utf8_bytes_multibyte",
+      "rejects_extension_entry_259_utf8_bytes_multibyte",
+    ]);
+    for (const tc of FIXTURE.envelopeValidateCases) {
+      if (tc.expectOk) {
+        const result = validateEnvelope(tc.kind, tc.input);
+        const expected = tc.expected ?? {};
+        if (tc.kind === "subscription") {
+          expect(result, tc.name).toEqual({
+            ok: true,
+            kind: "subscription",
+            source: expected.source,
+            trust: expected.trust,
+            taint: expected.taint,
+            authorityCeiling: expected.authority_ceiling,
+          });
+        } else {
+          expect(result, tc.name).toEqual(expected);
+        }
+      } else {
+        let caught: unknown;
+        try {
+          validateEnvelope(tc.kind, tc.input);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(EnvelopeValidateError);
+        expect((caught as EnvelopeValidateError).code, tc.name).toBe(tc.errorCode);
+      }
+    }
+  });
+
+  it("matches all subscriptionStepCases in stepSubscription", () => {
+    expect(FIXTURE.subscriptionStepCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.subscriptionStepCases) {
+      if (tc.expectOk) {
+        expect(
+          stepSubscription({
+            state: tc.state as SubscriptionState,
+            event: tc.event as SubscriptionEvent,
+          }),
+          tc.name,
+        ).toEqual({
+          nextState: tc.nextState,
+          action: tc.action,
+          reason: tc.reason,
+        });
+      } else {
+        let caught: unknown;
+        try {
+          stepSubscription({
+            state: tc.state as SubscriptionState,
+            event: tc.event as SubscriptionEvent,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(SubscriptionFsmError);
+        expect((caught as SubscriptionFsmError).code, tc.name).toBe(tc.errorCode);
+      }
+    }
+  });
+
+  it("matches all frameRpcCases in frameRpcLines", () => {
+    expect(FIXTURE.frameRpcCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.frameRpcCases) {
+      if (tc.expectOk) {
+        const lines = frameRpcLines(tc.raw, tc.maxLineBytes);
+        expect(
+          lines.map((line) => JSON.parse(line) as unknown),
+          tc.name,
+        ).toEqual(tc.expectedFrames);
+      } else {
+        let caught: unknown;
+        try {
+          frameRpcLines(tc.raw, tc.maxLineBytes);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(FrameRpcError);
+        expect((caught as FrameRpcError).code, tc.name).toBe(tc.errorCode);
+      }
+    }
+  });
+
+  it("enforces FAKE_* boundary across VITEST=true and non-VITEST modes in envFakeBoundaryCases", () => {
+    expect(FIXTURE.envFakeBoundaryCases.length).toBeGreaterThan(0);
+    const prevVitest = process.env.VITEST;
+    try {
+      for (const tc of FIXTURE.envFakeBoundaryCases) {
+        process.env.VITEST = "true";
+        expect(
+          agentEnv({}, tc.base, { allowKeys: tc.allowKeys, stripKeys: tc.stripKeys }),
+          `${tc.name} (VITEST=true)`,
+        ).toEqual(tc.expectedTsVitest);
+
+        delete process.env.VITEST;
+        expect(
+          agentEnv({}, tc.base, { allowKeys: tc.allowKeys, stripKeys: tc.stripKeys }),
+          `${tc.name} (VITEST unset)`,
+        ).toEqual(tc.expectedTsNonVitest);
+        expect(tc.expectedRust, `${tc.name} matches Rust boundary`).toEqual(tc.expectedTsNonVitest);
+      }
+    } finally {
+      if (prevVitest === undefined) {
+        delete process.env.VITEST;
+      } else {
+        process.env.VITEST = prevVitest;
       }
     }
   });

@@ -1,8 +1,9 @@
-import type { FollowupSuggestion } from "@codeden/contracts";
+import type { FollowupSuggestion, ItemOf } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { Sparkles } from "lucide-react";
-import { useMemo } from "react";
+import { MessageCircleQuestion, Sparkles, Square, X } from "lucide-react";
+import { useMemo, useState } from "react";
+import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { SessionComposer } from "@/components/composer/composer";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
@@ -109,6 +110,32 @@ export function ThreadView({
     () => (transcript && threadId ? latestFollowups(transcript, threadId) : null),
     [transcript, threadId],
   );
+  const { pendingQuestion, runningSubagents } = useMemo(() => {
+    if (!transcript || !threadId) {
+      return {
+        pendingQuestion: null as ItemOf<"user_question"> | null,
+        runningSubagents: [] as ItemOf<"subagent">[],
+      };
+    }
+    const ids = transcript.threads[threadId]?.itemIds ?? [];
+    let latestQuestion: ItemOf<"user_question"> | null = null;
+    const subagents: ItemOf<"subagent">[] = [];
+    for (const id of ids) {
+      const item = transcript.items[id]?.item;
+      if (item?.status !== "in_progress") continue;
+      if (item.kind === "user_question" && item.questions.length > 0) latestQuestion = item;
+      else if (item.kind === "subagent") subagents.push(item);
+    }
+    return { pendingQuestion: latestQuestion, runningSubagents: subagents };
+  }, [transcript, threadId]);
+  const [dismissedRequestId, setDismissedRequestId] = useState<string | null>(null);
+  const client = useClient();
+  const stopSubagents = useMutation({
+    mutationFn: () => client.interrupt(sessionId),
+    onSuccess: () => toast("Stopped running turn"),
+  });
+  const pinnedQuestion =
+    pendingQuestion && pendingQuestion.requestId !== dismissedRequestId ? pendingQuestion : null;
   const hasItems = Boolean(
     visibleTranscript && threadId && (visibleTranscript.threads[threadId]?.itemIds.length ?? 0) > 0,
   );
@@ -200,8 +227,68 @@ export function ThreadView({
             {followups && !running && !archived && (
               <FollowupChips sessionId={sessionId} suggestions={followups} />
             )}
+            {runningSubagents.length > 0 && (
+              <div
+                className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6"
+                data-testid="subagent-wait-strip"
+              >
+                <div className="flex items-center gap-2 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3 py-1.5 text-2xs shadow-[var(--lift-1)]">
+                  <span
+                    className="size-1.5 shrink-0 rounded-full bg-[var(--running,var(--status-running))]"
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 flex-1 truncate text-[var(--fg2,var(--foreground))]">
+                    Waiting on{" "}
+                    <strong className="font-medium text-[var(--fg,var(--foreground))]">
+                      {runningSubagents
+                        .slice(0, 3)
+                        .map((s) => s.description || s.agentType || "Subagent")
+                        .join(", ")}
+                      {runningSubagents.length > 3 ? ` +${runningSubagents.length - 3}` : ""}
+                    </strong>
+                  </span>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={stopSubagents.isPending}
+                    onClick={() => stopSubagents.mutate()}
+                    className="h-5 shrink-0 gap-1 px-2 text-3xs text-[var(--failed,var(--destructive))] hover:bg-[color-mix(in_oklch,var(--failed,var(--destructive))_12%,transparent)] hover:text-[var(--failed,var(--destructive))]"
+                  >
+                    <Square className="size-2 fill-current" /> Stop all
+                  </Button>
+                </div>
+              </div>
+            )}
             <QueuedMessages session={session} running={running} />
-            <SessionComposer session={session} running={running} checking={checking} />
+            <SessionComposer
+              session={session}
+              running={running}
+              checking={checking}
+              pinnedBanner={
+                pinnedQuestion ? (
+                  <div
+                    className="flex items-center gap-2 rounded-t-[16px] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-3.5 py-2 text-xs"
+                    data-testid="pinned-question-strip"
+                  >
+                    <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
+                    <span className="shrink-0 font-semibold text-[var(--needs,var(--status-waiting))]">
+                      Replying to:
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-[var(--fg,var(--foreground))]">
+                      {pinnedQuestion.questions[0]?.question}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Dismiss pinned question"
+                      onClick={() => setDismissedRequestId(pinnedQuestion.requestId)}
+                      className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </div>
+                ) : undefined
+              }
+            />
           </>
         ))}
     </div>

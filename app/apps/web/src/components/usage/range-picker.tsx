@@ -46,21 +46,14 @@ export function RangePicker({
 
   return (
     <div className="flex items-center gap-1.5">
-      <fieldset
-        aria-label="Time range"
-        className="inline-flex items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[3px] text-xs shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
-      >
+      <fieldset aria-label="Time range" className="seg">
         {PRESETS.map((p) => (
           <button
             key={p.id}
             type="button"
             aria-pressed={value.preset === p.id}
             onClick={() => onChange(presetRange(p.id))}
-            className={cn(
-              "h-[26px] rounded-full px-3 whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground",
-              value.preset === p.id &&
-                "bg-[var(--s2,var(--card))] font-medium text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]",
-            )}
+            className="transition-colors hover:text-fg"
           >
             {p.label}
           </button>

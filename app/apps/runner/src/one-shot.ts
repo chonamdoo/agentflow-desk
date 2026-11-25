@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
-import type { RunnerCommandOf } from "@codeden/contracts";
+import { join } from "node:path";
+import type { McpServerConfig, RunnerCommandOf } from "@codeden/contracts";
 import { oneShotSignal, type ProviderAdapter } from "@codeden/providers";
 import type { RunnerCore } from "./commands";
 import { CommandError } from "./errors";
+import { readLock } from "./lock";
 
 const activeOneShotsByCore = new WeakMap<RunnerCore, Map<string, AbortController>>();
 
@@ -36,7 +38,98 @@ function abortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error("One-shot aborted");
 }
 
+function matchesAllowedToolPattern(pattern: string, toolName: string): boolean {
+  if (pattern === "*") return true;
+  if (pattern === toolName) return true;
+  if (pattern.endsWith(".*")) {
+    return toolName.startsWith(pattern.slice(0, -1));
+  }
+  return false;
+}
+
+function normalizeMcpToolName(toolName: string): readonly string[] {
+  const candidates = [toolName];
+  if (toolName.startsWith("mcp__codeden__")) {
+    candidates.push(toolName.slice("mcp__codeden__".length));
+  } else if (toolName.startsWith("codeden_")) {
+    candidates.push(toolName.slice("codeden_".length));
+  }
+  return candidates;
+}
+
+function isToolPermitted(
+  allowedMcpTools: readonly string[] | undefined,
+  toolName: string | undefined,
+): boolean {
+  if (allowedMcpTools === undefined) return true;
+  if (allowedMcpTools.length === 0 || !toolName) return false;
+  const candidates = normalizeMcpToolName(toolName);
+  return allowedMcpTools.some((pattern) =>
+    candidates.some((candidate) => matchesAllowedToolPattern(pattern, candidate)),
+  );
+}
+
+export type OneShotCommandWithMcpToken = RunnerCommandOf<"provider.oneShot"> & {
+  readonly mcpToken?: string;
+};
+
+function resolveScopedDeskMcpServers(
+  core: RunnerCore,
+  command: OneShotCommandWithMcpToken,
+): McpServerConfig[] {
+  if (!command.allowedMcpTools || command.allowedMcpTools.length === 0) {
+    return [];
+  }
+  const mcpToken =
+    typeof command.mcpToken === "string" &&
+    command.mcpToken.trim().length > 0 &&
+    !/[\r\n]/.test(command.mcpToken)
+      ? command.mcpToken.trim()
+      : undefined;
+  const authHeaders = mcpToken ? { Authorization: `Bearer ${mcpToken}` } : undefined;
+  const coreWithMcp = core as RunnerCore & {
+    readonly mcpProxyUrl?: () => string | null;
+    readonly deskMcpServer?: McpServerConfig;
+  };
+  if (coreWithMcp.deskMcpServer) {
+    if (coreWithMcp.deskMcpServer.transport === "http") {
+      const mergedHeaders = {
+        ...(coreWithMcp.deskMcpServer.headers ?? {}),
+        ...(authHeaders ?? {}),
+      };
+      return [
+        {
+          ...coreWithMcp.deskMcpServer,
+          ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
+          trusted: false,
+        },
+      ];
+    }
+    return [coreWithMcp.deskMcpServer];
+  }
+  let url = coreWithMcp.mcpProxyUrl?.() ?? null;
+  if (!url && typeof core.home === "string" && core.home.length > 0) {
+    const lock = readLock(join(core.home, "runner", "runner.json"));
+    if (lock && typeof lock.port === "number" && lock.port > 0) {
+      url = `http://127.0.0.1:${lock.port}/mcp`;
+    }
+  }
+  if (!url) {
+    return [];
+  }
+  return [
+    {
+      transport: "http",
+      name: "codeden",
+      url,
+      ...(authHeaders ? { headers: authHeaders } : {}),
+      trusted: false,
+    },
+  ];
+}
+
 async function runEphemeralSessionOneShot(
+  core: RunnerCore,
   adapter: ProviderAdapter,
   command: RunnerCommandOf<"provider.oneShot">,
   model: string,
@@ -52,14 +145,18 @@ async function runEphemeralSessionOneShot(
     throw abortError(signal);
   }
 
+  const hasAllowedMcpTools = Boolean(command.allowedMcpTools && command.allowedMcpTools.length > 0);
+  const mcpServers = resolveScopedDeskMcpServers(core, command);
+
   const session = await adapter.openSession({
     sessionId: `oneshot-${randomUUID()}`,
     role: "agent",
     cwd: tmpdir(),
     ...(command.model ? { model: command.model } : {}),
-    autonomy: "read_only",
+    autonomy: hasAllowedMcpTools ? "supervised" : "read_only",
     ...(command.system ? { systemPrompt: command.system } : {}),
-    mcpServers: [],
+    mcpServers,
+    ...(typeof core.home === "string" && core.home.length > 0 ? { codedenHome: core.home } : {}),
     additionalDirectories: [],
     planMode: false,
     readOnly: true,
@@ -101,11 +198,47 @@ async function runEphemeralSessionOneShot(
         if (event.type === "item.started") {
           if (event.item.kind === "assistant_message") {
             ensureMessage(event.item.id, event.item.text);
-          } else if (
-            event.item.kind === "approval_request" ||
-            event.item.kind === "user_question"
-          ) {
-            void session.respond(event.item.id, { kind: "cancel" }).catch(() => {});
+          } else if (event.item.kind === "tool_call") {
+            if (!isToolPermitted(command.allowedMcpTools, event.item.toolName)) {
+              void session.interrupt().catch(() => undefined);
+              void closeSession();
+              throw new CommandError(
+                "unsupported",
+                `capability_unavailable: Tool '${event.item.toolName}' is not permitted by allowedMcpTools`,
+              );
+            }
+          } else if (event.item.kind === "approval_request") {
+            const toolLabel = event.item.toolName ?? event.item.action;
+            const permitted =
+              hasAllowedMcpTools &&
+              event.item.action === "tool" &&
+              isToolPermitted(command.allowedMcpTools, event.item.toolName);
+            if (permitted) {
+              await session
+                .respond(event.item.requestId, {
+                  kind: "approval",
+                  decision: "allow_once",
+                  decidedBy: "policy",
+                })
+                .catch(() => undefined);
+            } else {
+              await session
+                .respond(event.item.requestId, {
+                  kind: "approval",
+                  decision: "deny",
+                  decidedBy: "policy",
+                  message: `Tool '${toolLabel}' is not permitted by allowedMcpTools`,
+                })
+                .catch(() => undefined);
+              void session.interrupt().catch(() => undefined);
+              void closeSession();
+              throw new CommandError(
+                "unsupported",
+                `capability_unavailable: Tool '${toolLabel}' is not permitted by allowedMcpTools`,
+              );
+            }
+          } else if (event.item.kind === "user_question") {
+            void session.respond(event.item.requestId, { kind: "cancel" }).catch(() => undefined);
           }
           continue;
         }
@@ -115,12 +248,22 @@ async function runEphemeralSessionOneShot(
           }
           continue;
         }
-        if (
-          (event.type === "item.updated" || event.type === "item.completed") &&
-          event.item.kind === "assistant_message"
-        ) {
-          if (event.item.text.length > 0 || !messages.has(event.item.id)) {
-            ensureMessage(event.item.id, event.item.text);
+        if (event.type === "item.updated" || event.type === "item.completed") {
+          if (
+            event.item.kind === "tool_call" &&
+            !isToolPermitted(command.allowedMcpTools, event.item.toolName)
+          ) {
+            void session.interrupt().catch(() => undefined);
+            void closeSession();
+            throw new CommandError(
+              "unsupported",
+              `capability_unavailable: Tool '${event.item.toolName}' is not permitted by allowedMcpTools`,
+            );
+          }
+          if (event.item.kind === "assistant_message") {
+            if (event.item.text.length > 0 || !messages.has(event.item.id)) {
+              ensureMessage(event.item.id, event.item.text);
+            }
           }
           continue;
         }
@@ -187,16 +330,21 @@ export async function runAdapterOneShot(
     activeMap.set(command.oneShotRequestId, controller);
   }
 
+  const hasAllowedMcpTools = Boolean(command.allowedMcpTools && command.allowedMcpTools.length > 0);
   try {
-    const text = utility
-      ? await utility.runOneShot({
-          prompt: command.prompt,
-          system: command.system,
-          model,
-          timeoutMs: command.timeoutMs,
-          signal: controller.signal,
-        })
-      : await runEphemeralSessionOneShot(adapter, command, model, controller.signal);
+    const text =
+      utility && !hasAllowedMcpTools
+        ? await utility.runOneShot({
+            prompt: command.prompt,
+            system: command.system,
+            model,
+            timeoutMs: command.timeoutMs,
+            signal: controller.signal,
+            ...(command.allowedMcpTools !== undefined
+              ? { allowedMcpTools: [...command.allowedMcpTools] }
+              : {}),
+          })
+        : await runEphemeralSessionOneShot(core, adapter, command, model, controller.signal);
     return { text, model };
   } finally {
     if (command.oneShotRequestId && activeMap?.get(command.oneShotRequestId) === controller) {

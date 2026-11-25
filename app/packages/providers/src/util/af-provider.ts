@@ -81,15 +81,20 @@ async function resolveVerifiedAf(
   }
 }
 
-export async function resolveAfProvider(
-  opts: SessionOptions & { afScope: AfScope },
+export interface VerifiedToolsLock {
+  readonly lock: ToolsLock;
+  readonly afPath: string;
+  readonly providerPath: string;
+  readonly executable: ResolvedCommand;
+  readonly identity: string;
+  readonly stateRoot: string;
+}
+
+export async function verifyToolsLock(
+  stateRoot: string,
   provider: Provider,
-  minimum: string,
-): Promise<{ executable: ResolvedCommand; options: SessionOptions }> {
-  if (opts.forkFrom && !opts.resumeToken) {
-    throw new ProviderSessionError("unsupported", "An AF-scoped worker cannot fork a conversation");
-  }
-  const stateRoot = (opts.env?.AGENT_FLOW_STATE_ROOT ?? process.env.AGENT_FLOW_STATE_ROOT)?.trim();
+  scopeAfPath?: string,
+): Promise<VerifiedToolsLock> {
   if (!stateRoot || !isAbsolute(stateRoot)) {
     throw unavailable(provider, "AGENT_FLOW_STATE_ROOT is missing or invalid");
   }
@@ -116,9 +121,9 @@ export async function resolveAfProvider(
     "unsafe executable path",
     "executable could not be verified",
   );
-  if (opts.afScope.afPath !== undefined && opts.afScope.afPath !== afPath) {
+  if (scopeAfPath !== undefined && scopeAfPath !== afPath) {
     const scopeAf = await resolveVerifiedAf(
-      opts.afScope.afPath,
+      scopeAfPath,
       provider,
       "scope af path does not match tools.lock.json",
       "scope af path does not match tools.lock.json",
@@ -141,8 +146,32 @@ export async function resolveAfProvider(
       throw unavailable(provider, "executable does not match the locked SHA-256");
     }
     const executable = classify(path, process.platform === "win32");
-    const version = await withoutSession(() => runsVersion(executable, undefined, agentEnv()));
-    if (identity !== (await executableIdentity(path))) {
+    return { lock, afPath, providerPath: path, executable, identity, stateRoot };
+  } catch (error) {
+    if (error instanceof ProviderSessionError) throw error;
+    throw unavailable(provider, "executable could not be verified");
+  }
+}
+
+export async function resolveAfProvider(
+  opts: SessionOptions & { afScope: AfScope },
+  provider: Provider,
+  minimum: string,
+): Promise<{ executable: ResolvedCommand; options: SessionOptions }> {
+  if (opts.forkFrom && !opts.resumeToken) {
+    throw new ProviderSessionError("unsupported", "An AF-scoped worker cannot fork a conversation");
+  }
+  const stateRoot = (opts.env?.AGENT_FLOW_STATE_ROOT ?? process.env.AGENT_FLOW_STATE_ROOT)?.trim();
+  if (!stateRoot || !isAbsolute(stateRoot)) {
+    throw unavailable(provider, "AGENT_FLOW_STATE_ROOT is missing or invalid");
+  }
+  const verified = await verifyToolsLock(stateRoot, provider, opts.afScope.afPath);
+
+  try {
+    const version = await withoutSession(() =>
+      runsVersion(verified.executable, undefined, agentEnv()),
+    );
+    if (verified.identity !== (await executableIdentity(verified.providerPath))) {
       throw unavailable(provider, "executable changed during the version check");
     }
     if (!version.ok) throw unavailable(provider, version.reason);
@@ -154,11 +183,11 @@ export async function resolveAfProvider(
       );
     }
     return {
-      executable,
+      executable: verified.executable,
       options: {
         ...opts,
-        afScope: { ...opts.afScope, afPath },
-        env: { ...opts.env, AGENT_FLOW_STATE_ROOT: stateRoot },
+        afScope: { ...opts.afScope, afPath: verified.afPath },
+        env: { ...opts.env, AGENT_FLOW_STATE_ROOT: verified.stateRoot },
       },
     };
   } catch (error) {

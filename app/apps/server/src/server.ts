@@ -8,16 +8,27 @@ import { presentAfDomainEvents } from "./af/realtime";
 import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
 import { isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
-import { DESK_SERVER_LOCK_FILENAME } from "./bots/backup/backup-constants-and-schemas";
-import { acquireExclusiveServerLock } from "./bots/backup/backup-path-guards";
+import {
+  DESK_SERVER_LOCK_FILENAME,
+  type LiveServerLockProof,
+} from "./bots/backup/backup-constants-and-schemas";
+import {
+  acquireExclusiveServerLockHandle,
+  registerLiveServerContextForDb,
+  releaseOwnedServerLockSync,
+  unregisterLiveServerContextForDb,
+} from "./bots/backup/backup-path-guards";
+import { readSafetyStateFromDb } from "./bots/backup/backup-sqlite-helpers";
 import { createBotPlatformWiring, recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
 import { P45RunDriver } from "./bots/p45-wiring/run-driver";
+import { createRunnerBotModelExecutorForBot } from "./bots/runtime/bot-live-run";
 import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
 import { SandboxService } from "./execution/sandboxes";
 import { writeJsonFile } from "./json-file";
 import { createMcpHandler } from "./mcp/endpoint";
+import type { McpExtensionMethodHandler } from "./mcp/registry";
 import { getRequestMobileSession } from "./network/ingress";
 import { ensureHome } from "./paths";
 import { createBotRealtimeBroadcaster } from "./realtime/bot-events";
@@ -25,6 +36,7 @@ import { mountBrowserSockets } from "./realtime/browser-routes";
 import { WsHub } from "./realtime/hub";
 import { mountTerminalSocket } from "./realtime/terminal-routes";
 import { TerminalBridge } from "./realtime/terminals";
+import { agUiRoutes } from "./routes/ag-ui";
 import { createApi } from "./routes/api";
 import { findWebDir, mountWeb } from "./routes/static";
 import { RunnerHub } from "./runner/hub";
@@ -46,26 +58,28 @@ export type { RunningServer, StartServerOptions } from "./server-types";
 
 export interface DeskServerLockHandle {
   readonly lockPath: string;
+  readonly proof: LiveServerLockProof;
   release: () => Promise<void>;
 }
 
 export async function acquireDeskServerLock(homeDir: string): Promise<DeskServerLockHandle> {
   const lockPath = join(homeDir, DESK_SERVER_LOCK_FILENAME);
-  const releaseExclusive = await acquireExclusiveServerLock(lockPath);
+  const acquired = await acquireExclusiveServerLockHandle(lockPath);
   let released = false;
   const onProcessExit = () => {
     if (released) return;
     released = true;
-    rmSync(lockPath, { force: true });
+    releaseOwnedServerLockSync(acquired.lockPath);
   };
   process.once("exit", onProcessExit);
   return {
-    lockPath,
+    lockPath: acquired.lockPath,
+    proof: acquired.proof,
     release: async () => {
       if (released) return;
       released = true;
       process.off("exit", onProcessExit);
-      await releaseExclusive();
+      await acquired.release();
     },
   };
 }
@@ -97,8 +111,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     } else {
       try {
         openDb?.close();
-      } catch {
-        void 0;
+      } catch (closeErr) {
+        console.error("Failed to close database during startup failure cleanup", closeErr);
       }
       await deskLock.release();
     }
@@ -117,6 +131,10 @@ async function startServerWithLock(
   const log = opts.log ?? (() => {});
   const database = openDatabase(paths.db, opts.migrationsDir);
   onDatabaseOpened(database);
+  registerLiveServerContextForDb(database.client, {
+    proof: deskLock.proof,
+    readSafetyState: () => readSafetyStateFromDb(database.client),
+  });
   const store = new EventStore(database.db);
   const settings = new SettingsStore(paths.settings);
   if (settings.reset) reportFileReset(settings.reset, FILE_RESET_NOTICES.settings, { store, log });
@@ -218,10 +236,15 @@ async function startServerWithLock(
   });
   const { afInvoker, projectionDb, projector, afGuard } = af;
 
+  let mcpExtensionDispatcher: McpExtensionMethodHandler | undefined;
   const services = createServices({
     db: database.db,
     botDb: database.client,
     botBroadcaster,
+    mcpExtensionDispatcher: (method, params, caller) =>
+      mcpExtensionDispatcher
+        ? mcpExtensionDispatcher(method, params, caller)
+        : Promise.resolve(undefined),
     store,
     settings,
     paths,
@@ -273,6 +296,9 @@ async function startServerWithLock(
     homeDir: paths.home,
     runners,
     afInvoker,
+    extensionsDir: opts.extensionsDir,
+    classBEnabled: opts.classBEnabled,
+    onExtensionLog: (record) => log(`ext: ${JSON.stringify(record)}`),
     resolveRepoPath: (repoId) => {
       const matched = services.projects
         .list({ includeArchived: true })
@@ -283,11 +309,17 @@ async function startServerWithLock(
       return matched.path;
     },
   });
+  await botPlatform.extensionHost.init();
+  services.extensionHost = botPlatform.extensionHost;
+  mcpExtensionDispatcher = botPlatform.mcpExtensionDispatcher;
   recoverBotPlatformOnBoot({
     db: database.client,
     homeDir: paths.home,
     arbiter: botPlatform.arbiter,
     takeover: botPlatform.takeover,
+    extensionHost: botPlatform.extensionHost,
+    mcpTasksRuntime: botPlatform.mcpTasksRuntime,
+    nativeSkillServerIds: botPlatform.nativeSkillServerIds,
   });
   const botRunDriver = new P45RunDriver({
     db: database.client,
@@ -305,9 +337,26 @@ async function startServerWithLock(
     secrets: botPlatform.ports.secrets,
     estop: botPlatform.ports.estop,
     vault: botPlatform.ports.vault,
+    mcpTasksRuntime: botPlatform.mcpTasksRuntime,
+    isShimAvailable: (shimId) => botPlatform.extensionHost.isShimLoaded(shimId),
+    subscriptions: botPlatform.subscriptions,
+    triggerPipeline: botPlatform.triggerPipeline,
+    modelExecutor: (botId) =>
+      createRunnerBotModelExecutorForBot({
+        db: database.client,
+        runners,
+        botId,
+        options: { mcpTokens: services.mcpTokens },
+      }),
+    broadcaster: botBroadcaster,
+    delegationManager: botPlatform.delegationManager ?? undefined,
+    flushShimTelemetry: () => botPlatform.extensionHost.flushShimTelemetry(database.client),
     onRunQueued: (runId) => {
       botRunDriver.advanceQueuedRunToPrecheck(runId);
     },
+  });
+  botPlatform.setTriggerRunQueuedHandler(() => {
+    void botRunDriver.drainOnce();
   });
   const afStarted = af.start();
   // Find out early whether `generate_image` can be offered to agents.
@@ -428,8 +477,14 @@ async function startServerWithLock(
   app.get("/.well-known/afdesk/environment", async (c) =>
     c.json(await tailscale.environmentInfo()),
   );
+  app.route("/api/ag-ui", agUiRoutes({ db: database.client, broadcaster: botBroadcaster }));
   app.route("/api", api);
-  const mcp = createMcpHandler({ tokens: services.mcpTokens, registry: services.tools, log });
+  const mcp = createMcpHandler({
+    tokens: services.mcpTokens,
+    registry: services.tools,
+    extensionHost: botPlatform.extensionHost,
+    log,
+  });
   app.all("/mcp", (c) => mcp(c.req.raw));
   app.get(
     "/ws",
@@ -461,6 +516,22 @@ async function startServerWithLock(
   port = await listener.listen(opts.port, network.desiredHost());
   baseOrigins = new Set([...loopbackOrigins(port), ...(opts.allowedOrigins ?? [])]);
   const url = `http://127.0.0.1:${port}`;
+  const deskMcpToken = services.mcpTokens.mint({
+    role: "agent",
+    projectId: null,
+    sessionId: "desk_mcp_loopback",
+  });
+  botPlatform.registerMcpEndpoint("desk", {
+    url: `${url}/mcp`,
+    headers: { authorization: `Bearer ${deskMcpToken}` },
+    protocolVersion: "2026-07-28",
+    capabilities: {
+      protocolVersion: "2026-07-28",
+      resources: {},
+      tools: { listChanged: false },
+      tasks: { list: {}, cancel: {} },
+    },
+  });
   const lock: ServerLock = {
     pid: process.pid,
     port,
@@ -468,6 +539,9 @@ async function startServerWithLock(
     startedAt: new Date(startedAt).toISOString(),
   };
   writeJsonFile(paths.serverLock, lock);
+  void botPlatform
+    .discoverBotConnectionMcpEndpoints({ log })
+    .catch((error: unknown) => log(`mcp connector discovery failed: ${String(error)}`));
   log(`server listening on ${url}`);
   // Index transcript items the search index hasn't seen yet, a batch at a time (§6).
   searchBackfill = new SearchBackfill(database.db, { log });
@@ -515,6 +589,12 @@ async function startServerWithLock(
       services.checksLoop.stop();
       services.inboxSettler.stop();
       botRunDriver.stop();
+      botPlatform.subscriptions.abortAll("server_shutdown");
+      try {
+        botPlatform.extensionHost.flushShimTelemetry(database.client);
+      } catch (flushErr) {
+        log(`failed to flush shim telemetry on shutdown: ${String(flushErr)}`);
+      }
       afInbox.stop();
       const prObserverStopped = services.prObserver.stop();
       services.updates.stop();
@@ -535,6 +615,7 @@ async function startServerWithLock(
         services.projectionDb.close();
       }
       af.close();
+      unregisterLiveServerContextForDb(database.client);
       database.close();
       rmSync(paths.serverLock, { force: true });
       await deskLock.release();
@@ -559,6 +640,7 @@ async function startServerWithLock(
     afGuard,
     botPlatform,
     botRunDriver,
+    extensionHost: botPlatform.extensionHost,
     projector,
     broadcastResync: (
       reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",

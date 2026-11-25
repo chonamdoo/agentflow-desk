@@ -188,21 +188,25 @@ export function WorktreeCockpitPanel({
             </div>
           ) : null}
         </div>
-        <ul
-          data-testid="cockpit-file-list"
-          className={`${AF_SURFACE_WELL} divide-y divide-[var(--line,var(--border))] px-3 text-xs`}
-        >
-          {visibleFiles.map((file) => (
-            <li
-              key={file.filePath}
-              data-testid="cockpit-file-row"
-              className="flex items-center justify-between py-2"
-            >
-              <span className="font-mono text-foreground">{file.filePath}</span>
-              <span className="font-mono text-[11px] text-muted-foreground">{file.summary}</span>
-            </li>
-          ))}
-        </ul>
+        <div className="overflow-x-auto">
+          <ul
+            data-testid="cockpit-file-list"
+            className={`${AF_SURFACE_WELL} divide-y divide-[var(--line,var(--border))] px-3 text-xs`}
+          >
+            {visibleFiles.map((file) => (
+              <li
+                key={file.filePath}
+                data-testid="cockpit-file-row"
+                className="flex flex-wrap items-center justify-between gap-2 py-2"
+              >
+                <span className="min-w-0 font-mono break-all text-foreground">{file.filePath}</span>
+                <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                  {file.summary}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
       </section>
 
       <section aria-label="Diff hunks" className={`p-4 ${AF_SURFACE_CARD}`}>

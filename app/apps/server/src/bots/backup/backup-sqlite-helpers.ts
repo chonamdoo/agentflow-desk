@@ -8,6 +8,7 @@ import {
   AGENTFLOW_SQLITE_FILENAME,
   CODEDEN_SQLITE_FILENAME,
   DESK_SQLITE_FILENAME,
+  type LiveSafetyStateSnapshot,
   MAX_ENCRYPTED_BACKUP_FILES,
   MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES,
   ROOT_SQLITE_FILENAMES,
@@ -203,13 +204,51 @@ export function restoreSaturationDayKeys(nowMs: number): readonly string[] {
   ];
 }
 
-export function readLiveHomeSafetyState(liveHomeDir: string): {
-  readonly epochs: Map<string, number>;
-  readonly estopActive: boolean;
-} {
-  assertServerNotRunning(liveHomeDir);
+export function readSafetyStateFromDb(db: DatabaseSync): LiveSafetyStateSnapshot {
   const epochs = new Map<string, number>();
   let estopActive = false;
+  let estopEpoch = 0;
+  const tables = listSqliteTables(db);
+  if (tables.has("bots")) {
+    const rows = db.prepare("SELECT bot_id, policy_epoch FROM bots").all() as Array<{
+      bot_id: string;
+      policy_epoch: number;
+    }>;
+    for (const row of rows) {
+      const val = Number(row.policy_epoch);
+      if (Number.isSafeInteger(val) && val >= 0) {
+        epochs.set(row.bot_id, Math.max(epochs.get(row.bot_id) ?? 0, val));
+      }
+    }
+  }
+  if (tables.has("desk_flags")) {
+    const flag = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+      | { value?: string }
+      | undefined;
+    if (flag?.value === "1") {
+      estopActive = true;
+    }
+    const epochRow = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'").get() as
+      | { value?: string }
+      | undefined;
+    const parsedEpoch = epochRow?.value !== undefined ? Number(epochRow.value) : 0;
+    if (Number.isSafeInteger(parsedEpoch) && parsedEpoch >= 0) {
+      estopEpoch = Math.max(estopEpoch, parsedEpoch);
+    }
+  }
+  return { epochs, estopActive, estopEpoch };
+}
+
+export function readLiveHomeSafetyState(
+  liveHomeDir: string,
+  opts: { readonly skipServerRunningCheck?: boolean } = {},
+): LiveSafetyStateSnapshot {
+  if (!opts.skipServerRunningCheck) {
+    assertServerNotRunning(liveHomeDir);
+  }
+  const epochs = new Map<string, number>();
+  let estopActive = false;
+  let estopEpoch = 0;
   for (const filename of [
     AGENTFLOW_SQLITE_FILENAME,
     CODEDEN_SQLITE_FILENAME,
@@ -221,38 +260,35 @@ export function readLiveHomeSafetyState(liveHomeDir: string): {
     }
     let db: DatabaseSync | null = null;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
+      db = new DatabaseSync(dbPath);
+      db.exec("PRAGMA busy_timeout = 5000;");
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     } catch {
-      continue;
+      if (db) {
+        db.close();
+        db = null;
+      }
+      try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+      } catch {
+        continue;
+      }
     }
     try {
       db.exec("PRAGMA busy_timeout = 5000;");
-      const tables = listSqliteTables(db);
-      if (tables.has("bots")) {
-        const rows = db.prepare("SELECT bot_id, policy_epoch FROM bots").all() as Array<{
-          bot_id: string;
-          policy_epoch: number;
-        }>;
-        for (const row of rows) {
-          const val = Number(row.policy_epoch);
-          if (Number.isSafeInteger(val) && val >= 0) {
-            epochs.set(row.bot_id, Math.max(epochs.get(row.bot_id) ?? 0, val));
-          }
-        }
+      const snapshot = readSafetyStateFromDb(db);
+      for (const [botId, val] of snapshot.epochs.entries()) {
+        epochs.set(botId, Math.max(epochs.get(botId) ?? 0, val));
       }
-      if (tables.has("desk_flags")) {
-        const flag = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
-          | { value?: string }
-          | undefined;
-        if (flag?.value === "1") {
-          estopActive = true;
-        }
+      if (snapshot.estopActive) {
+        estopActive = true;
       }
+      estopEpoch = Math.max(estopEpoch, snapshot.estopEpoch);
     } finally {
       db.close();
     }
   }
-  return { epochs, estopActive };
+  return { epochs, estopActive, estopEpoch };
 }
 
 export function mergeSqliteSanitizationReports(

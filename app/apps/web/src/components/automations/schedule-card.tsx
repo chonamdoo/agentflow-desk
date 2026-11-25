@@ -13,28 +13,16 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { automationKeys, stateIn, switchValue } from "@/lib/automations";
 import { formatAt } from "@/lib/cron";
 import { until } from "@/lib/format";
 import { useSnapshotData } from "@/lib/queries";
-import { SOURCE_LABEL } from "./meta";
+import { cn } from "@/lib/utils";
+import { ToggleSwitch } from "./form-bits";
+import { SOURCE_LABEL, TRIGGER_TYPE_LABEL } from "./meta";
 import type { useAutomationActions } from "./use-automation-actions";
 
-function Row({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <div className="flex items-baseline justify-between gap-3 text-xs">
-      <span className="text-muted-foreground">{label}</span>
-      <span className="min-w-0 text-right">{children}</span>
-    </div>
-  );
-}
-
-/**
- * The automation's switch and schedule in this project: why it is off, the next run with
- * skip-next, pause / resume, run now, and where its definition lives (§10, §8.4).
- */
 export function ScheduleCard({
   item,
   projectId,
@@ -52,6 +40,7 @@ export function ScheduleCard({
   const state = stateIn(item, projectId);
   const on = switchValue(item, projectId);
   const scheduled = a.trigger.type === "cron";
+  const layerBlocked = on && (!globalOn || (state !== null && !state.enabled));
   const why = !on
     ? "Switched off"
     : !globalOn
@@ -78,55 +67,72 @@ export function ScheduleCard({
   });
 
   return (
-    <div
-      className="space-y-3 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
-      data-testid="schedule-card"
-    >
+    <div className="card space-y-3 p-4" data-testid="schedule-card">
       <div className="flex items-center gap-2.5">
-        <Switch
+        <ToggleSwitch
           checked={on}
           onCheckedChange={(enabled) => actions.toggle.mutate({ item, enabled })}
           aria-label={`Enable ${a.name}`}
         />
-        <span className="text-[13.5px] font-semibold">{on ? "Enabled" : "Disabled"}</span>
-        <span className="ml-auto text-3xs text-muted-foreground">{why}</span>
+        <span className="t-ui font-semibold text-fg">{on ? "Enabled" : "Disabled"}</span>
+        <span
+          className={cn("ml-auto t-3xs", layerBlocked ? "text-[var(--refusal)]" : "ink3")}
+          data-tone={layerBlocked ? "refusal" : undefined}
+        >
+          {why}
+        </span>
       </div>
-      <div className="space-y-1.5 border-t border-border pt-3">
+      <dl className="kv border-t border-line pt-3">
         {scheduled && (
-          <Row label="Next run">
-            {state?.nextRunAt ? (
-              <span className="tabular-nums" title={formatAt(state.nextRunAt)}>
-                {until(state.nextRunAt)}
-                {state.skipNextAt === state.nextRunAt && (
-                  <span className="text-status-waiting"> · will skip</span>
-                )}
-              </span>
-            ) : (
-              <span className="text-muted-foreground">Not scheduled</span>
-            )}
-          </Row>
+          <>
+            <dt>Next run</dt>
+            <dd className="text-right">
+              {state?.nextRunAt ? (
+                <span className="tabular-nums" title={formatAt(state.nextRunAt)}>
+                  {until(state.nextRunAt)}
+                  {state.skipNextAt === state.nextRunAt && (
+                    <span className="text-[var(--refusal)]" data-tone="refusal">
+                      {" "}
+                      · will skip
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <span className="ink4">Not scheduled</span>
+              )}
+            </dd>
+          </>
         )}
-        <Row label="Source">
+        <dt>Trigger</dt>
+        <dd className="text-right">
+          <span className="chip t-3xs py-0.5 px-2" data-trigger-chip={a.trigger.type}>
+            {TRIGGER_TYPE_LABEL[a.trigger.type]}
+          </span>
+        </dd>
+        <dt>Source</dt>
+        <dd className="text-right">
           {SOURCE_LABEL[a.source]}
-          {a.templateId && <span className="text-muted-foreground"> · {a.templateId}</span>}
-        </Row>
-        <Row label="Work key">
+          {a.templateId && <span className="ink4"> · {a.templateId}</span>}
+        </dd>
+        <dt>Work key</dt>
+        <dd className="text-right">
           <code className="font-mono text-2xs">{a.workKey ?? `automation:${a.templateId}`}</code>
-        </Row>
-        <Row label="Applies to">
+        </dd>
+        <dt>Applies to</dt>
+        <dd className="text-right">
           {a.target.type === "project" ? "This project" : "All projects"}
-        </Row>
-      </div>
+        </dd>
+      </dl>
       {item.path && (
-        <div className="rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] px-3 py-2.5 text-2xs shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
-          <div className="flex items-center gap-1.5 text-muted-foreground">
+        <div className="well px-3 py-2.5 t-2xs">
+          <div className="flex items-center gap-1.5 ink3">
             <FileCode2 className="size-3.5" /> Defined in a file; edit it there
           </div>
-          <code className="mt-1 block font-mono break-all">{item.path}</code>
+          <code className="mt-1 block font-mono break-all text-fg">{item.path}</code>
           <Button
             size="xs"
             variant="outline"
-            className="mt-2"
+            className="btn sm mt-2"
             onClick={() => reload.mutate()}
             disabled={reload.isPending}
           >
@@ -134,9 +140,11 @@ export function ScheduleCard({
           </Button>
         </div>
       )}
-      <div className="flex flex-wrap gap-1.5 border-t border-border pt-3">
+      <div className="flex flex-wrap gap-1.5 border-t border-line pt-3">
         <Button
           size="sm"
+          variant="action"
+          className="btn action sm"
           onClick={() => actions.run.mutate({ id: a.id, name: a.name })}
           disabled={actions.run.isPending || a.action.type === "triage"}
         >
@@ -148,6 +156,7 @@ export function ScheduleCard({
             <Button
               size="sm"
               variant="outline"
+              className="btn sm"
               onClick={() => actions.unskipNext.mutate(a.id)}
               disabled={actions.unskipNext.isPending}
             >
@@ -157,6 +166,7 @@ export function ScheduleCard({
             <Button
               size="sm"
               variant="outline"
+              className="btn sm"
               onClick={() => actions.skipNext.mutate(a.id)}
               disabled={!state.nextRunAt || actions.skipNext.isPending}
             >
@@ -167,6 +177,7 @@ export function ScheduleCard({
           <Button
             size="sm"
             variant="ghost"
+            className="btn ghost sm"
             onClick={() => actions.clearOverride.mutate(a.id)}
             disabled={actions.clearOverride.isPending}
             title="Follow the automation's own switch in this project again"
@@ -178,6 +189,7 @@ export function ScheduleCard({
           <Button
             size="sm"
             variant="ghost"
+            className="btn ghost sm"
             onClick={() => actions.pause.mutate({ id: a.id, paused: !state.paused })}
           >
             {state.paused ? <Play /> : <Pause />} {state.paused ? "Resume" : "Pause"}
@@ -187,7 +199,7 @@ export function ScheduleCard({
           <Button
             size="sm"
             variant="ghost"
-            className="ml-auto text-muted-foreground hover:text-status-failed"
+            className="ml-auto text-fg3 hover:text-[var(--failed)]"
             aria-label="Delete automation"
             onClick={() => {
               if (window.confirm(`Delete "${a.name}"? Its run history stays.`)) remove.mutate();

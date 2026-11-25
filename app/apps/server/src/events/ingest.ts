@@ -1,5 +1,7 @@
 import {
   agentEventToNewEvent,
+  itemDeltaText,
+  mergeItemDeltas,
   type NewEvent,
   type RawEventEnvelope,
   type RunnerEvent,
@@ -204,6 +206,58 @@ export function ingestRunnerEvent(
   return { stored: true, events, ackSeq: msg.seq };
 }
 
+export const MERGED_DELTA_MAX_CHARS = 16 * 1024;
+
+interface DeltaGroup<T> {
+  msg: RunnerEventMessage;
+  items: T[];
+}
+
+function mergeDeltaGroups<T>(
+  inputs: readonly { msg: RunnerEventMessage; item: T }[],
+  maxChars: number,
+): DeltaGroup<T>[] {
+  const out: DeltaGroup<T>[] = [];
+  const open = new Map<string, { at: number; chars: number }>();
+  for (const { msg, item } of inputs) {
+    const { event } = msg;
+    if (event.kind === "agent" && event.event.type === "item.delta") {
+      const chars = itemDeltaText(event.event.delta).length;
+      const run = open.get(event.sessionId);
+      const prevGroup = run && run.chars + chars <= maxChars ? out[run.at] : undefined;
+      const prev = prevGroup?.msg;
+      const merged =
+        prev?.event.kind === "agent" && prev.event.event.type === "item.delta"
+          ? mergeItemDeltas(prev.event.event, event.event)
+          : undefined;
+      if (run && prevGroup && merged) {
+        prevGroup.msg = { ...msg, event: { ...event, event: merged } };
+        prevGroup.items.push(item);
+        run.chars += chars;
+      } else {
+        open.set(event.sessionId, { at: out.length, chars });
+        out.push({ msg, items: [item] });
+      }
+      continue;
+    }
+    const sessionId = runnerEventSessionId(event);
+    if (sessionId === null) open.clear();
+    else open.delete(sessionId);
+    out.push({ msg, items: [item] });
+  }
+  return out;
+}
+
+export function mergeStreamedDeltas(
+  msgs: readonly RunnerEventMessage[],
+  maxChars = MERGED_DELTA_MAX_CHARS,
+): RunnerEventMessage[] {
+  return mergeDeltaGroups(
+    msgs.map((msg) => ({ msg, item: undefined })),
+    maxChars,
+  ).map((group) => group.msg);
+}
+
 export function ingestRunnerEventBatch(
   db: Db,
   store: EventStore,
@@ -215,7 +269,7 @@ export function ingestRunnerEventBatch(
   let acked = lastAckedSeq(db, runnerId);
   let highestSeq = acked;
   const entries: IngestBatchEntry[] = [];
-  const steps: Array<{ ts: string; build: (reader: ProjectionReader) => NewEvent[] }> = [];
+  const fresh: Array<{ msg: RunnerEventMessage; item: IngestBatchEntry }> = [];
   const now = new Date().toISOString();
 
   for (const msg of messages) {
@@ -227,26 +281,35 @@ export function ingestRunnerEventBatch(
     entries.push(entry);
     acked = msg.seq;
     if (msg.seq > highestSeq) highestSeq = msg.seq;
-    steps.push({
-      ts: now,
-      build: (reader) => {
-        const refused = source.untrusted
-          ? untrustedEventRefusal(reader, msg.event, runnerId, source.ownsPty)
-          : null;
-        if (refused) {
-          entry.stored = false;
-          entry.refused = refused;
-          return [];
-        }
-        return runnerEventToNewEvents(reader, msg, runnerId, source.recordId);
-      },
-    });
+    fresh.push({ msg, item: entry });
   }
 
-  if (steps.length === 0) {
+  if (fresh.length === 0) {
     const maxAckSeq = messages.reduce((maxSeq, m) => Math.max(maxSeq, m.seq), 0);
     return { entries, events: [], maxAckSeq };
   }
+
+  const groups = mergeDeltaGroups(fresh, MERGED_DELTA_MAX_CHARS);
+  const exited = new Set<string>();
+  const { ownsPty } = source;
+  const ownsLivePty = ownsPty && ((ptyId: string) => !exited.has(ptyId) && ownsPty(ptyId));
+  const steps = groups.map((group) => ({
+    ts: now,
+    build: (reader: ProjectionReader): NewEvent[] => {
+      const refused = source.untrusted
+        ? untrustedEventRefusal(reader, group.msg.event, runnerId, ownsLivePty)
+        : null;
+      if (refused) {
+        for (const entry of group.items) {
+          entry.stored = false;
+          entry.refused = refused;
+        }
+        return [];
+      }
+      if (group.msg.event.kind === "pty.exited") exited.add(group.msg.event.ptyId);
+      return runnerEventToNewEvents(reader, group.msg, runnerId, source.recordId);
+    },
+  }));
 
   const events = store.appendSteps(steps, (tx) => {
     tx.insert(runnerState)

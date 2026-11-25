@@ -260,6 +260,163 @@ function decodeBundleFiles(
   return decoded;
 }
 
+function readPolicyEpochFromDb(db: DatabaseSync): number {
+  try {
+    const hasFlags = Boolean(
+      db
+        .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'desk_flags'")
+        .get(),
+    );
+    if (!hasFlags) return 1;
+    const row = db
+      .prepare(
+        "SELECT value FROM desk_flags WHERE key IN ('policy_epoch', 'estop_epoch') ORDER BY CASE key WHEN 'policy_epoch' THEN 0 ELSE 1 END LIMIT 1",
+      )
+      .get() as { readonly value?: string } | undefined;
+    const parsed = row?.value ? Number.parseInt(row.value, 10) : 1;
+    return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function resolveRequestedPolicyEpoch(db: DatabaseSync, explicit?: number): number {
+  if (explicit !== undefined && Number.isInteger(explicit) && explicit >= 1) {
+    return explicit;
+  }
+  return readPolicyEpochFromDb(db);
+}
+
+interface StoredRawBundleFile {
+  readonly relPath: string;
+  readonly sha256: string;
+  readonly byteLength: number;
+  readonly bytesBase64?: string;
+}
+
+function hasInstallIntentRawTable(db: DatabaseSync): boolean {
+  return Boolean(
+    db
+      .prepare(
+        "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'p45_install_intent_raw'",
+      )
+      .get(),
+  );
+}
+
+function recordInstallIntentRaw(
+  db: DatabaseSync,
+  input: {
+    readonly intentId: string;
+    readonly policyEpoch: number;
+    readonly packVersion: number | null;
+    readonly rawFiles: readonly StoredRawBundleFile[];
+  },
+): void {
+  if (!hasInstallIntentRawTable(db)) {
+    throw new Error("p45_install_intent_raw table missing; schema migration required");
+  }
+  db.prepare(
+    `INSERT OR REPLACE INTO p45_install_intent_raw (
+      intent_id, policy_epoch, pack_version, raw_files_json
+    ) VALUES (?, ?, ?, ?)`,
+  ).run(input.intentId, input.policyEpoch, input.packVersion, JSON.stringify(input.rawFiles));
+}
+
+function readInstallIntentRaw(
+  db: DatabaseSync,
+  intentId: string,
+): {
+  readonly policyEpoch: number;
+  readonly packVersion: number | null;
+  readonly rawFiles: readonly StoredRawBundleFile[];
+} | null {
+  if (!hasInstallIntentRawTable(db)) return null;
+  const row = db
+    .prepare(
+      "SELECT policy_epoch, pack_version, raw_files_json FROM p45_install_intent_raw WHERE intent_id = ?",
+    )
+    .get(intentId) as
+    | {
+        readonly policy_epoch: number;
+        readonly pack_version: number | null;
+        readonly raw_files_json: string;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    policyEpoch: row.policy_epoch,
+    packVersion: row.pack_version,
+    rawFiles: JSON.parse(row.raw_files_json) as StoredRawBundleFile[],
+  };
+}
+
+function textContainsSecret(bytes: Buffer, secretScanner: SecretScanPort): boolean {
+  try {
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    return !secretScanner.scan(text).clean;
+  } catch {
+    return true;
+  }
+}
+
+function encodeRawBundleFiles(
+  decoded: ReadonlyArray<{
+    readonly relPath: string;
+    readonly bytes: Buffer;
+    readonly sha256: string;
+  }> | null,
+  secretScanner: SecretScanPort,
+  externalEnvelope?: { readonly rawBytes: Buffer; readonly sha256: string },
+): StoredRawBundleFile[] {
+  const entries: StoredRawBundleFile[] = [];
+  if (decoded) {
+    for (const file of decoded) {
+      const hasSecret = textContainsSecret(file.bytes, secretScanner);
+      entries.push({
+        relPath: file.relPath,
+        sha256: file.sha256,
+        byteLength: file.bytes.byteLength,
+        ...(hasSecret ? {} : { bytesBase64: file.bytes.toString("base64") }),
+      });
+    }
+  }
+  if (externalEnvelope) {
+    const hasSecret = textContainsSecret(externalEnvelope.rawBytes, secretScanner);
+    entries.push({
+      relPath: "__external_envelope__",
+      sha256: externalEnvelope.sha256,
+      byteLength: externalEnvelope.rawBytes.byteLength,
+      ...(hasSecret ? {} : { bytesBase64: externalEnvelope.rawBytes.toString("base64") }),
+    });
+  }
+  return entries;
+}
+
+function rawBundleFilesMatch(
+  expected: readonly StoredRawBundleFile[],
+  actual: ReadonlyArray<{
+    readonly relPath: string;
+    readonly bytes: Buffer;
+    readonly sha256: string;
+  }>,
+): boolean {
+  const fileEntries = expected.filter((f) => f.relPath !== "__external_envelope__");
+  if (fileEntries.length !== actual.length) return false;
+  for (let i = 0; i < fileEntries.length; i += 1) {
+    const exp = fileEntries[i];
+    const act = actual[i];
+    if (!exp || !act) return false;
+    if (exp.relPath !== act.relPath || exp.sha256 !== act.sha256) return false;
+    if (exp.byteLength !== act.bytes.byteLength) return false;
+    if (typeof exp.bytesBase64 === "string") {
+      const expBuf = Buffer.from(exp.bytesBase64, "base64");
+      if (Buffer.compare(expBuf, act.bytes) !== 0) return false;
+    }
+  }
+  return true;
+}
+
 export function computeBundleSha256(
   format: ImportFormat,
   files: ReadonlyArray<{
@@ -574,11 +731,17 @@ export class ScenarioImporter {
     this.intentTtlMs = ttl;
   }
 
+  getCurrentPolicyEpoch(): number {
+    return readPolicyEpochFromDb(this.db);
+  }
+
   previewInstall(input: {
     readonly ownerId: string;
     readonly format: ImportFormat;
     readonly files: readonly ImportBundleFile[];
     readonly gitCommit?: string;
+    readonly policyEpoch?: number;
+    readonly externalEnvelope?: { readonly rawBytes: Buffer; readonly sha256: string };
   }): InstallIntentPreview {
     const ownerId = input.ownerId.trim();
     if (ownerId.length === 0) {
@@ -670,13 +833,18 @@ export class ScenarioImporter {
       scriptsInert: true as const,
     };
 
+    const policyEpoch = resolveRequestedPolicyEpoch(this.db, input.policyEpoch);
+    const packVersion = validPack?.packVersion ?? null;
     const previewSha256 = sha256Hex(
       canonicalJson({
         ownerId,
         format,
         importerVersion: SCENARIO_IMPORTER_VERSION,
+        policyEpoch,
         bundleSha256,
+        externalEnvelopeSha256: input.externalEnvelope?.sha256 ?? null,
         packSha256,
+        packVersion,
         hasBlockers,
         findings: normalizedFindings,
         lossReport,
@@ -704,20 +872,36 @@ export class ScenarioImporter {
       forced,
     });
 
-    const stored = this.store.recordInstallIntent({
-      intentId: validatedPreview.intentId,
-      ownerId: validatedPreview.ownerId,
-      format: validatedPreview.format,
-      importerVersion: validatedPreview.importerVersion,
-      bundleSha256: validatedPreview.bundleSha256,
-      previewSha256: validatedPreview.previewSha256,
-      packSha256: validatedPreview.packSha256,
-      pack: validatedPreview.pack,
-      lossReport: validatedPreview.lossReport,
-      findings: validatedPreview.findings,
-      hasBlockers: validatedPreview.hasBlockers,
-      expiresAt: validatedPreview.expiresAt,
-      nowMs,
+    if (hasBlockers) {
+      return validatedPreview;
+    }
+
+    const stored = runInP45SavepointTx(this.db, () => {
+      const rec = this.store.recordInstallIntent({
+        intentId: validatedPreview.intentId,
+        ownerId: validatedPreview.ownerId,
+        format: validatedPreview.format,
+        importerVersion: validatedPreview.importerVersion,
+        bundleSha256: validatedPreview.bundleSha256,
+        previewSha256: validatedPreview.previewSha256,
+        packSha256: validatedPreview.packSha256,
+        pack: validatedPreview.pack,
+        lossReport: validatedPreview.lossReport,
+        findings: validatedPreview.findings,
+        hasBlockers: validatedPreview.hasBlockers,
+        expiresAt: validatedPreview.expiresAt,
+        nowMs,
+      });
+      if (!decoded) {
+        throw new Error("Decoded bundle files required to persist install intent");
+      }
+      recordInstallIntentRaw(this.db, {
+        intentId: rec.intentId,
+        policyEpoch,
+        packVersion,
+        rawFiles: encodeRawBundleFiles(decoded, this.secretScanner, input.externalEnvelope),
+      });
+      return rec;
     });
 
     return InstallIntentPreviewSchema.parse({
@@ -758,6 +942,14 @@ export class ScenarioImporter {
       if (intent.previewSha256 !== input.previewSha256) {
         return { status: "rejected", code: "E_PREVIEW_SHA_MISMATCH" };
       }
+      const livePolicyEpoch = readPolicyEpochFromDb(this.db);
+      if (input.policyEpoch < livePolicyEpoch) {
+        return { status: "rejected", code: "E_APPROVAL_REJECTED" };
+      }
+      const intentRaw = readInstallIntentRaw(this.db, intent.intentId);
+      if (!intentRaw || intentRaw.policyEpoch !== input.policyEpoch) {
+        return { status: "rejected", code: "E_APPROVAL_REJECTED" };
+      }
 
       const recheckFindings: ImportFinding[] = [];
       const decoded = decodeBundleFiles(input.files, recheckFindings);
@@ -768,9 +960,23 @@ export class ScenarioImporter {
       if (recomputedBundleSha !== intent.bundleSha256) {
         return { status: "rejected", code: "E_BUNDLE_SHA_MISMATCH" };
       }
+      if (!rawBundleFilesMatch(intentRaw.rawFiles, decoded)) {
+        return { status: "rejected", code: "E_BUNDLE_SHA_MISMATCH" };
+      }
 
       if (intent.hasBlockers || !intent.pack || !intent.packSha256) {
         return { status: "rejected", code: "E_BLOCKER_FINDING" };
+      }
+      const recomputedPackSha = sha256Hex(canonicalJson(intent.pack));
+      if (recomputedPackSha !== intent.packSha256) {
+        return { status: "rejected", code: "E_PREVIEW_SHA_MISMATCH" };
+      }
+      if (
+        intentRaw.packVersion !== undefined &&
+        intentRaw.packVersion !== null &&
+        intent.pack.packVersion !== intentRaw.packVersion
+      ) {
+        return { status: "rejected", code: "E_PREVIEW_SHA_MISMATCH" };
       }
 
       if (
@@ -932,6 +1138,10 @@ export class ScenarioImporter {
         locator: manifestFile.relPath,
       });
       return null;
+    }
+
+    if (parsed.schema === "afdesk.scenario-pack") {
+      return this.parseStrictScenarioPack(parsed, ctx);
     }
 
     const allowedKeys = new Set<string>(IMPORT_KEY_MAPS.native_recipe_v2);
@@ -1113,29 +1323,99 @@ export class ScenarioImporter {
           pushFinding(ctx.findings, "unsafe_mcp_url_blocked", "blocker", `skills[${i}].source`);
           continue;
         }
+        const skillName =
+          typeof obj.name === "string" && obj.name.trim()
+            ? truncateUtf8Safe(
+                sanitizeImportedText(
+                  obj.name.trim(),
+                  `skills[${i}].name`,
+                  this.secretScanner,
+                  ctx.findings,
+                  true,
+                ),
+                64,
+              )
+            : skillId;
+        const skillDescription =
+          typeof obj.description === "string" && obj.description.trim()
+            ? truncateUtf8Safe(
+                sanitizeImportedText(
+                  obj.description.trim(),
+                  `skills[${i}].description`,
+                  this.secretScanner,
+                  ctx.findings,
+                  true,
+                ),
+                240,
+              )
+            : `Pinned skill ${skillId}`;
+        const triggers = Array.isArray(obj.triggers)
+          ? obj.triggers
+              .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+              .slice(0, 8)
+          : [];
+        const instructionsBytes =
+          typeof obj.instructionsBytes === "number" &&
+          Number.isInteger(obj.instructionsBytes) &&
+          obj.instructionsBytes >= 1
+            ? Math.min(obj.instructionsBytes, 32_768)
+            : 1;
+        const files = Array.isArray(obj.files) ? (obj.files as ScenarioSkillPin["files"]) : [];
         skills.push({
           skillId,
-          name: skillId,
-          description: `Pinned skill ${skillId}`,
-          triggers: [],
+          name: skillName,
+          description: skillDescription,
+          triggers,
           gitCommit,
           treeSha256,
-          instructionsBytes: 1,
-          files: [],
+          instructionsBytes,
+          files,
           scriptsInert: true,
           ...(sourceUrl ? { sourceUrl } : {}),
         });
       }
     }
 
-    const deliverables: ScenarioDeliverableSpec[] = [
-      {
+    const deliverables: ScenarioDeliverableSpec[] = [];
+    if (Array.isArray(parsed.deliverableSpecs)) {
+      for (const spec of parsed.deliverableSpecs) {
+        if (typeof spec !== "object" || spec === null) continue;
+        const obj = spec as Record<string, unknown>;
+        const deliverableId = toSlug(
+          typeof obj.deliverableId === "string" ? obj.deliverableId : "primary_report",
+          "primary_report",
+        );
+        const type = typeof obj.type === "string" ? obj.type : "research_report";
+        deliverables.push({
+          deliverableId,
+          type: type as ScenarioDeliverableSpec["type"],
+          required: obj.required !== false,
+          signoffRequired: obj.signoffRequired === true,
+        });
+      }
+    }
+    if (deliverables.length === 0) {
+      deliverables.push({
         deliverableId: "primary_report",
         type: "research_report",
         required: true,
         signoffRequired: false,
-      },
-    ];
+      });
+    }
+
+    const requestedCapabilities: string[] = [];
+    if (Array.isArray(parsed.capabilityRequests)) {
+      for (const cap of parsed.capabilityRequests) {
+        if (typeof cap === "string" && cap.trim()) {
+          requestedCapabilities.push(cap.trim().slice(0, 128));
+        } else if (typeof cap === "object" && cap !== null) {
+          const obj = cap as Record<string, unknown>;
+          if (typeof obj.capability === "string" && obj.capability.trim()) {
+            requestedCapabilities.push(obj.capability.trim().slice(0, 128));
+          }
+        }
+      }
+    }
 
     const parsedCategory = ScenarioCategorySchema.safeParse(parsed.category);
     const category = parsedCategory.success ? parsedCategory.data : "custom";
@@ -1162,7 +1442,7 @@ export class ScenarioImporter {
       skills,
       routines,
       connectorSlots,
-      requestedCapabilities: [],
+      requestedCapabilities,
       deliverables,
       pinnedLanEndpoints: [],
       autonomyLevel: 0,
@@ -1174,6 +1454,153 @@ export class ScenarioImporter {
     const validated = ScenarioPackV1Schema.safeParse(packCandidate);
     if (!validated.success) {
       ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "recipe.schema" });
+      return null;
+    }
+    return validated.data;
+  }
+
+  private parseStrictScenarioPack(
+    parsed: Record<string, unknown>,
+    ctx: {
+      readonly findings: ImportFinding[];
+      readonly droppedKeys: string[];
+      readonly existingSlots: ReadonlySet<string>;
+      readonly assignedSlots: Set<string>;
+    },
+  ): ScenarioPackV1 | null {
+    if (parsed.autonomyLevel !== undefined && parsed.autonomyLevel !== 0) {
+      ctx.findings.push({
+        code: "autonomy_forced_l0",
+        severity: "forced",
+        locator: "autonomyLevel",
+      });
+    }
+    if (parsed.providerBinding !== undefined && parsed.providerBinding !== null) {
+      ctx.droppedKeys.push("providerBinding");
+      ctx.findings.push({
+        code: "model_binding_dropped",
+        severity: "removed",
+        locator: "providerBinding",
+      });
+    }
+    if (Array.isArray(parsed.enabledCapabilities) && parsed.enabledCapabilities.length > 0) {
+      ctx.droppedKeys.push("enabledCapabilities");
+    }
+
+    const routinesInput = Array.isArray(parsed.routines) ? parsed.routines : [];
+    const safeRoutines = routinesInput.map((rawR, i) => {
+      if (typeof rawR !== "object" || rawR === null) return rawR;
+      const obj = rawR as Record<string, unknown>;
+      if (obj.paused === false) {
+        ctx.findings.push({
+          code: "schedule_forced_paused",
+          severity: "forced",
+          locator: `routines[${i}]`,
+        });
+      }
+      return {
+        ...obj,
+        title:
+          typeof obj.title === "string"
+            ? sanitizeImportedText(
+                obj.title,
+                `routines[${i}].title`,
+                this.secretScanner,
+                ctx.findings,
+                true,
+              )
+            : obj.title,
+        promptMd:
+          typeof obj.promptMd === "string"
+            ? sanitizeImportedText(
+                obj.promptMd,
+                `routines[${i}].promptMd`,
+                this.secretScanner,
+                ctx.findings,
+                true,
+              )
+            : obj.promptMd,
+        paused: true as const,
+        authorityCeiling: 0 as const,
+      };
+    });
+
+    const skillsInput = Array.isArray(parsed.skills) ? parsed.skills : [];
+    const safeSkills = skillsInput.map((rawS, i) => {
+      if (typeof rawS !== "object" || rawS === null) return rawS;
+      const obj = rawS as Record<string, unknown>;
+      if (obj.scriptsInert === false) {
+        pushFinding(ctx.findings, "executable_marked_inert", "forced", `skills[${i}].scriptsInert`);
+      }
+      return {
+        ...obj,
+        scriptsInert: true as const,
+      };
+    });
+
+    const capsInput = Array.isArray(parsed.requestedCapabilities)
+      ? parsed.requestedCapabilities
+      : [];
+    const safeCaps = capsInput.map((cap) => {
+      if (typeof cap === "string") return cap;
+      if (typeof cap === "object" && cap !== null) {
+        const obj = cap as Record<string, unknown>;
+        if (typeof obj.capability === "string") return obj.capability;
+      }
+      return cap;
+    });
+
+    const normalizedCandidate = {
+      ...parsed,
+      title:
+        typeof parsed.title === "string"
+          ? sanitizeImportedText(parsed.title, "title", this.secretScanner, ctx.findings, true)
+          : parsed.title,
+      summary:
+        typeof parsed.summary === "string"
+          ? sanitizeImportedText(parsed.summary, "summary", this.secretScanner, ctx.findings, true)
+          : parsed.summary,
+      instructionsMd:
+        typeof parsed.instructionsMd === "string"
+          ? sanitizeImportedText(
+              parsed.instructionsMd,
+              "instructionsMd",
+              this.secretScanner,
+              ctx.findings,
+              true,
+            )
+          : parsed.instructionsMd,
+      setupNoteMd:
+        typeof parsed.setupNoteMd === "string"
+          ? sanitizeImportedText(
+              parsed.setupNoteMd,
+              "setupNoteMd",
+              this.secretScanner,
+              ctx.findings,
+              false,
+            )
+          : parsed.setupNoteMd,
+      sampleOutputMd:
+        typeof parsed.sampleOutputMd === "string"
+          ? sanitizeImportedText(
+              parsed.sampleOutputMd,
+              "sampleOutputMd",
+              this.secretScanner,
+              ctx.findings,
+              false,
+            )
+          : parsed.sampleOutputMd,
+      skills: safeSkills,
+      routines: safeRoutines,
+      requestedCapabilities: safeCaps,
+      autonomyLevel: 0 as const,
+      providerBinding: null,
+      enabledCapabilities: [],
+    };
+
+    const validated = ScenarioPackV1Schema.safeParse(normalizedCandidate);
+    if (!validated.success) {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "scenario-pack" });
       return null;
     }
     return validated.data;

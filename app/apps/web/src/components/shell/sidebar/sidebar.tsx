@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import {
   Bot,
   ChartColumnBig,
+  ChevronRight,
   Cpu,
   FolderPlus,
   Inbox,
@@ -15,23 +16,63 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
-import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
+import { useState } from "react";
 import { Hotkey, SectionLabel } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { statusTone } from "@/lib/format";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
+import { type BotEyeState, BotGlyph } from "../bot-glyph";
 import { Logo } from "../logo";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
 import { SidebarFooter } from "./sidebar-footer";
 
-/** Waiting sessions in a soft amber box; hidden when nothing waits (§11.1). */
+const SIDEBAR_SPLIT_KEY = "agentflow.sidebarBranches.v1";
+
+interface BranchState {
+  orchestrator: boolean;
+  bots: boolean;
+}
+
+function readBranchState(): BranchState {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_SPLIT_KEY);
+    if (!raw) return { orchestrator: true, bots: true };
+    const parsed = JSON.parse(raw) as Partial<BranchState>;
+    return {
+      orchestrator: parsed.orchestrator !== false,
+      bots: parsed.bots !== false,
+    };
+  } catch {
+    return { orchestrator: true, bots: true };
+  }
+}
+
+function writeBranchState(next: BranchState): void {
+  try {
+    window.localStorage.setItem(SIDEBAR_SPLIT_KEY, JSON.stringify(next));
+  } catch {
+    return;
+  }
+}
+
+function orchestratorEyeState(session: Session | undefined): BotEyeState {
+  if (!session) return "idle";
+  const tone = statusTone[session.status];
+  if (tone === "running") return "working";
+  if (tone === "waiting") return "needs";
+  if (tone === "failed") return "failed";
+  if (tone === "done") return "done";
+  return "idle";
+}
+
 function WaitingOnYou({
   sessions,
   projectName,
@@ -70,15 +111,20 @@ function WaitingOnYou({
   );
 }
 
-/**
- * Left sidebar (§13): orchestrator, inbox, waiting work, projects, runner status. In the
- * phone/tablet drawer, `onClose` replaces the collapse button.
- */
 export function Sidebar({ width, onClose }: { width: number | string; onClose?: () => void }) {
   const { data } = useSnapshot();
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
+  const [branches, setBranches] = useState<BranchState>(() => readBranchState());
+
+  const toggleBranch = (branch: keyof BranchState) => {
+    setBranches((prev) => {
+      const next = { ...prev, [branch]: !prev[branch] };
+      writeBranchState(next);
+      return next;
+    });
+  };
 
   const inbox = data?.inbox.filter((i) => i.status === "open") ?? [];
   const urgent = inbox.some((i) => i.kind === "approval" || i.kind === "question");
@@ -139,72 +185,122 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         </button>
       </div>
 
-      <nav className="flex flex-col gap-0.5 px-3" data-testid="sidebar-tree-root">
-        <NavRow href="/" link={{ to: "/" }}>
-          <span
-            data-testid="sidebar-orchestrator"
-            className="flex size-4 shrink-0 items-center justify-center rounded-[5px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_16%,transparent)] text-[var(--ember,var(--primary))]"
+      <nav className="flex flex-col gap-1 px-3" data-testid="sidebar-tree-root">
+        <div data-testid="sidebar-branch-orchestrator" className="flex flex-col gap-0.5">
+          <button
+            type="button"
+            aria-expanded={branches.orchestrator}
+            data-testid="sidebar-toggle-orchestrator"
+            onClick={() => toggleBranch("orchestrator")}
+            className="flex h-6 items-center gap-1.5 px-2 text-3xs font-bold tracking-[0.09em] text-fg4 uppercase transition-colors hover:text-fg2"
           >
-            <Bot className="size-3 shrink-0" />
-          </span>
-          <span className="min-w-0 flex-1 truncate font-medium">Orchestrator</span>
-          {orchestrator && <StatusDot status={orchestrator.status} />}
-        </NavRow>
-        <NavRow href="/inbox" link={{ to: "/inbox" }}>
-          <Inbox className="size-4 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate">Inbox</span>
-          {inbox.length > 0 && (
-            <span
-              data-testid="sidebar-inbox-total-badge"
+            <ChevronRight
               className={cn(
-                "flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 font-mono text-3xs font-semibold tabular-nums",
-                urgent
-                  ? "bg-[var(--needs,var(--status-waiting))] text-[var(--ember-ink,#181410)]"
-                  : "bg-[var(--s2,var(--sidebar-accent))] text-sidebar-foreground shadow-[inset_0_0_0_1px_var(--line,var(--sidebar-border))]",
+                "size-3 shrink-0 transition-transform duration-150",
+                branches.orchestrator && "rotate-90",
               )}
-            >
-              {inbox.length}
-            </span>
+            />
+            <Bot className="size-3 shrink-0" />
+            <span>Orchestrator</span>
+          </button>
+          {branches.orchestrator && (
+            <>
+              <NavRow href="/" link={{ to: "/" }}>
+                <span data-testid="sidebar-orchestrator" className="flex shrink-0 items-center">
+                  <BotGlyph
+                    silhouette="hex"
+                    eyeState={orchestratorEyeState(orchestrator)}
+                    hue="var(--agent-7)"
+                    ground="var(--sunk)"
+                    size={18}
+                    showPip
+                  />
+                </span>
+                <span className="min-w-0 flex-1 truncate font-medium">Orchestrator</span>
+                {orchestrator && <StatusDot status={orchestrator.status} />}
+              </NavRow>
+              <NavRow href="/think" link={{ to: "/think" }}>
+                <Lightbulb className="size-4 shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1 truncate">Think / Ideas</span>
+              </NavRow>
+            </>
           )}
-        </NavRow>
-        <NavRow href="/bots" link={{ to: "/bots" }}>
-          <Cpu className="size-4 shrink-0 text-muted-foreground" data-testid="sidebar-bots" />
-          <span className="min-w-0 flex-1 truncate">Bots</span>
-        </NavRow>
-        <NavRow href="/channels" link={{ to: "/channels" }}>
-          <MessageSquare
-            className="size-4 shrink-0 text-muted-foreground"
-            data-testid="sidebar-channels"
-          />
-          <span className="min-w-0 flex-1 truncate">Channels</span>
-        </NavRow>
-        <NavRow href="/reports" link={{ to: "/reports" }}>
-          <ChartColumnBig className="size-4 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate">Usage</span>
-        </NavRow>
-        <NavRow href="/incidents" link={{ to: "/incidents" }}>
-          <ShieldAlert className="size-4 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate">Incidents</span>
-        </NavRow>
-        <NavRow href="/think" link={{ to: "/think" }}>
-          <Lightbulb className="size-4 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate">Think / Ideas</span>
-        </NavRow>
-      </nav>
-
-      {data?.af && (
-        <div className="px-3 pt-2">
-          <AfGlobalHoldButton compact />
         </div>
-      )}
+
+        <div data-testid="sidebar-branch-bots" className="flex flex-col gap-0.5">
+          <button
+            type="button"
+            aria-expanded={branches.bots}
+            data-testid="sidebar-toggle-bots"
+            onClick={() => toggleBranch("bots")}
+            className="flex h-6 items-center gap-1.5 px-2 text-3xs font-bold tracking-[0.09em] text-fg4 uppercase transition-colors hover:text-fg2"
+          >
+            <ChevronRight
+              className={cn(
+                "size-3 shrink-0 transition-transform duration-150",
+                branches.bots && "rotate-90",
+              )}
+            />
+            <Cpu className="size-3 shrink-0" />
+            <span>Bots</span>
+          </button>
+          {branches.bots && (
+            <NavRow href="/bots" link={{ to: "/bots" }}>
+              <span data-testid="sidebar-bots" className="flex shrink-0 items-center">
+                <BotGlyph
+                  silhouette="circle"
+                  eyeState="working"
+                  hue="var(--agent-2)"
+                  ground="var(--sunk)"
+                  size={18}
+                  showPip
+                />
+              </span>
+              <span className="min-w-0 flex-1 truncate font-medium">Bots</span>
+            </NavRow>
+          )}
+        </div>
+
+        <div className="my-0.5 h-px bg-[var(--line)]" />
+
+        <div className="flex flex-col gap-0.5">
+          <NavRow href="/inbox" link={{ to: "/inbox" }}>
+            <Inbox className="size-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate">Inbox</span>
+            {inbox.length > 0 && (
+              <span
+                data-testid="sidebar-inbox-total-badge"
+                className={cn(
+                  "flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 font-mono text-3xs font-semibold tabular-nums",
+                  urgent
+                    ? "bg-[var(--needs,var(--status-waiting))] text-[var(--ember-ink,#181410)]"
+                    : "bg-[var(--s2,var(--sidebar-accent))] text-sidebar-foreground shadow-[inset_0_0_0_1px_var(--line,var(--sidebar-border))]",
+                )}
+              >
+                {inbox.length}
+              </span>
+            )}
+          </NavRow>
+          <NavRow href="/channels" link={{ to: "/channels" }}>
+            <MessageSquare
+              className="size-4 shrink-0 text-muted-foreground"
+              data-testid="sidebar-channels"
+            />
+            <span className="min-w-0 flex-1 truncate">Channels</span>
+          </NavRow>
+          <NavRow href="/reports" link={{ to: "/reports" }}>
+            <ChartColumnBig className="size-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate">Usage</span>
+          </NavRow>
+          <NavRow href="/incidents" link={{ to: "/incidents" }}>
+            <ShieldAlert className="size-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate">Incidents</span>
+          </NavRow>
+        </div>
+      </nav>
 
       <WaitingOnYou sessions={waiting} projectName={projectName} />
 
-      {/*
-        The scroll area wraps its content in a `display: table` box that grows to the widest
-        row, which stops `truncate` from ever applying. A block box keeps rows at the sidebar's
-        width, so titles end in an ellipsis and trailing details stay visible.
-      */}
       <ScrollArea
         data-testid="sidebar-projects"
         className="mt-3 min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!"

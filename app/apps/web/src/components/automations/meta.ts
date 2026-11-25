@@ -6,8 +6,8 @@ import type {
   AutomationTrigger,
   OverlapPolicy,
 } from "@codeden/contracts";
+import type { DsStatusTone } from "@/components/ui/badge";
 import { describeCron } from "@/lib/cron";
-import type { Tone } from "@/lib/format";
 
 /** Plain names of the events an automation can react to (§10), read after "When". */
 export const EVENT_LABEL: Record<AutomationEventName, string> = {
@@ -107,12 +107,18 @@ export const SOURCE_LABEL: Record<Automation["source"], string> = {
   database: "AgentFlow",
 };
 
-export const RUN_STATUS: Record<AutomationRunStatus, { label: string; tone: Tone }> = {
+export const TRIGGER_TYPE_LABEL: Record<AutomationTrigger["type"], string> = {
+  cron: "Schedule",
+  event: "Event",
+  manual: "Manual",
+};
+
+export const RUN_STATUS: Record<AutomationRunStatus, { label: string; tone: DsStatusTone }> = {
   queued: { label: "Queued", tone: "idle" },
   running: { label: "Running", tone: "running" },
   completed: { label: "Completed", tone: "done" },
   failed: { label: "Failed", tone: "failed" },
-  skipped: { label: "Skipped", tone: "waiting" },
+  skipped: { label: "Skipped", tone: "refusal" },
   cancelled: { label: "Cancelled", tone: "idle" },
 };
 

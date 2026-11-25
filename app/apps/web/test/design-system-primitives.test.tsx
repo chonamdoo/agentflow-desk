@@ -34,6 +34,11 @@ import {
   EXIT_CODE_SPEC,
   ExitCodeBadge,
   FilterChip,
+  GENUI_ALLOWED_KINDS,
+  GENUI_FORBIDDEN_KINDS,
+  type GenUiBlock,
+  GenUiFrame,
+  GenUiSurface,
   GlobalHaltControl,
   HoldControls,
   KeyValueList,
@@ -96,6 +101,44 @@ describe("AgentFlow v2 CSS design tokens", () => {
     expect(css).toContain("--primary: oklch(0.962 0.004 266);");
     expect(css).toContain("--primary: oklch(0.195 0.014 264);");
   });
+
+  it("fixes kv narrow-pane wrapping, bot notch tokens, heading keep-all, and v2.1 component utilities", () => {
+    expect(css).toContain("grid-template-columns: max-content minmax(0, 1fr);");
+    expect(css).toContain("overflow-wrap: anywhere;");
+    expect(css).not.toContain("word-break: break-all;");
+    expect(css).toContain("word-break: keep-all;");
+    expect(css).toContain(".af-bot-notch");
+    expect(css).toContain("fill: var(--af-bot-ground, var(--s1));");
+    expect(css).toContain("fill: var(--pip, var(--idle));");
+    expect(css).toContain("transition: fill var(--dur-4) var(--e-out);");
+    expect(css).not.toContain("var(--dur-slow)");
+    expect(css).not.toContain("var(--ease-out)");
+    expect(css).not.toContain("var(--af-bot-ground, var(--card))");
+    for (const selector of [
+      ".statusbar",
+      ".sb-stop",
+      ".ph",
+      ".lst",
+      ".lrow",
+      ".dt",
+      ".wlist",
+      ".wrow",
+      ".mk",
+      ".step-i",
+      ".pick",
+      ".tgl",
+      ".set-rail",
+      ".banner-row",
+      ".check",
+      ".term",
+      ".lane",
+      ".node",
+      ".genui",
+      ".genui-head",
+    ]) {
+      expect(css).toContain(selector);
+    }
+  });
 });
 
 describe("BrandLogo and BrandWordmark", () => {
@@ -156,6 +199,151 @@ describe("BotCharacter", () => {
     const b = botIdentity("chief-of-staff");
     expect(a).toEqual(b);
     expect(a.hueVar).toMatch(/^var\(--agent-[1-7]\)$/);
+  });
+
+  it("renders knocked-out SVG notch and switches to small optical master at or below 20px", () => {
+    const { container, rerender } = render(
+      <BotCharacter silhouette="hex" state="WORKING" size={40} ground="s2" />,
+    );
+    const stdSvg = container.querySelector("svg");
+    expect(stdSvg?.getAttribute("data-master")).toBe("standard");
+    expect(stdSvg?.querySelector(".af-bot-head")?.getAttribute("d")).toContain("M50 5l36");
+    expect(stdSvg?.querySelector("circle.af-bot-notch")?.getAttribute("r")).toBe("20");
+    expect(stdSvg?.querySelector("circle.af-bot-pip")?.getAttribute("r")).toBe("13");
+    expect(stdSvg?.querySelector(".af-bot-eye rect")?.getAttribute("width")).toBe("17");
+
+    rerender(<BotCharacter silhouette="hex" state="WORKING" size={20} ground="s2" />);
+    const smallSvg = container.querySelector("svg");
+    expect(smallSvg?.getAttribute("data-master")).toBe("small");
+    expect(smallSvg?.querySelector(".af-bot-head")?.getAttribute("d")).toBe(
+      "M50 5a43 43 0 1 1 0 86 43 43 0 0 1 0-86z",
+    );
+    expect(smallSvg?.querySelector("circle.af-bot-notch")?.getAttribute("r")).toBe("23");
+    expect(smallSvg?.querySelector("circle.af-bot-pip")?.getAttribute("r")).toBe("16");
+    expect(smallSvg?.querySelector(".af-bot-eye rect")?.getAttribute("width")).toBe("22");
+  });
+});
+
+describe("GenUiFrame and GenUiSurface", () => {
+  it("renders provenance header in ko and en and supports all 6 allowed kinds", () => {
+    expect(GENUI_ALLOWED_KINDS).toHaveLength(6);
+    expect(GENUI_FORBIDDEN_KINDS).toHaveLength(5);
+
+    const onSubmitReview = vi.fn();
+    const onSelectChoice = vi.fn();
+    const onToggle = vi.fn();
+
+    const blocks: GenUiBlock[] = [
+      {
+        kind: "form",
+        id: "f1",
+        title: "가게 정보를 채워 주세요",
+        fields: [{ name: "store", label: "가게 이름", value: "써니 베이커리" }],
+        submitLabel: "승인",
+      },
+      {
+        kind: "choice_list",
+        id: "c1",
+        title: "어느 저장소에 넣을까요?",
+        items: [
+          { id: "repo-a", label: "agentflow", detail: "origin/main", selected: true },
+          { id: "repo-b", label: "agentflow-web", detail: "idle" },
+        ],
+      },
+      {
+        kind: "progress_group",
+        id: "p1",
+        title: "워커 2명 진행",
+        timestamp: "10:14",
+        items: [
+          { id: "w1", label: "소개 페이지", percent: 100, done: true },
+          { id: "w2", label: "상품 사진", percent: 70 },
+        ],
+      },
+      {
+        kind: "table",
+        id: "t1",
+        title: "가격 비교",
+        columns: ["가게", "크루아상"],
+        rows: [["A 베이커리", "4,500"]],
+      },
+      {
+        kind: "preview_card",
+        id: "v1",
+        title: "써니 베이커리",
+        description: "매일 아침 굽는 빵",
+        url: "https://sunnybakery.example",
+        statusText: "공개 중",
+        live: true,
+      },
+      {
+        kind: "toggle_group",
+        id: "g1",
+        title: "내 루틴",
+        items: [{ id: "briefing", label: "아침 브리핑", detail: "평일 08:30", enabled: true }],
+      },
+    ];
+
+    const { container } = render(
+      <div>
+        <GenUiFrame agentName="Research & Watch" locale="en">
+          <p>Custom child</p>
+        </GenUiFrame>
+        {blocks.map((block) => (
+          <GenUiSurface
+            key={block.id}
+            agentName="Research & Watch"
+            block={block}
+            onSubmitReview={onSubmitReview}
+            onSelectChoice={onSelectChoice}
+            onToggle={onToggle}
+          />
+        ))}
+      </div>,
+    );
+
+    expect(screen.getByText(/Rendered by/)).toBeTruthy();
+    expect(screen.getAllByText(/이 영역은/).length).toBe(6);
+    expect(screen.getByText("실시간")).toBeTruthy();
+
+    const submitBtn = screen.getByRole("button", { name: "보내기" });
+    expect(screen.queryByRole("button", { name: "승인" })).toBeNull();
+    fireEvent.click(submitBtn);
+    expect(onSubmitReview).toHaveBeenCalledWith({
+      blockId: "f1",
+      values: { store: "써니 베이커리" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /agentflow-web/ }));
+    expect(onSelectChoice).toHaveBeenCalledWith("repo-b", "c1");
+
+    const toggle = screen.getByRole("switch", { name: "아침 브리핑" });
+    fireEvent.click(toggle);
+    expect(onToggle).toHaveBeenCalledWith("briefing", false, "g1");
+
+    expect(container.querySelector('[data-slot="genui-progress-group"]')).toBeTruthy();
+    expect(container.querySelector('[data-slot="genui-table"]')).toBeTruthy();
+    expect(container.querySelector('[data-slot="genui-preview-card"]')).toBeTruthy();
+  });
+
+  it("falls back to plain-text bot-prose for all 5 forbidden kinds and unknown kinds", () => {
+    const disallowed = [...GENUI_FORBIDDEN_KINDS, "custom_extension"];
+    for (const kind of disallowed) {
+      const { container, unmount } = render(
+        <GenUiSurface
+          agentName="Research & Watch"
+          block={{ kind, fallbackText: `<b>${kind} payload</b>` }}
+        />,
+      );
+      const frame = container.querySelector('[data-slot="genui-frame"]');
+      expect(frame?.getAttribute("data-genui-fallback")).toBe("true");
+      const prose = container.querySelector('[data-slot="bot-prose"]');
+      expect(prose).toBeTruthy();
+      expect(prose?.querySelector("b")).toBeNull();
+      expect(prose?.textContent).toContain(`<b>${kind} payload</b>`);
+      expect(container.querySelectorAll("button")).toHaveLength(0);
+      unmount();
+    }
   });
 });
 

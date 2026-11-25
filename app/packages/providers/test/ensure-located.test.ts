@@ -236,7 +236,7 @@ describe("cold CLI discovery", () => {
     const current = installCli(newBin, "opencode", "current", "opencode v2.2.7");
     const stopped = new Error("stop at the server launch");
     const start = vi.spyOn(OpenCodeServer, "start").mockRejectedValue(stopped);
-    const options = { noGuardPlugin: true };
+    const options = { noGuardPlugin: true, catalog: { pollMs: 10, settlePolls: 2 } };
     await expect(new OpenCodeAdapter(options).openSession(sessionOptions())).rejects.toBe(stopped);
     expect(launched()).toEqual(["old version", "current version"]);
 

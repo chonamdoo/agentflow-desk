@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,16 +8,31 @@ import {
   type BotRealtimeEvent as BotRealtimeEventType,
 } from "@codeden/contracts";
 import { Hono } from "hono";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  computeAfRunArtifactSha256,
+  computeAfRunCompositeSha256,
+} from "../bots/af-delegation/af-delegation";
+import { DESK_SERVER_LOCK_FILENAME } from "../bots/backup/backup-constants-and-schemas";
+import { restoreEncryptedBackup } from "../bots/backup/encrypted-backup";
 import { createApprovalRequestRecord } from "../bots/core/bot-approvals-store";
 import { BotStore } from "../bots/core/bot-store";
 import { ensureMemorySqliteSchema } from "../bots/memory/memory-sqlite-store";
 import { createBotPlatformWiring } from "../bots/p45-wiring/adapters";
+import { pollDueScheduledBotRoutines } from "../bots/p45-wiring/run-driver";
+import { createRunnerBotModelExecutor } from "../bots/runtime/bot-live-run";
 import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../bots/runtime/run-fsm";
 import { BUILTIN_SCENARIO_PACK_IDS, getBuiltinScenarioPack } from "../bots/scenarios/builtin-packs";
-import { OccurrenceOutbox } from "../bots/watches/occurrence-outbox";
+import { SkillCatalogStore } from "../bots/scenarios/skill-catalog-store";
+import { computeSkillTreeSha256 } from "../bots/scenarios/skill-tree-verify";
+import {
+  isRoutineActiveForOutboxDispatch,
+  OccurrenceOutbox,
+} from "../bots/watches/occurrence-outbox";
 import { openDatabase } from "../db/client";
 import { EventStore } from "../events/store";
+import { ShimRegistry } from "../extensions/shim-registry";
+import { reconcileUnshippedExtensions } from "../extensions/unship-guard";
 import { NetworkAccess } from "../network/access";
 import { setRequestMobileSession } from "../network/ingress";
 import { HttpListener } from "../network/listener";
@@ -25,12 +40,14 @@ import { RemoteAccessStore } from "../network/store";
 import { ensureHome } from "../paths";
 import { createBotRealtimeBroadcaster } from "../realtime/bot-events";
 import { RunnerHub } from "../runner/hub";
+import { startServer } from "../server";
 import { createServices } from "../services/container";
-import { runnerPort, singleRunner } from "../services/runner-port";
+import { type RunnerPort, runnerPort, singleRunner } from "../services/runner-port";
 import { MemorySecretStore } from "../services/secrets";
 import { SettingsStore } from "../settings-store";
 import { createApi, resolveBotRouteActor } from "./api";
 import { createBotsRoutes } from "./bots";
+import { createBotsP45Routes } from "./bots-p45";
 
 const tempDirs: string[] = [];
 
@@ -646,7 +663,7 @@ describe("bots HTTP routes & actor boundaries", () => {
       const mobileIssueRes = await h.routes.request(mobileIssueReq, undefined, REMOTE_ENV);
       expect(mobileIssueRes.status).toBe(403);
       expect(((await mobileIssueRes.json()) as { error?: { code?: string } }).error?.code).toBe(
-        "desktop_owner_required",
+        "biometric_verification_required",
       );
 
       const issueSendRes = await h.routes.request(
@@ -1590,6 +1607,1027 @@ describe("bots HTTP routes & actor boundaries", () => {
       expect(secondList.bots[0]?.botId).toBe(secondCommit.botId);
       expect(secondList.bots[0]?.execTier).toBe(2);
       expect(secondList.bots[0]?.state).toBe("active");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("M11+M13+#127: server returns guaranteeGrade, real estopEpoch, 4-way activeStopReason, reviewReceipt, forces L0 on /packs/commit, and aborts subscriptions on routine delete/pause", async () => {
+    const h = createHarness();
+    try {
+      const abortSpy = vi.spyOn(h.botPlatform.subscriptions, "abortRoutine");
+      const statusRes = await h.routes.request("/status", undefined, LOOPBACK_ENV);
+      expect(statusRes.status).toBe(200);
+      const statusJson = (await statusRes.json()) as {
+        guaranteeGrade: { grade: string; labelKo: string };
+      };
+      expect(["A", "B", "C", "D"]).toContain(statusJson.guaranteeGrade.grade);
+
+      const createRes = await h.routes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            slug: "m13-detail-bot",
+            displayName: "M13 Bot",
+            role: "Verification",
+            autonomyLevel: 1,
+            execTier: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(createRes.status).toBe(201);
+      const botId = ((await createRes.json()) as { bot: { botId: string } }).bot.botId;
+
+      h.db
+        .prepare(
+          `INSERT INTO bot_watch_cursors (watch_id, bot_id, routine_id, baseline_recorded, change_seq, watermark_json, consecutive_errors, watch_disabled, updated_at)
+           VALUES (?, ?, ?, 0, 0, '{}', 0, 0, ?)`,
+        )
+        .run("w-m13", botId, `${botId}:rt-m13`, Date.now());
+      h.db
+        .prepare(
+          "INSERT INTO trigger_routine_state (routine_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, NULL, 0, 'enabled')",
+        )
+        .run(`${botId}:rt-m13`);
+
+      const pauseRes = await h.routes.request(
+        `/${botId}/routines/${encodeURIComponent(`${botId}:rt-m13`)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ paused: true }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(pauseRes.status).toBe(200);
+      expect(abortSpy).toHaveBeenCalledWith(`${botId}:rt-m13`, "routine_paused");
+
+      const estopRes = await h.routes.request(
+        "/estop",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ active: true, reason: "test" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(estopRes.status).toBe(200);
+
+      const detailRes = await h.routes.request(`/${botId}`, undefined, LOOPBACK_ENV);
+      expect(detailRes.status).toBe(200);
+      const detailJson = (await detailRes.json()) as {
+        guaranteeGrade: { grade: string };
+        estopActive: boolean;
+        estopEpoch: number;
+        activeStopReason: { kind: string; estopEpoch?: number } | null;
+      };
+      expect(detailJson.estopActive).toBe(true);
+      expect(detailJson.estopEpoch).toBeGreaterThanOrEqual(1);
+      expect(detailJson.activeStopReason?.kind).toBe("estop");
+      expect(detailJson.activeStopReason?.estopEpoch).toBe(detailJson.estopEpoch);
+
+      await h.routes.request(
+        "/estop",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ active: false, reason: "clear" }),
+        },
+        LOOPBACK_ENV,
+      );
+      const delRes = await h.routes.request(`/${botId}`, { method: "DELETE" }, LOOPBACK_ENV);
+      expect(delRes.status).toBe(200);
+      expect(abortSpy).toHaveBeenCalledWith(`${botId}:rt-m13`, "bot_archived");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("B11+M13: verify persists durable SEALED bot_deliverables + bot_verification_receipts BEFORE emitting bot.deliverable_sealed", async () => {
+    const h = createHarness();
+    try {
+      let deliverableAtEmitTime: unknown = null;
+      let receiptAtEmitTime: unknown = null;
+      const sealedEvents: BotRealtimeEventType[] = [];
+      const emitSpy = vi.fn((event: BotRealtimeEventType) => {
+        if (event.type === "bot.deliverable_sealed") {
+          sealedEvents.push(event);
+          deliverableAtEmitTime = h.db
+            .prepare(
+              "SELECT receipt_state, sealed_sha256, sealed_at FROM bot_deliverables WHERE run_id = ?",
+            )
+            .get("run-b11-1");
+          receiptAtEmitTime = h.db
+            .prepare(
+              "SELECT git_sha, verified_scope_json FROM bot_verification_receipts WHERE run_id = ?",
+            )
+            .get("run-b11-1");
+        }
+      });
+      const spyBroadcaster = createBotRealtimeBroadcaster({
+        hub: { broadcastBotEvent: emitSpy },
+        store: h.eventStore,
+      });
+      const b11Routes = createBotsRoutes({
+        db: h.db,
+        botPlatform: h.botPlatform,
+        broadcaster: spyBroadcaster,
+        resolveActor: resolveBotRouteActor,
+      });
+
+      const botStore = new BotStore(h.db, { skipSchemaInit: true });
+      const created = botStore.createBot({
+        botId: "bot-verify-b11",
+        slug: "verify-b11",
+        displayName: "Verify B11 Bot",
+        kind: "specialist",
+        role: "Coding coordinator",
+        soulSha256: "a".repeat(64),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+      const runtime = new BotRunRuntime(h.db, {
+        vault: h.botPlatform.ports.vault,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "test" }) },
+      });
+      runtime.createRun({
+        runId: "run-b11-1",
+        botId: created.bot.botId,
+        domain: "custom",
+        chainId: "chain-b11-1",
+        rootPrincipal: "owner",
+        taint: false,
+        authorityCeiling: 1,
+        policyEpoch: 1,
+      });
+      const headSha = "abcdef1234567890abcdef1234567890abcdef12";
+      const digest = "b".repeat(64);
+      const compositeSha = computeAfRunCompositeSha256({
+        afRunId: "af-b11-1",
+        headCommitSha: headSha,
+        runDoneEventSha256: digest,
+        scopeExecOutputSha256: digest,
+      });
+      const artifactSha = computeAfRunArtifactSha256({
+        stepId: "step-b11-1",
+        afRunId: "af-b11-1",
+        repoId: "repo-b11",
+        headCommitSha: headSha,
+        runDoneEventSha256: digest,
+        tamperVerdictSha256: digest,
+        scopeExecOutputSha256: digest,
+        compositeArtifactSha256: compositeSha,
+      });
+      const delegationRow = {
+        delegationId: "del-b11-1",
+        requestId: "req-b11-1",
+        botId: created.bot.botId,
+        runId: "run-b11-1",
+        stepId: "step-b11-1",
+        repoId: "repo-b11",
+        taskSha256: digest,
+        repeatFailedTaskKey: "key-b11",
+        taint: 0 as const,
+        afRunId: "af-b11-1",
+        status: "DONE_VERIFIED" as const,
+        observedAt: 1_700_000_500_000,
+        runDoneEventSha256: digest,
+        tamperVerdictSha256: digest,
+        receipt: {
+          type: "af_run" as const,
+          delegationId: "del-b11-1",
+          stepId: "step-b11-1",
+          afRunId: "af-b11-1",
+          repoId: "repo-b11",
+          headCommitSha: headSha,
+          runDoneEventSha256: digest,
+          tamperVerdictSha256: digest,
+          scopeExecOutputSha256: digest,
+          compositeArtifactSha256: compositeSha,
+          artifactSha256: artifactSha,
+          evidence: { diffSummary: "clean diff", scopeExecOutputSha256: digest },
+        },
+      };
+      if (!h.botPlatform.delegationManager) {
+        throw new Error("Expected delegationManager on botPlatform");
+      }
+      const verifySpy = vi
+        .spyOn(h.botPlatform.delegationManager, "verifyCompletion")
+        .mockResolvedValue({
+          status: "DONE_VERIFIED",
+          delegation: delegationRow,
+          receipt: delegationRow.receipt,
+        });
+
+      const res = await b11Routes.request(
+        "/delegations/del-b11-1/verify",
+        { method: "POST" },
+        LOOPBACK_ENV,
+      );
+      expect(res.status).toBe(200);
+      expect(verifySpy).toHaveBeenCalledWith("del-b11-1");
+      expect(sealedEvents).toHaveLength(1);
+      expect(deliverableAtEmitTime).toMatchObject({
+        receipt_state: "SEALED",
+        sealed_at: 1_700_000_500_000,
+      });
+      expect((deliverableAtEmitTime as { sealed_sha256: string }).sealed_sha256).toMatch(
+        /^[0-9a-f]{64}$/,
+      );
+      expect(receiptAtEmitTime).toMatchObject({ git_sha: headSha });
+      const runRow = h.db.prepare("SELECT state FROM bot_runs WHERE run_id = ?").get("run-b11-1") as
+        | { state: string }
+        | undefined;
+      expect(runRow?.state).toBe("DONE");
+
+      const repeatRes = await b11Routes.request(
+        "/delegations/del-b11-1/verify",
+        { method: "POST" },
+        LOOPBACK_ENV,
+      );
+      expect(repeatRes.status).toBe(200);
+      expect(sealedEvents).toHaveLength(1);
+      const delivCount = h.db
+        .prepare("SELECT COUNT(*) AS cnt FROM bot_deliverables WHERE run_id = ?")
+        .get("run-b11-1") as { cnt: number };
+      expect(delivCount.cnt).toBe(1);
+
+      verifySpy.mockResolvedValueOnce({
+        status: "DONE_VERIFIED",
+        delegation: {
+          ...delegationRow,
+          delegationId: "del-b11-missing",
+          runId: "run-b11-missing",
+          stepId: "step-b11-missing",
+        },
+        receipt: {
+          ...delegationRow.receipt,
+          delegationId: "del-b11-missing",
+          stepId: "step-b11-missing",
+        },
+      });
+      const missingRes = await b11Routes.request(
+        "/delegations/del-b11-missing/verify",
+        { method: "POST" },
+        LOOPBACK_ENV,
+      );
+      expect(missingRes.status).toBe(200);
+      expect(sealedEvents).toHaveLength(1);
+
+      const detailRes = await b11Routes.request(`/${created.bot.botId}`, undefined, LOOPBACK_ENV);
+      expect(detailRes.status).toBe(200);
+      const detailJson = (await detailRes.json()) as {
+        reviewReceipt: { verifiedScope: Array<{ gitSha: string }> } | null;
+      };
+      expect(
+        detailJson.reviewReceipt?.verifiedScope.some((s) => s.gitSha === headSha.slice(0, 12)),
+      ).toBe(true);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("B14: POST /backups/restore passes authoritative liveHomeDir and refuses client liveEstopActive=false override when estop=1", async () => {
+    const homeDir = makeTempDir("afdesk-b14-home-");
+    ensureHome(homeDir);
+    const restoreDir = makeTempDir("afdesk-b14-restore-");
+    const opened = openDatabase(join(homeDir, "desk.db"));
+    try {
+      const app = new Hono().route(
+        "/api/bots",
+        createBotsP45Routes({
+          db: opened.client,
+          homeDir,
+          resolveActor: resolveBotRouteActor,
+        }),
+      );
+      const passphrase = "test-passphrase-strong-1234";
+      const createRes = await app.request(
+        "/api/bots/backups",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            passphrase,
+            fileName: "b14.afbk",
+            includeVault: false,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(createRes.status).toBe(201);
+
+      opened.client
+        .prepare("INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?, ?, ?)")
+        .run("estop", "1", Date.now());
+      opened.client
+        .prepare("INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?, ?, ?)")
+        .run("estop_epoch", "7", Date.now());
+
+      const res = await app.request(
+        "/api/bots/backups/restore",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            fileName: "b14.afbk",
+            targetDir: restoreDir,
+            passphrase,
+            liveEstopActive: false,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        restoredFileCount: number;
+        sqliteSanitization?: { sanitized: boolean; estopForced?: boolean } | null;
+      };
+      expect(body.restoredFileCount).toBeGreaterThanOrEqual(1);
+      const restoredDb = openDatabase(join(restoreDir, "desk.db"));
+      try {
+        const estopRow = restoredDb.client
+          .prepare("SELECT value FROM desk_flags WHERE key = 'estop'")
+          .get() as { value?: string } | undefined;
+        expect(estopRow?.value).toBe("1");
+      } finally {
+        restoredDb.close();
+      }
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("B14+M17: startServer live HTTP restore succeeds with held lock proof, merges live policy epochs into restored runtime state, and external calls without proof fail closed", async () => {
+    const homeDir = makeTempDir("afdesk-live-b14-home-");
+    const restoreDir = makeTempDir("afdesk-live-b14-restore-");
+    const externalRestoreDir = makeTempDir("afdesk-live-b14-ext-");
+    const token = "e".repeat(64);
+    const passphrase = "live-server-backup-passphrase-1234";
+    const server = await startServer({
+      port: 0,
+      dataDir: homeDir,
+      token,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+    });
+    try {
+      const botStore = new BotStore(server.database.client, { skipSchemaInit: true });
+      botStore.createBot({
+        botId: "bot-live-b14",
+        slug: "bot-live-b14",
+        displayName: "Live B14 Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-live-b14"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+      server.database.client
+        .prepare("UPDATE bots SET policy_epoch = 4 WHERE bot_id = ?")
+        .run("bot-live-b14");
+      writeFileSync(
+        join(homeDir, "bot-runtime-state.json"),
+        JSON.stringify({
+          bots: [{ botId: "bot-live-b14", policyEpoch: 4 }],
+          approvals: [],
+          tickets: [],
+          vaultUses: [],
+          routines: [],
+        }),
+      );
+
+      const createRes = await fetch(`${server.url}/api/bots/backups`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          passphrase,
+          fileName: "live-b14.afbk",
+          includeVault: false,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+
+      server.database.client
+        .prepare("UPDATE bots SET policy_epoch = 9 WHERE bot_id = ?")
+        .run("bot-live-b14");
+      server.database.client
+        .prepare("INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?, ?, ?)")
+        .run("estop", "1", Date.now());
+      server.database.client
+        .prepare("INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?, ?, ?)")
+        .run("estop_epoch", "6", Date.now());
+
+      const restoreRes = await fetch(`${server.url}/api/bots/backups/restore`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          fileName: "live-b14.afbk",
+          targetDir: restoreDir,
+          passphrase,
+        }),
+      });
+      expect(restoreRes.status).toBe(200);
+      expect(existsSync(join(homeDir, "server.json"))).toBe(true);
+      expect(existsSync(join(homeDir, DESK_SERVER_LOCK_FILENAME))).toBe(true);
+
+      const restoredDbPath = join(
+        restoreDir,
+        existsSync(join(restoreDir, "agentflow.db")) ? "agentflow.db" : "codeden.db",
+      );
+      const restoredDb = openDatabase(restoredDbPath);
+      try {
+        const botRow = restoredDb.client
+          .prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?")
+          .get("bot-live-b14") as { policy_epoch: number } | undefined;
+        expect(botRow?.policy_epoch).toBe(10);
+        const estopRow = restoredDb.client
+          .prepare("SELECT value FROM desk_flags WHERE key = 'estop'")
+          .get() as { value?: string } | undefined;
+        expect(estopRow?.value).toBe("1");
+      } finally {
+        restoredDb.close();
+      }
+
+      const restoredRuntimeState = JSON.parse(
+        readFileSync(join(restoreDir, "bot-runtime-state.json"), "utf8"),
+      ) as { bots?: Array<{ botId: string; policyEpoch: number }> };
+      expect(restoredRuntimeState.bots?.find((b) => b.botId === "bot-live-b14")?.policyEpoch).toBe(
+        10,
+      );
+
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: join(homeDir, "backups", "live-b14.afbk"),
+          targetDir: externalRestoreDir,
+          passphrase,
+          liveHomeDir: homeDir,
+        }),
+      ).rejects.toThrow(/exclusive server lock/i);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("MAJ-3+MAJ-6+MIN-1: enforces /skill:<name> pinning, fails closed on /dry-run without runner, syncs routine pause to TriggerPipeline, and scopes preview connectorSlots to targetBotId", async () => {
+    const h = createHarness();
+    try {
+      const botStore = new BotStore(h.db, { skipSchemaInit: true });
+      const created = botStore.createBot({
+        botId: "bot-slash-1",
+        slug: "slash-bot-1",
+        displayName: "Slash Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-slash"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+      botStore.createBot({
+        botId: "bot-other-2",
+        slug: "other-bot-2",
+        displayName: "Other Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-other"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+
+      const skillMd = `---\nname: ops-triage\ndescription: Triage production alerts\n---\nCheck logs first and summarize root cause.\n`;
+      const skillDir = join(h.homeDir, "bots", created.bot.botId, "skills", "ops-triage");
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(join(skillDir, "SKILL.md"), skillMd, "utf8");
+      const skillSha = sha256Hex(skillMd);
+      const manifest = [
+        {
+          relPath: "SKILL.md",
+          role: "skill_md" as const,
+          sha256: skillSha,
+          bytes: Buffer.byteLength(skillMd, "utf8"),
+          inert: false,
+        },
+      ];
+      const treeSha = computeSkillTreeSha256(manifest);
+      new SkillCatalogStore(h.db, { skipSchemaInit: true }).pinSkillMetadata({
+        botId: created.bot.botId,
+        skillId: "ops-triage",
+        gitCommit: "a".repeat(40),
+        treeSha256: treeSha,
+        name: "ops-triage",
+        description: "Triage production alerts",
+        triggers: ["alert"],
+        allowedTools: [],
+        manifest,
+        instructionsBytes: Buffer.byteLength(skillMd, "utf8"),
+        origin: "owner",
+        pinnedAt: Date.now(),
+      });
+
+      const capturedRunnerCommands: Array<Record<string, unknown>> = [];
+      const connectedRunner: RunnerPort = {
+        isConnected: () => true,
+        runnerId: () => "rn-slash-test",
+        providers: () => [
+          {
+            id: "claude",
+            displayName: "Claude",
+            models: [],
+            capabilities: {
+              resume: true,
+              steer: true,
+              interrupt: true,
+              approvals: true,
+              userQuestions: true,
+              subagents: false,
+              rollback: false,
+              fork: false,
+              images: false,
+              planMode: false,
+              reasoningEffort: true,
+              mcp: true,
+              skills: true,
+              systemPrompt: true,
+              oneShot: true,
+            },
+          },
+        ],
+        mcpProxyUrl: () => null,
+        waitForConnection: async () => true,
+        request: async (cmd) => {
+          capturedRunnerCommands.push(cmd as unknown as Record<string, unknown>);
+          return { text: "Ops triage report: latency caused by DB pool saturation." } as never;
+        },
+      };
+      const skillRoutes = createBotsRoutes({
+        db: h.db,
+        homeDir: h.homeDir,
+        runner: connectedRunner,
+        botPlatform: h.botPlatform,
+        broadcaster: createBotRealtimeBroadcaster({
+          hub: { broadcastBotEvent: () => undefined },
+          store: h.eventStore,
+        }),
+        resolveActor: resolveBotRouteActor,
+      });
+
+      const unknownSkillRes = await skillRoutes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ prompt: "/skill:missing-skill inspect" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(unknownSkillRes.status).toBe(404);
+
+      const invalidCmdRes = await skillRoutes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ prompt: "/pause" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(invalidCmdRes.status).toBe(400);
+
+      const noRunnerDryRun = await h.routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ prompt: "/dry-run inspect alerts" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(noRunnerDryRun.status).toBe(503);
+
+      const dryRunRes = await skillRoutes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ prompt: "/dry-run inspect alerts" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dryRunRes.status).toBe(201);
+      expect(capturedRunnerCommands[0]?.allowedMcpTools).toEqual([]);
+      expect(String(capturedRunnerCommands[0]?.prompt ?? "")).toContain("[READ-ONLY DRY-RUN]");
+
+      const pinnedSkillRes = await skillRoutes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ prompt: "/skill:ops-triage investigate latency spike" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(pinnedSkillRes.status).toBe(201);
+      const pinnedJson = (await pinnedSkillRes.json()) as { run: { runId: string } };
+      const activation = new SkillCatalogStore(h.db, { skipSchemaInit: true }).getActivation(
+        pinnedJson.run.runId,
+        created.bot.botId,
+        "ops-triage",
+      );
+      expect(activation?.treeSha256).toBe(treeSha);
+      expect(String(capturedRunnerCommands[1]?.system ?? "")).toContain(
+        "Check logs first and summarize root cause.",
+      );
+
+      h.db
+        .prepare(
+          `INSERT INTO bot_watch_cursors (watch_id, bot_id, routine_id, baseline_recorded, change_seq, watermark_json, consecutive_errors, watch_disabled, updated_at)
+           VALUES (?, ?, ?, 0, 0, ?, 0, 0, ?)`,
+        )
+        .run(
+          "w-cron-sync",
+          created.bot.botId,
+          "rt-cron-sync",
+          JSON.stringify({ routineMeta: { cron: "*/5 * * * *" } }),
+          Date.now(),
+        );
+
+      const noRunnerRoutineDryRun = await h.routes.request(
+        `/${created.bot.botId}/routines/rt-cron-sync/run`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ promptText: "test dry run" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(noRunnerRoutineDryRun.status).toBe(503);
+
+      const pauseToggleRes = await skillRoutes.request(
+        `/${created.bot.botId}/routines/rt-cron-sync`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ paused: true }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(pauseToggleRes.status).toBe(200);
+      const rtStateRow = h.db
+        .prepare("SELECT bot_id, state FROM trigger_routine_state WHERE routine_id = ?")
+        .get("rt-cron-sync") as { bot_id: string | null; state: string } | undefined;
+      expect(rtStateRow?.state).toBe("paused");
+      expect(rtStateRow?.bot_id).toBe(created.bot.botId);
+
+      h.db
+        .prepare(
+          "INSERT INTO bot_connections (bot_id, connector_id, tool_manifest_sha256, verified_read_only, vault_ref) VALUES (?, ?, ?, 1, ?)",
+        )
+        .run("bot-other-2", "email", "c".repeat(64), "vault:other:email");
+      h.db
+        .prepare("INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, ?, ?)")
+        .run("bot-other-2", "email.read", "{}");
+
+      const previewFiles = [
+        {
+          relPath: "pack.recipe.json",
+          contentUtf8: JSON.stringify({
+            schema: "agentflow.bot-recipe/2",
+            name: "Scope Test",
+            role: "ops",
+            category: "custom",
+            soulTemplate: "Handle ops.",
+            connectorRequirements: [{ connectorId: "email", access: "read" }],
+          }),
+        },
+      ];
+      const unscopedPreviewRes = await skillRoutes.request(
+        "/packs/preview",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            format: "native_recipe_v2",
+            files: previewFiles,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(unscopedPreviewRes.status).toBe(200);
+      const unscopedPreviewJson = (await unscopedPreviewRes.json()) as {
+        pack?: { connectorSlots?: Array<{ slot: string }> } | null;
+        findings?: Array<{ code: string; locator: string }>;
+      };
+      expect(unscopedPreviewJson.pack?.connectorSlots?.map((s) => s.slot)).toEqual(["email"]);
+      expect(unscopedPreviewJson.findings?.some((f) => f.code === "slot_renamed")).toBe(false);
+
+      const previewRes = await skillRoutes.request(
+        "/packs/preview",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            format: "native_recipe_v2",
+            botId: created.bot.botId,
+            files: previewFiles,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(previewRes.status).toBe(200);
+      const previewJson = (await previewRes.json()) as {
+        pack?: { connectorSlots?: Array<{ slot: string }> } | null;
+        findings?: Array<{ code: string; locator: string }>;
+      };
+      expect(previewJson.pack?.connectorSlots?.map((s) => s.slot)).toEqual(["email"]);
+      expect(previewJson.findings?.some((f) => f.code === "slot_renamed")).toBe(false);
+
+      const otherPreviewRes = await skillRoutes.request(
+        "/packs/preview",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            format: "native_recipe_v2",
+            botId: "bot-other-2",
+            files: previewFiles,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(otherPreviewRes.status).toBe(200);
+      const otherPreviewJson = (await otherPreviewRes.json()) as {
+        pack?: { connectorSlots?: Array<{ slot: string }> } | null;
+        findings?: Array<{ code: string; locator: string }>;
+      };
+      expect(otherPreviewJson.pack?.connectorSlots?.map((s) => s.slot)).toEqual(["email-2"]);
+      expect(otherPreviewJson.findings?.some((f) => f.code === "slot_renamed")).toBe(true);
+
+      const dueNowMs = Date.now();
+      h.db
+        .prepare(
+          `INSERT INTO bot_watch_cursors (watch_id, bot_id, routine_id, baseline_recorded, change_seq, watermark_json, consecutive_errors, watch_disabled, updated_at)
+           VALUES (?, ?, ?, 0, 0, ?, 0, 0, ?)`,
+        )
+        .run(
+          "w-cron-due",
+          created.bot.botId,
+          "rt-cron-due",
+          JSON.stringify({
+            routineMeta: {
+              cron: "*/5 * * * *",
+              timezone: "UTC",
+              nextRunAtMs: dueNowMs - 1_000,
+              promptMd: "Run scheduled health summary",
+            },
+          }),
+          dueNowMs,
+        );
+      h.db
+        .prepare(
+          "INSERT INTO trigger_routine_state (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, ?, NULL, 0, 'enabled')",
+        )
+        .run("rt-cron-due", created.bot.botId);
+
+      const pausedDispatched = await pollDueScheduledBotRoutines({
+        db: h.db,
+        subscriptions: h.botPlatform.subscriptions,
+        triggerPipeline: h.botPlatform.triggerPipeline,
+        nowMs: dueNowMs,
+      });
+      expect(pausedDispatched).toBe(1);
+      const scheduledOcc = h.db
+        .prepare("SELECT bot_id, routine_id FROM bot_occurrences WHERE routine_id = ?")
+        .get("rt-cron-due") as { bot_id: string; routine_id: string } | undefined;
+      expect(scheduledOcc).toEqual({
+        bot_id: created.bot.botId,
+        routine_id: "rt-cron-due",
+      });
+
+      h.db
+        .prepare(
+          "INSERT INTO trigger_routine_state (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, NULL, NULL, 0, 'enabled')",
+        )
+        .run("rt-unowned-null");
+      expect(isRoutineActiveForOutboxDispatch(h.db, "bot-other-2", "rt-unowned-null")).toBe(false);
+
+      const runRuntime = new BotRunRuntime(h.db, {
+        vault: h.botPlatform.ports.vault,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "test" }) },
+      });
+      runRuntime.createRun({
+        runId: "run-resumed-after-unship",
+        botId: created.bot.botId,
+        domain: "custom",
+        chainId: "chain-resumed-unship",
+        rootPrincipal: "owner",
+        taint: false,
+        authorityCeiling: 1,
+        policyEpoch: 1,
+      });
+      runRuntime.transitionRun("run-resumed-after-unship", "RUNNING", {
+        reasonCode: "owner_resumed",
+      });
+      h.db
+        .prepare(
+          `INSERT INTO bot_mcp_tasks (
+             server_id, task_id, protocol_version, run_id, bot_id, step_id, tool_name, status,
+             route_mode, shim_id, effective_poll_interval_ms, next_poll_at, error_json,
+             created_at, updated_at, terminal_at
+           ) VALUES (?, ?, '2026-07-28', ?, ?, ?, ?, 'failed', 'shim', 'mcp_tasks_polyfill', 1000, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "srv-hist",
+          "task-hist-1",
+          "run-resumed-after-unship",
+          created.bot.botId,
+          "step-hist-1",
+          "tasks_run",
+          dueNowMs,
+          JSON.stringify({ code: "capability_unavailable" }),
+          dueNowMs - 10_000,
+          dueNowMs - 5_000,
+          dueNowMs - 5_000,
+        );
+      h.db
+        .prepare(
+          `INSERT INTO bot_skill_staging (
+             staging_id, bot_id, server_id, skill_uri, manifest_sha256, tree_sha256,
+             files_json, status, route_mode, shim_id, run_id, approval_id, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'rejected', 'shim', 'mcp_skills_polyfill', ?, NULL, ?, ?)`,
+        )
+        .run(
+          "stg-hist-rejected",
+          created.bot.botId,
+          "srv-hist",
+          "skill://hist",
+          "a".repeat(64),
+          "b".repeat(64),
+          "{}",
+          "run-resumed-after-unship",
+          dueNowMs - 10_000,
+          dueNowMs - 5_000,
+        );
+      const secondBootReconcile = reconcileUnshippedExtensions({
+        db: h.db,
+        registry: new ShimRegistry(),
+        loadedExtensions: new Map(),
+        now: () => dueNowMs,
+      });
+      expect(secondBootReconcile.closedTaskIds).toEqual([]);
+      expect(secondBootReconcile.rejectedStagingIds).toEqual([]);
+      expect(secondBootReconcile.transitionedRunIds).toEqual([]);
+      expect(runRuntime.getRun("run-resumed-after-unship")?.state).toBe("RUNNING");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("routes sealed deliverables without a git SHA to unverifiedScope (no_git_sha) and mints/revokes scoped MCP tokens for oneShot", async () => {
+    const h = createHarness();
+    try {
+      const store = new BotStore(h.db);
+      const created = store.createBot({
+        botId: "bot-no-git-sha",
+        slug: "no-git-sha-bot",
+        displayName: "No Git SHA Bot",
+        kind: "specialist",
+        role: "research",
+        soulSha256: "b".repeat(64),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+      const nowMs = Date.now();
+      const artifactSha256 = "c".repeat(64);
+      const sealedSha256 = "d".repeat(64);
+      h.db
+        .prepare(
+          `INSERT INTO bot_runs (
+             run_id, bot_id, domain, chain_id, root_principal, taint,
+             authority_ceiling, policy_epoch, state, token_budget, tokens_used,
+             created_at, updated_at
+           ) VALUES (?, ?, 'research', 'chain-nogit', 'owner', 0, 1, 1, 'RUNNING', 1000, 10, ?, ?)`,
+        )
+        .run("run-nogit-1", created.bot.botId, nowMs, nowMs);
+      h.db
+        .prepare(
+          `INSERT INTO bot_deliverables (
+             deliverable_id, run_id, bot_id, step_id, issuer, type,
+             artifact_sha256, bytes, vault_ref, receipt_state, required,
+             signoff_required, sealed_sha256, sealed_at
+           ) VALUES (?, ?, ?, NULL, 'desk', 'research_report', ?, 64, ?, 'SEALED', 1, 0, ?, ?)`,
+        )
+        .run(
+          "deliv-nogit-1",
+          "run-nogit-1",
+          created.bot.botId,
+          artifactSha256,
+          `vault:${artifactSha256}`,
+          sealedSha256,
+          nowMs,
+        );
+
+      const detailRes = await h.routes.request(`/${created.bot.botId}`, undefined, LOOPBACK_ENV);
+      expect(detailRes.status).toBe(200);
+      const detailJson = (await detailRes.json()) as {
+        reviewReceipt: {
+          verifiedScope: Array<{ check: string; gitSha: string; artifactSha256?: string }>;
+          unverifiedScope: Array<{ check: string; reason: string; artifactSha256?: string }>;
+        } | null;
+      };
+      expect(detailJson.reviewReceipt).not.toBeNull();
+      expect(
+        detailJson.reviewReceipt?.verifiedScope.some(
+          (entry) =>
+            entry.check === "deliverable:deliv-nogit-1" ||
+            entry.gitSha === artifactSha256.slice(0, 12),
+        ),
+      ).toBe(false);
+      expect(detailJson.reviewReceipt?.unverifiedScope).toContainEqual({
+        check: "deliverable:deliv-nogit-1",
+        reason: "no_git_sha",
+        artifactSha256,
+      });
+
+      const mintedClaims: Array<{ role: string; sessionId: string; projectId: string | null }> = [];
+      const revokedTokens: string[] = [];
+      const capturedCommands: Array<Record<string, unknown>> = [];
+      const fakeRunner = {
+        providers: () => [
+          {
+            id: "claude",
+            displayName: "Claude",
+            capabilities: {
+              resume: true,
+              steer: false,
+              interrupt: true,
+              approvals: true,
+              userQuestions: false,
+              subagents: false,
+              rollback: false,
+              fork: false,
+              images: false,
+              planMode: false,
+              reasoningEffort: false,
+              mcp: true,
+              skills: false,
+              oneShot: true,
+            },
+            models: [{ id: "claude-sonnet", label: "Sonnet", efforts: [], isDefault: true }],
+          },
+        ],
+        request: async (command: Record<string, unknown>) => {
+          capturedCommands.push(command);
+          return { text: "ok-with-mcp", model: "claude-sonnet" };
+        },
+        isConnected: () => true,
+        runnerId: () => "home",
+        mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
+      };
+      const executor = createRunnerBotModelExecutor(fakeRunner as never, {
+        mcpTokens: {
+          mint: (claims) => {
+            mintedClaims.push(claims);
+            return "cdm_minted_bot_oneshot_token_1234";
+          },
+          revoke: (token) => {
+            revokedTokens.push(token);
+          },
+        },
+      });
+      expect(executor).toBeDefined();
+      const out = await executor?.execute({
+        bot: created.bot,
+        binding: null,
+        prompt: "Read docs",
+        allowedMcpTools: ["docs.read"],
+      });
+      expect(out).toBe("ok-with-mcp");
+      expect(mintedClaims).toHaveLength(1);
+      expect(mintedClaims[0]?.role).toBe("agent");
+      expect(mintedClaims[0]?.sessionId).toMatch(/^bot:bot-no-git-sha:/);
+      expect(capturedCommands[0]?.mcpToken).toBe("cdm_minted_bot_oneshot_token_1234");
+      expect(revokedTokens).toEqual(["cdm_minted_bot_oneshot_token_1234"]);
+
+      await executor?.execute({
+        bot: created.bot,
+        binding: null,
+        prompt: "Dry run no tools",
+        allowedMcpTools: [],
+      });
+      expect(mintedClaims).toHaveLength(1);
+      expect(capturedCommands[1]?.mcpToken).toBeUndefined();
     } finally {
       h.close();
     }

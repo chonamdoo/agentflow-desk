@@ -89,6 +89,19 @@ export function createServerHttpHost(opts: {
           const session = network.store.verifySession(token);
           return session && session.scope === undefined ? session : undefined;
         },
+        verifyBearerSession: (token, host) => {
+          if (!token) return undefined;
+          const session = network.store.verifySession(token);
+          if (!session?.scope || !session.boundHost) return undefined;
+          if (session.boundHost.trim().toLowerCase() !== host.trim().toLowerCase()) {
+            return undefined;
+          }
+          return {
+            id: session.id,
+            scope: session.scope,
+            boundHost: session.boundHost,
+          };
+        },
       },
       tailscale: {
         enabled: () => tailscale.enabled,

@@ -38,7 +38,7 @@ export function AfTextDecision({
         type="submit"
         size="sm"
         disabled={!canSubmit}
-        className="self-start bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+        className="self-start bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
       >
         답변 전달
       </Button>

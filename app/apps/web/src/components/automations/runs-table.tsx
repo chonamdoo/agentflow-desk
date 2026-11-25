@@ -1,7 +1,7 @@
 import type { AutomationRun, AutomationRunStatus } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { ArrowUpRight, History, X } from "lucide-react";
-import { useState } from "react";
+import { type CSSProperties, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
@@ -19,18 +19,133 @@ const FILTERS: { id: AutomationRunStatus | "all"; label: string }[] = [
   { id: "failed", label: "Failed" },
 ];
 
-function RunRow({
+const SKIP_REASON_ENTRIES = Object.entries(SKIP_REASON) as [
+  NonNullable<AutomationRun["skipReason"]>,
+  string,
+][];
+
+const REFUSAL_TONE_STYLE = { "--tone": "var(--refusal)" } as CSSProperties;
+
+function RunDetailLine({ run, name }: { run: AutomationRun; name: string }) {
+  if (run.skipReason) {
+    return (
+      <span
+        className="mt-0.5 block truncate t-3xs text-[var(--refusal)]"
+        data-tone="refusal"
+        data-skip-reason={run.skipReason}
+      >
+        {SKIP_REASON[run.skipReason]}
+      </span>
+    );
+  }
+  if (run.error) {
+    return (
+      <span className="mt-0.5 block truncate t-3xs text-[var(--failed)]">{run.error.message}</span>
+    );
+  }
+  const text = run.progress?.text ?? (run.purpose === name ? run.workKey : run.purpose);
+  if (!text) return null;
+  return <span className="mt-0.5 block truncate t-3xs ink4">{text}</span>;
+}
+
+function RunActionCell({ run, onCancel }: { run: AutomationRun; onCancel: () => void }) {
+  if (run.status === "queued") {
+    return (
+      <Button
+        size="xs"
+        variant="ghost"
+        className="t-3xs text-[var(--ember)] hover:text-[var(--ember)]"
+        onClick={onCancel}
+      >
+        <X /> Cancel
+      </Button>
+    );
+  }
+  if (run.sessionId) {
+    return (
+      <Link
+        to="/sessions/$sessionId"
+        params={{ sessionId: run.sessionId }}
+        className="inline-flex items-center gap-0.5 t-3xs font-medium text-[var(--ember)] hover:underline"
+        data-testid="run-session-link"
+      >
+        Session <ArrowUpRight className="size-3" />
+      </Link>
+    );
+  }
+  return null;
+}
+
+function RunTableRow({
   run,
   name,
   projectId,
   onCancel,
-  showAutomation,
 }: {
   run: AutomationRun;
   name: string;
   projectId: string;
   onCancel: () => void;
-  showAutomation: boolean;
+}) {
+  const status = RUN_STATUS[run.status];
+  const took =
+    run.finishedAt && run.status !== "skipped"
+      ? duration(Date.parse(run.finishedAt) - Date.parse(run.startedAt))
+      : null;
+  return (
+    <tr
+      data-testid="run-row"
+      data-status={run.status}
+      data-tone={status.tone}
+      data-skip-reason={run.skipReason ?? undefined}
+    >
+      <td className="whitespace-nowrap">
+        <span className="inline-flex items-center gap-2 t-2xs font-medium">
+          <StatusDot tone={status.tone} />
+          <span
+            data-tone={status.tone}
+            className={cn(
+              run.status === "skipped"
+                ? "text-[var(--refusal)]"
+                : run.status === "failed"
+                  ? "text-[var(--failed)]"
+                  : "text-fg",
+            )}
+          >
+            {status.label}
+          </span>
+        </span>
+      </td>
+      <td className="min-w-[180px] whitespace-normal">
+        <Link
+          to="/projects/$projectId/automations/$automationId"
+          params={{ projectId, automationId: run.automationId }}
+          className="block truncate t-ui font-semibold text-fg hover:underline"
+        >
+          {name}
+        </Link>
+        <RunDetailLine run={run} name={name} />
+      </td>
+      <td className="whitespace-nowrap">{TRIGGERED_BY[run.triggeredBy]}</td>
+      <td className="whitespace-nowrap tabular-nums" title={run.startedAt}>
+        {ago(run.startedAt)}
+      </td>
+      <td className="num">{took ?? "—"}</td>
+      <td className="text-right whitespace-nowrap">
+        <RunActionCell run={run} onCancel={onCancel} />
+      </td>
+    </tr>
+  );
+}
+
+function CompactRunRow({
+  run,
+  name,
+  onCancel,
+}: {
+  run: AutomationRun;
+  name: string;
+  onCancel: () => void;
 }) {
   const status = RUN_STATUS[run.status];
   const took =
@@ -39,96 +154,41 @@ function RunRow({
       : null;
   return (
     <div
-      className={cn(
-        "grid items-center gap-3 border-b border-border px-4 py-3 text-[12.5px] last:border-0",
-        showAutomation
-          ? "grid-cols-[112px_minmax(0,1fr)_96px_92px_86px_76px]"
-          : "grid-cols-[84px_minmax(0,1fr)_auto] [&>[data-wide]]:hidden",
-      )}
+      className="grid grid-cols-[84px_minmax(0,1fr)_auto] items-center gap-3 px-3.5 py-2.5 shadow-[inset_0_-1px_0_var(--line)] last:shadow-none"
       data-testid="run-row"
       data-status={run.status}
+      data-tone={status.tone}
+      data-skip-reason={run.skipReason ?? undefined}
     >
-      <span className="flex items-center gap-2 text-2xs font-medium text-foreground/85">
-        {run.status === "skipped" ? (
-          <span
-            aria-hidden="true"
-            className="inline-block size-2 shrink-0 rounded-full bg-[var(--refusal,oklch(0.50_0.05_250))] dark:bg-[var(--refusal,oklch(0.705_0.05_250))]"
-          />
-        ) : (
-          <StatusDot tone={status.tone} />
-        )}
+      <span className="flex items-center gap-2 t-2xs font-medium">
+        <StatusDot tone={status.tone} />
         <span
+          data-tone={status.tone}
           className={cn(
-            run.status === "skipped" &&
-              "text-[var(--refusal,oklch(0.50_0.05_250))] dark:text-[var(--refusal,oklch(0.705_0.05_250))]",
+            run.status === "skipped"
+              ? "text-[var(--refusal)]"
+              : run.status === "failed"
+                ? "text-[var(--failed)]"
+                : "text-fg",
           )}
         >
           {status.label}
         </span>
       </span>
       <span className="min-w-0">
-        {showAutomation && (
-          <Link
-            to="/projects/$projectId/automations/$automationId"
-            params={{ projectId, automationId: run.automationId }}
-            className="block truncate font-semibold text-foreground hover:underline"
-          >
-            {name}
-          </Link>
-        )}
-        <span className="mt-0.5 block truncate text-3xs text-muted-foreground">
-          {run.skipReason ? (
-            <span className="text-[var(--refusal,oklch(0.50_0.05_250))] dark:text-[var(--refusal,oklch(0.705_0.05_250))]">
-              {SKIP_REASON[run.skipReason]}
-            </span>
-          ) : run.error ? (
-            <span className="text-status-failed">{run.error.message}</span>
-          ) : (
-            (run.progress?.text ?? (run.purpose === name ? run.workKey : run.purpose))
-          )}
+        <RunDetailLine run={run} name={name} />
+        <span className="mt-0.5 block t-3xs ink4">
+          {TRIGGERED_BY[run.triggeredBy]} · {ago(run.startedAt)}
+          {took && ` · ${took}`}
         </span>
-        {!showAutomation && (
-          <span className="mt-0.5 block text-3xs text-muted-foreground/80">
-            {TRIGGERED_BY[run.triggeredBy]} · {ago(run.startedAt)}
-            {took && ` · ${took}`}
-          </span>
-        )}
-      </span>
-      <span data-wide className="text-2xs text-muted-foreground">
-        {TRIGGERED_BY[run.triggeredBy]}
-      </span>
-      <span data-wide className="text-2xs text-muted-foreground tabular-nums" title={run.startedAt}>
-        {ago(run.startedAt)}
-      </span>
-      <span data-wide className="text-right font-mono text-2xs text-foreground tabular-nums">
-        {took ?? "—"}
       </span>
       <span className="flex justify-end">
-        {run.status === "queued" ? (
-          <Button
-            size="xs"
-            variant="ghost"
-            className="text-3xs text-[var(--ember,var(--primary))] hover:text-[var(--ember,var(--primary))]"
-            onClick={onCancel}
-          >
-            <X /> Cancel
-          </Button>
-        ) : run.sessionId ? (
-          <Link
-            to="/sessions/$sessionId"
-            params={{ sessionId: run.sessionId }}
-            className="flex items-center gap-0.5 text-3xs font-medium text-[var(--ember,var(--primary))] hover:underline"
-            data-testid="run-session-link"
-          >
-            Session <ArrowUpRight className="size-3" />
-          </Link>
-        ) : null}
+        <RunActionCell run={run} onCancel={onCancel} />
       </span>
     </div>
   );
 }
 
-/** Runs history (§10): status, trigger, skip reasons, the linked session, cancel queued. */
 export function RunsTable({
   projectId,
   automationId,
@@ -153,56 +213,88 @@ export function RunsTable({
 
   return (
     <div className="space-y-4">
-      <div className={cn("flex flex-wrap items-center gap-2", automationId && "hidden")}>
-        {FILTERS.map((f) => (
-          <button
-            key={f.id}
-            type="button"
-            aria-pressed={filter === f.id}
-            onClick={() => setFilter(f.id)}
-            className={cn(
-              "inline-flex items-center rounded-full px-3 py-1 text-2xs font-semibold transition-colors",
-              filter === f.id
-                ? "bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
-                : "bg-[var(--s2,var(--muted))] text-foreground/80 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))] hover:bg-[var(--s3,var(--accent))] hover:text-foreground",
-            )}
-          >
-            {f.label}
-          </button>
-        ))}
-      </div>
+      {!automationId && (
+        <div className="flex flex-wrap items-center gap-2">
+          {FILTERS.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              aria-pressed={filter === f.id}
+              onClick={() => setFilter(f.id)}
+              className="chip"
+            >
+              <span>{f.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {list.length === 0 && !runs.isLoading ? (
-        <div className="rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+        <div className="card">
           <EmptyState icon={<History />} title="No runs yet" className="py-14">
             Runs appear here when a schedule, an event or Run now fires, including skipped ones with
             the reason.
           </EmptyState>
         </div>
-      ) : (
-        <div
-          className="overflow-hidden rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
-          data-testid="runs"
-        >
-          {!automationId && (
-            <div className="grid grid-cols-[112px_minmax(0,1fr)_96px_92px_86px_76px] items-center gap-3 border-b border-border px-4 py-2.5 text-3xs font-bold tracking-[0.07em] text-muted-foreground uppercase">
-              <span>Status</span>
-              <span>Automation</span>
-              <span>Trigger</span>
-              <span>Started</span>
-              <span className="text-right">Duration</span>
-              <span />
-            </div>
-          )}
+      ) : automationId ? (
+        <div className="lst" data-testid="runs">
           {list.map((run) => (
-            <RunRow
+            <CompactRunRow
               key={run.id}
               run={run}
               name={nameOf(run.automationId)}
-              projectId={projectId}
-              showAutomation={!automationId}
               onCancel={() => actions.cancelRun.mutate(run.id)}
             />
           ))}
+        </div>
+      ) : (
+        <div className="card overflow-x-auto" data-testid="runs">
+          <table className="dt">
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Automation</th>
+                <th>Trigger</th>
+                <th>Started</th>
+                <th className="num">Duration</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {list.map((run) => (
+                <RunTableRow
+                  key={run.id}
+                  run={run}
+                  name={nameOf(run.automationId)}
+                  projectId={projectId}
+                  onCancel={() => actions.cancelRun.mutate(run.id)}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {!automationId && (
+        <div className="space-y-3 pt-1" data-testid="skip-reasons-legend">
+          <p className="measure t-2xs ink3">
+            Skipped runs are not failures. They use the neutral refusal tone and always record why
+            the run did not start.
+          </p>
+          <div className="space-y-2">
+            <h3 className="t-title text-fg">Eight skip reasons</h3>
+            <div className="flex flex-wrap items-center gap-2">
+              {SKIP_REASON_ENTRIES.map(([reason, label]) => (
+                <span
+                  key={reason}
+                  className="badge"
+                  data-tone="refusal"
+                  data-skip-reason={reason}
+                  style={REFUSAL_TONE_STYLE}
+                >
+                  <span>{label}</span>
+                </span>
+              ))}
+            </div>
+          </div>
         </div>
       )}
     </div>

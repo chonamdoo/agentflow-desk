@@ -19,7 +19,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useClient } from "@/lib/api";
 import { automationKeys } from "@/lib/automations";
 
-/** "From file", "Created by the PM" and "Imported" badges of an automation. */
 export function OriginBadges({ item }: { item: AutomationListItem }) {
   const by = item.automation.createdBy;
   return (
@@ -27,10 +26,7 @@ export function OriginBadges({ item }: { item: AutomationListItem }) {
       {item.readOnly && (
         <Tooltip>
           <TooltipTrigger asChild>
-            <span
-              className="inline-flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-semibold text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]"
-              data-testid="from-file-badge"
-            >
+            <span className="chip t-3xs py-0.5 px-2" data-testid="from-file-badge">
               <FileCode2 className="size-3" /> From file
             </span>
           </TooltipTrigger>
@@ -40,12 +36,12 @@ export function OriginBadges({ item }: { item: AutomationListItem }) {
         </Tooltip>
       )}
       {by === "pm" && (
-        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-semibold text-foreground/80 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]">
+        <span className="chip t-3xs py-0.5 px-2">
           <Bot className="size-3" /> Created by the PM
         </span>
       )}
       {by === "import" && (
-        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-semibold text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]">
+        <span className="chip t-3xs py-0.5 px-2">
           <Import className="size-3" /> Imported
         </span>
       )}
@@ -93,7 +89,8 @@ export function DetailActions({
     <>
       <Button
         size="sm"
-        variant={item.readOnly ? "default" : "ghost"}
+        variant={item.readOnly ? "action" : "ghost"}
+        className={item.readOnly ? "btn action sm" : "btn ghost sm"}
         onClick={() => duplicate.mutate()}
         disabled={duplicate.isPending}
       >

@@ -12,26 +12,27 @@ import {
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 
-/** A unified patch from the server, one coloured line per row. */
 export function PatchView({ patch }: { patch: string }) {
-  const lines = patch.replace(/\n$/, "").split("\n");
+  const entries = patch
+    .replace(/\n$/, "")
+    .split("\n")
+    .map((line, index) => ({ id: `${index + 1}:${line.length}:${line.slice(0, 16)}`, line }));
   return (
     <pre className="min-w-max py-1 font-mono text-[11.5px] leading-5" data-testid="patch-view">
-      {lines.map((line, i) => (
+      {entries.map(({ id, line }) => (
         <div
-          // biome-ignore lint/suspicious/noArrayIndexKey: patch lines are static
-          key={i}
+          key={id}
           className={cn(
             "px-3",
             line.startsWith("+++") || line.startsWith("---")
-              ? "text-muted-foreground"
+              ? "text-fg4"
               : line.startsWith("@@")
-                ? "bg-primary/8 text-primary"
+                ? "bg-[color-mix(in_oklch,var(--running)_10%,transparent)] text-[var(--running)]"
                 : line.startsWith("+")
                   ? "bg-[color-mix(in_oklch,var(--diff-add)_14%,transparent)] text-[var(--diff-add)]"
                   : line.startsWith("-")
                     ? "bg-[color-mix(in_oklch,var(--diff-del)_14%,transparent)] text-[var(--diff-del)]"
-                    : "text-foreground/80",
+                    : "text-fg2",
           )}
         >
           {line || " "}
@@ -85,7 +86,7 @@ export function PatchDialog({
           </DialogDescription>
         </DialogHeader>
         {note && <p className="text-xs text-muted-foreground">{note}</p>}
-        <div className="max-h-[55dvh] min-h-24 overflow-auto rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] scroll-thin">
+        <div className="term max-h-[55dvh] min-h-24 overflow-auto p-0 scroll-thin">
           {error ? (
             <p className="p-4 text-xs text-status-failed">{error}</p>
           ) : !diff ? (

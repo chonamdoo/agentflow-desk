@@ -1,8 +1,8 @@
 import { useNavigate } from "@tanstack/react-router";
-import { SlidersHorizontal } from "lucide-react";
 import { HooksList } from "@/components/agents/hooks-list";
 import { McpServers } from "@/components/agents/mcp-servers";
 import { MemoryEditor, SkillsView, SubagentsView } from "@/components/agents/memory-editor";
+import { DsIcon } from "@/components/ui/design-system";
 import {
   Select,
   SelectContent,
@@ -47,7 +47,7 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
   return (
     <>
       <PageHeader
-        icon={<SlidersHorizontal />}
+        icon={<DsIcon name="controller" />}
         title="Agent configuration"
         meta="Native files are the source of truth — edits show up in the CLI too"
         actions={
@@ -69,8 +69,11 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
           </Select>
         }
       />
-      <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex shrink-0 items-center gap-0.5 border-b border-[var(--line,var(--border))] px-4 scroll-thin max-md:overflow-x-auto sm:px-6">
+      <div className="flex min-h-0 flex-1 flex-col" data-testid="agents-page">
+        <div
+          className="flex shrink-0 items-center gap-0.5 border-b border-line px-4 scroll-thin max-md:overflow-x-auto sm:px-6"
+          data-testid="agents-tab-strip"
+        >
           {AGENT_TABS.map((t) => {
             const active = tab === t.id;
             return (
@@ -80,12 +83,10 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
                 type="button"
                 aria-current={active ? "page" : undefined}
                 onClick={() => go({ tab: t.id })}
-                style={
-                  active ? { boxShadow: "inset 0 -2px 0 var(--ember, var(--primary))" } : undefined
-                }
+                style={active ? { boxShadow: "inset 0 -2px 0 var(--ember)" } : undefined}
                 className={cn(
-                  "shrink-0 px-3.5 py-2.5 text-[12.5px] whitespace-nowrap transition-colors hover:text-foreground",
-                  active ? "font-semibold text-foreground" : "font-normal text-muted-foreground",
+                  "shrink-0 px-3.5 py-2.5 text-[12.5px] whitespace-nowrap transition-colors hover:text-fg",
+                  active ? "font-semibold text-fg" : "font-normal text-fg3",
                 )}
               >
                 {t.label}
@@ -112,8 +113,8 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
             </div>
           )}
         </div>
-        <footer className="flex h-7 shrink-0 items-center border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 font-mono text-[10px] text-muted-foreground sm:px-6">
-          네이티브 파일을 그 자리에서 고칩니다 · 저장 전 Diff, 덮어쓰기 전 백업
+        <footer className="flex h-7 shrink-0 items-center border-t border-line bg-s1 px-4 font-mono text-3xs text-fg4 sm:px-6">
+          Native files edited in place · diff before save, backup before overwrite
         </footer>
       </div>
     </>

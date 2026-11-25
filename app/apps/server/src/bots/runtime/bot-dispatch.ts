@@ -256,7 +256,9 @@ function loadPackRoutineKinds(db: DatabaseSync, botId: string): Map<string, stri
           kinds.set(r.routineId, r.triggerKind);
         }
       }
-    } catch {}
+    } catch (err) {
+      console.error("Failed to parse pack_json for routine kinds", err);
+    }
   }
   return kinds;
 }
@@ -846,11 +848,25 @@ export function toggleBotRoutine(opts: {
     }
 
     if (matched && hasSqliteTable(db, "trigger_routine_state")) {
-      db.prepare(
-        `INSERT INTO trigger_routine_state (routine_id, last_precheck_sha256, consecutive_precheck_failures, state)
-         VALUES (?, NULL, 0, ?)
-         ON CONFLICT(routine_id) DO UPDATE SET state = excluded.state`,
-      ).run(routineId, triggerState);
+      const cols = db.prepare("PRAGMA table_info(trigger_routine_state)").all() as Array<{
+        readonly name?: string;
+      }>;
+      const hasBotIdCol = cols.some((col) => col.name === "bot_id");
+      if (hasBotIdCol) {
+        db.prepare(
+          `INSERT INTO trigger_routine_state (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state)
+           VALUES (?, ?, NULL, 0, ?)
+           ON CONFLICT(routine_id) DO UPDATE SET
+             state = excluded.state,
+             bot_id = COALESCE(trigger_routine_state.bot_id, excluded.bot_id)`,
+        ).run(routineId, botId, triggerState);
+      } else {
+        db.prepare(
+          `INSERT INTO trigger_routine_state (routine_id, last_precheck_sha256, consecutive_precheck_failures, state)
+           VALUES (?, NULL, 0, ?)
+           ON CONFLICT(routine_id) DO UPDATE SET state = excluded.state`,
+        ).run(routineId, triggerState);
+      }
     }
 
     return matched;

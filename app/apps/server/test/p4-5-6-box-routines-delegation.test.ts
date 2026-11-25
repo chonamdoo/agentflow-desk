@@ -1983,6 +1983,16 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
         { allowSelfReportDone: true },
       );
       nextStatus = { afRunId: "af-run-go", repoId: "repo-app", fresh: true, state: "running" };
+      guardOffManager.registerOwnerApproval({
+        approvalId: "appr-go",
+        botId: "bot-chief",
+        repoId: "repo-app",
+        taskSha256: computeApprovalPayloadSha256({
+          repoId: "repo-app",
+          task: "Self report test",
+          acceptance: "Pass",
+        }),
+      });
       const goSub = await guardOffManager.delegate({
         botId: "bot-chief",
         runId: "run-go",
@@ -1993,6 +2003,7 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
         acceptance: "Pass",
         taint: 0,
         autonomyLevel: 3,
+        ownerApprovalId: "appr-go",
       });
       expect(goSub.outcome).toBe("submitted");
       if (goSub.outcome === "submitted") {
@@ -2037,6 +2048,16 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
       },
     });
 
+    manager.registerOwnerApproval({
+      approvalId: "appr-t1",
+      botId: "bot-1",
+      repoId: "repo-app",
+      taskSha256: computeApprovalPayloadSha256({
+        repoId: "repo-app",
+        task: "Task 1",
+        acceptance: "Pass",
+      }),
+    });
     const pSub1 = manager.delegate({
       botId: "bot-1",
       runId: "r1",
@@ -2047,13 +2068,34 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
       acceptance: "Pass",
       taint: 0,
       autonomyLevel: 3,
+      ownerApprovalId: "appr-t1",
     });
+    for (
+      let i = 0;
+      i < 5 &&
+      !bridgeEvents.includes("submit:25b20d1b-aa89-5399-8386-0c38fa0857c0") &&
+      bridgeEvents.filter((e) => e.startsWith("submit:")).length < 1;
+      i += 1
+    ) {
+      await Promise.resolve();
+    }
     manager.estop();
     pending.submit?.({ afRunId: "af-1" });
     expect(await pSub1).toMatchObject({ outcome: "denied", reason: "estop_active" });
     expect(manager.get("afdel_1")?.status).toBe("CANCELLED");
 
     manager.clearEstop();
+    manager.registerOwnerApproval({
+      approvalId: "appr-t2",
+      botId: "bot-1",
+      repoId: "repo-app",
+      taskSha256: computeApprovalPayloadSha256({
+        repoId: "repo-app",
+        task: "Task 2",
+        acceptance: "Pass",
+      }),
+    });
+    const submitsBefore2 = bridgeEvents.filter((e) => e.startsWith("submit:")).length;
     const pSub2 = manager.delegate({
       botId: "bot-1",
       runId: "r2",
@@ -2064,13 +2106,24 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
       acceptance: "Pass",
       taint: 0,
       autonomyLevel: 3,
+      ownerApprovalId: "appr-t2",
     });
+    for (
+      let i = 0;
+      i < 5 && bridgeEvents.filter((e) => e.startsWith("submit:")).length === submitsBefore2;
+      i += 1
+    ) {
+      await Promise.resolve();
+    }
     pending.submit?.({ afRunId: "af-2" });
     const sub2 = await pSub2;
     expect(sub2.outcome).toBe("submitted");
     if (sub2.outcome !== "submitted") return;
 
     const pVer2 = manager.verifyCompletion(sub2.delegation.delegationId);
+    for (let i = 0; i < 5 && !bridgeEvents.some((e) => e.startsWith("read:af-2")); i += 1) {
+      await Promise.resolve();
+    }
     pending.read?.({
       afRunId: "af-2",
       repoId: "repo-app",
@@ -2081,7 +2134,9 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
       diffSnapshot: "+ok",
       evidence: { diffSummary: "1 file", scopeExecOutputSha256: "c".repeat(64) },
     });
-    await Promise.resolve();
+    for (let i = 0; i < 5 && !pending.tamper; i += 1) {
+      await Promise.resolve();
+    }
     expect(manager.cancelWaiting(sub2.delegation.delegationId)).toBe(true);
     pending.tamper?.(makePassingTamperVerdict("a".repeat(40)));
     expect(await pVer2).toMatchObject({ status: "CANCELLED", reason: "delegation_cancelled" });
@@ -2249,6 +2304,16 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
         }),
       ).toMatchObject({ outcome: "ask", reason: "tainted_chain" });
 
+      mgr1.registerOwnerApproval({
+        approvalId: "appr-crash",
+        botId: "bot-1",
+        repoId: "repo-app",
+        taskSha256: computeApprovalPayloadSha256({
+          repoId: "repo-app",
+          task: "Crash recovery",
+          acceptance: "Pass",
+        }),
+      });
       await expect(
         mgr1.delegate({
           botId: "bot-1",
@@ -2260,6 +2325,7 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
           acceptance: "Pass",
           taint: 0,
           autonomyLevel: 3,
+          ownerApprovalId: "appr-crash",
         }),
       ).rejects.toThrow(/simulated_transport_drop/);
 
@@ -2308,6 +2374,16 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
         tamperGate,
         persistedEstop: estopStore,
       });
+      mgrBaseMismatch.registerOwnerApproval({
+        approvalId: "appr-bm",
+        botId: "bot-1",
+        repoId: "repo-app",
+        taskSha256: computeApprovalPayloadSha256({
+          repoId: "repo-app",
+          task: "Base mismatch check",
+          acceptance: "Pass",
+        }),
+      });
       const bmSub = await mgrBaseMismatch.delegate({
         botId: "bot-1",
         runId: "run-bm",
@@ -2318,6 +2394,7 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
         acceptance: "Pass",
         taint: 0,
         autonomyLevel: 3,
+        ownerApprovalId: "appr-bm",
       });
       expect(bmSub.outcome).toBe("submitted");
       if (bmSub.outcome === "submitted") {

@@ -63,6 +63,7 @@ export const dispatchBot = defineTool({
     const vault = createDiskArtifactVault(services.paths.home);
     const modelExecutor = createRunnerBotModelExecutor(services.runner, {
       ...(services.settings ? { settings: () => services.settings.get() } : {}),
+      mcpTokens: services.mcpTokens,
     });
     const result = await executeBotRunLive({
       db: services.botDb,

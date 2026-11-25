@@ -6,7 +6,14 @@ import {
   type WatchSpec,
   WatchSpecSchema,
 } from "@codeden/contracts/bots";
-import { type OccurrenceOutbox, runInImmediateSavepoint } from "./occurrence-outbox.js";
+import { SqliteTriggerDedupStore, TriggerPipeline } from "../routines/trigger-pipeline.js";
+import { SubscriptionManager } from "../subscriptions/manager.js";
+import {
+  computeOccurrenceId,
+  isRoutineActiveForOutboxDispatch,
+  type OccurrenceOutbox,
+  runInImmediateSavepoint,
+} from "./occurrence-outbox.js";
 
 const FORBIDDEN_POINTER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -179,6 +186,8 @@ export interface WatchEvaluatorOptions {
   readonly outbox: OccurrenceOutbox;
   readonly fetcher: WatchFetchPort;
   readonly onCreateNeedsYouCard: (input: WatchNeedsYouCardInput) => void;
+  readonly subscriptions?: SubscriptionManager;
+  readonly pipeline?: TriggerPipeline;
 }
 
 function capWatermarkSafe(
@@ -311,11 +320,21 @@ export class WatchEvaluator {
   private readonly outbox: OccurrenceOutbox;
   private readonly fetcher: WatchFetchPort;
   private readonly onCreateNeedsYouCard: (input: WatchNeedsYouCardInput) => void;
+  private readonly subscriptions: SubscriptionManager;
+  private readonly pipeline: TriggerPipeline | undefined;
 
   constructor(options: WatchEvaluatorOptions) {
     this.outbox = options.outbox;
     this.fetcher = options.fetcher;
     this.onCreateNeedsYouCard = options.onCreateNeedsYouCard;
+    if (options.subscriptions) {
+      this.subscriptions = options.subscriptions;
+      this.pipeline = options.pipeline;
+    } else {
+      const store = new SqliteTriggerDedupStore(this.outbox.db);
+      this.pipeline = new TriggerPipeline({ store, outbox: this.outbox });
+      this.subscriptions = new SubscriptionManager(this.pipeline);
+    }
   }
 
   async evaluateTick(rawSpec: WatchSpec, nowMs: number): Promise<WatchEvaluationResult> {
@@ -398,7 +417,7 @@ export class WatchEvaluator {
       itemCount = Array.isArray(selected) ? selected.length : 1;
     }
 
-    return runInImmediateSavepoint(this.outbox.db, "watch_eval", () => {
+    const txStage = runInImmediateSavepoint(this.outbox.db, "watch_eval", () => {
       const priorCursor = this.outbox.getWatchCursor(spec.watchId);
       const priorWatermark =
         priorCursor?.watermark ?? (Object.create(null) as Record<string, string>);
@@ -424,13 +443,17 @@ export class WatchEvaluator {
           "baseline",
           nowMs,
         );
-        return {
+        const result: WatchEvaluationResult = {
           outcome: "baseline_recorded",
           watchId: spec.watchId,
           tickResult: "quiet_skip",
           itemCount,
           digestSha256,
           llmRunsTriggered: 0,
+        };
+        return {
+          kind: "done" as const,
+          result,
         };
       }
 
@@ -480,7 +503,7 @@ export class WatchEvaluator {
           "quiet_skip",
           nowMs,
         );
-        return {
+        const result: WatchEvaluationResult = {
           outcome: "quiet_skip",
           watchId: spec.watchId,
           tickResult: "quiet_skip",
@@ -488,44 +511,134 @@ export class WatchEvaluator {
           digestSha256,
           llmRunsTriggered: 0,
         };
+        return {
+          kind: "done" as const,
+          result,
+        };
       }
 
-      addedItems.sort((a, b) => (a.itemKey < b.itemKey ? -1 : a.itemKey > b.itemKey ? 1 : 0));
-      updatedItems.sort((a, b) => (a.itemKey < b.itemKey ? -1 : a.itemKey > b.itemKey ? 1 : 0));
+      return {
+        kind: "changed" as const,
+        priorCursor,
+        cappedWatermark,
+        addedItems,
+        updatedItems,
+      };
+    });
 
-      const bounded = buildBoundedDeltaPayloadLinear(addedItems, updatedItems, spec.maxDeltaBytes);
-      const nextChangeSeq = priorCursor.changeSeq + 1;
-      const deltaKey = sha256Hex(
-        JSON.stringify([
-          spec.watchId,
-          priorCursor.changeSeq,
-          priorCursor.lastDigestSha256 ?? "",
-          digestSha256,
-          bounded.serialized,
-        ]),
-      );
-      const clampedCeiling = Math.min(spec.authorityCeiling, 1);
+    if (txStage.kind === "done") {
+      return txStage.result;
+    }
 
-      const enqueued = this.outbox.enqueueOccurrenceAtomic({
-        botId: spec.botId,
+    const { priorCursor, cappedWatermark, addedItems, updatedItems } = txStage;
+    addedItems.sort((a, b) => (a.itemKey < b.itemKey ? -1 : a.itemKey > b.itemKey ? 1 : 0));
+    updatedItems.sort((a, b) => (a.itemKey < b.itemKey ? -1 : a.itemKey > b.itemKey ? 1 : 0));
+
+    const bounded = buildBoundedDeltaPayloadLinear(addedItems, updatedItems, spec.maxDeltaBytes);
+    const nextChangeSeq = priorCursor.changeSeq + 1;
+    const deltaKey = sha256Hex(
+      JSON.stringify([
+        spec.watchId,
+        priorCursor.changeSeq,
+        priorCursor.lastDigestSha256 ?? "",
+        digestSha256,
+        bounded.serialized,
+      ]),
+    );
+    const clampedCeiling = Math.min(spec.authorityCeiling, 1);
+
+    if (!isRoutineActiveForOutboxDispatch(this.outbox.db, spec.botId, spec.routineId)) {
+      return {
+        outcome: "quiet_skip",
+        watchId: spec.watchId,
+        tickResult: "quiet_skip",
+        itemCount,
+        digestSha256: priorCursor.lastDigestSha256 ?? digestSha256,
+        llmRunsTriggered: 0,
+      };
+    }
+
+    if (this.pipeline && !this.pipeline.getRoutine(spec.routineId)) {
+      this.pipeline.registerRoutine({
         routineId: spec.routineId,
+        botId: spec.botId,
         routineRev: spec.routineRev,
-        source: "watch",
-        externalOccurrenceKey: deltaKey,
-        taint: 1,
+        state: "enabled",
+        instruction: `Evaluate watch '${spec.watchId}' changes`,
         authorityCeiling: clampedCeiling,
-        payload: {
+      });
+    }
+
+    const subscription = this.subscriptions.open({
+      subscriptionId: `watch:${spec.watchId}`,
+      botId: spec.botId,
+      routineId: spec.routineId,
+      source: "watch",
+    });
+    const triggerId = `trig_${spec.watchId}_${nextChangeSeq}`;
+    const dispatchRes = await subscription.push({
+      triggerId,
+      dedupKey: deltaKey,
+      payloadText: JSON.stringify({
+        watchId: spec.watchId,
+        changeSeq: nextChangeSeq,
+        priorDigestSha256: priorCursor.lastDigestSha256,
+        digestSha256,
+        delta: bounded.payload,
+      }),
+    });
+
+    if (!dispatchRes.delivered) {
+      return {
+        outcome: "quiet_skip",
+        watchId: spec.watchId,
+        tickResult: "quiet_skip",
+        itemCount,
+        digestSha256: priorCursor.lastDigestSha256 ?? digestSha256,
+        llmRunsTriggered: 0,
+      };
+    }
+
+    if (!dispatchRes.outcome.accepted) {
+      if (dispatchRes.outcome.code === "deduped") {
+        const occId = computeOccurrenceId({
+          botId: spec.botId,
+          routineId: spec.routineId,
+          routineRev: spec.routineRev,
+          source: "watch",
+          externalOccurrenceKey: `${triggerId}:${deltaKey}`,
+        });
+        const existingOcc = this.outbox.db
+          .prepare("SELECT run_id FROM bot_occurrences WHERE occurrence_id = ?")
+          .get(occId) as { readonly run_id?: string } | undefined;
+        return {
+          outcome: "changed",
           watchId: spec.watchId,
           source: "watch",
           taint: 1,
           authorityCeiling: clampedCeiling,
-          changeSeq: nextChangeSeq,
-          priorDigestSha256: priorCursor.lastDigestSha256,
-          digestSha256,
-          delta: bounded.payload,
-        },
-        nowMs,
-        cursorUpdate: {
+          occurrenceId: occId,
+          runId: existingOcc?.run_id ?? `run_${occId}`,
+          deduplicated: true,
+          addedCount: addedItems.length,
+          updatedCount: updatedItems.length,
+          deltaBytes: bounded.bytes,
+          truncated: bounded.truncated,
+        };
+      }
+      return {
+        outcome: "quiet_skip",
+        watchId: spec.watchId,
+        tickResult: "quiet_skip",
+        itemCount,
+        digestSha256: priorCursor.lastDigestSha256 ?? digestSha256,
+        llmRunsTriggered: 0,
+      };
+    }
+
+    if (dispatchRes.outcome.result === "quiet_skip") {
+      this.outbox.recordWatchCursorOnly(
+        {
           watchId: spec.watchId,
           botId: spec.botId,
           routineId: spec.routineId,
@@ -536,23 +649,72 @@ export class WatchEvaluator {
           consecutiveErrors: 0,
           needsYouCardId: null,
         },
+        "quiet_skip",
+        nowMs,
+      );
+      return {
+        outcome: "quiet_skip",
+        watchId: spec.watchId,
+        tickResult: "quiet_skip",
+        itemCount,
+        digestSha256,
+        llmRunsTriggered: 0,
+      };
+    }
+
+    const runId = dispatchRes.outcome.runId;
+    const occRow = this.outbox.db
+      .prepare("SELECT occurrence_id FROM bot_occurrences WHERE run_id = ? LIMIT 1")
+      .get(runId) as { readonly occurrence_id?: string } | undefined;
+    const occurrenceId =
+      occRow?.occurrence_id ??
+      computeOccurrenceId({
+        botId: spec.botId,
+        routineId: spec.routineId,
+        routineRev: spec.routineRev,
+        source: "watch",
+        externalOccurrenceKey: `${triggerId}:${deltaKey}`,
       });
 
-      return {
-        outcome: "changed",
-        watchId: spec.watchId,
-        source: "watch",
-        taint: 1,
-        authorityCeiling: clampedCeiling,
-        occurrenceId: enqueued.occurrenceId,
-        runId: enqueued.runId,
-        deduplicated: enqueued.deduplicated,
-        addedCount: addedItems.length,
-        updatedCount: updatedItems.length,
-        deltaBytes: bounded.bytes,
-        truncated: bounded.truncated,
-      };
-    });
+    this.outbox.db
+      .prepare(
+        `INSERT INTO bot_watch_cursors (
+          watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256,
+          watermark_json, consecutive_errors, needs_you_card_id, watch_disabled, updated_at
+        ) VALUES (?, ?, ?, 1, ?, ?, ?, 0, NULL, 0, ?)
+        ON CONFLICT(watch_id) DO UPDATE SET
+          baseline_recorded = 1,
+          change_seq = excluded.change_seq,
+          last_digest_sha256 = excluded.last_digest_sha256,
+          watermark_json = excluded.watermark_json,
+          consecutive_errors = 0,
+          needs_you_card_id = NULL,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        spec.watchId,
+        spec.botId,
+        spec.routineId,
+        nextChangeSeq,
+        digestSha256,
+        JSON.stringify(cappedWatermark),
+        nowMs,
+      );
+
+    return {
+      outcome: "changed",
+      watchId: spec.watchId,
+      source: "watch",
+      taint: 1,
+      authorityCeiling: clampedCeiling,
+      occurrenceId,
+      runId,
+      deduplicated: false,
+      addedCount: addedItems.length,
+      updatedCount: updatedItems.length,
+      deltaBytes: bounded.bytes,
+      truncated: bounded.truncated,
+    };
   }
 
   private handleError(

@@ -1,7 +1,8 @@
 import type { ScenarioPackV1 } from "@codeden/contracts/bots";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotsPage } from "@/routes/bots";
+import { renderWithClient } from "./utils";
 
 const HEX_A = "a".repeat(64);
 const HEX_B = "b".repeat(64);
@@ -134,7 +135,7 @@ describe("BotsPage workspace visibility & launch UX", () => {
       return jsonResponse({});
     });
 
-    render(<BotsPage onOpenProjectNewSession={openSessionSpy} />);
+    renderWithClient(<BotsPage onOpenProjectNewSession={openSessionSpy} />);
 
     const botsPage = screen.getByTestId("bots-page");
     expect(botsPage.className).toContain("h-full");
@@ -156,7 +157,7 @@ describe("BotsPage workspace visibility & launch UX", () => {
 
     const threadView = await screen.findByTestId("bot-thread-view");
     expect(threadView.textContent).toContain("Coding Helper");
-    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("L0 안전 설치");
+    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("안전 모드 추가");
 
     fireEvent.click(screen.getByTestId("bot-guidance-permissions-btn"));
     expect(screen.getByTestId("inspector-panel-permissions")).toBeTruthy();
@@ -273,21 +274,21 @@ describe("BotsPage workspace visibility & launch UX", () => {
       return jsonResponse({});
     });
 
-    render(<BotsPage onOpenProjectNewSession={openSessionSpy} />);
+    renderWithClient(<BotsPage onOpenProjectNewSession={openSessionSpy} />);
 
     const installBtn = await screen.findByTestId("install-pack-btn-coding_coordinator");
     fireEvent.click(installBtn);
 
     const modal = await screen.findByTestId("bot-pack-installer-modal");
     fireEvent.click(within(modal).getByRole("checkbox"));
-    fireEvent.click(within(modal).getByRole("button", { name: "Confirm L0 Install" }));
+    fireEvent.click(within(modal).getByRole("button", { name: "안전 모드로 추가" }));
 
     const threadView = await screen.findByTestId("bot-thread-view");
     await waitFor(() => {
       expect(threadView.textContent).toContain("Coding Coordinator Bot");
     });
 
-    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("L0 안전 설치");
+    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("안전 모드 추가");
     fireEvent.click(screen.getByTestId("bot-guidance-routines-btn"));
     expect(screen.getByTestId("inspector-panel-routines")).toBeTruthy();
 

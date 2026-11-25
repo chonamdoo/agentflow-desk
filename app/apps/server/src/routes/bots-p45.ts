@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -33,9 +33,12 @@ import { readExact } from "../bots/backup/backup-archive-io";
 import {
   type EncryptedBackupHeader,
   EncryptedBackupHeaderSchema,
+  type LiveServerLockProof,
   MAGIC_HEADER,
   MIN_BACKUP_PASSPHRASE_LENGTH,
 } from "../bots/backup/backup-constants-and-schemas";
+import { lookupLiveServerContextForDb } from "../bots/backup/backup-path-guards";
+import { readSafetyStateFromDb } from "../bots/backup/backup-sqlite-helpers";
 import { createEncryptedBackup, restoreEncryptedBackup } from "../bots/backup/encrypted-backup";
 import {
   type BotEffectBudgetSummary,
@@ -73,6 +76,7 @@ export interface BotsP45Actor {
 export interface BotsP45RoutesDeps {
   readonly db?: DatabaseSync;
   readonly homeDir?: string;
+  readonly liveServerLock?: LiveServerLockProof;
   readonly botPlatform?: BotPlatformWiring;
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly computerStream?: BotComputerStreamHub;
@@ -231,6 +235,34 @@ const RestoreBackupBodySchema = z
     passphrase: z.string().min(1).max(512),
     livePolicyEpochs: z.record(z.string(), z.number().int().min(0)).optional(),
     liveEstopActive: z.boolean().optional(),
+  })
+  .strict();
+
+const PromoteStagedSkillBodySchema = z
+  .object({
+    approvalId: z.string().trim().min(1).max(128),
+    runId: z.string().trim().min(1).max(128),
+    skillId: z.string().trim().min(1).max(128),
+    gitCommit: z.string().regex(/^[0-9a-f]{40}$/),
+    policyEpoch: z.number().int().min(1).optional(),
+  })
+  .strict();
+
+const RegisterMcpConnectorBodySchema = z
+  .object({
+    connectorId: z.string().trim().min(1).max(128),
+    url: z
+      .string()
+      .trim()
+      .url()
+      .max(2048)
+      .refine((value) => /^https?:\/\//i.test(value), {
+        message: "MCP connector url must use http or https",
+      }),
+    headers: z.record(z.string(), z.string()).optional(),
+    toolManifestSha256: z.string().regex(SHA256_HEX_RE).optional(),
+    verifiedReadOnly: z.boolean().default(false),
+    protocolVersion: z.enum(["2025-11-25", "2026-07-28"]).optional(),
   })
   .strict();
 
@@ -668,7 +700,9 @@ function resolveWorktreeAfCompletion(
           afRunDoneEventSha256: runDoneSha,
         };
       }
-    } catch {}
+    } catch (err) {
+      console.error("Failed to parse af_delegation receipt_json", err);
+    }
   }
 
   if (row.status === "RUNNING" || row.status === "SUBMITTED") {
@@ -1454,6 +1488,12 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
         outbox,
         fetcher: deps.watchFetcher ?? createSsrfSafeWatchFetcher(),
         onCreateNeedsYouCard: () => undefined,
+        ...(deps.botPlatform
+          ? {
+              subscriptions: deps.botPlatform.subscriptions,
+              pipeline: deps.botPlatform.triggerPipeline,
+            }
+          : {}),
       });
       const result = await evaluator.evaluateTick(parsed.data.spec, nowMs);
       const cursor = outbox.getWatchCursor(parsed.data.spec.watchId);
@@ -1863,13 +1903,21 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
       }
 
       try {
+        const liveDb = deps.db;
+        const liveContext = liveDb ? lookupLiveServerContextForDb(liveDb) : undefined;
+        const liveServerLock = deps.liveServerLock ?? liveContext?.proof;
+        const liveSafetyStateReader = liveDb
+          ? () => readSafetyStateFromDb(liveDb)
+          : liveContext?.readSafetyState;
         const result = await restoreEncryptedBackup({
           bundleFilePath,
           targetDir: parsed.data.targetDir,
           passphrase: parsed.data.passphrase,
+          liveHomeDir: homeDir,
+          ...(liveServerLock ? { liveServerLock } : {}),
+          ...(liveSafetyStateReader ? { liveSafetyStateReader } : {}),
           livePolicyEpochs: parsed.data.livePolicyEpochs,
-          liveEstopActive:
-            parsed.data.liveEstopActive ?? (deps.db ? isEstopActive(deps.db) : undefined),
+          liveEstopActive: liveDb ? isEstopActive(liveDb) : undefined,
         });
         return c.json({
           header: result.header,
@@ -1885,6 +1933,218 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
             ? 409
             : 400;
         return c.json({ error: { code: "backup_restore_failed", message } }, status);
+      }
+    })
+    .post("/:botId/skills/staged/:stagingId/promote", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      if (isEstopActive(db)) {
+        return c.json(
+          {
+            error: {
+              code: "E_ESTOP",
+              message: "Staged skill promotion blocked while estop is active",
+            },
+          },
+          409,
+        );
+      }
+      const botPlatform = deps.botPlatform;
+      if (!botPlatform) {
+        return c.json(
+          { error: { code: "platform_unavailable", message: "Bot platform wiring unavailable" } },
+          503,
+        );
+      }
+      const botId = c.req.param("botId");
+      const stagingId = c.req.param("stagingId");
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = PromoteStagedSkillBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_skill_promote_request",
+              message: parsed.error.issues[0]?.message ?? "Invalid skill promotion request",
+            },
+          },
+          400,
+        );
+      }
+      const staged = botPlatform.skillStaging.getStagedSkill(stagingId);
+      if (!staged || staged.botId !== botId) {
+        return c.json(
+          { error: { code: "staging_not_found", message: "Staged skill not found" } },
+          404,
+        );
+      }
+      const botRow = db.prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?").get(botId) as
+        | { readonly policy_epoch: number }
+        | undefined;
+      if (!botRow) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+      const policyEpoch = parsed.data.policyEpoch ?? botRow.policy_epoch;
+      const promoted = botPlatform.promoteAndActivateStagedSkill({
+        stagingId,
+        approvalId: parsed.data.approvalId,
+        runId: parsed.data.runId,
+        skillId: parsed.data.skillId,
+        gitCommit: parsed.data.gitCommit,
+        policyEpoch,
+      });
+      if (!promoted.ok) {
+        const status =
+          promoted.code === "staging_not_found"
+            ? 404
+            : promoted.code === "estop_active" || promoted.code === "staging_not_verified"
+              ? 409
+              : 403;
+        return c.json(
+          {
+            error: {
+              code: promoted.code,
+              message: `Staged skill promotion failed: ${promoted.code}`,
+            },
+          },
+          status,
+        );
+      }
+      deps.broadcaster?.emitApprovalResolved({
+        approvalId: parsed.data.approvalId,
+        botId,
+        runId: parsed.data.runId,
+        status: "consumed",
+        channel: "desktop",
+        resolvedBy: actor.id,
+        policyEpoch,
+      });
+      deps.broadcaster?.emitBotUpdated({
+        botId,
+        action: "updated",
+      });
+      return c.json({
+        promoted: true as const,
+        botId,
+        stagingId,
+        skillId: promoted.skillId,
+        treeSha256: promoted.treeSha256,
+        isDynamic: promoted.isDynamic,
+        activated: promoted.activated,
+      });
+    })
+    .post("/:botId/mcp-connectors", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      if (isEstopActive(db)) {
+        return c.json(
+          {
+            error: {
+              code: "E_ESTOP",
+              message: "MCP connector registration blocked while estop is active",
+            },
+          },
+          409,
+        );
+      }
+      const botPlatform = deps.botPlatform;
+      if (!botPlatform) {
+        return c.json(
+          { error: { code: "platform_unavailable", message: "Bot platform wiring unavailable" } },
+          503,
+        );
+      }
+      const botId = c.req.param("botId");
+      const botRow = db.prepare("SELECT bot_id FROM bots WHERE bot_id = ?").get(botId) as
+        | { readonly bot_id: string }
+        | undefined;
+      if (!botRow) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = RegisterMcpConnectorBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_mcp_connector",
+              message: parsed.error.issues[0]?.message ?? "Invalid MCP connector request",
+            },
+          },
+          400,
+        );
+      }
+      const { connectorId, url, headers, verifiedReadOnly, protocolVersion } = parsed.data;
+      if (connectorId === "desk") {
+        return c.json(
+          {
+            error: {
+              code: "reserved_connector_id",
+              message: "Connector id 'desk' is reserved for the local Desk MCP server",
+            },
+          },
+          400,
+        );
+      }
+      const configPayload = JSON.stringify({
+        serverId: connectorId,
+        url,
+        ...(headers ? { headers } : {}),
+        ...(protocolVersion ? { protocolVersion } : {}),
+      });
+      const vaultPut = botPlatform.ports.vault.put(Buffer.from(configPayload, "utf8"));
+      const storedVaultRef = vaultPut.vaultRef.startsWith("vault:")
+        ? vaultPut.vaultRef
+        : `vault:${vaultPut.vaultRef}`;
+      const manifestSha =
+        parsed.data.toolManifestSha256 ??
+        createHash("sha256").update(configPayload, "utf8").digest("hex");
+      db.prepare(
+        `INSERT INTO bot_connections (bot_id, connector_id, tool_manifest_sha256, verified_read_only, vault_ref)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(bot_id, connector_id) DO UPDATE SET
+           tool_manifest_sha256 = excluded.tool_manifest_sha256,
+           verified_read_only = excluded.verified_read_only,
+           vault_ref = excluded.vault_ref`,
+      ).run(botId, connectorId, manifestSha, verifiedReadOnly ? 1 : 0, storedVaultRef);
+
+      try {
+        const capabilities = await botPlatform.discoverAndRegisterMcpEndpoint(connectorId, {
+          url,
+          ...(headers ? { headers } : {}),
+          ...(protocolVersion ? { protocolVersion } : {}),
+        });
+        deps.broadcaster?.emitBotUpdated({ botId, action: "updated" });
+        return c.json(
+          {
+            ok: true as const,
+            botId,
+            connectorId,
+            vaultRef: storedVaultRef,
+            discovered: true as const,
+            capabilities,
+          },
+          201,
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(`MCP connector discovery failed for '${connectorId}': ${message}`);
+        deps.broadcaster?.emitBotUpdated({ botId, action: "updated" });
+        return c.json(
+          {
+            ok: true as const,
+            botId,
+            connectorId,
+            vaultRef: storedVaultRef,
+            discovered: false as const,
+            discoveryError: message,
+          },
+          201,
+        );
       }
     })
     .get("/:botId/computer/stream", (c) => {

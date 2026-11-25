@@ -27,12 +27,7 @@ import { MODE_LABEL, MODES } from "./meta";
 
 export function ExperimentalBadge({ className }: { className?: string }) {
   return (
-    <span
-      className={cn(
-        "rounded-full border border-primary/30 px-1.5 py-px text-3xs font-normal text-primary",
-        className,
-      )}
-    >
+    <span className={cn("chip px-1.5 py-px text-3xs font-normal text-fg3", className)}>
       experimental
     </span>
   );
@@ -41,13 +36,8 @@ export function ExperimentalBadge({ className }: { className?: string }) {
 function Requirement({ ok, children }: { ok: boolean; children: ReactNode }) {
   return (
     <li className="flex items-start gap-2 text-xs" data-ok={ok}>
-      <span
-        className={cn(
-          "mt-px flex size-4 shrink-0 items-center justify-center rounded-full",
-          ok ? "bg-status-done/15 text-status-done" : "bg-status-failed/12 text-status-failed",
-        )}
-      >
-        {ok ? <Check className="size-3" /> : <X className="size-3" />}
+      <span className="mk mt-px size-4 shrink-0" data-r={ok ? "ok" : "no"}>
+        {ok ? <Check className="size-3" aria-hidden /> : <X className="size-3" aria-hidden />}
       </span>
       <span className="min-w-0">{children}</span>
     </li>
@@ -129,22 +119,17 @@ export function AutonomyDialog({
               type="button"
               aria-pressed={mode === m.id}
               onClick={() => setMode(m.id)}
-              className={cn(
-                "flex flex-col gap-1 rounded-xl border border-border bg-card p-3 text-left transition-colors hover:border-primary/40",
-                mode === m.id && "border-primary/60 bg-primary/[0.05] ring-1 ring-primary/30",
-              )}
+              className="pick flex flex-col gap-1 p-3 transition-colors"
             >
               <span className="flex items-center gap-2 text-[13px] font-medium">
                 {m.label}
                 {m.experimental && <ExperimentalBadge />}
                 {project.autonomyMode === m.id && (
-                  <span className="ml-auto text-3xs font-normal text-muted-foreground">
-                    Current
-                  </span>
+                  <span className="ml-auto text-3xs font-normal text-fg4">Current</span>
                 )}
               </span>
-              <span className="text-2xs leading-relaxed text-muted-foreground">{m.summary}</span>
-              <span className="mt-1 text-3xs text-muted-foreground/80">
+              <span className="text-2xs leading-relaxed text-fg3">{m.summary}</span>
+              <span className="mt-1 text-3xs text-fg4">
                 Finds work: {m.finds} · Merges: {m.merges}
               </span>
             </button>
@@ -215,6 +200,7 @@ export function AutonomyDialog({
             Cancel
           </Button>
           <Button
+            variant="action"
             disabled={!ready || save.isPending || (same && !factory)}
             onClick={() => save.mutate()}
           >

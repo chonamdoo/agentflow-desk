@@ -2,6 +2,7 @@ import type { AutomationTemplate } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Check, FileCode2, GitBranch, Pencil, Plus, Sparkles } from "lucide-react";
+import type { CSSProperties } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -10,7 +11,9 @@ import { automationKeys, useAutomations, useAutomationTemplates } from "@/lib/au
 import { useProject } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { triggerIcon } from "./automation-row";
-import { ACTION_LABEL, describeTrigger, OVERLAP_LABEL } from "./meta";
+import { ACTION_LABEL, describeTrigger, OVERLAP_LABEL, TRIGGER_TYPE_LABEL } from "./meta";
+
+const TEMPLATE_SKELETON_KEYS = ["sk-1", "sk-2", "sk-3", "sk-4", "sk-5", "sk-6"] as const;
 
 function TemplateCard({
   template,
@@ -29,52 +32,56 @@ function TemplateCard({
 }) {
   const Icon = triggerIcon[template.trigger.type];
   return (
-    <div
-      className="flex flex-col rounded-[var(--r-xl,16px)] border border-border bg-card p-4 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
-      data-testid="template-card"
-      data-template={template.id}
-    >
+    <div className="card flex flex-col p-4" data-testid="template-card" data-template={template.id}>
       <div className="flex items-start gap-3">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-[var(--r-md,9px)] bg-[var(--s2,var(--surface))] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-[var(--r-md)] bg-[var(--s2)] ink3 shadow-[inset_0_0_0_1px_var(--line)]">
           <Icon className="size-4" />
         </span>
         <div className="min-w-0 flex-1">
-          <h3 className="text-[13.5px] font-semibold tracking-[-0.006em]">{template.name}</h3>
-          <p className="text-3xs text-muted-foreground">{describeTrigger(template.trigger)}</p>
+          <h3 className="t-ui font-semibold text-fg">{template.name}</h3>
+          <p className="t-3xs ink3">{describeTrigger(template.trigger)}</p>
         </div>
         {template.starter && (
-          <span className="inline-flex items-center rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]">
+          <span
+            className="chip t-3xs py-0.5 px-2"
+            data-tone="needs"
+            style={{ "--tone": "var(--ember)" } as CSSProperties}
+          >
             Starter
           </span>
         )}
       </div>
-      <p className="mt-2.5 line-clamp-3 flex-1 text-2xs leading-relaxed text-muted-foreground">
+      <p className="mt-2.5 line-clamp-3 flex-1 t-2xs leading-relaxed ink3">
         {template.description}
       </p>
-      <div className="mt-3 flex flex-wrap items-center gap-1.5 text-3xs text-muted-foreground">
-        <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
-          {ACTION_LABEL[template.action.type]}
+      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+        <span className="chip t-3xs py-0.5 px-2" data-trigger-chip={template.trigger.type}>
+          {TRIGGER_TYPE_LABEL[template.trigger.type]}
         </span>
-        <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+        <span className="chip t-3xs py-0.5 px-2">{ACTION_LABEL[template.action.type]}</span>
+        <span className="chip t-3xs py-0.5 px-2">
           {OVERLAP_LABEL[template.guards.overlapPolicy]}
         </span>
         {template.requiresGithub && (
-          <span className="flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+          <span className="chip t-3xs py-0.5 px-2">
             <GitBranch className="size-3" /> GitHub
           </span>
         )}
         {template.source === "global_file" && template.path && (
-          <span className="flex items-center gap-1 truncate font-mono" title={template.path}>
+          <span
+            className="flex items-center gap-1 truncate font-mono t-3xs ink3"
+            title={template.path}
+          >
             <FileCode2 className="size-3" /> {template.path.split(/[\\/]/).at(-1)}
           </span>
         )}
       </div>
-      <div className="mt-3 flex items-center gap-1.5 border-t border-border pt-3">
+      <div className="mt-3 flex items-center gap-1.5 border-t border-line pt-3">
         {unavailable ? (
-          <span className="text-2xs text-muted-foreground">Needs a GitHub project</span>
+          <span className="t-2xs ink3">Needs a GitHub project</span>
         ) : (
           <>
-            <Button size="xs" asChild>
+            <Button size="xs" variant="action" className="btn action sm" asChild>
               <Link
                 to="/projects/$projectId/automations/new"
                 params={{ projectId }}
@@ -84,11 +91,17 @@ function TemplateCard({
               </Link>
             </Button>
             {added ? (
-              <span className="flex items-center gap-1 text-2xs text-status-done">
+              <span className="flex items-center gap-1 t-2xs text-[var(--done)]">
                 <Check className="size-3.5" /> In this project
               </span>
             ) : (
-              <Button size="xs" variant="ghost" onClick={() => onAdd(true)} disabled={busy}>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="btn ghost sm"
+                onClick={() => onAdd(true)}
+                disabled={busy}
+              >
                 <Plus /> Add and enable
               </Button>
             )}
@@ -99,7 +112,6 @@ function TemplateCard({
   );
 }
 
-/** Built-in and global templates (§10): add one to the project, or the whole starter set. */
 export function TemplatesGallery({ projectId }: { projectId: string }) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -143,16 +155,22 @@ export function TemplatesGallery({ projectId }: { projectId: string }) {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center gap-3 rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_28%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))] px-4 py-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
-        <Sparkles className="size-4 text-[var(--ember,var(--primary))]" />
+      <div className="card flex flex-wrap items-center gap-3 border-[color-mix(in_oklch,var(--ember)_28%,var(--line))] bg-[color-mix(in_oklch,var(--ember)_6%,var(--s1))] px-4 py-3.5">
+        <Sparkles className="size-4 text-[var(--ember)]" />
         <div className="min-w-0 flex-1">
-          <p className="text-[13.5px] font-semibold">Starter set</p>
-          <p className="text-2xs text-muted-foreground">
+          <p className="t-ui font-semibold text-fg">Starter set</p>
+          <p className="t-2xs ink3">
             The templates marked Starter that fit this project, switched on together. You can turn
             each one off again.
           </p>
         </div>
-        <Button size="sm" onClick={() => starter.mutate()} disabled={starter.isPending}>
+        <Button
+          size="sm"
+          variant="action"
+          className="btn action sm"
+          onClick={() => starter.mutate()}
+          disabled={starter.isPending}
+        >
           Enable starter set
         </Button>
       </div>
@@ -161,10 +179,7 @@ export function TemplatesGallery({ projectId }: { projectId: string }) {
         data-testid="templates-gallery"
       >
         {templates.isLoading &&
-          Array.from({ length: 6 }, (_, i) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: placeholders are positional.
-            <Skeleton key={i} className="h-48 rounded-xl" />
-          ))}
+          TEMPLATE_SKELETON_KEYS.map((k) => <Skeleton key={k} className="h-48 rounded-xl" />)}
         {templates.data?.map((t) => (
           <TemplateCard
             key={t.id}

@@ -11,7 +11,7 @@ import {
   redactToken,
   shouldUseMockKeychain,
 } from "../src/main/security";
-import { homeFiles, planServer } from "../src/main/server-plan";
+import { homeFiles, mayReconnect, planServer } from "../src/main/server-plan";
 import { trayView } from "../src/main/tray-view";
 import { DEFAULT_SIZE, restoreBounds } from "../src/main/window-state";
 
@@ -150,6 +150,13 @@ describe("attach or start (§17)", () => {
     expect(await planServer("/h", deps({ healthy: async () => false }))).toEqual({
       kind: "start",
     });
+  });
+
+  it("lets Retry connect again only when the server is gone or answers", async () => {
+    expect(await mayReconnect("/h", deps({ readLock: () => null }))).toBe(true);
+    expect(await mayReconnect("/h", deps({ isAlive: () => false }))).toBe(true);
+    expect(await mayReconnect("/h", deps())).toBe(true);
+    expect(await mayReconnect("/h", deps({ healthy: async () => false }))).toBe(false);
   });
 
   it("reads the lock where the server writes it and builds the window URL", () => {

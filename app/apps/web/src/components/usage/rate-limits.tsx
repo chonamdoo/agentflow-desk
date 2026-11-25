@@ -1,6 +1,7 @@
 import type { RateLimitsResponse, RateLimitWindow } from "@codeden/contracts";
 import { AlertTriangle, Gauge, OctagonX } from "lucide-react";
 import { ProviderMark } from "@/components/common/bits";
+import { Meter } from "@/components/ui/design-system";
 import { ago, until } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { PROVIDER_NAMES } from "./format";
@@ -14,21 +15,19 @@ function toneOf(w: RateLimitWindow, warnPercent: number): Tone {
   return "ok";
 }
 
-const BAR: Record<Tone, string> = {
-  ok: "bg-status-done",
-  warning: "bg-status-waiting",
-  limited: "bg-status-failed",
-  stale: "bg-muted-foreground/40",
-};
+const METER_TONE = {
+  ok: "done",
+  warning: "needs",
+  limited: "failed",
+  stale: "idle",
+} as const;
 
-/** "64%", "<1%" for a light window, "—" when not reported. */
 export function usedText(p: number | null): string {
   if (p === null) return "—";
   if (p > 0 && p < 1) return "<1%";
   return `${Math.round(p)}%`;
 }
 
-/** What the provider said about a window whose percentage is not known. */
 const STATUS_TEXT: Record<RateLimitWindow["status"], string> = {
   ok: "Within limit",
   warning: "Close to the limit",
@@ -44,47 +43,38 @@ function headline(w: RateLimitWindow, tone: Tone): string {
 function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: number }) {
   const tone = toneOf(w, warnPercent);
   const used = w.usedPercent;
-  // "as of" dates the figure shown: the percentage's own reading when there is one.
   const asOf = (used !== null ? w.usedPercentAt : null) ?? w.observedAt;
+  const meterValue = used === null ? 0 : tone === "stale" ? 0 : Math.max(used, used > 0 ? 2 : 0);
   return (
     <div className="space-y-1.5" data-testid="limit-window" data-tone={tone}>
       <div className="flex items-baseline justify-between gap-2 text-xs">
-        <span className="font-medium">{w.label}</span>
+        <span className="font-medium text-fg2">{w.label}</span>
         <span
           className={cn(
             "inline-flex items-center gap-1 font-mono tabular-nums",
             tone === "limited"
-              ? "font-semibold text-status-failed"
+              ? "font-semibold text-[var(--failed)]"
               : tone === "warning"
-                ? "font-semibold text-status-waiting"
+                ? "font-semibold text-[var(--needs)]"
                 : tone === "stale"
-                  ? "text-muted-foreground"
-                  : "text-foreground",
+                  ? "text-fg4"
+                  : "text-fg3",
           )}
         >
-          {tone === "warning" && <AlertTriangle className="size-3 text-status-waiting" />}
-          {tone === "limited" && <OctagonX className="size-3 text-status-failed" />}
+          {tone === "warning" && <AlertTriangle className="size-3 text-[var(--needs)]" />}
+          {tone === "limited" && <OctagonX className="size-3 text-[var(--failed)]" />}
           {headline(w, tone)}
         </span>
       </div>
-      {/* No bar until a percentage is known: an empty bar would read as "nothing used". */}
       {used !== null && (
-        // biome-ignore lint/a11y/useSemanticElements: a native <meter> cannot be themed consistently across browsers.
-        <div
-          role="meter"
+        <Meter
+          value={Math.round(meterValue)}
+          max={100}
+          tone={METER_TONE[tone]}
           aria-label={`${w.label} used`}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(used)}
-          className="h-2 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))] shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
-        >
-          <div
-            className={cn("h-full rounded-full transition-[width]", BAR[tone])}
-            style={{ width: `${tone === "stale" ? 0 : Math.max(used, used > 0 ? 2 : 0)}%` }}
-          />
-        </div>
+        />
       )}
-      <div className="flex justify-between gap-2 text-2xs text-muted-foreground">
+      <div className="flex justify-between gap-2 text-3xs text-fg4">
         <span>
           {w.resetsAt
             ? tone === "stale"
@@ -98,14 +88,13 @@ function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: numb
   );
 }
 
-/** Subscription windows per provider, as each provider last reported them. */
 export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined }) {
   const windows = data?.windows ?? [];
   const providers = [...new Set(windows.map((w) => w.provider))];
   if (!data || providers.length === 0) {
     return (
-      <div className="flex items-start gap-3 rounded-[var(--r-xl,16px)] border border-dashed border-border bg-card/50 p-4 text-xs text-muted-foreground">
-        <Gauge className="mt-0.5 size-4 shrink-0" />
+      <div className="well flex items-start gap-3 border-dashed p-4 text-xs text-fg3">
+        <Gauge className="mt-0.5 size-4 shrink-0 text-fg4" />
         <p>
           No limit readings yet. Claude reports its 5-hour and weekly windows while it runs, and
           Codex sends a snapshot with each turn, so they appear after the next session. API keys pay
@@ -115,35 +104,38 @@ export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined
     );
   }
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)] gap-3 md:grid-cols-2">
-      {providers.map((provider) => {
-        const billing = data.billing[provider];
-        return (
-          <div
-            key={provider}
-            className="space-y-4 rounded-[var(--r-xl,16px)] border border-border bg-card p-5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
-          >
-            <div className="flex items-center gap-2">
-              <ProviderMark provider={provider} className="size-5 text-[10px]" />
-              <span className="text-[14px] font-semibold">
-                {PROVIDER_NAMES[provider] ?? provider}
-              </span>
-              <span className="ml-auto rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
-                {billing === "subscription"
-                  ? "Subscription login"
-                  : billing === "api"
-                    ? "API key"
-                    : "Login type unknown"}
-              </span>
+    <div className="space-y-3" data-testid="rate-limit-meters">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-3.5 md:grid-cols-2">
+        {providers.map((provider) => {
+          const billing = data.billing[provider];
+          return (
+            <div key={provider} className="card space-y-4 p-5">
+              <div className="flex items-center gap-2">
+                <ProviderMark provider={provider} className="size-5 text-[10px]" />
+                <span className="t-ui font-semibold text-fg">
+                  {PROVIDER_NAMES[provider] ?? provider}
+                </span>
+                <span className="chip ml-auto px-2.5 py-0.5 text-3xs">
+                  {billing === "subscription"
+                    ? "Subscription login"
+                    : billing === "api"
+                      ? "API key"
+                      : "Login type unknown"}
+                </span>
+              </div>
+              {windows
+                .filter((w) => w.provider === provider)
+                .map((w) => (
+                  <WindowMeter key={w.windowId} w={w} warnPercent={data.warnPercent} />
+                ))}
             </div>
-            {windows
-              .filter((w) => w.provider === provider)
-              .map((w) => (
-                <WindowMeter key={w.windowId} w={w} warnPercent={data.warnPercent} />
-              ))}
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
+      <p className="max-w-[72ch] text-2xs text-fg3">
+        No bar is drawn when a provider does not report a percentage; an empty bar reads as 0% used
+        when usage is unknown.
+      </p>
     </div>
   );
 }

@@ -24,28 +24,30 @@ export function NewSessionHeader({
 }) {
   const key = workKey.trim();
   return (
-    <header className="@container flex h-12 shrink-0 items-center gap-2.5 border-b border-border px-4">
+    <header className="ph @container h-[52px] shrink-0 bg-[color-mix(in_oklch,var(--bg)_82%,transparent)] px-4 backdrop-blur-md sm:px-6">
       <MobileNavButton />
-      <ProjectTile project={project} />
+      <span className="pi shrink-0">
+        <ProjectTile project={project} />
+      </span>
       <div className="flex min-w-0 shrink items-baseline gap-2 overflow-hidden">
         <Link
           to="/projects/$projectId"
           params={{ projectId: project.id }}
-          className="hidden shrink-0 text-[13px] text-muted-foreground hover:text-foreground @[36rem]:inline"
+          className="hidden shrink-0 text-[13px] text-[var(--fg3)] hover:text-[var(--fg)] @[36rem]:inline"
         >
-          {project.name} <span className="text-muted-foreground/50">/</span>
+          {project.name} <span className="text-[var(--fg4)]">/</span>
         </Link>
-        <h1 className="min-w-0 truncate text-[14px] font-medium">New session</h1>
-        <span className="shrink-0 text-2xs text-muted-foreground">Not started</span>
+        <h1 className="t min-w-0 truncate text-[var(--fg)]">New session</h1>
+        <span className="m shrink-0">Not started</span>
       </div>
       {key && (
         <span
           title="Work key: sessions with the same key are flagged as duplicates"
-          className="ml-1 inline-flex h-6 max-w-44 items-center gap-1.5 rounded-md border border-border/80 px-2 text-2xs text-muted-foreground [&_svg]:size-3"
+          className="chip t-3xs ml-1 max-w-44 py-0.5 font-mono [&_svg]:size-3"
           data-testid="work-key-chip"
         >
           <KeyRound />
-          <span className="truncate font-mono">{key}</span>
+          <span className="truncate">{key}</span>
         </span>
       )}
       <div className="ml-auto flex shrink-0 items-center">
@@ -54,15 +56,18 @@ export function NewSessionHeader({
             <Button
               variant="ghost"
               size="icon-sm"
-              className="text-muted-foreground"
+              className="text-[var(--fg3)] hover:text-[var(--fg)]"
               aria-label="Session options"
             >
               <MoreHorizontal />
             </Button>
           </PopoverTrigger>
-          <PopoverContent align="end" className="w-80 space-y-2">
-            <Label htmlFor="new-session-work-key" className="text-[13px]">
-              Work key <span className="font-normal text-muted-foreground">(optional)</span>
+          <PopoverContent
+            align="end"
+            className="w-80 space-y-2 border-[var(--line-2)] bg-[var(--s2)] shadow-[var(--lift-3)]"
+          >
+            <Label htmlFor="new-session-work-key" className="text-[13px] text-[var(--fg)]">
+              Work key <span className="font-normal text-[var(--fg4)]">(optional)</span>
             </Label>
             <div className="flex items-center gap-1">
               <Input
@@ -76,7 +81,7 @@ export function NewSessionHeader({
                 <Button
                   variant="ghost"
                   size="icon-sm"
-                  className="text-muted-foreground"
+                  className="text-[var(--fg3)]"
                   onClick={() => onWorkKey("")}
                   aria-label="Clear the work key"
                 >
@@ -84,7 +89,7 @@ export function NewSessionHeader({
                 </Button>
               )}
             </div>
-            <p className="text-2xs text-muted-foreground">
+            <p className="text-2xs text-[var(--fg3)]">
               Sessions with the same key are flagged as duplicates before anything starts. Without
               one, AgentFlow derives it from the task.
             </p>

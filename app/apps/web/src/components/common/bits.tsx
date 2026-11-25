@@ -45,10 +45,7 @@ export function ProviderMark({ provider, className }: { provider: string; classN
   if (Logo) {
     return (
       <span
-        className={cn(
-          "inline-flex size-4 shrink-0 items-center justify-center text-foreground",
-          className,
-        )}
+        className={cn("inline-flex size-4 shrink-0 items-center justify-center text-fg", className)}
         aria-hidden
       >
         <Logo className="size-full" />
@@ -59,7 +56,7 @@ export function ProviderMark({ provider, className }: { provider: string; classN
   return (
     <span
       className={cn(
-        "inline-flex size-4 shrink-0 items-center justify-center rounded-[5px] text-3xs font-semibold uppercase",
+        "inline-flex size-4 shrink-0 items-center justify-center rounded-[var(--r-xs)] text-3xs font-semibold uppercase",
         className,
       )}
       style={{
@@ -78,12 +75,12 @@ export function IssueBadge({ issue, className }: { issue: GitHubIssueRef; classN
   return (
     <span
       className={cn(
-        "inline-flex h-[18px] items-center gap-1 rounded-full border border-border px-1.5 font-mono text-3xs text-muted-foreground tabular-nums",
+        "inline-flex h-[18px] items-center gap-1 rounded-full border border-line bg-s2 px-1.5 font-mono text-3xs text-fg3 tabular-nums shadow-[inset_0_1px_0_var(--hl)]",
         className,
       )}
       title={issue.title}
     >
-      <CircleDot className="size-2.5 text-status-done" />
+      <CircleDot className="size-2.5 text-done" />
       {issue.number}
     </span>
   );

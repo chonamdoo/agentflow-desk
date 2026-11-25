@@ -37,16 +37,12 @@ export function PermissionsField({
               aria-pressed={selected}
               disabled={disabled || unavailable}
               onClick={() => onChange(level)}
-              className={cn(
-                "flex flex-col items-start gap-1 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] px-3.5 py-3 text-left transition-colors hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--accent))] disabled:pointer-events-none disabled:opacity-55",
-                selected &&
-                  "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]",
-              )}
+              className="pick !flex flex-col items-start gap-1 !px-3.5 !py-3 transition-colors hover:bg-[var(--s2)] disabled:pointer-events-none disabled:opacity-55"
             >
-              <span className="flex items-center gap-1.5 text-[13px] font-medium">
+              <span className="flex items-center gap-1.5 t-ui font-medium text-fg">
                 <o.icon className={cn("size-3.5", o.tone)} /> {o.label}
               </span>
-              <span className="text-3xs leading-snug text-muted-foreground">
+              <span className="t-3xs leading-snug ink3">
                 {unavailable ? "This provider can't enforce read-only." : o.description}
               </span>
             </button>

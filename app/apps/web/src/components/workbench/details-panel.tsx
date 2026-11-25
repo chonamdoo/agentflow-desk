@@ -1,10 +1,11 @@
 import type { ForkOrigin, Session, SessionChecks } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { Brain, FoldVertical } from "lucide-react";
+import { Brain, ChevronDown, FoldVertical } from "lucide-react";
 import type { ReactNode } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { AutonomyBadge } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
+import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { SessionCostText } from "@/components/usage/session-cost";
 import { useCompactSession } from "@/lib/compact-session";
@@ -36,22 +37,27 @@ const startedByLabel = {
  * CodeDen runs for it, whatever its agent writes in `.codeden/project.json` since.
  */
 function ChecksRow({ checks }: { checks: SessionChecks }) {
+  const seen = new Map<string, number>();
   return (
     <Row label="Checks">
       <ul className="space-y-0.5" data-testid="session-checks">
-        {checks.commands.map((c, i) => (
-          // biome-ignore lint/suspicious/noArrayIndexKey: the frozen list never changes
-          <li key={i} className="flex items-baseline gap-1.5">
-            <code className="min-w-0 truncate font-mono text-[12px]" title={c.command}>
-              {c.command}
-            </code>
-            {c.timeoutSec !== undefined && (
-              <span className="shrink-0 text-2xs text-muted-foreground">
-                · {duration(c.timeoutSec * 1000)} limit
-              </span>
-            )}
-          </li>
-        ))}
+        {checks.commands.map((c) => {
+          const base = `${c.command}:${c.timeoutSec ?? ""}`;
+          const count = (seen.get(base) ?? 0) + 1;
+          seen.set(base, count);
+          return (
+            <li key={`${base}#${count}`} className="flex items-baseline gap-1.5">
+              <code className="min-w-0 truncate font-mono text-[12px]" title={c.command}>
+                {c.command}
+              </code>
+              {c.timeoutSec !== undefined && (
+                <span className="shrink-0 text-2xs text-muted-foreground">
+                  · {duration(c.timeoutSec * 1000)} limit
+                </span>
+              )}
+            </li>
+          );
+        })}
       </ul>
       <span className="block text-2xs text-muted-foreground">
         {checks.untilPass
@@ -158,14 +164,54 @@ function ContextWindow({ session }: { session: Session }) {
   );
 }
 
-/** Session metadata, usage and what's loaded into its context (§8.4, §12.4). */
 export function DetailsPanel({ session }: { session: Session }) {
   const muted = useVoiceStore((s) => Boolean(s.muted[session.id]));
   const setMuted = useVoiceStore((s) => s.setMuted);
 
   return (
-    <div className="h-full space-y-5 overflow-y-auto p-4 scroll-thin">
-      <section className="divide-y divide-[var(--line,var(--border))] rounded-xl border border-[var(--line,var(--border))] bg-[var(--s2,var(--card))]/50 px-3.5 py-1 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
+    <div className="h-full space-y-4 overflow-y-auto p-4 scroll-thin">
+      <AuthoritySummary
+        heading="Verified session summary"
+        items={[
+          {
+            key: "status",
+            label: "Status",
+            value: statusLabel[session.status],
+          },
+          {
+            key: "work-key",
+            label: "Work key",
+            value: <code className="font-mono text-[12px]">{session.workKey}</code>,
+          },
+          {
+            key: "autonomy",
+            label: "Autonomy",
+            value: <AutonomyBadge level={session.autonomy} />,
+          },
+          ...(session.checks && session.checks.commands.length > 0
+            ? [
+                {
+                  key: "checks",
+                  label: "Check gate",
+                  value: `${session.checks.commands.length} configured${session.checks.untilPass ? ` · up to ${session.checks.maxRounds} rounds` : ""}`,
+                },
+              ]
+            : []),
+        ]}
+      />
+
+      <section
+        aria-label="Stable session fields"
+        className="divide-y divide-[var(--line,var(--border))] rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-1 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      >
+        <div className="flex items-center justify-between py-2">
+          <span className="text-3xs font-semibold tracking-wider text-[var(--fg3,var(--muted-foreground))] uppercase">
+            Stable fields
+          </span>
+          <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
+            Contract
+          </span>
+        </div>
         <Row label="Status">
           {statusLabel[session.status]}
           {session.progress && (
@@ -175,9 +221,6 @@ export function DetailsPanel({ session }: { session: Session }) {
         <Row label="Purpose">{session.purpose}</Row>
         <Row label="Work key">
           <code className="font-mono text-[12px]">{session.workKey}</code>
-        </Row>
-        <Row label="Started by">
-          {startedByLabel[session.startedBy.kind]} · {ago(session.createdAt)}
         </Row>
         {session.forkedFrom && <ForkedFromRow origin={session.forkedFrom} />}
         <Row label="Provider">
@@ -206,7 +249,6 @@ export function DetailsPanel({ session }: { session: Session }) {
             </code>
           </Row>
         ) : (
-          // Runs in place: in the project folder, or the folder it was started in.
           <Row label="Folder">
             <code className="font-mono text-[11.5px] text-muted-foreground">{session.cwd}</code>
           </Row>
@@ -218,26 +260,47 @@ export function DetailsPanel({ session }: { session: Session }) {
         )}
       </section>
 
-      <ContextWindow session={session} />
-
-      <LoadedConfig session={session} />
-      <div className="flex items-center justify-between gap-3 text-[13px]">
-        <span>
-          Read this session aloud
-          <span className="block text-2xs text-muted-foreground">
-            When read-aloud is on in Settings › Voice
-          </span>
-        </span>
-        <Switch
-          checked={!muted}
-          onCheckedChange={(on) => setMuted(session.id, !on)}
-          aria-label="Read this session aloud"
-        />
+      <div className="rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1)]">
+        <ContextWindow session={session} />
       </div>
-      <p className="flex items-center gap-1.5 text-3xs text-muted-foreground/70">
-        <Brain className="size-3" /> Session {session.id} · resumable
-        {session.resumeToken ? "" : " after first turn"}
-      </p>
+
+      <details
+        className="group rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] shadow-[var(--lift-1)]"
+        data-testid="details-diagnostics"
+      >
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-2xs font-medium text-[var(--fg2,var(--foreground))] [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-1.5">
+            <ChevronDown className="size-3.5 text-[var(--fg3,var(--muted-foreground))] transition-transform group-open:rotate-180" />
+            Diagnostics
+          </span>
+          <span className="text-3xs text-[var(--fg4,var(--muted-foreground))]">
+            May change without notice
+          </span>
+        </summary>
+        <div className="space-y-4 border-t border-[var(--line,var(--border))] px-3.5 py-3">
+          <Row label="Started by">
+            {startedByLabel[session.startedBy.kind]} · {ago(session.createdAt)}
+          </Row>
+          <LoadedConfig session={session} />
+          <div className="flex items-center justify-between gap-3 text-[13px]">
+            <span>
+              Read this session aloud
+              <span className="block text-2xs text-muted-foreground">
+                When read-aloud is on in Settings › Voice
+              </span>
+            </span>
+            <Switch
+              checked={!muted}
+              onCheckedChange={(on) => setMuted(session.id, !on)}
+              aria-label="Read this session aloud"
+            />
+          </div>
+          <p className="flex items-center gap-1.5 text-3xs text-muted-foreground/70">
+            <Brain className="size-3" /> Session {session.id} · resumable
+            {session.resumeToken ? "" : " after first turn"}
+          </p>
+        </div>
+      </details>
     </div>
   );
 }

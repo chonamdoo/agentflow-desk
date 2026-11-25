@@ -13,9 +13,9 @@ import {
   draftProblems,
   toCreateRequest,
 } from "@/components/automations/draft";
+import { ToggleSwitch } from "@/components/automations/form-bits";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { automationKeys, runResultText, useAutomationTemplates } from "@/lib/automations";
 import { localTimezone } from "@/lib/cron";
@@ -140,13 +140,18 @@ export function NewAutomationPage({
         }
         actions={
           <>
-            <span className="mr-2 flex items-center gap-2 text-xs text-muted-foreground">
-              <Switch checked={enabled} onCheckedChange={setEnabled} aria-label="Start enabled" />
+            <span className="mr-2 flex items-center gap-2 t-2xs ink3">
+              <ToggleSwitch
+                checked={enabled}
+                onCheckedChange={setEnabled}
+                aria-label="Start enabled"
+              />
               {enabled ? "Starts on" : "Starts off"}
             </span>
             <Button
               size="sm"
               variant="outline"
+              className="btn sm"
               disabled={problems.length > 0 || create.isPending}
               onClick={() => submit(true)}
             >
@@ -154,6 +159,8 @@ export function NewAutomationPage({
             </Button>
             <Button
               size="sm"
+              variant="action"
+              className="btn action sm"
               disabled={problems.length > 0 || create.isPending}
               title={problems.join(" ")}
               onClick={() => submit(false)}

@@ -1,8 +1,9 @@
 import type { UsageDimension, UsageQuery } from "@codeden/contracts";
-import { ChartColumnBig, Download, Info, X } from "lucide-react";
+import { ChartColumnBig, Download, X } from "lucide-react";
 import { useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
+import { DsIcon } from "@/components/ui/design-system";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useRateLimits, useUsageApi, useUsageReport } from "@/components/usage/api";
 import { AutomationSpend } from "@/components/usage/automation-spend";
@@ -45,7 +46,7 @@ function toQuery(range: UsageRange, filters: Filter[]): UsageQuery {
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="space-y-3">
-      <h2 className="text-[15.5px] font-semibold tracking-[-0.012em]">{title}</h2>
+      <h2 className="t-title text-fg">{title}</h2>
       {children}
     </section>
   );
@@ -127,22 +128,25 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
                 type="button"
                 onClick={() => setFilters((fs) => fs.filter((x) => x.field !== f.field))}
                 aria-label={`Remove filter ${FIELD_NAMES[f.field]}: ${f.label}`}
-                className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,var(--s2,var(--card)))] pr-2 pl-3 text-xs shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_35%,transparent)] transition-colors hover:bg-[color-mix(in_oklch,var(--ember,var(--primary))_18%,var(--s2,var(--card)))]"
+                className="chip h-7 pr-2 pl-3"
               >
-                <span className="text-muted-foreground">{FIELD_NAMES[f.field]}</span>
-                <span className="font-medium">{f.label}</span>
-                <X className="size-3" />
+                <span className="text-fg4">{FIELD_NAMES[f.field]}</span>
+                <span className="font-semibold text-fg">{f.label}</span>
+                <X className="size-3 text-fg3" />
               </button>
             ))}
           </div>
 
           {data && isApiEquivalent(data.billing) && (
-            <div className="flex items-start gap-2.5 rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--status-running)_28%,var(--border))] bg-[color-mix(in_oklch,var(--status-running)_5%,var(--s1,var(--card)))] px-3.5 py-2.5 text-xs text-muted-foreground shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
-              <Info className="mt-0.5 size-3.5 shrink-0 text-status-running" />
+            <div
+              data-testid="usage-api-equivalent-banner"
+              className="card flex items-start gap-2.5 px-4 py-3 text-xs text-fg2 shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_color-mix(in_oklch,var(--running)_28%,transparent)]"
+            >
+              <DsIcon name="info" size={15} className="mt-0.5 shrink-0 text-[var(--running)]" />
               <p>
-                Costs are <span className="font-medium text-foreground">API-equivalent</span>: you
-                use a subscription login, so this is what the same work would cost on API credits,
-                not what you are billed. Figures marked ≈ are estimated from the price table.
+                Costs are <strong className="font-semibold text-fg">API-equivalent</strong>: you use
+                a subscription login, so this is what the same work would cost on API credits, not
+                what you are billed. Figures marked ≈ are estimated from the price table.
               </p>
             </div>
           )}
@@ -176,9 +180,9 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
                 onPick={pick}
               />
               {drill && (
-                <section className="rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_45%,var(--border))] bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
-                  <div className="flex items-center gap-2 border-b border-border px-4 py-3">
-                    <h2 className="text-[14px] font-semibold tracking-[-0.01em]">
+                <section className="card overflow-hidden border-[color-mix(in_oklch,var(--running)_40%,var(--line))]">
+                  <div className="flex items-center gap-2 border-b border-line px-4 py-3">
+                    <h2 className="t-ui font-semibold text-fg">
                       Sessions behind {longDay(drill.day)} · {drill.label}
                     </h2>
                     <Button
@@ -191,7 +195,7 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
                       <X />
                     </Button>
                   </div>
-                  <div className="px-2">
+                  <div className="overflow-x-auto">
                     <TopSessionsTable sessions={drilled.data?.topSessions ?? []} limit={25} />
                   </div>
                 </section>
@@ -201,7 +205,7 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
               </Section>
               <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
                 <Section title="Top sessions by cost">
-                  <div className="rounded-[var(--r-xl,16px)] border border-border bg-card px-2 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+                  <div className="card overflow-x-auto">
                     <TopSessionsTable sessions={data.topSessions} />
                   </div>
                 </Section>

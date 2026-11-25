@@ -219,18 +219,14 @@ export function AfCardRow({
       data-testid={`af-card-${cardKey}`}
       data-state={card.card_state}
       className={cn(
-        "rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] transition-all",
-        card.card_state === "NEEDS_YOU" &&
-          "border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)]",
+        "px-4 py-3.5 transition-colors [box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none]",
+        card.card_state === "NEEDS_YOU" && "bg-[color-mix(in_oklch,var(--needs)_5%,var(--s1))]",
         isSelected &&
-          "border-[color-mix(in_oklch,var(--ember,var(--primary))_55%,transparent)] bg-[var(--s2,var(--card))] ring-1 ring-[color-mix(in_oklch,var(--ember,var(--primary))_35%,transparent)]",
+          "bg-[var(--s2)] [box-shadow:inset_2px_0_0_var(--ember),inset_0_-1px_0_var(--line)]",
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-mono text-xs font-semibold tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
-            {card.title || cardKey}
-          </span>
           <span
             data-testid="af-card-state"
             className={cn(
@@ -241,10 +237,11 @@ export function AfCardRow({
             <CardStateGlyph state={card.card_state} />
             {card.card_state}
           </span>
+          <span className="t-ui font-semibold text-[var(--fg)]">{card.title || cardKey}</span>
           {card.refused && (
             <span
               data-testid="af-card-refused"
-              className="inline-flex items-center rounded-full border border-[color-mix(in_oklch,var(--refusal,oklch(0.705_0.050_250))_34%,transparent)] bg-[color-mix(in_oklch,var(--refusal,oklch(0.705_0.050_250))_12%,transparent)] px-2 py-0.5 font-mono text-2xs text-[var(--refusal,oklch(0.705_0.050_250))]"
+              className="inline-flex items-center rounded-full border border-[color-mix(in_oklch,var(--refusal)_36%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_14%,transparent)] px-2 py-0.5 font-mono text-2xs text-[var(--refusal)]"
             >
               시작 거부: {card.refused}
             </span>
@@ -252,7 +249,7 @@ export function AfCardRow({
           {grade && (
             <span
               data-testid="af-scope-grade"
-              className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-3xs font-medium text-[var(--fg2,var(--secondary-foreground))]"
+              className="chip t-3xs py-0.5 font-mono text-[var(--fg2)]"
             >
               Grade: {grade}
             </span>
@@ -260,7 +257,7 @@ export function AfCardRow({
           {containment && (
             <span
               data-testid="af-scope-containment"
-              className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-3xs font-medium text-[var(--fg3,var(--secondary-foreground))]"
+              className="chip t-3xs py-0.5 font-mono text-[var(--fg3)]"
             >
               {containment}
             </span>
@@ -268,7 +265,7 @@ export function AfCardRow({
           {cleanupPending.length > 0 && (
             <span
               data-testid="af-cleanup-pending"
-              className="inline-flex items-center rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,transparent)] px-2 py-0.5 font-mono text-3xs font-medium text-[var(--needs,var(--status-waiting))]"
+              className="inline-flex items-center rounded-full border border-[color-mix(in_oklch,var(--needs)_35%,transparent)] bg-[color-mix(in_oklch,var(--needs)_12%,transparent)] px-2 py-0.5 font-mono text-3xs font-medium text-[var(--needs)]"
             >
               정리 대기:{" "}
               {cleanupPending
@@ -284,10 +281,9 @@ export function AfCardRow({
             data-testid={`af-card-select-run-${card.run}`}
             onClick={() => onSelectRun?.(card.run === selectedRunId ? null : (card.run ?? null))}
             className={cn(
-              "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-2xs transition-colors cursor-pointer",
-              isSelected
-                ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_45%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] text-[var(--fg,var(--foreground))]"
-                : "border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--fg3,var(--muted-foreground))] hover:text-[var(--fg,var(--foreground))]",
+              "chip t-3xs cursor-pointer py-0.5 font-mono transition-colors",
+              isSelected &&
+                "text-[var(--fg)] [box-shadow:inset_0_0_0_1px_color-mix(in_oklch,var(--ember)_48%,transparent)]",
             )}
           >
             run: {card.run}
@@ -295,18 +291,13 @@ export function AfCardRow({
         )}
       </div>
 
-      <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-[var(--fg3,var(--muted-foreground))]">
-        {card.origin && <span className="font-mono">출처: {card.origin}</span>}
+      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-3xs text-[var(--fg4)]">
+        {card.origin && <span>출처: {card.origin}</span>}
         {card.provider && <span>모델: {card.provider}</span>}
-        {card.host && <span className="font-mono">호스트: {card.host}</span>}
-        {matchingRun?.worktree && (
-          <span className="truncate font-mono">경로: {matchingRun.worktree}</span>
-        )}
+        {card.host && <span>호스트: {card.host}</span>}
+        {matchingRun?.worktree && <span className="truncate">경로: {matchingRun.worktree}</span>}
         {card.card_state === "QUEUED" && (
-          <span
-            data-testid="af-card-queued-note"
-            className="font-mono text-[var(--refusal,oklch(0.705_0.050_250))]"
-          >
+          <span data-testid="af-card-queued-note" className="text-[var(--refusal)]">
             동시 실행 상한 대기 중
             {capacity && capacity.max_live_runs > 0
               ? ` (${capacity.counted}/${capacity.max_live_runs})`
@@ -322,10 +313,10 @@ export function AfCardRow({
               target="_blank"
               rel="noreferrer"
               className={cn(
-                "font-mono hover:underline",
+                "hover:underline",
                 matchingPr.merged || card.card_state === "MERGED"
-                  ? "text-[var(--merged,oklch(0.745_0.140_302))]"
-                  : "text-[var(--human,oklch(0.735_0.145_212))]",
+                  ? "text-[var(--merged)]"
+                  : "text-[var(--human)]",
               )}
             >
               PR{matchingPr.merged || card.card_state === "MERGED" ? " 병합됨" : ""}
@@ -335,10 +326,9 @@ export function AfCardRow({
             <span
               data-testid="af-card-pr-link"
               className={cn(
-                "font-mono",
                 matchingPr.merged || card.card_state === "MERGED"
-                  ? "text-[var(--merged,oklch(0.745_0.140_302))]"
-                  : "text-[var(--human,oklch(0.735_0.145_212))]",
+                  ? "text-[var(--merged)]"
+                  : "text-[var(--human)]",
               )}
             >
               PR{matchingPr.merged || card.card_state === "MERGED" ? " 병합됨" : ""}
@@ -351,25 +341,22 @@ export function AfCardRow({
         <div
           role="alert"
           data-testid="af-aborting-slow-notice"
-          className="mt-3 rounded-lg border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3 py-2.5 text-xs text-[var(--needs,var(--status-waiting))] space-y-1"
+          className="mt-3 space-y-1 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-3.5 py-2.5 text-xs text-[var(--needs)]"
         >
           <div className="flex items-center gap-1.5 font-medium">
             <AlertTriangle className="size-3.5 shrink-0" />
             <span>{ABORTING_SLOW_HEADING}</span>
           </div>
-          <p className="text-2xs text-[var(--fg2,var(--foreground))]/90">
-            <code className="rounded bg-[var(--sunk,var(--muted))] px-1 py-0.5 font-mono">
-              af doctor
-            </code>{" "}
-            및{" "}
-            <code className="rounded bg-[var(--sunk,var(--muted))] px-1 py-0.5 font-mono">
+          <p className="text-2xs text-[var(--fg2)]">
+            <code className="rounded bg-[var(--sunk)] px-1 py-0.5 font-mono">af doctor</code> 및{" "}
+            <code className="rounded bg-[var(--sunk)] px-1 py-0.5 font-mono">
               af status --all --board
             </code>
             {card.run ? (
               <>
                 {" "}
                 실행 후 필요하면{" "}
-                <code className="rounded bg-[var(--sunk,var(--muted))] px-1 py-0.5 font-mono">
+                <code className="rounded bg-[var(--sunk)] px-1 py-0.5 font-mono">
                   af reconcile --run {card.run}
                 </code>{" "}
                 또는 프로세스 목록을 확인하세요.
@@ -379,14 +366,12 @@ export function AfCardRow({
             )}
           </p>
           {recoverySteps.length > 0 && (
-            <div className="font-mono text-3xs text-[var(--fg3,var(--muted-foreground))]">
-              {recoverySteps.join(" · ")}
-            </div>
+            <div className="font-mono text-3xs text-[var(--fg3)]">{recoverySteps.join(" · ")}</div>
           )}
         </div>
       )}
 
-      <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-[var(--line,var(--border))] pt-2.5">
+      <div className="mt-3 flex flex-wrap items-center gap-1.5">
         {(card.card_state === "CANCELLED" || card.card_state === "MERGED") && (
           <Button
             size="sm"
@@ -486,7 +471,7 @@ export function AfCardRow({
               variant="default"
               disabled={busy}
               data-testid="af-action-merge"
-              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+              className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
               onClick={() =>
                 void executeAf(
                   "merge",

@@ -25,82 +25,6 @@ const SECRET_SUFFIXES: &[&[u8]] = &[
     b"_AUTH",
 ];
 
-const ALLOWED_EXACT: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "USERNAME",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "LANGUAGE",
-    "TERM",
-    "COLORTERM",
-    "TERM_PROGRAM",
-    "TERM_PROGRAM_VERSION",
-    "FORCE_COLOR",
-    "NO_COLOR",
-    "CLICOLOR",
-    "CLICOLOR_FORCE",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "TZ",
-    "CI",
-    "SHLVL",
-    "PWD",
-    "OLDPWD",
-    "EDITOR",
-    "VISUAL",
-    "PAGER",
-    "DISPLAY",
-    "WAYLAND_DISPLAY",
-    "SYSTEMROOT",
-    "SYSTEMDRIVE",
-    "COMSPEC",
-    "WINDIR",
-    "OS",
-    "PATHEXT",
-    "PROCESSOR_ARCHITECTURE",
-    "NUMBER_OF_PROCESSORS",
-    "USERPROFILE",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "COMMONPROGRAMFILES",
-    "COMMONPROGRAMFILES(X86)",
-    "NODE_ENV",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-    "BUN_INSTALL",
-    "PNPM_HOME",
-    "VOLTA_HOME",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "GEMINI_CLI_HOME",
-    "CURSOR_CONFIG_DIR",
-    "GH_CONFIG_DIR",
-    "GOOGLE_CLOUD_PROJECT",
-    "GOOGLE_CLOUD_LOCATION",
-    "GOOGLE_GEMINI_BASE_URL",
-    "OPENCODE_CONFIG_CONTENT",
-    "OPENCODE_CONFIG",
-    "OPENCODE_CONFIG_DIR",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "AGENT_FLOW_STATE_ROOT",
-    "AF_RUN",
-    "AF_RUN_ID",
-    "AF_SCOPE_LEAF",
-    "AF_CARD_ID",
-];
-
 const ALLOWED_IDENT_PREFIXES: &[&[u8]] = &[b"LC_", b"XDG_", b"AGENT_FLOW_"];
 
 pub fn is_valid_env_key(key: &str) -> bool {
@@ -131,52 +55,120 @@ fn matches_ident_prefix(key: &str, prefix: &[u8]) -> bool {
 
 pub fn is_secret_env_key(key: &str) -> bool {
     let bytes = key.as_bytes();
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if !matches!(
+        last.to_ascii_uppercase(),
+        b'Y' | b'T' | b'N' | b'D' | b'S' | b'L' | b'H'
+    ) {
+        return false;
+    }
     SECRET_SUFFIXES.iter().any(|suffix| {
         bytes.len() >= suffix.len()
             && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
     })
 }
 
-fn to_upper_set(keys: &BTreeSet<String>) -> BTreeSet<String> {
-    keys.iter().map(|key| key.to_uppercase()).collect()
+fn matches_any_ci(candidates: &[&str], key: &str) -> bool {
+    candidates.iter().any(|c| c.eq_ignore_ascii_case(key))
 }
 
-fn is_allowed_with_upper_sets(
-    key: &str,
-    allow_upper: &BTreeSet<String>,
-    strip_upper: &BTreeSet<String>,
-) -> bool {
+fn is_allowed_exact_ci(key: &str) -> bool {
+    let candidates: &[&str] = match key.len() {
+        2 => &["CI", "OS", "TZ"],
+        3 => &["PWD", "TMP"],
+        4 => &["HOME", "LANG", "PATH", "TEMP", "TERM", "USER"],
+        5 => &["PAGER", "SHELL", "SHLVL"],
+        6 => &["AF_RUN", "EDITOR", "OLDPWD", "TMPDIR", "VISUAL", "WINDIR"],
+        7 => &["APPDATA", "COMSPEC", "DISPLAY", "LOGNAME", "PATHEXT"],
+        8 => &[
+            "CLICOLOR", "HOMEPATH", "LANGUAGE", "NODE_ENV", "NO_COLOR", "USERNAME",
+        ],
+        9 => &["AF_RUN_ID", "COLORTERM", "HOMEDRIVE", "PNPM_HOME"],
+        10 => &["AF_CARD_ID", "CODEX_HOME", "SYSTEMROOT", "VOLTA_HOME"],
+        11 => &[
+            "BUN_INSTALL",
+            "FORCE_COLOR",
+            "PROGRAMDATA",
+            "SYSTEMDRIVE",
+            "USERPROFILE",
+        ],
+        12 => &[
+            "LOCALAPPDATA",
+            "PROGRAMFILES",
+            "SSL_CERT_DIR",
+            "TERM_PROGRAM",
+        ],
+        13 => &["AF_SCOPE_LEAF", "GH_CONFIG_DIR", "SSL_CERT_FILE"],
+        14 => &["CLICOLOR_FORCE"],
+        15 => &["GEMINI_CLI_HOME", "OPENCODE_CONFIG", "WAYLAND_DISPLAY"],
+        17 => &[
+            "CLAUDE_CONFIG_DIR",
+            "CURSOR_CONFIG_DIR",
+            "PROGRAMFILES(X86)",
+        ],
+        18 => &["COMMONPROGRAMFILES"],
+        19 => &["NODE_EXTRA_CA_CERTS", "OPENCODE_CONFIG_DIR"],
+        20 => &[
+            "GOOGLE_CLOUD_PROJECT",
+            "NUMBER_OF_PROCESSORS",
+            "TERM_PROGRAM_VERSION",
+        ],
+        21 => &["AGENT_FLOW_STATE_ROOT", "GOOGLE_CLOUD_LOCATION"],
+        22 => &[
+            "CLAUDE_CODE_USE_VERTEX",
+            "GOOGLE_GEMINI_BASE_URL",
+            "PROCESSOR_ARCHITECTURE",
+        ],
+        23 => &[
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "COMMONPROGRAMFILES(X86)",
+            "OPENCODE_CONFIG_CONTENT",
+        ],
+        _ => return false,
+    };
+    matches_any_ci(candidates, key)
+}
+
+fn contains_ci(set: &BTreeSet<String>, key: &str) -> bool {
+    !set.is_empty() && set.iter().any(|item| item.eq_ignore_ascii_case(key))
+}
+
+fn is_allowed_ci(key: &str, allow: &BTreeSet<String>, strip: &BTreeSet<String>) -> bool {
     if !is_valid_env_key(key) {
         return false;
     }
-    let upper = key.to_uppercase();
-    if strip_upper.contains(&upper) {
+    if contains_ci(strip, key) {
         return false;
     }
-    if starts_with_ci(key, b"CODEDEN_")
-        || starts_with_ci(key, b"AF_TEST_")
-        || BLOCKED_EXACT.contains(&upper.as_str())
+    let first = key.as_bytes()[0].to_ascii_uppercase();
+    if matches!(first, b'A' | b'C' | b'D' | b'E')
+        && (starts_with_ci(key, b"CODEDEN_")
+            || starts_with_ci(key, b"AF_TEST_")
+            || BLOCKED_EXACT.iter().any(|b| b.eq_ignore_ascii_case(key)))
     {
         return false;
     }
-    if allow_upper.contains(&upper) {
+    if contains_ci(allow, key) {
         return true;
     }
     if is_secret_env_key(key) {
         return false;
     }
-    if ALLOWED_EXACT.contains(&upper.as_str()) {
+    if matches!(first, b'L' | b'X' | b'A')
+        && ALLOWED_IDENT_PREFIXES
+            .iter()
+            .any(|prefix| matches_ident_prefix(key, prefix))
+    {
         return true;
     }
-    ALLOWED_IDENT_PREFIXES
-        .iter()
-        .any(|prefix| matches_ident_prefix(key, prefix))
+    is_allowed_exact_ci(key)
 }
 
 pub fn should_keep_key(key: &str, allow: &BTreeSet<String>, strip: &BTreeSet<String>) -> bool {
-    let allow_upper = to_upper_set(allow);
-    let strip_upper = to_upper_set(strip);
-    is_allowed_with_upper_sets(key, &allow_upper, &strip_upper)
+    is_allowed_ci(key, allow, strip)
 }
 
 pub fn sanitize_map(
@@ -184,13 +176,9 @@ pub fn sanitize_map(
     allow: &BTreeSet<String>,
     strip: &BTreeSet<String>,
 ) -> BTreeMap<String, String> {
-    let allow_upper = to_upper_set(allow);
-    let strip_upper = to_upper_set(strip);
     let mut output = BTreeMap::new();
     for (key, value) in input {
-        if !is_valid_env_value(value)
-            || !is_allowed_with_upper_sets(key, &allow_upper, &strip_upper)
-        {
+        if !is_valid_env_value(value) || !is_allowed_ci(key, allow, strip) {
             continue;
         }
         output.insert(key.clone(), value.clone());
@@ -198,31 +186,36 @@ pub fn sanitize_map(
     output
 }
 
-pub fn sanitize_to_json_string(
+pub fn sanitize_to_json_into(
     input: &BTreeMap<String, String>,
     allow: &BTreeSet<String>,
     strip: &BTreeSet<String>,
-) -> String {
-    let allow_upper = to_upper_set(allow);
-    let strip_upper = to_upper_set(strip);
-    let mut out = String::with_capacity(input.len() * 24 + 2);
+    out: &mut String,
+) {
     out.push('{');
     let mut first = true;
     for (key, value) in input {
-        if !is_valid_env_value(value)
-            || !is_allowed_with_upper_sets(key, &allow_upper, &strip_upper)
-        {
+        if !is_valid_env_value(value) || !is_allowed_ci(key, allow, strip) {
             continue;
         }
         if !first {
             out.push(',');
         }
         first = false;
-        json::write_escaped_string(key, &mut out);
+        json::write_escaped_string(key, out);
         out.push(':');
-        json::write_escaped_string(value, &mut out);
+        json::write_escaped_string(value, out);
     }
     out.push('}');
+}
+
+pub fn sanitize_to_json_string(
+    input: &BTreeMap<String, String>,
+    allow: &BTreeSet<String>,
+    strip: &BTreeSet<String>,
+) -> String {
+    let mut out = String::with_capacity(input.len() * 24 + 2);
+    sanitize_to_json_into(input, allow, strip, &mut out);
     out
 }
 
@@ -278,20 +271,24 @@ pub fn parse_env_json(raw: &str) -> ExecResult<BTreeMap<String, String>> {
     Ok(map)
 }
 
-pub fn read_bounded_utf8<R: Read>(mut reader: R) -> ExecResult<String> {
+pub fn read_bounded_utf8_with_limit<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    label: &str,
+) -> ExecResult<String> {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         let count = reader
             .read(&mut chunk)
-            .map_err(|err| ExecError::io(format!("failed reading env json from stdin: {err}")))?;
+            .map_err(|err| ExecError::io(format!("failed reading {label} from stdin: {err}")))?;
         if count == 0 {
             break;
         }
-        if bytes.len() + count > MAX_ENV_JSON_BYTES {
+        if bytes.len() + count > max_bytes {
             return Err(ExecError::new(
                 "input_too_large",
-                format!("env json exceeds {MAX_ENV_JSON_BYTES} bytes"),
+                format!("{label} exceeds {max_bytes} bytes"),
                 2,
             ));
         }
@@ -304,6 +301,10 @@ pub fn read_bounded_utf8<R: Read>(mut reader: R) -> ExecResult<String> {
             2,
         )
     })
+}
+
+pub fn read_bounded_utf8<R: Read>(reader: R) -> ExecResult<String> {
+    read_bounded_utf8_with_limit(reader, MAX_ENV_JSON_BYTES, "env json")
 }
 
 pub fn to_json_object(env_map: &BTreeMap<String, String>) -> JsonValue {

@@ -1,3 +1,4 @@
+import type { StopReason, VerifiedScopeReceipt } from "@codeden/contracts";
 import type {
   ActionTicket,
   BotLibraryEntry,
@@ -15,6 +16,8 @@ import type { CreateBotFormValues } from "./bot-create-modal";
 import type {
   BotRoomSummary,
   BotRosterItem,
+  FirstChatProposalItem,
+  GuaranteeGradeBadgeInfo,
   LiveComputerFrame,
   WorkspaceLinkItem,
 } from "./bot-workspace";
@@ -22,6 +25,8 @@ import type {
 export interface BotsStatusPayload {
   readonly estop: boolean;
   readonly estopEpoch?: number;
+  readonly policyEpoch?: number;
+  readonly guaranteeGrade?: GuaranteeGradeBadgeInfo;
   readonly runDriverRunning: boolean;
   readonly classBEnabled: boolean;
   readonly arbiterOwner?: string | null;
@@ -42,6 +47,9 @@ export interface BotApiSummaryRow {
   readonly bindingId?: string | null;
   readonly policyEpoch: number;
   readonly state: string;
+  readonly execHostId?: string;
+  readonly originTemplateId?: string | null;
+  readonly avatarSeed?: string;
 }
 
 export interface BotDetailPayload {
@@ -50,6 +58,17 @@ export interface BotDetailPayload {
     readonly harness?: string;
     readonly model?: string;
   } | null;
+  readonly providerPreference?: {
+    readonly harness?: string | null;
+    readonly model?: string | null;
+  } | null;
+  readonly instructionsMd?: string | null;
+  readonly guaranteeGrade?: GuaranteeGradeBadgeInfo | null;
+  readonly estopActive?: boolean;
+  readonly estopEpoch?: number;
+  readonly activeStopReason?: StopReason | null;
+  readonly reviewReceipt?: VerifiedScopeReceipt | null;
+  readonly firstChatProposal?: FirstChatProposalItem | null;
   readonly currentRunId?: string | null;
   readonly computerState?: "idle" | "bot_control" | "wall_wait" | "human_control";
   readonly ephemeralSessions?: ReadonlyArray<{
@@ -76,6 +95,12 @@ export interface BotDetailPayload {
     readonly state: string;
     readonly watchDisabled?: boolean;
     readonly lastTickResult?: string | null;
+    readonly title?: string | null;
+    readonly promptMd?: string | null;
+    readonly cron?: string | null;
+    readonly scheduleMode?: "daily" | "weekly" | "interval" | "off" | "first_chat" | null;
+    readonly timeOfDay?: string | null;
+    readonly daysOfWeek?: readonly string[] | null;
   }>;
   readonly deliverables?: ReadonlyArray<{
     readonly deliverableId: string;
@@ -210,8 +235,19 @@ export function mergeBotDetailIntoRosterItem(
     status: mapBotStateToStatus(bot.state),
     autonomyLevel: clampAutonomyLevel(bot.autonomyLevel),
     soulSha256: bot.soulSha256 ?? base.soulSha256,
-    modelLabel: detail.providerBinding?.model ?? base.modelLabel,
-    harnessLabel: detail.providerBinding?.harness ?? `tier-${bot.execTier}`,
+    modelLabel:
+      detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel,
+    harnessLabel:
+      detail.providerBinding?.harness ??
+      detail.providerPreference?.harness ??
+      `tier-${bot.execTier}`,
+    ...(detail.guaranteeGrade ? { guaranteeGrade: detail.guaranteeGrade } : {}),
+    ...(detail.activeStopReason !== undefined ? { activeStopReason: detail.activeStopReason } : {}),
+    ...(detail.reviewReceipt !== undefined ? { reviewReceipt: detail.reviewReceipt } : {}),
+    ...(detail.firstChatProposal !== undefined
+      ? { firstChatProposal: detail.firstChatProposal }
+      : {}),
+    ...(detail.instructionsMd !== undefined ? { instructionsMd: detail.instructionsMd } : {}),
     currentRunId: detail.currentRunId ?? null,
     computerState: detail.computerState ?? base.computerState,
     ephemeralSessions: (detail.ephemeralSessions ?? []).map((sess) => ({
@@ -242,10 +278,15 @@ export function mergeBotDetailIntoRosterItem(
     })),
     routines: (detail.routines ?? []).map((r) => ({
       routineId: r.routineId,
-      name: r.routineId,
+      name: r.title?.trim() || r.routineId,
       triggerKind: r.triggerKind,
       precheckStatus: mapPrecheckStatus(r.state, r.watchDisabled),
       lastTickResult: r.lastTickResult ?? r.state,
+      ...(r.promptMd ? { promptMd: r.promptMd } : {}),
+      ...(r.scheduleMode ? { scheduleMode: r.scheduleMode } : {}),
+      ...(r.timeOfDay ? { timeOfDay: r.timeOfDay } : {}),
+      ...(Array.isArray(r.daysOfWeek) ? { daysOfWeek: r.daysOfWeek } : {}),
+      ...(r.cron !== undefined ? { cron: r.cron } : {}),
     })),
     deliverables: (detail.deliverables ?? []).map((d) => ({
       artifactId: d.deliverableId,
@@ -267,7 +308,7 @@ export function mergeBotDetailIntoRosterItem(
   };
 }
 
-export function buildPackRecipeFiles(pack: ScenarioPackV1): ImportBundleFile[] {
+function buildPackRecipeFiles(pack: ScenarioPackV1): ImportBundleFile[] {
   const recipe = {
     schema: "agentflow.bot-recipe/2",
     name: pack.title,
@@ -560,7 +601,8 @@ export async function deleteBot(
     if (!res.ok) {
       return { ok: false, error: await readApiErrorMessage(res, "Archive bot failed") };
     }
-    return { ok: true };
+    const archiveOutcome: { ok: true } = { ok: true };
+    return archiveOutcome;
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
@@ -682,7 +724,8 @@ export async function postControlHandoff(
     if (!res.ok) {
       return { ok: false, error: await readApiErrorMessage(res, "Dispatch failed") };
     }
-    return { ok: true };
+    const controlOutcome: { ok: true } = { ok: true };
+    return controlOutcome;
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
@@ -716,7 +759,8 @@ export async function dispatchCardTicket(
       if (!res.ok) {
         return { ok: false, error: await readApiErrorMessage(res, "Answer dispatch failed") };
       }
-      return { ok: true };
+      const answerOutcome: { ok: true } = { ok: true };
+      return answerOutcome;
     } catch {
       return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
     }
@@ -755,16 +799,33 @@ export async function dispatchCardTicket(
     if (!dispatchRes.ok) {
       return { ok: false, error: await readApiErrorMessage(dispatchRes, "Dispatch failed") };
     }
-    return { ok: true };
+    const ticketOutcome: { ok: true } = { ok: true };
+    return ticketOutcome;
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+async function fetchLivePolicyEpoch(): Promise<number> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/status`, {
+      credentials: "include",
+    });
+    if (!res.ok) return 1;
+    const status = (await res.json()) as { policyEpoch?: number; estopEpoch?: number };
+    const candidate = status.policyEpoch ?? status.estopEpoch;
+    return typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 1
+      ? candidate
+      : 1;
+  } catch {
+    return 1;
   }
 }
 
 export async function previewPackInstall(
   pack: ScenarioPackV1,
 ): Promise<
-  | { ok: true; preview: PackInstallPreview; files: ImportBundleFile[] }
+  | { ok: true; preview: PackInstallPreview; files: ImportBundleFile[]; policyEpoch: number }
   | { ok: false; error: string }
 > {
   const files = buildPackRecipeFiles(pack);
@@ -781,8 +842,14 @@ export async function previewPackInstall(
     if (!res.ok) {
       return { ok: false, error: await readApiErrorMessage(res, "Pack preview failed") };
     }
-    const raw = (await res.json()) as InstallIntentPreview;
-    return { ok: true, preview: toPackInstallPreview(raw, pack.title), files };
+    const raw = (await res.json()) as InstallIntentPreview & { policyEpoch?: number };
+    const policyEpoch =
+      typeof raw.policyEpoch === "number" &&
+      Number.isInteger(raw.policyEpoch) &&
+      raw.policyEpoch >= 1
+        ? raw.policyEpoch
+        : await fetchLivePolicyEpoch();
+    return { ok: true, preview: toPackInstallPreview(raw, pack.title), files, policyEpoch };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
@@ -794,7 +861,12 @@ export async function approveAndCommitPackInstall(params: {
   readonly files: ImportBundleFile[];
   readonly policyEpoch?: number;
 }): Promise<{ ok: true; botId?: string } | { ok: false; error: string }> {
-  const policyEpoch = params.policyEpoch ?? 1;
+  const policyEpoch =
+    typeof params.policyEpoch === "number" &&
+    Number.isInteger(params.policyEpoch) &&
+    params.policyEpoch >= 1
+      ? params.policyEpoch
+      : await fetchLivePolicyEpoch();
   try {
     const createApprovalRes = await fetch(`${serverOrigin}/api/bots/packs/install-approvals`, {
       method: "POST",
@@ -861,7 +933,7 @@ export async function approveAndCommitPackInstall(params: {
   }
 }
 
-export function decodeBase64ToBlob(base64: string, mimeType: string): Blob | null {
+function decodeBase64ToBlob(base64: string, mimeType: string): Blob | null {
   try {
     const binary = atob(base64);
     const bytes = new Uint8Array(binary.length);
@@ -903,7 +975,9 @@ export function subscribeBotComputerStream(params: {
       if (parsed && parsed.type === "status") {
         params.onStatus(parsed);
       }
-    } catch {}
+    } catch {
+      return;
+    }
   };
 
   const handleFrame = (evt: Event) => {
@@ -929,7 +1003,9 @@ export function subscribeBotComputerStream(params: {
           blob,
         );
       }
-    } catch {}
+    } catch {
+      return;
+    }
   };
 
   source.addEventListener("open", handleOpen);

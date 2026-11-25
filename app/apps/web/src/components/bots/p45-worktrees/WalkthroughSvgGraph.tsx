@@ -144,6 +144,7 @@ export function WalkthroughSvgGraph({
           {layout.positioned.map(({ node, x, y }) => {
             const selected = node.nodeId === selectedNodeId;
             const accent = KIND_ACCENT[node.kind];
+            const isHumanGate = node.kind === "guard" || node.kind === "ui";
             return (
               <g key={node.nodeId} data-node-id={node.nodeId}>
                 <rect
@@ -164,9 +165,19 @@ export function WalkthroughSvgGraph({
                     onClick={() => onSelectNode(selected ? null : node.nodeId)}
                     className="flex h-full w-full flex-col items-start justify-center px-2.5 text-left"
                   >
-                    <span className="truncate text-[11px] font-semibold text-foreground">
-                      {node.label.slice(0, 20)}
-                    </span>
+                    <div className="flex w-full items-center justify-between gap-1">
+                      <span className="truncate text-[11px] font-semibold text-foreground">
+                        {node.label.slice(0, 20)}
+                      </span>
+                      <span
+                        className="shrink-0 rounded-full px-1 font-mono text-[8.5px]"
+                        style={{
+                          color: isHumanGate ? "var(--fg, var(--foreground))" : TONE_VARS.done,
+                        }}
+                      >
+                        {isHumanGate ? "human" : "auto"}
+                      </span>
+                    </div>
                     <span className="font-mono text-[10px] text-muted-foreground">
                       {node.kind} ({node.filePaths.length})
                     </span>

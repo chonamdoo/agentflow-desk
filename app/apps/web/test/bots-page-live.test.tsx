@@ -7,7 +7,7 @@ import {
   type WalkthroughGraph,
 } from "@codeden/contracts/bots";
 import { QueryClient } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotCardItem } from "@/components/bots/bot-cards";
 import { MobileNavDrawer } from "@/components/shell/mobile-nav";
@@ -552,7 +552,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     const onTicketDispatched = vi.fn();
-    render(<BotsPage onTicketDispatched={onTicketDispatched} />);
+    renderWithClient(<BotsPage onTicketDispatched={onTicketDispatched} />);
 
     await waitFor(() => {
       expect(screen.getByTestId("needs-you-count").textContent).toBe("4");
@@ -635,8 +635,8 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       });
     });
 
-    const inspector = screen.getByTestId("bot-inspector");
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Live Computer" }));
+    fireEvent.click(screen.getByRole("button", { name: /Chief of Staff/ }));
+    fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
     await waitFor(() => {
       expect(FakeEventSource.instances).toHaveLength(1);
     });
@@ -660,8 +660,9 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(screen.getByTestId("live-computer-frame-panel")).toBeTruthy();
     });
 
-    fireEvent.click(within(inspector).getByRole("button", { name: "Take control" }));
-    fireEvent.click(within(inspector).getByRole("button", { name: "Hand back" }));
+    const livePanel = screen.getByTestId("live-computer-panel");
+    fireEvent.click(within(livePanel).getByRole("button", { name: "Take control" }));
+    fireEvent.click(within(livePanel).getByRole("button", { name: "Hand back" }));
     await waitFor(() => {
       const controlActions = calls
         .filter(
@@ -674,8 +675,11 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(controlActions).toEqual(expect.arrayContaining(["take_control", "hand_back"]));
     });
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Permissions" }));
+    fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
     expect(stream.closed).toBe(true);
+
+    const inspector = screen.getByTestId("bot-inspector");
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Permissions" }));
     fireEvent.change(screen.getByLabelText("Autonomy level"), { target: { value: "1" } });
     await waitFor(() => {
       expect(
@@ -694,7 +698,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
     const modal = screen.getByTestId("bot-pack-installer-modal");
     fireEvent.click(within(modal).getByRole("checkbox"));
-    fireEvent.click(within(modal).getByRole("button", { name: "Confirm L0 Install" }));
+    fireEvent.click(within(modal).getByRole("button", { name: "안전 모드로 추가" }));
     await waitFor(() => {
       expect(
         calls.some((c) => c.method === "POST" && c.path === "/api/bots/packs/install-approvals"),
@@ -753,7 +757,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
   it("reports AgentFlow server unreachable copy without Desk branding when dispatch fails offline", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
 
-    render(
+    renderWithClient(
       <BotsPage
         initialNeedsYouCards={[
           {
@@ -901,7 +905,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     };
 
     try {
-      render(<BotsPage />);
+      renderWithClient(<BotsPage />);
 
       await waitFor(() => {
         expect(wsListener).not.toBeNull();

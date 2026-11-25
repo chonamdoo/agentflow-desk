@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,11 +13,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 
 use af_provider_exec::env;
+use af_provider_exec::envelope;
 use af_provider_exec::harness;
 use af_provider_exec::json::{self, JsonValue};
 use af_provider_exec::lock::{self, VerifyLockRequest};
+use af_provider_exec::mcp_redact;
+use af_provider_exec::rpc;
 use af_provider_exec::scope;
 use af_provider_exec::sha256;
+use af_provider_exec::shim_report;
+use af_provider_exec::skill_manifest;
 
 const PARITY_FIXTURE_JSON: &str =
     include_str!("../../../app/packages/providers/test/parity/provider-exec-parity.json");
@@ -640,5 +645,435 @@ fn parity_fixture_self_test_matches_env_lock_secret_scope_and_harness() {
         assert_eq!(entry.spawnable, expected_spawnable);
     }
 
+    for case in as_array(&root, "scopeUnknownCases") {
+        let obj = case.as_object().expect("scopeUnknownCase");
+        let provider = obj
+            .get("provider")
+            .and_then(JsonValue::as_str)
+            .expect("provider");
+        let scoped = matches!(obj.get("scoped"), Some(JsonValue::Bool(true)));
+        let expected_err = obj
+            .get("rustErrorCode")
+            .and_then(JsonValue::as_str)
+            .expect("rustErrorCode");
+        let err = scope::check_scope(provider, scoped).expect_err("unknown scope must fail");
+        assert_eq!(err.code, expected_err);
+    }
+
+    let skill_dir = dir.join("skill");
+    fs::create_dir_all(skill_dir.join("references")).expect("skill refs");
+    let skill_md = b"# Skill\nBody\n";
+    let ref_guide = b"Reference guide\n";
+    let outside_txt = b"outside secret";
+    let env_txt = b"SECRET=1\n";
+    fs::write(skill_dir.join("SKILL.md"), skill_md).expect("SKILL.md");
+    fs::write(skill_dir.join("references/guide.md"), ref_guide).expect("guide.md");
+    fs::write(skill_dir.join(".env"), env_txt).expect(".env");
+    let outside_file = dir.join("outside.txt");
+    fs::write(&outside_file, outside_txt).expect("outside");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_file, skill_dir.join("escape-link.md"))
+        .expect("escape symlink");
+
+    let skill_vars = BTreeMap::from([
+        ("$SKILL_MD_SHA256".to_string(), sha256::digest_hex(skill_md)),
+        ("$SKILL_MD_SIZE".to_string(), skill_md.len().to_string()),
+        (
+            "$REF_GUIDE_SHA256".to_string(),
+            sha256::digest_hex(ref_guide),
+        ),
+        ("$REF_GUIDE_SIZE".to_string(), ref_guide.len().to_string()),
+        (
+            "$OUTSIDE_SHA256".to_string(),
+            sha256::digest_hex(outside_txt),
+        ),
+        ("$OUTSIDE_SIZE".to_string(), outside_txt.len().to_string()),
+        ("$ENV_SHA256".to_string(), sha256::digest_hex(env_txt)),
+        ("$ENV_SIZE".to_string(), env_txt.len().to_string()),
+    ]);
+
+    fn coerce_size_numbers(val: JsonValue) -> JsonValue {
+        match val {
+            JsonValue::Array(items) => {
+                JsonValue::Array(items.into_iter().map(coerce_size_numbers).collect())
+            }
+            JsonValue::Object(map) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in map {
+                    if k == "size"
+                        && let Some(raw) = v.as_str()
+                        && let Ok(n) = raw.parse::<u64>()
+                    {
+                        out.insert(k, JsonValue::u64(n));
+                        continue;
+                    }
+                    out.insert(k, coerce_size_numbers(v));
+                }
+                JsonValue::Object(out)
+            }
+            other => other,
+        }
+    }
+
+    for case in as_array(&root, "skillManifestCases") {
+        let obj = case.as_object().expect("skillManifestCase");
+        let name = obj.get("name").and_then(JsonValue::as_str).expect("name");
+        #[cfg(not(unix))]
+        if name.contains("symlink") {
+            continue;
+        }
+        let manifest_val = coerce_size_numbers(substitute_placeholders(
+            obj.get("manifest").expect("manifest"),
+            &skill_vars,
+        ));
+        let expect_ok = matches!(obj.get("expectOk"), Some(JsonValue::Bool(true)));
+        let res =
+            skill_manifest::verify_skill_manifest_str(&skill_dir, &manifest_val.to_json_string());
+        if expect_ok {
+            let ok = res.unwrap_or_else(|e| panic!("skillManifestCase '{name}' failed: {e:?}"));
+            let verified = as_array(&ok, "verified");
+            let actual_uris: Vec<&str> = verified
+                .iter()
+                .map(|v| {
+                    v.as_object()
+                        .and_then(|m| m.get("uri"))
+                        .and_then(JsonValue::as_str)
+                        .expect("uri")
+                })
+                .collect();
+            let expected_uris: Vec<&str> = as_array(case, "expectedUris")
+                .iter()
+                .map(|v| v.as_str().expect("uri"))
+                .collect();
+            assert_eq!(actual_uris, expected_uris, "skillManifestCase '{name}'");
+        } else {
+            let expected_err = obj
+                .get("errorCode")
+                .and_then(JsonValue::as_str)
+                .expect("errorCode");
+            let err = res.expect_err(&format!("skillManifestCase '{name}' should fail"));
+            assert_eq!(err.code, expected_err, "skillManifestCase '{name}'");
+        }
+    }
+
+    for case in as_array(&root, "mcpRedactCases") {
+        let obj = case.as_object().expect("mcpRedactCase");
+        let name = obj.get("name").and_then(JsonValue::as_str).expect("name");
+        let input = obj.get("input").expect("input").to_json_string();
+        let expected = obj.get("expected").expect("expected");
+        let actual = mcp_redact::redact_mcp_target_str(&input).expect("redact ok");
+        assert_eq!(&actual, expected, "mcpRedactCase '{name}'");
+    }
+
+    for case in as_array(&root, "shimReportCases") {
+        let obj = case.as_object().expect("shimReportCase");
+        let name = obj.get("name").and_then(JsonValue::as_str).expect("name");
+        let input_obj = obj
+            .get("input")
+            .and_then(JsonValue::as_object)
+            .expect("input");
+        let zero_days = input_obj
+            .get("zeroDays")
+            .and_then(JsonValue::as_i64)
+            .expect("zeroDays");
+        let input_str = obj.get("input").expect("input").to_json_string();
+        let expect_ok = matches!(obj.get("expectOk"), Some(JsonValue::Bool(true)));
+        let res = shim_report::compute_shim_report(zero_days, &input_str);
+        if expect_ok {
+            let actual = res.unwrap_or_else(|e| panic!("shimReportCase '{name}' failed: {e:?}"));
+            let actual_obj = actual.as_object().expect("obj");
+            let expected_obj = obj
+                .get("expected")
+                .and_then(JsonValue::as_object)
+                .expect("expected");
+            assert_eq!(
+                actual_obj.get("window_days"),
+                expected_obj.get("windowDays"),
+                "shimReportCase '{name}' window_days"
+            );
+            assert_eq!(
+                actual_obj.get("candidates"),
+                expected_obj.get("candidates"),
+                "shimReportCase '{name}' candidates"
+            );
+            assert_eq!(
+                actual_obj.get("insufficient_exposure"),
+                expected_obj.get("insufficientExposure"),
+                "shimReportCase '{name}' insufficient_exposure"
+            );
+            assert_eq!(
+                actual_obj.get("unknown_shims"),
+                expected_obj.get("unknownShims"),
+                "shimReportCase '{name}' unknown_shims"
+            );
+        } else {
+            let expected_err = obj
+                .get("errorCode")
+                .and_then(JsonValue::as_str)
+                .expect("errorCode");
+            let err = res.expect_err(&format!("shimReportCase '{name}' should fail"));
+            assert_eq!(err.code, expected_err, "shimReportCase '{name}'");
+        }
+    }
+
+    for case in as_array(&root, "envelopeValidateCases") {
+        let obj = case.as_object().expect("envelopeValidateCase");
+        let name = obj.get("name").and_then(JsonValue::as_str).expect("name");
+        let kind = obj.get("kind").and_then(JsonValue::as_str).expect("kind");
+        let input_str = obj.get("input").expect("input").to_json_string();
+        let expect_ok = matches!(obj.get("expectOk"), Some(JsonValue::Bool(true)));
+        let res = envelope::validate_envelope_str(kind, &input_str);
+        if expect_ok {
+            let actual =
+                res.unwrap_or_else(|e| panic!("envelopeValidateCase '{name}' failed: {e:?}"));
+            let expected = obj.get("expected").expect("expected");
+            assert_eq!(&actual, expected, "envelopeValidateCase '{name}'");
+        } else {
+            let expected_err = obj
+                .get("errorCode")
+                .and_then(JsonValue::as_str)
+                .expect("errorCode");
+            let err = res.expect_err(&format!("envelopeValidateCase '{name}' should fail"));
+            assert_eq!(err.code, expected_err, "envelopeValidateCase '{name}'");
+        }
+    }
+
+    for case in as_array(&root, "subscriptionStepCases") {
+        let obj = case.as_object().expect("subscriptionStepCase");
+        let name = obj.get("name").and_then(JsonValue::as_str).expect("name");
+        let state = obj.get("state").and_then(JsonValue::as_str).expect("state");
+        let event = obj.get("event").and_then(JsonValue::as_str).expect("event");
+        let expect_ok = matches!(obj.get("expectOk"), Some(JsonValue::Bool(true)));
+        let payload = format!(r#"{{"state":"{state}","event":"{event}"}}"#);
+        let res = envelope::subscription_step_str(&payload);
+        if expect_ok {
+            let actual =
+                res.unwrap_or_else(|e| panic!("subscriptionStepCase '{name}' failed: {e:?}"));
+            let actual_obj = actual.as_object().expect("obj");
+            assert_eq!(
+                actual_obj.get("next_state").and_then(JsonValue::as_str),
+                obj.get("nextState").and_then(JsonValue::as_str),
+                "subscriptionStepCase '{name}' next_state"
+            );
+            assert_eq!(
+                actual_obj.get("action").and_then(JsonValue::as_str),
+                obj.get("action").and_then(JsonValue::as_str),
+                "subscriptionStepCase '{name}' action"
+            );
+            assert_eq!(
+                actual_obj.get("reason").and_then(JsonValue::as_str),
+                obj.get("reason").and_then(JsonValue::as_str),
+                "subscriptionStepCase '{name}' reason"
+            );
+        } else {
+            let expected_err = obj
+                .get("errorCode")
+                .and_then(JsonValue::as_str)
+                .expect("errorCode");
+            let err = res.expect_err(&format!("subscriptionStepCase '{name}' should fail"));
+            assert_eq!(err.code, expected_err, "subscriptionStepCase '{name}'");
+        }
+    }
+
+    for case in as_array(&root, "frameRpcCases") {
+        let obj = case.as_object().expect("frameRpcCase");
+        let name = obj.get("name").and_then(JsonValue::as_str).expect("name");
+        let raw = obj.get("raw").and_then(JsonValue::as_str).expect("raw");
+        let max_line_bytes = obj
+            .get("maxLineBytes")
+            .and_then(JsonValue::as_u64)
+            .expect("maxLineBytes") as usize;
+        let expect_ok = matches!(obj.get("expectOk"), Some(JsonValue::Bool(true)));
+        let mut cursor = Cursor::new(raw.as_bytes());
+        let mut out = Vec::new();
+        let res = rpc::frame_stream(&mut cursor, &mut out, max_line_bytes);
+        if expect_ok {
+            let count = res.unwrap_or_else(|e| panic!("frameRpcCase '{name}' failed: {e:?}"));
+            let out_str = String::from_utf8(out).expect("utf8 rpc output");
+            let actual_frames: Vec<JsonValue> = out_str
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|line| json::parse(line).expect("valid emitted frame"))
+                .collect();
+            let expected_frames = obj
+                .get("expectedFrames")
+                .and_then(|v| match v {
+                    JsonValue::Array(items) => Some(items.clone()),
+                    _ => None,
+                })
+                .expect("expectedFrames");
+            assert_eq!(
+                count as usize,
+                expected_frames.len(),
+                "frameRpcCase '{name}' count"
+            );
+            assert_eq!(
+                actual_frames, expected_frames,
+                "frameRpcCase '{name}' frames"
+            );
+        } else {
+            let expected_err = obj
+                .get("errorCode")
+                .and_then(JsonValue::as_str)
+                .expect("errorCode");
+            let err = res.expect_err(&format!("frameRpcCase '{name}' should fail"));
+            assert_eq!(err.code, expected_err, "frameRpcCase '{name}'");
+        }
+    }
+
+    for case in as_array(&root, "envFakeBoundaryCases") {
+        let obj = case.as_object().expect("envFakeBoundaryCase");
+        let name = obj.get("name").and_then(JsonValue::as_str).expect("name");
+        let base = as_string_map(obj.get("base").expect("base"));
+        let allow = as_string_set(obj.get("allowKeys"));
+        let strip = as_string_set(obj.get("stripKeys"));
+        let expected = as_string_map(obj.get("expectedRust").expect("expectedRust"));
+        let actual = env::sanitize_map(&base, &allow, &strip);
+        assert_eq!(actual, expected, "envFakeBoundaryCase '{name}' mismatch");
+    }
+
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_p5_subcommands_end_to_end() {
+    let dir = temp_dir("p5-cli");
+    let skill_bytes = b"# Skill\n";
+    fs::write(dir.join("SKILL.md"), skill_bytes).expect("write skill");
+    let manifest = format!(
+        r#"{{"resources":[{{"uri":"SKILL.md","digest":"sha256:{}","size":{}}}]}}"#,
+        sha256::digest_hex(skill_bytes),
+        skill_bytes.len()
+    );
+
+    let mut skill_child = Command::new(bin_path())
+        .args(["verify-skill-manifest", "--root"])
+        .arg(&dir)
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn verify-skill-manifest");
+    skill_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(manifest.as_bytes())
+        .expect("write");
+    let skill_out = skill_child.wait_with_output().expect("wait");
+    assert!(skill_out.status.success());
+    let skill_json = json::parse(String::from_utf8_lossy(&skill_out.stdout).trim()).expect("json");
+    assert_eq!(
+        skill_json.as_object().and_then(|m| m.get("ok")),
+        Some(&JsonValue::Bool(true))
+    );
+
+    let mut bad_utf8 = Command::new(bin_path())
+        .args(["redact-mcp-target", "--stdin"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn redact-mcp-target");
+    bad_utf8
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(&[0xff, 0xfe])
+        .expect("write");
+    let bad_utf8_out = bad_utf8.wait_with_output().expect("wait");
+    assert_eq!(bad_utf8_out.status.code(), Some(2));
+    let bad_utf8_json =
+        json::parse(String::from_utf8_lossy(&bad_utf8_out.stderr).trim()).expect("err json");
+    assert_eq!(
+        bad_utf8_json
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("invalid_utf8")
+    );
+
+    let mut step_child = Command::new(bin_path())
+        .args(["subscription-step", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn subscription-step");
+    step_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(br#"{"state":"open","event":"abort"}"#)
+        .expect("write");
+    let step_out = step_child.wait_with_output().expect("wait");
+    assert!(step_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&step_out.stdout).trim(),
+        r#"{"action":"close_now","next_state":"closing","reason":"aborted"}"#
+    );
+
+    let entry_256 = format!("{}a", "한".repeat(85));
+    assert_eq!(entry_256.len(), 256);
+    let ok_256 = serde_env_cli(&entry_256);
+    assert!(ok_256.status.success());
+
+    let entry_259 = format!("{}abcd", "한".repeat(85));
+    assert_eq!(entry_259.chars().count(), 89);
+    assert_eq!(entry_259.len(), 259);
+    let bad_259 = serde_env_cli(&entry_259);
+    assert_eq!(bad_259.status.code(), Some(2));
+    let bad_259_json =
+        json::parse(String::from_utf8_lossy(&bad_259.stderr).trim()).expect("err json");
+    assert_eq!(
+        bad_259_json
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("invalid_envelope")
+    );
+
+    let missing_rt = Command::new(bin_path())
+        .args(["bench", "--iterations", "5"])
+        .env("PATH", "/nonexistent-bin-dir")
+        .output()
+        .expect("run bench without node/bun");
+    assert_eq!(missing_rt.status.code(), Some(2));
+    let missing_rt_json =
+        json::parse(String::from_utf8_lossy(&missing_rt.stderr).trim()).expect("err json");
+    assert_eq!(
+        missing_rt_json
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("runtime_unavailable")
+    );
+
+    let opt_out_rt = Command::new(bin_path())
+        .args(["bench", "--iterations", "5", "--allow-missing-runtime"])
+        .env("PATH", "/nonexistent-bin-dir")
+        .output()
+        .expect("run bench with --allow-missing-runtime");
+    assert!(opt_out_rt.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn serde_env_cli(entry: &str) -> std::process::Output {
+    let payload = format!(
+        r#"{{"schema":1,"id":"ext-mcp-tasks","capability":"io.modelcontextprotocol/tasks","entry":"{entry}","shims":["mcp_tasks_polyfill"]}}"#
+    );
+    let mut child = Command::new(bin_path())
+        .args(["validate-envelope", "--kind", "extension", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn validate-envelope");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(payload.as_bytes())
+        .expect("write");
+    child.wait_with_output().expect("wait")
 }

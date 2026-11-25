@@ -1,5 +1,8 @@
-import { type FormEvent, useState } from "react";
+import type { BotCreateOptions, BotExecHost, BringItOverSource } from "@codeden/contracts";
+import { type FormEvent, useEffect, useState } from "react";
 import { BotCharacter } from "./bot-character";
+import { BotCreateSelectors } from "./bot-create-selectors";
+import { generateSlugSalt, resolveAutoSlug } from "./bot-create-slug";
 import {
   AF_BTN_ACTION,
   AF_BTN_SECONDARY,
@@ -7,6 +10,12 @@ import {
   ToneBadge,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { BotImportBanner } from "./bot-import-banner";
+import {
+  type BringItOverPreviewResponse,
+  draftBotFromSentence,
+  fetchBotCreateOptions,
+} from "./bot-templates-api";
 
 export interface CreateBotFormValues {
   readonly displayName: string;
@@ -16,52 +25,70 @@ export interface CreateBotFormValues {
   readonly autonomyLevel: 0 | 1 | 2 | 3;
   readonly execTier: 1 | 2;
   readonly instructionsMd?: string;
+  readonly avatarSeed?: string;
+  readonly execHostId?: string;
+  readonly agentHarness?: string;
+  readonly model?: string;
+  readonly originTemplateId?: string;
 }
 
 export interface BotCreateModalProps {
   readonly open: boolean;
   readonly busy?: boolean;
   readonly error?: string | null;
+  readonly initialHosts?: readonly BotExecHost[];
+  readonly initialAgents?: BotCreateOptions["agents"];
+  readonly initialImportCandidates?: readonly BringItOverSource[];
   readonly onSubmit: (values: CreateBotFormValues) => void;
   readonly onCancel: () => void;
-}
-
-function generateSlugSalt(): string {
-  return globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 6);
-}
-
-function toSlug(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 30);
-}
-
-function resolveAutoSlug(displayName: string, slugSalt: string): string {
-  const trimmed = displayName.trim();
-  if (trimmed.length === 0) return "";
-  const ascii = toSlug(trimmed);
-  const strippedNonAscii = /[^\x20-\x7e]/.test(trimmed);
-  if (strippedNonAscii || ascii.length < 2) {
-    const prefix = ascii.length > 0 ? ascii.slice(0, 23).replace(/-+$/, "") : "bot";
-    return `${prefix || "bot"}-${slugSalt}`;
-  }
-  return ascii;
 }
 
 const CREATE_AUTONOMY_BADGES: Record<0 | 1 | 2 | 3, string> = {
   0: "항상 물어보기",
   1: "초안만 작성",
   2: "허용 범위 자동",
-  3: "전부 자동 실행",
+  3: "팀 위임 실행",
 };
+
+const QUICK_NL_CHIPS: ReadonlyArray<{
+  readonly label: string;
+  readonly prompt: string;
+  readonly displayName: string;
+  readonly role: string;
+  readonly suggestedTrigger: string;
+}> = [
+  {
+    label: "PR 체크리스트 정리",
+    prompt: "열린 PR을 살펴보고 리뷰 체크리스트를 정리해줘",
+    displayName: "PR 리뷰 도우미",
+    role: "PR 변경점을 확인하고 리뷰 체크리스트 초안을 정리합니다",
+    suggestedTrigger: "첫 대화 시 확인",
+  },
+  {
+    label: "매일 아침 요약",
+    prompt: "매일 아침 9시에 확인이 필요한 항목을 요약해줘",
+    displayName: "데일리 브리핑 봇",
+    role: "매일 확인이 필요한 항목을 모아 요약을 준비합니다",
+    suggestedTrigger: "일시 정지된 일정 초안",
+  },
+  {
+    label: "릴리스 노트 초안",
+    prompt: "최근 커밋과 PR을 모아 릴리스 노트 초안을 작성해줘",
+    displayName: "릴리스 노트 도우미",
+    role: "변경 사항을 분류해 릴리스 노트 초안을 만듭니다",
+    suggestedTrigger: "직접 실행 시 시작",
+  },
+];
+
+const AVATAR_STYLE_SALTS = ["alpha", "orbit", "mint", "ember"] as const;
 
 export function BotCreateModal({
   open,
   busy = false,
   error = null,
+  initialHosts,
+  initialAgents,
+  initialImportCandidates,
   onSubmit,
   onCancel,
 }: BotCreateModalProps) {
@@ -75,10 +102,67 @@ export function BotCreateModal({
   const [autonomyLevel, setAutonomyLevel] = useState<0 | 1 | 2 | 3>(1);
   const [execTier, setExecTier] = useState<1 | 2>(1);
   const [instructionsMd, setInstructionsMd] = useState("");
+  const [avatarStyleSalt, setAvatarStyleSalt] = useState<string>(AVATAR_STYLE_SALTS[0]);
+  const [nlSentence, setNlSentence] = useState("");
+  const [nlHint, setNlHint] = useState<string | null>(null);
+  const [nlSuggestedPermission, setNlSuggestedPermission] = useState<0 | 1 | 2 | 3 | null>(null);
+  const [nlSuggestedTools, setNlSuggestedTools] = useState<readonly string[]>([]);
+  const [nlBusy, setNlBusy] = useState(false);
+  const [hosts, setHosts] = useState<readonly BotExecHost[]>(
+    initialHosts ?? [
+      {
+        hostId: "local",
+        kind: "local",
+        label: "로컬 Mac (macOS)",
+        address: "127.0.0.1",
+        state: "ready",
+        selectable: true,
+      },
+    ],
+  );
+  const [agents, setAgents] = useState<BotCreateOptions["agents"]>(initialAgents ?? []);
+  const [importCandidates, setImportCandidates] = useState<readonly BringItOverSource[]>(
+    initialImportCandidates ?? [],
+  );
+  const [selectedHostId, setSelectedHostId] = useState("local");
+  const [selectedAgentHarness, setSelectedAgentHarness] = useState(
+    initialAgents?.[0]?.harness ?? "",
+  );
+  const [preferredModel, setPreferredModel] = useState("");
+  const [originTemplateId, setOriginTemplateId] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!open || (initialHosts && initialAgents && initialImportCandidates)) {
+      return;
+    }
+    let active = true;
+    fetchBotCreateOptions()
+      .then((opts) => {
+        if (!active || !opts) return;
+        if (!initialHosts && Array.isArray(opts.hosts)) {
+          setHosts(opts.hosts);
+        }
+        if (!initialAgents && Array.isArray(opts.agents)) {
+          setAgents(opts.agents);
+          const firstHarness = opts.agents[0]?.harness ?? "";
+          setSelectedAgentHarness((prev) => prev || firstHarness);
+        }
+        if (!initialImportCandidates && Array.isArray(opts.importCandidates)) {
+          setImportCandidates(opts.importCandidates);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, initialHosts, initialAgents, initialImportCandidates]);
 
   if (!open) return null;
 
   const effectiveSlug = slugTouched ? slug : resolveAutoSlug(displayName, slugSalt);
+  const effectiveAvatarSeed = `${displayName || effectiveSlug || "new-bot"}:${avatarStyleSalt}`;
   const duplicateSlugError = Boolean(error && /already exists|bot_already_exists|409/i.test(error));
   const canSubmit =
     !busy &&
@@ -86,16 +170,78 @@ export function BotCreateModal({
     /^[a-z0-9][a-z0-9-]{1,30}$/.test(effectiveSlug) &&
     role.trim().length > 0;
 
+  const handleApplyNlDraft = async () => {
+    const trimmed = nlSentence.trim();
+    if (!trimmed || nlBusy) return;
+    setNlBusy(true);
+    try {
+      const res = await draftBotFromSentence(trimmed);
+      const draft = res?.draft;
+      if (draft) {
+        if (draft.displayName) setDisplayName(draft.displayName);
+        if (draft.role) setRole(draft.role);
+        if (draft.instructionsMd) setInstructionsMd(draft.instructionsMd);
+        const triggers = Array.isArray(draft.suggestedTriggers) ? draft.suggestedTriggers : [];
+        const triggerLabel = triggers[0]?.label ?? "첫 대화 시 확인";
+        const tools = Array.isArray(draft.suggestedTools) ? draft.suggestedTools : [];
+        setNlSuggestedTools(tools);
+        const perm =
+          draft.suggestedPermission === 0 ||
+          draft.suggestedPermission === 1 ||
+          draft.suggestedPermission === 2 ||
+          draft.suggestedPermission === 3
+            ? draft.suggestedPermission
+            : null;
+        setNlSuggestedPermission(perm);
+        setNlHint(
+          `제안된 시작 방식: ${triggerLabel} · 권한은 선택한 수준(${CREATE_AUTONOMY_BADGES[autonomyLevel]})을 그대로 유지합니다.`,
+        );
+      }
+    } catch {
+      setDisplayName(trimmed.slice(0, 28));
+      setRole(trimmed.slice(0, 200));
+      setInstructionsMd(`# 작업 요청\n\n${trimmed}`);
+      setNlSuggestedPermission(null);
+      setNlSuggestedTools([]);
+      setNlHint(
+        `초안이 채워졌습니다. 권한은 선택한 수준(${CREATE_AUTONOMY_BADGES[autonomyLevel]})을 그대로 유지합니다.`,
+      );
+    } finally {
+      setNlBusy(false);
+    }
+  };
+
+  const handleApplyImport = (preview: BringItOverPreviewResponse) => {
+    if (preview.suggestedName) {
+      setDisplayName(preview.suggestedName);
+    }
+    if (preview.suggestedSummary) {
+      setRole(preview.suggestedSummary);
+    }
+    if (preview.suggestedInstructionsMd) {
+      setInstructionsMd(preview.suggestedInstructionsMd);
+    }
+    setAutonomyLevel(0);
+    setNlSuggestedPermission(null);
+    setOriginTemplateId(preview.sourceId ? `import:${preview.sourceId}` : undefined);
+  };
+
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
+    const isImportedOrigin = Boolean(originTemplateId);
     onSubmit({
       displayName: displayName.trim(),
       slug: effectiveSlug,
       role: role.trim(),
       kind,
-      autonomyLevel,
+      autonomyLevel: isImportedOrigin ? 0 : autonomyLevel,
       execTier,
+      avatarSeed: effectiveAvatarSeed,
+      execHostId: selectedHostId,
+      ...(selectedAgentHarness ? { agentHarness: selectedAgentHarness } : {}),
+      ...(preferredModel.trim() ? { model: preferredModel.trim() } : {}),
+      ...(originTemplateId ? { originTemplateId } : {}),
       ...(instructionsMd.trim().length > 0 ? { instructionsMd: instructionsMd.trim() } : {}),
     });
   };
@@ -107,14 +253,14 @@ export function BotCreateModal({
         aria-modal="true"
         aria-label="Create Bot"
         data-testid="bot-create-modal"
-        className="flex w-full max-w-lg flex-col gap-3.5 rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)]"
+        className="flex max-h-[90vh] w-full max-w-[640px] flex-col gap-3.5 overflow-y-auto rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)]"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <BotCharacter
-              seed={displayName || effectiveSlug || "new-bot"}
+              seed={effectiveAvatarSeed}
               state="IDLE"
-              size={28}
+              size={30}
               ground="var(--s1, var(--card))"
             />
             <h2 className="text-[15.5px] font-semibold tracking-tight">새 봇 만들기</h2>
@@ -123,6 +269,8 @@ export function BotCreateModal({
             {CREATE_AUTONOMY_BADGES[autonomyLevel]}
           </ToneBadge>
         </div>
+
+        <BotImportBanner candidates={importCandidates} onApplyImport={handleApplyImport} />
 
         {error ? (
           <div
@@ -135,7 +283,106 @@ export function BotCreateModal({
           </div>
         ) : null}
 
+        <div className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3 text-xs">
+          <span className="font-semibold text-muted-foreground">한 문장으로 초안 채우기</span>
+          <div className="flex gap-1.5">
+            <input
+              type="text"
+              aria-label="한 문장 설명"
+              value={nlSentence}
+              onChange={(e) => setNlSentence(e.target.value)}
+              placeholder="예: 매일 아침 열린 PR과 놓친 알림을 정리해줘"
+              className={AF_INPUT_CLASS}
+            />
+            <button
+              type="button"
+              data-testid="bot-nl-draft-btn"
+              disabled={nlBusy || !nlSentence.trim()}
+              onClick={() => {
+                void handleApplyNlDraft();
+              }}
+              className={`${AF_BTN_SECONDARY} shrink-0 px-3`}
+            >
+              {nlBusy ? "채우는 중..." : "초안 채우기"}
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {QUICK_NL_CHIPS.map((chip) => (
+              <button
+                key={chip.label}
+                type="button"
+                data-testid={`nl-chip-${chip.label}`}
+                onClick={() => {
+                  setNlSentence(chip.prompt);
+                  setDisplayName(chip.displayName);
+                  setRole(chip.role);
+                  setInstructionsMd(`# ${chip.displayName}\n\n${chip.prompt}`);
+                  setNlHint(
+                    `추천 시작: ${chip.suggestedTrigger} · 권한(${CREATE_AUTONOMY_BADGES[autonomyLevel]})은 자동으로 올라가지 않습니다.`,
+                  );
+                }}
+                className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 text-[10.5px] text-muted-foreground hover:border-[var(--accent)] hover:text-foreground"
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
+          {nlHint ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <p data-testid="bot-nl-hint" className="text-[11px] text-muted-foreground">
+                {nlHint}
+              </p>
+              {!originTemplateId &&
+              nlSuggestedPermission !== null &&
+              nlSuggestedPermission !== autonomyLevel ? (
+                <button
+                  type="button"
+                  data-testid="bot-nl-permission-chip"
+                  onClick={() => setAutonomyLevel(nlSuggestedPermission)}
+                  className="rounded-full border border-[var(--accent)] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 text-[10.5px] font-medium text-foreground hover:opacity-90"
+                >
+                  제안 권한 적용: {CREATE_AUTONOMY_BADGES[nlSuggestedPermission]}
+                </button>
+              ) : null}
+              {nlSuggestedTools.map((tool) => (
+                <span
+                  key={tool}
+                  className="rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
+                >
+                  {tool}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+
         <form onSubmit={handleSubmit} className="flex flex-col gap-3 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-muted-foreground">아바타 스타일</span>
+            <div className="flex items-center gap-1.5">
+              {AVATAR_STYLE_SALTS.map((salt) => (
+                <button
+                  key={salt}
+                  type="button"
+                  aria-label={`아바타 ${salt}`}
+                  onClick={() => setAvatarStyleSalt(salt)}
+                  className={`rounded-[9px] border p-1 ${
+                    avatarStyleSalt === salt
+                      ? "border-[var(--accent)] bg-[var(--s2,var(--secondary))]"
+                      : "border-[var(--line,var(--border))]"
+                  }`}
+                >
+                  <BotCharacter
+                    seed={`${displayName || effectiveSlug || "new-bot"}:${salt}`}
+                    state="IDLE"
+                    size={22}
+                    ground="var(--s2, var(--secondary))"
+                  />
+                </button>
+              ))}
+            </div>
+          </div>
+
           <label className="flex flex-col gap-1">
             <span className="font-semibold text-muted-foreground">이름</span>
             <input
@@ -159,6 +406,16 @@ export function BotCreateModal({
               className={AF_INPUT_CLASS}
             />
           </label>
+
+          <BotCreateSelectors
+            hosts={hosts}
+            selectedHostId={selectedHostId}
+            onSelectHostId={setSelectedHostId}
+            onHostRegistered={(host) => setHosts((prev) => [...prev, host])}
+            agents={agents}
+            selectedAgentHarness={selectedAgentHarness}
+            onSelectAgentHarness={setSelectedAgentHarness}
+          />
 
           <details
             open={advancedOpen || duplicateSlugError}
@@ -202,14 +459,15 @@ export function BotCreateModal({
                   <span className="font-semibold text-muted-foreground">실행 권한</span>
                   <select
                     aria-label="Initial autonomy level"
-                    value={autonomyLevel}
+                    value={originTemplateId ? 0 : autonomyLevel}
+                    disabled={Boolean(originTemplateId)}
                     onChange={(e) => setAutonomyLevel(Number(e.target.value) as 0 | 1 | 2 | 3)}
                     className={AF_INPUT_CLASS}
                   >
                     <option value={0}>항상 물어보기</option>
                     <option value={1}>초안만 작성 (추천)</option>
                     <option value={2}>허용 범위 자동</option>
-                    <option value={3}>전부 자동 실행</option>
+                    <option value={3}>팀 위임 실행</option>
                   </select>
                 </label>
 
@@ -228,13 +486,25 @@ export function BotCreateModal({
               </div>
 
               <label className="flex flex-col gap-1">
-                <span className="font-semibold text-muted-foreground">Instructions (Optional)</span>
+                <span className="font-semibold text-muted-foreground">선호 모델 (선택)</span>
+                <input
+                  type="text"
+                  aria-label="Preferred model"
+                  value={preferredModel}
+                  onChange={(e) => setPreferredModel(e.target.value)}
+                  placeholder="예: claude-sonnet-4-5"
+                  className={AF_INPUT_CLASS}
+                />
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <span className="font-semibold text-muted-foreground">지침 문서 (선택)</span>
                 <textarea
                   aria-label="Bot instructions"
                   rows={3}
                   value={instructionsMd}
                   onChange={(e) => setInstructionsMd(e.target.value)}
-                  placeholder="SOUL / operating instructions..."
+                  placeholder="봇의 역할, 주의할 점, 출력 형식을 적어주세요."
                   className={AF_INPUT_CLASS}
                 />
               </label>
@@ -251,7 +521,7 @@ export function BotCreateModal({
               disabled={!canSubmit}
               className={AF_BTN_ACTION}
             >
-              {busy ? "만드는 중..." : "봇 만들기"}
+              {busy ? "만드는 중..." : "만들기"}
             </button>
           </div>
         </form>

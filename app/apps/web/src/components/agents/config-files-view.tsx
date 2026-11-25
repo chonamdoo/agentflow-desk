@@ -89,17 +89,17 @@ export function ConfigFilesView({
   const showFile = !phone || !showList;
 
   return (
-    <div className="flex min-h-0 flex-1 overflow-hidden rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]">
+    <div className="card flex min-h-0 flex-1 overflow-hidden">
       <aside
         hidden={!showList}
         className={cn(
-          "flex flex-col bg-[var(--sunk,var(--panel))]",
-          phone ? "min-w-0 flex-1" : "w-80 shrink-0 border-r border-[var(--line,var(--border))]",
+          "flex flex-col bg-sunk",
+          phone ? "min-w-0 flex-1" : "w-80 shrink-0 border-r border-line",
         )}
       >
         {create && (
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--line,var(--border))] px-3.5 py-2.5">
-            <span className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+          <div className="flex items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
+            <span className="caps text-3xs font-bold text-fg4">
               {create === "skill" ? "Skills" : "Subagents"}
             </span>
             <Button size="sm" variant="outline" onClick={() => setCreating(true)}>
@@ -116,17 +116,17 @@ export function ConfigFilesView({
             </div>
           )}
           {files.error && (
-            <p className="p-2 text-xs text-status-failed">{(files.error as Error).message}</p>
+            <p className="p-2 text-xs text-[var(--failed)]">{(files.error as Error).message}</p>
           )}
           {PROVIDERS.map((p) => {
             const group = list.filter((f) => f.provider === p.id);
             if (group.length === 0) return null;
             return (
               <div key={p.id} className="mb-4 last:mb-0">
-                <div className="flex items-center gap-2 px-2 pb-1.5 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+                <div className="caps flex items-center gap-2 px-2 pb-1.5 text-3xs font-bold text-fg4">
                   <ProviderMark provider={p.id} /> {p.label}
                 </div>
-                <div className="divide-y divide-[var(--line,var(--border))] overflow-hidden rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+                <div className="lst">
                   {group.map((f) => (
                     <FileRow
                       key={fileKey(f)}
@@ -140,11 +140,9 @@ export function ConfigFilesView({
               </div>
             );
           })}
-          {files.data && list.length === 0 && (
-            <p className="p-3 text-xs text-muted-foreground">{emptyText}</p>
-          )}
+          {files.data && list.length === 0 && <p className="p-3 text-xs text-fg3">{emptyText}</p>}
           {files.data?.autoMemoryDir && kinds.includes("auto_memory") && (
-            <p className="mt-3 flex items-start gap-1.5 px-2 font-mono text-[10px] break-all text-muted-foreground/80">
+            <p className="mt-3 flex items-start gap-1.5 px-2 font-mono text-3xs break-all text-fg4">
               <FolderOpen className="mt-px size-3 shrink-0" /> Auto memory:{" "}
               {files.data.autoMemoryDir}
             </p>
@@ -197,10 +195,8 @@ function FileRow({
   const label = f.kind === "skill" || f.kind === "subagent" ? f.name : f.path;
   return (
     <div
-      className={cn(
-        "flex items-center transition-colors hover:bg-[var(--s2,var(--secondary))]/65",
-        active && "bg-[var(--s2,var(--secondary))]",
-      )}
+      style={{ gridTemplateColumns: addon?.end ? "minmax(0, 1fr) auto" : "minmax(0, 1fr)" }}
+      className={cn("lrow gap-2 p-0 transition-colors hover:bg-s2/65", active && "bg-s2")}
       data-muted={addon?.muted ? "true" : undefined}
     >
       <button
@@ -214,27 +210,22 @@ function FileRow({
         )}
       >
         {f.exists ? (
-          <FileText className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+          <FileText className="mt-0.5 size-3.5 shrink-0 text-fg4" />
         ) : (
-          <FilePlus2 className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/60" />
+          <FilePlus2 className="mt-0.5 size-3.5 shrink-0 text-fg4/60" />
         )}
         <span className="min-w-0 flex-1">
-          <span
-            className={cn(
-              "block truncate text-[12.5px] font-medium",
-              !f.exists && "text-muted-foreground",
-            )}
-          >
+          <span className={cn("t-ui block truncate", !f.exists ? "text-fg3" : "text-fg")}>
             {label}
           </span>
-          <span className="mt-0.5 block truncate text-[10.5px] text-muted-foreground">
+          <span className="mt-0.5 block truncate text-3xs text-fg4">
             {f.description ?? (f.root === "home" ? `~/${f.path}` : f.path)}
           </span>
         </span>
-        <span className="mt-0.5 flex shrink-0 flex-col items-end gap-0.5 font-mono text-[10px]">
+        <span className="mt-0.5 flex shrink-0 flex-col items-end gap-0.5 font-mono text-3xs">
           <span className={scopeTone[f.scope]}>{scopeLabel[f.scope]}</span>
-          {f.onDemand && <span className="text-muted-foreground">on demand</span>}
-          {f.kind === "auto_memory" && <span className="text-muted-foreground">auto</span>}
+          {f.onDemand && <span className="text-fg4">on demand</span>}
+          {f.kind === "auto_memory" && <span className="text-fg4">auto</span>}
           {addon?.chip}
         </span>
       </button>
