@@ -103,6 +103,8 @@
 - **Electron Main 스레드 비블로킹 규율:** Main은 UI·창·트레이·IPC 라우팅만 수행하며 기동 허용 목록 6개 파일 외 동기 파일·프로세스 I/O 및 크로스 계층 import를 차단한다(`main-no-blocking-sync-io`, `main-no-renderer-import`, `preload-no-node-io`, `preload-no-app-cross-import`).
 - **백그라운드 프로세스/스레드 분리:** SQLite I/O, MCP task 폴링(`run-driver.ts` 단일 타이머), 프로바이더 서브프로세스, 확장 호스트, 암호화 백업·복원, Rust 핫패스 검증은 `apps/server`, `apps/runner`, 네이티브 `af-provider-exec`(또는 필요 시 `utilityProcess`/worker thread)에서만 실행한다.
 - **지속 메모리 상한:** `destroy()` 전 flush 및 `destroy()` 성공 후 핸들 해제(`E3`), `tray-only` 렌더러 0개, `bench-desk-memory.mjs --scenario bots-all --json`(`bots-10-idle` RSS `<= +15 MB`·기울기 `<= 1 MB/h`, `bots-3-active-fake` `<= +20 MB`)을 상시 검증한다.
+- **디렉터리 구조 = 결정론적 컨텍스트 (Directory structure as context):** `app/apps/web`(Renderer UI 스레드), `app/apps/desktop/src/main`(Electron Main), `app/apps/desktop/src/preload`(Preload 브리지), `app/apps/server`·`app/apps/runner`(백그라운드 프로세스), `crates/af-provider-exec`(순수 Rust 핫패스), `extensions/ext-mcp-*`(삭제 가능 능력 모듈)로 물리 디렉터리 경계를 잠가 에이전트와 린터(`lint-electron-boundaries.mjs`, `lint-single-core.mjs`)가 스레드·프로세스 경계 위반을 즉시 차단하게 한다.
+- **핫패스 명시 (`*.hot.ts` / Rust 승격):** 모든 매 틱·고빈도 루프(WS 스냅숏 델타 투영, `drainOnce` 틱 평가, Work Board 버킷 투영)는 명시적 `*.hot.ts` 모듈로 격리하거나 `crates/af-provider-exec`로 승격하며 틱당 힙 할당·타이머 생성 0을 강제한다(Track 2에서 `lint-renderer-memory.mjs`·`lint-anti-slop.mjs` 검증 규칙 추가).
 
 ### 3.2 영속 SQLite 스키마 (`app/apps/server/src/db/schema-p5.ts`, 단일 마이그레이션)
 

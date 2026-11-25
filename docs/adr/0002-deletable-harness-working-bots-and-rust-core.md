@@ -51,6 +51,8 @@ Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 �
 - **Electron Main 스레드 비블로킹 규율:** Main 프로세스는 UI·창·트레이·IPC 라우팅만 전담하며, 기동 허용 목록 6개 파일 밖의 동기 파일·프로세스 I/O와 크로스 계층 import를 금지한다(`main-no-blocking-sync-io`, `main-no-renderer-import`, `preload-no-node-io`, `preload-no-app-cross-import`).
 - **백그라운드 프로세스/스레드 분리:** SQLite I/O, MCP task 폴링(`run-driver.ts` 단일 타이머), 프로바이더 서브프로세스, 확장 호스트, 암호화 백업·복원, Rust 핫패스 검증은 반드시 백그라운드 프로세스(`apps/server`, `apps/runner`, 네이티브 `af-provider-exec`, 필요 시 `utilityProcess`/worker thread)에서만 실행하며 Main·Renderer 스레드에서 수행하지 않는다.
 - **지속 메모리 상한 (`E1`, `E2`, `E3`, `E5`):** 창 파괴 전 flush 완료 및 `destroy()` 성공 후에만 핸들 해제(`E3`), `tray-only` 상태에서 활성 렌더러 0개 유지, `node --expose-gc app/scripts/bench-desk-memory.mjs --scenario bots-all --json`으로 `bots-10-idle` RSS 증가 `<= +15 MB`·기울기 `<= 1 MB/h`, `bots-3-active-fake` 증가 `<= +20 MB`를 상시 검증한다.
+- **디렉터리 구조 = 결정론적 컨텍스트 (Directory structure as context):** 스레드·프로세스·삭제 경계를 물리 디렉터리로 고정한다 — `app/apps/web`(Renderer UI 스레드), `app/apps/desktop/src/main`(Electron Main), `app/apps/desktop/src/preload`(Preload 브리지), `app/apps/server`·`app/apps/runner`(백그라운드 프로세스), `crates/af-provider-exec`(순수 Rust 핫패스), `extensions/ext-mcp-*`(삭제 가능 능력 모듈). 에이전트와 린터가 디렉터리만 보고 실행 경계를 판정하고 월경을 기계적으로 차단한다(`lint-electron-boundaries.mjs`, `lint-single-core.mjs`).
+- **핫패스 명시 (`*.hot.ts` / Rust 승격):** 매 틱·고빈도 실행 루프(WS 스냅숏 델타 투영, `drainOnce` 틱 평가, Work Board 버킷 투영 등)는 반드시 명시적 `*.hot.ts` 모듈로 격리하거나 순수 Rust(`crates/af-provider-exec`)로 승격하며, 틱당 불필요한 힙 할당·타이머 생성을 0으로 제한한다(Track 2에서 `lint-renderer-memory.mjs`·`lint-anti-slop.mjs`로 강제).
 
 ## 3. 버린 대안
 
