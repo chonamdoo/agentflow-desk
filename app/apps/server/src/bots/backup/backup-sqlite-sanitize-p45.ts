@@ -94,6 +94,21 @@ function sanitizeP45TablesInTx(
 
   if (tables.has("desk_flags")) {
     const flagCols = requireSqliteColumns(db, "desk_flags", ["key", "value"]);
+    const backupEstopRow = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+      | { value?: string }
+      | undefined;
+    const backupEpochRow = db
+      .prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'")
+      .get() as { value?: string } | undefined;
+    const parsedBackupEpoch =
+      backupEpochRow?.value !== undefined ? Number(backupEpochRow.value) : 0;
+    const backupEstopEpoch =
+      Number.isSafeInteger(parsedBackupEpoch) && parsedBackupEpoch >= 0 ? parsedBackupEpoch : 0;
+    const mergedEstopActive = ctx.liveEstopActive || backupEstopRow?.value === "1";
+    const nextEstopEpoch = Math.max(ctx.liveEstopEpoch, backupEstopEpoch) + 1;
+    ctx.expectedEstopActive = mergedEstopActive;
+    ctx.expectedEstopEpoch = nextEstopEpoch;
+
     const upsertFlag = flagCols.has("updated_at")
       ? db.prepare(
           `INSERT INTO desk_flags (key, value, updated_at)
@@ -109,11 +124,13 @@ function sanitizeP45TablesInTx(
     if (flagCols.has("updated_at")) {
       upsertFlag.run("post_restore_sanitized", "1", ctx.nowMs);
       upsertFlag.run("post_restore_generation", generationId, ctx.nowMs);
-      if (ctx.liveEstopActive) upsertFlag.run("estop", "1", ctx.nowMs);
+      upsertFlag.run("estop_epoch", String(nextEstopEpoch), ctx.nowMs);
+      if (mergedEstopActive) upsertFlag.run("estop", "1", ctx.nowMs);
     } else {
       upsertFlag.run("post_restore_sanitized", "1");
       upsertFlag.run("post_restore_generation", generationId);
-      if (ctx.liveEstopActive) upsertFlag.run("estop", "1");
+      upsertFlag.run("estop_epoch", String(nextEstopEpoch));
+      if (mergedEstopActive) upsertFlag.run("estop", "1");
     }
   }
 }
@@ -236,7 +253,13 @@ function verifyP45TablesReadOnly(
     if (sanitizedFlag?.value !== "1") {
       throw new Error("Post-restore verification failed: post_restore_sanitized flag not set");
     }
-    if (ctx.liveEstopActive) {
+    const epochFlag = verifyDb
+      .prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'")
+      .get() as { value: string } | undefined;
+    if (epochFlag?.value !== String(ctx.expectedEstopEpoch)) {
+      throw new Error("Post-restore verification failed: estop_epoch mismatch");
+    }
+    if (ctx.expectedEstopActive) {
       const estopFlag = verifyDb
         .prepare("SELECT value FROM desk_flags WHERE key = 'estop'")
         .get() as { value: string } | undefined;
@@ -251,6 +274,7 @@ export async function sanitizeAndVerifyRestoredDeskDb(
   stagedDeskDbPath: string,
   liveMap: ReadonlyMap<string, number>,
   liveEstopActive: boolean,
+  liveEstopEpoch = 0,
 ): Promise<SqliteRestoreSanitizationReport> {
   const isSqlite = await isSqliteDatabaseFile(stagedDeskDbPath);
   if (!isSqlite) {
@@ -263,10 +287,13 @@ export async function sanitizeAndVerifyRestoredDeskDb(
     saturationDays: restoreSaturationDayKeys(nowMs),
     liveMap,
     liveEstopActive,
+    liveEstopEpoch,
     unifiedNextEpochs: new Map<string, number>(),
     expectedRoomEpochs: new Map<string, number>(),
     bumpedBotEpochs: {},
     bumpedRoomEpochs: {},
+    expectedEstopActive: liveEstopActive,
+    expectedEstopEpoch: liveEstopEpoch + 1,
     voidedApprovals: 0,
     voidedTickets: 0,
     uncertainVaultUses: 0,

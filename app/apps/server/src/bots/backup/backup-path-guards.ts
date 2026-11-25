@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, constants as fsConstants, lstatSync, readFileSync, unlinkSync } from "node:fs";
-import { lstat, mkdir, open, rmdir, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, rmdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   ALLOWED_BACKUP_ROOT_DIRS,
@@ -178,6 +179,7 @@ function isLockOwnerProcessAlive(pid: number): boolean {
 
 async function readExclusiveLockOwner(lockPath: string): Promise<{
   readonly pid: number | null;
+  readonly size: number;
   readonly dev: number | bigint;
   readonly ino: number | bigint;
 }> {
@@ -191,12 +193,83 @@ async function readExclusiveLockOwner(lockPath: string): Promise<{
     const content = await readFh.readFile({ encoding: "utf8" });
     return {
       pid: parseExclusiveLockPid(content),
+      size: st.size,
       dev: st.dev,
       ino: st.ino,
     };
   } finally {
     await readFh.close().catch(() => undefined);
   }
+}
+
+async function createPidLockFileViaLink(
+  lockPath: string,
+): Promise<{ readonly dev: number | bigint; readonly ino: number | bigint }> {
+  const tmpPath = `${lockPath}.tmp-${process.pid}-${randomUUID()}`;
+  const tmpFlags =
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+  const fh = await open(tmpPath, tmpFlags, 0o600);
+  let ownedStat: Awaited<ReturnType<typeof fh.stat>>;
+  try {
+    await fh.writeFile(Buffer.from(`${process.pid}\n`, "utf8"));
+    await fh.sync();
+    ownedStat = await fh.stat();
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+  try {
+    await link(tmpPath, lockPath);
+    return { dev: ownedStat.dev, ino: ownedStat.ino };
+  } finally {
+    await unlink(tmpPath).catch(() => undefined);
+  }
+}
+
+async function acquireReclaimGuard(reclaimPath: string): Promise<() => Promise<void>> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const owned = await createPidLockFileViaLink(reclaimPath);
+      return async () => {
+        const cur = await lstat(reclaimPath).catch(() => null);
+        if (
+          cur &&
+          !cur.isSymbolicLink() &&
+          cur.isFile() &&
+          cur.dev === owned.dev &&
+          cur.ino === owned.ino
+        ) {
+          await unlink(reclaimPath).catch(() => undefined);
+        }
+      };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST" || attempt > 0) {
+        if (code === "EEXIST") {
+          throw new Error(`Failed to acquire exclusive server lock (already held): ${reclaimPath}`);
+        }
+        throw err;
+      }
+      const st = await lstat(reclaimPath).catch(() => null);
+      if (!st) continue;
+      if (st.isDirectory()) {
+        await rmdir(reclaimPath).catch(() => undefined);
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        await unlink(reclaimPath).catch(() => undefined);
+        continue;
+      }
+      const owner = await readExclusiveLockOwner(reclaimPath).catch(() => null);
+      if (!owner || owner.pid === null || isLockOwnerProcessAlive(owner.pid)) {
+        throw new Error(`Failed to acquire exclusive server lock (already held): ${reclaimPath}`);
+      }
+      await unlink(reclaimPath).catch((unlinkErr) => {
+        const unlinkCode = (unlinkErr as NodeJS.ErrnoException)?.code;
+        if (unlinkCode !== "ENOENT") throw unlinkErr;
+      });
+    }
+  }
+  throw new Error(`Failed to acquire exclusive server lock (already held): ${reclaimPath}`);
 }
 
 async function tryReclaimStaleExclusiveServerLock(lockPath: string): Promise<boolean> {
@@ -211,23 +284,15 @@ async function tryReclaimStaleExclusiveServerLock(lockPath: string): Promise<boo
   if (!existing) {
     return true;
   }
-  if (existing.pid === null || isLockOwnerProcessAlive(existing.pid)) {
+  if (existing.pid !== null && isLockOwnerProcessAlive(existing.pid)) {
     throw new Error(
-      existing.pid !== null
-        ? `Failed to acquire exclusive server lock (already held by pid ${existing.pid}): ${lockPath}`
-        : `Failed to acquire exclusive server lock (already held): ${lockPath}`,
+      `Failed to acquire exclusive server lock (already held by pid ${existing.pid}): ${lockPath}`,
     );
   }
-  const reclaimDir = `${lockPath}.reclaim`;
-  try {
-    await mkdir(reclaimDir, { mode: 0o700 });
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "EEXIST") {
-      throw new Error(`Failed to acquire exclusive server lock (already held): ${lockPath}`);
-    }
-    throw err;
+  if (existing.pid === null && existing.size > 0) {
+    throw new Error(`Failed to acquire exclusive server lock (already held): ${lockPath}`);
   }
+  const releaseGuard = await acquireReclaimGuard(`${lockPath}.reclaim`);
   try {
     const verified = await readExclusiveLockOwner(lockPath).catch((err) => {
       const code = (err as NodeJS.ErrnoException)?.code;
@@ -244,7 +309,8 @@ async function tryReclaimStaleExclusiveServerLock(lockPath: string): Promise<boo
       verified.dev !== existing.dev ||
       verified.ino !== existing.ino ||
       verified.pid !== existing.pid ||
-      isLockOwnerProcessAlive(verified.pid)
+      (verified.pid !== null && isLockOwnerProcessAlive(verified.pid)) ||
+      (verified.pid === null && verified.size > 0)
     ) {
       throw new Error(`Failed to acquire exclusive server lock (already held): ${lockPath}`);
     }
@@ -254,7 +320,7 @@ async function tryReclaimStaleExclusiveServerLock(lockPath: string): Promise<boo
     });
     return true;
   } finally {
-    await rmdir(reclaimDir).catch(() => undefined);
+    await releaseGuard();
   }
 }
 
@@ -269,49 +335,43 @@ export function releaseOwnedServerLockSync(lockPath: string, expectedPid = proce
 }
 
 export async function acquireExclusiveServerLock(lockPath: string): Promise<() => Promise<void>> {
-  const flags =
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
-  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  let ownedStat: { readonly dev: number | bigint; readonly ino: number | bigint } | null = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      fh = await open(lockPath, flags, 0o600);
+      ownedStat = await createPidLockFileViaLink(lockPath);
       break;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "EEXIST" && attempt === 0) {
-        const reclaimed = await tryReclaimStaleExclusiveServerLock(lockPath);
-        if (reclaimed) continue;
-      }
       if (code === "EEXIST") {
+        const lockStat = await lstat(lockPath).catch(() => null);
+        if (lockStat?.isSymbolicLink()) {
+          throw new Error(
+            `Failed to acquire exclusive server lock (symlink rejected): ${lockPath}`,
+          );
+        }
+        if (attempt === 0) {
+          const reclaimed = await tryReclaimStaleExclusiveServerLock(lockPath);
+          if (reclaimed) continue;
+        }
         throw new Error(`Failed to acquire exclusive server lock (already held): ${lockPath}`);
       }
       throw err;
     }
   }
-  if (!fh) {
+  if (!ownedStat) {
     throw new Error(`Failed to acquire exclusive server lock (already held): ${lockPath}`);
   }
-  let ownedStat: Awaited<ReturnType<typeof fh.stat>>;
-  try {
-    await fh.writeFile(Buffer.from(`${process.pid}\n`, "utf8"));
-    await fh.sync();
-    ownedStat = await fh.stat();
-  } catch (err) {
-    await fh.close().catch(() => undefined);
-    await unlink(lockPath).catch(() => undefined);
-    throw err;
-  }
+  const lockedStat = ownedStat;
   return async () => {
     const current = await lstat(lockPath).catch(() => null);
     if (
       current &&
       !current.isSymbolicLink() &&
       current.isFile() &&
-      current.dev === ownedStat.dev &&
-      current.ino === ownedStat.ino
+      current.dev === lockedStat.dev &&
+      current.ino === lockedStat.ino
     ) {
       await unlink(lockPath).catch(() => undefined);
     }
-    await fh.close().catch(() => undefined);
   };
 }

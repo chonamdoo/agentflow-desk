@@ -131,7 +131,7 @@ export interface P45RunDriverOptions {
   readonly mcpTasksRuntime?: McpTasksRuntime;
   readonly isShimAvailable?: (shimId: string) => boolean;
   readonly subscriptions?: SubscriptionManager;
-  readonly modelExecutor?: BotModelExecutor | (() => BotModelExecutor | undefined);
+  readonly modelExecutor?: BotModelExecutor | ((botId?: string) => BotModelExecutor | undefined);
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly delegationManager?: AfDelegationManager;
   readonly flushShimTelemetry?: () => number | undefined;
@@ -164,7 +164,9 @@ export class P45RunDriver {
   private readonly mcpTasksRuntime?: McpTasksRuntime;
   private readonly isShimAvailable?: (shimId: string) => boolean;
   private readonly subscriptions?: SubscriptionManager;
-  private modelExecutorOption?: BotModelExecutor | (() => BotModelExecutor | undefined);
+  private modelExecutorOption?:
+    | BotModelExecutor
+    | ((botId?: string) => BotModelExecutor | undefined);
   private readonly hasModelExecutorConfig: boolean;
   private readonly broadcaster?: BotRealtimeBroadcaster;
   private readonly delegationManager?: AfDelegationManager;
@@ -420,14 +422,14 @@ export class P45RunDriver {
   }
 
   setModelExecutor(
-    executor: BotModelExecutor | (() => BotModelExecutor | undefined) | undefined,
+    executor: BotModelExecutor | ((botId?: string) => BotModelExecutor | undefined) | undefined,
   ): void {
     this.modelExecutorOption = executor;
   }
 
-  private resolveModelExecutor(): BotModelExecutor | undefined {
+  private resolveModelExecutor(botId?: string): BotModelExecutor | undefined {
     if (typeof this.modelExecutorOption === "function") {
-      return this.modelExecutorOption();
+      return this.modelExecutorOption(botId);
     }
     return this.modelExecutorOption;
   }
@@ -441,6 +443,8 @@ export class P45RunDriver {
         };
         readonly prompt?: unknown;
         readonly instruction?: unknown;
+        readonly watchId?: unknown;
+        readonly delta?: unknown;
       };
       if (typeof parsed.turnInput?.instructionBlock === "string") {
         return typeof parsed.turnInput.externalDataBlock === "string" &&
@@ -454,6 +458,10 @@ export class P45RunDriver {
       if (typeof parsed.instruction === "string" && parsed.instruction.trim().length > 0) {
         return parsed.instruction;
       }
+      if (parsed.delta !== undefined) {
+        const label = typeof parsed.watchId === "string" ? parsed.watchId : occ.routineId;
+        return `Evaluate watch '${label}' changes:\n${JSON.stringify(parsed.delta)}`;
+      }
     } catch (err) {
       console.error("Failed to parse occurrence payloadJson", err);
     }
@@ -465,7 +473,12 @@ export class P45RunDriver {
   ): Promise<OccurrenceDispatchOutcome> {
     const occ = item.occurrence;
     const existing = this.runRuntime.getRun(occ.runId);
-    if (existing && existing.state !== "QUEUED") {
+    if (
+      existing &&
+      existing.state !== "QUEUED" &&
+      existing.state !== "PRECHECK" &&
+      existing.state !== "RUNNING"
+    ) {
       return "completed";
     }
     if (!isRoutineActiveForOutboxDispatch(this.db, occ.botId, occ.routineId)) {
@@ -478,7 +491,16 @@ export class P45RunDriver {
       return "failed";
     }
     if (this.hasModelExecutorConfig || this.modelExecutorOption !== undefined) {
-      const executor = this.resolveModelExecutor();
+      let executor: BotModelExecutor | undefined;
+      try {
+        executor = this.resolveModelExecutor(occ.botId);
+      } catch (err) {
+        const code = (err as { readonly code?: unknown } | null)?.code;
+        if (code === "runner_unavailable" || code === "no_provider_available") {
+          return "retry";
+        }
+        return "failed";
+      }
       if (!executor) {
         return "retry";
       }
@@ -505,24 +527,27 @@ export class P45RunDriver {
       if (
         res.code === "bot_busy" ||
         res.code === "bot_concurrency_limit" ||
-        res.code === "no_provider_available"
+        res.code === "no_provider_available" ||
+        res.code === "runner_unavailable"
       ) {
         return "retry";
       }
       return "failed";
     }
-    this.runRuntime.createRun({
-      runId: occ.runId,
-      botId: occ.botId,
-      domain: "custom",
-      chainId: occ.occurrenceId,
-      routineId: occ.routineId,
-      rootPrincipal: occ.source,
-      taint: occ.taint === 1,
-      authorityCeiling: occ.authorityCeiling,
-      policyEpoch: typeof botRow.policy_epoch === "number" ? botRow.policy_epoch : 1,
-    });
-    if (this.onRunQueued) {
+    if (!existing) {
+      this.runRuntime.createRun({
+        runId: occ.runId,
+        botId: occ.botId,
+        domain: "custom",
+        chainId: occ.occurrenceId,
+        routineId: occ.routineId,
+        rootPrincipal: occ.source,
+        taint: occ.taint === 1,
+        authorityCeiling: occ.authorityCeiling,
+        policyEpoch: typeof botRow.policy_epoch === "number" ? botRow.policy_epoch : 1,
+      });
+    }
+    if (this.onRunQueued && (!existing || existing.state === "QUEUED")) {
       await this.onRunQueued(occ.runId);
     }
     return "completed";
@@ -536,8 +561,10 @@ export class P45RunDriver {
          FROM bot_runs r
          JOIN af_delegations d ON d.run_id = r.run_id
          WHERE r.state = 'WAITING_DELEGATION'
-           AND d.status IN ('PENDING', 'RUNNING')
-           AND d.af_run_id IS NOT NULL
+           AND (
+             (d.status IN ('PENDING', 'RUNNING') AND d.af_run_id IS NOT NULL)
+             OR d.status IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')
+           )
          ORDER BY r.updated_at ASC
          LIMIT ?`,
       )

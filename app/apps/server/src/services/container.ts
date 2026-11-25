@@ -22,7 +22,7 @@ import type { Db } from "../db/client";
 import type { EventStore } from "../events/store";
 import { noSandboxes, type SandboxService } from "../execution/sandboxes";
 import type { ExtensionHost } from "../extensions/host";
-import { ToolRegistry } from "../mcp/registry";
+import { type McpExtensionMethodHandler, ToolRegistry } from "../mcp/registry";
 import { McpTokenStore } from "../mcp/tokens";
 import { allTools } from "../mcp/tools";
 import { wrapBrowserToolsWithCommitGate } from "../mcp/tools/browser";
@@ -109,6 +109,7 @@ export interface ServicesOptions {
   db: Db;
   botDb?: DatabaseSync;
   botBroadcaster?: BotRealtimeBroadcaster;
+  mcpExtensionDispatcher?: McpExtensionMethodHandler;
   store: EventStore;
   settings: SettingsStore;
   paths: HomePaths;
@@ -190,6 +191,7 @@ export interface AppServices {
   db: Db;
   botDb?: DatabaseSync;
   botBroadcaster?: BotRealtimeBroadcaster;
+  mcpExtensionDispatcher?: McpExtensionMethodHandler;
   store: EventStore;
   settings: SettingsStore;
   paths: HomePaths;
@@ -782,6 +784,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     [...wrapBrowserToolsWithCommitGate(allTools), computerCommitTool],
     services,
     opts.log,
+    opts.mcpExtensionDispatcher,
   );
   return services;
 }

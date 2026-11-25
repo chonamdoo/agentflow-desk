@@ -1,5 +1,13 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { findUnreferencedInternalExports, scanSourceForAntiSlop } from "./lint-anti-slop.mjs";
+import {
+  findUnreferencedInternalExports,
+  runAntiSlopLint,
+  scanSourceForAntiSlop,
+} from "./lint-anti-slop.mjs";
 
 describe("lint-anti-slop", () => {
   it("rejects static imports from extensions/ext-mcp-* in core", () => {
@@ -89,5 +97,51 @@ describe("lint-anti-slop", () => {
       "export function DiagnosticsDrawer() { return <div>L0 Arbiter SOUL SHA-256</div>; }\n",
     );
     expect(drawer).toEqual([]);
+  });
+
+  it("enforces strict anti-slop checks against committed branch diff main...HEAD on a clean checkout", () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), "anti-slop-branch-diff-"));
+    try {
+      const git = (args) =>
+        execFileSync("git", args, {
+          cwd: repoRoot,
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      git(["init", "-b", "main"]);
+      mkdirSync(join(repoRoot, "app/apps/web/src/components/bots"), { recursive: true });
+      const targetFile = join(repoRoot, "app/apps/web/src/components/bots/panel.tsx");
+      writeFileSync(targetFile, "export function Panel() { return <div>clean</div>; }\n", "utf8");
+      git(["add", "."]);
+      git(["commit", "-m", "base"]);
+      git(["checkout", "-b", "feature/slop-check"]);
+      writeFileSync(
+        targetFile,
+        [
+          "export function deadBranchExport() { return { ok: true }; }",
+          "export function Panel() {",
+          "  try { work(); } catch (err) { void err; }",
+          "  return <div>updated</div>;",
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "commit slop"]);
+
+      const result = runAntiSlopLint({ repoRoot });
+      const rules = result.violations.map((v) => v.rule);
+      expect(rules).toContain("no-stub-ok-true");
+      expect(rules).toContain("no-silent-catch");
+      expect(rules).toContain("no-unreferenced-internal-export");
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -14,6 +14,7 @@ import { z } from "zod";
 import {
   AfDelegationManager,
   computeAfRunArtifactSha256,
+  computeApprovalPayloadSha256,
   computeDelegationRequestId,
   AF_DELEGATION_REQUEST_ID_NAMESPACE as DELEGATION_NS_REEXPORT,
   SqliteAfDelegationStore,
@@ -258,6 +259,30 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
       );
 
+      expect(
+        await manager.delegate({
+          botId: "bot-1",
+          runId: "run-unapproved-l2",
+          stepId: "step-unapproved-l2",
+          repoId: "repo-union",
+          allowedRepoIds: ["repo-union"],
+          task: "Implement feature",
+          acceptance: "Tests pass",
+          taint: 0,
+          autonomyLevel: 2,
+        }),
+      ).toMatchObject({ outcome: "ask", reason: "autonomy_requires_approval" });
+
+      manager.registerOwnerApproval({
+        approvalId: "appr-union-1",
+        botId: "bot-1",
+        repoId: "repo-union",
+        taskSha256: computeApprovalPayloadSha256({
+          repoId: "repo-union",
+          task: "Implement feature",
+          acceptance: "Tests pass",
+        }),
+      });
       const submitted = await manager.delegate({
         botId: "bot-1",
         runId: "run-1",
@@ -268,6 +293,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         acceptance: "Tests pass",
         taint: 0,
         autonomyLevel: 2,
+        ownerApprovalId: "appr-union-1",
       });
       expect(submitted.outcome).toBe("submitted");
       expect(seenStartArgvs[0]).toContain("bot:step-af-1");
@@ -297,6 +323,16 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
       expect(observed.receipt.artifactSha256).not.toBe(observed.receipt.compositeArtifactSha256);
 
       boardDesired = "aborted";
+      manager.registerOwnerApproval({
+        approvalId: "appr-union-abort",
+        botId: "bot-1",
+        repoId: "repo-union",
+        taskSha256: computeApprovalPayloadSha256({
+          repoId: "repo-union",
+          task: "Aborted task",
+          acceptance: "N/A",
+        }),
+      });
       const abortedDel = await manager.delegate({
         botId: "bot-1",
         runId: "run-abort",
@@ -307,6 +343,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         acceptance: "N/A",
         taint: 0,
         autonomyLevel: 2,
+        ownerApprovalId: "appr-union-abort",
       });
       expect(abortedDel.outcome).toBe("submitted");
       if (abortedDel.outcome !== "submitted") return;
@@ -316,6 +353,16 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
 
       includeBaseOid = false;
       paginateWatchEvents = false;
+      manager.registerOwnerApproval({
+        approvalId: "appr-union-nobase",
+        botId: "bot-1",
+        repoId: "repo-union",
+        taskSha256: computeApprovalPayloadSha256({
+          repoId: "repo-union",
+          task: "No base oid task",
+          acceptance: "Tests pass",
+        }),
+      });
       const missingBaseDel = await manager.delegate({
         botId: "bot-1",
         runId: "run-nobase",
@@ -326,6 +373,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         acceptance: "Tests pass",
         taint: 0,
         autonomyLevel: 2,
+        ownerApprovalId: "appr-union-nobase",
       });
       expect(missingBaseDel.outcome).toBe("submitted");
       if (missingBaseDel.outcome !== "submitted") return;
@@ -335,6 +383,16 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
 
       emitRunDoneEvent = false;
       paginateWatchEvents = false;
+      manager.registerOwnerApproval({
+        approvalId: "appr-union-2",
+        botId: "bot-1",
+        repoId: "repo-union",
+        taskSha256: computeApprovalPayloadSha256({
+          repoId: "repo-union",
+          task: "Implement feature B",
+          acceptance: "Tests pass B",
+        }),
+      });
       const missingRunDone = await manager.delegate({
         botId: "bot-1",
         runId: "run-2",
@@ -345,6 +403,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         acceptance: "Tests pass B",
         taint: 0,
         autonomyLevel: 2,
+        ownerApprovalId: "appr-union-2",
       });
       expect(missingRunDone.outcome).toBe("submitted");
       if (missingRunDone.outcome !== "submitted") return;
@@ -358,6 +417,16 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
 
       emitRunDoneEvent = true;
       includeVerifyArray = false;
+      manager.registerOwnerApproval({
+        approvalId: "appr-union-3",
+        botId: "bot-1",
+        repoId: "repo-union",
+        taskSha256: computeApprovalPayloadSha256({
+          repoId: "repo-union",
+          task: "Implement feature C",
+          acceptance: "Tests pass C",
+        }),
+      });
       const missingScope = await manager.delegate({
         botId: "bot-1",
         runId: "run-3",
@@ -368,6 +437,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         acceptance: "Tests pass C",
         taint: 0,
         autonomyLevel: 2,
+        ownerApprovalId: "appr-union-3",
       });
       expect(missingScope.outcome).toBe("submitted");
       if (missingScope.outcome !== "submitted") return;
@@ -1811,6 +1881,16 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
           persistedEstop: new SqliteEstopStore(db.client),
         });
 
+        manager.registerOwnerApproval({
+          approvalId: "appr-real-1",
+          botId: "bot-real-af",
+          repoId: realRepoId,
+          taskSha256: computeApprovalPayloadSha256({
+            repoId: realRepoId,
+            task: "Fix real binary smoke test",
+            acceptance: "Contract holds",
+          }),
+        });
         const submitted = await manager.delegate({
           botId: "bot-real-af",
           runId: "run-real-1",
@@ -1821,6 +1901,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
           acceptance: "Contract holds",
           taint: 0,
           autonomyLevel: 2,
+          ownerApprovalId: "appr-real-1",
         });
         expect(submitted.outcome).toBe("submitted");
         if (submitted.outcome !== "submitted") return;

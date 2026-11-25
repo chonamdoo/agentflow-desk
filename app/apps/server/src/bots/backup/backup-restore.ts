@@ -11,7 +11,7 @@ import {
   rename,
   rm,
 } from "node:fs/promises";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { z } from "zod";
 import { readExact, StreamingChunkDecryptReader } from "./backup-archive-io";
 import {
@@ -105,7 +105,12 @@ export async function restoreEncryptedBackup(
     throw new Error("Restore target must be a real directory");
   }
   const existingTargetEntries = await readdir(absTarget);
-  if (existingTargetEntries.length > 0) {
+  const nonLockTargetEntries = existingTargetEntries.filter(
+    (entry) =>
+      Boolean(options.liveHomeDir) ||
+      (entry !== DESK_SERVER_LOCK_FILENAME && entry !== `${DESK_SERVER_LOCK_FILENAME}.reclaim`),
+  );
+  if (nonLockTargetEntries.length > 0) {
     throw new Error("Refusing to restore into non-empty target directory");
   }
   const realTarget = await realpath(absTarget);
@@ -253,22 +258,24 @@ export async function restoreEncryptedBackup(
     } else {
       assertServerNotRunning(realTarget);
     }
-    const lockBaseDir = liveHomeResolved ?? dirname(realTarget);
-    const lockPath = join(
-      lockBaseDir,
-      liveHomeResolved
-        ? DESK_SERVER_LOCK_FILENAME
-        : `.${basename(realTarget)}.${DESK_SERVER_LOCK_FILENAME}`,
-    );
+    const lockBaseDir = liveHomeResolved ?? realTarget;
+    const lockPath = join(lockBaseDir, DESK_SERVER_LOCK_FILENAME);
     const releaseLock = await acquireExclusiveServerLock(lockPath);
 
     let sqliteSanitization: SqliteRestoreSanitizationReport | undefined;
     try {
       let mergedEstopActive = options.liveEstopActive === true;
+      let mergedEstopEpoch =
+        typeof options.liveEstopEpoch === "number" &&
+        Number.isSafeInteger(options.liveEstopEpoch) &&
+        options.liveEstopEpoch >= 0
+          ? options.liveEstopEpoch
+          : 0;
       const mergedEpochMap = new Map<string, number>(livePolicyEpochMap);
       if (liveHomeResolved) {
         const liveState = readLiveHomeSafetyState(liveHomeResolved);
         if (liveState.estopActive) mergedEstopActive = true;
+        mergedEstopEpoch = Math.max(mergedEstopEpoch, liveState.estopEpoch);
         for (const [botId, ep] of liveState.epochs.entries()) {
           mergedEpochMap.set(botId, Math.max(mergedEpochMap.get(botId) ?? 0, ep));
         }
@@ -315,12 +322,18 @@ export async function restoreEncryptedBackup(
           stagedDbPath,
           mergedEpochMap,
           mergedEstopActive,
+          mergedEstopEpoch,
         );
         sqliteSanitization = mergeSqliteSanitizationReports(sqliteSanitization, dbReport);
       }
 
       const recheckTarget = await readdir(realTarget);
-      if (recheckTarget.length > 0) {
+      const nonLockRecheckEntries = recheckTarget.filter(
+        (entry) =>
+          Boolean(liveHomeResolved) ||
+          (entry !== DESK_SERVER_LOCK_FILENAME && entry !== `${DESK_SERVER_LOCK_FILENAME}.reclaim`),
+      );
+      if (nonLockRecheckEntries.length > 0) {
         throw new Error("Refusing to restore into non-empty target directory");
       }
       if (liveHomeResolved) {

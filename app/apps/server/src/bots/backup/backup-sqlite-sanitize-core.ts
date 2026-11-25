@@ -6,10 +6,13 @@ export interface SqliteSanitizationContext {
   readonly saturationDays: readonly string[];
   readonly liveMap: ReadonlyMap<string, number>;
   readonly liveEstopActive: boolean;
+  readonly liveEstopEpoch: number;
   readonly unifiedNextEpochs: Map<string, number>;
   readonly expectedRoomEpochs: Map<string, number>;
   readonly bumpedBotEpochs: Record<string, number>;
   readonly bumpedRoomEpochs: Record<string, number>;
+  expectedEstopActive: boolean;
+  expectedEstopEpoch: number;
   voidedApprovals: number;
   voidedTickets: number;
   uncertainVaultUses: number;
@@ -270,11 +273,23 @@ export function sanitizeCoreTablesInTx(
   }
 
   if (tables.has("bot_run_steps")) {
-    requireSqliteColumns(db, "bot_run_steps", ["state"]);
-    const res = db
-      .prepare("UPDATE bot_run_steps SET state = 'uncertain' WHERE state = 'executing'")
-      .run();
-    ctx.uncertainRunSteps += Number(res.changes);
+    const stepCols = requireSqliteColumns(db, "bot_run_steps", ["state"]);
+    if (stepCols.has("side_effect")) {
+      const uncertainRes = db
+        .prepare(
+          "UPDATE bot_run_steps SET state = 'uncertain' WHERE state = 'executing' AND side_effect = 1",
+        )
+        .run();
+      ctx.uncertainRunSteps += Number(uncertainRes.changes);
+      db.prepare(
+        "UPDATE bot_run_steps SET state = 'failed' WHERE state = 'executing' AND side_effect = 0",
+      ).run();
+    } else {
+      const res = db
+        .prepare("UPDATE bot_run_steps SET state = 'uncertain' WHERE state = 'executing'")
+        .run();
+      ctx.uncertainRunSteps += Number(res.changes);
+    }
   }
 
   for (const useTable of ["vault_uses", "credential_uses"] as const) {

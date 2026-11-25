@@ -75,7 +75,7 @@ const P5_LEGACY_SILENT_ALLOWLIST = new Set([
 ]);
 
 const ENTRYPOINT_OR_BARREL_RE =
-  /(?:^|\/)(?:index|server|app|main)\.[cm]?[jt]sx?$|\.d\.[cm]?ts$|\/routes\/|app\/packages\/contracts\//;
+  /(?:^|\/)(?:index|server|app|main)\.[cm]?[jt]sx?$|\.d\.[cm]?ts$|\/routes\/|\/src\/db\/schema[^/]*\.ts$|app\/packages\/contracts\//;
 
 const P5_PRIMARY_UI_PATH_RE =
   /^app\/apps\/web\/src\/components\/bots\/(?!.*diagnostics-drawer).*\.tsx$/;
@@ -143,12 +143,37 @@ function listStagedFiles(repoRoot) {
   return new Set(listGitPaths(repoRoot, ["diff", "--cached", "--name-only", "--diff-filter=ACMR"]));
 }
 
-function listChangedFiles(repoRoot) {
-  return new Set([
+function resolveGitMergeBase(repoRoot, baseBranch = "main") {
+  try {
+    const out = execFileSync("git", ["merge-base", baseBranch, "HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out.length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function listChangedFiles(repoRoot, baseBranch = "main") {
+  const paths = [
     ...listGitPaths(repoRoot, ["diff", "--cached", "--name-only", "--diff-filter=ACMR"]),
     ...listGitPaths(repoRoot, ["diff", "--name-only", "--diff-filter=ACMR"]),
     ...listGitPaths(repoRoot, ["ls-files", "--others", "--exclude-standard"]),
-  ]);
+  ];
+  const mergeBase = resolveGitMergeBase(repoRoot, baseBranch);
+  if (mergeBase) {
+    paths.push(
+      ...listGitPaths(repoRoot, [
+        "diff",
+        "--name-only",
+        "--diff-filter=ACMR",
+        `${baseBranch}...HEAD`,
+      ]),
+    );
+  }
+  return new Set(paths);
 }
 
 function stripDiagnosticsDrawerBlocks(source) {
@@ -158,9 +183,9 @@ function stripDiagnosticsDrawerBlocks(source) {
   );
 }
 
-function readBaseHeadFile(repoRoot, relPath) {
+function readGitFileAtRef(repoRoot, ref, relPath) {
   try {
-    return execFileSync("git", ["show", `HEAD:${relPath}`], {
+    return execFileSync("git", ["show", `${ref}:${relPath}`], {
       cwd: repoRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
@@ -345,8 +370,10 @@ export function runAntiSlopLint(options = {}) {
   const scriptDir = fileURLToPath(new URL(".", import.meta.url));
   const repoRoot = options.repoRoot ?? resolve(scriptDir, "../..");
   const stagedOnly = options.staged === true;
+  const baseBranch = options.baseBranch ?? "main";
   const stagedSet = stagedOnly ? listStagedFiles(repoRoot) : new Set();
-  const changedSet = stagedOnly ? stagedSet : listChangedFiles(repoRoot);
+  const changedSet = stagedOnly ? stagedSet : listChangedFiles(repoRoot, baseBranch);
+  const baseRef = stagedOnly ? "HEAD" : (resolveGitMergeBase(repoRoot, baseBranch) ?? "HEAD");
 
   const files = [];
   for (const sub of ["app", "crates", "extensions"]) {
@@ -373,7 +400,7 @@ export function runAntiSlopLint(options = {}) {
     const strict = changedSet.has(file.rel);
     if (strict) {
       strictSources.set(file.rel, source);
-      const baseText = readBaseHeadFile(repoRoot, file.rel);
+      const baseText = readGitFileAtRef(repoRoot, baseRef, file.rel);
       if (baseText !== null) {
         baseSources.set(file.rel, baseText);
       }

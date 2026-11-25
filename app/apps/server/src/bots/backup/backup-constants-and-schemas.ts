@@ -209,6 +209,7 @@ export interface RestoreEncryptedBackupOptions {
   keychainKey?: Buffer;
   livePolicyEpochs?: Readonly<Record<string, number>>;
   liveEstopActive?: boolean;
+  liveEstopEpoch?: number;
   postRestoreState?: RestoreSafetySnapshot;
 }
 

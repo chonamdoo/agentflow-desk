@@ -15,13 +15,14 @@ import {
 } from "./bots/backup/backup-path-guards";
 import { createBotPlatformWiring, recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
 import { P45RunDriver } from "./bots/p45-wiring/run-driver";
-import { createRunnerBotModelExecutor } from "./bots/runtime/bot-live-run";
+import { createRunnerBotModelExecutorForBot } from "./bots/runtime/bot-live-run";
 import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
 import { SandboxService } from "./execution/sandboxes";
 import { writeJsonFile } from "./json-file";
 import { createMcpHandler } from "./mcp/endpoint";
+import type { McpExtensionMethodHandler } from "./mcp/registry";
 import { getRequestMobileSession } from "./network/ingress";
 import { ensureHome } from "./paths";
 import { createBotRealtimeBroadcaster } from "./realtime/bot-events";
@@ -222,10 +223,15 @@ async function startServerWithLock(
   });
   const { afInvoker, projectionDb, projector, afGuard } = af;
 
+  let mcpExtensionDispatcher: McpExtensionMethodHandler | undefined;
   const services = createServices({
     db: database.db,
     botDb: database.client,
     botBroadcaster,
+    mcpExtensionDispatcher: (method, params, caller) =>
+      mcpExtensionDispatcher
+        ? mcpExtensionDispatcher(method, params, caller)
+        : Promise.resolve(undefined),
     store,
     settings,
     paths,
@@ -292,6 +298,7 @@ async function startServerWithLock(
   });
   await botPlatform.extensionHost.init();
   services.extensionHost = botPlatform.extensionHost;
+  mcpExtensionDispatcher = botPlatform.mcpExtensionDispatcher;
   recoverBotPlatformOnBoot({
     db: database.client,
     homeDir: paths.home,
@@ -320,7 +327,12 @@ async function startServerWithLock(
     mcpTasksRuntime: botPlatform.mcpTasksRuntime,
     isShimAvailable: (shimId) => botPlatform.extensionHost.isShimLoaded(shimId),
     subscriptions: botPlatform.subscriptions,
-    modelExecutor: () => createRunnerBotModelExecutor(runners.home()),
+    modelExecutor: (botId) =>
+      createRunnerBotModelExecutorForBot({
+        db: database.client,
+        runners,
+        botId,
+      }),
     broadcaster: botBroadcaster,
     delegationManager: botPlatform.delegationManager ?? undefined,
     flushShimTelemetry: () => botPlatform.extensionHost.flushShimTelemetry(database.client),
@@ -488,6 +500,27 @@ async function startServerWithLock(
   port = await listener.listen(opts.port, network.desiredHost());
   baseOrigins = new Set([...loopbackOrigins(port), ...(opts.allowedOrigins ?? [])]);
   const url = `http://127.0.0.1:${port}`;
+  const deskMcpToken = services.mcpTokens.mint({
+    role: "agent",
+    projectId: null,
+    sessionId: "desk_mcp_loopback",
+  });
+  botPlatform.registerMcpEndpoint("desk", {
+    url: `${url}/mcp`,
+    headers: { authorization: `Bearer ${deskMcpToken}` },
+    protocolVersion: "2026-07-28",
+    capabilities: {
+      protocolVersion: "2026-07-28",
+      resources: {},
+      tools: { listChanged: false },
+      tasks: { list: {}, cancel: {} },
+      extensions: Object.fromEntries(
+        botPlatform.extensionHost
+          .listLoaded()
+          .map((ext) => [ext.manifest.capability, { supported: true }]),
+      ),
+    },
+  });
   const lock: ServerLock = {
     pid: process.pid,
     port,

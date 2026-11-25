@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
   AfDelegationManager,
@@ -33,12 +34,14 @@ import {
   type BotModelExecutionRequest,
   createFakeHarnessModelExecutor,
   createRunnerBotModelExecutor,
+  createRunnerBotModelExecutorForBot,
   executeBotRunLive,
   resolveBotAllowedMcpTools,
 } from "../../src/bots/runtime/bot-live-run";
 import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../../src/bots/runtime/run-fsm";
 import { SubscriptionManager } from "../../src/bots/subscriptions";
 import { OccurrenceOutbox } from "../../src/bots/watches/occurrence-outbox";
+import { WatchEvaluator } from "../../src/bots/watches/watch-evaluator";
 import { openDatabase } from "../../src/db/client";
 import { acquireDeskServerLock, startServer } from "../../src/server";
 import type { RunnerPort } from "../../src/services/runner-port";
@@ -1033,6 +1036,17 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
           compositeArtifactSha256: parsedReceipt.compositeArtifactSha256,
         }),
       );
+      const verificationRow = db
+        .prepare(
+          "SELECT git_sha, verified_scope_json FROM bot_verification_receipts WHERE run_id = ?",
+        )
+        .get(occ.runId) as
+        | { readonly git_sha: string; readonly verified_scope_json: string }
+        | undefined;
+      expect(verificationRow?.git_sha).toBe(parsedReceipt.headCommitSha);
+      expect(JSON.parse(verificationRow?.verified_scope_json ?? "{}")).toMatchObject({
+        afRunId: parsedReceipt.afRunId,
+      });
     } finally {
       opened.close();
     }
@@ -1106,6 +1120,337 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
       });
       expect(restored.restoredFileCount).toBeGreaterThan(0);
       expect(existsSync(staleLockPath)).toBe(false);
+    } finally {
+      await removeTree(workDir);
+    }
+  });
+
+  it("drives real startServer HTTP -> WatchEvaluator -> SubscriptionManager -> P45RunDriver -> sealed deliverable + bot_verification_receipts + Work Board + /mcp roundtrip (O10, B07, B09, M11, M13)", async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), "af-o10-server-"));
+    const token = "f".repeat(64);
+    const server = await startServer({
+      port: 0,
+      dataDir: homeDir,
+      token,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+    });
+    try {
+      const botPlatform = server.botPlatform;
+      const botRunDriver = server.botRunDriver;
+      if (!botPlatform || !botRunDriver) {
+        throw new Error("Expected botPlatform and botRunDriver to be initialized on startServer");
+      }
+      expect(botPlatform.outboundMcpClient.getServerConfig("desk").url).toBe(`${server.url}/mcp`);
+
+      const deskDiscover = await botPlatform.outboundMcpClient.discover("desk");
+      expect(deskDiscover.protocolVersion).toBe("2026-07-28");
+
+      const authHeaders = {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      };
+      const soulInstructions = "# Production Watch Triage Soul\nSummarize item deltas concisely.";
+      const createRes = await fetch(`${server.url}/api/bots`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          botId: "bot_o10_prod",
+          slug: "o10-prod-bot",
+          displayName: "O10 Prod Bot",
+          kind: "specialist",
+          role: "ops",
+          instructionsMd: soulInstructions,
+          autonomyLevel: 1,
+          execTier: 1,
+          capabilities: [{ capability: "logs.read" }],
+        }),
+      });
+      expect(createRes.status).toBe(201);
+
+      const nowMs = Date.now();
+      server.database.client
+        .prepare(
+          "INSERT INTO trigger_routine_state (routine_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, NULL, 0, 'enabled')",
+        )
+        .run("rt_o10_watch");
+
+      const harness = new FakeHarness();
+      const capturedPrompts: string[] = [];
+      const capturedInstructions: Array<string | undefined> = [];
+      botRunDriver.setModelExecutor(() =>
+        createFakeHarnessModelExecutor({
+          harness,
+          allowedProviders: ["claude"],
+          scriptEvents: [
+            {
+              type: "assistant_text",
+              text: "Triage report: item_2 spiked in watch delta.",
+              tokens: 18,
+            },
+          ],
+          onSessionStarted: ({ request }) => {
+            capturedPrompts.push(request.prompt);
+            capturedInstructions.push(request.instructionsMd);
+          },
+        }),
+      );
+
+      let feedItems: Array<{ id: string; score: number }> = [{ id: "item_1", score: 10 }];
+      const outbox = new OccurrenceOutbox(server.database.client);
+      const watchEval = new WatchEvaluator({
+        outbox,
+        subscriptions: botPlatform.subscriptions,
+        pipeline: botPlatform.triggerPipeline,
+        fetcher: {
+          fetchText: () => JSON.stringify({ items: feedItems }),
+        },
+        onCreateNeedsYouCard: () => undefined,
+      });
+      const spec = {
+        watchId: "watch_o10",
+        botId: "bot_o10_prod",
+        routineId: "rt_o10_watch",
+        routineRev: 1,
+        sourceUrl: "https://telemetry.example.com/feed.json",
+        jsonPointer: "/items",
+        itemKeyPointer: "/id",
+        maxDepth: 16,
+        maxWatermarkItems: 100,
+        maxDeltaBytes: 8192,
+        authorityCeiling: 1,
+      };
+      const baseRes = await watchEval.evaluateTick(spec, nowMs + 100);
+      expect(baseRes.outcome).toBe("baseline_recorded");
+
+      feedItems = [
+        { id: "item_1", score: 10 },
+        { id: "item_2", score: 999 },
+      ];
+      const changedRes = await watchEval.evaluateTick(spec, nowMs + 200);
+      expect(changedRes.outcome).toBe("changed");
+      if (changedRes.outcome !== "changed") return;
+
+      await botRunDriver.drainOnce();
+
+      expect(capturedInstructions[0]).toBe(soulInstructions);
+      expect(capturedPrompts[0]).toContain("item_2");
+
+      const boardRes = await fetch(`${server.url}/api/bots/bot_o10_prod`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(boardRes.status).toBe(200);
+      const boardJson = (await boardRes.json()) as {
+        readonly instructionsMd?: string | null;
+        readonly deliverables?: ReadonlyArray<{
+          readonly runId: string;
+          readonly receiptState: string;
+        }>;
+      };
+      expect(boardJson.instructionsMd).toBe(soulInstructions);
+      expect(
+        boardJson.deliverables?.some(
+          (d) => d.runId === changedRes.runId && d.receiptState === "SEALED",
+        ),
+      ).toBe(true);
+
+      const runsRes = await fetch(`${server.url}/api/bots/bot_o10_prod/runs`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(runsRes.status).toBe(200);
+      const runsJson = (await runsRes.json()) as {
+        readonly runs?: ReadonlyArray<{ readonly runId: string; readonly state: string }>;
+      };
+      expect(runsJson.runs?.some((r) => r.runId === changedRes.runId && r.state === "DONE")).toBe(
+        true,
+      );
+
+      const workBoardRes = await fetch(`${server.url}/api/bots/board`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(workBoardRes.status).toBe(200);
+
+      const receiptRow = server.database.client
+        .prepare(
+          "SELECT git_sha, verified_scope_json FROM bot_verification_receipts WHERE run_id = ?",
+        )
+        .get(changedRes.runId) as
+        | { readonly git_sha: string; readonly verified_scope_json: string }
+        | undefined;
+      expect(receiptRow?.git_sha).toMatch(/^[0-9a-f]{7,40}$/);
+
+      await botPlatform.mcpTasksRuntime.startTaskFromToolResult({
+        serverId: "desk",
+        botId: "bot_o10_prod",
+        runId: changedRes.runId,
+        stepId: "step_mcp_b07",
+        toolName: "logs.read",
+        routeMode: "native",
+        task: {
+          protocolVersion: "2026-07-28",
+          resultType: "task",
+          taskId: "task_b07_roundtrip",
+          status: "working",
+          statusMessage: "Running check",
+          createdAt: new Date(nowMs).toISOString(),
+          lastUpdatedAt: new Date(nowMs).toISOString(),
+          ttlMs: 30_000,
+          pollIntervalMs: 500,
+          isError: false,
+        },
+      });
+      const fetchedTask = await botPlatform.outboundMcpClient.tasksGet({
+        serverId: "desk",
+        taskId: "task_b07_roundtrip",
+      });
+      expect(fetchedTask.taskId).toBe("task_b07_roundtrip");
+      expect(fetchedTask.status).toBe("working");
+
+      server.database.client
+        .prepare(
+          `INSERT INTO bot_exec_hosts (host_id, kind, label, address, state, created_at, updated_at)
+           VALUES ('host_remote_offline', 'remote_agentflow', 'Remote Box', 'rn-remote-1', 'unreachable', ?, ?)`,
+        )
+        .run(nowMs, nowMs);
+      server.database.client
+        .prepare(
+          "UPDATE bots SET exec_host_id = 'host_remote_offline' WHERE bot_id = 'bot_o10_prod'",
+        )
+        .run();
+      expect(() =>
+        createRunnerBotModelExecutorForBot({
+          db: server.database.client,
+          runners: server.runners,
+          botId: "bot_o10_prod",
+        }),
+      ).toThrow(/not ready/i);
+    } finally {
+      await server.close();
+      await removeTree(homeDir);
+    }
+  });
+
+  it("enforces live estop_epoch monotonicity, differentiates side_effect steps, reconciles pending bot_mcp_tasks, and recovers stale .reclaim locks on backup restore (O6, B14, M18)", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "af-o6-b14-"));
+    try {
+      const backupSrc = join(workDir, "backup-src");
+      const liveHome = join(workDir, "live-home");
+      const restoreTarget = join(workDir, "restore-target");
+      const bundleDir = join(workDir, "bundle");
+      mkdirSync(backupSrc, { recursive: true });
+      mkdirSync(liveHome, { recursive: true });
+      mkdirSync(restoreTarget, { recursive: true });
+      mkdirSync(bundleDir, { recursive: true });
+
+      const nowMs = Date.UTC(2026, 10, 25, 12, 0, 0);
+      const srcOpen = openDatabase(join(backupSrc, "codeden.db"));
+      try {
+        const store = new BotStore(srcOpen.client, { skipSchemaInit: true, now: () => nowMs });
+        store.createBot({
+          botId: "bot_o6",
+          slug: "o6-bot",
+          displayName: "O6 Bot",
+          kind: "specialist",
+          role: "ops",
+          soulSha256: "a".repeat(64),
+          autonomyLevel: 1,
+          execTier: 1,
+        });
+        srcOpen.client
+          .prepare(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, token_budget, state, created_at, updated_at) VALUES ('run_o6', 'bot_o6', 'custom', 'ch_o6', 'owner', 0, 1, 1, 10000, 'RUNNING', ?, ?)",
+          )
+          .run(nowMs, nowMs);
+        srcOpen.client
+          .prepare(
+            `INSERT INTO bot_run_steps (step_id, run_id, seq, kind, action_class, side_effect, idempotency_key, state, input_sha256)
+             VALUES
+               ('step_side_fx', 'run_o6', 1, 'tool', 'write_external', 1, 'idem_fx', 'executing', ?),
+               ('step_read_only', 'run_o6', 2, 'llm_turn', 'read_local', 0, 'idem_ro', 'executing', ?)`,
+          )
+          .run("b".repeat(64), "c".repeat(64));
+        srcOpen.client
+          .prepare(
+            `INSERT INTO bot_mcp_tasks (
+              server_id, task_id, bot_id, run_id, step_id, tool_name, route_mode, shim_id,
+              protocol_version, status, effective_poll_interval_ms, next_poll_at,
+              send_intent_state, created_at, updated_at, terminal_at
+            ) VALUES ('srv-1', 'task_o6', 'bot_o6', 'run_o6', 'step_side_fx', 'mail.send', 'native', NULL, '2026-07-28', 'input_required', 250, ?, 'sent', ?, ?, NULL)`,
+          )
+          .run(nowMs, nowMs, nowMs);
+        srcOpen.client
+          .prepare(
+            "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', '2', ?)",
+          )
+          .run(nowMs);
+      } finally {
+        srcOpen.close();
+      }
+
+      const liveOpen = openDatabase(join(liveHome, "codeden.db"));
+      try {
+        liveOpen.client
+          .prepare(
+            "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', ?)",
+          )
+          .run(nowMs);
+        liveOpen.client
+          .prepare(
+            "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', '4', ?)",
+          )
+          .run(nowMs);
+      } finally {
+        liveOpen.close();
+      }
+
+      const bundlePath = join(bundleDir, "o6-b14.afbk");
+      await createEncryptedBackup({
+        sourceDir: backupSrc,
+        outputFilePath: bundlePath,
+        passphrase: "o6-b14-strong-passphrase",
+      });
+
+      const staleReclaimDir = join(liveHome, `${DESK_SERVER_LOCK_FILENAME}.reclaim`);
+      mkdirSync(staleReclaimDir, { recursive: true });
+      writeFileSync(join(liveHome, DESK_SERVER_LOCK_FILENAME), "999999\n");
+
+      const restored = await restoreEncryptedBackup({
+        bundleFilePath: bundlePath,
+        targetDir: restoreTarget,
+        passphrase: "o6-b14-strong-passphrase",
+        liveHomeDir: liveHome,
+      });
+      expect(restored.sqliteSanitization?.sanitizedDeskDb).toBe(true);
+      expect(restored.sqliteSanitization?.uncertainRunSteps).toBe(1);
+
+      const verifyDb = new DatabaseSync(join(restoreTarget, "codeden.db"), { readOnly: true });
+      try {
+        const estopFlag = verifyDb
+          .prepare("SELECT value FROM desk_flags WHERE key = 'estop'")
+          .get() as { readonly value?: string } | undefined;
+        const estopEpochFlag = verifyDb
+          .prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'")
+          .get() as { readonly value?: string } | undefined;
+        expect(estopFlag?.value).toBe("1");
+        expect(estopEpochFlag?.value).toBe("5");
+
+        const fxStep = verifyDb
+          .prepare("SELECT state FROM bot_run_steps WHERE step_id = 'step_side_fx'")
+          .get() as { readonly state: string };
+        const roStep = verifyDb
+          .prepare("SELECT state FROM bot_run_steps WHERE step_id = 'step_read_only'")
+          .get() as { readonly state: string };
+        expect(fxStep.state).toBe("uncertain");
+        expect(roStep.state).toBe("failed");
+
+        const mcpTask = verifyDb
+          .prepare("SELECT send_intent_state FROM bot_mcp_tasks WHERE task_id = 'task_o6'")
+          .get() as { readonly send_intent_state: string };
+        expect(mcpTask.send_intent_state).toBe("reconcile_required");
+      } finally {
+        verifyDb.close();
+      }
     } finally {
       await removeTree(workDir);
     }

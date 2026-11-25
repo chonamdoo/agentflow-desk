@@ -779,19 +779,16 @@ export class AfDelegationManager {
       | "tainted_chain"
       | "repeat_failed_task"
       | "automation_requires_approval"
-      | "autonomy_requires_approval"
-      | null =
+      | "autonomy_requires_approval" =
       req.taint === 1
         ? "tainted_chain"
         : this.hasFailedTask(repeatKey)
           ? "repeat_failed_task"
           : req.requireOwnerApproval || isAutomationDelegationProvenance(req.provenance)
             ? "automation_requires_approval"
-            : req.autonomyLevel < 2
-              ? "autonomy_requires_approval"
-              : null;
+            : "autonomy_requires_approval";
 
-    if (requiredAskReason !== null) {
+    {
       const approved = await this.consumeOwnerApproval({
         approvalId: req.ownerApprovalId,
         botId: req.botId,

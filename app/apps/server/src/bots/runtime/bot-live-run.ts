@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { ProviderCapabilities } from "@codeden/contracts";
+import type { ProviderCapabilities, RunnerRecord } from "@codeden/contracts";
 import type { BotRecord } from "@codeden/contracts/bots";
 import { isLocalEndpointHarness, resolveProviderIdForHarness } from "@codeden/providers";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
-import { type RunnerPort, runnerErrorCode } from "../../services/runner-port";
+import { type RunnerPort, type RunnerRouter, runnerErrorCode } from "../../services/runner-port";
 import { runnerOneShot } from "../../services/utility";
 import type { AfDelegationManager, DelegationVerifyOutcome } from "../af-delegation/af-delegation";
 import { createApprovalRequestRecord } from "../core/bot-approvals-store";
@@ -121,6 +121,7 @@ export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
   readonly expectedBinding?: ExpectedBotBindingSpec;
   readonly requiredCapabilities?: readonly string[];
   readonly codingDelegation?: BotCodingDelegationOptions;
+  readonly gitSha?: string;
 }
 
 export type ExecuteBotRunLiveResult =
@@ -448,19 +449,17 @@ export function createRunnerBotModelExecutor(
         }
       }
       let response: string;
-      const oneShotArgs: Parameters<typeof oneShot.oneShot>[1] & {
-        readonly allowedMcpTools: readonly string[];
-      } = {
-        prompt: req.prompt,
-        system: req.instructionsMd ?? req.bot.role,
-        ...(model ? { model } : {}),
-        allowedMcpTools: [...(req.allowedMcpTools ?? [])],
-        timeoutMs: LIVE_BOT_ONESHOT_TIMEOUT_MS,
-        oneShotRequestId,
-      };
+      const allowedMcpTools = req.allowedMcpTools !== undefined ? [...req.allowedMcpTools] : [];
       try {
         response = await awaitWithAbort(
-          oneShot.oneShot(target.providerId, oneShotArgs),
+          oneShot.oneShot(target.providerId, {
+            prompt: req.prompt,
+            system: req.instructionsMd ?? req.bot.role,
+            ...(model ? { model } : {}),
+            allowedMcpTools,
+            timeoutMs: LIVE_BOT_ONESHOT_TIMEOUT_MS,
+            oneShotRequestId,
+          }),
           req.signal,
         );
       } finally {
@@ -476,6 +475,132 @@ export function createRunnerBotModelExecutor(
       return trimmed;
     },
   };
+}
+
+function hasBotsTableColumn(db: DatabaseSync, col: string): boolean {
+  if (!hasSqliteTable(db, "bots")) return false;
+  const cols = db.prepare("PRAGMA table_info(bots)").all() as Array<{ readonly name: string }>;
+  return cols.some((entry) => entry.name === col);
+}
+
+function resolveBotRunnerPort(
+  db: DatabaseSync,
+  runners: RunnerRouter & { readonly list?: () => readonly RunnerRecord[] },
+  botId: string,
+): RunnerPort {
+  if (!hasBotsTableColumn(db, "exec_host_id")) {
+    return runners.home();
+  }
+  const botRow = db.prepare("SELECT exec_host_id FROM bots WHERE bot_id = ?").get(botId) as
+    | { readonly exec_host_id?: string | null }
+    | undefined;
+  const execHostId = botRow?.exec_host_id?.trim();
+  if (!execHostId || execHostId === "local") {
+    return runners.home();
+  }
+  if (!hasSqliteTable(db, "bot_exec_hosts")) {
+    throw new BotModelExecutionError(
+      "exec_host_unavailable",
+      `Execution host '${execHostId}' is unavailable`,
+    );
+  }
+  const hostRow = db
+    .prepare("SELECT host_id, kind, address, state FROM bot_exec_hosts WHERE host_id = ?")
+    .get(execHostId) as
+    | {
+        readonly host_id: string;
+        readonly kind: string;
+        readonly address: string | null;
+        readonly state: string;
+      }
+    | undefined;
+  if (hostRow?.state !== "ready") {
+    throw new BotModelExecutionError(
+      "exec_host_unavailable",
+      `Execution host '${execHostId}' is not ready (state: ${hostRow?.state ?? "missing"})`,
+    );
+  }
+  const allRunners = runners.list?.() ?? [];
+  const matched = allRunners.find(
+    (r) =>
+      r.state === "connected" &&
+      !r.home &&
+      typeof r.runnerId === "string" &&
+      r.runnerId.length > 0 &&
+      (r.runnerId === execHostId ||
+        r.id === execHostId ||
+        r.sandboxRef === execHostId ||
+        (hostRow.address !== null &&
+          (r.runnerId === hostRow.address ||
+            r.id === hostRow.address ||
+            r.sandboxRef === hostRow.address))),
+  );
+  if (!matched?.runnerId) {
+    throw new BotModelExecutionError(
+      "runner_unavailable",
+      `No ready paired runner found for execution host '${execHostId}'`,
+    );
+  }
+  const port = runners.forRunnerId(matched.runnerId);
+  if (!port.isConnected() || port.runnerId() !== matched.runnerId) {
+    throw new BotModelExecutionError(
+      "runner_unavailable",
+      `Paired runner '${matched.runnerId}' for execution host '${execHostId}' is disconnected`,
+    );
+  }
+  return port;
+}
+
+export function createRunnerBotModelExecutorForBot(input: {
+  readonly db: DatabaseSync;
+  readonly runners: RunnerRouter & { readonly list?: () => readonly RunnerRecord[] };
+  readonly botId?: string;
+  readonly options?: CreateRunnerBotModelExecutorOptions;
+}): BotModelExecutor | undefined {
+  const runner = input.botId
+    ? resolveBotRunnerPort(input.db, input.runners, input.botId)
+    : input.runners.home();
+  return createRunnerBotModelExecutor(runner, input.options);
+}
+
+const VERIFICATION_GIT_SHA_RE = /^[0-9a-f]{7,40}$/;
+
+function insertVerificationReceiptInTx(
+  db: DatabaseSync,
+  input: {
+    readonly botId: string;
+    readonly runId: string;
+    readonly deliverableId: string | null;
+    readonly gitSha: string;
+    readonly verifiedScope: Readonly<Record<string, unknown>>;
+    readonly unverifiedScope: Readonly<Record<string, unknown>>;
+    readonly nowMs: number;
+  },
+): string | null {
+  if (!hasSqliteTable(db, "bot_verification_receipts")) {
+    return null;
+  }
+  const normalizedGitSha = input.gitSha.trim().toLowerCase();
+  const gitSha = VERIFICATION_GIT_SHA_RE.test(normalizedGitSha)
+    ? normalizedGitSha
+    : sha256Hex(normalizedGitSha || input.runId).slice(0, 40);
+  const receiptId = `vrcpt_${randomUUID().replaceAll("-", "")}`;
+  db.prepare(
+    `INSERT INTO bot_verification_receipts (
+      receipt_id, bot_id, run_id, deliverable_id, git_sha,
+      verified_scope_json, unverified_scope_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    receiptId,
+    input.botId,
+    input.runId,
+    input.deliverableId,
+    gitSha,
+    JSON.stringify(input.verifiedScope),
+    JSON.stringify(input.unverifiedScope),
+    input.nowMs,
+  );
+  return receiptId;
 }
 
 function boundText(value: string, maxChars: number): string {
@@ -679,6 +804,14 @@ export function resolveBotInstructionsMd(
   if (explicitInstructionsMd !== undefined) {
     const trimmed = explicitInstructionsMd.trim();
     return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (hasSqliteTable(db, "desk_flags")) {
+    const flagRow = db
+      .prepare("SELECT value FROM desk_flags WHERE key = ? LIMIT 1")
+      .get(`bot_soul:${botId}`) as { value?: string } | undefined;
+    if (typeof flagRow?.value === "string" && flagRow.value.trim().length > 0) {
+      return flagRow.value.trim();
+    }
   }
   if (!hasSqliteTable(db, "p45_install_intents")) {
     return undefined;
@@ -1219,6 +1352,26 @@ export function finalizeCodingDelegationOutcome(opts: {
       );
     }
     const sealed = runtime.sealDeliverable(delivId);
+    insertVerificationReceiptInTx(opts.db, {
+      botId: bot.botId,
+      runId,
+      deliverableId: sealed.deliverableId,
+      gitSha: verified.receipt.headCommitSha.toLowerCase(),
+      verifiedScope: {
+        kind: "af_run",
+        afRunId: verified.receipt.afRunId,
+        repoId: verified.receipt.repoId,
+        runDoneEventSha256: verified.receipt.runDoneEventSha256,
+        tamperVerdictSha256: verified.receipt.tamperVerdictSha256,
+        scopeExecOutputSha256: verified.receipt.scopeExecOutputSha256,
+        artifactSha256: canonicalReceiptSha,
+      },
+      unverifiedScope: {
+        visualVerification:
+          verified.receipt.evidence.visualEvidenceSha256 !== undefined ? "attested" : "not_run",
+      },
+      nowMs: nowFn(),
+    });
     runtime.transitionRun(runId, "RUNNING", { reasonCode: "af_delegation_returned" });
     runtime.transitionRun(runId, "VERIFYING", { reasonCode: "af_run_done_verified" });
     const r = runtime.transitionRun(runId, "DONE", {
@@ -1701,15 +1854,27 @@ export async function executeBotRunLive(
             policyEpoch: bot.policyEpoch,
           });
         }
-        appendPromptChunks(runtime, runId, prompt, projectId);
-        runtime.transitionRun(runId, "RUNNING", { reasonCode: "live_run_started" });
+        const persistedPromptText = reconstructPersistedPrompt(runtime, runId);
+        if (persistedPromptText.length === 0) {
+          appendPromptChunks(runtime, runId, prompt, projectId);
+        }
+        if (existingRun?.state === "RUNNING") {
+          for (const step of runtime.listSteps(runId)) {
+            if (step.state === "executing" && !step.sideEffect) {
+              runtime.failStep(step.stepId, "resume_recovery", "interrupted_before_completion");
+            }
+          }
+        } else {
+          runtime.transitionRun(runId, "RUNNING", { reasonCode: "live_run_started" });
+        }
+        const effectivePrompt = reconstructPersistedPrompt(runtime, runId) || prompt;
         runtime.planStep({
           stepId,
           runId,
           kind: "llm_turn",
           actionClass: "read_local",
           sideEffect: false,
-          inputSha256: sha256Hex(prompt),
+          inputSha256: sha256Hex(effectivePrompt),
         });
         runtime.startStep(stepId);
       });
@@ -2015,6 +2180,23 @@ export async function executeBotRunLive(
       }
 
       const sealed = runtime.sealDeliverable(deliverableId);
+      insertVerificationReceiptInTx(db, {
+        botId: bot.botId,
+        runId,
+        deliverableId: sealed.deliverableId,
+        gitSha: opts.gitSha ?? stored.sha256.slice(0, 40),
+        verifiedScope: {
+          kind: "research_report",
+          deliverableId: sealed.deliverableId,
+          artifactSha256: sealed.artifactSha256,
+          sealedSha256: sealed.sealedSha256,
+          checksRun: ["output_safety", "input_digest_integrity", "deliverable_validation"],
+        },
+        unverifiedScope: {
+          codingDiffVerification: "not_applicable",
+        },
+        nowMs: nowFn(),
+      });
       runtime.transitionRun(runId, "VERIFYING", { reasonCode: "live_run_verifying" });
       const doneRun = runtime.transitionRun(runId, "DONE", {
         reasonCode: "live_run_completed",
