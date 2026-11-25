@@ -25,14 +25,14 @@ export function BotPackGallery({
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-[15px] font-semibold tracking-tight text-foreground">
-            Scenario Packs ({packs.length})
+            추천 봇 팩 ({packs.length})
           </h2>
           <p className="text-xs text-muted-foreground">
-            Safe L0 import with paused routines, inert scripts, and owner approval.
+            안전 모드로 추가되며 예약 작업은 일시정지 상태로 시작합니다.
           </p>
         </div>
         <ToneBadge tone="needs" glyph="shield">
-          L0 Safe Import
+          안전 모드 추가
         </ToneBadge>
       </header>
 
@@ -56,18 +56,12 @@ export function BotPackGallery({
                   <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold text-foreground">
                     {pack.title}
                   </span>
-                  <span className="shrink-0 rounded-[5px] border border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                    T{pack.execTier}
-                  </span>
                 </div>
                 <p className="line-clamp-3 text-[11.5px] leading-[1.5] text-muted-foreground">
                   {pack.summary}
                 </p>
               </div>
-              <div className="flex items-center justify-between gap-2 border-t border-[var(--line,var(--border))] pt-2.5">
-                <span className="font-mono text-[10px] text-muted-foreground">
-                  {pack.category} · {pack.deliverables.length} deliverables
-                </span>
+              <div className="flex items-center justify-end gap-2 border-t border-[var(--line,var(--border))] pt-2.5">
                 <button
                   type="button"
                   data-testid={`install-pack-btn-${pack.packId}`}
@@ -75,7 +69,7 @@ export function BotPackGallery({
                   onClick={() => onPreviewPack(pack)}
                   className={`${AF_BTN_SECONDARY} shrink-0 px-2.5 py-1 text-[11px]`}
                 >
-                  {isLoading ? "Preparing..." : "Install Pack"}
+                  {isLoading ? "준비 중..." : "추가"}
                 </button>
               </div>
             </article>

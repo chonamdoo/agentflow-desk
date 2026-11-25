@@ -14,7 +14,7 @@ import { BotStore } from "../bots/core/bot-store";
 import { ensureMemorySqliteSchema } from "../bots/memory/memory-sqlite-store";
 import { createBotPlatformWiring } from "../bots/p45-wiring/adapters";
 import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../bots/runtime/run-fsm";
-import { BUILTIN_SCENARIO_PACK_IDS } from "../bots/scenarios/builtin-packs";
+import { BUILTIN_SCENARIO_PACK_IDS, getBuiltinScenarioPack } from "../bots/scenarios/builtin-packs";
 import { OccurrenceOutbox } from "../bots/watches/occurrence-outbox";
 import { openDatabase } from "../db/client";
 import { EventStore } from "../events/store";
@@ -1472,6 +1472,126 @@ describe("bots HTTP routes & actor boundaries", () => {
       ]);
     } finally {
       opened.close();
+    }
+  });
+
+  it("allows re-installing coding_coordinator after archiving the previously provisioned bot and preserves execTier 2", async () => {
+    const h = createHarness();
+    try {
+      const pack = getBuiltinScenarioPack("coding_coordinator");
+      const files = [
+        {
+          relPath: `${pack.packId}.recipe.json`,
+          contentUtf8: JSON.stringify({
+            schema: "agentflow.bot-recipe/2",
+            name: pack.title,
+            role: pack.summary,
+            category: pack.category,
+            soulTemplate: pack.instructionsMd,
+          }),
+        },
+      ];
+
+      const installOnce = async () => {
+        const previewRes = await h.routes.request(
+          "/packs/preview",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ format: "native_recipe_v2", files }),
+          },
+          LOOPBACK_ENV,
+        );
+        expect(previewRes.status).toBe(200);
+        const preview = (await previewRes.json()) as {
+          intentId: string;
+          previewSha256: string;
+          pack: { category: string; execTier: number } | null;
+        };
+        expect(preview.pack?.category).toBe("coding");
+        expect(preview.pack?.execTier).toBe(2);
+
+        const aprRes = await h.routes.request(
+          "/packs/install-approvals",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              intentId: preview.intentId,
+              payloadSha256: preview.previewSha256,
+              policyEpoch: 1,
+            }),
+          },
+          LOOPBACK_ENV,
+        );
+        expect(aprRes.status).toBe(201);
+        const aprJson = (await aprRes.json()) as { approval: { approvalId: string } };
+
+        const approveRes = await h.routes.request(
+          `/packs/install-approvals/${aprJson.approval.approvalId}/approve`,
+          { method: "POST" },
+          LOOPBACK_ENV,
+        );
+        expect(approveRes.status).toBe(200);
+
+        const commitRes = await h.routes.request(
+          "/packs/commit",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              intentId: preview.intentId,
+              previewSha256: preview.previewSha256,
+              approvalId: aprJson.approval.approvalId,
+              policyEpoch: 1,
+              files,
+            }),
+          },
+          LOOPBACK_ENV,
+        );
+        expect(commitRes.status).toBe(200);
+        return (await commitRes.json()) as { status: string; botId: string };
+      };
+
+      const firstCommit = await installOnce();
+      expect(firstCommit.status).toBe("created");
+
+      const firstListRes = await h.routes.request("/", undefined, LOOPBACK_ENV);
+      expect(firstListRes.status).toBe(200);
+      const firstList = (await firstListRes.json()) as {
+        bots: Array<{ botId: string; execTier: number; role: string; state: string }>;
+      };
+      expect(firstList.bots).toHaveLength(1);
+      expect(firstList.bots[0]?.botId).toBe(firstCommit.botId);
+      expect(firstList.bots[0]?.execTier).toBe(2);
+      expect(firstList.bots[0]?.role).toBe("coding");
+
+      const deleteRes = await h.routes.request(
+        `/${firstCommit.botId}`,
+        { method: "DELETE" },
+        LOOPBACK_ENV,
+      );
+      expect(deleteRes.status).toBe(200);
+
+      const emptyListRes = await h.routes.request("/", undefined, LOOPBACK_ENV);
+      const emptyList = (await emptyListRes.json()) as { bots: Array<{ botId: string }> };
+      expect(emptyList.bots).toHaveLength(0);
+
+      const secondCommit = await installOnce();
+      expect(secondCommit.status).toBe("created");
+      expect(secondCommit.botId).not.toBe(firstCommit.botId);
+
+      const secondListRes = await h.routes.request("/", undefined, LOOPBACK_ENV);
+      expect(secondListRes.status).toBe(200);
+      const secondList = (await secondListRes.json()) as {
+        bots: Array<{ botId: string; execTier: number; role: string; state: string }>;
+      };
+      expect(secondList.bots).toHaveLength(1);
+      expect(secondList.bots[0]?.botId).toBe(secondCommit.botId);
+      expect(secondList.bots[0]?.execTier).toBe(2);
+      expect(secondList.bots[0]?.state).toBe("active");
+    } finally {
+      h.close();
     }
   });
 });

@@ -466,7 +466,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             role: packRec.pack.category,
             soulSha256,
             autonomyLevel: 0,
-            execTier: 1,
+            execTier: packRec.pack.execTier,
             bindingId: explicitBindingId,
           });
           const nowMs = Date.now();

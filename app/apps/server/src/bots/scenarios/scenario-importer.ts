@@ -15,6 +15,7 @@ import {
   isPublicHttpsUrl,
   P45_SCENARIO_LIMITS,
   P45_SKILL_LIMITS,
+  ScenarioCategorySchema,
   type ScenarioDeliverableSpec,
   type ScenarioPackV1,
   ScenarioPackV1Schema,
@@ -36,7 +37,7 @@ import {
   sha256Hex,
   truncateUtf8Safe,
 } from "./scenario-ports";
-import type { ScenarioStore } from "./scenario-store";
+import { isProvisionedBotActive, type ScenarioStore } from "./scenario-store";
 import {
   assertPlainUtf8Text,
   parseSafeFrontmatterYaml,
@@ -55,6 +56,7 @@ export const IMPORT_KEY_MAPS = Object.freeze({
     "name",
     "role",
     "category",
+    "execTier",
     "soulTemplate",
     "capabilityRequests",
     "connectorRequirements",
@@ -771,7 +773,11 @@ export class ScenarioImporter {
         return { status: "rejected", code: "E_BLOCKER_FINDING" };
       }
 
-      if (intent.state === "committed" && intent.provisionedBotId) {
+      if (
+        intent.state === "committed" &&
+        intent.provisionedBotId &&
+        this.isProvisionedBotLive(intent.provisionedBotId)
+      ) {
         return {
           status: "replayed",
           intentId: intent.intentId,
@@ -850,6 +856,10 @@ export class ScenarioImporter {
         packSha256: storedPack.packSha256,
       };
     });
+  }
+
+  private isProvisionedBotLive(botId: string | null): boolean {
+    return isProvisionedBotActive(this.db, botId);
   }
 
   private parseByFormat(
@@ -1127,6 +1137,15 @@ export class ScenarioImporter {
       },
     ];
 
+    const parsedCategory = ScenarioCategorySchema.safeParse(parsed.category);
+    const category = parsedCategory.success ? parsedCategory.data : "custom";
+    const execTier: 1 | 2 =
+      category === "coding"
+        ? 2
+        : parsed.execTier === 1 || parsed.execTier === 2
+          ? parsed.execTier
+          : 1;
+
     const packCandidate: ScenarioPackV1 = {
       schema: "afdesk.scenario-pack",
       version: 1,
@@ -1134,7 +1153,7 @@ export class ScenarioImporter {
       packVersion: 1,
       title,
       summary,
-      category: "custom",
+      category,
       domain: "custom",
       executionProfile: "standard",
       instructionsMd,
@@ -1149,7 +1168,7 @@ export class ScenarioImporter {
       autonomyLevel: 0,
       providerBinding: null,
       enabledCapabilities: [],
-      execTier: 1,
+      execTier,
     };
 
     const validated = ScenarioPackV1Schema.safeParse(packCandidate);
