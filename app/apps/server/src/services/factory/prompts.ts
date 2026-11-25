@@ -110,7 +110,7 @@ export const NON_INTERACTIVE_COMMANDS =
   "Run installs and other commands non-interactively: nothing can answer a prompt in your shell. If a command waits on a prompt (such as \"Proceed? (Y/n)\"), stop it and rerun it non-interactively (with `CI=true`, `--yes` or the tool's own flag); don't wait for it.";
 
 const WORK_RULES = [
-  "Rules: work only in this worktree, keep the change small and focused, stay out of protected areas (CodeDen's own `.codeden/` folder is always one: a change there never merges by itself), and never deploy or release anything. Don't stop to ask the user: make the reasonable call within the issue and the vision and say what you assumed in the pull request. If you truly cannot go on, call `finish` with outcome `blocked`.",
+  "Rules: work only in this worktree, keep the change small and focused, stay out of protected areas (AgentFlow's own `.codeden/` folder is always one: a change there never merges by itself), and never deploy or release anything. Don't stop to ask the user: make the reasonable call within the issue and the vision and say what you assumed in the pull request. If you truly cannot go on, call `finish` with outcome `blocked`.",
   FOREGROUND_COMMANDS,
   NON_INTERACTIVE_COMMANDS,
   UNTRUSTED_INPUT,
@@ -173,7 +173,7 @@ function reproduceStep(): string {
     "- Write an automated test (preferred) or a small probe script that shows the bug, and run it. It must fail for the reason the issue describes.",
     "- Don't fix anything yet and don't open a pull request.",
     "- Call `factory_report_reproduction`: `reproduced: true` with the steps, the failing output and the test's path; or `reproduced: false` with what you tried and what information is missing.",
-    "CodeDen then gives you the next step.",
+    "AgentFlow then gives you the next step.",
   ].join("\n");
 }
 
@@ -191,7 +191,7 @@ function analyzeStep(item: FactoryItem): string {
     "- Check that it fits the vision (and its out-of-scope list), the architecture, backward compatibility, and which docs would change.",
     "- Don't implement anything yet and don't open a pull request.",
     "- Call `factory_submit_analysis`: `implement` with a short spec and testable acceptance criteria; or `already_done`, `needs_info` or `out_of_scope` with the reason.",
-    "CodeDen then gives you the next step.",
+    "AgentFlow then gives you the next step.",
   ].join("\n");
 }
 
@@ -298,7 +298,7 @@ export function reviewerPrompt(
     : `Read the change (for example \`gh pr diff ${item.pr?.number ?? ""}\` and \`gh pr view ${item.pr?.number ?? ""}\`; \`gh pr checks ${item.pr?.number ?? ""}\` shows CI on its head), and the code around it. Do not modify tracked files, commit, push or comment on GitHub.`;
   const type = item.type ?? "feature";
   return [
-    `You are the independent reviewer of pull request ${pr}: **${item.title}** (${type} pipeline). Another agent wrote it. ${autoMerge ? "CodeDen merges it automatically only if you approve and every other merge check passes." : "If you approve and every merge check passes, it goes to a person to merge."}`,
+    `You are the independent reviewer of pull request ${pr}: **${item.title}** (${type} pipeline). Another agent wrote it. ${autoMerge ? "AgentFlow merges it automatically only if you approve and every other merge check passes." : "If you approve and every merge check passes, it goes to a person to merge."}`,
     note ? `Note: ${note}` : "",
     "",
     "Acceptance criteria:",
@@ -416,15 +416,15 @@ export const REPRODUCE_NUDGE =
 export const ANALYZE_NUDGE =
   "You ended your turn without your analysis. Call `factory_submit_analysis` now: `implement` with a spec and acceptance criteria, or `already_done`, `needs_info` or `out_of_scope` with the reason.";
 
-/** To a builder whose session CodeDen marked failed by mistake (a message raced its turn). */
+/** To a builder whose session AgentFlow marked failed by mistake (a message raced its turn). */
 export const BUILDER_RESUME =
-  "CodeDen marked your session failed by mistake: a message reached it while your turn was still running. Nothing you did failed. Carry on from where you left off (check `git status` and your last steps if you need to) and finish the task as your brief and the factory's latest message ask: report your step if it is still open, then commit, push and make sure your pull request is open.";
+  "AgentFlow marked your session failed by mistake: a message reached it while your turn was still running. Nothing you did failed. Carry on from where you left off (check `git status` and your last steps if you need to) and finish the task as your brief and the factory's latest message ask: report your step if it is still open, then commit, push and make sure your pull request is open.";
 
 /** `BUILDER_RESUME` for this item: while its spec waits for a person or is revised, the spec only. */
 export function builderResume(item: FactoryItem): string {
   const spec = specResumeStep(item);
   if (!spec) return BUILDER_RESUME;
-  return `CodeDen marked your session failed by mistake: a message reached it while your turn was still running. Nothing you did failed. Carry on from where you left off.\n${spec}`;
+  return `AgentFlow marked your session failed by mistake: a message reached it while your turn was still running. Nothing you did failed. Carry on from where you left off.\n${spec}`;
 }
 
 export const REVIEWER_NUDGE =

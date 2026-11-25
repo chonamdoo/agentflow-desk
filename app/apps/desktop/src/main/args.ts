@@ -1,10 +1,11 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DEEP_LINK_SCHEME } from "@codeden/contracts";
 
 /** What the app was started with. */
 export interface LaunchArgs {
-  /** `--home <dir>`, else `CODEDEN_HOME`, else `~/.codeden` (shared with `npx codeden`). */
+  /** `--home <dir>`, else `AFDESK_HOME`, else `CODEDEN_HOME`, else `~/.agentflow-desk`. */
   home: string;
   /** `--port <n>`: port for a server the app starts (default 4317, then any free port). */
   port: number | null;
@@ -12,7 +13,7 @@ export interface LaunchArgs {
   hidden: boolean;
   /** `--fake`: load the scripted Fake provider (development and tests). */
   fake: boolean;
-  /** A `codeden://` link passed on the command line (Windows and Linux). */
+  /** An `agentflow-desk://` link passed on the command line (Windows and Linux). */
   deepLink: string | null;
 }
 
@@ -26,6 +27,7 @@ export function parseLaunchArgs(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
   home = homedir(),
+  exists: (path: string) => boolean = existsSync,
 ): LaunchArgs {
   let explicitHome: string | null = null;
   let port: number | null = null;
@@ -44,9 +46,12 @@ export function parseLaunchArgs(
     else if (flag === "--fake") fake = true;
     else if (arg.toLowerCase().startsWith(`${DEEP_LINK_SCHEME}:`)) deepLink = arg;
   }
-  const chosen = explicitHome ?? env.CODEDEN_HOME;
+  const chosen = explicitHome || env.AFDESK_HOME || env.CODEDEN_HOME;
+  const preferred = join(home, ".agentflow-desk");
+  const legacy = join(home, ".codeden");
+  const defaultHome = !exists(preferred) && exists(legacy) ? legacy : preferred;
   return {
-    home: chosen ? resolve(chosen) : join(home, ".codeden"),
+    home: chosen ? resolve(chosen) : defaultHome,
     port,
     hidden,
     fake: fake || env.CODEDEN_FAKE_PROVIDER === "1",

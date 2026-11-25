@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { createDiskArtifactVault } from "../../../bots/p45-wiring/adapters";
 import {
-  executeBotRun,
+  createRunnerBotModelExecutor,
+  executeBotRunLive,
   listLoadedBots,
   resolveTargetBot,
 } from "../../../bots/runtime/bot-dispatch";
@@ -60,7 +61,10 @@ export const dispatchBot = defineTool({
       throw new ToolError(`${resolved.code}: ${resolved.message}`);
     }
     const vault = createDiskArtifactVault(services.paths.home);
-    const result = executeBotRun({
+    const modelExecutor = createRunnerBotModelExecutor(services.runner, {
+      ...(services.settings ? { settings: () => services.settings.get() } : {}),
+    });
+    const result = await executeBotRunLive({
       db: services.botDb,
       botId: resolved.bot.botId,
       prompt,
@@ -68,6 +72,7 @@ export const dispatchBot = defineTool({
       actorId: sessionId ? `orchestrator:${sessionId}` : "orchestrator",
       vault,
       broadcaster: services.botBroadcaster,
+      modelExecutor,
     });
     if (!result.ok) {
       throw new ToolError(`${result.code}: ${result.message}`);

@@ -664,7 +664,7 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
   const currentPlatform = (): NodeJS.Platform => opts.platform ?? process.platform;
   const currentCheckApplied = (): (() => boolean) =>
     opts.isLoginShellApplied ?? isLoginShellPathApplied;
-  const currentHome = (): string => opts.home ?? opts.env?.CODEDEN_HOME ?? resolveHome();
+  const currentHome = (): string => opts.home ?? resolveHome(undefined, currentEnv());
   const currentUserHome = (env: NodeJS.ProcessEnv): string =>
     opts.userHome ?? env.HOME ?? homedir();
   const killGraceMs = opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS;

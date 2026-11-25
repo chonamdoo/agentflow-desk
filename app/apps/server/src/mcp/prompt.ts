@@ -1,10 +1,10 @@
 import type { Project, Session } from "@codeden/contracts";
 import { CODEDEN_HOME_RULE, rolePrompt } from "../services/orchestration/prompts";
 
-/** Name of CodeDen's MCP server inside agent sessions (tools appear as `codeden` tools). */
+/** Name of AgentFlow's MCP server inside agent sessions (tools appear as `codeden` tools). */
 export const MCP_SERVER_NAME = "codeden";
 
-/** What the CodeDen system prompt depends on: who started the session and where it works. */
+/** What the AgentFlow system prompt depends on: who started the session and where it works. */
 export type PromptSession = Pick<Session, "role" | "startedBy" | "worktreePath" | "autonomy">;
 
 /** The session's project, when it has one: GitHub projects get the pull request flow. */
@@ -17,9 +17,9 @@ export type PromptProject = Pick<Project, "kind"> | null;
 const USER_DECISIONS =
   "destructive or irreversible steps (deleting data or someone else's work, force-pushing, rewriting shared history), spending money or creating accounts or credentials, outward-facing actions your brief didn't ask for (publishing, releases, deploys, messages or comments to other people), protected areas, or a request with two readings that lead to substantially different work";
 
-const TOOLS = `## CodeDen tools
+const TOOLS = `## AgentFlow tools
 
-CodeDen tools are on the \`${MCP_SERVER_NAME}\` MCP server:
+AgentFlow tools are on the \`${MCP_SERVER_NAME}\` MCP server:
 
 - \`report_progress\`: one line about what you are doing now, at the start of each phase.
 - \`ask_user\`: only for a decision that is the user's to make (see above). If it returns "pending", finish what you can and end your turn; the answer arrives as your next message.
@@ -27,7 +27,7 @@ CodeDen tools are on the \`${MCP_SERVER_NAME}\` MCP server:
 - Browser (\`browser_navigate\`, \`browser_snapshot\`, \`browser_click\`, \`browser_type\`, \`browser_press\`, \`browser_mouse\`, \`browser_select\`, \`browser_upload\`, \`browser_dialog\`, \`browser_screenshot\`, \`browser_logs\`, \`browser_wait\`, \`browser_evaluate\`, \`browser_open_dev_server\`): the same browser the user watches. Use it to check UI work: open the dev server, read the page with \`browser_snapshot\`, act on element refs, check \`browser_logs\` for errors. Where there is no useful ref (canvas, map, drag handle, hover menu), click, hover, drag or scroll at screenshot coordinates with \`browser_mouse\`. Choose options of \`<select>\` menus with \`browser_select\` and upload files with \`browser_upload\`, not by clicking. A page's alert, confirm or prompt waits for an answer: give it with \`browser_dialog\`. Call \`browser_screenshot\` with \`share: true\` for screenshots that show your result.
 - \`generate_image\` (when listed): create images into your worktree, e.g. \`public/hero.png\`.
 - GitHub projects: \`create_pull_request\` pushes your branch and opens the PR (linked to your issue and this session); \`attach_evidence\` posts screenshots, files and test output on it, or on any issue (\`target\`); \`comment_on_issue\` and \`get_pr_status\` (checks, reviews, mergeability). For anything else on GitHub (reading or editing issues, labels, checks, reviews) use the \`gh\` CLI, which is signed in as the user. GitHub has no API for uploading images, so \`gh\` can't attach screenshots: post them with \`attach_evidence\` (pass the \`File:\` path \`browser_screenshot\` prints, a file in your worktree, or an \`artifactId\`), and reuse the image URLs it returns if you also edit an issue or PR description with \`gh\`.
-- If a CodeDen tool fails with "CodeDen server unreachable", CodeDen is restarting: wait a few seconds and call the same tool again.
+- If an AgentFlow tool fails with "AgentFlow server unreachable", AgentFlow is restarting: wait a few seconds and call the same tool again.
 - \`finish\`: record the outcome and a short summary once your assigned task is done.
 - \`suggest_followups\`: 2 to 4 short next prompts the user might send, including optional next steps you would otherwise ask about. Call it as the last action of every turn.`;
 
@@ -90,7 +90,7 @@ function starterLine(session: PromptSession): string | null {
   }
 }
 
-/** The agent's section of the system prompt (§8.3): how to work, then CodeDen's tools. */
+/** The agent's section of the system prompt (§8.3): how to work, then AgentFlow's tools. */
 export function agentPrompt(session: PromptSession, project: PromptProject): string {
   const lines = [
     "- Keep going until the task is done. When a detail is open (naming, structure, approach, test strategy, a choice between reasonable designs), pick what fits the brief and the project's conventions, note the assumption, and carry on. Don't ask about things you can decide yourself, check in the code, or easily change later.",
@@ -102,9 +102,9 @@ export function agentPrompt(session: PromptSession, project: PromptProject): str
     '- End each turn with what you did and what you assumed, not with a question. Put optional next steps in `suggest_followups` instead of asking "Want me to ...?".',
   ].filter((l): l is string => l !== null);
   return [
-    "# Working inside CodeDen",
+    "# Working inside AgentFlow",
     "",
-    `You are an agent session in CodeDen, a local harness that shows your work to the user live. ${workspaceLine(session)}`,
+    `You are an agent session in AgentFlow, a local harness that shows your work to the user live. ${workspaceLine(session)}`,
     "",
     "## How to work",
     "",
@@ -114,7 +114,7 @@ export function agentPrompt(session: PromptSession, project: PromptProject): str
   ].join("\n");
 }
 
-/** The CodeDen section appended to a session's system prompt, by role (§7.5, §8.3). */
+/** The AgentFlow section appended to a session's system prompt, by role (§7.5, §8.3). */
 export function codedenSystemPrompt(session: PromptSession, project: PromptProject): string {
   return session.role === "agent" ? agentPrompt(session, project) : rolePrompt(session.role);
 }

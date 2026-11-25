@@ -61,6 +61,7 @@ const capabilities: ProviderCapabilities = {
   hookRuns: true,
   // `developerInstructions` goes with `thread/start` and `thread/resume` alike.
   systemPrompt: true,
+  oneShot: true,
 };
 
 const CONFIGURED_MODEL = "The model configured in ~/.codex/config.toml";

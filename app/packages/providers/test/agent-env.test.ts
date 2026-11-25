@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AcpAgentSpec } from "../src/acp/extensions";
 import { startAgent } from "../src/acp/process";
-import { AGY_AGENT } from "../src/agy/adapter";
 import { claudeEnv } from "../src/claude/options";
 import { startAppServer } from "../src/codex/process";
 import { CURSOR_AGENT } from "../src/cursor/adapter";
 import { GEMINI_AGENT } from "../src/gemini/adapter";
+import { GROK_AGENT } from "../src/grok/adapter";
 import { openCodeServerEnv } from "../src/opencode/server";
 import { builtinProviders } from "../src/registry";
 import { agentEnv } from "../src/util/agent-env";
@@ -119,10 +119,10 @@ type Env = Record<string, string | undefined>;
 const SPAWN_ENV: Record<string, () => Env | Promise<Env>> = {
   claude: () => claudeEnv(SESSION_EXTRAS),
   codex: codexAppServerEnv,
-  agy: () => acpAgentEnv(AGY_AGENT),
   opencode: () => openCodeServerEnv(process.env, SESSION_EXTRAS, "pw", {}),
   cursor: () => acpAgentEnv(CURSOR_AGENT),
   gemini: () => acpAgentEnv(GEMINI_AGENT),
+  grok: () => acpAgentEnv(GROK_AGENT),
 };
 
 describe("agent session environment", () => {

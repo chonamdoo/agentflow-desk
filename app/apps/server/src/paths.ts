@@ -1,23 +1,33 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-/**
- * Resolve the data directory (§6): explicit value, then `CODEDEN_HOME`, then `~/.codeden`.
- * Two copies can run side by side with different homes and ports.
- */
-export function resolveHome(explicit?: string): string {
-  const fromEnv = process.env.CODEDEN_HOME;
+export function resolveHome(
+  explicit?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  home = homedir(),
+  exists: (path: string) => boolean = existsSync,
+): string {
   if (explicit) return resolve(explicit);
+  const fromEnv = env.AFDESK_HOME || env.CODEDEN_HOME;
   if (fromEnv) return resolve(fromEnv);
-  return join(homedir(), ".codeden");
+  const preferred = join(home, ".agentflow-desk");
+  const legacy = join(home, ".codeden");
+  return !exists(preferred) && exists(legacy) ? legacy : preferred;
+}
+
+function resolveDbPath(home: string): string {
+  const primary = join(home, "agentflow.db");
+  const legacy = join(home, "codeden.db");
+  if (!existsSync(primary) && existsSync(legacy)) return legacy;
+  return primary;
 }
 
 /** Well-known paths inside the data directory. */
 export function homePaths(home: string) {
   return {
     home,
-    db: join(home, "codeden.db"),
+    db: resolveDbPath(home),
     settings: join(home, "settings.json"),
     token: join(home, "install-token"),
     /** Network access switch, password hash and remote sessions (§15.1). */

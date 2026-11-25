@@ -26,8 +26,8 @@ import {
 } from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
-import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
+import { buildProviderEnv } from "../util/execution-envelope";
 import { interruptWithDeadline } from "../util/interrupt";
 import { explicitModel } from "../util/model";
 import { readScopeStatus, scopedWorkerIsAlive } from "../util/scope";
@@ -57,24 +57,20 @@ type InterruptibleQuery = {
   }): Promise<{ still_queued: string[]; cancelled?: string[] } | undefined>;
 };
 
-/** Claude Code's built-in command that compacts the conversation. */
 const COMPACT_COMMAND = "/compact";
 export const DEFAULT_CLAUDE_IDLE_EVICT_MS = 2 * 60 * 1000;
+export const DEFAULT_CLAUDE_INIT_TIMEOUT_MS = 30_000;
 
 export interface ClaudeSessionConfig {
   executable: ResolvedCommand;
   onWorkerStarted?: WorkerStarted;
-  /** Called with the CLI's model list once a session is initialized. */
   onModels?: (models: Awaited<ReturnType<Query["supportedModels"]>>) => void;
-  /** The SDK's `query()`, loaded by the adapter (installed on demand in the published build). */
   query: ClaudeSdkModule["query"];
-  /** The SDK's transcript reader for subagents, for their final token counts (§7.3). */
   getSubagentMessages?: ClaudeSdkModule["getSubagentMessages"];
-  /** How long to wait for the CLI to confirm an interrupt before forcing the turn closed. */
   interruptTimeoutMs?: number;
-  /** Claude's notes folders (plans, auto-memory); found from the user's settings by default. */
   notesRoots?: readonly string[];
   idleEvictTimeoutMs?: number;
+  initTimeoutMs?: number;
 }
 
 /** Home and Claude config folder for a session (`CLAUDE_CONFIG_DIR` moves the latter). */
@@ -102,7 +98,9 @@ export class ClaudeSession implements ProviderSession {
   private child: ChildProcess | undefined;
   private abort: AbortController | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private initTimer: ReturnType<typeof setTimeout> | undefined;
   private evictingQuery: Query | undefined;
+  private initTimedOutQuery: Query | undefined;
   private configuredModel: string | null | undefined;
   private configuredEffort: ReasoningEffort | null | undefined;
   private stderrTail = "";
@@ -159,7 +157,7 @@ export class ClaudeSession implements ProviderSession {
         ...(opts.ownBranch ? { ownBranch: opts.ownBranch } : {}),
         ...(opts.codedenHome ? { codedenHome: opts.codedenHome } : {}),
         ...(opts.artifactsDir ? { artifactsDir: opts.artifactsDir } : {}),
-        env: agentEnv(opts.env),
+        env: buildProviderEnv(opts.env),
         notesRoots:
           config.notesRoots ?? claudeNotesDirs({ cwd: opts.cwd, ...claudeHomes(opts.env) }),
       },
@@ -334,18 +332,29 @@ export class ClaudeSession implements ProviderSession {
     if (this.closed) return;
     this.closed = true;
     this.clearIdleTimer();
+    this.clearInitTimer();
     this.mcpStatus.stop();
     this.broker.cancelAll();
     this.mapper.closeAll();
-    this.prompts?.close();
+    this.steered.clear();
+    this.stderrTail = "";
+    const q = this.q;
+    const prompts = this.prompts;
+    const abort = this.abort;
+    this.q = undefined;
+    this.prompts = undefined;
+    this.child = undefined;
+    this.abort = undefined;
+    this.evictingQuery = undefined;
+    this.initTimedOutQuery = undefined;
+    prompts?.close();
     try {
-      this.q?.close();
+      q?.close();
     } catch {
-      this.abort?.abort();
+      abort?.abort();
     }
     this.mcpConfig.remove();
-    for (const dir of this.wrapperDirs) rmSync(dir, { recursive: true, force: true });
-    this.wrapperDirs.clear();
+    this.removeAllWrapperDirs();
     this.events.close();
   }
 
@@ -423,6 +432,52 @@ export class ClaudeSession implements ProviderSession {
     this.idleTimer = undefined;
   }
 
+  private clearInitTimer(): void {
+    if (!this.initTimer) return;
+    clearTimeout(this.initTimer);
+    this.initTimer = undefined;
+  }
+
+  private removeWrapperDir(dir: string | undefined): void {
+    if (!dir) return;
+    this.wrapperDirs.delete(dir);
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+
+  private removeAllWrapperDirs(): void {
+    for (const dir of this.wrapperDirs) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+    this.wrapperDirs.clear();
+  }
+
+  private armInitTimeout(
+    q: Query,
+    prompts: AsyncQueue<SDKUserMessage>,
+    abort: AbortController,
+  ): void {
+    this.clearInitTimer();
+    const delay = this.config.initTimeoutMs ?? DEFAULT_CLAUDE_INIT_TIMEOUT_MS;
+    if (!Number.isFinite(delay) || delay <= 0) return;
+    this.initTimer = setTimeout(() => {
+      this.initTimer = undefined;
+      if (this.closed || this.q !== q) return;
+      this.initTimedOutQuery = q;
+      prompts.close();
+      try {
+        q.close();
+      } catch {
+        abort.abort();
+      }
+      if (!abort.signal.aborted) abort.abort();
+    }, delay);
+    this.initTimer.unref?.();
+  }
+
   private canIdleEvict(): boolean {
     return (
       !this.closed &&
@@ -450,6 +505,8 @@ export class ClaudeSession implements ProviderSession {
 
   private evictIdleWorker(): void {
     if (!this.canIdleEvict()) return;
+    this.clearIdleTimer();
+    this.clearInitTimer();
     const q = this.q;
     const prompts = this.prompts;
     const abort = this.abort;
@@ -464,11 +521,13 @@ export class ClaudeSession implements ProviderSession {
     } catch {
       abort?.abort();
     }
+    this.removeAllWrapperDirs();
   }
 
   private ensureQuery(): AsyncQueue<SDKUserMessage> {
     if (this.q && this.prompts) return this.prompts;
     this.clearIdleTimer();
+    this.clearInitTimer();
     const prompts = new AsyncQueue<SDKUserMessage>();
     const abort = new AbortController();
     const preToolUse = policyHook(this.policy, this.shell);
@@ -477,6 +536,7 @@ export class ClaudeSession implements ProviderSession {
         ? new ScopedWorkerLaunch(this.config.onWorkerStarted)
         : undefined;
     let q: Query;
+    let wrapperDir: string | undefined;
     try {
       const options = buildQueryOptions({
         session: {
@@ -498,7 +558,12 @@ export class ClaudeSession implements ProviderSession {
         mcpConfigFile: this.mcpConfig.file(),
         onSpawn: this.opts.afScope
           ? (child) => {
-              if (!abort.signal.aborted) this.child = child;
+              if (!abort.signal.aborted) {
+                this.child = child;
+                child.once("exit", () => {
+                  if (this.child === child) this.child = undefined;
+                });
+              }
             }
           : undefined,
         workerLaunch,
@@ -507,21 +572,21 @@ export class ClaudeSession implements ProviderSession {
         },
       });
       if (this.opts.afScope && options.pathToClaudeCodeExecutable) {
-        this.wrapperDirs.add(dirname(options.pathToClaudeCodeExecutable));
+        wrapperDir = dirname(options.pathToClaudeCodeExecutable);
+        this.wrapperDirs.add(wrapperDir);
       }
       q = this.config.query({ prompt: prompts, options });
     } catch (error) {
       workerLaunch?.dispose();
       this.mcpConfig.remove();
-      for (const dir of this.wrapperDirs) rmSync(dir, { recursive: true, force: true });
-      this.wrapperDirs.clear();
+      this.removeAllWrapperDirs();
       throw error;
     }
     this.q = q;
     this.prompts = prompts;
     this.abort = abort;
-    void this.pump(q, workerLaunch);
-    // The composer's `/` menu lists what Claude Code would run (built-in commands included).
+    this.armInitTimeout(q, prompts, abort);
+    void this.pump(q, workerLaunch, wrapperDir);
     q.supportedCommands().then(
       (commands) => this.mapper.reportCommands(commands),
       () => {},
@@ -533,10 +598,6 @@ export class ClaudeSession implements ProviderSession {
     return prompts;
   }
 
-  /**
-   * Report the subscription's usage windows (with percentages) for the Usage page: once when
-   * the query starts and after each turn, since `rate_limit_event`s rarely carry a figure.
-   */
   private reportPlanUsage(q: Query): void {
     void this.planUsage.read(q).then((usage) => {
       if (usage && !this.closed) {
@@ -545,17 +606,21 @@ export class ClaudeSession implements ProviderSession {
     });
   }
 
-  private async pump(q: Query, workerLaunch?: ScopedWorkerLaunch): Promise<void> {
+  private async pump(
+    q: Query,
+    workerLaunch?: ScopedWorkerLaunch,
+    wrapperDir?: string,
+  ): Promise<void> {
     let failure: unknown;
     try {
       for await (const message of q) {
+        if (this.q === q) this.clearInitTimer();
         this.mapper.handle(message);
         this.afterMessage(message);
         const type = str(message, "type");
         const initialized = type === "system" && str(message, "subtype") === "init";
         if (type === "rate_limit_event") this.planUsage.noteEvent(message);
         if (type === "result") this.reportPlanUsage(q);
-        // Init lists the servers without errors, often while some still connect.
         if (type === "result" || initialized) {
           this.mcpStatus.refresh();
         }
@@ -565,17 +630,39 @@ export class ClaudeSession implements ProviderSession {
     }
     if (workerLaunch?.finished && !this.closed) await workerLaunch.finished;
     workerLaunch?.dispose();
+    this.removeWrapperDir(wrapperDir);
+    const initTimedOut = this.initTimedOutQuery === q;
+    if (initTimedOut) this.initTimedOutQuery = undefined;
     if (this.q === q) {
+      this.clearInitTimer();
       this.q = undefined;
       this.prompts = undefined;
       this.child = undefined;
+      this.abort = undefined;
     }
     if (this.evictingQuery === q) {
       this.evictingQuery = undefined;
       return;
     }
     if (this.closed) return;
+    this.clearIdleTimer();
     this.broker.cancelAll();
+    if (initTimedOut) {
+      const timeoutMs = this.config.initTimeoutMs ?? DEFAULT_CLAUDE_INIT_TIMEOUT_MS;
+      const error = {
+        code: "init_timeout",
+        message: `Claude Code did not initialize within ${timeoutMs}ms`,
+        retryable: !this.opts.afScope,
+        kind: "transient" as const,
+        ...(this.stderrTail ? { detail: this.stderrTail } : {}),
+      };
+      if (this.mapper.turnId) this.mapper.endTurn({ type: "failed", error });
+      if (this.opts.afScope) {
+        this.processExit = { exitCode: null, error };
+        await this.close();
+      }
+      return;
+    }
     const scopeStatus = this.opts.afScope ? readScopeStatus(this.opts.afScope.statusFile) : null;
     if (scopeStatus?.scope === "refused") {
       if (this.mapper.turnId) {

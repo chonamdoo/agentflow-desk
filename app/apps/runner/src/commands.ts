@@ -25,6 +25,7 @@ import * as gitOps from "./git/ops";
 import { unpushed } from "./git/unpushed";
 import type { Journal } from "./journal";
 import type { McpLinkChannel } from "./mcp/link-upstream";
+import { abortOneShot, runAdapterOneShot } from "./one-shot";
 import { listPorts } from "./ports";
 import type { ProcessSupervisor } from "./process/supervisor";
 import type { TerminalHost } from "./pty/terminal-host";
@@ -121,25 +122,10 @@ async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Pr
       return { statuses, providers: registry.info() };
     }
 
-    case "provider.oneShot": {
-      const adapter = registry.get(command.providerId);
-      const utility = adapter?.utilityModel?.();
-      if (!utility) {
-        throw new CommandError(
-          "unsupported",
-          `Provider ${command.providerId} has no utility model`,
-        );
-      }
-      const model = command.model ?? utility.defaultModel;
-      if (command.sessionId && host.isAfSession(command.sessionId)) return { text: "", model };
-      const text = await utility.runOneShot({
-        prompt: command.prompt,
-        system: command.system,
-        model,
-        timeoutMs: command.timeoutMs,
-      });
-      return { text, model };
-    }
+    case "provider.oneShot":
+      return runAdapterOneShot(core, command);
+    case "provider.oneShot.abort":
+      return { aborted: abortOneShot(core, command.oneShotRequestId) };
     case "provider.fork": {
       const adapter = registry.get(command.providerId);
       if (!adapter?.capabilities().fork || !adapter.forkConversation) {

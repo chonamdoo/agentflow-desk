@@ -1,5 +1,5 @@
 /**
- * Development entry (`pnpm dev`): data in `<repo>/.codeden-dev`, fixed port 4318, the Fake
+ * Development entry (`pnpm dev`): data in `<repo>/.agentflow-desk-dev`, fixed port 4318, the Fake
  * provider enabled, and the Vite dev server allowed as an origin.
  */
 import { resolve } from "node:path";
@@ -11,7 +11,10 @@ import { ensureHome } from "./paths";
 import { startServer } from "./server";
 import { ensureInstallToken } from "./token";
 
-const home = process.env.CODEDEN_HOME ?? resolve(import.meta.dirname, "../../../.codeden-dev");
+const home =
+  process.env.AFDESK_HOME ||
+  process.env.CODEDEN_HOME ||
+  resolve(import.meta.dirname, "../../../.agentflow-desk-dev");
 const port = Number(process.env.CODEDEN_PORT ?? 4318);
 const token = ensureInstallToken(ensureHome(home).token);
 const tailscaleMobile = resolveCliTailscaleMobile(process.argv.slice(2), process.env);

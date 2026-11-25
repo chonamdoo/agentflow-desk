@@ -35,7 +35,7 @@ export default defineConfig([
     sourcemap: true,
     deps: { onlyBundle: false, neverBundle: ["electron"] },
     outputOptions: { chunkFileNames: "chunk-main-[name].js" },
-    define: variantDefine,
+    define: { __AFDESK_TEST_BUILD__: isTestVariant ? "true" : "false", ...variantDefine },
     plugins: [thirdPartyNotices({ fileName: "THIRD-PARTY-NOTICES-APP.txt" })],
   },
   {
@@ -50,7 +50,7 @@ export default defineConfig([
     sourcemap: false,
     deps: { onlyBundle: false, neverBundle: ["electron"] },
     outputOptions: { chunkFileNames: "chunk-preload-[name].cjs" },
-    define: variantDefine,
+    define: { __AFDESK_TEST_BUILD__: isTestVariant ? "true" : "false", ...variantDefine },
   },
   {
     entry: { server: "src/server/host.ts", runner: "src/server/runner.ts" },

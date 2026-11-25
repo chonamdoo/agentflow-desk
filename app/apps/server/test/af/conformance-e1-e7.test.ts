@@ -17,6 +17,7 @@ import { readScopeStatus, wrapCommand } from "@codeden/providers";
 import { afterEach, describe, expect, it } from "vitest";
 import { AfAttachLoop } from "../../src/af/attach-loop";
 import { McpTokenStore } from "../../src/mcp/tokens";
+import { homePaths } from "../../src/paths";
 import type { RunnerPort } from "../../src/services/runner-port";
 import { SessionLauncher } from "../../src/services/sessions/launcher";
 import {
@@ -415,9 +416,10 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     await h1.close();
     handles.pop();
 
-    rmSync(join(dataDir, "codeden.db"), { force: true });
-    rmSync(join(dataDir, "codeden.db-wal"), { force: true });
-    rmSync(join(dataDir, "codeden.db-shm"), { force: true });
+    const dbFile = homePaths(dataDir).db;
+    rmSync(dbFile, { force: true });
+    rmSync(`${dbFile}-wal`, { force: true });
+    rmSync(`${dbFile}-shm`, { force: true });
     rmSync(join(dataDir, "af-projection.db"), { force: true });
     rmSync(join(dataDir, "af-projection.db-wal"), { force: true });
     rmSync(join(dataDir, "af-projection.db-shm"), { force: true });
@@ -623,7 +625,7 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     const resolvedViaLoginShell = await h.invoker.resolveStateRoot();
     expect(resolvedViaLoginShell).toBe(cliStateRootJson.resolved);
 
-    const dbCheck = new DatabaseSync(join(guiDataDir, "codeden.db"), { readOnly: true });
+    const dbCheck = new DatabaseSync(homePaths(guiDataDir).db, { readOnly: true });
     try {
       const tables = dbCheck
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")

@@ -28,6 +28,7 @@ const ANYWHERE = [
 /** Each login folder's file names. Compared lowercased. */
 const IN_FOLDER: Record<string, RegExp> = {
   ".codex": /^auth\.json$/,
+  ".grok": /^(?:auth\.json|session\.json|credentials\.json|token)$/,
   opencode: /^(auth\.json|mcp-auth\.json|opencode\.db)/,
   cursor: /^auth\.json$/,
   gh: /^hosts\.ya?ml$/,
@@ -43,11 +44,14 @@ const IN_FOLDER: Record<string, RegExp> = {
 export const CREDENTIAL_LIKE = /auth|cred|token|secret|oauth|account|keychain/;
 
 /** Dot folders whose credential-like files are logins, wherever they are. */
-const DOT_FOLDERS = new Set([".claude", ".codex", ".gemini", ".cursor"]);
+const DOT_FOLDERS = new Set([".claude", ".codex", ".gemini", ".cursor", ".grok"]);
 
 /** The known login file names, for wildcards (`cat ~/.codex/*.json` reaches `auth.json`). */
 export const LOGIN_FILE_NAMES = [
   "auth.json",
+  "session.json",
+  "credentials.json",
+  "token",
   ".credentials.json",
   ".claude.json",
   "oauth_creds.json",
@@ -64,7 +68,7 @@ export const LOGIN_FILE_NAMES = [
  */
 export function isLoginInProviderFolder(base: string): boolean {
   if (ANYWHERE.some((re) => re.test(base))) return true;
-  return CREDENTIAL_LIKE.test(base) || /^(hosts\.ya?ml|opencode\.db)/.test(base);
+  return CREDENTIAL_LIKE.test(base) || /^(hosts\.ya?ml|opencode\.db|session\.json)/.test(base);
 }
 
 /** True when `base` (a file name) is a login in the folder named `folder` (both lowercased). */

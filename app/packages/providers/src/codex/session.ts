@@ -14,8 +14,8 @@ import {
 } from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
-import { agentEnv } from "../util/agent-env";
 import type { ResolvedCommand } from "../util/exec";
+import { buildProviderEnv } from "../util/execution-envelope";
 import { interruptWithDeadline } from "../util/interrupt";
 import { explicitModel } from "../util/model";
 import { readScopeStatus, scopedWorkerIsAlive } from "../util/scope";
@@ -27,7 +27,7 @@ import {
   codexSandboxPolicy,
   toCodexInput,
 } from "./config";
-import { archiveThread, archiveThreadOnce } from "./history";
+import { archiveThread, archiveThreadOnce, isThreadNotFound } from "./history";
 import { CodexEventMapper } from "./mapper";
 import { startAppServer } from "./process";
 import type { ServerNotification } from "./protocol";
@@ -75,6 +75,7 @@ export class CodexSession implements ProviderSession {
   private readonly broker: ApprovalBroker;
   private rpc: CodexRpc | undefined;
   private starting: Promise<CodexRpc> | undefined;
+  private bootAbort: AbortController | undefined;
   private turnPending = false;
   private compacting = false;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -247,15 +248,31 @@ export class CodexSession implements ProviderSession {
 
   async steer(input: UserInput): Promise<void> {
     const turnId = this.mapper.currentTurnId;
-    if (!turnId || !this.rpc) throw new ProviderSessionError("no_turn", "No turn is running");
+    const rpc = this.rpc;
+    if (!turnId || !rpc) throw new ProviderSessionError("no_turn", "No turn is running");
     this.clearIdleTimer();
     const clientUserMessageId = this.mapper.clientMessageId(input);
-    await this.rpc.request("turn/steer", {
-      threadId: this.threadId(),
-      input: toCodexInput(input),
-      expectedTurnId: turnId,
-      ...(clientUserMessageId ? { clientUserMessageId } : {}),
-    });
+    try {
+      await rpc.request("turn/steer", {
+        threadId: this.threadId(),
+        input: toCodexInput(input),
+        expectedTurnId: turnId,
+        ...(clientUserMessageId ? { clientUserMessageId } : {}),
+      });
+    } catch (error) {
+      if (isThreadNotFound(error) && this.mapper.currentTurnId === turnId) {
+        this.openedOn = undefined;
+        this.parked = rpc.isClosed ? undefined : { rpc, archived: Promise.resolve(false) };
+        this.broker.cancelAll();
+        this.mapper.endAll({
+          type: "failed",
+          code: "thread_not_found",
+          kind: "fatal",
+          message: error instanceof Error ? error.message : "Codex thread not found",
+        });
+      }
+      throw error;
+    }
   }
 
   /**
@@ -317,15 +334,23 @@ export class CodexSession implements ProviderSession {
     if (this.closed) return;
     this.closed = true;
     this.clearIdleTimer();
+    this.bootAbort?.abort();
+    this.bootAbort = undefined;
     this.compacting = false;
+    this.turnPending = false;
     this.filePaths.clear();
+    this.pendingNotices = [];
     this.broker.cancelAll();
     this.mapper.endAll({ type: "interrupted" });
     this.events.close();
-    // Out of the Codex apps' recents until CodeDen resumes it (which unarchives it first).
     const rpc = this.rpc;
+    const parked = this.parked;
     const threadId = this.mapper.codexThreadId;
-    if (this.parked) await this.parked.archived;
+    this.rpc = undefined;
+    this.openedOn = undefined;
+    this.parked = undefined;
+    this.evictingRpc = undefined;
+    if (parked) await parked.archived;
     else if (rpc && !rpc.isClosed && threadId) {
       await archiveThread(rpc, threadId, this.config.archiveTimeoutMs);
     }
@@ -398,6 +423,8 @@ export class CodexSession implements ProviderSession {
 
   private async boot(): Promise<CodexRpc> {
     let started: CodexRpc | undefined;
+    const bootAbort = new AbortController();
+    this.bootAbort = bootAbort;
     const { rpc } = await startAppServer(
       this.config.executable,
       {
@@ -411,7 +438,7 @@ export class CodexSession implements ProviderSession {
               ...(this.opts.ownBranch ? { ownBranch: this.opts.ownBranch } : {}),
               ...(this.opts.codedenHome ? { codedenHome: this.opts.codedenHome } : {}),
               ...(this.opts.artifactsDir ? { artifactsDir: this.opts.artifactsDir } : {}),
-              env: agentEnv(this.opts.env),
+              env: buildProviderEnv(this.opts.env),
             },
             autonomy: () => (this.opts.readOnly ? "read_only" : this.autonomy),
             ctx: (threadId, turnId) => this.mapper.requestCtx(threadId, turnId),
@@ -422,15 +449,25 @@ export class CodexSession implements ProviderSession {
       {
         env: this.opts.env,
         cwd: this.opts.cwd,
+        signal: bootAbort.signal,
         scope: this.opts.afScope,
         session: this.opts.sessionId,
         onWorkerStarted: this.config.onWorkerStarted,
       },
     );
+    if (this.bootAbort === bootAbort) this.bootAbort = undefined;
+    if (this.closed) {
+      await rpc.close();
+      throw new ProviderSessionError("closed", "Session is closed");
+    }
     started = rpc;
     this.rpc = rpc;
-    // The thread may still be archived through a short-lived app-server after a crash.
     await this.parked?.archived;
+    if (this.closed) {
+      this.rpc = undefined;
+      await rpc.close();
+      throw new ProviderSessionError("closed", "Session is closed");
+    }
     await this.openThread(rpc, { report: true });
     if (this.config.onModels) {
       rpc.request<{ data: Model[] }>("model/list", {}).then(
@@ -613,6 +650,9 @@ export class CodexSession implements ProviderSession {
   }
 
   private onExit(code: number | null, stderr: string, exited?: CodexRpc): void {
+    if (exited && this.rpc === exited) {
+      this.rpc = undefined;
+    }
     if (exited && this.evictingRpc === exited) {
       this.evictingRpc = undefined;
       return;
@@ -631,19 +671,22 @@ export class CodexSession implements ProviderSession {
         message: `Scope execution refused: ${scopeStatus.code ?? "scope_refused"}`,
       });
       this.turnPending = false;
+      this.pendingNotices = [];
       void this.close();
       return;
     }
+    const boundedStderr = stderr.slice(-2000);
     const error = {
       code: "provider_exited",
       kind: "transient" as const,
       message: `codex app-server exited (code ${code ?? "unknown"})`,
-      ...(stderr ? { detail: stderr.slice(-2000) } : {}),
+      ...(boundedStderr ? { detail: boundedStderr } : {}),
     };
-    // Sub-agents ran in the same process: their turns end with it.
     this.mapper.endAll({ type: "failed", ...error });
     this.turnPending = false;
     if (this.opts.afScope) {
+      this.openedOn = undefined;
+      this.pendingNotices = [];
       this.processExit = { exitCode: code, error };
       void this.close();
       return;

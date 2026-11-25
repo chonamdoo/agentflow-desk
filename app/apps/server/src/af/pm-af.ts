@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AfScope, Project, Session } from "@codeden/contracts";
 import { conflict } from "../services/errors";
@@ -114,12 +114,32 @@ export function isSessionCardCancelled(
   return false;
 }
 
+export function supportsHostRoleAfScope(
+  stateRoot: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!stateRoot || platform === "linux") return true;
+  let raw: string;
+  try {
+    raw = readFileSync(join(stateRoot, "scope.json"), "utf8");
+  } catch {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(raw) as { grade?: unknown } | null;
+    return !(parsed && (parsed.grade === "D" || parsed.grade === "C"));
+  } catch {
+    return true;
+  }
+}
+
 export async function resolveAfRoleScope(opts: {
   role: "pm" | "orchestrator";
   projectId: string | null;
   projects: { get: (id: string) => Project };
   projectionDb?: ProjectionDb | null;
   resolveAfStateRoot?: () => Promise<string>;
+  platform?: NodeJS.Platform;
 }): Promise<AfScope | undefined> {
   if (!opts.resolveAfStateRoot) {
     return undefined;
@@ -139,6 +159,9 @@ export async function resolveAfRoleScope(opts: {
   try {
     stateRoot = await opts.resolveAfStateRoot();
   } catch {
+    return undefined;
+  }
+  if (!supportsHostRoleAfScope(stateRoot, opts.platform)) {
     return undefined;
   }
   if (

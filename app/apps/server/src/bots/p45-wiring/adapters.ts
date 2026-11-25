@@ -66,6 +66,7 @@ import {
   type ArtifactVaultBlob,
   detectSecretLeaks,
 } from "../receipts/receipt-validators";
+import { abortActiveBotRuns } from "../runtime/bot-live-run";
 import { BotRunRuntime, runInSavepointTx } from "../runtime/run-fsm";
 import { BUILTIN_SCENARIO_PACKS } from "../scenarios/builtin-packs";
 import {
@@ -1531,7 +1532,7 @@ export function engageBotPlatformEstop(opts: {
 }): EngageBotPlatformEstopResult {
   const nowMs = opts.nowMs ?? Date.now();
   const db = opts.db;
-  return runInSavepointTx(db, () => {
+  const result = runInSavepointTx(db, () => {
     const estopStore = new SqliteEstopStore(db, { now: () => nowMs });
     let beforeEpoch = 0;
     try {
@@ -1625,6 +1626,8 @@ export function engageBotPlatformEstop(opts: {
       updatedSteps,
     };
   });
+  abortActiveBotRuns(db, "estop");
+  return result;
 }
 
 const execFileAsync = promisify(execFile);

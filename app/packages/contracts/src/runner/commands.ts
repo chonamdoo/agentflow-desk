@@ -92,6 +92,11 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     model: z.string().optional(),
     timeoutMs: z.int().positive().max(300_000).optional(),
     sessionId: Id.optional(),
+    oneShotRequestId: z.string().min(1).optional(),
+  }),
+  z.object({
+    name: z.literal("provider.oneShot.abort"),
+    oneShotRequestId: z.string().min(1),
   }),
   /**
    * Copy a conversation into a new one (`capabilities.fork`): the result is the copy's resume
@@ -444,6 +449,7 @@ export const RunnerCommandResults = {
     providers: z.array(ProviderInfo).optional(),
   }),
   "provider.oneShot": z.object({ text: z.string(), model: z.string() }),
+  "provider.oneShot.abort": z.object({ aborted: z.boolean() }),
   "provider.fork": z.object({ resumeToken: z.string().min(1) }),
   ...ProviderHistoryCommandResults,
   "workspace.prepare": z.object({

@@ -1,21 +1,17 @@
-import { findOption, modeIds, optionId } from "./config";
+import { ProviderSessionError } from "../adapter";
+import { findOption, modeIds, modelsOf, optionId } from "./config";
 import type { AcpConfigOption, AcpMcpServer, AcpSessionSetup } from "./protocol";
-import { type AcpRpc, AcpRpcError } from "./rpc";
+import { type AcpRpc, AcpRpcError, METHOD_NOT_FOUND } from "./rpc";
 
-/** An opened ACP session: its id, what the agent reported, and whether it was resumed. */
+export type AcpResumeMethod = "load" | "resume";
+
 export interface OpenedSession {
   sessionId: string;
   setup: AcpSessionSetup;
   resumed: boolean;
-  /** Why the old session could not be resumed (a new one was opened instead). */
   notice?: string;
 }
 
-/**
- * `session/load` the session `resumeId` when the agent can load sessions; else, or when that
- * fails, `session/new` in `cwd`. The agent replays a loaded session's history as updates
- * before it answers; the caller drops them.
- */
 export async function openOrLoad(
   rpc: AcpRpc,
   opts: {
@@ -23,6 +19,9 @@ export async function openOrLoad(
     mcpServers: AcpMcpServer[];
     resumeId?: string;
     canLoad: boolean;
+    resumeMethod?: AcpResumeMethod;
+    strictResume?: boolean;
+    failClosedResume?: boolean;
     label: string;
   },
 ): Promise<OpenedSession> {
@@ -30,14 +29,21 @@ export async function openOrLoad(
   let notice: string | undefined;
   if (opts.resumeId) {
     try {
-      if (!opts.canLoad) throw new Error("the agent can't load sessions");
-      const setup = await rpc.request<AcpSessionSetup>("session/load", {
-        ...base,
-        sessionId: opts.resumeId,
-      });
-      return { sessionId: opts.resumeId, setup: setup ?? {}, resumed: true };
+      const setup = await resumeSession(rpc, base, opts);
+      return {
+        sessionId: setup.sessionId || opts.resumeId,
+        setup,
+        resumed: true,
+      };
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
+      if (opts.failClosedResume || opts.strictResume) {
+        throw new ProviderSessionError(
+          "resume_failed",
+          `Could not resume ${opts.label} session ${opts.resumeId}: ${why}`,
+          "fatal",
+        );
+      }
       notice = `Could not resume ${opts.label} session ${opts.resumeId} (${why}); started a new one.`;
     }
   }
@@ -48,16 +54,34 @@ export async function openOrLoad(
   return { sessionId: setup.sessionId, setup, resumed: false, ...(notice ? { notice } : {}) };
 }
 
-/** The mode a session reports: its modes, else its `mode` config option. */
+async function resumeSession(
+  rpc: AcpRpc,
+  base: { cwd: string; mcpServers: AcpMcpServer[] },
+  opts: {
+    resumeId?: string;
+    canLoad: boolean;
+    resumeMethod?: AcpResumeMethod;
+    strictResume?: boolean;
+  },
+): Promise<AcpSessionSetup> {
+  const params = { ...base, sessionId: opts.resumeId };
+  if (opts.resumeMethod === "resume") {
+    try {
+      return (await rpc.request<AcpSessionSetup>("session/resume", params)) ?? {};
+    } catch (error) {
+      const isMethodNotFound = error instanceof AcpRpcError && error.code === METHOD_NOT_FOUND;
+      if (!isMethodNotFound || opts.strictResume) throw error;
+    }
+  }
+  if (!opts.canLoad) throw new Error("the agent can't load sessions");
+  return (await rpc.request<AcpSessionSetup>("session/load", params)) ?? {};
+}
+
 export function currentMode(setup: AcpSessionSetup): string | undefined {
   const value = setup.modes?.currentModeId ?? findOption(setup.configOptions, "mode")?.currentValue;
   return typeof value === "string" && value ? value : undefined;
 }
 
-/**
- * Switch a session's mode through its `mode` config option, else `session/set_mode`. A mode the
- * agent doesn't list is skipped (undefined). Returns the setup with the agent's updated options.
- */
 export async function setMode(
   rpc: AcpRpc,
   sessionId: string,
@@ -67,38 +91,125 @@ export async function setMode(
   const available = modeIds(setup);
   if (available.length && !available.includes(mode)) return undefined;
   const set = await setOption(rpc, sessionId, setup, "mode", mode);
-  if (set) return set;
+  if (set) return set.setup;
   await rpc.request("session/set_mode", { sessionId, modeId: mode });
   return { ...setup, modes: { ...setup.modes, currentModeId: mode } };
 }
 
-/**
- * Switch a session's model through its `model` config option, else `session/set_model`.
- * Returns the setup with the agent's updated options.
- */
+type SetModelResponse = (AcpSessionSetup & { currentModelId?: string; modelId?: string }) | null;
+
+function reportedModelFromResponse(result: SetModelResponse | undefined): string | undefined {
+  if (!result || typeof result !== "object") return undefined;
+  const fromSetup = modelsOf(result)?.current;
+  if (fromSetup) return fromSetup;
+  if (typeof result.models?.currentModelId === "string" && result.models.currentModelId) {
+    return result.models.currentModelId;
+  }
+  if (typeof result.currentModelId === "string" && result.currentModelId) {
+    return result.currentModelId;
+  }
+  if (typeof result.modelId === "string" && result.modelId) {
+    return result.modelId;
+  }
+  return undefined;
+}
+
+function mergeSetModelSetup(
+  setup: AcpSessionSetup,
+  result: SetModelResponse | undefined,
+  reportedModel: string | undefined,
+): AcpSessionSetup {
+  if (!result || typeof result !== "object") {
+    if (!setup.models) return setup;
+    if (reportedModel !== undefined) {
+      return { ...setup, models: { ...setup.models, currentModelId: reportedModel } };
+    }
+    const { currentModelId: _stale, ...restModels } = setup.models;
+    return { ...setup, models: restModels };
+  }
+  const configOptions = Array.isArray(result.configOptions)
+    ? result.configOptions
+    : setup.configOptions;
+  let models: AcpSessionSetup["models"];
+  if (result.models) {
+    models = { ...setup.models, ...result.models };
+  } else if (setup.models) {
+    if (reportedModel !== undefined) {
+      models = { ...setup.models, currentModelId: reportedModel };
+    } else {
+      const { currentModelId: _stale, ...restModels } = setup.models;
+      models = restModels;
+    }
+  }
+  return {
+    ...setup,
+    ...(configOptions !== undefined ? { configOptions } : {}),
+    ...(models !== undefined ? { models } : {}),
+  };
+}
+
+export interface SetModelOutcome {
+  setup: AcpSessionSetup;
+  reportedModel: string | undefined;
+}
+
 export async function setModel(
   rpc: AcpRpc,
   sessionId: string,
   setup: AcpSessionSetup,
   model: string,
-): Promise<AcpSessionSetup> {
-  const set = await setOption(rpc, sessionId, setup, "model", model);
-  if (set) return set;
-  await rpc.request("session/set_model", { sessionId, modelId: model });
-  return setup;
+  label = "Agent",
+): Promise<SetModelOutcome> {
+  const advertised = modelsOf(setup)?.models ?? [];
+  let nextSetup: AcpSessionSetup;
+  let reportedModel: string | undefined;
+  try {
+    const optionResult = await setOption(rpc, sessionId, setup, "model", model);
+    if (optionResult) {
+      nextSetup = optionResult.setup;
+      reportedModel = optionResult.echoed ? modelsOf(nextSetup)?.current : undefined;
+    } else {
+      const result = await rpc.request<SetModelResponse>("session/set_model", {
+        sessionId,
+        modelId: model,
+      });
+      reportedModel = reportedModelFromResponse(result);
+      nextSetup = mergeSetModelSetup(setup, result, reportedModel);
+    }
+  } catch (error) {
+    if (error instanceof ProviderSessionError) throw error;
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new ProviderSessionError(
+      "model_unavailable",
+      `${label} could not select model "${model}": ${detail}`,
+    );
+  }
+  if (reportedModel !== undefined && reportedModel !== model) {
+    throw new ProviderSessionError(
+      "model_unavailable",
+      `${label} did not switch to requested model "${model}" (reported "${reportedModel}")`,
+    );
+  }
+  if (
+    reportedModel === undefined &&
+    advertised.length > 0 &&
+    !advertised.some((entry) => entry.id === model)
+  ) {
+    throw new ProviderSessionError(
+      "model_unavailable",
+      `${label} did not confirm model "${model}" and it is not in the advertised model list`,
+    );
+  }
+  return { setup: nextSetup, reportedModel };
 }
 
-/**
- * `session/set_config_option` on the option of `category`, when the session has one: the agent
- * answers with all its options, since one change can change others. Undefined without one.
- */
 async function setOption(
   rpc: AcpRpc,
   sessionId: string,
   setup: AcpSessionSetup,
   category: string,
   value: string,
-): Promise<AcpSessionSetup | undefined> {
+): Promise<{ setup: AcpSessionSetup; echoed: boolean } | undefined> {
   const option = findOption(setup.configOptions, category);
   const id = option ? optionId(option) : undefined;
   if (!id) return undefined;
@@ -107,5 +218,11 @@ async function setOption(
     { sessionId, configId: id, value },
   );
   const options = result?.configOptions;
-  return Array.isArray(options) ? { ...setup, configOptions: options as AcpConfigOption[] } : setup;
+  if (Array.isArray(options)) {
+    return {
+      setup: { ...setup, configOptions: options as AcpConfigOption[] },
+      echoed: true,
+    };
+  }
+  return { setup, echoed: false };
 }

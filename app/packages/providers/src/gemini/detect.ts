@@ -27,10 +27,10 @@ export function geminiTooOldMessage(version: string | null | undefined): string 
 }
 
 export interface GeminiDetectOptions extends DetectExeOptions {
-  /** Start `gemini --acp` once to check it answers (`probeGemini`); supported versions only. */
   probe?: (exe: ResolvedCommand, version: string | null) => Promise<GeminiProbe>;
-  /** Reads the login (default `readGeminiAuth()`: the user's Gemini folder and environment). */
   auth?: () => GeminiAuth;
+  envAllowKeys?: readonly string[];
+  envStripKeys?: readonly string[];
 }
 
 /**
@@ -95,7 +95,14 @@ export async function detectGemini(opts: GeminiDetectOptions = {}): Promise<Prov
     });
     return { ...found, issues };
   }
-  const auth = (opts.auth ?? (() => readGeminiAuth()))();
+  const auth = (
+    opts.auth ??
+    (() =>
+      readGeminiAuth({
+        ...(opts.envAllowKeys ? { envAllowKeys: opts.envAllowKeys } : {}),
+        ...(opts.envStripKeys ? { envStripKeys: opts.envStripKeys } : {}),
+      }))
+  )();
   let supported = true;
   const probe = await opts.probe?.(exe, lookup.version);
   if (probe && !probe.acp) {

@@ -371,6 +371,12 @@ export interface BotsInitialHydration {
   readonly library: BotLibraryEntry[] | null;
 }
 
+function pathBasename(rawPath?: string): string {
+  if (!rawPath) return "";
+  const parts = rawPath.split(/[/\\]+/).filter((seg) => seg.length > 0);
+  return parts[parts.length - 1] ?? "";
+}
+
 export async function fetchBotsInitialHydration(
   signal?: AbortSignal,
 ): Promise<BotsInitialHydration> {
@@ -420,7 +426,7 @@ export async function fetchBotsInitialHydration(
   const afProjects: WorkspaceLinkItem[] | null = Array.isArray(afStateRaw?.projects)
     ? afStateRaw.projects.map((p) => ({
         id: p.id,
-        name: p.name ?? p.id,
+        name: p.name?.trim() || pathBasename(p.path) || p.id,
         kind: "af_project" as const,
         categoryLabel: p.path ?? "af",
         updatedAt: p.updatedAt ?? "",

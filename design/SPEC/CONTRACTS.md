@@ -626,7 +626,7 @@ card_state(req, run):
 ## 9. 데이터베이스 (M1)
 
 - 투영 DB(`<home>/projection.db`)는 `af status --board`의 스냅숏으로만 채운다. 지워도 된다.
-- 서버 DB(`<home>/desk.db`, `§20.2`)의 표와 열 이름에 `abort`, `cancel`, `pause`, `hold`, `card_state`, `approval_answer`, `desired`가 들어가면 스키마 검사가 실패한다(기존 열과 비코딩 P4 봇 도메인 전용 열은 허용 목록에 사유와 함께 등재한다. 어떤 경우에도 `af` 코딩 상태를 저장하지 않는다).
+- 서버 DB(`<home>/agentflow.db`; 레거시 계약 명칭 `desk.db` 및 레거시 파일명 `codeden.db` 읽기·백업 복원 폴백 보존, `§20.2`)의 표와 열 이름에 `abort`, `cancel`, `pause`, `hold`, `card_state`, `approval_answer`, `desired`가 들어가면 스키마 검사가 실패한다(기존 열과 비코딩 P4 봇 도메인 전용 열은 허용 목록에 사유와 함께 등재한다. 어떤 경우에도 `af` 코딩 상태를 저장하지 않는다).
 - 스키마는 §20. 비코딩 Desk 봇 플랫폼 테이블의 Drizzle 통합 및 백업·복원 계약은 §26.4다.
 
 ## 10. watch의 줄
@@ -902,6 +902,7 @@ af merge --run <run> --observed
 - **조정과 보이기.** 감독자가 죽은 역할 범위와, 보류가 미치는 역할 범위는 조정이 끝낸다. **이것도 §6.6의 주체들이 한다**: 범위 밖의 sweep은 자기 저장소의 역할 범위를, `af reconcile --all`과 데스크톱의 주기 호출은 등록된 모든 프로젝트와 `global`의 역할 범위를 본다. 남은 것은 `af doctor --all`의 `pending_cleanup`에 `{"role":"pm","project":"…"}`로, `af-board/1`의 `roles[]`에 나온다.
 - **호출자 유도**(§5.3에 더한다). 자기 cgroup이 `role-pm-*` 아래면 부를 수 있는 동사는 `status`, `start`뿐이다. `role-orchestrator-*` 아래면 `status`뿐이다. 그 밖은 2(`forbidden_role`)다(pin 쓰기 동사 14종은 M0 `DC-1a`의 §5.3 게이트가 이미 `forbidden_role`로 거부한다). `role-pm-*` 아래의 `af start --origin X`는 X의 가장 최근 요청이 취소된 것이면(묘비, 또는 그 run이 `aborted`) 2(`needs_human`). 환경 변수로는 이 제한이 풀리지 않는다. 역할 범위 안의 af는 sweep을 하지 않는다(§5.3).
 - **이 제한의 범위.** af가 막는 것은 **역할 범위 안에서 직접 부른 af**다. PM이 도구(`start_session`)로 낸 시작은 서버(범위 밖)가 af를 부르므로 이 제한에 걸리지 않는다. 그 길의 "취소된 것을 되살리지 않는다"와 "사용자 턴에서만"은 호스트의 깨우기 출처 검사(§18.4)가 맡는다. 두 겹이 아니라 길마다 한 겹씩이다.
+- **비-Linux 등급 C·D 호스트의 역할 범위 (`C-3`, `ADR-0002`).** cgroups v2가 없는 비-Linux 등급 C·D 호스트(macOS 등)에서는 Orchestrator·PM 역할 세션이 호스트 출처·origin 격리(§18.4) 아래에서 실행한다. Linux cgroups v2 역할 범위와 `claude | codex` 코딩 워커 스코프(§3.4, §14, §21)는 변경하지 않는다.
 
 ### 18.2 task 잎과 `af run-tasks`
 
@@ -969,7 +970,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 
   `retries` = 가장 최근 `worker.turn_ended` 뒤의 `provider.error` 수. 재시도를 세는 원본은 이것이다(새 레코드를 두지 않는다). 몇 번에서 그만둘지는 호스트의 설정이다(B).
 
-- **안정 필드와 진단 필드.** 호스트의 판단(붙이기·대기열·진행 루프, INBOX, PM 요약)에 써도 되는 것은 안정 필드뿐이다. 진단 필드는 화면의 "자세히"에만 쓰고, 예고 없이 바뀔 수 있다.
+- **안정 필드와 진단 필드.** 호스트의 판단(붙이기·대기열·진행 루프, INBOX, PM 요약)에 써도 되는 것은 안정 필드뿐이다. 진단 필드는 화면의 "자세히"에만 쓰고, 예고 없이 바뀔 수 있다. 단, `af`가 권위 있는 backoff deadline을 내보내기 전까지 `waiting.since`는 호스트 진행 루프의 `provider_backoff` 재시도 임시 폴백으로만 허용한다(`C-4`, `ADR-0002`; 사람 대기·예산 정지·보류·중단은 타이머로 재개하지 않는다).
 
 | 안정 | 진단 |
 |---|---|
@@ -993,7 +994,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - 더하는 것은 `sessions`의 표시용 열 셋뿐이다: `af_run TEXT`, `af_task TEXT`, `af_attempt INTEGER`.
 - **이 DB를 지워도 af 카드의 동작은 같다.** 붙이기 루프의 대상(§7.3), 대기열의 입력(§15.2의 `start_args`)은 제어 원장에 있다. 사라지는 것은 대화 기록과 화면 설정이다.
 - **af 세션의 프로세스 사건(종료, 충돌)은 세션을 `failed`로 바꾸지 않고 INBOX 행을 만들지 않는다**(§7.5의 P3). 화면의 상태는 투영의 `card_state`뿐이다.
-- 금지 이름은 §9. 서버 DB 파일(`<home>/desk.db`, `apps/server/src/db/client.ts` Drizzle 관리)은 UI·세션 테이블과 비코딩 P4 봇 도메인 테이블을 단일 스키마로 수용하며, 백업·복원 안전 정화는 §26.4를 따른다(이 DB를 지우거나 복원해도 `af` 코딩 원장과 `<home>/projection.db` 진실은 변하지 않는다).
+- 금지 이름은 §9. 서버 DB 파일(`<home>/agentflow.db`, 레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기 폴백 보존; `apps/server/src/db/client.ts` Drizzle 관리)은 UI·세션 테이블과 비코딩 P4 봇 도메인 테이블을 단일 스키마로 수용하며, 백업·복원 안전 정화는 §26.4를 따른다(이 DB를 지우거나 복원해도 `af` 코딩 원장과 `<home>/projection.db` 진실은 변하지 않는다).
 
 ## 21. 등급 C·D의 계약 (M4)
 
@@ -1154,11 +1155,11 @@ gates:
 - **재기동 내구화(`F-05`).** 서버 재기동 시 `HarnessGate`와 `CredentialBroker`를 포함한 모든 봇 게이트는 영속 `desk_flags.estop`과 `estop_epoch`를 필수 재수화하며(읽기 실패 시 fail-closed `estopped = true`), `HarnessGate`는 프로세스당 임시 무작위 서명 키(`randomBytes(32)`)만 사용해 재기동 이전 capability 토큰을 자동 무효화하고, `CredentialBroker`도 재기동 시 기존 `af_tok_*` 토큰을 전부 무효화한다.
 - **호스트 제어 평면 경계(`F-06`, §6·§7 연동).** TypeScript 측 `fenced-lease`나 OOB 직렬 큐는 Core `af` 최종 writer가 lock 안에서 호스트 lease epoch를 원자적으로 검증하도록 `design/model/abort_model.py`·`gates_model.py`와 `CONTRACTS.md`를 선행 개정하기 전까지 `af` 쓰기 루프에 배선하지 않는다. 사람의 `af abort` / `af hold`는 어떤 경우에도 OOB 큐 뒤에 줄 서지 않고 §7.2 직접 호출 경로를 유지한다.
 
-### 26.4 서버 DB(`<home>/desk.db`) Drizzle 통합과 백업·복원 안전 정화 (`F-04`, `M-05`, `F-26`)
+### 26.4 서버 DB(`<home>/agentflow.db`) Drizzle 통합과 백업·복원 안전 정화 (`F-04`, `M-05`, `F-26`, `C-1`)
 
 - **단일 Drizzle 스키마와 트랜잭션(`F-04`).** 비코딩 봇 도메인의 영속 테이블(P4 코어·런타임·룸·메모리·위임·트리거·티켓)은 `apps/server/src/db/schema.ts`와 Drizzle 마이그레이션으로 통합 관리하며, 운영 DB에 Drizzle 밖의 `CREATE TABLE IF NOT EXISTS` 자동 생성이나 다중 `DatabaseSync` 핸들 중첩 `BEGIN IMMEDIATE`를 두지 않는다(단일 핸들 + `SAVEPOINT` 지원 코디네이터).
-- **온라인 백업 및 민감 상태 제외(`F-26`).** `<home>/desk.db` 백업은 실행 중 파일 복사가 아닌 SQLite 온라인 일관 스냅샷(`VACUUM INTO`)으로 생성하며, 기본값(`!includeVault`)에서는 `vault/`와 Chromium 쿠키·세션·`*-wal`/`*-shm` 파일을 명시적으로 제외하고 암호문구 최소 길이(`>= 12` Unicode 코드포인트)를 강제한다.
-- **복원 시 `<home>/desk.db` 원자적 정화 및 교체(`M-05`).** Desk 서버는 **살아 있는 동안 내내** `<home>/desk.server.lock`의 배타 잠금(POSIX `flock`, Windows `LockFileEx`)을 보유한다. 복원은 같은 `<home>/desk.server.lock` 배타 잠금을 획득해 **열린 서버 프로세스·DB 연결이 0임을 커널 잠금으로 증명한 상태**에서만 수행하며, 스테이징 디렉터리는 원자적 `rename()`을 위해 `<home>/desk.db`와 **동일 파일시스템**에 둔다. 기존 운영 `<home>/desk.db`가 있으면 먼저 `PRAGMA wal_checkpoint(TRUNCATE)`로 WAL(특히 WAL에만 있을 수 있는 `estop=1`)을 본 파일에 플러시한 뒤 `live_epoch = MAX(bots.policy_epoch)`, `live_estop`, `live_estop_epoch`를 읽고 닫는다(빈 `<home>`이면 `0`). 이어 스테이징 `desk.db`를 열어 단일 `BEGIN IMMEDIATE` 트랜잭션 안에서 다음 다섯 항목을 모두 커밋하고 `PRAGMA wal_checkpoint(TRUNCATE)` → 닫기 → 읽기 전용 재열람 검증 → 닫기 및 스테이징 측 임시 `-wal`/`-shm` 제거에 성공한 뒤에만 기존 운영 `desk.db-wal`/`desk.db-shm`을 제거하고 `rename()` + 부모 디렉터리 `fsync`로 교체한 뒤 잠금을 해제한다(하나라도 실패하면 fail-closed 거부, 운영 경로 무변경):
+- **온라인 백업 및 민감 상태 제외(`F-26`).** `<home>/agentflow.db`(레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기·백업 복원 호환 유지) 백업은 실행 중 파일 복사가 아닌 SQLite 온라인 일관 스냅샷(`VACUUM INTO`)으로 생성하며, 기본값(`!includeVault`)에서는 `vault/`와 Chromium 쿠키·세션·`*-wal`/`*-shm` 파일을 명시적으로 제외하고 암호문구 최소 길이(`>= 12` Unicode 코드포인트)를 강제한다.
+- **복원 시 `<home>/agentflow.db` 원자적 정화 및 교체(`M-05`, `C-1`).** Desk 서버는 **살아 있는 동안 내내** `<home>/desk.server.lock`의 상호배제 잠금(커널 `flock`/`LockFileEx` 또는 PID 검증 배타 잠금)을 보유한다. 복원은 같은 `<home>/desk.server.lock` 배타 잠금을 획득해 **열린 서버 프로세스·DB 연결이 0임을 증명한 상태**에서만 수행하며, 스테이징 디렉터리는 원자적 `rename()`을 위해 `<home>/agentflow.db`와 **동일 파일시스템**에 둔다. 기존 운영 `<home>/agentflow.db`(또는 레거시 `codeden.db`)가 있으면 먼저 `PRAGMA wal_checkpoint(TRUNCATE)`로 WAL(특히 WAL에만 있을 수 있는 `estop=1`)을 본 파일에 플러시한 뒤 `live_epoch = MAX(bots.policy_epoch)`, `live_estop`, `live_estop_epoch`를 읽고 닫는다(빈 `<home>`이면 `0`). 이어 스테이징 `agentflow.db`(레거시 아카이브의 `codeden.db`/`desk.db` 엔트리 매핑 수용)를 열어 단일 `BEGIN IMMEDIATE` 트랜잭션 안에서 다음 다섯 항목을 모두 커밋하고 `PRAGMA wal_checkpoint(TRUNCATE)` → 닫기 → 읽기 전용 재열람 검증 → 닫기 및 스테이징 측 임시 `-wal`/`-shm` 제거에 성공한 뒤에만 기존 운영 `agentflow.db-wal`/`agentflow.db-shm`을 제거하고 `rename()` + 부모 디렉터리 `fsync`로 교체한 뒤 잠금을 해제한다(하나라도 실패하면 fail-closed 거부, 운영 경로 무변경):
   1. `desk_flags.estop = MAX(COALESCE(live_estop, 0), COALESCE(backup_estop, 0))` 및 `estop_epoch = MAX(COALESCE(live_estop_epoch, 0), COALESCE(backup_estop_epoch, 0)) + 1`로 비상정지 fail-closed 상태를 보존한다.
   2. 모든 봇의 `policy_epoch`를 `MAX(COALESCE(policy_epoch, 0), COALESCE(live_epoch, 0)) + 1`로 상향한다.
   3. 미결 `bot_approvals` 및 대기 action ticket을 전량 `void` 처리한다.
@@ -1173,6 +1174,14 @@ gates:
 ---
 
 ## 변경 기록
+
+### 2026-11-25, 설계 변경 Track 1.1 (P5 소유자 승인 계약 정합 `C-1`·`C-3`·`C-4`, `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§9`·`§20.2`·`§26.4`의 Desk 서버 물리 DB 참조를 `<home>/agentflow.db`(레거시 계약 명칭 `desk.db` 및 `codeden.db` 읽기·백업 복원 호환 유지)와 `<home>/desk.server.lock` 커널/PID 상호배제 잠금으로 정합했다(`C-1`) | 실제 클린 슬레이트 홈 전환(`~/.agentflow-desk/agentflow.db`) 및 백업·복원 호환과 계약 문구를 일치시키고 상호배제 경계를 명확히 하기 위함 | Desk `paths.ts`, `backup/`, `P5` |
+| 2 | `§18.1`에 cgroups v2가 없는 비-Linux 등급 C·D 호스트의 Orchestrator·PM 역할 세션이 호스트 출처·origin 격리(`§18.4`)로 실행됨을 명시했다(`C-3`; Linux cgroups v2 및 `claude\|codex` 코딩 워커 스코프 불변) | macOS Darwin 등 비-Linux 등급 C·D 호스트의 역할 세션 실행 경로를 비공식 우회 대신 소유자 승인 계약 예외로 고정하기 위함 | Desk `pm-af.ts`, `launcher.ts`, `M4` |
+| 3 | `§19`에 `af`가 권위 있는 backoff deadline을 내보내기 전까지 `waiting.since`를 호스트 진행 루프의 `provider_backoff` 재시도 임시 폴백으로만 허용함을 명시했다(`C-4`) | 기존 `progress-loop.ts`의 `provider_backoff` 재시도 가드와 `§19` 진단 필드 분류 간 충돌을 임시 예외로 닫고 사람 대기·예산·중단의 자동 재개 금지를 유지하기 위함 | Desk `progress-loop.ts`, `M2` |
 
 ### 2026-11-25, 설계 변경 Wave 0.2 (P4 비코딩 봇 플랫폼 경계 `F-01`·`M-05`·`M-07` 및 `watch` 커서·백오프 `M-11`, 이슈 번호는 PR 발행 시 연결)
 

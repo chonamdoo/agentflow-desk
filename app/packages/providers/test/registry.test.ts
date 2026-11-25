@@ -1,27 +1,27 @@
 import { ProviderInfo } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
-import { getProvider, listProviders, providerInfo } from "../src";
+import {
+  AcpFlavorAdapter,
+  AgyAdapter,
+  GenericAcpAdapter,
+  getProvider,
+  listProviders,
+  ProviderRegistry,
+  ProviderSessionError,
+  providerInfo,
+} from "../src";
 
 describe("provider registry", () => {
-  it("lists the built-in providers with honest capabilities", () => {
+  it("lists the built-in providers with honest capabilities and excludes external-only agy", () => {
     expect(listProviders().map((p) => p.id)).toEqual([
       "claude",
       "codex",
-      "agy",
       "opencode",
       "cursor",
       "gemini",
+      "grok",
     ]);
-    const agy = getProvider("agy");
-    expect(agy?.displayName).toBe("Antigravity (agy)");
-    expect(agy?.capabilities()).toMatchObject({
-      approvals: false,
-      userQuestions: false,
-      planMode: true,
-      steer: false,
-      readOnly: false,
-      liveAutonomy: false,
-    });
+    expect(getProvider("agy")).toBeUndefined();
     const claude = getProvider("claude");
     const codex = getProvider("codex");
     expect(claude?.capabilities()).toMatchObject({ subagents: true, planMode: true, steer: true });
@@ -32,7 +32,6 @@ describe("provider registry", () => {
       steer: true,
       liveAutonomy: true,
     });
-    // Cursor: ACP has no steering, and subagents are not wired up yet.
     expect(getProvider("cursor")?.capabilities()).toMatchObject({
       subagents: false,
       planMode: true,
@@ -40,7 +39,6 @@ describe("provider registry", () => {
       readOnly: true,
       liveAutonomy: true,
     });
-    // Gemini CLI: no questions over ACP (it drops its ask_user tool), no steering.
     const gemini = getProvider("gemini");
     expect(gemini?.displayName).toBe("Gemini CLI");
     expect(gemini?.capabilities()).toMatchObject({
@@ -50,11 +48,70 @@ describe("provider registry", () => {
       readOnly: true,
       liveAutonomy: true,
     });
+    const grok = getProvider("grok");
+    expect(grok?.displayName).toBe("Grok");
+    expect(grok).toBeInstanceOf(AcpFlavorAdapter);
+    expect(grok?.capabilities()).toMatchObject({
+      userQuestions: true,
+      planMode: true,
+      steer: false,
+      readOnly: true,
+      liveAutonomy: true,
+    });
     for (const p of listProviders()) {
       ProviderInfo.parse(providerInfo(p));
-      // Cursor and Gemini CLI offer no one-shot calls for the utility model.
       if (p.utilityModel) expect(p.utilityModel().providerId).toBe(p.id);
     }
     expect(getProvider("nope")).toBeUndefined();
+  });
+
+  it("registers declarative generic ACP adapters via registerGenericAcp", () => {
+    const registry = new ProviderRegistry();
+    const registered = registry.registerGenericAcp({
+      id: "local-acp",
+      displayName: "Local ACP",
+      command: "local-acp",
+      args: ["serve"],
+    });
+    expect(registered).toBeInstanceOf(GenericAcpAdapter);
+    expect(registry.get("local-acp")).toBe(registered);
+    expect(() =>
+      registry.registerGenericAcp({
+        id: "local-acp",
+        displayName: "Duplicate",
+        command: "local-acp",
+        args: ["serve"],
+      }),
+    ).toThrow(/already registered/);
+
+    expect(() => registry.register(new AgyAdapter())).toThrow(ProviderSessionError);
+    for (const reservedId of [
+      "claude",
+      "codex",
+      "gemini",
+      "grok",
+      "cursor",
+      "opencode",
+      "agy",
+      "fake",
+      "AGY",
+    ]) {
+      expect(() =>
+        registry.registerGenericAcp({
+          id: reservedId,
+          displayName: "Reserved",
+          command: "custom-acp",
+          args: ["serve"],
+        }),
+      ).toThrow(ProviderSessionError);
+    }
+    expect(() =>
+      registry.registerGenericAcp({
+        id: "custom-acp",
+        displayName: "Agy Shadow",
+        command: "/usr/local/bin/agy",
+        args: ["acp"],
+      }),
+    ).toThrow(ProviderSessionError);
   });
 });

@@ -50,54 +50,55 @@ export function BotPackInstallerModal({
         className="flex max-h-[85vh] w-full max-w-xl flex-col gap-3.5 overflow-y-auto rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)]"
       >
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[15.5px] font-semibold tracking-tight">
-            Install Pack: {preview.packName}
-          </h2>
+          <h2 className="text-[15.5px] font-semibold tracking-tight">{preview.packName} 추가</h2>
           <ToneBadge tone="needs" glyph="shield">
-            Safe Import · L{preview.targetAutonomyLevel}
+            안전 모드
           </ToneBadge>
         </div>
 
-        <div
-          className="rounded-[12px] bg-[var(--s2,var(--secondary))] p-3"
-          style={{
-            boxShadow:
-              "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px color-mix(in oklch, var(--fg, var(--foreground)) 20%, transparent)",
-          }}
-        >
-          <p className="mb-2 flex items-center gap-1.5 text-[10px] font-bold tracking-[0.1em] text-foreground/80 uppercase">
+        <p className="text-xs leading-[1.55] text-muted-foreground">
+          안전 모드로 추가됩니다. 실행 전 항상 확인하며 예약 작업은 일시정지 상태로 시작합니다.
+        </p>
+
+        <details className="rounded-[12px] bg-[var(--s2,var(--secondary))] p-3">
+          <summary className="flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-foreground/85">
             <StatusGlyph kind="shield" className="size-3.5" />
-            <span>AgentFlow 검증 매니페스트</span>
-          </p>
-          <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
-            <dt className="font-semibold text-muted-foreground">Format</dt>
-            <dd className="font-mono text-foreground">{preview.sourceFormat}</dd>
-            <dt className="font-semibold text-muted-foreground">Bundle SHA-256</dt>
-            <dd data-testid="pack-bundle-sha" className="truncate font-mono text-foreground">
-              {preview.bundleSha256}
-            </dd>
-            <dt className="font-semibold text-muted-foreground">Preview SHA-256</dt>
-            <dd data-testid="pack-preview-sha" className="truncate font-mono text-foreground">
-              {preview.previewSha256}
-            </dd>
-            <dt className="font-semibold text-muted-foreground">Autonomy Level</dt>
-            <dd className="font-mono font-semibold text-foreground">
-              L{preview.targetAutonomyLevel}
-            </dd>
-            <dt className="font-semibold text-muted-foreground">Routines</dt>
-            <dd className="font-mono text-foreground">
-              {preview.routinesPaused ? "Paused" : "Active"}
-            </dd>
-            <dt className="font-semibold text-muted-foreground">Scripts</dt>
-            <dd className="font-mono text-foreground">
-              {preview.scriptsInert ? "Inert" : "Executable"}
-            </dd>
-            <dt className="font-semibold text-muted-foreground">Enabled Capabilities</dt>
-            <dd className="font-mono text-foreground">{preview.enabledCapabilities.length}</dd>
-            <dt className="font-semibold text-muted-foreground">Skills Count</dt>
-            <dd className="font-mono text-foreground">{preview.skillsCount}</dd>
-          </dl>
-        </div>
+            <span>상세 검증 정보 보기</span>
+          </summary>
+          <div className="mt-2.5">
+            <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+              AgentFlow 검증 매니페스트
+            </p>
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
+              <dt className="font-semibold text-muted-foreground">Format</dt>
+              <dd className="font-mono text-foreground">{preview.sourceFormat}</dd>
+              <dt className="font-semibold text-muted-foreground">Bundle SHA-256</dt>
+              <dd data-testid="pack-bundle-sha" className="truncate font-mono text-foreground">
+                {preview.bundleSha256}
+              </dd>
+              <dt className="font-semibold text-muted-foreground">Preview SHA-256</dt>
+              <dd data-testid="pack-preview-sha" className="truncate font-mono text-foreground">
+                {preview.previewSha256}
+              </dd>
+              <dt className="font-semibold text-muted-foreground">Autonomy Level</dt>
+              <dd className="font-mono font-semibold text-foreground">
+                L{preview.targetAutonomyLevel}
+              </dd>
+              <dt className="font-semibold text-muted-foreground">Routines</dt>
+              <dd className="font-mono text-foreground">
+                {preview.routinesPaused ? "Paused" : "Active"}
+              </dd>
+              <dt className="font-semibold text-muted-foreground">Scripts</dt>
+              <dd className="font-mono text-foreground">
+                {preview.scriptsInert ? "Inert" : "Executable"}
+              </dd>
+              <dt className="font-semibold text-muted-foreground">Enabled Capabilities</dt>
+              <dd className="font-mono text-foreground">{preview.enabledCapabilities.length}</dd>
+              <dt className="font-semibold text-muted-foreground">Skills Count</dt>
+              <dd className="font-mono text-foreground">{preview.skillsCount}</dd>
+            </dl>
+          </div>
+        </details>
 
         {preview.lossReport.droppedMultiAgentTopology ? (
           <div
@@ -146,20 +147,21 @@ export function BotPackInstallerModal({
             disabled={hasBlockers}
             onChange={(e) => setConfirmedPreviewKey(e.target.checked ? previewKey : null)}
           />
-          <span>Install at L0 with paused routines and inert scripts</span>
+          <span>실행 전 항상 확인하고 예약 작업은 일시정지 상태로 추가합니다</span>
         </label>
 
         <div className="flex items-center justify-end gap-2 pt-1">
           <button type="button" onClick={onCancel} className={AF_BTN_SECONDARY}>
-            Cancel
+            취소
           </button>
           <button
             type="button"
+            aria-label="Confirm L0 Install"
             disabled={!canConfirm}
             onClick={() => onConfirmInstall(preview.intentId)}
             className={AF_BTN_ACTION}
           >
-            Confirm L0 Install
+            안전 모드로 추가
           </button>
         </div>
       </div>

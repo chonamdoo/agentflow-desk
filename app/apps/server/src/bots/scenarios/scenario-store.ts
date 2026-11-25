@@ -162,6 +162,18 @@ function mapIntentRow(row: RawIntentRow): StoredInstallIntentRecord {
   });
 }
 
+export function isProvisionedBotActive(db: DatabaseSync, botId: string | null): boolean {
+  if (!botId) return false;
+  const hasBotsTable = Boolean(
+    db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bots'").get(),
+  );
+  if (!hasBotsTable) return true;
+  const row = db.prepare("SELECT state FROM bots WHERE bot_id = ?").get(botId) as
+    | { readonly state: string }
+    | undefined;
+  return Boolean(row && row.state !== "archived");
+}
+
 export class ScenarioStore {
   private readonly db: DatabaseSync;
 
@@ -248,6 +260,24 @@ export class ScenarioStore {
         )
         .get(input.ownerId, input.bundleSha256, input.previewSha256) as RawIntentRow | undefined;
       if (existing) {
+        if (
+          existing.state === "committed" &&
+          !isProvisionedBotActive(this.db, existing.provisioned_bot_id)
+        ) {
+          this.db
+            .prepare(
+              `UPDATE p45_install_intents
+                  SET state = 'previewed',
+                      provisioned_bot_id = NULL,
+                      approval_id = NULL,
+                      expires_at = ?,
+                      updated_at = ?
+                WHERE intent_id = ? AND state = 'committed'`,
+            )
+            .run(input.expiresAt, input.nowMs, existing.intent_id);
+          const reset = this.getInstallIntent(existing.intent_id);
+          if (reset) return reset;
+        }
         if (existing.state === "previewed" && existing.expires_at < input.expiresAt) {
           this.db
             .prepare(
@@ -308,6 +338,11 @@ export class ScenarioStore {
     readonly nowMs: number;
   }): StoredInstallIntentRecord {
     return runInP45SavepointTx(this.db, () => {
+      const current = this.getInstallIntent(input.intentId);
+      const canRecommitArchived =
+        current !== null &&
+        current.state === "committed" &&
+        !isProvisionedBotActive(this.db, current.provisionedBotId);
       const upd = this.db
         .prepare(
           `UPDATE p45_install_intents
@@ -315,9 +350,17 @@ export class ScenarioStore {
                   provisioned_bot_id = ?,
                   approval_id = ?,
                   updated_at = ?
-            WHERE intent_id = ? AND owner_id = ? AND state = 'previewed' AND has_blockers = 0`,
+            WHERE intent_id = ? AND owner_id = ? AND has_blockers = 0
+              AND (state = 'previewed' OR (state = 'committed' AND ? = 1))`,
         )
-        .run(input.provisionedBotId, input.approvalId, input.nowMs, input.intentId, input.ownerId);
+        .run(
+          input.provisionedBotId,
+          input.approvalId,
+          input.nowMs,
+          input.intentId,
+          input.ownerId,
+          canRecommitArchived ? 1 : 0,
+        );
       if (Number(upd.changes) !== 1) {
         throw new Error(`Failed to commit install intent '${input.intentId}'`);
       }

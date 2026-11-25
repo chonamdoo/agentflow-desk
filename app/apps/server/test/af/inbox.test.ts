@@ -20,6 +20,7 @@ import {
 import { Projector } from "../../src/af/projector";
 import { AF_ROUTES } from "../../src/af/routes-table";
 import { inboxItems } from "../../src/db/schema";
+import { homePaths } from "../../src/paths";
 import { inboxRoutes } from "../../src/routes/inbox";
 
 function buildTestSnapshot(overrides?: Partial<AfBoardAllSnapshot>): AfBoardAllSnapshot {
@@ -871,7 +872,7 @@ describe("C12 integration with server DB & GET /api/inbox", () => {
     projDb.close();
     await server.close();
 
-    rmSync(join(serverHome, "codeden.db"), { force: true });
+    rmSync(homePaths(serverHome).db, { force: true });
     rmSync(projectionDbPath(serverHome), { force: true });
     expect(existsSync(projectionDbPath(serverHome))).toBe(false);
 

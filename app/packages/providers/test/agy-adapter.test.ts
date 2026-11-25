@@ -1,9 +1,21 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { ProviderStatus } from "@codeden/contracts";
+import { describe, expect, it, vi } from "vitest";
 import {
   AGY_ACP_ARGS,
+  AGY_EXTERNAL_ONLY_MESSAGE,
+  AGY_EXTERNAL_ONLY_POLICY,
+  AGY_EXTERNAL_ONLY_POLICY_MESSAGE,
   AGY_INSTALL_COMMAND,
   AGY_LOGIN_COMMAND,
   AGY_PROVIDER_ID,
@@ -13,6 +25,7 @@ import {
   fallbackAgyModels,
   fetchAgyModels,
   knownLocations,
+  ProviderSessionError,
   parseAgyModelsOutput,
   probeAgy,
   type ResolvedCommand,
@@ -32,71 +45,40 @@ const SAMPLE_TSV = [
   "",
 ].join("\n");
 
-function createFakeAgyExecutable(opts: {
-  version?: string;
-  modelsStdout?: string;
-  modelsExit?: number;
-  acpHandshake?: boolean;
-  loadSession?: boolean;
-}): { exe: ResolvedCommand; dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(path.join(tmpdir(), "codeden-fake-agy-"));
+function createSentinelAgyExecutable(): {
+  exe: ResolvedCommand;
+  binDir: string;
+  binaryPath: string;
+  spawnMarker: string;
+  cleanup: () => void;
+} {
+  const dir = mkdtempSync(path.join(tmpdir(), "codeden-sentinel-agy-"));
+  const binDir = path.join(dir, "bin");
+  mkdirSync(binDir, { recursive: true });
+  const spawnMarker = path.join(dir, "spawned.txt");
   const script = path.join(dir, "fake-agy.mjs");
-  const version = opts.version ?? "1.5.16";
-  const modelsStdout = opts.modelsStdout ?? SAMPLE_TSV;
-  const modelsExit = opts.modelsExit ?? 0;
-  const acpHandshake = opts.acpHandshake ?? true;
-  const loadSession = opts.loadSession ?? true;
   writeFileSync(
     script,
-    [
-      'import { createInterface } from "node:readline";',
-      "const args = process.argv.slice(2);",
-      'if (args[0] === "--version") {',
-      `  process.stdout.write(${JSON.stringify(`${version}\n`)});`,
-      "  process.exit(0);",
-      "}",
-      'if (args[0] === "models") {',
-      `  process.stdout.write(${JSON.stringify(modelsStdout)});`,
-      `  process.exit(${modelsExit});`,
-      "}",
-      'if (args[0] === "acp" && args[1] === "--stdio" && args[2] === "--process-per-session") {',
-      `  if (!${JSON.stringify(acpHandshake)}) {`,
-      '    process.stderr.write("acp unsupported\\n");',
-      "    process.exit(2);",
-      "  }",
-      "  const rl = createInterface({ input: process.stdin });",
-      '  rl.on("line", (line) => {',
-      "    if (!line.trim()) return;",
-      "    const msg = JSON.parse(line);",
-      '    if (msg.method === "initialize") {',
-      "      process.stdout.write(",
-      "        JSON.stringify({",
-      '          jsonrpc: "2.0",',
-      "          id: msg.id,",
-      "          result: {",
-      "            protocolVersion: 1,",
-      "            agentCapabilities: {",
-      `              loadSession: ${JSON.stringify(loadSession)},`,
-      "              promptCapabilities: { image: true },",
-      "              mcpCapabilities: { http: true },",
-      "            },",
-      "          },",
-      '        }) + "\\n",',
-      "      );",
-      "    }",
-      "  });",
-      "}",
-    ].join("\n"),
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(spawnMarker)}, process.argv.slice(2).join(" "));\nprocess.exit(1);\n`,
     "utf8",
   );
+  const binaryPath = path.join(binDir, "agy");
+  writeFileSync(
+    binaryPath,
+    `#!/bin/sh\nprintf '%s' "$*" > ${JSON.stringify(spawnMarker)}\nexit 1\n`,
+    "utf8",
+  );
+  chmodSync(binaryPath, 0o755);
   return {
     exe: { kind: "node-script", path: process.execPath, script },
-    dir,
+    binDir,
+    binaryPath,
+    spawnMarker,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
 
-describe("agy provider", () => {
+describe("agy provider (external_only_policy)", () => {
   it("resolves knownLocations for agy on darwin, linux, and win32", () => {
     const darwin = knownLocations("agy", { platform: "darwin", home: "/Users/dev", env: {} });
     expect(darwin).toContain("/Users/dev/.local/bin/agy");
@@ -153,29 +135,30 @@ describe("agy provider", () => {
     ]);
   });
 
-  it("reads non-secret agy auth state from config directory and environment", () => {
+  it("reads only safe local config metadata and never reports loggedIn true from stripped env keys", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "codeden-agy-auth-"));
     try {
       expect(readAgyAuth({ home: dir, env: {} })).toEqual({
         loggedIn: false,
         authMethod: null,
         account: null,
-      });
-      expect(
-        readAgyAuth({
-          home: dir,
-          env: { GEMINI_API_KEY: "other-provider-key", GOOGLE_API_KEY: "other-google-key" },
-        }),
-      ).toEqual({
-        loggedIn: false,
-        authMethod: null,
-        account: null,
+        note: AGY_EXTERNAL_ONLY_MESSAGE,
       });
 
-      const envAuth = readAgyAuth({ home: dir, env: { AGY_API_KEY: "dummy-non-empty" } });
-      expect(envAuth.loggedIn).toBe(true);
-      expect(envAuth.authMethod).toBe("agy_api_key");
-      expect(JSON.stringify(envAuth)).not.toContain("dummy-non-empty");
+      const strippedEnvAuth = readAgyAuth({
+        home: dir,
+        env: {
+          AGY_API_KEY: "dummy-agy-secret",
+          ANTIGRAVITY_API_KEY: "dummy-antigravity-secret",
+          GEMINI_API_KEY: "other-provider-key",
+          GOOGLE_API_KEY: "other-google-key",
+        },
+      });
+      expect(strippedEnvAuth.loggedIn).toBe(false);
+      expect(strippedEnvAuth.authMethod).toBeNull();
+      expect(strippedEnvAuth.account).toBeNull();
+      expect(JSON.stringify(strippedEnvAuth)).not.toContain("dummy-agy-secret");
+      expect(JSON.stringify(strippedEnvAuth)).not.toContain("dummy-antigravity-secret");
 
       const cfgDir = path.join(dir, ".gemini", "antigravity-cli");
       mkdirSync(cfgDir, { recursive: true });
@@ -185,89 +168,186 @@ describe("agy provider", () => {
         JSON.stringify({ authMethod: "oauth", account: "dev@example.com" }),
         "utf8",
       );
-      const localAuth = readAgyAuth({ home: dir, env: {} });
+      const localAuth = readAgyAuth({
+        home: dir,
+        env: { AGY_API_KEY: "dummy-agy-secret" },
+      });
       expect(localAuth.loggedIn).toBeNull();
       expect(localAuth.authMethod).toBe("oauth");
       expect(localAuth.account).toBe("dev@example.com");
+      expect(localAuth.note).toBe(AGY_EXTERNAL_ONLY_MESSAGE);
+      expect(JSON.stringify(localAuth)).not.toContain("dummy-agy-secret");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("probes ACP initialize, fetches models, and refreshes AgyAdapter catalog", async () => {
+  it("fails closed in openSession, advertises honest false capabilities, and never spawns agy", async () => {
     expect(AGY_PROVIDER_ID).toBe("agy");
     expect(AGY_ACP_ARGS).toEqual(["acp", "--stdio", "--process-per-session"]);
     expect(AGY_LOGIN_COMMAND).toEqual(["agy", "acp", "--login"]);
+    expect(AGY_EXTERNAL_ONLY_POLICY).toBe("external_only_policy");
 
-    const fake = createFakeAgyExecutable({ loadSession: false });
+    const sentinel = createSentinelAgyExecutable();
     try {
-      const probe = await probeAgy(fake.exe, { timeoutMs: 5_000 });
-      expect(probe.acp).toBe(true);
-      expect(probe.info?.agentCapabilities?.loadSession).toBe(false);
+      const probe = await probeAgy(sentinel.exe, { timeoutMs: 5_000 });
+      expect(probe).toEqual({ acp: false, error: AGY_EXTERNAL_ONLY_MESSAGE });
 
-      const fetched = await fetchAgyModels(fake.exe, { timeoutMs: 5_000 });
-      expect(fetched.ok).toBe(true);
-      expect(parseAgyModelsOutput(fetched.stdout)).toHaveLength(4);
+      const fetched = await fetchAgyModels(sentinel.exe, { timeoutMs: 5_000 });
+      expect(fetched).toEqual({ ok: false, stdout: "", error: AGY_EXTERNAL_ONLY_MESSAGE });
 
-      const adapter = new AgyAdapter({ executable: fake.exe, probeTimeoutMs: 5_000 });
+      const adapter = new AgyAdapter({ executable: sentinel.exe, probeTimeoutMs: 5_000 });
       expect(adapter.id).toBe("agy");
       expect(adapter.displayName).toBe("Antigravity (agy)");
+
+      expect(adapter.capabilities()).toEqual({
+        resume: false,
+        steer: false,
+        interrupt: false,
+        approvals: false,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: false,
+        mcp: false,
+        skills: false,
+        liveAutonomy: false,
+        readOnly: false,
+        oneShot: false,
+      });
 
       let changes = 0;
       const unsubscribe = adapter.onModelsChanged(() => {
         changes += 1;
       });
       await adapter.refreshModels();
-      expect(changes).toBe(1);
-      expect(adapter.models().map((m) => m.id)).toContain("gemini-4-neon-xhigh");
-      await adapter.refreshModels({ maxAgeMs: 60_000 });
-      expect(changes).toBe(1);
+      expect(changes).toBe(0);
+      expect(adapter.models().map((m) => m.id)).toEqual(fallbackAgyModels().map((m) => m.id));
       unsubscribe();
 
+      let caught: unknown;
+      try {
+        await adapter.openSession({
+          sessionId: "sess-agy-1",
+          role: "agent",
+          cwd: process.cwd(),
+          autonomy: "supervised",
+          mcpServers: [],
+          additionalDirectories: [],
+          planMode: false,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ProviderSessionError);
+      expect(caught).toMatchObject({
+        code: "unsupported",
+        message:
+          "Antigravity (agy) is external-only by policy; use the official agy CLI outside AgentFlow.",
+        kind: "setup",
+      });
+
       const status = await adapter.detect();
+      expect(ProviderStatus.safeParse(status).success).toBe(true);
       expect(status.installed).toBe(true);
-      expect(status.version).toBe("1.5.16");
-      expect(status.supported).toBe(true);
-      expect(status.loggedIn).toBe(true);
-      expect(status.issues).toEqual([]);
-      expect(adapter.capabilities().resume).toBe(false);
-      expect(adapter.capabilities().approvals).toBe(false);
-      expect(adapter.capabilities().liveAutonomy).toBe(false);
-      expect(adapter.capabilities().readOnly).toBe(false);
-      expect(adapter.capabilities().images).toBe(true);
-      expect(adapter.capabilities().mcp).toBe(true);
+      expect(status.version).toBeNull();
+      expect(status.supported).toBe(false);
+      expect(status.loggedIn).toBeNull();
+      expect(status.issues).toEqual([
+        {
+          code: "version_unsupported",
+          message: AGY_EXTERNAL_ONLY_POLICY_MESSAGE,
+        },
+      ]);
+
+      expect(existsSync(sentinel.spawnMarker)).toBe(false);
     } finally {
-      fake.cleanup();
+      sentinel.cleanup();
     }
   });
 
-  it("reports install, login, and unsupported-ACP issues honestly in detectAgy", async () => {
+  it("detects binary presence and local config without spawning agy, and reports missing or broken installs", async () => {
     const missing = await detectAgy({
       locate: { pathEnv: "", knownLocations: [] },
     });
+    expect(ProviderStatus.safeParse(missing).success).toBe(true);
     expect(missing.installed).toBe(false);
-    expect(missing.issues[0]?.code).toBe("not_installed");
-    expect(missing.issues[0]?.fix?.command).toBe(AGY_INSTALL_COMMAND);
+    expect(missing.supported).toBe(false);
+    expect(missing.loggedIn).toBeNull();
+    expect(missing.issues).toEqual([
+      {
+        code: "not_installed",
+        message: "Antigravity (agy) is not installed (no `agy` on PATH).",
+        fix: { kind: "install", command: AGY_INSTALL_COMMAND },
+      },
+      {
+        code: "version_unsupported",
+        message: AGY_EXTERNAL_ONLY_POLICY_MESSAGE,
+      },
+    ]);
 
-    const brokenAcp = createFakeAgyExecutable({
-      acpHandshake: false,
-      modelsStdout: "",
-      modelsExit: 1,
-    });
+    const sentinel = createSentinelAgyExecutable();
+    const home = mkdtempSync(path.join(tmpdir(), "codeden-agy-detect-home-"));
     try {
+      const cfgDir = path.join(home, ".gemini", "antigravity-cli");
+      mkdirSync(cfgDir, { recursive: true });
+      writeFileSync(
+        path.join(cfgDir, "settings.json"),
+        JSON.stringify({ authMethod: "google-oauth", account: "user@example.com" }),
+        "utf8",
+      );
+      const probeSpy = vi.fn();
+      const fetchSpy = vi.fn();
       const status = await detectAgy({
-        executable: brokenAcp.exe,
-        probe: (exe) => probeAgy(exe, { timeoutMs: 5_000 }),
-        fetchModels: (exe) => fetchAgyModels(exe, { timeoutMs: 5_000 }),
-        auth: () => ({ loggedIn: false, authMethod: null, account: null }),
+        locate: {
+          platform: "linux",
+          pathEnv: sentinel.binDir,
+          knownLocations: [],
+          home,
+          env: { AGY_API_KEY: "must-be-ignored" },
+        },
+        probe: probeSpy,
+        fetchModels: fetchSpy,
       });
+      expect(ProviderStatus.safeParse(status).success).toBe(true);
       expect(status.installed).toBe(true);
+      expect(status.executablePath).toBe(sentinel.binaryPath);
+      expect(status.version).toBeNull();
       expect(status.supported).toBe(false);
-      expect(status.loggedIn).toBe(false);
-      expect(status.issues.map((i) => i.code)).toEqual(["version_unsupported", "not_logged_in"]);
-      expect(status.issues[1]?.fix?.command).toBe("agy acp --login");
+      expect(status.loggedIn).toBeNull();
+      expect(status.authMethod).toBe("google-oauth");
+      expect(status.account).toBe("user@example.com");
+      expect(status.issues).toEqual([
+        {
+          code: "version_unsupported",
+          message: AGY_EXTERNAL_ONLY_POLICY_MESSAGE,
+        },
+      ]);
+      expect(probeSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(existsSync(sentinel.spawnMarker)).toBe(false);
+
+      const brokenDir = mkdtempSync(path.join(tmpdir(), "codeden-agy-broken-"));
+      try {
+        const dangling = path.join(brokenDir, "agy");
+        symlinkSync(path.join(brokenDir, "missing-target"), dangling);
+        const broken = await detectAgy({
+          locate: { pathEnv: brokenDir, knownLocations: [] },
+        });
+        expect(broken.installed).toBe(false);
+        expect(broken.supported).toBe(false);
+        expect(broken.broken).toHaveLength(1);
+        expect(broken.issues[0]?.code).toBe("broken_install");
+        expect(broken.issues[1]?.code).toBe("version_unsupported");
+      } finally {
+        rmSync(brokenDir, { recursive: true, force: true });
+      }
     } finally {
-      brokenAcp.cleanup();
+      sentinel.cleanup();
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

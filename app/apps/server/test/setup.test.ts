@@ -352,13 +352,13 @@ describe("SetupService", () => {
     expect(JSON.stringify(signedIn.check)).not.toContain("secret");
     expect(signedIn.status.ready).toBe(true);
 
-    // An API key login without the key in CodeDen's environment can't be confirmed.
     settings("gemini-api-key");
     const unknown = await run("0.68.0");
     expect(unknown.check).toMatchObject({ state: "warning", loggedIn: null });
     expect(unknown.check?.fix).toEqual({ kind: "login", command: "/bin/gemini" });
     expect((await run("0.68.0", { GEMINI_API_KEY: "k" })).check).toMatchObject({
-      state: "ok",
+      state: "warning",
+      loggedIn: null,
       authMethod: "gemini-api-key",
     });
 
@@ -403,22 +403,22 @@ describe("SetupService", () => {
     });
   });
 
-  it("checks Antigravity (agy): models output, non-secret auth fallback, tool ordering, and provider autoOrder", async () => {
+  it("checks Antigravity (agy) without spawning under external_only_policy, tool ordering, and provider autoOrder", async () => {
     const home = mkdtempSync(join(tmpdir(), "codeden-agy-home-"));
     try {
       const run = async (
         table: Record<string, Partial<ExecResult>>,
         env: NodeJS.ProcessEnv = {},
       ) => {
-        const status = await service(table, { userHome: home, env }).status();
-        return { status, check: status.checks.find((c) => c.id === "agy") };
+        const calls: string[] = [];
+        const status = await service(table, { userHome: home, env, calls }).status();
+        return { status, check: status.checks.find((c) => c.id === "agy"), calls };
       };
 
-      const signedIn = await run({
+      const installed = await run({
         "agy --version": { stdout: "agy 0.4.2" },
-        "agy models": { stdout: "gemini-4-neon-high\tGemini 4 Neon (High)\n" },
       });
-      expect(signedIn.status.checks.map((c) => c.id)).toEqual([
+      expect(installed.status.checks.map((c) => c.id)).toEqual([
         "claude",
         "codex",
         "agy",
@@ -430,47 +430,33 @@ describe("SetupService", () => {
         "browser",
         "node",
       ]);
-      expect(signedIn.check).toMatchObject({
+      expect(installed.calls.some((call) => call.startsWith("agy"))).toBe(false);
+      expect(installed.check).toMatchObject({
         label: "Antigravity (agy)",
-        state: "ok",
+        state: "warning",
         installed: true,
         version: "0.4.2",
-        loggedIn: true,
-        message: "Signed in",
+        loggedIn: null,
+        fix: null,
+        message: "External-only by policy (external_only_policy)",
       });
-      expect(signedIn.status.ready).toBe(true);
+      expect(installed.status.ready).toBe(false);
 
-      const failedDespiteEnv = await run(
+      const withEnvSecret = await run(
         {
           "agy --version": { stdout: "agy 0.4.2" },
-          "agy models": { code: 1, stderr: "not signed in" },
         },
         { AGY_API_KEY: "super-secret-value-never-leaked" },
       );
-      expect(failedDespiteEnv.check).toMatchObject({
-        state: "missing",
+      expect(withEnvSecret.calls.some((call) => call.startsWith("agy"))).toBe(false);
+      expect(withEnvSecret.check).toMatchObject({
+        state: "warning",
         installed: true,
-        loggedIn: false,
-        fix: { kind: "login", command: "/bin/agy acp --login" },
+        loggedIn: null,
+        authMethod: null,
+        fix: null,
       });
-      expect(failedDespiteEnv.check?.detail).toContain("not signed in");
-      expect(JSON.stringify(failedDespiteEnv.check)).not.toContain(
-        "super-secret-value-never-leaked",
-      );
-
-      const envFallback = await run(
-        {
-          "agy --version": { stdout: "agy 0.4.2" },
-          "agy models": { code: null, timedOut: true },
-        },
-        { AGY_API_KEY: "super-secret-value-never-leaked" },
-      );
-      expect(envFallback.check).toMatchObject({
-        state: "ok",
-        loggedIn: true,
-        authMethod: "agy_api_key",
-      });
-      expect(JSON.stringify(envFallback.check)).not.toContain("super-secret-value-never-leaked");
+      expect(JSON.stringify(withEnvSecret.check)).not.toContain("super-secret-value-never-leaked");
 
       mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
       writeFileSync(
@@ -479,29 +465,19 @@ describe("SetupService", () => {
       );
       const localInit = await run({
         "agy --version": { stdout: "agy 0.4.2" },
-        "agy models": { code: null, timedOut: true },
       });
+      expect(localInit.calls.some((call) => call.startsWith("agy"))).toBe(false);
       expect(localInit.check).toMatchObject({
         state: "warning",
         installed: true,
         loggedIn: null,
         authMethod: "google-oauth",
-        fix: { kind: "login", command: "/bin/agy acp --login" },
+        fix: null,
       });
 
       rmSync(join(home, ".gemini"), { recursive: true, force: true });
-      const signedOut = await run({
-        "agy --version": { stdout: "agy 0.4.2" },
-        "agy models": { code: 1, stderr: "not logged in" },
-      });
-      expect(signedOut.check).toMatchObject({
-        state: "missing",
-        installed: true,
-        loggedIn: false,
-        fix: { kind: "login", command: "/bin/agy acp --login" },
-      });
-
       const missing = await run({});
+      expect(missing.calls.some((call) => call.startsWith("agy"))).toBe(false);
       expect(missing.check).toMatchObject({
         state: "missing",
         installed: false,
@@ -512,14 +488,9 @@ describe("SetupService", () => {
         },
       });
 
-      expect(autoOrder(["gemini", "opencode", "agy", "codex", "claude", "cursor"])).toEqual([
-        "claude",
-        "codex",
-        "agy",
-        "opencode",
-        "cursor",
-        "gemini",
-      ]);
+      expect(autoOrder(["gemini", "opencode", "agy", "codex", "claude", "cursor", "grok"])).toEqual(
+        ["claude", "codex", "opencode", "cursor", "gemini", "grok", "agy"],
+      );
     } finally {
       removeTree(home);
     }

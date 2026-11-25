@@ -145,6 +145,7 @@ export function BotsPage({
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createNonce, setCreateNonce] = useState(0);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [estopBusy, setEstopBusy] = useState(false);
@@ -799,7 +800,7 @@ export function BotsPage({
   return (
     <div ref={pageScrollRef} className="h-full overflow-y-auto" data-testid="bots-page">
       <div className="flex flex-col gap-4 p-4">
-        <header className="flex flex-wrap items-center gap-2.5 rounded-xl border border-border bg-card px-4 py-2.5">
+        <header className="sticky top-0 z-20 flex flex-wrap items-center gap-2.5 rounded-xl border border-border bg-card/90 px-4 py-2.5 backdrop-blur">
           <MobileNavButton />
           <div className="mr-auto flex items-center gap-2">
             <h1 className="text-sm font-semibold text-foreground">Bot Workspace</h1>
@@ -813,6 +814,7 @@ export function BotsPage({
             disabled={status?.estop === true}
             onClick={() => {
               setCreateError(null);
+              setCreateNonce((n) => n + 1);
               setCreateModalOpen(true);
             }}
             className="rounded-md border border-border bg-surface px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
@@ -844,10 +846,14 @@ export function BotsPage({
             data-testid="bots-status-bar"
           >
             <span className="font-semibold">E-STOP: {status.estop ? "ACTIVE" : "OFF"}</span>
-            <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
-            <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
-            {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
-            {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
+            {status.estop ? (
+              <>
+                <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
+                <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
+                {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
+                {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
+              </>
+            ) : null}
             {dispatchError ? (
               <span data-testid="bots-dispatch-error" className="font-medium text-destructive">
                 {dispatchError}
@@ -871,6 +877,11 @@ export function BotsPage({
           afProjects={afProjects}
           selectedBotId={effectiveSelectedBotId}
           onSelectBot={setSelectedBotId}
+          onOpenCreateBot={() => {
+            setCreateError(null);
+            setCreateNonce((n) => n + 1);
+            setCreateModalOpen(true);
+          }}
           onDispatchTicket={handleDispatchTicket}
           onTakeControl={handleTakeControl}
           onHandBackControl={handleHandBackControl}
@@ -940,6 +951,7 @@ export function BotsPage({
         ) : null}
 
         <BotCreateModal
+          key={createNonce}
           open={createModalOpen}
           busy={createBusy}
           error={createError}

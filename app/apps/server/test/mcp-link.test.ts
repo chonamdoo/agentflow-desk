@@ -295,7 +295,7 @@ describe("MCP over the runner link", () => {
     const res = await pending;
     expect(res.status).toBe(502);
     expect(await res.json()).toMatchObject({
-      error: { message: expect.stringMatching(/^CodeDen server unreachable/) },
+      error: { message: expect.stringMatching(/^AgentFlow server unreachable/) },
     });
     expect(seen[0]?.request.signal.aborted).toBe(true);
     expect(server.inFlight).toBe(0);

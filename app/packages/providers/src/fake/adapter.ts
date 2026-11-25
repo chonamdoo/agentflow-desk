@@ -45,6 +45,7 @@ const capabilities: ProviderCapabilities = {
   compact: true,
   // Scripted: it needs no sign-in, so a sandbox's runner can host it (`credentialFree`).
   credentialFree: true,
+  oneShot: true,
 };
 
 /**

@@ -8,6 +8,7 @@ import type { ProviderAdapter, ProviderSession, RefreshModelsOptions } from "../
 import { executableFingerprint, ModelFreshness } from "../freshness";
 import { ModelCatalog } from "../models";
 import type { ResolvedCommand } from "../util/exec";
+import { assertScopeSupported } from "../util/execution-envelope";
 import { ensureLocated } from "../util/locate";
 import type { UtilityModel } from "../utility";
 import { detectOpenCode, OPENCODE_MIN_VERSION } from "./detect";
@@ -45,6 +46,7 @@ const capabilities: ProviderCapabilities = {
   liveAutonomy: true,
   readOnly: true,
   compact: true,
+  oneShot: true,
 };
 
 export interface OpenCodeAdapterOptions {
@@ -121,6 +123,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
   }
 
   async openSession(opts: SessionOptions): Promise<ProviderSession> {
+    assertScopeSupported(this.id, "unscoped", opts.afScope);
     const executable = await this.locatedExecutable();
     if (!executable) throw new Error("OpenCode is not installed (no `opencode` on PATH)");
     const efforts = (model: string | undefined) => {

@@ -46,9 +46,20 @@ describe("parseGeminiAuth", () => {
     });
   });
 
-  it("counts API keys and Vertex AI by the variables' presence only", () => {
+  it("counts API keys only when allowlisted and Vertex AI project/location by presence", () => {
     const key = { GEMINI_API_KEY: "secret" };
-    expect(parseGeminiAuth({ selectedType: "gemini-api-key", env: key })).toEqual({
+    expect(parseGeminiAuth({ selectedType: "gemini-api-key", env: key })).toMatchObject({
+      loggedIn: null,
+      authMethod: "gemini-api-key",
+      note: expect.stringMatching(/GEMINI_API_KEY/),
+    });
+    expect(
+      parseGeminiAuth({
+        selectedType: "gemini-api-key",
+        env: key,
+        envAllowKeys: ["GEMINI_API_KEY"],
+      }),
+    ).toEqual({
       loggedIn: true,
       authMethod: "gemini-api-key",
       account: null,
@@ -65,6 +76,13 @@ describe("parseGeminiAuth", () => {
     ).toMatchObject({ loggedIn: true, authMethod: "vertex-ai" });
     expect(
       parseGeminiAuth({ selectedType: "vertex-ai", env: { GOOGLE_API_KEY: "k" } }).loggedIn,
+    ).toBeNull();
+    expect(
+      parseGeminiAuth({
+        selectedType: "vertex-ai",
+        env: { GOOGLE_API_KEY: "k" },
+        envAllowKeys: ["GOOGLE_API_KEY"],
+      }).loggedIn,
     ).toBe(true);
     expect(
       parseGeminiAuth({ selectedType: "vertex-ai", env: { GOOGLE_CLOUD_PROJECT: "p" } }).loggedIn,
@@ -77,12 +95,25 @@ describe("parseGeminiAuth", () => {
     }
     expect(parseGeminiAuth({ selectedType: "something-new" }).loggedIn).toBeNull();
     expect(
-      JSON.stringify(parseGeminiAuth({ selectedType: "gemini-api-key", env: key })),
+      JSON.stringify(
+        parseGeminiAuth({
+          selectedType: "gemini-api-key",
+          env: key,
+          envAllowKeys: ["GEMINI_API_KEY"],
+        }),
+      ),
     ).not.toContain("secret");
   });
 
-  it("falls back to the environment when no method is selected, as Gemini CLI's ACP server does", () => {
-    expect(parseGeminiAuth({ env: { GEMINI_API_KEY: "k" } })).toMatchObject({
+  it("falls back to spawn-visible environment keys when no method is selected", () => {
+    expect(parseGeminiAuth({ env: { GEMINI_API_KEY: "k" } })).toEqual({
+      loggedIn: false,
+      authMethod: null,
+      account: null,
+    });
+    expect(
+      parseGeminiAuth({ env: { GEMINI_API_KEY: "k" }, envAllowKeys: ["GEMINI_API_KEY"] }),
+    ).toMatchObject({
       loggedIn: true,
       authMethod: "gemini-api-key",
     });
@@ -128,6 +159,16 @@ describe("readGeminiAuth", () => {
       JSON.stringify({ selectedAuthType: "gemini-api-key" }),
     );
     expect(readGeminiAuth({ home: legacy, env: { GEMINI_API_KEY: "k" } })).toMatchObject({
+      loggedIn: null,
+      authMethod: "gemini-api-key",
+    });
+    expect(
+      readGeminiAuth({
+        home: legacy,
+        env: { GEMINI_API_KEY: "k" },
+        envAllowKeys: ["GEMINI_API_KEY"],
+      }),
+    ).toMatchObject({
       loggedIn: true,
       authMethod: "gemini-api-key",
     });

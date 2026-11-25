@@ -185,6 +185,7 @@ it("projects and attaches af workers at startup, forwards exits to the inbox, an
     dataDir: home,
     token,
     waitForRunner: true,
+    enableFakeProvider: true,
     checkSetupOnStart: false,
     github: { sync: false },
     secrets: "memory",

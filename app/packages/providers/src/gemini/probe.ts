@@ -38,7 +38,11 @@ function scratchDir(): string {
  */
 export async function probeGemini(
   exe: ResolvedCommand,
-  opts: { timeoutMs?: number } = {},
+  opts: {
+    timeoutMs?: number;
+    envAllowKeys?: readonly string[];
+    envStripKeys?: readonly string[];
+  } = {},
 ): Promise<GeminiProbe> {
   let stderr = "";
   try {
@@ -58,6 +62,8 @@ export async function probeGemini(
         label: "Gemini CLI",
         cwd: scratchDir(),
         timeoutMs: opts.timeoutMs ?? 20_000,
+        ...(opts.envAllowKeys ? { envAllowKeys: opts.envAllowKeys } : {}),
+        ...(opts.envStripKeys ? { envStripKeys: opts.envStripKeys } : {}),
       },
     );
     await started.rpc.close();

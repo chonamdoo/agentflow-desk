@@ -1,16 +1,23 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import type { ProviderIssue, ProviderStatus } from "@codeden/contracts";
-import { brokenInstallMessage, type DetectExeOptions, lookupForDetect } from "../util/detect-exe";
-import type { ResolvedCommand } from "../util/exec";
+import type { BrokenExecutable, ProviderIssue, ProviderStatus } from "@codeden/contracts";
+import { brokenInstallMessage, type DetectExeOptions } from "../util/detect-exe";
+import { classify, pathCandidates, type ResolvedCommand } from "../util/exec";
 import { parseJsonc } from "../util/jsonc";
-import { parseAgyModelsOutput } from "./models";
-import type { AgyModelsFetchResult, AgyProbe } from "./probe";
+import { knownLocations } from "../util/known-locations";
+import type { ExecutableLookup, LocateOptions } from "../util/locate";
+import { inspectFile } from "../util/shim";
+import {
+  AGY_EXTERNAL_ONLY_MESSAGE,
+  AGY_EXTERNAL_ONLY_POLICY,
+  type AgyModelsFetchResult,
+  type AgyProbe,
+} from "./probe";
 
 export const AGY_INSTALL_COMMAND = "curl -fsSL https://antigravity.google/install.sh | sh";
 export const AGY_LOGIN_COMMAND = ["agy", "acp", "--login"] as const;
-const AGY_LOGIN_COMMAND_LINE = AGY_LOGIN_COMMAND.join(" ");
+export const AGY_EXTERNAL_ONLY_POLICY_MESSAGE = `Antigravity (agy) is external-only by policy (${AGY_EXTERNAL_ONLY_POLICY}); use the official agy CLI outside AgentFlow.`;
 
 export interface AgyAuth {
   loggedIn: boolean | null;
@@ -29,8 +36,6 @@ export interface AgyDetectOptions extends DetectExeOptions {
   fetchModels?: (exe: ResolvedCommand) => Promise<AgyModelsFetchResult>;
   auth?: () => AgyAuth;
 }
-
-const AUTH_ENV_NAMES = ["ANTIGRAVITY_API_KEY", "AGY_API_KEY"] as const;
 
 export function agyConfigDir(
   home: string = homedir(),
@@ -63,11 +68,6 @@ function readSafeSettingsMeta(file: string): {
 
 export function readAgyAuth(opts: AgyAuthOptions = {}): AgyAuth {
   const env = opts.env ?? process.env;
-  for (const name of AUTH_ENV_NAMES) {
-    if (env[name]?.trim()) {
-      return { loggedIn: true, authMethod: name.toLowerCase(), account: null };
-    }
-  }
   const dir = agyConfigDir(opts.home ?? homedir(), env);
   const settingsPath = path.join(dir, "settings.json");
   const hasSettings = existsSync(settingsPath);
@@ -80,10 +80,67 @@ export function readAgyAuth(opts: AgyAuthOptions = {}): AgyAuth {
       loggedIn: null,
       authMethod: meta.authMethod ?? "agy-cli",
       account: meta.account,
-      note: "Antigravity CLI is initialized locally; run `agy acp --login` if sign-in is required",
+      note: AGY_EXTERNAL_ONLY_MESSAGE,
     };
   }
-  return { loggedIn: false, authMethod: null, account: null };
+  return {
+    loggedIn: false,
+    authMethod: null,
+    account: null,
+    note: AGY_EXTERNAL_ONLY_MESSAGE,
+  };
+}
+
+function inspectProvidedExecutable(exe: ResolvedCommand, win: boolean): ExecutableLookup {
+  if (exe.kind === "node-script") {
+    try {
+      const stat = statSync(exe.script);
+      if (!stat.isFile()) return { version: null, broken: [] };
+      if (stat.size === 0) {
+        return { version: null, broken: [{ path: exe.script, reason: "is empty" }] };
+      }
+      return { command: exe, version: null, broken: [] };
+    } catch {
+      return { version: null, broken: [] };
+    }
+  }
+  const seen = inspectFile(exe.path, win);
+  if (seen.kind === "candidate") return { command: exe, version: null, broken: [] };
+  if (seen.kind === "broken") return { version: null, broken: [seen.broken] };
+  return { version: null, broken: [] };
+}
+
+function candidateFiles(opts: LocateOptions): string[] {
+  const win = (opts.platform ?? process.platform) === "win32";
+  const files = [
+    ...pathCandidates("agy", opts, win ? [".ps1"] : []),
+    ...(opts.knownLocations ?? knownLocations("agy", opts)),
+  ];
+  const seen = new Set<string>();
+  return files.filter((file) => {
+    const key = win ? file.toLowerCase() : file;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function locateAgyWithoutSpawn(opts: AgyDetectOptions): ExecutableLookup {
+  if (opts.lookup) return opts.lookup;
+  const locateOpts = opts.locate ?? {};
+  const win = (locateOpts.platform ?? process.platform) === "win32";
+  if (opts.executable) return inspectProvidedExecutable(opts.executable, win);
+  const broken: BrokenExecutable[] = [];
+  for (const file of candidateFiles(locateOpts)) {
+    const seen = inspectFile(file, win);
+    if (seen.kind === "absent" || seen.kind === "skip") continue;
+    if (seen.kind === "broken") {
+      broken.push(seen.broken);
+      continue;
+    }
+    return { command: classify(file, win), version: null, broken };
+  }
+  return { version: null, broken };
 }
 
 export async function detectAgy(opts: AgyDetectOptions = {}): Promise<ProviderStatus> {
@@ -102,10 +159,7 @@ export async function detectAgy(opts: AgyDetectOptions = {}): Promise<ProviderSt
   };
   const issues: ProviderIssue[] = [];
   const install = { kind: "install" as const, command: AGY_INSTALL_COMMAND };
-  const lookup = await lookupForDetect("agy", {
-    ...opts,
-    timeoutMs: opts.timeoutMs ?? 15_000,
-  });
+  const lookup = locateAgyWithoutSpawn(opts);
   const broken = lookup.broken.length > 0 ? { broken: lookup.broken } : {};
   const exe = lookup.command;
   if (!exe) {
@@ -121,61 +175,37 @@ export async function detectAgy(opts: AgyDetectOptions = {}): Promise<ProviderSt
             message: "Antigravity (agy) is not installed (no `agy` on PATH).",
             fix: install,
           },
+      {
+        code: "version_unsupported",
+        message: AGY_EXTERNAL_ONLY_POLICY_MESSAGE,
+      },
     );
     return { ...status, ...broken, issues };
   }
 
-  const found = {
+  const auth = (
+    opts.auth ??
+    (() =>
+      readAgyAuth({
+        ...(opts.locate?.home ? { home: opts.locate.home } : {}),
+        ...(opts.locate?.env ? { env: opts.locate.env } : {}),
+      }))
+  )();
+
+  issues.push({
+    code: "version_unsupported",
+    message: AGY_EXTERNAL_ONLY_POLICY_MESSAGE,
+  });
+
+  return {
     ...status,
     ...broken,
     installed: true,
     version: lookup.version,
     executablePath: exe.kind === "node-script" ? exe.script : exe.path,
-  };
-
-  let supported = true;
-  const probe = await opts.probe?.(exe, lookup.version);
-  if (probe && !probe.acp) {
-    supported = false;
-    issues.push({
-      code: "version_unsupported",
-      message:
-        `Antigravity (agy) ${lookup.version ?? ""} did not start its ACP server (\`agy acp --stdio --process-per-session\`)${probe.error ? `: ${probe.error}` : ""}.`.replace(
-          "  ",
-          " ",
-        ),
-      fix: install,
-    });
-  }
-
-  const auth = (opts.auth ?? (() => readAgyAuth()))();
-  let loggedIn = auth.loggedIn;
-  let authMethod = auth.authMethod;
-  const modelsResult = await opts.fetchModels?.(exe);
-  if (modelsResult?.ok && parseAgyModelsOutput(modelsResult.stdout).length > 0) {
-    loggedIn = true;
-    authMethod ??= "agy-cli";
-  }
-
-  if (loggedIn === false) {
-    issues.push({
-      code: "not_logged_in",
-      message: "Antigravity (agy) is not signed in. Run `agy acp --login` to authenticate.",
-      fix: { kind: "login", command: AGY_LOGIN_COMMAND_LINE },
-    });
-  } else if (loggedIn === null) {
-    issues.push({
-      code: "detect_failed",
-      message: `Could not confirm Antigravity (agy) sign-in${auth.note ? `: ${auth.note}` : ""}.`,
-      fix: { kind: "login", command: AGY_LOGIN_COMMAND_LINE },
-    });
-  }
-
-  return {
-    ...found,
-    supported,
-    loggedIn,
-    authMethod,
+    supported: false,
+    loggedIn: null,
+    authMethod: auth.authMethod,
     account: auth.account,
     issues,
   };

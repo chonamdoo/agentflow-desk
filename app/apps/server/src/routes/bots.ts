@@ -36,7 +36,8 @@ import {
 import { type BotPlatformWiring, engageBotPlatformEstop } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
 import {
-  executeBotRun,
+  createRunnerBotModelExecutor,
+  executeBotRunLive,
   listBotRuns,
   loadBotRoutinesSummary,
   toggleBotRoutine,
@@ -63,6 +64,8 @@ import {
 } from "../bots/worktrees/bot-worktree-manager";
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
+import type { RunnerPort } from "../services/runner-port";
+import type { SettingsStore } from "../settings-store";
 
 export interface BotRouteActor {
   readonly kind: "desktop_owner" | "mobile_owner" | "mobile_readonly";
@@ -75,6 +78,8 @@ export interface BotsRoutesDeps {
   readonly botPlatform?: BotPlatformWiring;
   readonly worktreeManager?: BotWorktreeManager;
   readonly broadcaster?: BotRealtimeBroadcaster;
+  readonly runner?: RunnerPort;
+  readonly settings?: Pick<SettingsStore, "get">;
   readonly resolveActor: (c: Context) => BotRouteActor | undefined;
 }
 
@@ -463,7 +468,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             role: packRec.pack.category,
             soulSha256,
             autonomyLevel: 0,
-            execTier: 1,
+            execTier: packRec.pack.execTier,
             bindingId: explicitBindingId,
           });
           const nowMs = Date.now();
@@ -1364,7 +1369,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const result = executeBotRun({
+      const modelExecutor = createRunnerBotModelExecutor(deps.runner, {
+        ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+      });
+      const result = await executeBotRunLive({
         db: deps.db,
         botId: c.req.param("botId"),
         prompt: parsed.data.prompt,
@@ -1372,6 +1380,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         actorId: actor.id,
         vault: deps.botPlatform?.ports.vault,
         broadcaster: deps.broadcaster,
+        modelExecutor,
       });
       if (!result.ok) {
         return c.json({ error: { code: result.code, message: result.message } }, result.status);

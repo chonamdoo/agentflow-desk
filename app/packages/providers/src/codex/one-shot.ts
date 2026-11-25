@@ -23,6 +23,10 @@ export class CodexUtilityModel implements UtilityModel {
     const exe = this.resolveExecutable();
     if (!exe) throw new Error("Codex is not installed");
     const { signal, dispose } = oneShotSignal(request);
+    if (signal.aborted) {
+      dispose();
+      throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+    }
     let finish: (text: string) => void = () => {};
     let fail: (error: Error) => void = () => {};
     const done = new Promise<string>((resolve, reject) => {
@@ -55,6 +59,11 @@ export class CodexUtilityModel implements UtilityModel {
     );
     const onAbort = () =>
       fail(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+    if (signal.aborted) {
+      rpc.close();
+      dispose();
+      throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+    }
     signal.addEventListener("abort", onAbort, { once: true });
     try {
       const model = explicitModel(request.model ?? CODEX_UTILITY_MODEL);

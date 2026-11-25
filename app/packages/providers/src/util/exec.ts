@@ -2,8 +2,10 @@ import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process"
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { agentEnv } from "./agent-env";
 import { type AfScope, wrapCommand } from "./scope";
 import { currentSession } from "./session-context";
+import { appendBoundedTail } from "./text";
 import type { ScopedWorkerLaunch } from "./worker-launch";
 
 /**
@@ -209,16 +211,47 @@ export function logSpawn(pid: number | undefined, argv0: string, session?: strin
   } catch {}
 }
 
-/** Spawn a resolved executable. Uses `windowsVerbatimArguments` for the cmd.exe fallback. */
+export const DEFAULT_KILL_GRACE_MS = 1_500;
+export const MAX_RUN_OUTPUT_BYTES = 1024 * 1024;
+
+export interface SpawnResolvedExtra {
+  session?: string;
+  scope?: AfScope;
+  workerLaunch?: ScopedWorkerLaunch;
+  ownedProcessGroup?: boolean;
+}
+
+export interface KillTreeOptions {
+  ownedProcessGroup?: boolean;
+  graceMs?: number;
+}
+
+const ownedProcessGroups = new WeakSet<ChildProcess>();
+const pendingKillCleanups = new WeakMap<ChildProcess, () => void>();
+
+export function markOwnedProcessGroup(child: ChildProcess): void {
+  ownedProcessGroups.add(child);
+}
+
+export function isOwnedProcessGroup(child: ChildProcess): boolean {
+  return ownedProcessGroups.has(child);
+}
+
 export function spawnResolved(
   cmd: ResolvedCommand,
   args: readonly string[],
   options: SpawnOptions = {},
-  extra?: { session?: string; scope?: AfScope; workerLaunch?: ScopedWorkerLaunch },
+  extra?: SpawnResolvedExtra,
 ): ChildProcess {
   let [file, argv] = spawnArgs(cmd, args);
   let effectiveEnv = options.env ?? process.env;
   const asNode = cmd.kind === "node-script" && scriptRuntime().electron;
+  const useOwnedProcessGroup = Boolean(
+    extra?.ownedProcessGroup &&
+      !extra.scope &&
+      process.platform !== "win32" &&
+      options.detached !== false,
+  );
   try {
     if (extra?.scope) {
       if (extra.workerLaunch) {
@@ -243,11 +276,15 @@ export function spawnResolved(
     const child = spawn(file, argv, {
       windowsHide: true,
       ...options,
+      ...(useOwnedProcessGroup ? { detached: true } : {}),
       env: effectiveEnv,
       ...(asNode || extra?.workerLaunch ? { env: ownNodeEnv(effectiveEnv) } : {}),
       ...(verbatim ? { windowsVerbatimArguments: true } : {}),
     });
 
+    if (useOwnedProcessGroup) {
+      ownedProcessGroups.add(child);
+    }
     extra?.workerLaunch?.observe(child);
     logSpawn(child.pid, file, extra?.session);
 
@@ -263,16 +300,24 @@ export interface RunResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
-  /** Set when the process could not be started. */
   error?: Error;
 }
 
-/** Run a command to completion with a timeout. Never throws. */
 export function runCommand(
   cmd: ResolvedCommand,
   args: readonly string[],
-  opts: { timeoutMs?: number; cwd?: string; env?: NodeJS.ProcessEnv } = {},
+  opts: {
+    timeoutMs?: number;
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    ownedProcessGroup?: boolean;
+    maxOutputBytes?: number;
+  } = {},
 ): Promise<RunResult> {
+  const maxOutputBytes =
+    opts.maxOutputBytes !== undefined && Number.isFinite(opts.maxOutputBytes)
+      ? Math.min(MAX_RUN_OUTPUT_BYTES, Math.max(1, Math.trunc(opts.maxOutputBytes)))
+      : MAX_RUN_OUTPUT_BYTES;
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -286,11 +331,16 @@ export function runCommand(
     };
     let child: ChildProcess;
     try {
-      child = spawnResolved(cmd, args, {
-        cwd: opts.cwd,
-        env: opts.env,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      child = spawnResolved(
+        cmd,
+        args,
+        {
+          cwd: opts.cwd,
+          env: opts.env ?? agentEnv({}, process.env),
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+        { ownedProcessGroup: opts.ownedProcessGroup ?? true },
+      );
     } catch (error) {
       resolve({ code: null, stdout, stderr, timedOut, error: error as Error });
       return;
@@ -300,30 +350,88 @@ export function runCommand(
       killTree(child);
       done({ code: null, stdout, stderr, timedOut });
     }, opts.timeoutMs ?? 15_000);
+    timer.unref?.();
     child.stdout?.setEncoding("utf8").on("data", (d: string) => {
-      stdout += d;
+      stdout = appendBoundedTail(stdout, d, maxOutputBytes);
     });
     child.stderr?.setEncoding("utf8").on("data", (d: string) => {
-      stderr += d;
+      stderr = appendBoundedTail(stderr, d, maxOutputBytes);
     });
     child.on("error", (error) => done({ code: null, stdout, stderr, timedOut, error }));
     child.on("close", (code) => done({ code, stdout, stderr, timedOut }));
   });
 }
 
-/** Kill a process and its children. On Windows `taskkill /T` is the only reliable way. */
-export function killTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.pid === undefined) return;
+function isProcessGroupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export function killTree(child: ChildProcess, opts: KillTreeOptions = {}): void {
+  const pid = child.pid;
+  if (pid === undefined || !Number.isInteger(pid) || pid <= 1) return;
+  const owned = opts.ownedProcessGroup ?? ownedProcessGroups.has(child);
+  const leaderGone = child.exitCode !== null || child.signalCode !== null;
+  if (leaderGone && !(process.platform !== "win32" && owned && isProcessGroupAlive(pid))) {
+    ownedProcessGroups.delete(child);
+    return;
+  }
   if (process.platform === "win32") {
     try {
-      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
         windowsHide: true,
         stdio: "ignore",
       }).on("error", () => child.kill());
       return;
     } catch {
-      // fall through
+      child.kill();
+      return;
     }
   }
-  child.kill("SIGTERM");
+  if (!owned) {
+    try {
+      child.kill("SIGTERM");
+    } catch {}
+    return;
+  }
+  const existingCleanup = pendingKillCleanups.get(child);
+  if (existingCleanup) existingCleanup();
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    try {
+      child.kill("SIGTERM");
+    } catch {}
+  }
+  const graceMs = opts.graceMs ?? DEFAULT_KILL_GRACE_MS;
+  if (!Number.isFinite(graceMs) || graceMs < 0) return;
+  const cleanup = () => {
+    clearTimeout(escalationTimer);
+    child.off?.("exit", maybeCleanup);
+    child.off?.("close", maybeCleanup);
+    if (pendingKillCleanups.get(child) === cleanup) {
+      pendingKillCleanups.delete(child);
+    }
+  };
+  const maybeCleanup = () => {
+    if (!isProcessGroupAlive(pid)) {
+      ownedProcessGroups.delete(child);
+      cleanup();
+    }
+  };
+  const escalationTimer = setTimeout(() => {
+    cleanup();
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {}
+    if (!isProcessGroupAlive(pid)) ownedProcessGroups.delete(child);
+  }, graceMs);
+  escalationTimer.unref?.();
+  pendingKillCleanups.set(child, cleanup);
+  child.once?.("exit", maybeCleanup);
+  child.once?.("close", maybeCleanup);
 }

@@ -14,7 +14,11 @@ import { readScopeStatus } from "@codeden/providers";
 import type { McpTokenStore } from "../mcp/tokens";
 import { errorMessage } from "../services/errors";
 import { type RunnerPort, runnerErrorCode } from "../services/runner-port";
-import type { SessionLauncher } from "../services/sessions/launcher";
+import {
+  isAfScopeSupportedProvider,
+  type SessionLauncher,
+  unsupportedAfScopeMessage,
+} from "../services/sessions/launcher";
 import type { SessionRepo, StoredStartMeta } from "../services/sessions/repo";
 import type { AfInvoker } from "./invoke";
 import type { ProjectionCardRecord, ProjectionDb } from "./projection-db";
@@ -43,6 +47,10 @@ export interface AfAttachLoopOptions {
   readonly lockedAfPath?: string;
   readonly statusDir?: string;
   readonly isLoginShellApplied?: () => boolean;
+  readonly allowFakeAfScope?: boolean;
+  readonly sessionOptionsBackoffBaseMs?: number;
+  readonly sessionOptionsBackoffMaxMs?: number;
+  readonly sessionOptionsMaxRetries?: number;
   readonly now?: () => number;
 }
 
@@ -73,11 +81,35 @@ export interface AttachTickResult {
   readonly backedOffCardKeys: string[];
 }
 
+export interface ScopeRefusalRecord {
+  readonly compositeKey: string;
+  readonly project: string;
+  readonly cardKey: string;
+  readonly run: string;
+  readonly provider: string;
+  readonly code: "unsupported";
+  readonly message: string;
+  readonly at: number;
+}
+
 interface CardIdentity {
   readonly project: string;
   readonly cardKey: string;
   readonly run?: string;
 }
+
+interface SessionOptionsFailureState {
+  readonly compositeKey: string;
+  readonly run: string;
+  readonly consecutiveFailures: number;
+  readonly nextRetryAt: number;
+  readonly permanent: boolean;
+  readonly lastError: string;
+}
+
+const DEFAULT_SESSION_OPTIONS_BACKOFF_BASE_MS = 5_000;
+const DEFAULT_SESSION_OPTIONS_BACKOFF_MAX_MS = 300_000;
+const DEFAULT_SESSION_OPTIONS_MAX_RETRIES = 5;
 
 export interface ListInboxQuery {
   readonly status?: string | string[];
@@ -88,6 +120,18 @@ export interface ListInboxQuery {
 function asStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value) || value.length === 0) return undefined;
   return value.every((item) => typeof item === "string" && item.length > 0) ? value : undefined;
+}
+
+function resolveCardProvider(
+  card: ProjectionCardRecord,
+  runRecord: { row: Record<string, unknown> } | null,
+): string {
+  const fromRun = runRecord?.row?.provider;
+  if (typeof fromRun === "string" && fromRun.trim().length > 0) return fromRun.trim();
+  if (typeof card.provider === "string" && card.provider.trim().length > 0) {
+    return card.provider.trim();
+  }
+  return "claude";
 }
 
 function resolveCardExecArgs(
@@ -227,6 +271,8 @@ export class AfAttachLoop {
   private readonly shutdown = new AbortController();
   private inFlightTick: Promise<AttachTickResult> | undefined;
   private readonly backoffStates = new Map<string, CardBackoffState>();
+  private readonly sessionOptionsFailures = new Map<string, SessionOptionsFailureState>();
+  private readonly scopeRefusals = new Map<string, ScopeRefusalRecord>();
   private readonly inFlightLaunches = new Set<string>();
   private readonly sessionToCardMap = new Map<string, string>();
   private readonly cardToSessionMap = new Map<string, string>();
@@ -322,6 +368,14 @@ export class AfAttachLoop {
     return Array.from(this.backoffStates.values());
   }
 
+  getScopeRefusals(): ScopeRefusalRecord[] {
+    return Array.from(this.scopeRefusals.values());
+  }
+
+  getSessionOptionsFailureStates(): SessionOptionsFailureState[] {
+    return Array.from(this.sessionOptionsFailures.values());
+  }
+
   private deleteBackoffState(compositeKey: string): void {
     const hadDeadline = this.backoffStates.get(compositeKey)?.backoffUntil !== undefined;
     this.backoffStates.delete(compositeKey);
@@ -404,6 +458,32 @@ export class AfAttachLoop {
       }
     }
 
+    for (const [key, refusal] of this.scopeRefusals.entries()) {
+      const card = this.deps.db.getCard(refusal.project, refusal.cardKey);
+      if (
+        !card ||
+        card.host !== localHostId ||
+        card.card_state !== "IDLE" ||
+        (card.run ?? undefined) !== refusal.run
+      ) {
+        this.scopeRefusals.delete(key);
+      }
+    }
+
+    for (const [key, failure] of this.sessionOptionsFailures.entries()) {
+      const [project, ...cardKeyParts] = key.split(":");
+      const cardKey = cardKeyParts.join(":");
+      const card = project ? this.deps.db.getCard(project, cardKey) : undefined;
+      if (
+        !card ||
+        card.host !== localHostId ||
+        card.card_state !== "IDLE" ||
+        (card.run ?? undefined) !== failure.run
+      ) {
+        this.sessionOptionsFailures.delete(key);
+      }
+    }
+
     if (this.cardDetails.size > 1000) {
       for (const key of this.cardDetails.keys()) {
         if (!this.backoffStates.has(key) && !this.cardToSessionMap.has(key)) {
@@ -445,6 +525,11 @@ export class AfAttachLoop {
       }
 
       if (this.isBackedOff(compositeKey, currentTime)) {
+        backedOffCardKeys.push(compositeKey);
+        continue;
+      }
+
+      if (this.isSessionOptionsBackedOff(compositeKey, currentCard.run ?? undefined, currentTime)) {
         backedOffCardKeys.push(compositeKey);
         continue;
       }
@@ -563,6 +648,27 @@ export class AfAttachLoop {
   ): Promise<boolean> {
     const runId = typeof card.run === "string" && card.run.length > 0 ? card.run : undefined;
     if (!runId) return false;
+    const providerId = resolveCardProvider(card, runRecord);
+    if (
+      !isAfScopeSupportedProvider(providerId, { allowFakeAfScope: this.options.allowFakeAfScope })
+    ) {
+      const message = unsupportedAfScopeMessage(providerId);
+      this.scopeRefusals.set(compositeKey, {
+        compositeKey,
+        project: card.project,
+        cardKey: card.key,
+        run: runId,
+        provider: providerId,
+        code: "unsupported",
+        message,
+        at: this.now(),
+      });
+      this.deps.log?.(
+        `attach loop: refused scoped worker for ${compositeKey} (run ${runId}): ${message}`,
+      );
+      return false;
+    }
+    this.scopeRefusals.delete(compositeKey);
     const sessionId = randomUUID();
     const statusFile = join(
       this.statusDir,
@@ -606,8 +712,6 @@ export class AfAttachLoop {
       ...(execArgs && execArgs.length > 0 ? { execArgs } : {}),
     };
 
-    const rawProvider = runRecord?.row?.provider ?? card.provider;
-    const providerId = typeof rawProvider === "string" && rawProvider ? rawProvider : "claude";
     const nowIso = new Date(this.now()).toISOString();
     const rowModel = typeof runRecord?.row?.model === "string" ? runRecord.row.model : null;
 
@@ -654,6 +758,25 @@ export class AfAttachLoop {
       afScope,
     };
 
+    const token = this.deps.tokens.mint({
+      role: session.role,
+      sessionId: session.id,
+      projectId: session.projectId,
+    });
+
+    let options: ReturnType<SessionLauncher["sessionOptions"]>;
+    try {
+      options = this.deps.launcher.sessionOptions(session, token, tools.stateRoot);
+    } catch (error) {
+      this.deps.tokens.revoke(token);
+      const errMsg = errorMessage(error);
+      this.recordSessionOptionsFailure(compositeKey, runId, errMsg);
+      this.deps.log?.(`attach loop: refused session options for ${compositeKey}: ${errMsg}`);
+      return false;
+    }
+
+    this.sessionOptionsFailures.delete(compositeKey);
+
     if (this.deps.repo) {
       try {
         this.deps.repo.create(session, startMeta);
@@ -662,18 +785,10 @@ export class AfAttachLoop {
       }
     }
 
-    const token = this.deps.tokens.mint({
-      role: session.role,
-      sessionId: session.id,
-      projectId: session.projectId,
-    });
-
     this.sessionToCardMap.set(sessionId, compositeKey);
     this.cardToSessionMap.set(compositeKey, sessionId);
     this.sessionStatusFiles.set(sessionId, statusFile);
     this.sessionTokens.set(sessionId, token);
-
-    const options = this.deps.launcher.sessionOptions(session, token, tools.stateRoot);
 
     try {
       const result = await this.deps.runner.request(
@@ -910,6 +1025,43 @@ export class AfAttachLoop {
     } catch {
       return null;
     }
+  }
+
+  private isSessionOptionsBackedOff(
+    compositeKey: string,
+    runId: string | undefined,
+    currentTime: number,
+  ): boolean {
+    const state = this.sessionOptionsFailures.get(compositeKey);
+    if (!state || state.run !== runId) return false;
+    return state.permanent || currentTime < state.nextRetryAt;
+  }
+
+  private recordSessionOptionsFailure(compositeKey: string, run: string, lastError: string): void {
+    const prev = this.sessionOptionsFailures.get(compositeKey);
+    const consecutiveFailures = prev && prev.run === run ? prev.consecutiveFailures + 1 : 1;
+    const maxRetries = Math.max(
+      1,
+      this.options.sessionOptionsMaxRetries ?? DEFAULT_SESSION_OPTIONS_MAX_RETRIES,
+    );
+    const baseMs = Math.max(
+      0,
+      this.options.sessionOptionsBackoffBaseMs ?? DEFAULT_SESSION_OPTIONS_BACKOFF_BASE_MS,
+    );
+    const maxMs = Math.max(
+      baseMs,
+      this.options.sessionOptionsBackoffMaxMs ?? DEFAULT_SESSION_OPTIONS_BACKOFF_MAX_MS,
+    );
+    const permanent = consecutiveFailures >= maxRetries;
+    const delayMs = permanent ? 0 : Math.min(maxMs, baseMs * 2 ** (consecutiveFailures - 1));
+    this.sessionOptionsFailures.set(compositeKey, {
+      compositeKey,
+      run,
+      consecutiveFailures,
+      nextRetryAt: this.now() + delayMs,
+      permanent,
+      lastError,
+    });
   }
 
   private sanitize(segment: string): string {

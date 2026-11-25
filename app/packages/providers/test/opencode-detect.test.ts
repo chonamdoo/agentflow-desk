@@ -1,11 +1,13 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { OpenCodeAdapter } from "../src/opencode/adapter";
 import { authFromProbe, detectOpenCode } from "../src/opencode/detect";
 import { cheapUtilityModel } from "../src/opencode/models";
 import { probeOpenCode } from "../src/opencode/probe";
+import { CATALOG_SETTLE_POLLS } from "../src/opencode/ready";
+import { OpenCodeServer } from "../src/opencode/server";
 
 const fake = {
   kind: "node-script" as const,
@@ -15,6 +17,7 @@ const fake = {
 
 afterEach(() => {
   delete process.env.FAKE_OPENCODE_MODE;
+  vi.restoreAllMocks();
 });
 
 describe("OpenCode detection", () => {
@@ -48,7 +51,10 @@ describe("OpenCode detection", () => {
 
   it("asks for a provider when none is configured", async () => {
     process.env.FAKE_OPENCODE_MODE = "no-providers";
-    const status = await detectOpenCode({ executable: fake, probe: (exe) => probeOpenCode(exe) });
+    const status = await detectOpenCode({
+      executable: fake,
+      probe: (exe) => probeOpenCode(exe, { timeoutMs: 4_000 }),
+    });
     expect(status.loggedIn).toBe(false);
     expect(status.issues[0]).toMatchObject({
       code: "not_logged_in",
@@ -173,7 +179,7 @@ describe("OpenCode model discovery", () => {
       const modelCalls = readFileSync(log, "utf8")
         .split("\n")
         .filter((l) => l.includes('"/api/model"') && !l.includes("/api/model/default"));
-      expect(modelCalls).toHaveLength(3);
+      expect(modelCalls).toHaveLength(2 + CATALOG_SETTLE_POLLS);
     } finally {
       delete process.env.FAKE_OPENCODE_LOG;
     }
@@ -196,6 +202,37 @@ describe("OpenCode model discovery", () => {
     expect(adapter.models()).toHaveLength(1);
     expect(adapter.models()[0]).toMatchObject({ id: "default", isDefault: true });
     expect(adapter.models()[0]?.description).toContain("listed no models");
+  });
+
+  it("clamps catalog polling to the remaining probe budget after a slow server start", async () => {
+    let closed = false;
+    vi.spyOn(OpenCodeServer, "start").mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return {
+        client: {
+          get: async (path: string) => {
+            if (path === "/api/info") return { version: "2.4.0" };
+            if (path === "/api/credential") return { data: [] };
+            if (path === "/api/provider") return { data: [] };
+            if (path === "/api/model") return { data: [] };
+            return { data: null };
+          },
+        },
+        close: async () => {
+          closed = true;
+        },
+      } as unknown as OpenCodeServer;
+    });
+
+    const probe = await probeOpenCode(fake, {
+      timeoutMs: 1_900,
+      modelWaitMs: 5_000,
+      modelPollIntervalMs: 10,
+    });
+    expect(probe.version).toBe("2.4.0");
+    expect(probe.providers).toEqual([]);
+    expect(probe.models).toEqual([]);
+    expect(closed).toBe(true);
   });
 
   it("picks the cheapest model from the default's provider for utility jobs", () => {

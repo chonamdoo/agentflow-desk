@@ -1,12 +1,14 @@
 import type { ChildProcess } from "node:child_process";
-import { createInterface } from "node:readline";
+import { createInterface, type Interface } from "node:readline";
+import { Transform } from "node:stream";
 import { killTree } from "../util/exec";
+import { appendBoundedTail } from "../util/text";
 import type { AcpIncoming, AcpRequestId } from "./protocol";
 
-/** JSON-RPC "method not found": what an agent gets for a request CodeDen doesn't handle. */
 export const METHOD_NOT_FOUND = -32601;
+export const DEFAULT_MAX_ACP_LINE_BYTES = 4 * 1024 * 1024;
+export const MAX_ACP_STDERR_BYTES = 4096;
 
-/** A JSON-RPC error from the agent, or one CodeDen answers an agent request with. */
 export class AcpRpcError extends Error {
   constructor(
     readonly code: number,
@@ -20,42 +22,104 @@ export class AcpRpcError extends Error {
 
 export interface AcpRpcHandlers {
   onNotification: (message: AcpIncoming) => void;
-  /** Agent -> client request; resolve with the result, or throw (an `AcpRpcError`) to refuse. */
   onRequest: (message: AcpIncoming) => Promise<unknown>;
   onExit: (code: number | null, stderrTail: string) => void;
 }
 
-/**
- * JSON-RPC 2.0 over an ACP agent's stdio: one JSON message per line on stdin and stdout, logs
- * on stderr (kept as a short tail for error reports, never parsed). Ids of CodeDen's requests
- * are numbers it allocates; the agent's own request ids are echoed back as they came.
- */
+export interface AcpRpcOptions {
+  maxLineBytes?: number;
+}
+
 export class AcpRpc {
   private nextId = 1;
   private readonly pending = new Map<
     number,
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
   >();
+  private readonly maxLineBytes: number;
+  private readonly rl: Interface;
+  private readonly lineGuard: Transform;
+  private readonly onStderrData: (chunk: string) => void;
+  private readonly onStdinError: () => void;
+  private readonly onChildClose: (code: number | null) => void;
+  private readonly onChildError: (error: Error) => void;
   private stderrTail = "";
   private exited = false;
+  private childClosed = false;
+  private closing: Promise<void> | undefined;
+  private closeResolveTimer: NodeJS.Timeout | undefined;
+  private closeKillTimer: NodeJS.Timeout | undefined;
 
   constructor(
     private readonly child: ChildProcess,
     private readonly handlers: AcpRpcHandlers,
     private readonly label = "agent",
+    opts: AcpRpcOptions = {},
   ) {
     const stdout = child.stdout;
     if (!stdout || !child.stdin) throw new Error(`${label} needs piped stdio`);
-    createInterface({ input: stdout }).on("line", (line) => this.onLine(line));
-    child.stderr?.setEncoding("utf8").on("data", (d: string) => {
-      this.stderrTail = (this.stderrTail + d).slice(-4000);
+    this.maxLineBytes = opts.maxLineBytes ?? DEFAULT_MAX_ACP_LINE_BYTES;
+
+    let lineBytes = 0;
+    let overflowed = false;
+    const maxLineBytes = this.maxLineBytes;
+    this.lineGuard = new Transform({
+      transform: (chunk: Buffer | string, _encoding, callback) => {
+        if (overflowed) {
+          callback();
+          return;
+        }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+        let start = 0;
+        while (start < buf.length) {
+          const nl = buf.indexOf(0x0a, start);
+          if (nl === -1) {
+            lineBytes += buf.length - start;
+            if (lineBytes > maxLineBytes) {
+              overflowed = true;
+              this.handleLineOverflow();
+              callback();
+              return;
+            }
+            break;
+          }
+          const segmentLength = nl - start;
+          if (lineBytes + segmentLength > maxLineBytes) {
+            overflowed = true;
+            this.handleLineOverflow();
+            callback();
+            return;
+          }
+          lineBytes = 0;
+          start = nl + 1;
+        }
+        callback(null, buf);
+      },
     });
-    child.stdin.on("error", () => {});
-    child.on("exit", (code) => this.onExit(code));
-    child.on("error", (error) => {
-      this.stderrTail += `\n${error.message}`;
-      this.onExit(null);
-    });
+    this.lineGuard.on("error", () => {});
+    stdout.pipe(this.lineGuard);
+    this.rl = createInterface({ input: this.lineGuard, crlfDelay: Number.POSITIVE_INFINITY });
+    this.rl.on("line", (line) => this.onLine(line));
+
+    this.onStderrData = (chunk: string) => {
+      this.appendStderr(chunk);
+    };
+    this.onStdinError = () => {};
+    this.onChildClose = (code: number | null) => {
+      this.childClosed = true;
+      this.finish(code);
+    };
+    this.onChildError = (error: Error) => {
+      this.childClosed = true;
+      this.appendStderr(`\n${error.message}`);
+      this.finish(null);
+    };
+
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", this.onStderrData);
+    child.stdin.on("error", this.onStdinError);
+    child.on("close", this.onChildClose);
+    child.on("error", this.onChildError);
   }
 
   get isClosed(): boolean {
@@ -77,22 +141,52 @@ export class AcpRpc {
     this.write({ jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) });
   }
 
-  /** Stop the agent: close stdin, then kill the process tree if it lingers. */
   close(): Promise<void> {
-    if (this.exited) return Promise.resolve();
-    const exited = new Promise<void>((resolve) => {
-      this.child.once("exit", () => resolve());
-      setTimeout(() => resolve(), 5000).unref();
+    if (this.childClosed) return Promise.resolve();
+    if (this.closing) return this.closing;
+    this.closing = new Promise<void>((resolve) => {
+      const done = () => {
+        this.child.off("close", done);
+        this.clearCloseTimers();
+        resolve();
+      };
+      this.child.once("close", done);
+      this.closeResolveTimer = setTimeout(done, 5000);
+      this.closeResolveTimer.unref?.();
     });
     try {
       this.child.stdin?.end();
     } catch {
-      // ignore
+      void 0;
     }
-    setTimeout(() => {
-      if (!this.exited) killTree(this.child);
-    }, 1500).unref();
-    return exited;
+    this.closeKillTimer = setTimeout(() => {
+      this.closeKillTimer = undefined;
+      killTree(this.child);
+    }, 1500);
+    this.closeKillTimer.unref?.();
+    return this.closing;
+  }
+
+  private appendStderr(chunk: string): void {
+    this.stderrTail = appendBoundedTail(this.stderrTail, chunk, MAX_ACP_STDERR_BYTES);
+  }
+
+  private clearCloseTimers(): void {
+    if (this.closeResolveTimer) {
+      clearTimeout(this.closeResolveTimer);
+      this.closeResolveTimer = undefined;
+    }
+    if (this.closeKillTimer) {
+      clearTimeout(this.closeKillTimer);
+      this.closeKillTimer = undefined;
+    }
+  }
+
+  private handleLineOverflow(): void {
+    const message = `${this.label} exceeded max ACP line length (${this.maxLineBytes} bytes)`;
+    this.appendStderr(`\n${message}`);
+    this.finish(null, new AcpRpcError(-32000, message));
+    killTree(this.child);
   }
 
   private write(message: object): void {
@@ -101,12 +195,16 @@ export class AcpRpc {
   }
 
   private onLine(line: string): void {
-    if (!line.trim()) return;
+    if (this.exited || !line.trim()) return;
+    if (Buffer.byteLength(line, "utf8") > this.maxLineBytes) {
+      this.handleLineOverflow();
+      return;
+    }
     let msg: Record<string, unknown>;
     try {
       msg = JSON.parse(line) as Record<string, unknown>;
     } catch {
-      return; // Not a protocol message (a stray print); ignore it.
+      return;
     }
     if (!msg || typeof msg !== "object") return;
     const hasId = msg.id !== undefined && msg.id !== null;
@@ -140,10 +238,26 @@ export class AcpRpc {
     }
   }
 
-  private onExit(code: number | null): void {
+  private cleanup(): void {
+    if (this.childClosed) {
+      this.clearCloseTimers();
+    }
+    this.rl.removeAllListeners();
+    this.rl.close();
+    this.child.stdout?.unpipe(this.lineGuard);
+    this.lineGuard.destroy();
+    this.child.stderr?.off("data", this.onStderrData);
+    this.child.stdin?.off("error", this.onStdinError);
+    this.child.off("close", this.onChildClose);
+    this.child.off("error", this.onChildError);
+  }
+
+  private finish(code: number | null, exitError?: AcpRpcError): void {
     if (this.exited) return;
     this.exited = true;
-    const error = new AcpRpcError(-32000, `${this.label} exited (code ${code ?? "unknown"})`);
+    this.cleanup();
+    const error =
+      exitError ?? new AcpRpcError(-32000, `${this.label} exited (code ${code ?? "unknown"})`);
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();
     this.handlers.onExit(code, this.stderrTail);

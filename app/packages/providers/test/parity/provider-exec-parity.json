@@ -1,0 +1,425 @@
+{
+  "version": 1,
+  "envCases": [
+    {
+      "name": "default_allowlist_and_blocked_host_vars",
+      "base": {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/home/dev",
+        "USER": "dev",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "LC_CTYPE": "en_US.UTF-8",
+        "XDG_CONFIG_HOME": "/home/dev/.config",
+        "XDG_DATA_HOME": "/home/dev/.local/share",
+        "AGENT_FLOW_CARD_ID": "card-7",
+        "AGENT_FLOW_STATE_ROOT": "/tmp/af-state",
+        "AF_RUN": "run-1",
+        "AF_RUN_ID": "run-1",
+        "AF_SCOPE_LEAF": "leaf-1",
+        "CODEX_HOME": "/home/dev/.codex",
+        "CLAUDE_CONFIG_DIR": "/home/dev/.claude",
+        "GEMINI_CLI_HOME": "/home/dev",
+        "CURSOR_CONFIG_DIR": "/home/dev/.cursor",
+        "GH_CONFIG_DIR": "/home/dev/.config/gh",
+        "NODE_ENV": "production",
+        "SSL_CERT_FILE": "/etc/ssl/cert.pem",
+        "OPENCODE_CONFIG": "/home/dev/opencode.json",
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+        "GOOGLE_CLOUD_PROJECT": "proj-1",
+        "LD_PRELOAD": "/tmp/evil.so",
+        "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+        "NODE_OPTIONS": "--require /tmp/evil.js",
+        "PROXY_AUTH": "Basic xyz",
+        "proxy_auth": "basic-lower",
+        "CODEDEN_HOME": "/tmp/codeden",
+        "codeden_debug": "1",
+        "AF_TEST_BYPASS": "1",
+        "af_test_flag": "1",
+        "ELECTRON_RUN_AS_NODE": "1",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/bus",
+        "AF_HUMAN_SURFACE": "1",
+        "AF_HOST_SESSION": "1",
+        "AF_CGROUP_ROOT": "/sys/fs/cgroup",
+        "OPENAI_API_KEY": "sk-secret",
+        "GITHUB_TOKEN": "ghp-secret",
+        "DB_PASSWORD": "pw",
+        "DB_PASS": "pw2",
+        "AWS_SECRET": "sec",
+        "AWS_CREDENTIAL": "cred",
+        "AWS_CREDENTIALS": "creds",
+        "AGENT_FLOW_SECRET_KEY": "blocked-by-suffix",
+        "XDG_SESSION_TOKEN": "blocked-by-suffix",
+        "LC_MY_AUTH": "blocked-by-suffix",
+        "LC_": "empty-suffix",
+        "LC_BAD-NAME": "invalid-ident",
+        "UNLISTED_CUSTOM": "dropped"
+      },
+      "allowKeys": [],
+      "stripKeys": [],
+      "expected": {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/home/dev",
+        "USER": "dev",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "LC_CTYPE": "en_US.UTF-8",
+        "XDG_CONFIG_HOME": "/home/dev/.config",
+        "XDG_DATA_HOME": "/home/dev/.local/share",
+        "AGENT_FLOW_CARD_ID": "card-7",
+        "AGENT_FLOW_STATE_ROOT": "/tmp/af-state",
+        "AF_RUN": "run-1",
+        "AF_RUN_ID": "run-1",
+        "AF_SCOPE_LEAF": "leaf-1",
+        "CODEX_HOME": "/home/dev/.codex",
+        "CLAUDE_CONFIG_DIR": "/home/dev/.claude",
+        "GEMINI_CLI_HOME": "/home/dev",
+        "CURSOR_CONFIG_DIR": "/home/dev/.cursor",
+        "GH_CONFIG_DIR": "/home/dev/.config/gh",
+        "NODE_ENV": "production",
+        "SSL_CERT_FILE": "/etc/ssl/cert.pem",
+        "OPENCODE_CONFIG": "/home/dev/opencode.json",
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+        "GOOGLE_CLOUD_PROJECT": "proj-1"
+      }
+    },
+    {
+      "name": "case_insensitive_allow_and_strip_precedence",
+      "base": {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/home/dev",
+        "LANG": "en_US.UTF-8",
+        "AGENT_FLOW_CARD_ID": "card-7",
+        "XAI_API_KEY": "xai-secret",
+        "GEMINI_API_KEY": "gemini-secret",
+        "UNLISTED_CUSTOM": "value",
+        "CODEDEN_HOME": "/tmp/codeden",
+        "ELECTRON_RUN_AS_NODE": "1",
+        "AF_TEST_MODE": "1"
+      },
+      "allowKeys": [
+        "xai_api_key",
+        "unlisted_custom",
+        "CODEDEN_HOME",
+        "ELECTRON_RUN_AS_NODE",
+        "AF_TEST_MODE"
+      ],
+      "stripKeys": ["lang", "GEMINI_API_KEY"],
+      "expected": {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/home/dev",
+        "AGENT_FLOW_CARD_ID": "card-7",
+        "XAI_API_KEY": "xai-secret",
+        "UNLISTED_CUSTOM": "value"
+      }
+    },
+    {
+      "name": "strip_overrides_allow_and_allowed_exact",
+      "base": {
+        "PATH": "/usr/bin",
+        "XAI_API_KEY": "xai-secret",
+        "XDG_CONFIG_HOME": "/home/dev/.config"
+      },
+      "allowKeys": ["XAI_API_KEY", "PATH"],
+      "stripKeys": ["xai_api_key", "path", "xdg_config_home"],
+      "expected": {}
+    },
+    {
+      "name": "preserves_original_key_casing_when_allowed",
+      "base": {
+        "path": "/bin",
+        "lc_all": "C",
+        "xdg_cache_home": "/tmp/cache",
+        "codeden_token": "x"
+      },
+      "allowKeys": [],
+      "stripKeys": [],
+      "expected": {
+        "path": "/bin",
+        "lc_all": "C",
+        "xdg_cache_home": "/tmp/cache"
+      }
+    }
+  ],
+  "lockCases": [
+    {
+      "name": "valid_direct_af_and_provider",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$AF_BIN" },
+        "providers": {
+          "claude": { "path": "$PROVIDER_BIN", "sha256": "$PROVIDER_SHA256" }
+        }
+      },
+      "expectOk": true,
+      "rustErrorCode": null
+    },
+    {
+      "name": "valid_symlink_af_and_provider",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$AF_SYMLINK" },
+        "providers": {
+          "claude": { "path": "$PROVIDER_SYMLINK", "sha256": "$PROVIDER_SHA256" }
+        }
+      },
+      "expectOk": true,
+      "rustErrorCode": null
+    },
+    {
+      "name": "rejects_schema_2",
+      "provider": "claude",
+      "lock": {
+        "schema": 2,
+        "af": { "path": "$AF_BIN" },
+        "providers": {
+          "claude": { "path": "$PROVIDER_BIN", "sha256": "$PROVIDER_SHA256" }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "invalid_schema"
+    },
+    {
+      "name": "rejects_63_hex_sha256",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$AF_BIN" },
+        "providers": {
+          "claude": {
+            "path": "$PROVIDER_BIN",
+            "sha256": "000000000000000000000000000000000000000000000000000000000000000"
+          }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "invalid_lock"
+    },
+    {
+      "name": "rejects_relative_af_path",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "relative/af" },
+        "providers": {
+          "claude": { "path": "$PROVIDER_BIN", "sha256": "$PROVIDER_SHA256" }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "invalid_lock"
+    },
+    {
+      "name": "rejects_relative_provider_path",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$AF_BIN" },
+        "providers": {
+          "claude": { "path": "relative/claude", "sha256": "$PROVIDER_SHA256" }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "invalid_lock"
+    },
+    {
+      "name": "rejects_non_executable_af",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$NON_EXEC_BIN" },
+        "providers": {
+          "claude": { "path": "$PROVIDER_BIN", "sha256": "$PROVIDER_SHA256" }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "not_executable"
+    },
+    {
+      "name": "rejects_non_executable_provider",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$AF_BIN" },
+        "providers": {
+          "claude": { "path": "$NON_EXEC_BIN", "sha256": "$NON_EXEC_SHA256" }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "not_executable"
+    },
+    {
+      "name": "rejects_secret_symlink_provider",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$AF_BIN" },
+        "providers": {
+          "claude": { "path": "$SECRET_SYMLINK", "sha256": "$SECRET_SHA256" }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "forbidden_path"
+    },
+    {
+      "name": "rejects_secret_symlink_af",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$SECRET_SYMLINK" },
+        "providers": {
+          "claude": { "path": "$PROVIDER_BIN", "sha256": "$PROVIDER_SHA256" }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "forbidden_path"
+    },
+    {
+      "name": "rejects_directory_as_provider",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$AF_BIN" },
+        "providers": {
+          "claude": { "path": "$DIR_PATH", "sha256": "$PROVIDER_SHA256" }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "not_a_file"
+    },
+    {
+      "name": "rejects_sha256_mismatch",
+      "provider": "claude",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$AF_BIN" },
+        "providers": {
+          "claude": {
+            "path": "$PROVIDER_BIN",
+            "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "sha256_mismatch"
+    },
+    {
+      "name": "rejects_missing_provider_entry",
+      "provider": "codex",
+      "lock": {
+        "schema": 1,
+        "af": { "path": "$AF_BIN" },
+        "providers": {
+          "claude": { "path": "$PROVIDER_BIN", "sha256": "$PROVIDER_SHA256" }
+        }
+      },
+      "expectOk": false,
+      "rustErrorCode": "provider_not_locked"
+    }
+  ],
+  "secretPathCases": [
+    { "path": "/home/user/.env", "forbidden": true },
+    { "path": "/home/user/.env.local", "forbidden": true },
+    { "path": "/home/user/prod.env", "forbidden": true },
+    { "path": "/home/user/.env.example", "forbidden": false },
+    { "path": "/home/user/.git-credentials", "forbidden": true },
+    { "path": "/proc/self/environ", "forbidden": true },
+    { "path": "/proc/1234/task/5678/environ", "forbidden": true },
+    { "path": "/home/user/.ssh/id_rsa", "forbidden": true },
+    { "path": "/home/user/.ssh/id_ecdsa.pem", "forbidden": true },
+    { "path": "/home/user/.ssh/id_dsa.key", "forbidden": true },
+    { "path": "/home/user/.claude/.credentials.json", "forbidden": true },
+    { "path": "/home/user/.codex/auth.json", "forbidden": true },
+    { "path": "/home/user/.gemini/oauth_creds.json", "forbidden": true },
+    { "path": "/home/user/.grok/session.json", "forbidden": true },
+    { "path": "/home/user/.config/gh/hosts.yml", "forbidden": true },
+    { "path": "/home/user/.cursor/cli-token", "forbidden": true },
+    { "path": "/usr/local/bin/claude", "forbidden": false }
+  ],
+  "scopeCases": [
+    { "provider": "claude", "scoped": true, "allowed": true, "tier": "scoped" },
+    { "provider": "claude", "scoped": false, "allowed": true, "tier": "scoped" },
+    { "provider": "codex", "scoped": true, "allowed": true, "tier": "scoped" },
+    { "provider": "gemini", "scoped": false, "allowed": true, "tier": "unscoped" },
+    { "provider": "gemini", "scoped": true, "allowed": false, "tier": "unscoped" },
+    { "provider": "cursor", "scoped": true, "allowed": false, "tier": "unscoped" },
+    { "provider": "grok", "scoped": true, "allowed": false, "tier": "unscoped" },
+    { "provider": "opencode", "scoped": true, "allowed": false, "tier": "unscoped" },
+    { "provider": "generic-acp", "scoped": true, "allowed": false, "tier": "unscoped" },
+    { "provider": "agy", "scoped": false, "allowed": false, "tier": "external" },
+    { "provider": "agy", "scoped": true, "allowed": false, "tier": "external" }
+  ],
+  "harnessCases": [
+    {
+      "input": "claude-code",
+      "harness": "claude-code",
+      "providerId": "claude",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "codex",
+      "harness": "codex",
+      "providerId": "codex",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "gemini",
+      "harness": "gemini",
+      "providerId": "gemini",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "grok",
+      "harness": "grok",
+      "providerId": "grok",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "cursor",
+      "harness": "cursor",
+      "providerId": "cursor",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "opencode",
+      "harness": "opencode",
+      "providerId": "opencode",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "agy",
+      "harness": "agy",
+      "providerId": "agy",
+      "kind": "external",
+      "spawnable": false
+    },
+    {
+      "input": "acp",
+      "harness": "acp",
+      "providerId": "generic-acp",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "ollama",
+      "harness": "ollama",
+      "providerId": null,
+      "kind": "local_endpoint",
+      "spawnable": false
+    },
+    {
+      "input": "lmstudio",
+      "harness": "lmstudio",
+      "providerId": null,
+      "kind": "local_endpoint",
+      "spawnable": false
+    }
+  ]
+}

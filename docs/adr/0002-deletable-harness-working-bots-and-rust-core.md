@@ -1,0 +1,70 @@
+---
+status: accepted
+date: 2026-11-25
+scope: agentflow-desk, crates/af-provider-exec, extensions
+---
+
+# ADR-0002: 삭제 가능한 하네스, 동작하는 봇, 순수 Rust 코어 및 계약 정합 결정
+
+Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 통합 설계(`design/SPEC/notes/p5-full-design-fable52.md`)와 GPT-6.2-Astra xhigh 갭 리뷰(`design/SPEC/notes/p5-gap-review-astra62.md`)에서 도출된 소유자 승인 아키텍처·계약 결정을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 코딩 계약(`design/SPEC/CONTRACTS.md`), 비코딩 봇 불변식(`design/SPEC/P4-BOT-PLATFORM.md`)과 함께 적용한다.
+
+## 1. 소유자 승인 계약 정합 결정표 (`C-1`–`C-4`, `E4`)
+
+| 항목 | 결정 내용 | 계약 처리 구분 | 근거 및 적용 경계 |
+|---|---|---|---|
+| **C-1: 물리 DB 및 서버 상호배제 잠금** | Desk 서버 물리 DB의 정본 파일명을 `<home>/agentflow.db`로 확정한다(레거시 계약 명칭 `desk.db`와 레거시 파일명 `codeden.db`의 읽기·백업 복원 폴백은 유지). 서버 생존 기간 동안 `<home>/desk.server.lock`의 커널/PID 배타 잠금으로 온라인 백업·복원과의 상호배제를 보장한다. | **명시적 계약 개정 반영** (`CONTRACTS.md` §9, §20.2, §26.4) | `app/apps/server/src/paths.ts`·백업 모듈이 이미 `agentflow.db` + `codeden.db` 폴백을 구현 중이며, `O_EXCL` 잔존 잠금 위험을 커널/PID 상호배제 규범으로 닫는다. |
+| **C-2: `afScope` 코딩 워커 프로바이더** | `af` 코딩 워커(`af start --provider`, `tools.lock.json`)는 **`claude \| codex` 2종**으로 확정한다. `gemini`/`cursor`/`grok`/`opencode`/`generic-acp`는 비-af 봇/세션(`unscoped`) 전용이며 `agy`는 `external_only_policy`를 유지한다. | **현 계약 유지** (`CONTRACTS.md` §3.4, §14) | ACP/MCP 지원 여부만으로 `unscoped` 프로바이더를 `af` 코딩 워커로 승격하지 않는다. |
+| **C-3: 비-Linux 등급 C·D 역할 범위** | cgroups v2가 없는 비-Linux 등급 C·D 호스트(macOS 등)에서 Orchestrator/PM 역할 세션은 호스트 출처·origin 격리(`CONTRACTS.md` §18.4) 하에서 실행하도록 명시 허용한다. Linux cgroups v2 역할 범위와 `claude \| codex` 코딩 워커 스코프는 그대로 유지한다. | **명시적 계약 개정 반영** (`CONTRACTS.md` §18.1) | macOS Darwin은 cgroups v2가 없으므로 역할 세션 우회를 비공식 구현으로 방치하지 않고 호스트 출처 격리 조건부 예외로 계약에 고정한다. |
+| **C-4: `provider_backoff` `waiting.since` 임시 폴백** | `af`가 권위 있는 backoff deadline을 노출하기 전까지 호스트 진행 루프가 `waiting.since`를 `provider_backoff` 재시도 임시 폴백으로 사용하는 것을 허용한다. 사람 대기(`human`), 예산 정지, 보류/중단은 타이머로 재개하지 않는다. | **명시적 계약 개정 반영** (`CONTRACTS.md` §19) | `app/apps/server/src/af/progress-loop.ts`의 기존 재시도 가드와 `CONTRACTS.md` §19 진단 필드 분류 사이의 충돌을 임시 예외로 명시한다. |
+| **E4: Electron 규율 항목** | `P4-BOT-PLATFORM.md`에 `E4`의 독립 정의가 존재하지 않는다. 원문 출처가 `P4`에 확정될 때까지 `E4`는 **미검증(unverified)** 상태로 남기고 `E1`, `E2`, `E3`, `E5`(`bench-desk-memory.mjs --scenario bots-all --json`)만 준수 판정한다. | **미검증 유지** (계약 변경 없음) | 존재하지 않는 기준에 대해 허위 통과 서명을 금지한다(Review Alpha 원칙). |
+
+## 2. 핵심 아키텍처 결정
+
+### 2.1 Dual MCP 트랜스포트 및 어댑터 (`2025-11-25` + `2026-07-28`)
+- 설치된 `@modelcontextprotocol/sdk` (`1.32.2`)는 `2025-11-25`까지 지원하므로, `2026-07-28` 확장을 단일 SDK 업그레이드에 의존하지 않는다.
+- Inbound `/mcp` 엔드포인트, 독립 Outbound MCP 클라이언트, Runner 프록시(`Mcp-Method`·`Mcp-Name`·`Mcp-Protocol-Version` 헤더 패스스루)에 버전별 어댑터를 두어 `tasks`·`skills`·`files`를 단일 내부 코어 포트로 정규화한다.
+- Capability Gate는 연결별 `server/discover`와 요청 협상 결과만 읽으며 `provider.mcp === true`나 프로바이더 ID로 분기하지 않는다.
+
+### 2.2 소유권 경계: `af` 코어 vs Rust 실행 코어 vs TypeScript 서버 vs 내장 확장
+- **코딩 상태 단일 소유자 (`af`):** `.agent-flow/` 원장, 워크트리, 게이트, `run.done`은 오직 Rust `af` CLI(`app/apps/server/src/af/invoke.ts` 단일 진입점)가 소유한다. 비코딩 봇 산출물은 `deliverable.sealed`, MCP task `completed`는 입력 증거일 뿐이며 세 신호를 절대 혼합하지 않는다.
+- **순수 Rust 실행 코어 (`crates/af-provider-exec` 단일 크레이트):** `#![forbid(unsafe_code)]`, 외부 크레이트 0개, 릴리스 바이너리 `< 1 MiB`를 유지한다. 상태·시계·SQLite를 갖지 않는 결정적 프리미티브(`sha256`, `verify-lock`, `check-scope`, `sanitize-env`, `resolve-harness`, `frame-rpc`, `verify-skill-manifest`, `redact-mcp-target`, `shim-report`, `validate-envelope`)와 순수 **`Subscription` 수명 FSM(`open → push → abort/settle → closed`)**을 소유한다.
+- **TypeScript 서버 (Class A 코어 I/O·영속 상태):** SQLite 단일 Drizzle 마이그레이션(`bot_mcp_tasks` 복합 PK `(server_id, task_id)`, `shim_firings`, `bot_skill_staging`, `bot_mcp_file_hosts`, `bot_exec_hosts`), `AbortSignal` 배선, 로컬 승인 CAS + `send_intent` / 외부 송신 / ACK / 재조정 FSM, `CredentialBroker`/`SafeEgressGuard` 단일 판정 코어를 소유한다.
+- **신뢰된 내장 확장 호스트 (Class B):** `extensions/ext-mcp-{tasks,skills,files}/`는 서버 프로세스 내부에서 동적 로드하는 신뢰된 내장 ESM 모듈로 한정한다. **외부 에이전트 CLI를 확장 런타임으로 실행하거나 설치에 의존하지 않는다(외부 CLI 프로세스 0개).** `From a link` 및 가져온 스킬은 절대 실행 코드로 로드하지 않고 데이터로만 처리한다. native와 shim 경로는 동일한 Class A 승인·감사·오류 계약을 따른다.
+
+### 2.3 Ship & Unship 적합성 (삭제를 전제한 설계)
+- CLI(`app/apps/cli/scripts/copy-assets.mjs`)와 Desktop(`app/apps/desktop/scripts/copy-assets.mjs`) 패키징 모두에 `af-provider-exec`와 `extensions/ext-mcp-*`를 포함한다.
+- Unship 적합성 시험은 반드시 **패키징 상태에서 native + 3개 shim이 각각 실제 호출되는 기준선**을 먼저 증명한 뒤, 임시 사본에서 각 폴더 개별 삭제 3회 + 전체 삭제 1회(총 4회)마다 frozen install·build·start·call·restart를 검증한다.
+- `ShimRegistry`는 노출(`evaluations`), 네이티브 우회(`bypassed`), shim 발동(`firings`)을 **완전한 일별 버킷** 단위로 집계하며, 연속 N일 동안 유효 노출 하에 `firings == 0`일 때만 사람 승인 삭제 후보로 제안한다.
+
+### 2.4 Anti-Slop Back Pressure 및 2-레인 품질 규율
+- `dmmulroy/anti-slop`(MIT)과 Dex Horthy 12 Rules를 클린룸 적용해 `app/scripts/lint-anti-slop.mjs`를 `pnpm --dir app lint`에 편입한다.
+- 모든 이탈 결함은 수정에 그치지 않고 타입/린터/차등 픽스처/회귀 시험으로 복리화한다.
+- **Lane 1 (Class A 코어)**은 형식 모델·차등 동치성·적대적 리뷰·부정 시험을 강제하고, **Lane 2 (Class B 삭제 가능 확장)**는 비정적 결합·`AFDESK_B_OFF=1`·빠른 Unship으로 비용을 통제한다.
+
+### 2.5 Hyrum's Law UI 계약 및 Review Alpha
+- 1차 UI 표면에는 결과/산출물, 평문 한국어 권한 요청, `Needs you` 카드, 그리고 `M4` 보장 등급 배지만 노출하고 확장·shim·task·`CONTRACTS.md` §19 진단 필드는 접힌 `고급·진단` 서랍으로 격리한다.
+- 모든 QA 보고서·봇 산출물·PR 검증 기록은 `verifiedScope`(실제 실행 명령·SHA·관측 수치)와 `unverifiedScope`(미실행·미관측 범위)를 명시적으로 분리한다.
+
+### 2.6 순수 Rust 크기·성능 기준(vs Bun/TSRS) 및 Electron 메인·백그라운드 스레드 분리·메모리 규율
+- **목표 ① 실행 파일 절반으로 (Size Budget):** `crates/af-provider-exec`는 `#![forbid(unsafe_code)]`, 외부 크레이트 0개(`std` 전용), `[profile.release]`(`opt-level="z"`, `lto="fat"`, `codegen-units=1`, `strip="symbols"`, `panic="abort"`)를 유지한다. 절대 상한 **`< 1 MiB` (`< 1,048,576` B)**, 목표 **`<= 512 KiB`**(현재 베이스라인 `471,056` B / `460.0 KiB` — 일반 바이너리 대비 50% 이상 경량이며 Bun/Node 단일 실행 런타임보다 압도적으로 작음)를 릴리스 게이트로 강제한다.
+- **목표 ② `bun` · `tsrs`보다 빠르게 (Latency Gate):** 모든 결정적 핫패스(`sha256`, `sanitize-env`, `frame-rpc`, `verify-lock`, `verify-skill-manifest`, `redact-mcp-target`, `Subscription` FSM)는 `./target/release/af-provider-exec bench --iterations 1000`을 릴리스 게이트로 실행해 Bun 및 Node/TSRS wall-time 대비 엄격히 빠른 지연 시간과 핫패스 불필요 할당·회귀 0건을 유지한다.
+- **Renderer(UI 스레드) 격리:** 렌더러에서 Electron·Node 내장 모듈·server/runner import를 전면 금지하고(`lint-electron-boundaries.mjs`: `renderer-no-electron-import`, `renderer-no-node-builtin`, `renderer-no-server-or-runner-import`), 렌더러 폴링 타이머·리스너 누수를 0건으로 유지한다(`lint-renderer-memory.mjs`).
+- **Electron Main 스레드 비블로킹 규율:** Main 프로세스는 UI·창·트레이·IPC 라우팅만 전담하며, 기동 허용 목록 6개 파일 밖의 동기 파일·프로세스 I/O와 크로스 계층 import를 금지한다(`main-no-blocking-sync-io`, `main-no-renderer-import`, `preload-no-node-io`, `preload-no-app-cross-import`).
+- **백그라운드 프로세스/스레드 분리:** SQLite I/O, MCP task 폴링(`run-driver.ts` 단일 타이머), 프로바이더 서브프로세스, 확장 호스트, 암호화 백업·복원, Rust 핫패스 검증은 반드시 백그라운드 프로세스(`apps/server`, `apps/runner`, 네이티브 `af-provider-exec`, 필요 시 `utilityProcess`/worker thread)에서만 실행하며 Main·Renderer 스레드에서 수행하지 않는다.
+- **지속 메모리 상한 (`E1`, `E2`, `E3`, `E5`):** 창 파괴 전 flush 완료 및 `destroy()` 성공 후에만 핸들 해제(`E3`), `tray-only` 상태에서 활성 렌더러 0개 유지, `node --expose-gc app/scripts/bench-desk-memory.mjs --scenario bots-all --json`으로 `bots-10-idle` RSS 증가 `<= +15 MB`·기울기 `<= 1 MB/h`, `bots-3-active-fake` 증가 `<= +20 MB`를 상시 검증한다.
+- **디렉터리 구조 = 결정론적 컨텍스트 (Directory structure as context):** 스레드·프로세스·삭제 경계를 물리 디렉터리로 고정한다 — `app/apps/web`(Renderer UI 스레드), `app/apps/desktop/src/main`(Electron Main), `app/apps/desktop/src/preload`(Preload 브리지), `app/apps/server`·`app/apps/runner`(백그라운드 프로세스), `crates/af-provider-exec`(순수 Rust 핫패스), `extensions/ext-mcp-*`(삭제 가능 능력 모듈). 에이전트와 린터가 디렉터리만 보고 실행 경계를 판정하고 월경을 기계적으로 차단한다(`lint-electron-boundaries.mjs`, `lint-single-core.mjs`).
+- **핫패스 명시 (`*.hot.ts` / Rust 승격):** 매 틱·고빈도 실행 루프(WS 스냅숏 델타 투영, `drainOnce` 틱 평가, Work Board 버킷 투영 등)는 반드시 명시적 `*.hot.ts` 모듈로 격리하거나 순수 Rust(`crates/af-provider-exec`)로 승격하며, 틱당 불필요한 힙 할당·타이머 생성을 0으로 제한한다(Track 2에서 `lint-renderer-memory.mjs`·`lint-anti-slop.mjs`로 강제).
+
+## 3. 버린 대안
+
+- **외부 에이전트 CLI를 확장 RPC 워커로 spawn하는 안:** 설치 의존성, 2차 프로세스 수명 관리, 우회 실행 경로를 만들므로 폐기한다.
+- **두 번째 Rust 크레이트(`af-harness-rt`) 신설 또는 Rust 내 SQLite 상태 기계:** 1 MiB·0 의존성 예산과 단일 코어 경계를 훼손하므로 폐기한다.
+- **로컬 승인과 원격 `tasks/update` 네트워크 송신을 한 SQLite 트랜잭션에 묶는 안:** 네트워크 송신은 트랜잭션 원자성 밖에 있어 ACK 유실·중복 전송을 유발하므로 `send_intent` + 재조정 FSM으로 분리한다.
+- **전역 `task_id` 단일 PK 및 `bot_run_skill_ref_reads`에 미승인 스킬 저장:** 서버 간 task ID 충돌과 기존 `references/%` SQLite CHECK 위반을 유발하므로 `(server_id, task_id)` 복합 PK와 `bot_skill_staging`을 채택한다.
+- **발동 0회만으로 자동 삭제 PR 병합:** 트래픽 0과 모델 역량 내재화를 구분하지 못하므로 노출 게이트와 사람 승인을 유지한다.
+
+## 4. 결과 및 확인 기준 (Consequences)
+
+- `design/SPEC/CONTRACTS.md`의 `C-1`, `C-3`, `C-4` 최소 개정이 본 ADR과 동기화되며, `design/model/abort_model.py` 및 `design/model/gates_model.py`는 반례 0건·모델 diff 0을 유지한다.
+- `extensions/ext-mcp-*` 중 어느 폴더를 삭제해도 코어 빌드·테스트가 통과하고, 미지원 경로는 fail-closed `capability_unavailable` 및 비종결 작업 `NEEDS_YOU`로 격리된다.
+- Stage 3 구현 완료 판정은 `design/SPEC/P5-DELETABLE-HARNESS-RUST.md` Part 5의 전체 게이트와 외부 오라클 `O1`–`O10` 및 Reviewer 승인 후 `BUILD → TYPECHECK → LINT` 순서를 따른다.

@@ -93,33 +93,22 @@ export interface AcpExtensions {
 
 /** How one ACP agent is driven: its command, auth method, modes and vendor extensions. */
 export interface AcpAgentSpec {
-  /** "Cursor": shown in errors and notices. */
   label: string;
-  /** Arguments that start its ACP server, e.g. `["acp"]`. */
   args: readonly string[];
-  /**
-   * The login method `authenticate` runs after `initialize` (reusing the user's own login).
-   * Without one, CodeDen never authenticates: the agent uses the login it already has.
-   */
   authMethod?: string;
-  /**
-   * Checked before `authenticate` (while `initialize` runs): an error message when the
-   * agent's login can't be used, so the session fails as "sign in again" instead of the agent
-   * opening its own browser login, which CodeDen never starts on its own.
-   */
   authGuard?: (exe: ResolvedCommand) => Promise<string | undefined>;
-  /** Its mode ids: full tools, planning, and read-only (when it has them). */
   modes: { agent: string; plan?: string; readOnly?: string };
   extensions?: AcpExtensions;
-  /**
-   * The warning for the agent's own allow-list in the worktree, if it has one with rules: what
-   * they list runs without the agent asking, so CodeDen never sees it (§11.2). Read when the
-   * session starts and shown in its first turn.
-   */
   allowListNotice?: (cwd: string) => string | undefined;
+  protocolVersions?: readonly number[];
+  resumeMethod?: "load" | "resume";
+  strictResume?: boolean;
+  envAllowKeys?: readonly string[];
+  envStripKeys?: readonly string[];
 }
 
 export interface AcpSessionConfig {
+  providerId?: string;
   executable: ResolvedCommand;
   spec: AcpAgentSpec;
   /** The agent reported its session setup (models, modes): for the adapter's model list. */
