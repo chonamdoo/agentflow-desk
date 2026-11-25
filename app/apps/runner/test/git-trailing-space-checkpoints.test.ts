@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,8 +35,26 @@ function makeTrailingSpaceRepo(): string {
   return repoDir;
 }
 
-function listTempIndexEntries(): string[] {
-  return readdirSync(tmpdir()).filter((entry) => entry.startsWith("codeden-index-"));
+function listTempIndexEntries(rootDir: string, prefix = "codeden-index-"): string[] {
+  return readdirSync(rootDir).filter((entry) => entry.startsWith(prefix));
+}
+
+async function withIsolatedTmpDir<T>(fn: (isolatedTmp: string) => Promise<T>): Promise<T> {
+  const isolatedTmp = realpathSync(mkdtempSync(join(tmpdir(), "codeden-index-iso-")));
+  cleanupDirs.push(isolatedTmp);
+  const envKeys = process.platform === "win32" ? (["TEMP", "TMP"] as const) : (["TMPDIR"] as const);
+  const previous = envKeys.map((key) => [key, process.env[key]] as const);
+  for (const key of envKeys) {
+    process.env[key] = isolatedTmp;
+  }
+  try {
+    return await fn(isolatedTmp);
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 }
 
 describe("git trailing-space paths and checkpoint temp dir cleanup", () => {
@@ -64,16 +83,18 @@ describe("git trailing-space paths and checkpoint temp dir cleanup", () => {
 
   it("cleans up private codeden-index temp dirs on both success and failure", async () => {
     const repoDir = makeTrailingSpaceRepo();
-    const before = new Set(listTempIndexEntries());
+    const runTag = `cln-${randomUUID().slice(0, 8)}`;
 
-    const tree = await snapshotTree(repoDir, "cleanup-ok");
-    expect(tree).toMatch(/^[0-9a-f]{40}$/);
+    await withIsolatedTmpDir(async (isolatedTmp) => {
+      const tree = await snapshotTree(repoDir, `${runTag}-ok`);
+      expect(tree).toMatch(/^[0-9a-f]{40}$/);
 
-    const nonRepo = mkdtempSync(join(tmpdir(), "codeden-not-git-"));
-    cleanupDirs.push(nonRepo);
-    await expect(snapshotTree(nonRepo, "cleanup-fail")).rejects.toThrow();
+      const nonRepo = mkdtempSync(join(isolatedTmp, "codeden-not-git-"));
+      cleanupDirs.push(nonRepo);
+      await expect(snapshotTree(nonRepo, `${runTag}-fail`)).rejects.toThrow();
 
-    const after = listTempIndexEntries().filter((entry) => !before.has(entry));
-    expect(after).toEqual([]);
+      const after = listTempIndexEntries(isolatedTmp, `codeden-index-${runTag}`);
+      expect(after).toEqual([]);
+    });
   });
 });
