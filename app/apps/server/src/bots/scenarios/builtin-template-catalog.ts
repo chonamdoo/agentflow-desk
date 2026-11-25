@@ -17,7 +17,7 @@ import {
 import { parseSkillMarkdown } from "./skill-frontmatter";
 import { scanSkillTreeOnDisk } from "./skill-tree-verify";
 
-export const BUILTIN_SKILL_GIT_COMMIT = "162f571a2c182c12b76cd82c65f566887df8bc5f" as const;
+export const BUILTIN_SKILL_GIT_COMMIT = "6b0e1c70d64676c879d9b002313f567250259d45" as const;
 
 const BUILTIN_SKILL_EXPECTED_TREES: Readonly<
   Record<
@@ -805,6 +805,39 @@ export const BUILTIN_TEMPLATE_CATEGORIES = BOT_TEMPLATE_CATEGORIES;
 
 export function getBuiltinTemplate(templateId: string): BuiltinTemplateEntry | null {
   return BUILTIN_TEMPLATE_CATALOG.find((entry) => entry.listing.templateId === templateId) ?? null;
+}
+
+export interface FirstChatOnboardingProposal {
+  readonly templateId: string;
+  readonly titleKo: string;
+  readonly whenKo: string;
+  readonly suggestedRoutine: {
+    readonly routineId: string;
+    readonly title: string;
+    readonly triggerKind: "cron" | "manual";
+    readonly cron: string | null;
+    readonly promptMd: string;
+  };
+}
+
+export function getFirstChatOnboardingProposal(
+  templateId: string | null | undefined,
+): FirstChatOnboardingProposal | null {
+  if (!templateId) return null;
+  const seed = RAW_TEMPLATE_SEEDS.find((item) => item.templateId === templateId);
+  if (seed?.trigger.kind !== "first_chat") return null;
+  return {
+    templateId: seed.templateId,
+    titleKo: seed.titleKo,
+    whenKo: seed.trigger.whenKo,
+    suggestedRoutine: {
+      routineId: `${seed.templateId}_follow_up`,
+      title: `${seed.titleKo} 확인 루틴`,
+      triggerKind: "cron",
+      cron: "0 9 * * 1-5",
+      promptMd: seed.instructionsMd,
+    },
+  };
 }
 
 export const BUILTIN_ROLE_PACKS: readonly ScenarioPackV1[] = Object.freeze(

@@ -1,13 +1,15 @@
-import type {
-  BOT_TEMPLATE_CATEGORIES,
-  BotCreateOptions,
-  BotExecHost,
-  BotTemplateListingV1,
-  BringItOverSource,
-  FromALinkPreviewResult,
-  RoutineSafeDryRunResult,
-  WorkBoardBucket,
-  WorkBoardSnapshot,
+import {
+  type BOT_TEMPLATE_CATEGORIES,
+  type BotCreateOptions,
+  type BotDraftSuggestionResponse,
+  BotDraftSuggestionResponseSchema,
+  type BotExecHost,
+  type BotTemplateListingV1,
+  type BringItOverSource,
+  type FromALinkPreviewResult,
+  type RoutineSafeDryRunResult,
+  type WorkBoardBucket,
+  type WorkBoardSnapshot,
 } from "@codeden/contracts";
 
 export type BotTemplateCategory = (typeof BOT_TEMPLATE_CATEGORIES)[number]["id"];
@@ -52,16 +54,7 @@ export interface BringItOverPreviewResponse {
   readonly messageKo?: string;
 }
 
-export interface DraftBotSuggestionResponse {
-  readonly draft: {
-    readonly displayName: string;
-    readonly role: string;
-    readonly suggestedTrigger: string;
-    readonly suggestedCapabilities: readonly string[];
-    readonly instructionsMd: string;
-    readonly autonomyLevel: 0;
-  };
-}
+export type DraftBotSuggestionResponse = BotDraftSuggestionResponse;
 
 async function readJsonPayload<T>(res: Response): Promise<T> {
   const payload = (await res.json().catch(() => null)) as
@@ -211,7 +204,32 @@ export async function draftBotFromSentence(text: string): Promise<DraftBotSugges
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ text }),
   });
-  return readJsonPayload<DraftBotSuggestionResponse>(res);
+  const payload = await readJsonPayload<unknown>(res);
+  return BotDraftSuggestionResponseSchema.parse(payload);
+}
+
+export async function acceptFirstChatOnboarding(
+  botId: string,
+  templateId?: string,
+): Promise<{
+  readonly accepted: true;
+  readonly botId: string;
+  readonly routineId: string;
+  readonly paused: true;
+  readonly state: "paused";
+  readonly cron: string | null;
+  readonly title: string;
+}> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/onboarding/first-chat/accept`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(templateId ? { templateId } : {}),
+    },
+  );
+  return readJsonPayload(res);
 }
 
 export async function previewLocalImport(

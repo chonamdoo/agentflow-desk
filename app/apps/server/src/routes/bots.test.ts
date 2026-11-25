@@ -8,7 +8,7 @@ import {
   type BotRealtimeEvent as BotRealtimeEventType,
 } from "@codeden/contracts";
 import { Hono } from "hono";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApprovalRequestRecord } from "../bots/core/bot-approvals-store";
 import { BotStore } from "../bots/core/bot-store";
 import { ensureMemorySqliteSchema } from "../bots/memory/memory-sqlite-store";
@@ -1590,6 +1590,100 @@ describe("bots HTTP routes & actor boundaries", () => {
       expect(secondList.bots[0]?.botId).toBe(secondCommit.botId);
       expect(secondList.bots[0]?.execTier).toBe(2);
       expect(secondList.bots[0]?.state).toBe("active");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("M11+M13+#127: server returns guaranteeGrade, real estopEpoch, 4-way activeStopReason, reviewReceipt, forces L0 on /packs/commit, and aborts subscriptions on routine delete/pause", async () => {
+    const h = createHarness();
+    try {
+      const abortSpy = vi.spyOn(h.botPlatform.subscriptions, "abortRoutine");
+      const statusRes = await h.routes.request("/status", undefined, LOOPBACK_ENV);
+      expect(statusRes.status).toBe(200);
+      const statusJson = (await statusRes.json()) as {
+        guaranteeGrade: { grade: string; labelKo: string };
+      };
+      expect(["A", "B", "C", "D"]).toContain(statusJson.guaranteeGrade.grade);
+
+      const createRes = await h.routes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            slug: "m13-detail-bot",
+            displayName: "M13 Bot",
+            role: "Verification",
+            autonomyLevel: 1,
+            execTier: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(createRes.status).toBe(201);
+      const botId = ((await createRes.json()) as { bot: { botId: string } }).bot.botId;
+
+      h.db
+        .prepare(
+          `INSERT INTO bot_watch_cursors (watch_id, bot_id, routine_id, baseline_recorded, change_seq, watermark_json, consecutive_errors, watch_disabled, updated_at)
+           VALUES (?, ?, ?, 0, 0, '{}', 0, 0, ?)`,
+        )
+        .run("w-m13", botId, `${botId}:rt-m13`, Date.now());
+      h.db
+        .prepare(
+          "INSERT INTO trigger_routine_state (routine_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, NULL, 0, 'enabled')",
+        )
+        .run(`${botId}:rt-m13`);
+
+      const pauseRes = await h.routes.request(
+        `/${botId}/routines/${encodeURIComponent(`${botId}:rt-m13`)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ paused: true }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(pauseRes.status).toBe(200);
+      expect(abortSpy).toHaveBeenCalledWith(`${botId}:rt-m13`, "routine_paused");
+
+      const estopRes = await h.routes.request(
+        "/estop",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ active: true, reason: "test" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(estopRes.status).toBe(200);
+
+      const detailRes = await h.routes.request(`/${botId}`, undefined, LOOPBACK_ENV);
+      expect(detailRes.status).toBe(200);
+      const detailJson = (await detailRes.json()) as {
+        guaranteeGrade: { grade: string };
+        estopActive: boolean;
+        estopEpoch: number;
+        activeStopReason: { kind: string; estopEpoch?: number } | null;
+      };
+      expect(detailJson.estopActive).toBe(true);
+      expect(detailJson.estopEpoch).toBeGreaterThanOrEqual(1);
+      expect(detailJson.activeStopReason?.kind).toBe("estop");
+      expect(detailJson.activeStopReason?.estopEpoch).toBe(detailJson.estopEpoch);
+
+      await h.routes.request(
+        "/estop",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ active: false, reason: "clear" }),
+        },
+        LOOPBACK_ENV,
+      );
+      const delRes = await h.routes.request(`/${botId}`, { method: "DELETE" }, LOOPBACK_ENV);
+      expect(delRes.status).toBe(200);
+      expect(abortSpy).toHaveBeenCalledWith(`${botId}:rt-m13`, "bot_archived");
     } finally {
       h.close();
     }

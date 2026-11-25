@@ -159,3 +159,25 @@ export const RoutineSafeDryRunResultSchema = z.strictObject({
   summary: z.string().max(4_000),
 });
 export type RoutineSafeDryRunResult = z.infer<typeof RoutineSafeDryRunResultSchema>;
+
+export const BotDraftSuggestedTriggerSchema = z.strictObject({
+  label: z.string().min(1).max(160),
+  cron: z.string().min(1).max(120).optional(),
+  scheduleMode: z.enum(["daily", "weekly", "interval", "off", "first_chat"]).optional(),
+});
+export type BotDraftSuggestedTrigger = z.infer<typeof BotDraftSuggestedTriggerSchema>;
+
+export const BotDraftSuggestionSchema = z.strictObject({
+  displayName: z.string().min(1).max(120),
+  role: z.string().min(1).max(400),
+  instructionsMd: z.string().min(1).max(16_384),
+  suggestedTriggers: z.array(BotDraftSuggestedTriggerSchema).min(1).max(8),
+  suggestedTools: z.array(z.string().min(1).max(128)).max(16),
+  suggestedPermission: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]),
+});
+export type BotDraftSuggestion = z.infer<typeof BotDraftSuggestionSchema>;
+
+export const BotDraftSuggestionResponseSchema = z.strictObject({
+  draft: BotDraftSuggestionSchema,
+});
+export type BotDraftSuggestionResponse = z.infer<typeof BotDraftSuggestionResponseSchema>;

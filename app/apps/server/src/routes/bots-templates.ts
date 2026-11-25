@@ -2,6 +2,8 @@ import { homedir } from "node:os";
 import type { DatabaseSync } from "node:sqlite";
 import {
   BotCreateOptionsSchema,
+  type BotDraftSuggestion,
+  BotDraftSuggestionResponseSchema,
   BringItOverSourceSchema,
   FromALinkPreviewRequestSchema,
   WorkBoardBucketSchema,
@@ -9,6 +11,7 @@ import {
 import { scopeTierForProvider } from "@codeden/providers";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
+import type { ProjectionDb } from "../af/projection-db";
 import {
   buildWorkBoardSnapshot,
   listDeclaredNonExternalProviders,
@@ -40,6 +43,7 @@ export interface BotsTemplatesRoutesDeps {
   readonly db?: DatabaseSync;
   readonly runner?: RunnerPort;
   readonly homeDir?: string;
+  readonly projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   readonly resolveActor: (c: Context) => BotsTemplatesActor | undefined;
   readonly buildImporter: (db: DatabaseSync) => ScenarioImporter;
   readonly linkFetchFn?: LinkFetchFn;
@@ -105,29 +109,31 @@ function isEstopActive(db: DatabaseSync): boolean {
   }
 }
 
+function readPolicyEpoch(db?: DatabaseSync): number {
+  if (!db || !hasTable(db, "desk_flags")) return 1;
+  const row = db
+    .prepare("SELECT value FROM desk_flags WHERE key IN ('policy_epoch', 'estop_epoch') LIMIT 1")
+    .get() as { readonly value?: string } | undefined;
+  const parsed = row?.value ? Number.parseInt(row.value, 10) : 1;
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
+}
+
 function readConnectedSlots(db?: DatabaseSync, botId?: string | null): Set<string> {
   const connected = new Set<string>();
-  if (!db || !hasTable(db, "bot_connections")) return connected;
-  const rows = botId
-    ? (db.prepare("SELECT connector_id FROM bot_connections WHERE bot_id = ?").all(botId) as Array<{
-        readonly connector_id: string;
-      }>)
-    : (db.prepare("SELECT DISTINCT connector_id FROM bot_connections").all() as Array<{
-        readonly connector_id: string;
-      }>);
+  const targetBotId = botId?.trim();
+  if (!db || !targetBotId || !hasTable(db, "bot_connections")) return connected;
+  const rows = db
+    .prepare("SELECT connector_id FROM bot_connections WHERE bot_id = ?")
+    .all(targetBotId) as Array<{
+    readonly connector_id: string;
+  }>;
   for (const r of rows) {
     connected.add(r.connector_id);
   }
   return connected;
 }
 
-function synthesizeDraftFromSentence(text: string): {
-  readonly role: string;
-  readonly instructionsMd: string;
-  readonly suggestedTriggers: ReadonlyArray<{ readonly label: string; readonly cron?: string }>;
-  readonly suggestedTools: readonly string[];
-  readonly suggestedAutonomyLevel: 0 | 1;
-} {
+function synthesizeDraftFromSentence(text: string): BotDraftSuggestion {
   const normalized = text.trim();
   const lower = normalized.toLowerCase();
   const suggestedTools: string[] = [];
@@ -160,16 +166,23 @@ function synthesizeDraftFromSentence(text: string): {
     lower.includes("시") ||
     lower.includes("morning") ||
     lower.includes("weekday");
-  const suggestedTriggers = hasScheduleHint
-    ? [{ label: "예약 초안 (초기 일시정지)", cron: "0 9 * * 1-5" }]
-    : [{ label: "직접 요청 또는 첫 채팅" }];
+  const suggestedTriggers: BotDraftSuggestion["suggestedTriggers"] = hasScheduleHint
+    ? [{ label: "예약 초안 (초기 일시정지)", cron: "0 9 * * 1-5", scheduleMode: "weekly" }]
+    : [{ label: "직접 요청 또는 첫 채팅", scheduleMode: "first_chat" }];
   const firstSentence = normalized.split(/[.!?\n]/)[0]?.trim() || normalized;
+  const displayName = firstSentence.slice(0, 32) || "새 도우미 봇";
+  const suggestedPermission: 0 | 1 | 2 | 3 = suggestedTools.some(
+    (t) => t.includes("write") || t.includes("draft"),
+  )
+    ? 1
+    : 0;
   return {
+    displayName,
     role: firstSentence.slice(0, 400),
     instructionsMd: `${normalized}\n\n기본 원칙: 항상 초안과 분석을 먼저 작성하고, 외부 쓰기·발송·삭제 전에는 반드시 소유자 확인을 요청합니다.`,
     suggestedTriggers,
     suggestedTools: [...new Set(suggestedTools)],
-    suggestedAutonomyLevel: 1,
+    suggestedPermission,
   };
 }
 
@@ -298,49 +311,20 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
       }
 
       const pack = entry.pack;
-      const recipe = {
-        schema: "agentflow.bot-recipe/2",
-        name: pack.title,
-        role: pack.summary,
-        category: pack.category,
-        execTier: pack.execTier,
-        soulTemplate: pack.instructionsMd,
-        capabilityRequests: pack.requestedCapabilities,
-        connectorRequirements: pack.connectorSlots.map((slot) => ({
-          connectorId: slot.slot,
-          access: slot.access === "write" ? "write" : "read",
-        })),
-        skills: pack.skills.map((s) => ({
-          skillId: s.skillId,
-          gitCommit: s.gitCommit,
-          treeSha256: s.treeSha256,
-        })),
-        routines: pack.routines.map((r) => ({
-          name: r.routineId,
-          triggerKind: r.triggerKind,
-          ...(r.cron ? { cron: r.cron } : {}),
-          instruction: r.promptMd,
-          paused: true,
-        })),
-        deliverableSpecs: pack.deliverables.map((d) => ({
-          deliverableId: d.deliverableId,
-          type: d.type,
-          required: d.required,
-          signoffRequired: d.signoffRequired,
-        })),
-      };
       const files = [
-        { relPath: `${pack.packId}.recipe.json`, contentUtf8: JSON.stringify(recipe) },
+        { relPath: `${pack.packId}.scenario-pack.json`, contentUtf8: JSON.stringify(pack) },
       ];
       const importer = deps.buildImporter(deps.db);
       const preview = importer.previewInstall({
         ownerId: actor.id,
         format: "native_recipe_v2",
         files,
+        policyEpoch: readPolicyEpoch(deps.db),
       });
+      const connectedSlots = readConnectedSlots(deps.db, parsed.data.botId ?? null);
       return c.json({
         templateId,
-        listing: entry.listing,
+        listing: resolveTemplateListingWithConnections(entry.listing, connectedSlots),
         preview,
         files,
       });
@@ -397,7 +381,11 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
           400,
         );
       }
-      return c.json({ draft: synthesizeDraftFromSentence(parsed.data.text) });
+      return c.json(
+        BotDraftSuggestionResponseSchema.parse({
+          draft: synthesizeDraftFromSentence(parsed.data.text),
+        }),
+      );
     })
     .post("/import/local/preview", async (c) => {
       const actor = requireDesktopOwner(c);
@@ -493,8 +481,12 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
       const cursor = c.req.query("cursor")?.trim() || undefined;
       const rawLimit = c.req.query("limit");
       const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+      const resolvedProjectionDb =
+        typeof deps.projectionDb === "function" ? deps.projectionDb() : deps.projectionDb;
       const snapshot = buildWorkBoardSnapshot({
         db: deps.db,
+        projectionDb: resolvedProjectionDb ?? null,
+        homeDir: deps.homeDir,
         nowMs: nowFn(),
         botId,
         bucket: parsedBucket?.success ? parsedBucket.data : undefined,

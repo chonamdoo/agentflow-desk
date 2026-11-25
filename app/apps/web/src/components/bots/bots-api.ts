@@ -1,3 +1,4 @@
+import type { StopReason, VerifiedScopeReceipt } from "@codeden/contracts";
 import type {
   ActionTicket,
   BotLibraryEntry,
@@ -15,6 +16,8 @@ import type { CreateBotFormValues } from "./bot-create-modal";
 import type {
   BotRoomSummary,
   BotRosterItem,
+  FirstChatProposalItem,
+  GuaranteeGradeBadgeInfo,
   LiveComputerFrame,
   WorkspaceLinkItem,
 } from "./bot-workspace";
@@ -22,6 +25,7 @@ import type {
 export interface BotsStatusPayload {
   readonly estop: boolean;
   readonly estopEpoch?: number;
+  readonly guaranteeGrade?: GuaranteeGradeBadgeInfo;
   readonly runDriverRunning: boolean;
   readonly classBEnabled: boolean;
   readonly arbiterOwner?: string | null;
@@ -53,6 +57,17 @@ export interface BotDetailPayload {
     readonly harness?: string;
     readonly model?: string;
   } | null;
+  readonly providerPreference?: {
+    readonly harness?: string | null;
+    readonly model?: string | null;
+  } | null;
+  readonly instructionsMd?: string | null;
+  readonly guaranteeGrade?: GuaranteeGradeBadgeInfo | null;
+  readonly estopActive?: boolean;
+  readonly estopEpoch?: number;
+  readonly activeStopReason?: StopReason | null;
+  readonly reviewReceipt?: VerifiedScopeReceipt | null;
+  readonly firstChatProposal?: FirstChatProposalItem | null;
   readonly currentRunId?: string | null;
   readonly computerState?: "idle" | "bot_control" | "wall_wait" | "human_control";
   readonly ephemeralSessions?: ReadonlyArray<{
@@ -84,6 +99,7 @@ export interface BotDetailPayload {
     readonly cron?: string | null;
     readonly scheduleMode?: "daily" | "weekly" | "interval" | "off" | "first_chat" | null;
     readonly timeOfDay?: string | null;
+    readonly daysOfWeek?: readonly string[] | null;
   }>;
   readonly deliverables?: ReadonlyArray<{
     readonly deliverableId: string;
@@ -218,8 +234,19 @@ export function mergeBotDetailIntoRosterItem(
     status: mapBotStateToStatus(bot.state),
     autonomyLevel: clampAutonomyLevel(bot.autonomyLevel),
     soulSha256: bot.soulSha256 ?? base.soulSha256,
-    modelLabel: detail.providerBinding?.model ?? base.modelLabel,
-    harnessLabel: detail.providerBinding?.harness ?? `tier-${bot.execTier}`,
+    modelLabel:
+      detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel,
+    harnessLabel:
+      detail.providerBinding?.harness ??
+      detail.providerPreference?.harness ??
+      `tier-${bot.execTier}`,
+    ...(detail.guaranteeGrade ? { guaranteeGrade: detail.guaranteeGrade } : {}),
+    ...(detail.activeStopReason !== undefined ? { activeStopReason: detail.activeStopReason } : {}),
+    ...(detail.reviewReceipt !== undefined ? { reviewReceipt: detail.reviewReceipt } : {}),
+    ...(detail.firstChatProposal !== undefined
+      ? { firstChatProposal: detail.firstChatProposal }
+      : {}),
+    ...(detail.instructionsMd !== undefined ? { instructionsMd: detail.instructionsMd } : {}),
     currentRunId: detail.currentRunId ?? null,
     computerState: detail.computerState ?? base.computerState,
     ephemeralSessions: (detail.ephemeralSessions ?? []).map((sess) => ({
@@ -257,6 +284,7 @@ export function mergeBotDetailIntoRosterItem(
       ...(r.promptMd ? { promptMd: r.promptMd } : {}),
       ...(r.scheduleMode ? { scheduleMode: r.scheduleMode } : {}),
       ...(r.timeOfDay ? { timeOfDay: r.timeOfDay } : {}),
+      ...(Array.isArray(r.daysOfWeek) ? { daysOfWeek: r.daysOfWeek } : {}),
       ...(r.cron !== undefined ? { cron: r.cron } : {}),
     })),
     deliverables: (detail.deliverables ?? []).map((d) => ({
@@ -915,8 +943,8 @@ export function subscribeBotComputerStream(params: {
       if (parsed && parsed.type === "status") {
         params.onStatus(parsed);
       }
-    } catch (err) {
-      void err;
+    } catch {
+      return;
     }
   };
 
@@ -943,8 +971,8 @@ export function subscribeBotComputerStream(params: {
           blob,
         );
       }
-    } catch (err) {
-      void err;
+    } catch {
+      return;
     }
   };
 

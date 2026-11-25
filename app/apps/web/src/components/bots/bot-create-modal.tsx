@@ -28,6 +28,7 @@ export interface CreateBotFormValues {
   readonly avatarSeed?: string;
   readonly execHostId?: string;
   readonly agentHarness?: string;
+  readonly model?: string;
   readonly originTemplateId?: string;
 }
 
@@ -104,6 +105,8 @@ export function BotCreateModal({
   const [avatarStyleSalt, setAvatarStyleSalt] = useState<string>(AVATAR_STYLE_SALTS[0]);
   const [nlSentence, setNlSentence] = useState("");
   const [nlHint, setNlHint] = useState<string | null>(null);
+  const [nlSuggestedPermission, setNlSuggestedPermission] = useState<0 | 1 | 2 | 3 | null>(null);
+  const [nlSuggestedTools, setNlSuggestedTools] = useState<readonly string[]>([]);
   const [nlBusy, setNlBusy] = useState(false);
   const [hosts, setHosts] = useState<readonly BotExecHost[]>(
     initialHosts ?? [
@@ -125,6 +128,7 @@ export function BotCreateModal({
   const [selectedAgentHarness, setSelectedAgentHarness] = useState(
     initialAgents?.[0]?.harness ?? "",
   );
+  const [preferredModel, setPreferredModel] = useState("");
   const [originTemplateId, setOriginTemplateId] = useState<string | undefined>(undefined);
 
   useEffect(() => {
@@ -172,16 +176,33 @@ export function BotCreateModal({
     setNlBusy(true);
     try {
       const res = await draftBotFromSentence(trimmed);
-      setDisplayName(res.draft.displayName);
-      setRole(res.draft.role);
-      setInstructionsMd(res.draft.instructionsMd);
-      setNlHint(
-        `제안된 시작 방식: ${res.draft.suggestedTrigger} · 권한은 선택한 수준(${CREATE_AUTONOMY_BADGES[autonomyLevel]})을 그대로 유지합니다.`,
-      );
+      const draft = res?.draft;
+      if (draft) {
+        if (draft.displayName) setDisplayName(draft.displayName);
+        if (draft.role) setRole(draft.role);
+        if (draft.instructionsMd) setInstructionsMd(draft.instructionsMd);
+        const triggers = Array.isArray(draft.suggestedTriggers) ? draft.suggestedTriggers : [];
+        const triggerLabel = triggers[0]?.label ?? "첫 대화 시 확인";
+        const tools = Array.isArray(draft.suggestedTools) ? draft.suggestedTools : [];
+        setNlSuggestedTools(tools);
+        const perm =
+          draft.suggestedPermission === 0 ||
+          draft.suggestedPermission === 1 ||
+          draft.suggestedPermission === 2 ||
+          draft.suggestedPermission === 3
+            ? draft.suggestedPermission
+            : null;
+        setNlSuggestedPermission(perm);
+        setNlHint(
+          `제안된 시작 방식: ${triggerLabel} · 권한은 선택한 수준(${CREATE_AUTONOMY_BADGES[autonomyLevel]})을 그대로 유지합니다.`,
+        );
+      }
     } catch {
       setDisplayName(trimmed.slice(0, 28));
       setRole(trimmed.slice(0, 200));
       setInstructionsMd(`# 작업 요청\n\n${trimmed}`);
+      setNlSuggestedPermission(null);
+      setNlSuggestedTools([]);
       setNlHint(
         `초안이 채워졌습니다. 권한은 선택한 수준(${CREATE_AUTONOMY_BADGES[autonomyLevel]})을 그대로 유지합니다.`,
       );
@@ -201,22 +222,25 @@ export function BotCreateModal({
       setInstructionsMd(preview.suggestedInstructionsMd);
     }
     setAutonomyLevel(0);
+    setNlSuggestedPermission(null);
     setOriginTemplateId(preview.sourceId ? `import:${preview.sourceId}` : undefined);
   };
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
+    const isImportedOrigin = Boolean(originTemplateId);
     onSubmit({
       displayName: displayName.trim(),
       slug: effectiveSlug,
       role: role.trim(),
       kind,
-      autonomyLevel,
+      autonomyLevel: isImportedOrigin ? 0 : autonomyLevel,
       execTier,
       avatarSeed: effectiveAvatarSeed,
       execHostId: selectedHostId,
       ...(selectedAgentHarness ? { agentHarness: selectedAgentHarness } : {}),
+      ...(preferredModel.trim() ? { model: preferredModel.trim() } : {}),
       ...(originTemplateId ? { originTemplateId } : {}),
       ...(instructionsMd.trim().length > 0 ? { instructionsMd: instructionsMd.trim() } : {}),
     });
@@ -304,9 +328,31 @@ export function BotCreateModal({
             ))}
           </div>
           {nlHint ? (
-            <p data-testid="bot-nl-hint" className="text-[11px] text-muted-foreground">
-              {nlHint}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p data-testid="bot-nl-hint" className="text-[11px] text-muted-foreground">
+                {nlHint}
+              </p>
+              {!originTemplateId &&
+              nlSuggestedPermission !== null &&
+              nlSuggestedPermission !== autonomyLevel ? (
+                <button
+                  type="button"
+                  data-testid="bot-nl-permission-chip"
+                  onClick={() => setAutonomyLevel(nlSuggestedPermission)}
+                  className="rounded-full border border-[var(--accent)] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 text-[10.5px] font-medium text-foreground hover:opacity-90"
+                >
+                  제안 권한 적용: {CREATE_AUTONOMY_BADGES[nlSuggestedPermission]}
+                </button>
+              ) : null}
+              {nlSuggestedTools.map((tool) => (
+                <span
+                  key={tool}
+                  className="rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
+                >
+                  {tool}
+                </span>
+              ))}
+            </div>
           ) : null}
         </div>
 
@@ -413,7 +459,8 @@ export function BotCreateModal({
                   <span className="font-semibold text-muted-foreground">실행 권한</span>
                   <select
                     aria-label="Initial autonomy level"
-                    value={autonomyLevel}
+                    value={originTemplateId ? 0 : autonomyLevel}
+                    disabled={Boolean(originTemplateId)}
                     onChange={(e) => setAutonomyLevel(Number(e.target.value) as 0 | 1 | 2 | 3)}
                     className={AF_INPUT_CLASS}
                   >
@@ -437,6 +484,18 @@ export function BotCreateModal({
                   </select>
                 </label>
               </div>
+
+              <label className="flex flex-col gap-1">
+                <span className="font-semibold text-muted-foreground">선호 모델 (선택)</span>
+                <input
+                  type="text"
+                  aria-label="Preferred model"
+                  value={preferredModel}
+                  onChange={(e) => setPreferredModel(e.target.value)}
+                  placeholder="예: claude-sonnet-4-5"
+                  className={AF_INPUT_CLASS}
+                />
+              </label>
 
               <label className="flex flex-col gap-1">
                 <span className="font-semibold text-muted-foreground">지침 문서 (선택)</span>

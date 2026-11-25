@@ -1,6 +1,15 @@
-import type { StopReason, VerifiedScopeReceipt, WorkBoardSnapshot } from "@codeden/contracts";
+import type {
+  StopReason,
+  VerifiedScopeReceipt,
+  WorkBoardSnapshot,
+  WorkBoardStreamMessage,
+} from "@codeden/contracts";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { applyWorkBoardSnapshot, createEmptyWorkBoardProjection } from "./bot-board-projection.hot";
+import {
+  applyWorkBoardSnapshot,
+  applyWorkBoardStreamMessage,
+  createEmptyWorkBoardProjection,
+} from "./bot-board-projection.hot";
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
 import {
@@ -48,6 +57,25 @@ export interface LiveComputerFrame {
   readonly arbiterOwner?: string | null;
 }
 
+export interface GuaranteeGradeBadgeInfo {
+  readonly grade: string;
+  readonly containment: string;
+  readonly labelKo: string;
+}
+
+export interface FirstChatProposalItem {
+  readonly templateId: string;
+  readonly routineId: string;
+  readonly title: string;
+  readonly promptMd: string;
+  readonly cron: string;
+  readonly scheduleMode: "daily" | "weekly" | "interval" | "off" | "first_chat";
+  readonly timeOfDay: string;
+  readonly daysOfWeek: readonly string[];
+  readonly summaryKo: string;
+  readonly accepted: boolean;
+}
+
 export interface BotRosterItem {
   botId: string;
   name: string;
@@ -58,6 +86,11 @@ export interface BotRosterItem {
   soulSha256: string;
   modelLabel: string;
   harnessLabel: string;
+  instructionsMd?: string | null;
+  guaranteeGrade?: GuaranteeGradeBadgeInfo | null;
+  activeStopReason?: StopReason | null;
+  reviewReceipt?: VerifiedScopeReceipt | null;
+  firstChatProposal?: FirstChatProposalItem | null;
   currentRunId?: string | null;
   ephemeralSessions: Array<{ sessionId: string; title: string }>;
   computerState: "idle" | "bot_control" | "wall_wait" | "human_control";
@@ -79,6 +112,7 @@ export interface BotRosterItem {
     promptMd?: string;
     scheduleMode?: "daily" | "weekly" | "interval" | "off" | "first_chat";
     timeOfDay?: string;
+    daysOfWeek?: readonly string[];
     cron?: string | null;
   }>;
   deliverables: Array<{
@@ -135,8 +169,16 @@ export interface BotWorkspaceProps {
   readonly onToggleRoutine?: (botId: string, routineId: string, paused: boolean) => void;
   readonly onOpenCreateBot?: () => void;
   readonly boardSnapshot?: WorkBoardSnapshot | null;
+  readonly boardStreamMessage?: WorkBoardStreamMessage | null;
+  readonly onSubscribeBoardStream?: (
+    onMessage: (msg: WorkBoardStreamMessage) => void,
+  ) => () => void;
+  readonly guaranteeGrade?: GuaranteeGradeBadgeInfo | null;
+  readonly estopEpoch?: number;
   readonly activeStopReason?: StopReason | null;
   readonly reviewReceipt?: VerifiedScopeReceipt | null;
+  readonly onAcceptFirstChatProposal?: (botId: string, templateId: string) => void;
+  readonly onRefreshWorkspace?: () => void;
 }
 
 const CORE_INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
@@ -299,8 +341,14 @@ export function BotWorkspace({
   onToggleRoutine,
   onOpenCreateBot,
   boardSnapshot,
+  boardStreamMessage = null,
+  onSubscribeBoardStream,
+  guaranteeGrade = null,
+  estopEpoch = 0,
   activeStopReason = null,
   reviewReceipt = null,
+  onAcceptFirstChatProposal,
+  onRefreshWorkspace,
 }: BotWorkspaceProps) {
   const orderedBots = useMemo(() => {
     return [...bots].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
@@ -320,13 +368,18 @@ export function BotWorkspace({
   const [runPrompt, setRunPrompt] = useState("");
   const [runProjectId, setRunProjectId] = useState("");
   const [loadedBoardSnapshot, setLoadedBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
+  const [boardProjection, setBoardProjection] = useState(() =>
+    boardSnapshot
+      ? applyWorkBoardSnapshot(createEmptyWorkBoardProjection(), boardSnapshot)
+      : createEmptyWorkBoardProjection(),
+  );
 
   useEffect(() => {
     if (boardSnapshot !== undefined) return;
     let active = true;
     fetchWorkBoardSnapshot()
       .then((snap) => {
-        if (active && snap && typeof snap.epoch === "number") {
+        if (active && snap && typeof snap.epoch === "number" && Array.isArray(snap.rows)) {
           setLoadedBoardSnapshot(snap);
         }
       })
@@ -339,26 +392,36 @@ export function BotWorkspace({
   }, [boardSnapshot]);
 
   const effectiveBoardSnapshot = boardSnapshot ?? loadedBoardSnapshot;
-  const boardProjection = useMemo(() => {
-    const empty = createEmptyWorkBoardProjection();
-    return effectiveBoardSnapshot ? applyWorkBoardSnapshot(empty, effectiveBoardSnapshot) : empty;
+
+  useEffect(() => {
+    if (!effectiveBoardSnapshot || !Array.isArray(effectiveBoardSnapshot.rows)) return;
+    setBoardProjection((prev) => applyWorkBoardSnapshot(prev, effectiveBoardSnapshot));
   }, [effectiveBoardSnapshot]);
+
+  useEffect(() => {
+    if (!boardStreamMessage) return;
+    setBoardProjection((prev) => applyWorkBoardStreamMessage(prev, boardStreamMessage));
+  }, [boardStreamMessage]);
+
+  useEffect(() => {
+    if (!onSubscribeBoardStream) return;
+    return onSubscribeBoardStream((msg) => {
+      setBoardProjection((prev) => applyWorkBoardStreamMessage(prev, msg));
+    });
+  }, [onSubscribeBoardStream]);
 
   const handleBoardLoadMore = (cursor: string) => {
     fetchWorkBoardSnapshot({ cursor })
       .then((nextSnap) => {
-        setLoadedBoardSnapshot((prev) => {
-          const base = prev ?? effectiveBoardSnapshot;
-          if (!base) return nextSnap;
-          return {
-            ...nextSnap,
-            rows: [...base.rows, ...nextSnap.rows],
-          };
-        });
+        setBoardProjection((prev) => ({
+          ...applyWorkBoardSnapshot(prev, nextSnap),
+          rows: [
+            ...prev.rows,
+            ...nextSnap.rows.filter((r) => !prev.rows.some((ex) => ex.rowId === r.rowId)),
+          ],
+        }));
       })
-      .catch((err) => {
-        void err;
-      });
+      .catch(() => undefined);
   };
 
   useEffect(() => {
@@ -772,7 +835,9 @@ export function BotWorkspace({
               <div className="flex flex-wrap items-center gap-1.5">
                 <span data-testid="m4-guarantee-grade">
                   <ToneBadge tone="idle" glyph="shield">
-                    M4 · Grade D · macOS 격리 없음
+                    {activeBot.guaranteeGrade?.labelKo ??
+                      guaranteeGrade?.labelKo ??
+                      "Grade D · 격리 수준 미확인"}
                   </ToneBadge>
                 </span>
                 <ToneBadge
@@ -784,28 +849,61 @@ export function BotWorkspace({
               </div>
             </div>
 
-            {(activeStopReason ??
-            (estopActive
-              ? { kind: "estop", estopEpoch: 1 }
-              : activeBot.status === "paused"
-                ? { kind: "human_hold", mode: "paused" }
-                : activeBot.computerState === "human_control"
-                  ? { kind: "human_hold", mode: "held" }
-                  : null)) ? (
-              <StopReasonBanner
-                reason={
-                  activeStopReason ??
-                  (estopActive
-                    ? { kind: "estop", estopEpoch: 1 }
-                    : activeBot.status === "paused"
-                      ? { kind: "human_hold", mode: "paused" }
-                      : { kind: "human_hold", mode: "held" })
-                }
-                asOf={boardProjection.asOf || undefined}
-              />
-            ) : null}
+            {(() => {
+              const resolvedStopReason: StopReason | null =
+                activeStopReason ??
+                activeBot.activeStopReason ??
+                (estopActive
+                  ? { kind: "estop", estopEpoch }
+                  : activeBot.status === "paused"
+                    ? { kind: "human_hold", mode: "paused" }
+                    : activeBot.computerState === "human_control"
+                      ? { kind: "human_hold", mode: "held" }
+                      : null);
+              return resolvedStopReason ? (
+                <StopReasonBanner
+                  reason={resolvedStopReason}
+                  asOf={boardProjection.asOf || undefined}
+                />
+              ) : null;
+            })()}
 
-            {reviewReceipt ? <ReviewAlphaCard receipt={reviewReceipt} /> : null}
+            {(() => {
+              const effectiveReviewReceipt = reviewReceipt ?? activeBot.reviewReceipt;
+              return effectiveReviewReceipt ? (
+                <ReviewAlphaCard receipt={effectiveReviewReceipt} />
+              ) : null;
+            })()}
+
+            {(() => {
+              const proposal = activeBot.firstChatProposal;
+              if (!proposal || proposal.accepted) return null;
+              return (
+                <div
+                  data-testid="first-chat-onboarding-card"
+                  style={toneSurfaceStyle("idle")}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] px-3.5 py-2.5 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-foreground">
+                      첫 대화 제안: {proposal.title}
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">{proposal.summaryKo}</p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="first-chat-accept-btn"
+                    disabled={estopActive}
+                    onClick={() =>
+                      onAcceptFirstChatProposal?.(activeBot.botId, proposal.templateId)
+                    }
+                    className={AF_BTN_ACTION}
+                  >
+                    일시 정지 루틴 추가
+                  </button>
+                </div>
+              );
+            })()}
 
             {activeBot.autonomyLevel === 0 ||
             activeBot.status === "paused" ||
@@ -1560,6 +1658,7 @@ export function BotWorkspace({
                 onToggleRoutine={(routineId, paused) =>
                   onToggleRoutine?.(activeBot.botId, routineId, paused)
                 }
+                onRoutineSaved={onRefreshWorkspace}
               />
             ) : null}
 

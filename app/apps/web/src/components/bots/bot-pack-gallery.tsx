@@ -1,5 +1,7 @@
+import { isBotEnvelope } from "@codeden/contracts";
 import type { ScenarioPackV1 } from "@codeden/contracts/bots";
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { BotCharacter } from "./bot-character";
 import { AF_BTN_ACTION, AF_BTN_SECONDARY, AF_SURFACE_CARD, ToneBadge } from "./bot-design-tokens";
 import {
@@ -13,6 +15,7 @@ import { BotPackInstallerModal } from "./p45-pages/BotPackInstallerModal";
 
 export interface BotPackGalleryProps {
   readonly packs: readonly ScenarioPackV1[];
+  readonly selectedBotId?: string | null;
   readonly installingPackId?: string | null;
   readonly estopActive?: boolean;
   readonly onPreviewPack: (pack: ScenarioPackV1) => void;
@@ -23,6 +26,7 @@ export interface BotPackGalleryProps {
 
 export function BotPackGallery({
   packs,
+  selectedBotId = null,
   installingPackId = null,
   estopActive = false,
   onPreviewPack,
@@ -40,22 +44,52 @@ export function BotPackGallery({
   );
   const [galleryError, setGalleryError] = useState<string | null>(null);
 
+  const refreshTemplates = useCallback(
+    async (openModalOnSuccess: boolean) => {
+      setLoadingTemplates(true);
+      try {
+        const loaded = await fetchBotTemplates(selectedBotId ?? undefined);
+        setTemplatesData(loaded);
+        if (openModalOnSuccess) {
+          setTemplatesOpen(true);
+        }
+      } catch (err) {
+        if (initialTemplatesData && openModalOnSuccess) {
+          setTemplatesData(initialTemplatesData);
+          setTemplatesOpen(true);
+        } else {
+          setGalleryError(
+            err instanceof Error ? err.message : "템플릿 목록을 불러오지 못했습니다.",
+          );
+        }
+      } finally {
+        setLoadingTemplates(false);
+      }
+    },
+    [initialTemplatesData, selectedBotId],
+  );
+
+  useEffect(() => {
+    if (!templatesOpen) return;
+    const unsubBot = onBotEvent((evt) => {
+      if (evt.type === "bot.updated" || evt.type === "bot.approval_resolved") {
+        void refreshTemplates(false);
+      }
+    });
+    const unsubLive = onLiveEvent((env) => {
+      if (isBotEnvelope(env)) {
+        void refreshTemplates(false);
+      }
+    });
+    return () => {
+      unsubBot();
+      unsubLive();
+    };
+  }, [templatesOpen, refreshTemplates]);
+
   const handleOpenTemplatesModal = async () => {
     setGalleryError(null);
-    if (templatesData) {
-      setTemplatesOpen(true);
-      return;
-    }
-    setLoadingTemplates(true);
-    try {
-      const loaded = await fetchBotTemplates();
-      setTemplatesData(loaded);
-      setTemplatesOpen(true);
-    } catch (err) {
-      setGalleryError(err instanceof Error ? err.message : "템플릿 목록을 불러오지 못했습니다.");
-    } finally {
-      setLoadingTemplates(false);
-    }
+    await refreshTemplates(true);
   };
 
   const handleConfirmTemplateInstall = async (intentId: string) => {

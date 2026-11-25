@@ -63,7 +63,7 @@ export function listExecHosts(db?: DatabaseSync): BotExecHost[] {
         label: row.label,
         address: row.address,
         state: row.state,
-        selectable: row.kind === "local" && row.state === "ready",
+        selectable: row.state === "ready",
       }),
     );
   }

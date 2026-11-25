@@ -5,12 +5,15 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { SCOPE_TIER_BY_PROVIDER } from "@codeden/providers";
 import { afterEach, describe, expect, it } from "vitest";
+import { ProjectionDb } from "../../src/af/projection-db";
+import { buildWorkBoardSnapshot } from "../../src/bots/board/work-board-service";
 import { BotStore } from "../../src/bots/core/bot-store";
 import { registerRemoteExecHost } from "../../src/bots/hosts/exec-hosts";
 import {
   type BringItOverFsPort,
   createDefaultBringItOverFsPort,
 } from "../../src/bots/import/bring-it-over";
+import { previewFromLink } from "../../src/bots/import/from-link";
 import { MemoryArtifactVault } from "../../src/bots/receipts/receipt-validators";
 import { BotRunRuntime } from "../../src/bots/runtime/run-fsm";
 import { BUILTIN_SCENARIO_PACKS } from "../../src/bots/scenarios/builtin-packs";
@@ -26,7 +29,7 @@ import { createBotsTemplatesRoutes } from "../../src/routes/bots-templates";
 
 const LOOPBACK = { remoteAddr: "127.0.0.1" };
 const TEST_SKILLS_PIN = {
-  commit: "162f571a2c182c12b76cd82c65f566887df8bc5f",
+  commit: "6b0e1c70d64676c879d9b002313f567250259d45",
 };
 
 function createTestBotDb(): DatabaseSync {
@@ -621,7 +624,7 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
     expect(dryBody.ok).toBe(true);
     expect(dryBody.routineRemainedPaused).toBe(true);
     expect(dryBody.externalWritesAttempted).toBe(0);
-    expect(dryBody.state).toBe("NEEDS_YOU");
+    expect(dryBody.state).toBe("DONE");
 
     const cursorAfter = db
       .prepare("SELECT watch_disabled FROM bot_watch_cursors WHERE bot_id = ?")
@@ -634,7 +637,7 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
       needsYouCount: number;
       rows: Array<{ truth: string; bucket: string; done?: unknown }>;
     };
-    expect(board.needsYouCount).toBe(1);
+    expect(board.needsYouCount).toBe(0);
     expect(board.rows[0]?.truth).toBe("bot");
     expect("done" in (board.rows[0] ?? {})).toBe(false);
   });
@@ -694,5 +697,457 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
     const page2 = (await res2.json()) as { rows: Array<{ truth: "af" | "bot"; rowId: string }> };
     expect(page2.rows).toHaveLength(1);
     expect(new Set([page1.rows[0]?.truth, page2.rows[0]?.truth])).toEqual(new Set(["af", "bot"]));
+  });
+
+  it("B05+T5: From a link keeps single overall deadline across headers and streaming body", async () => {
+    const db = createTestBotDb();
+    const importer = new ScenarioImporter({
+      db,
+      store: new ScenarioStore(db),
+      approvals: { consume: () => ({ ok: false, code: "denied" }) },
+      provision: {
+        provisionFromPack: () => ({ botId: "b1", replayed: false }),
+        listConnectorSlots: () => [],
+      },
+      estop: { isEstopped: () => false },
+      clock: { nowMs: () => Date.now() },
+    });
+
+    const outcome = await previewFromLink({
+      url: "https://example.com/slow-pack.json",
+      ownerId: "owner-local",
+      importer,
+      db,
+      timeoutMs: 40,
+      ssrfOptions: {
+        resolveAll: async () => [{ address: "93.184.216.34", family: 4 }],
+      },
+      fetchFn: async (_url, init) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("{"));
+            init?.signal?.addEventListener("abort", () => {
+              controller.error(new DOMException("aborted", "AbortError"));
+            });
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.result.code).toBe("invalid_pack");
+    }
+    const intentCount = db.prepare("SELECT COUNT(*) AS cnt FROM p45_install_intents").get() as {
+      cnt: number;
+    };
+    expect(intentCount.cnt).toBe(0);
+  });
+
+  it("M04+T7: Bring it over rejects symlink on root/intermediate segment and caps bounded fd reads", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "af-bio-seg-"));
+    tempDirs.push(tmp);
+    const outsideDir = mkdtempSync(join(tmpdir(), "af-bio-out-"));
+    tempDirs.push(outsideDir);
+    writeFileSync(join(outsideDir, "SOUL.md"), "# Secret Outside\n", "utf8");
+    symlinkSync(outsideDir, join(tmp, ".hermes"));
+
+    const fsPort = createDefaultBringItOverFsPort();
+    expect(fsPort.readRegularFileNoFollow(tmp, join(tmp, ".hermes", "SOUL.md"), 1024)).toBeNull();
+
+    const realRoot = join(tmp, ".agentflow-desk", "bot-imports");
+    mkdirSync(realRoot, { recursive: true });
+    const bigPath = join(realRoot, "SOUL.md");
+    writeFileSync(bigPath, "x".repeat(512), "utf8");
+    expect(fsPort.readRegularFileNoFollow(realRoot, bigPath, 128)).toBeNull();
+  });
+
+  it("M05+M10+T3+M08+M09+M11+M14+M19: strict pack preservation, First chat accept, routine isolation, weekday cron & dry-run write gate, L0 clamp, slot scoping", async () => {
+    const db = createTestBotDb();
+    let dryHarnessCalled = 0;
+    const routes = createBotsRoutes({
+      db,
+      resolveActor: () => ({ kind: "desktop_owner", id: "owner-local" }),
+      dryRunHarness: async () => {
+        dryHarnessCalled += 1;
+        return {
+          summary: "외부 이메일 발송 시도가 감지되어 중단했습니다.",
+          requestedWriteAction: {
+            actionId: "dry-send-1",
+            actionClass: "write_external",
+            reversible: true,
+            reason: "send email",
+          },
+        };
+      },
+    });
+
+    const previewRes = await routes.request(
+      "/templates/pr_review/preview",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ packVersion: 1 }),
+      },
+      LOOPBACK,
+    );
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as {
+      preview: {
+        intentId: string;
+        previewSha256: string;
+        pack: {
+          packId: string;
+          packVersion: number;
+          skills: Array<{ skillId: string; gitCommit: string }>;
+          deliverables: Array<{ deliverableId: string; signoffRequired: boolean }>;
+        };
+      };
+      files: Array<{ relPath: string; contentUtf8?: string }>;
+    };
+    expect(previewJson.preview.pack.packId).toBe("pr_review");
+    expect(previewJson.preview.pack.skills.length).toBeGreaterThan(0);
+    expect(previewJson.preview.pack.skills[0]?.gitCommit).toBe(TEST_SKILLS_PIN.commit);
+    expect(previewJson.preview.pack.deliverables[0]?.deliverableId).toBe("pr_review_output");
+
+    const appRes = await routes.request(
+      "/packs/install-approvals",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          intentId: previewJson.preview.intentId,
+          payloadSha256: previewJson.preview.previewSha256,
+          policyEpoch: 1,
+        }),
+      },
+      LOOPBACK,
+    );
+    const appId = ((await appRes.json()) as { approval: { approvalId: string } }).approval
+      .approvalId;
+    await routes.request(`/packs/install-approvals/${appId}/approve`, { method: "POST" }, LOOPBACK);
+
+    const badEpochCommit = await routes.request(
+      "/packs/commit",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          intentId: previewJson.preview.intentId,
+          previewSha256: previewJson.preview.previewSha256,
+          approvalId: appId,
+          policyEpoch: 2,
+          files: previewJson.files,
+        }),
+      },
+      LOOPBACK,
+    );
+    expect(badEpochCommit.status).toBe(409);
+
+    const goodCommit = await routes.request(
+      "/packs/commit",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          intentId: previewJson.preview.intentId,
+          previewSha256: previewJson.preview.previewSha256,
+          approvalId: appId,
+          policyEpoch: 1,
+          bindingId: "forged-binding",
+          files: previewJson.files,
+        }),
+      },
+      LOOPBACK,
+    );
+    expect(goodCommit.status).toBe(200);
+    const botId = ((await goodCommit.json()) as { botId: string }).botId;
+
+    const detailBeforeAccept = (await (await routes.request(`/${botId}`, {}, LOOPBACK)).json()) as {
+      bot: { autonomyLevel: number; bindingId: string | null };
+      routines: unknown[];
+      firstChatProposal: { templateId: string; accepted: boolean } | null;
+    };
+    expect(detailBeforeAccept.bot.autonomyLevel).toBe(0);
+    expect(detailBeforeAccept.bot.bindingId).toBeNull();
+    expect(detailBeforeAccept.routines).toHaveLength(0);
+    expect(detailBeforeAccept.firstChatProposal?.templateId).toBe("pr_review");
+    expect(detailBeforeAccept.firstChatProposal?.accepted).toBe(false);
+
+    const acceptRes = await routes.request(
+      `/${botId}/onboarding/first-chat/accept`,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}) },
+      LOOPBACK,
+    );
+    expect(acceptRes.status).toBe(201);
+    const accepted = (await acceptRes.json()) as { routineId: string; paused: boolean };
+    expect(accepted.paused).toBe(true);
+
+    const patchScheduleRes = await routes.request(
+      `/${botId}/routines/${encodeURIComponent(accepted.routineId)}`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scheduleMode: "weekly",
+          timeOfDay: "08:30",
+          daysOfWeek: ["mon", "thu"],
+        }),
+      },
+      LOOPBACK,
+    );
+    expect(patchScheduleRes.status).toBe(200);
+    const patchedSchedule = (await patchScheduleRes.json()) as { cron: string };
+    expect(patchedSchedule.cron).toBe("30 8 * * 1,4");
+
+    const otherBotRes = await routes.request(
+      "/",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          slug: "import-clamp-bot",
+          displayName: "Clamped Bot",
+          role: "Imported",
+          autonomyLevel: 3,
+          bindingId: "bind-fake",
+          originTemplateId: "import:hermes",
+          instructionsMd: "Custom SOUL Instructions",
+          agentHarness: "claude",
+          model: "claude-sonnet-4-5",
+          capabilities: [{ capability: "fs.write.workspace", scopeJson: "{}" }],
+        }),
+      },
+      LOOPBACK,
+    );
+    expect(otherBotRes.status).toBe(201);
+    const otherBotJson = (await otherBotRes.json()) as {
+      bot: { botId: string; autonomyLevel: number; bindingId: string | null };
+    };
+    expect(otherBotJson.bot.autonomyLevel).toBe(0);
+    expect(otherBotJson.bot.bindingId).toBeNull();
+
+    const otherDetail = (await (
+      await routes.request(`/${otherBotJson.bot.botId}`, {}, LOOPBACK)
+    ).json()) as {
+      instructionsMd: string;
+      providerPreference: { harness: string | null; model: string | null } | null;
+      capabilities: unknown[];
+    };
+    expect(otherDetail.instructionsMd).toBe("Custom SOUL Instructions");
+    expect(otherDetail.providerPreference).toEqual({
+      harness: "claude",
+      model: "claude-sonnet-4-5",
+    });
+    expect(otherDetail.capabilities).toEqual([]);
+
+    const crossPatch = await routes.request(
+      `/${otherBotJson.bot.botId}/routines/${encodeURIComponent(accepted.routineId)}`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ paused: false }),
+      },
+      LOOPBACK,
+    );
+    expect(crossPatch.status).toBe(404);
+
+    const writeDryRun = await routes.request(
+      `/${botId}/routines/${encodeURIComponent(accepted.routineId)}/run`,
+      { method: "POST" },
+      LOOPBACK,
+    );
+    expect(writeDryRun.status).toBe(201);
+    expect(dryHarnessCalled).toBe(1);
+    const writeDryBody = (await writeDryRun.json()) as {
+      state: string;
+      externalWritesAttempted: number;
+      routineRemainedPaused: boolean;
+    };
+    expect(writeDryBody.state).toBe("NEEDS_YOU");
+    expect(writeDryBody.externalWritesAttempted).toBe(0);
+    expect(writeDryBody.routineRemainedPaused).toBe(true);
+
+    const registeredHost = registerRemoteExecHost(db, {
+      kind: "remote_agentflow",
+      label: "Ready Remote Box",
+      address: "remote.box:4040",
+      nowMs: Date.now(),
+    });
+    db.prepare("UPDATE bot_exec_hosts SET state = 'ready' WHERE host_id = ?").run(
+      registeredHost.hostId,
+    );
+    const hostsRes = await routes.request("/hosts", {}, LOOPBACK);
+    const hostsBody = (await hostsRes.json()) as {
+      hosts: Array<{ label: string; state: string; selectable: boolean }>;
+    };
+    const readyRemote = hostsBody.hosts.find((h) => h.label === "Ready Remote Box");
+    expect(readyRemote?.selectable).toBe(true);
+
+    const botStore = new BotStore(db, { skipSchemaInit: true });
+    botStore.updatePermissions(botId, {
+      connections: [
+        {
+          connectorId: "github",
+          toolManifestSha256: "a".repeat(64),
+          verifiedReadOnly: true,
+          vaultRef: "vault:gh-1",
+        },
+      ],
+    });
+    const tplOtherRes = await routes.request(
+      `/templates?botId=${otherBotJson.bot.botId}`,
+      {},
+      LOOPBACK,
+    );
+    const tplOtherBody = (await tplOtherRes.json()) as {
+      templates: Array<{
+        templateId: string;
+        integrations: Array<{ slot: string; state: string }>;
+      }>;
+    };
+    const prTplOther = tplOtherBody.templates.find((t) => t.templateId === "pr_review");
+    expect(prTplOther?.integrations[0]?.state).toBe("not_connected");
+
+    const draftRes = await routes.request(
+      "/draft",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "매일 아침 PR 체크리스트를 요약해줘" }),
+      },
+      LOOPBACK,
+    );
+    expect(draftRes.status).toBe(200);
+    const draftJson = (await draftRes.json()) as {
+      draft: {
+        displayName: string;
+        suggestedTriggers: Array<{ label: string }>;
+        suggestedTools: string[];
+        suggestedPermission: number;
+      };
+    };
+    expect(draftJson.draft.suggestedTriggers.length).toBeGreaterThan(0);
+    expect(typeof draftJson.draft.suggestedPermission).toBe("number");
+  });
+
+  it("M12: work-board-service joins ProjectionDb af-board/1, excludes queued from workingCount, and paginates past 250 rows", () => {
+    const db = createTestBotDb();
+    const store = new BotStore(db, { skipSchemaInit: true });
+    const bot = store.createBot({
+      botId: "bot-scale-1",
+      slug: "scale-bot",
+      displayName: "대규모 보드 봇",
+      kind: "specialist",
+      role: "Scale",
+      soulSha256: "b".repeat(64),
+      autonomyLevel: 0,
+      execTier: 2,
+    });
+    const runtime = new BotRunRuntime(db, {
+      vault: new MemoryArtifactVault(),
+      skipSchemaInit: true,
+      approvalConsumer: { consume: () => ({ consumed: false, reason: "test" }) },
+    });
+    for (let i = 0; i < 260; i += 1) {
+      runtime.createRun({
+        runId: `run-scale-${String(i).padStart(3, "0")}`,
+        botId: bot.bot.botId,
+        domain: "research",
+        chainId: `c-${i}`,
+        rootPrincipal: "owner",
+        taint: false,
+        authorityCeiling: 0,
+        policyEpoch: 1,
+      });
+    }
+    db.prepare(
+      `INSERT INTO af_delegations (delegation_id, bot_id, step_id, repo_id, af_run_id, status, observed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "del-proj-1",
+      bot.bot.botId,
+      "step-proj",
+      "repo-alpha",
+      "af-proj-1",
+      "QUEUED",
+      Date.now() + 60_000,
+    );
+
+    const projDir = mkdtempSync(join(tmpdir(), "af-proj-wb-"));
+    tempDirs.push(projDir);
+    const projectionDb = ProjectionDb.forHome(projDir);
+    try {
+      projectionDb.applySnapshot({
+        schema: "af-board/1",
+        projects: [
+          {
+            id: "repo-alpha",
+            path: "/tmp/repo-alpha",
+            board: {
+              cards: [
+                {
+                  key: "bot:step-proj",
+                  origin: null,
+                  title: "AF Projection Card",
+                  provider: "codex",
+                  host: null,
+                  request_id: null,
+                  run: "af-proj-1",
+                  card_state: "WORKING",
+                },
+              ],
+              runs: [
+                {
+                  run: "af-proj-1",
+                  desired: "live",
+                  intent_pending: false,
+                  origin: null,
+                  request_id: null,
+                  attempt: null,
+                  waiting_on: "",
+                  scope: { frozen: false, leaves: [] },
+                  cleanup: { pending: [], recovery: [] },
+                  lock: { held: false },
+                  card_state: "WORKING",
+                  worktree: "/tmp/repo-alpha-wt",
+                  waiting: {
+                    kind: "provider_backoff",
+                    since: 1000,
+                    retry_at: 2000,
+                    retries: 1,
+                    argv: null,
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      const page1 = buildWorkBoardSnapshot({ db, projectionDb, limit: 200 });
+      expect(page1.workingCount).toBe(1);
+      const afRow = page1.rows.find((r) => r.truth === "af");
+      expect(afRow?.truth).toBe("af");
+      if (afRow?.truth === "af") {
+        expect(afRow.cardState).toBe("WORKING");
+        expect(afRow.stopReason?.kind).toBe("provider_backoff");
+      }
+      expect(page1.nextCursor).not.toBeNull();
+
+      const page2 = buildWorkBoardSnapshot({
+        db,
+        projectionDb,
+        cursor: page1.nextCursor ?? undefined,
+        limit: 200,
+      });
+      expect(page2.rows.length).toBe(61);
+      expect(page2.nextCursor).toBeNull();
+    } finally {
+      projectionDb.close();
+    }
   });
 });

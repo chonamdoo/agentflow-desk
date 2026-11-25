@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type FromALinkErrorCode,
@@ -16,6 +18,7 @@ import {
 import {
   assertDestinationAllowed,
   createSafeEgressGuard,
+  type SafeEgressGuard,
   SsrfBlockedError,
   type SsrfPolicyOptions,
   type ValidatedDestination,
@@ -66,6 +69,7 @@ export interface PreviewFromLinkInput {
   readonly db?: DatabaseSync;
   readonly fetchFn?: LinkFetchFn;
   readonly ssrfOptions?: SsrfPolicyOptions;
+  readonly timeoutMs?: number;
   readonly assertGuard?: boolean;
 }
 
@@ -126,10 +130,14 @@ function classifyUrlPreFlight(rawUrl: string): FromALinkErrorCode | null {
 async function readBoundedBytes(
   res: LinkFetchResponse,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<
   | { readonly ok: true; readonly bytes: Buffer }
   | { readonly ok: false; readonly code: FromALinkErrorCode }
 > {
+  if (signal?.aborted) {
+    return { ok: false, code: "invalid_pack" };
+  }
   const contentLengthHeader = res.headers?.get("content-length");
   if (contentLengthHeader) {
     const declared = Number.parseInt(contentLengthHeader, 10);
@@ -141,8 +149,16 @@ async function readBoundedBytes(
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       while (true) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: false, code: "invalid_pack" };
+        }
         const next = await reader.read();
         if (next.done) break;
         const value = next.value;
@@ -156,14 +172,127 @@ async function readBoundedBytes(
       }
     } catch {
       return { ok: false, code: "invalid_pack" };
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
     return { ok: true, bytes: Buffer.concat(chunks, total) };
   }
   const ab = await res.arrayBuffer();
+  if (signal?.aborted) {
+    return { ok: false, code: "invalid_pack" };
+  }
   if (ab.byteLength > maxBytes) {
     return { ok: false, code: "manifest_too_large" };
   }
   return { ok: true, bytes: Buffer.from(ab) };
+}
+
+function fetchPinnedHttpsBytes(
+  validatedDest: ValidatedDestination,
+  guard: SafeEgressGuard,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<
+  | { readonly ok: true; readonly bytes: Buffer }
+  | { readonly ok: false; readonly code: FromALinkErrorCode }
+> {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (
+      result:
+        | { readonly ok: true; readonly bytes: Buffer }
+        | { readonly ok: false; readonly code: FromALinkErrorCode },
+    ) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolvePromise(result);
+    };
+    const onAbort = () => {
+      req.destroy(new Error("Link fetch deadline exceeded"));
+      finish({ ok: false, code: "invalid_pack" });
+    };
+    if (signal.aborted) {
+      resolvePromise({ ok: false, code: "invalid_pack" });
+      return;
+    }
+
+    const req = httpsRequest(
+      validatedDest.url,
+      {
+        method: "GET",
+        lookup: guard.lookup,
+        servername: isIP(validatedDest.hostname) ? undefined : validatedDest.hostname,
+        headers: {
+          accept: "application/json",
+        },
+        signal,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const locationHeader = res.headers.location;
+        if (
+          (status >= 300 && status < 400) ||
+          (typeof locationHeader === "string" && locationHeader.length > 0)
+        ) {
+          res.destroy();
+          req.destroy();
+          finish({ ok: false, code: "redirect_blocked" });
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.destroy();
+          req.destroy();
+          finish({ ok: false, code: "invalid_pack" });
+          return;
+        }
+        const contentLengthHeader = res.headers["content-length"];
+        if (typeof contentLengthHeader === "string") {
+          const declared = Number.parseInt(contentLengthHeader, 10);
+          if (Number.isFinite(declared) && declared > maxBytes) {
+            res.destroy();
+            req.destroy();
+            finish({ ok: false, code: "manifest_too_large" });
+            return;
+          }
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            res.destroy();
+            req.destroy();
+            finish({ ok: false, code: "manifest_too_large" });
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", () => {
+          finish({ ok: false, code: "invalid_pack" });
+        });
+        res.on("end", () => {
+          finish({ ok: true, bytes: Buffer.concat(chunks, total) });
+        });
+      },
+    );
+
+    signal.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (err) => {
+      if (err instanceof SsrfBlockedError) {
+        finish({
+          ok: false,
+          code:
+            err.reason === "unsupported_protocol" || err.reason === "invalid_url"
+              ? "scheme_not_allowed"
+              : "non_public_host",
+        });
+        return;
+      }
+      finish({ ok: false, code: "invalid_pack" });
+    });
+    req.end();
+  });
 }
 
 function verifySkillsInRecipe(rawSkills: unknown): FromALinkErrorCode | null {
@@ -260,41 +389,10 @@ function parseLinkPayload(rawBytes: Buffer):
       return { ok: false, code: "invalid_pack" };
     }
     const pack = validated.data;
-    const recipe = {
-      schema: "agentflow.bot-recipe/2",
-      name: pack.title,
-      role: pack.summary,
-      category: pack.category,
-      execTier: pack.execTier,
-      soulTemplate: pack.instructionsMd,
-      capabilityRequests: pack.requestedCapabilities,
-      connectorRequirements: pack.connectorSlots.map((slot) => ({
-        connectorId: slot.slot,
-        access: slot.access === "write" ? "write" : "read",
-      })),
-      skills: pack.skills.map((s) => ({
-        skillId: s.skillId,
-        gitCommit: s.gitCommit,
-        treeSha256: s.treeSha256,
-      })),
-      routines: pack.routines.map((r) => ({
-        name: r.title,
-        triggerKind: r.triggerKind,
-        ...(r.cron ? { cron: r.cron } : {}),
-        instruction: r.promptMd,
-        paused: true,
-      })),
-      deliverableSpecs: pack.deliverables.map((d) => ({
-        deliverableId: d.deliverableId,
-        type: d.type,
-        required: d.required,
-        signoffRequired: d.signoffRequired,
-      })),
-    };
     return {
       ok: true,
       format: "native_recipe_v2",
-      files: [{ relPath: `${pack.packId}.recipe.json`, contentUtf8: JSON.stringify(recipe) }],
+      files: [{ relPath: `${pack.packId}.pack.json`, contentBase64: rawBytes.toString("base64") }],
     };
   }
 
@@ -347,7 +445,7 @@ function parseLinkPayload(rawBytes: Buffer):
   return {
     ok: true,
     format: "native_recipe_v2",
-    files: [{ relPath: "linked.recipe.json", contentUtf8: JSON.stringify(obj) }],
+    files: [{ relPath: "linked.recipe.json", contentBase64: rawBytes.toString("base64") }],
   };
 }
 
@@ -360,10 +458,10 @@ export async function previewFromLink(
   }
 
   let validatedDest: ValidatedDestination;
+  let guard: SafeEgressGuard;
   try {
     validatedDest = await assertDestinationAllowed(input.url, input.ssrfOptions);
-    const guard = createSafeEgressGuard([validatedDest], input.ssrfOptions);
-    await guard.assertUrlAllowed(input.url);
+    guard = createSafeEgressGuard([validatedDest], input.ssrfOptions);
   } catch (err) {
     if (err instanceof SsrfBlockedError) {
       if (err.reason === "unsupported_protocol" || err.reason === "invalid_url") {
@@ -378,40 +476,52 @@ export async function previewFromLink(
     return failLink("non_public_host");
   }
 
+  const timeoutMs = Math.max(50, input.timeoutMs ?? LINK_FETCH_TIMEOUT_MS);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), LINK_FETCH_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
 
-  let res: LinkFetchResponse;
+  let readRes:
+    | { readonly ok: true; readonly bytes: Buffer }
+    | { readonly ok: false; readonly code: FromALinkErrorCode };
   try {
-    const fetcher: LinkFetchFn =
-      input.fetchFn ?? ((url, init) => fetch(url, init) as unknown as Promise<LinkFetchResponse>);
-    res = await fetcher(validatedDest.url.toString(), {
-      method: "GET",
-      redirect: "manual",
-      signal: controller.signal,
-      headers: {
-        accept: "application/json",
-      },
-    });
-  } catch {
-    return failLink("invalid_pack");
+    if (input.fetchFn) {
+      let res: LinkFetchResponse;
+      try {
+        res = await input.fetchFn(validatedDest.url.toString(), {
+          method: "GET",
+          redirect: "manual",
+          signal: controller.signal,
+          headers: {
+            accept: "application/json",
+          },
+        });
+      } catch {
+        return failLink("invalid_pack");
+      }
+      if (
+        res.redirected === true ||
+        (res.status >= 300 && res.status < 400) ||
+        res.headers?.get("location")
+      ) {
+        return failLink("redirect_blocked");
+      }
+      if (!res.ok) {
+        return failLink("invalid_pack");
+      }
+      readRes = await readBoundedBytes(res, MAX_LINK_BYTES, controller.signal);
+    } else {
+      readRes = await fetchPinnedHttpsBytes(
+        validatedDest,
+        guard,
+        MAX_LINK_BYTES,
+        controller.signal,
+      );
+    }
   } finally {
     clearTimeout(timer);
   }
 
-  if (
-    res.redirected === true ||
-    (res.status >= 300 && res.status < 400) ||
-    res.headers?.get("location")
-  ) {
-    return failLink("redirect_blocked");
-  }
-  if (!res.ok) {
-    return failLink("invalid_pack");
-  }
-
-  const readRes = await readBoundedBytes(res, MAX_LINK_BYTES);
   if (!readRes.ok) {
     return failLink(readRes.code);
   }
@@ -434,6 +544,7 @@ export async function previewFromLink(
     format: parsedPayload.format,
     files: parsedPayload.files,
     gitCommit: parsedPayload.gitCommit,
+    policyEpoch: input.policyEpoch,
   });
 
   if (preview.hasBlockers || !preview.pack) {

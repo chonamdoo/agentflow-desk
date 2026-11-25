@@ -17,9 +17,12 @@ import {
   projectWorkBoardBuckets,
 } from "../src/components/bots/bot-board-projection.hot";
 import { BotCreateModal } from "../src/components/bots/bot-create-modal";
+import { BotPackGallery } from "../src/components/bots/bot-pack-gallery";
+import { BotTemplateLinkImport } from "../src/components/bots/bot-template-link-import";
 import type { BotTemplatesResponse } from "../src/components/bots/bot-templates-api";
 import { BotTemplatesModal } from "../src/components/bots/bot-templates-modal";
 import { type BotRosterItem, BotWorkspace } from "../src/components/bots/bot-workspace";
+import { RoutineEditor } from "../src/components/bots/routine-editor";
 
 const PROHIBITED_PRIMARY_UI_RE =
   /\b(?:L0|L1|L2|L3|Class\s+B|Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/;
@@ -398,5 +401,215 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     expect(buckets.in_progress[0]?.truth).toBe("af");
     expect(buckets.needs_you[0]?.truth).toBe("bot");
     expect(formatRelativeAgeFromAsOf(1_700_000_000_000, 1_700_000_120_000)).toBe("2분 전");
+  });
+
+  it("M09+M13+O8+T11+MINOR1+M19: weekday RoutineEditor, server guaranteeGrade & estopEpoch, First chat accept, link import O8 isolation, gallery + Blank bot callback, and permission suggestion chip", async () => {
+    const onAcceptFirstChat = vi.fn();
+    const { container, rerender } = render(
+      <BotWorkspace
+        bots={[
+          makeBot({
+            guaranteeGrade: {
+              grade: "B",
+              containment: "sandbox",
+              labelKo: "Grade B · sandbox",
+            },
+            firstChatProposal: {
+              templateId: "pr_review",
+              routineId: "pr_review_follow_up",
+              title: "PR 리뷰 확인 루틴",
+              promptMd: "Check PRs",
+              cron: "0 9 * * 1-5",
+              scheduleMode: "weekly",
+              timeOfDay: "09:00",
+              daysOfWeek: ["mon", "tue", "wed", "thu", "fri"],
+              summaryKo: "첫 대화 시 확인",
+              accepted: false,
+            },
+          }),
+        ]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        focusBotTrigger={1}
+        estopActive
+        estopEpoch={7}
+        onDispatchTicket={() => {}}
+        onAcceptFirstChatProposal={onAcceptFirstChat}
+      />,
+    );
+
+    expect(screen.getByTestId("m4-guarantee-grade").textContent).toBe("Grade B · sandbox");
+    expect(screen.getByTestId("stop-reason-estop").textContent).toContain("epoch 7");
+    expect((screen.getByTestId("first-chat-accept-btn") as HTMLButtonElement).disabled).toBe(true);
+
+    rerender(
+      <BotWorkspace
+        bots={[
+          makeBot({
+            guaranteeGrade: {
+              grade: "B",
+              containment: "sandbox",
+              labelKo: "Grade B · sandbox",
+            },
+            firstChatProposal: {
+              templateId: "pr_review",
+              routineId: "pr_review_follow_up",
+              title: "PR 리뷰 확인 루틴",
+              promptMd: "Check PRs",
+              cron: "0 9 * * 1-5",
+              scheduleMode: "weekly",
+              timeOfDay: "09:00",
+              daysOfWeek: ["mon", "tue", "wed", "thu", "fri"],
+              summaryKo: "첫 대화 시 확인",
+              accepted: false,
+            },
+          }),
+        ]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        focusBotTrigger={1}
+        estopActive={false}
+        estopEpoch={7}
+        onDispatchTicket={() => {}}
+        onAcceptFirstChatProposal={onAcceptFirstChat}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("first-chat-accept-btn"));
+    expect(onAcceptFirstChat).toHaveBeenCalledWith("bot-ui-1", "pr_review");
+    expect(collectPrimaryTextExcludingDiagnostics(container)).not.toMatch(PROHIBITED_PRIMARY_UI_RE);
+
+    const linkRender = render(
+      <BotTemplateLinkImport open onPreviewReady={() => {}} onClose={() => {}} />,
+    );
+    expect(collectPrimaryTextExcludingDiagnostics(linkRender.container)).not.toContain("SHA-256");
+
+    const onOpenCreateBot = vi.fn();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/bots/templates")) {
+        return new Response(JSON.stringify(makeTemplatesData()), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/api/bots/draft")) {
+        return new Response(
+          JSON.stringify({
+            draft: {
+              displayName: "Draft Bot",
+              role: "Summarize PRs",
+              instructionsMd: "Read only",
+              suggestedTriggers: [
+                { label: "예약 초안", scheduleMode: "weekly", cron: "0 9 * * 1-5" },
+              ],
+              suggestedTools: ["fs.read.inspect"],
+              suggestedPermission: 0,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ routineId: "r1", state: "paused", paused: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      render(
+        <BotPackGallery
+          packs={[]}
+          selectedBotId="bot-scoped-42"
+          initialTemplatesData={makeTemplatesData()}
+          onPreviewPack={() => {}}
+          onOpenCreateBot={onOpenCreateBot}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("open-templates-gallery-btn"));
+      const createBtn = await screen.findByTestId("templates-blank-bot-btn");
+      expect(fetchSpy).toHaveBeenCalledWith(
+        expect.stringContaining("botId=bot-scoped-42"),
+        expect.anything(),
+      );
+      fireEvent.click(createBtn);
+      expect(onOpenCreateBot).toHaveBeenCalledTimes(1);
+
+      const onSubmitBot = vi.fn();
+      render(
+        <BotCreateModal
+          open
+          initialHosts={[
+            {
+              hostId: "local",
+              kind: "local",
+              label: "로컬 Mac",
+              address: "127.0.0.1",
+              state: "ready",
+              selectable: true,
+            },
+            {
+              hostId: "remote-ready",
+              kind: "remote_agentflow",
+              label: "원격 Ready 서버",
+              address: "ready.local:4040",
+              state: "ready",
+              selectable: true,
+            },
+          ]}
+          initialAgents={[]}
+          initialImportCandidates={[]}
+          onSubmit={onSubmitBot}
+          onCancel={() => {}}
+        />,
+      );
+
+      const hostSel = screen.getByTestId("bot-exec-host-select") as HTMLSelectElement;
+      const readyOpt = Array.from(hostSel.options).find((o) => o.value === "remote-ready");
+      expect(readyOpt?.disabled).toBe(false);
+
+      fireEvent.change(screen.getByLabelText("한 문장 설명"), {
+        target: { value: "PR 리뷰 요약해줘" },
+      });
+      fireEvent.click(screen.getByTestId("bot-nl-draft-btn"));
+      const chip = await screen.findByTestId("bot-nl-permission-chip");
+      fireEvent.click(chip);
+
+      fireEvent.click(screen.getByRole("button", { name: "Create Bot" }));
+      expect(onSubmitBot).toHaveBeenCalledTimes(1);
+      expect(onSubmitBot.mock.calls[0]?.[0]?.autonomyLevel).toBe(0);
+
+      render(
+        <RoutineEditor
+          botId="bot-ui-1"
+          routines={[
+            {
+              routineId: "bot-ui-1:r1",
+              name: "주간 리뷰",
+              triggerKind: "cron",
+              precheckStatus: "paused",
+              lastTickResult: "paused",
+              scheduleMode: "weekly",
+              daysOfWeek: ["mon"],
+            },
+          ]}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("routine-edit-btn-bot-ui-1:r1"));
+      fireEvent.click(screen.getByTestId("routine-weekday-fri"));
+      fireEvent.click(screen.getByRole("button", { name: "저장" }));
+      expect(fetchSpy).toHaveBeenCalledWith(
+        expect.stringContaining("/api/bots/bot-ui-1/routines/bot-ui-1%3Ar1"),
+        expect.objectContaining({
+          method: "PATCH",
+          body: expect.stringContaining('"fri"'),
+        }),
+      );
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

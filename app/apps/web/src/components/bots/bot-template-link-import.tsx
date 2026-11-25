@@ -64,7 +64,7 @@ export function BotTemplateLinkImport({
         </button>
       </div>
       <p className="text-[11px] text-muted-foreground">
-        HTTPS 주소와 선택적 SHA-256 해시를 확인한 뒤 안전 모드로 미리봅니다.
+        HTTPS 주소와 선택적 무결성 해시를 확인한 뒤 안전 모드로 미리봅니다.
       </p>
       <input
         type="url"
@@ -76,12 +76,18 @@ export function BotTemplateLinkImport({
       />
       <input
         type="text"
-        aria-label="예상 SHA-256 (선택)"
+        aria-label="선택적 무결성 해시"
         value={expectedSha256}
         onChange={(e) => setExpectedSha256(e.target.value)}
-        placeholder="예상 SHA-256 (64자리 16진수, 선택)"
+        placeholder="선택적 무결성 해시 (비워두어도 됩니다)"
         className={`${AF_INPUT_CLASS} font-mono text-[11px]`}
       />
+      <details data-diagnostics-drawer="true" className="text-[11px] text-muted-foreground">
+        <summary className="cursor-pointer hover:text-foreground">고급 무결성 안내</summary>
+        <p className="mt-1">
+          선택적 무결성 해시 입력 시 64자리 SHA-256 다이제스트로 다운로드 본문을 검증합니다.
+        </p>
+      </details>
       {errorMsg ? (
         <div
           role="alert"

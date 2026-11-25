@@ -6,11 +6,11 @@ import {
   lstatSync,
   openSync,
   readdirSync,
-  readFileSync,
+  readSync,
   realpathSync,
   type Stats,
 } from "node:fs";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import {
   type BringItOverImport,
   BringItOverImportSchema,
@@ -73,10 +73,49 @@ export function createDefaultBringItOverFsPort(): BringItOverFsPort {
     realpath: (path) => realpathSync(path),
     readdir: (path) => readdirSync(path, { withFileTypes: true }),
     readRegularFileNoFollow(rootReal, candidatePath, maxBytes) {
-      const lst = lstatSync(candidatePath);
-      if (lst.isSymbolicLink() || !lst.isFile()) return null;
-      const real = realpathSync(candidatePath);
+      const rel = relative(rootReal, candidatePath);
+      if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
+        return null;
+      }
+      const segments = rel.split(sep).filter((s) => s.length > 0);
+      if (segments.length === 0) return null;
+
+      const traversedDirs: Array<{
+        readonly path: string;
+        readonly dev: number;
+        readonly ino: number;
+      }> = [];
+      let current = rootReal;
+      let leafStat: Stats | null = null;
+      for (let i = 0; i < segments.length; i += 1) {
+        const seg = segments[i];
+        if (!seg || seg === "." || seg === "..") return null;
+        current = join(current, seg);
+        let st: Stats;
+        try {
+          st = lstatSync(current);
+        } catch {
+          return null;
+        }
+        if (st.isSymbolicLink()) return null;
+        if (i < segments.length - 1) {
+          if (!st.isDirectory()) return null;
+          traversedDirs.push({ path: current, dev: st.dev, ino: st.ino });
+        } else {
+          if (!st.isFile()) return null;
+          leafStat = st;
+        }
+      }
+      if (!leafStat) return null;
+
+      let real: string;
+      try {
+        real = realpathSync(current);
+      } catch {
+        return null;
+      }
       if (!isWithinRoot(rootReal, real)) return null;
+
       const flags =
         fsConstants.O_RDONLY |
         (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
@@ -84,17 +123,47 @@ export function createDefaultBringItOverFsPort(): BringItOverFsPort {
       try {
         fd = openSync(real, flags);
         const st = fstatSync(fd);
-        if (!st.isFile() || st.dev !== lst.dev || st.ino !== lst.ino || st.size > maxBytes) {
+        if (
+          !st.isFile() ||
+          st.dev !== leafStat.dev ||
+          st.ino !== leafStat.ino ||
+          st.size > maxBytes
+        ) {
           return null;
         }
-        return readFileSync(fd);
+        for (const dir of traversedDirs) {
+          const dirCheck = lstatSync(dir.path);
+          if (
+            dirCheck.isSymbolicLink() ||
+            !dirCheck.isDirectory() ||
+            dirCheck.dev !== dir.dev ||
+            dirCheck.ino !== dir.ino
+          ) {
+            return null;
+          }
+        }
+        const chunkSize = Math.min(16_384, maxBytes + 1);
+        const chunk = Buffer.allocUnsafe(chunkSize);
+        const chunks: Buffer[] = [];
+        let total = 0;
+        while (true) {
+          const budget = maxBytes + 1 - total;
+          const toRead = Math.min(chunk.length, budget);
+          if (toRead <= 0) {
+            return null;
+          }
+          const bytesRead = readSync(fd, chunk, 0, toRead, null);
+          if (bytesRead === 0) break;
+          total += bytesRead;
+          if (total > maxBytes) {
+            return null;
+          }
+          chunks.push(Buffer.from(chunk.subarray(0, bytesRead)));
+        }
+        return Buffer.concat(chunks, total);
       } finally {
         if (fd !== null) {
-          try {
-            closeSync(fd);
-          } catch (err) {
-            void err;
-          }
+          closeSync(fd);
         }
       }
     },
@@ -114,17 +183,58 @@ function isAllowlistedRootFile(name: string): boolean {
   return ALLOWLIST_FILENAMES.has(lower);
 }
 
-function resolveSourceDir(
-  homeDir: string,
+function resolveSourceSegments(
   sourceId: BringItOverSource["sourceId"],
-): { readonly dir: string; readonly label: string } | null {
+): { readonly segments: readonly string[]; readonly label: string } | null {
   if (sourceId === "hermes") {
-    return { dir: resolve(homeDir, ".hermes"), label: "Hermes" };
+    return { segments: [".hermes"], label: "Hermes" };
   }
   if (sourceId === "local_markdown") {
-    return { dir: resolve(homeDir, ".agentflow-desk", "bot-imports"), label: "로컬 마크다운 봇" };
+    return { segments: [".agentflow-desk", "bot-imports"], label: "로컬 마크다운 봇" };
   }
   return null;
+}
+
+function verifyRootFromCanonicalHome(
+  homeDir: string,
+  segments: readonly string[],
+  fsPort: BringItOverFsPort,
+): string | null {
+  let homeReal: string;
+  try {
+    const homePre = fsPort.lstat(homeDir);
+    if (homePre.isSymbolicLink() || !homePre.isDirectory()) return null;
+    homeReal = fsPort.realpath(homeDir);
+    const homeRealStat = fsPort.lstat(homeReal);
+    if (homeRealStat.isSymbolicLink() || !homeRealStat.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+
+  let current = homeReal;
+  for (const seg of segments) {
+    current = join(current, seg);
+    let st: Stats;
+    try {
+      st = fsPort.lstat(current);
+    } catch {
+      return null;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return null;
+    }
+  }
+
+  let rootReal: string;
+  try {
+    rootReal = fsPort.realpath(current);
+  } catch {
+    return null;
+  }
+  if (!isWithinRoot(homeReal, rootReal)) {
+    return null;
+  }
+  return rootReal;
 }
 
 export function detectBringItOverCandidates(
@@ -134,15 +244,9 @@ export function detectBringItOverCandidates(
   const candidates: Array<BringItOverSource["sourceId"]> = ["hermes", "local_markdown"];
   const results: BringItOverSource[] = [];
   for (const sourceId of candidates) {
-    const resolved = resolveSourceDir(homeDir, sourceId);
+    const resolved = resolveSourceSegments(sourceId);
     if (!resolved) continue;
-    let detected = false;
-    try {
-      const st = fsPort.lstat(resolved.dir);
-      detected = !st.isSymbolicLink() && st.isDirectory();
-    } catch {
-      detected = false;
-    }
+    const detected = verifyRootFromCanonicalHome(homeDir, resolved.segments, fsPort) !== null;
     results.push(
       BringItOverSourceSchema.parse({
         sourceId,
@@ -193,6 +297,17 @@ function scrubSecretLines(raw: string): string {
   return cleanLines.join("\n");
 }
 
+function tryParseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function extractNameAndSummary(
   sourceLabel: string,
   docs: ReadonlyArray<{ readonly relPath: string; readonly text: string }>,
@@ -204,8 +319,8 @@ function extractNameAndSummary(
   for (const doc of docs) {
     const lower = doc.relPath.toLowerCase();
     if (lower.endsWith(".json")) {
-      try {
-        const parsed = JSON.parse(doc.text) as Record<string, unknown>;
+      const parsed = tryParseJsonObject(doc.text);
+      if (parsed) {
         if (typeof parsed.name === "string" && parsed.name.trim()) {
           name = parsed.name.trim().slice(0, 80);
         }
@@ -219,8 +334,6 @@ function extractNameAndSummary(
         } else if (typeof parsed.instructions === "string" && parsed.instructions.trim()) {
           instructionChunks.push(parsed.instructions.trim());
         }
-      } catch (err) {
-        void err;
       }
     } else {
       const heading = /^#\s+(.+)$/m.exec(doc.text)?.[1]?.trim();
@@ -237,7 +350,7 @@ function extractNameAndSummary(
 
 export function previewBringItOver(input: BringItOverPreviewInput): BringItOverPreviewOutcome {
   const fsPort = input.fsPort ?? createDefaultBringItOverFsPort();
-  const resolved = resolveSourceDir(input.homeDir, input.sourceId);
+  const resolved = resolveSourceSegments(input.sourceId);
   if (!resolved) {
     return {
       ok: false,
@@ -247,24 +360,14 @@ export function previewBringItOver(input: BringItOverPreviewInput): BringItOverP
     };
   }
 
-  let rootReal: string;
-  try {
-    const rootStat = fsPort.lstat(resolved.dir);
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-      return {
-        ok: false,
-        code: "source_not_found",
-        messageKo: "가져올 수 있는 안전한 원본 디렉터리를 찾지 못했습니다.",
-        skippedPaths: [basename(resolved.dir)],
-      };
-    }
-    rootReal = fsPort.realpath(resolved.dir);
-  } catch {
+  const rootReal = verifyRootFromCanonicalHome(input.homeDir, resolved.segments, fsPort);
+  if (!rootReal) {
+    const leafName = resolved.segments[resolved.segments.length - 1] ?? input.sourceId;
     return {
       ok: false,
       code: "source_not_found",
-      messageKo: "가져올 수 있는 원본 디렉터리가 존재하지 않습니다.",
-      skippedPaths: [],
+      messageKo: "가져올 수 있는 안전한 원본 디렉터리를 찾지 못했습니다.",
+      skippedPaths: [basename(leafName)],
     };
   }
 
@@ -309,7 +412,7 @@ export function previewBringItOver(input: BringItOverPreviewInput): BringItOverP
       for (const sd of skillDirs) {
         if (importedDocs.length >= MAX_IMPORT_FILES) break;
         const relSkill = `skills/${sd.name}`;
-        if (sd.isSymbolicLink() || !sd.isDirectory() || isDenylistedSegment(sd.name)) {
+        if (isDenylistedSegment(sd.name) || sd.isSymbolicLink() || !sd.isDirectory()) {
           skippedPaths.push(relSkill);
           continue;
         }

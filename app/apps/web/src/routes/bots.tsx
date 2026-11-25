@@ -1,4 +1,9 @@
-import { type BotRealtimeEvent, isBotEnvelope } from "@codeden/contracts";
+import {
+  type BotRealtimeEvent,
+  isBotEnvelope,
+  type WorkBoardSnapshot,
+  type WorkBoardStreamMessage,
+} from "@codeden/contracts";
 import type {
   BotLibraryEntry,
   CompiledPageBundle,
@@ -13,6 +18,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
+import {
+  acceptFirstChatOnboarding,
+  fetchWorkBoardSnapshot,
+} from "@/components/bots/bot-templates-api";
 import {
   type BotRoomSummary,
   type BotRosterItem,
@@ -51,6 +60,7 @@ import { WorktreeCockpitPanel } from "@/components/bots/p45-worktrees/WorktreeCo
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { serverOrigin } from "@/lib/api";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { useConnectionStore } from "@/stores/connection";
 
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
 const MAX_RECENT_BOT_EVENTS = 64;
@@ -154,6 +164,12 @@ export function BotsPage({
   const [botFocusNonce, setBotFocusNonce] = useState(0);
   const [botRunsByBotId, setBotRunsByBotId] = useState<Record<string, BotRunSummaryRow[]>>({});
   const [runBusy, setRunBusy] = useState(false);
+  const [boardSnapshot, setBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
+  const [boardStreamMessage, setBoardStreamMessage] = useState<WorkBoardStreamMessage | null>(null);
+  const boardEpochRef = useRef(1);
+  const boardDeltaSeqRef = useRef(0);
+  const socketState = useConnectionStore((s) => s.socket);
+  const prevSocketStateRef = useRef(socketState);
 
   const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
   const pageScrollRef = useRef<HTMLDivElement>(null);
@@ -310,6 +326,20 @@ export function BotsPage({
 
   const triggerRefresh = useCallback(() => {
     void loadHydration();
+    void fetchWorkBoardSnapshot()
+      .then((snap) => {
+        if (
+          mountedRef.current &&
+          snap &&
+          typeof snap.epoch === "number" &&
+          Array.isArray(snap.rows)
+        ) {
+          boardEpochRef.current = Math.max(boardEpochRef.current, snap.epoch);
+          boardDeltaSeqRef.current = Math.max(boardDeltaSeqRef.current, snap.seq);
+          setBoardSnapshot(snap);
+        }
+      })
+      .catch(() => undefined);
     const currentBotId = effectiveSelectedBotIdRef.current;
     if (currentBotId) {
       void loadBotScope(currentBotId);
@@ -344,9 +374,12 @@ export function BotsPage({
 
       switch (event.type) {
         case "bot.estop_changed":
+          boardEpochRef.current = Math.max(boardEpochRef.current + 1, event.payload.estopEpoch);
+          boardDeltaSeqRef.current = 0;
           setStatus((prev) => ({
             estop: event.payload.active,
             estopEpoch: event.payload.estopEpoch,
+            guaranteeGrade: prev?.guaranteeGrade,
             runDriverRunning: prev?.runDriverRunning ?? false,
             classBEnabled: prev?.classBEnabled ?? false,
             arbiterOwner: prev?.arbiterOwner ?? null,
@@ -388,6 +421,42 @@ export function BotsPage({
                 : item,
             ),
           );
+          if (event.payload.runId) {
+            const nextSeq = ++boardDeltaSeqRef.current;
+            const parsedTs = Date.parse(event.ts);
+            const tsMs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
+            const upper = event.payload.state.toUpperCase();
+            const bucket =
+              upper === "NEEDS_YOU" || upper === "WAITING_APPROVAL"
+                ? "needs_you"
+                : upper === "RUNNING" || upper === "PRECHECK" || upper === "VERIFYING"
+                  ? "in_progress"
+                  : upper === "QUEUED"
+                    ? "planned"
+                    : "closed";
+            setBoardStreamMessage({
+              kind: "delta",
+              epoch: boardEpochRef.current,
+              seq: nextSeq,
+              asOf: tsMs,
+              upsertedRows: [
+                {
+                  truth: "bot",
+                  rowId: `bot:${event.payload.runId}`,
+                  bucket,
+                  botId: event.payload.botId,
+                  runId: event.payload.runId,
+                  botRunState: event.payload.state,
+                  deliverableSealed: false,
+                  title: event.payload.reason ?? event.payload.runId,
+                  unread: bucket === "needs_you",
+                  updatedAt: tsMs,
+                  stopReason: null,
+                },
+              ],
+              removedRowIds: [],
+            });
+          }
           break;
         case "bot.approval_resolved":
           setNeedsYouCards((prev) =>
@@ -438,8 +507,29 @@ export function BotsPage({
   }, [handleLiveBotEvent]);
 
   useEffect(() => {
+    const prev = prevSocketStateRef.current;
+    prevSocketStateRef.current = socketState;
+    if (prev !== "open" && socketState === "open") {
+      triggerRefresh();
+    }
+  }, [socketState, triggerRefresh]);
+
+  useEffect(() => {
     const controller = new AbortController();
     void loadHydration(controller.signal);
+    void fetchWorkBoardSnapshot()
+      .then((snap) => {
+        if (
+          mountedRef.current &&
+          !controller.signal.aborted &&
+          snap &&
+          typeof snap.epoch === "number" &&
+          Array.isArray(snap.rows)
+        ) {
+          setBoardSnapshot(snap);
+        }
+      })
+      .catch(() => undefined);
     return () => controller.abort();
   }, [loadHydration]);
 
@@ -898,13 +988,42 @@ export function BotsPage({
           estopActive={status?.estop === true}
           onRunBot={handleRunBot}
           onToggleRoutine={handleToggleRoutine}
+          boardSnapshot={boardSnapshot}
+          boardStreamMessage={boardStreamMessage}
+          guaranteeGrade={status?.guaranteeGrade ?? null}
+          estopEpoch={status?.estopEpoch ?? 0}
+          onAcceptFirstChatProposal={(botId, templateId) => {
+            void acceptFirstChatOnboarding(botId, templateId)
+              .then(() => {
+                triggerRefresh();
+              })
+              .catch((err) => {
+                setDispatchError(
+                  err instanceof Error ? err.message : "첫 대화 루틴 추가에 실패했습니다.",
+                );
+              });
+          }}
+          onRefreshWorkspace={triggerRefresh}
         />
 
         <BotPackGallery
           packs={packs}
+          selectedBotId={effectiveSelectedBotId}
           installingPackId={installingPackId}
           estopActive={status?.estop === true}
           onPreviewPack={handlePreviewPack}
+          onOpenCreateBot={() => {
+            setCreateError(null);
+            setCreateNonce((n) => n + 1);
+            setCreateModalOpen(true);
+          }}
+          onTemplateCommitted={(botId) => {
+            if (botId) {
+              setSelectedBotId(botId);
+              effectiveSelectedBotIdRef.current = botId;
+            }
+            triggerRefresh();
+          }}
         />
 
         {libraryEntries.length > 0 ? (

@@ -1,4 +1,6 @@
-import type { DatabaseSync } from "node:sqlite";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   type AfWorkRow,
   type BotTreeSummary,
@@ -11,6 +13,34 @@ import {
 } from "@codeden/contracts";
 import { SCOPE_TIER_BY_PROVIDER, scopeTierForProvider } from "@codeden/providers";
 
+export interface WorkBoardProjectionPort {
+  isInitialized(): boolean;
+  dumpSnapshot(): {
+    readonly projects: ReadonlyArray<{ readonly id: string }>;
+    readonly cards: ReadonlyArray<{
+      readonly project: string;
+      readonly key: string;
+      readonly card_state: string;
+      readonly title: string | null;
+      readonly run: string | null;
+    }>;
+    readonly runs: ReadonlyArray<{
+      readonly project: string;
+      readonly run: string;
+      readonly card_state: string;
+      readonly desired: string;
+      readonly row: unknown;
+    }>;
+  };
+  getBoardMeta(
+    projectId: string,
+  ):
+    | { readonly control?: { readonly hold?: { readonly mode: "pause" | "cancel" } | null } | null }
+    | null
+    | undefined;
+  getMeta(key: string): string | null;
+}
+
 export function classifyAfCardBucket(cardState: string): WorkBoardBucket {
   const upper = cardState.trim().toUpperCase();
   if (
@@ -21,13 +51,33 @@ export function classifyAfCardBucket(cardState: string): WorkBoardBucket {
   ) {
     return "needs_you";
   }
-  if (upper === "WORKING" || upper === "ABORTING" || upper === "RUNNING" || upper === "SUBMITTED") {
+  if (upper === "WORKING" || upper === "ABORTING" || upper === "RUNNING") {
     return "in_progress";
   }
-  if (upper === "QUEUED" || upper === "IDLE" || upper === "PAUSED" || upper === "PENDING") {
+  if (
+    upper === "QUEUED" ||
+    upper === "SUBMITTED" ||
+    upper === "IDLE" ||
+    upper === "PAUSED" ||
+    upper === "PENDING"
+  ) {
     return "planned";
   }
   return "closed";
+}
+
+function isActiveWorkingRow(row: WorkBoardRow): boolean {
+  if (row.truth === "bot") {
+    const upper = row.botRunState.trim().toUpperCase();
+    return (
+      upper === "PRECHECK" ||
+      upper === "RUNNING" ||
+      upper === "VERIFYING" ||
+      upper === "WAITING_DELEGATION"
+    );
+  }
+  const upper = row.cardState.trim().toUpperCase();
+  return upper === "WORKING" || upper === "RUNNING" || upper === "ABORTING";
 }
 
 export function classifyBotRunBucket(botRunState: string): WorkBoardBucket {
@@ -153,6 +203,8 @@ function parseCursor(
 
 export interface BuildWorkBoardSnapshotOptions {
   readonly db?: DatabaseSync;
+  readonly projectionDb?: WorkBoardProjectionPort | null;
+  readonly homeDir?: string;
   readonly epoch?: number;
   readonly seq?: number;
   readonly nowMs?: number;
@@ -161,6 +213,215 @@ export interface BuildWorkBoardSnapshotOptions {
   readonly search?: string;
   readonly cursor?: string;
   readonly limit?: number;
+}
+
+interface ProjectedAfRunInfo {
+  readonly cardState: string;
+  readonly desired: string;
+  readonly waitingOn: string;
+  readonly waitingKind: string | null;
+  readonly retryAt: number | null;
+  readonly pauseRequest: boolean;
+}
+
+interface ProjectedAfCardInfo {
+  readonly cardState: string;
+  readonly title: string | null;
+}
+
+interface AfProjectionLookup {
+  readonly cardsByKey: ReadonlyMap<string, ProjectedAfCardInfo>;
+  readonly cardsByRun: ReadonlyMap<string, ProjectedAfCardInfo>;
+  readonly runsByKey: ReadonlyMap<string, ProjectedAfRunInfo>;
+  readonly holdByProject: ReadonlyMap<string, "pause" | "cancel" | null>;
+  readonly globalHoldMode: "pause" | "cancel" | null;
+}
+
+function emptyAfProjectionLookup(): AfProjectionLookup {
+  return {
+    cardsByKey: new Map(),
+    cardsByRun: new Map(),
+    runsByKey: new Map(),
+    holdByProject: new Map(),
+    globalHoldMode: null,
+  };
+}
+
+function parseAfRunRowFields(
+  rowJson: unknown,
+  fallbackCardState: string,
+  fallbackDesired: string,
+): ProjectedAfRunInfo {
+  const row =
+    typeof rowJson === "object" && rowJson !== null ? (rowJson as Record<string, unknown>) : {};
+  const waiting =
+    typeof row.waiting === "object" && row.waiting !== null
+      ? (row.waiting as Record<string, unknown>)
+      : null;
+  return {
+    cardState: typeof row.card_state === "string" ? row.card_state : fallbackCardState,
+    desired: typeof row.desired === "string" ? row.desired : fallbackDesired,
+    waitingOn: typeof row.waiting_on === "string" ? row.waiting_on : "",
+    waitingKind: typeof waiting?.kind === "string" ? waiting.kind : null,
+    retryAt: typeof waiting?.retry_at === "number" ? waiting.retry_at : null,
+    pauseRequest: row.pause_request === true,
+  };
+}
+
+function loadAfProjectionLookup(
+  projectionDb?: WorkBoardProjectionPort | null,
+  homeDir?: string,
+): AfProjectionLookup {
+  if (projectionDb?.isInitialized()) {
+    const dump = projectionDb.dumpSnapshot();
+    const cardsByKey = new Map<string, ProjectedAfCardInfo>();
+    const cardsByRun = new Map<string, ProjectedAfCardInfo>();
+    for (const c of dump.cards) {
+      const info = { cardState: c.card_state, title: c.title };
+      cardsByKey.set(`${c.project}:${c.key}`, info);
+      if (c.run) {
+        cardsByRun.set(`${c.project}:${c.run}`, info);
+      }
+    }
+    const runsByKey = new Map<string, ProjectedAfRunInfo>();
+    for (const r of dump.runs) {
+      runsByKey.set(`${r.project}:${r.run}`, parseAfRunRowFields(r.row, r.card_state, r.desired));
+    }
+    const holdByProject = new Map<string, "pause" | "cancel" | null>();
+    for (const p of dump.projects) {
+      const meta = projectionDb.getBoardMeta(p.id);
+      holdByProject.set(p.id, meta?.control?.hold?.mode ?? null);
+    }
+    let globalHoldMode: "pause" | "cancel" | null = null;
+    const globalRaw = projectionDb.getMeta("global_json");
+    if (globalRaw) {
+      try {
+        const parsed = JSON.parse(globalRaw) as { hold?: { mode?: "pause" | "cancel" } | null };
+        globalHoldMode = parsed?.hold?.mode ?? null;
+      } catch {
+        globalHoldMode = null;
+      }
+    }
+    return { cardsByKey, cardsByRun, runsByKey, holdByProject, globalHoldMode };
+  }
+
+  if (!homeDir) return emptyAfProjectionLookup();
+  const dbPath = join(homeDir, "projection.db");
+  if (!existsSync(dbPath)) return emptyAfProjectionLookup();
+
+  let roDb: DatabaseSync | null = null;
+  try {
+    roDb = new DatabaseSync(dbPath, { readOnly: true });
+    if (!hasTable(roDb, "cards") || !hasTable(roDb, "runs")) {
+      return emptyAfProjectionLookup();
+    }
+    const cardsByKey = new Map<string, ProjectedAfCardInfo>();
+    const cardsByRun = new Map<string, ProjectedAfCardInfo>();
+    const cardRows = roDb
+      .prepare("SELECT project, card_key, card_state, title, run FROM cards")
+      .all() as Array<{
+      readonly project: string;
+      readonly card_key: string;
+      readonly card_state: string;
+      readonly title: string | null;
+      readonly run: string | null;
+    }>;
+    for (const c of cardRows) {
+      const info = { cardState: c.card_state, title: c.title };
+      cardsByKey.set(`${c.project}:${c.card_key}`, info);
+      if (c.run) {
+        cardsByRun.set(`${c.project}:${c.run}`, info);
+      }
+    }
+    const runsByKey = new Map<string, ProjectedAfRunInfo>();
+    const runRows = roDb
+      .prepare("SELECT project, run, card_state, desired, row_json FROM runs")
+      .all() as Array<{
+      readonly project: string;
+      readonly run: string;
+      readonly card_state: string;
+      readonly desired: string;
+      readonly row_json: string;
+    }>;
+    for (const r of runRows) {
+      let parsedRow: unknown = {};
+      try {
+        parsedRow = JSON.parse(r.row_json);
+      } catch {
+        parsedRow = {};
+      }
+      runsByKey.set(
+        `${r.project}:${r.run}`,
+        parseAfRunRowFields(parsedRow, r.card_state, r.desired),
+      );
+    }
+    const holdByProject = new Map<string, "pause" | "cancel" | null>();
+    let globalHoldMode: "pause" | "cancel" | null = null;
+    if (hasTable(roDb, "meta")) {
+      const metaRows = roDb.prepare("SELECT key, value FROM meta").all() as Array<{
+        readonly key: string;
+        readonly value: string;
+      }>;
+      for (const m of metaRows) {
+        if (m.key === "global_json") {
+          try {
+            const parsed = JSON.parse(m.value) as { hold?: { mode?: "pause" | "cancel" } | null };
+            globalHoldMode = parsed?.hold?.mode ?? null;
+          } catch {
+            globalHoldMode = null;
+          }
+        } else if (m.key.startsWith("project_board_meta:")) {
+          const projectId = m.key.slice("project_board_meta:".length);
+          try {
+            const parsed = JSON.parse(m.value) as {
+              control?: { hold?: { mode?: "pause" | "cancel" } | null };
+            };
+            holdByProject.set(projectId, parsed?.control?.hold?.mode ?? null);
+          } catch {
+            holdByProject.set(projectId, null);
+          }
+        }
+      }
+    }
+    return { cardsByKey, cardsByRun, runsByKey, holdByProject, globalHoldMode };
+  } catch {
+    return emptyAfProjectionLookup();
+  } finally {
+    roDb?.close();
+  }
+}
+
+function deriveAfStopReason(input: {
+  readonly globalEstop: { readonly active: boolean; readonly epoch: number };
+  readonly globalHoldMode: "pause" | "cancel" | null;
+  readonly projectHoldMode: "pause" | "cancel" | null;
+  readonly cardState: string;
+  readonly afRun?: ProjectedAfRunInfo;
+}): StopReason | null {
+  if (input.globalEstop.active || input.cardState.toUpperCase() === "ESTOPPED") {
+    return { kind: "estop", estopEpoch: input.globalEstop.epoch };
+  }
+  if (input.afRun?.waitingKind === "provider_backoff") {
+    return {
+      kind: "provider_backoff",
+      retryAt: input.afRun.retryAt,
+      autoResumeEligible: input.afRun.retryAt !== null,
+    };
+  }
+  if (input.afRun?.waitingOn === "budget") {
+    return { kind: "budget_halt", messageKo: "설정된 작업 토큰 예산 한도에 도달했습니다." };
+  }
+  if (
+    input.globalHoldMode === "pause" ||
+    input.projectHoldMode === "pause" ||
+    input.afRun?.pauseRequest ||
+    input.afRun?.desired === "paused" ||
+    input.afRun?.desired === "held" ||
+    input.cardState.toUpperCase() === "PAUSED"
+  ) {
+    return { kind: "human_hold", mode: "paused" };
+  }
+  return null;
 }
 
 export function buildWorkBoardSnapshot(opts: BuildWorkBoardSnapshotOptions): WorkBoardSnapshot {
@@ -219,8 +480,7 @@ export function buildWorkBoardSnapshot(opts: BuildWorkBoardSnapshotOptions): Wor
           `SELECT run_id, type, payload_json
              FROM bot_run_events
             WHERE type IN ('run.prompt', 'run.outcome', 'run.state_changed')
-            ORDER BY seq DESC
-            LIMIT 500`,
+            ORDER BY seq DESC`,
         )
         .all() as Array<{
         readonly run_id: string;
@@ -262,8 +522,7 @@ export function buildWorkBoardSnapshot(opts: BuildWorkBoardSnapshotOptions): Wor
       .prepare(
         `SELECT run_id, bot_id, domain, state, tokens_used, token_budget, updated_at
            FROM bot_runs
-          ORDER BY updated_at DESC, rowid DESC
-          LIMIT 250`,
+          ORDER BY updated_at DESC, rowid DESC`,
       )
       .all() as Array<{
       readonly run_id: string;
@@ -307,12 +566,12 @@ export function buildWorkBoardSnapshot(opts: BuildWorkBoardSnapshotOptions): Wor
   }
 
   if (hasTable(db, "af_delegations")) {
+    const afProjection = loadAfProjectionLookup(opts.projectionDb, opts.homeDir);
     const delegations = db
       .prepare(
         `SELECT delegation_id, bot_id, step_id, repo_id, af_run_id, status, observed_at
            FROM af_delegations
-          ORDER BY COALESCE(observed_at, 0) DESC, delegation_id DESC
-          LIMIT 250`,
+          ORDER BY COALESCE(observed_at, 0) DESC, delegation_id DESC`,
       )
       .all() as Array<{
       readonly delegation_id: string;
@@ -324,7 +583,24 @@ export function buildWorkBoardSnapshot(opts: BuildWorkBoardSnapshotOptions): Wor
       readonly observed_at: number | null;
     }>;
     for (const del of delegations) {
-      const bucket = classifyAfCardBucket(del.status);
+      const cardKey = `bot:${del.step_id}`;
+      const projectedCard =
+        afProjection.cardsByKey.get(`${del.repo_id}:${cardKey}`) ??
+        (del.af_run_id
+          ? afProjection.cardsByRun.get(`${del.repo_id}:${del.af_run_id}`)
+          : undefined);
+      const projectedRun = del.af_run_id
+        ? afProjection.runsByKey.get(`${del.repo_id}:${del.af_run_id}`)
+        : undefined;
+      const cardState = projectedCard?.cardState ?? projectedRun?.cardState ?? del.status;
+      const bucket = classifyAfCardBucket(cardState);
+      const stopReason = deriveAfStopReason({
+        globalEstop,
+        globalHoldMode: afProjection.globalHoldMode,
+        projectHoldMode: afProjection.holdByProject.get(del.repo_id) ?? null,
+        cardState,
+        afRun: projectedRun,
+      });
       const row: AfWorkRow = {
         truth: "af",
         rowId: `af:${del.delegation_id}`,
@@ -333,12 +609,14 @@ export function buildWorkBoardSnapshot(opts: BuildWorkBoardSnapshotOptions): Wor
         delegationId: del.delegation_id,
         projectId: del.repo_id,
         afRunId: del.af_run_id,
-        cardKey: `bot:${del.step_id}`,
-        cardState: del.status,
-        title: `${del.repo_id} · ${del.af_run_id ?? del.delegation_id}`,
+        cardKey,
+        cardState,
+        title: (
+          projectedCard?.title ?? `${del.repo_id} · ${del.af_run_id ?? del.delegation_id}`
+        ).slice(0, 160),
         unread: bucket === "needs_you",
         updatedAt: del.observed_at === null ? nowMs : Number(del.observed_at),
-        stopReason: null,
+        stopReason,
       };
       allRows.push(row);
     }
@@ -351,7 +629,7 @@ export function buildWorkBoardSnapshot(opts: BuildWorkBoardSnapshotOptions): Wor
   let totalWorking = 0;
   let totalNeedsYou = 0;
   for (const row of allRows) {
-    if (row.bucket === "in_progress") {
+    if (isActiveWorkingRow(row)) {
       totalWorking += 1;
       if (row.botId) {
         botWorking.set(row.botId, (botWorking.get(row.botId) ?? 0) + 1);

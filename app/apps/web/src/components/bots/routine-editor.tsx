@@ -18,6 +18,7 @@ export interface RoutineEditorItem {
   readonly promptMd?: string;
   readonly scheduleMode?: "daily" | "weekly" | "interval" | "off" | "first_chat";
   readonly timeOfDay?: string;
+  readonly daysOfWeek?: readonly string[];
   readonly cron?: string | null;
 }
 
@@ -27,7 +28,18 @@ export interface RoutineEditorProps {
   readonly estopActive?: boolean;
   readonly onToggleRoutine?: (routineId: string, paused: boolean) => void;
   readonly onDryRunComplete?: (result: RoutineSafeDryRunResult) => void;
+  readonly onRoutineSaved?: () => void;
 }
+
+const WEEKDAY_CHOICES: ReadonlyArray<{ readonly key: string; readonly label: string }> = [
+  { key: "mon", label: "월" },
+  { key: "tue", label: "화" },
+  { key: "wed", label: "수" },
+  { key: "thu", label: "목" },
+  { key: "fri", label: "금" },
+  { key: "sat", label: "토" },
+  { key: "sun", label: "일" },
+];
 
 export function RoutineEditor({
   botId,
@@ -35,6 +47,7 @@ export function RoutineEditor({
   estopActive = false,
   onToggleRoutine,
   onDryRunComplete,
+  onRoutineSaved,
 }: RoutineEditorProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
@@ -43,6 +56,7 @@ export function RoutineEditor({
     "daily" | "weekly" | "interval" | "off" | "first_chat"
   >("daily");
   const [timeDraft, setTimeDraft] = useState("09:00");
+  const [daysOfWeek, setDaysOfWeek] = useState<string[]>(["mon", "wed", "fri"]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [dryRunResultById, setDryRunResultById] = useState<Record<string, RoutineSafeDryRunResult>>(
     {},
@@ -55,7 +69,18 @@ export function RoutineEditor({
     setPromptDraft(routine.promptMd ?? "");
     setScheduleMode(routine.scheduleMode ?? "daily");
     setTimeDraft(routine.timeOfDay ?? "09:00");
+    setDaysOfWeek(
+      routine.daysOfWeek && routine.daysOfWeek.length > 0
+        ? [...routine.daysOfWeek]
+        : ["mon", "wed", "fri"],
+    );
     setErrorMsg(null);
+  };
+
+  const toggleWeekday = (dayKey: string) => {
+    setDaysOfWeek((prev) =>
+      prev.includes(dayKey) ? prev.filter((d) => d !== dayKey) : [...prev, dayKey],
+    );
   };
 
   const handleSave = async (routineId: string) => {
@@ -67,8 +92,10 @@ export function RoutineEditor({
         ...(promptDraft.trim() ? { promptMd: promptDraft.trim() } : {}),
         scheduleMode,
         ...(timeDraft.trim() ? { timeOfDay: timeDraft.trim() } : {}),
+        ...(scheduleMode === "weekly" ? { daysOfWeek } : {}),
       });
       setEditingId(null);
+      onRoutineSaved?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "루틴 저장에 실패했습니다.");
     } finally {
@@ -222,6 +249,28 @@ export function RoutineEditor({
                     />
                   </label>
                 </div>
+                {scheduleMode === "weekly" ? (
+                  <div className="flex flex-col gap-1">
+                    <span className="font-semibold text-muted-foreground">실행 요일</span>
+                    <div className="flex flex-wrap gap-1">
+                      {WEEKDAY_CHOICES.map((day) => {
+                        const selected = daysOfWeek.includes(day.key);
+                        return (
+                          <button
+                            key={day.key}
+                            type="button"
+                            data-testid={`routine-weekday-${day.key}`}
+                            aria-pressed={selected}
+                            onClick={() => toggleWeekday(day.key)}
+                            className={`${selected ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-[11px]`}
+                          >
+                            {day.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
                 <label className="flex flex-col gap-1">
                   <span className="font-semibold text-muted-foreground">실행 지침</span>
                   <textarea
