@@ -355,6 +355,7 @@ async function startServerWithLock(
     botDb: database.client,
     botRunDriver,
     botPlatform,
+    botRealtimeHub: hub,
     runnerStatus,
     inboxSnapshot: afInbox.httpSnapshot,
     afInboxCount: afInbox.httpCount,

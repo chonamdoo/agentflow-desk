@@ -12,7 +12,9 @@ import {
   P45_WORKFLOW_LIMITS,
   P45ExternalEffectKindSchema,
   P45ExternalEffectStateSchema,
+  PageCompileInputSchema,
   SafeAbsolutePathSchema,
+  SafeEntityIdSchema,
   SHA256_HEX_RE,
   type WalkthroughEdge,
   type WalkthroughGraph,
@@ -56,6 +58,7 @@ import {
   createBotComputerStreamHub,
   createComputerSseResponse,
 } from "../bots-computer-stream";
+import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import { assertDestinationAllowed } from "../security/ssrf-policy";
 
 export type BotsP45ActorKind = "desktop_owner" | "mobile_owner" | "mobile_readonly";
@@ -71,6 +74,7 @@ export interface BotsP45RoutesDeps {
   readonly db?: DatabaseSync;
   readonly homeDir?: string;
   readonly botPlatform?: BotPlatformWiring;
+  readonly broadcaster?: BotRealtimeBroadcaster;
   readonly computerStream?: BotComputerStreamHub;
   readonly watchFetcher?: WatchFetchPort;
   readonly getWalkthroughGraph?: (
@@ -106,6 +110,8 @@ export interface BackupListEntry {
 
 const SAFE_BACKUP_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.afbk$/;
 const SAFE_NODE_ID_CLEAN_RE = /[^a-zA-Z0-9._-]/g;
+
+const SavePageBodySchema = PageCompileInputSchema.omit({ botId: true, version: true }).strict();
 
 const CreateWorkflowBodySchema = z
   .object({
@@ -937,6 +943,143 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
         bundle: readRes.bundle,
       });
     })
+    .post("/:botId/pages", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      const homeDir = requireHomeDir(c);
+      if (homeDir instanceof Response) return homeDir;
+      if (isEstopActive(db)) {
+        return c.json(
+          { error: { code: "E_ESTOP", message: "Page mutation blocked while estop is active" } },
+          409,
+        );
+      }
+
+      const botId = c.req.param("botId");
+      if (!SafeEntityIdSchema.safeParse(botId).success) {
+        return c.json({ error: { code: "invalid_bot_id", message: "Invalid bot ID" } }, 400);
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = SavePageBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_page_request",
+              message: parsed.error.issues[0]?.message ?? "Invalid page compile request",
+            },
+          },
+          400,
+        );
+      }
+
+      const nowMs = clock();
+      const store = new PageStore(db, homeDir);
+      const existed = Boolean(store.getRecord(parsed.data.pageId));
+      try {
+        const saved = store.saveCompiledPage({
+          ownerId: actor.id,
+          compileInput: {
+            ...parsed.data,
+            botId,
+          },
+          nowMs,
+        });
+        deps.broadcaster?.emitPageUpdated({
+          pageId: saved.record.pageId,
+          botId: saved.record.botId,
+          title: saved.record.title,
+          visibility: saved.record.visibility,
+          action: existed ? "updated" : "created",
+          bundleSha256: saved.record.compiledSha256,
+          updatedAt: new Date(saved.record.updatedAt).toISOString(),
+        });
+        c.header("Content-Security-Policy", saved.bundle.cspHeader);
+        c.header("X-Content-Type-Options", "nosniff");
+        return c.json(
+          {
+            page: {
+              pageId: saved.record.pageId,
+              botId: saved.record.botId,
+              ownerId: saved.record.ownerId,
+              title: saved.record.title,
+              sourceKind: saved.record.sourceKind,
+              currentVersion: saved.record.currentVersion,
+              approvedVersion: saved.record.approvedVersion,
+              visibility: saved.record.visibility,
+              expiresAt: saved.record.expiresAt,
+              revokedAt: saved.record.revokedAt,
+              compiledSha256: saved.record.compiledSha256,
+              updatedAt: saved.record.updatedAt,
+            },
+            bundle: saved.bundle,
+          },
+          existed ? 200 : 201,
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Failed to save compiled page";
+        const status = message === "page_ownership_mismatch" ? 403 : 400;
+        return c.json({ error: { code: "page_save_failed", message } }, status);
+      }
+    })
+    .post("/:botId/pages/:pageId/revoke", (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      const homeDir = requireHomeDir(c);
+      if (homeDir instanceof Response) return homeDir;
+
+      if (!hasTable(db, "bot_pages")) {
+        return c.json({ error: { code: "page_not_found", message: "Page not found" } }, 404);
+      }
+
+      const botId = c.req.param("botId");
+      const pageId = c.req.param("pageId");
+      const nowMs = clock();
+      const store = new PageStore(db, homeDir, { ensureSchema: false });
+      const existing = store.getRecord(pageId);
+      if (!existing || existing.botId !== botId) {
+        return c.json({ error: { code: "page_not_found", message: "Page not found" } }, 404);
+      }
+      const revoked = store.revokePageShare({
+        pageId,
+        ownerId: actor.id,
+        nowMs,
+      });
+      if (!revoked) {
+        return c.json(
+          {
+            error: {
+              code: "page_ownership_mismatch",
+              message: "Only the page owner can revoke this page",
+            },
+          },
+          403,
+        );
+      }
+      deps.broadcaster?.emitPageUpdated({
+        pageId: revoked.pageId,
+        botId: revoked.botId,
+        title: revoked.title,
+        visibility: revoked.visibility,
+        action: "revoked",
+        bundleSha256: revoked.compiledSha256,
+        updatedAt: new Date(revoked.updatedAt).toISOString(),
+      });
+      return c.json({
+        revoked: true as const,
+        page: {
+          pageId: revoked.pageId,
+          botId: revoked.botId,
+          visibility: revoked.visibility,
+          revokedAt: revoked.revokedAt,
+          updatedAt: revoked.updatedAt,
+        },
+      });
+    })
     .get("/:botId/walkthrough", async (c) => {
       const actor = requireReadActor(c);
       if (actor instanceof Response) return actor;
@@ -1160,6 +1303,13 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
             policyEpoch,
             nowMs,
           });
+          deps.broadcaster?.emitWorkflowUpdated({
+            workflowId: outcome.run.workflowId,
+            botId: outcome.run.botId,
+            runId: outcome.run.workflowRunId,
+            state: outcome.run.status,
+            updatedAt: new Date(outcome.run.updatedAt).toISOString(),
+          });
           return c.json({ workflowRun: outcome.run, outcome }, 201);
         }
         const store = new WorkflowStore(db);
@@ -1176,6 +1326,13 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
           authorityCeiling: effectiveCeiling,
           policyEpoch,
           nowMs,
+        });
+        deps.broadcaster?.emitWorkflowUpdated({
+          workflowId: workflowRun.workflowId,
+          botId: workflowRun.botId,
+          runId: workflowRun.workflowRunId,
+          state: workflowRun.status,
+          updatedAt: new Date(workflowRun.updatedAt).toISOString(),
         });
         return c.json({ workflowRun }, 201);
       } catch (err) {
@@ -1279,6 +1436,13 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
             404,
           );
         }
+        const watchCursor = outbox.getWatchCursor(parsed.data.watchId);
+        if (watchCursor) {
+          deps.broadcaster?.emitBotUpdated({
+            botId: watchCursor.botId,
+            action: "updated",
+          });
+        }
         return c.json({
           watchId: parsed.data.watchId,
           watchDisabled: parsed.data.disabled,
@@ -1293,6 +1457,10 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
       });
       const result = await evaluator.evaluateTick(parsed.data.spec, nowMs);
       const cursor = outbox.getWatchCursor(parsed.data.spec.watchId);
+      deps.broadcaster?.emitBotUpdated({
+        botId: parsed.data.spec.botId,
+        action: "updated",
+      });
       const statusCode = result.outcome === "baseline_recorded" ? 201 : 200;
       return c.json({ result, cursor }, statusCode);
     })
@@ -1388,6 +1556,12 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
           maxHops: snapshot.maxHops,
           chainTokenBudget: snapshot.chainTokenBudget,
         };
+        for (const memberBotId of new Set(data.memberBotIds)) {
+          deps.broadcaster?.emitBotUpdated({
+            botId: memberBotId,
+            action: "updated",
+          });
+        }
         return c.json({ room }, 201);
       } catch (err) {
         if (err instanceof RoomRouterError) {

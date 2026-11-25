@@ -13,6 +13,7 @@ import {
   GuardModeSchema,
   ImportBundleFileSchema,
   ImportFormatSchema,
+  P45DeliverableTypeSchema,
   Sha256HexSchema,
   VaultRefSchema,
 } from "@codeden/contracts/bots";
@@ -55,6 +56,7 @@ import {
   BotWorktreeManagerError,
 } from "../bots/worktrees/bot-worktree-manager";
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
+import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 
 export interface BotRouteActor {
   readonly kind: "desktop_owner" | "mobile_owner" | "mobile_readonly";
@@ -66,6 +68,7 @@ export interface BotsRoutesDeps {
   readonly runDriver?: P45RunDriver;
   readonly botPlatform?: BotPlatformWiring;
   readonly worktreeManager?: BotWorktreeManager;
+  readonly broadcaster?: BotRealtimeBroadcaster;
   readonly resolveActor: (c: Context) => BotRouteActor | undefined;
 }
 
@@ -694,6 +697,14 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           capabilities: parsed.data.capabilities,
           guards: parsed.data.guards,
         });
+        deps.broadcaster?.emitBotUpdated({
+          botId: result.bot.botId,
+          slug: result.bot.slug,
+          displayName: result.bot.displayName,
+          state: result.bot.state,
+          policyEpoch: result.bot.policyEpoch,
+          action: "created",
+        });
         return c.json({ bot: result.bot, warnings: result.warnings }, 201);
       } catch (err) {
         if (err instanceof BotStoreError) {
@@ -1200,6 +1211,12 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           estopStore.writeEstopState({ estopped: false, estopEpoch: currentEpoch });
           return { estopEpoch: currentEpoch, pausedBots: estoppedBefore };
         });
+        deps.broadcaster?.emitEstopChanged({
+          active: false,
+          estopEpoch: cleared.estopEpoch,
+          channel: "desktop",
+          reason: parsed.data.reason ? parsed.data.reason.slice(0, 256) : null,
+        });
         return c.json({
           estop: false as const,
           estopEpoch: cleared.estopEpoch,
@@ -1222,6 +1239,12 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           return result;
         });
         void botPlatform.credentialBroker.isEstopped;
+        deps.broadcaster?.emitEstopChanged({
+          active: true,
+          estopEpoch: engaged.estopEpoch,
+          channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
+          reason: parsed.data.reason ? parsed.data.reason.slice(0, 256) : null,
+        });
         return c.json({
           estop: true as const,
           ...engaged,
@@ -1289,6 +1312,13 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           estoppedRuns,
           updatedSteps,
         };
+      });
+
+      deps.broadcaster?.emitEstopChanged({
+        active: true,
+        estopEpoch: engaged.estopEpoch,
+        channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
+        reason: parsed.data.reason ? parsed.data.reason.slice(0, 256) : null,
       });
 
       return c.json({
@@ -1743,6 +1773,22 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           return latest;
         });
 
+        deps.broadcaster?.emitBotUpdated({
+          botId: updated.botId,
+          slug: updated.slug,
+          displayName: updated.displayName,
+          state: updated.state,
+          policyEpoch: updated.policyEpoch,
+          action: "updated",
+        });
+        if (updated.state !== existing.state) {
+          deps.broadcaster?.emitBotStatusChanged({
+            botId: updated.botId,
+            previousState: existing.state,
+            state: updated.state,
+          });
+        }
+
         return c.json({ bot: updated });
       } catch (err) {
         if (err instanceof BotStoreError) {
@@ -1775,14 +1821,28 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const botId = c.req.param("botId");
       const botStore = new BotStore(db, { skipSchemaInit: true });
       try {
-        const archived = runInSavepointTx(db, () => {
+        const archivedOutcome = runInSavepointTx(db, () => {
+          const prior = botStore.getBot(botId);
           const result = botStore.archiveBot(botId);
           if (deps.botPlatform) {
             deps.botPlatform.ticketStore.bumpPolicyEpoch(botId, result.policyEpoch);
           }
-          return result;
+          return { previousState: prior?.state ?? null, bot: result };
         });
-        return c.json({ archived: true as const, bot: archived });
+        deps.broadcaster?.emitBotUpdated({
+          botId: archivedOutcome.bot.botId,
+          slug: archivedOutcome.bot.slug,
+          displayName: archivedOutcome.bot.displayName,
+          state: archivedOutcome.bot.state,
+          policyEpoch: archivedOutcome.bot.policyEpoch,
+          action: "archived",
+        });
+        deps.broadcaster?.emitBotStatusChanged({
+          botId: archivedOutcome.bot.botId,
+          previousState: archivedOutcome.previousState,
+          state: archivedOutcome.bot.state,
+        });
+        return c.json({ archived: true as const, bot: archivedOutcome.bot });
       } catch (err) {
         if (err instanceof BotStoreError) {
           return c.json(
@@ -1860,6 +1920,17 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         ttlMs: parsed.data.ttlMs,
         nowMs: Date.now(),
       });
+      deps.broadcaster?.emitApprovalCreated({
+        approvalId: approval.approvalId,
+        botId: `install:${approval.intentId}`.slice(0, 128),
+        runId: approval.intentId,
+        actionId: "pack_install",
+        actionClass: "write_scoped",
+        reversible: false,
+        tainted: false,
+        policyEpoch: approval.policyEpoch,
+        expiresAt: new Date(approval.expiresAt).toISOString(),
+      });
       return c.json({ approval }, 201);
     })
     .post("/packs/install-approvals/:approvalId/approve", async (c) => {
@@ -1897,6 +1968,26 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           },
           409,
         );
+      }
+      if (hasTable(deps.db, "owner_install_approvals")) {
+        const installRow = deps.db
+          .prepare(
+            "SELECT intent_id, policy_epoch FROM owner_install_approvals WHERE approval_id = ?",
+          )
+          .get(approvalId) as
+          | { readonly intent_id: string; readonly policy_epoch: number }
+          | undefined;
+        if (installRow) {
+          deps.broadcaster?.emitApprovalResolved({
+            approvalId,
+            botId: `install:${installRow.intent_id}`.slice(0, 128),
+            runId: installRow.intent_id,
+            status: "approved",
+            channel: "desktop",
+            resolvedBy: actor.id,
+            policyEpoch: installRow.policy_epoch,
+          });
+        }
       }
       return c.json({ approved: true as const, approvalId });
     })
@@ -1938,6 +2029,22 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           { error: { code: result.code, message: `Pack commit rejected: ${result.code}` } },
           status,
         );
+      }
+      if (result.botId) {
+        const botStore = new BotStore(deps.db, { skipSchemaInit: true });
+        const provisioned = botStore.getBot(result.botId);
+        deps.broadcaster?.emitBotUpdated({
+          botId: result.botId,
+          ...(provisioned
+            ? {
+                slug: provisioned.slug,
+                displayName: provisioned.displayName,
+                state: provisioned.state,
+                policyEpoch: provisioned.policyEpoch,
+              }
+            : {}),
+          action: "created",
+        });
       }
       return c.json(result);
     })
@@ -2010,10 +2117,11 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           clock: { nowMs: () => Date.now() },
         });
 
+      const resolvedRunId = body.runId?.trim() || `skill-approve:${botId}:${skillId}`;
       const res = skillLoader.approveSkillScript({
         ownerId: actor.id,
         botId,
-        runId: body.runId?.trim() || `skill-approve:${botId}:${skillId}`,
+        runId: resolvedRunId,
         skillId,
         relPath: body.relPath,
         approvalId: body.approvalId.trim(),
@@ -2033,6 +2141,15 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           status,
         );
       }
+      deps.broadcaster?.emitApprovalResolved({
+        approvalId: body.approvalId.trim(),
+        botId,
+        runId: resolvedRunId,
+        status: "consumed",
+        channel: "desktop",
+        resolvedBy: actor.id,
+        policyEpoch: botRow.policy_epoch,
+      });
       return c.json({
         approved: true as const,
         botId,
@@ -2081,6 +2198,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
               409,
             );
           }
+          deps.broadcaster?.emitBotUpdated({
+            botId,
+            action: "updated",
+          });
           return c.json({
             retired: true as const,
             worktreeId,
@@ -2092,6 +2213,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           store.transitionWorktreeStatus(worktreeId, [existing.status], "RELEASING");
         }
         const tombstone = store.retireWorktree(worktreeId, "owner_force_delete");
+        deps.broadcaster?.emitBotUpdated({
+          botId,
+          action: "updated",
+        });
         return c.json({ retired: true as const, worktreeId, tombstone });
       } catch (err) {
         if (err instanceof WorktreeStoreError || err instanceof BotWorktreeManagerError) {
@@ -2315,18 +2440,42 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           );
         }
         try {
+          const previousTakeoverState = deps.botPlatform.takeover.getState();
+          const resolveControlTargetBotId = (): string => {
+            const openCard = deps.botPlatform?.takeover
+              .listCards()
+              .find((card) => card.status === "open");
+            if (openCard) return openCard.botId;
+            if (deps.db && hasTable(deps.db, "bots")) {
+              const row = deps.db
+                .prepare(
+                  "SELECT bot_id FROM bots WHERE state != 'archived' ORDER BY CASE WHEN kind = 'primary' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+                )
+                .get() as { readonly bot_id?: string } | undefined;
+              if (row?.bot_id) return row.bot_id;
+            }
+            return "platform";
+          };
           if (parsed.data.kind === "verify_handback") {
             const verified = deps.botPlatform.takeover.completeHandbackVerification({
               observation: parsed.data.observation,
               pinnedOrigins: parsed.data.pinnedOrigins,
               requireExplicitMaskRegistration: parsed.data.requireExplicitMaskRegistration,
             });
+            const nextTakeoverState = deps.botPlatform.takeover.getState();
+            deps.broadcaster?.emitBotStatusChanged({
+              botId: resolveControlTargetBotId(),
+              previousState: previousTakeoverState,
+              state: nextTakeoverState,
+              computerState: deriveComputerState(nextTakeoverState),
+              reason: "verify_handback",
+            });
             return c.json({
               dispatched: true as const,
               kind: "verify_handback" as const,
               verified,
               arbiterOwner: deps.botPlatform.arbiter.getOwner(),
-              takeoverState: deps.botPlatform.takeover.getState(),
+              takeoverState: nextTakeoverState,
             });
           }
           if (parsed.data.action === "take_control") {
@@ -2339,12 +2488,20 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           } else {
             deps.botPlatform.takeover.humanHandback();
           }
+          const nextTakeoverState = deps.botPlatform.takeover.getState();
+          deps.broadcaster?.emitBotStatusChanged({
+            botId: resolveControlTargetBotId(),
+            previousState: previousTakeoverState,
+            state: nextTakeoverState,
+            computerState: deriveComputerState(nextTakeoverState),
+            reason: parsed.data.action,
+          });
           return c.json({
             dispatched: true as const,
             kind: "control" as const,
             action: parsed.data.action,
             arbiterOwner: deps.botPlatform.arbiter.getOwner(),
-            takeoverState: deps.botPlatform.takeover.getState(),
+            takeoverState: nextTakeoverState,
           });
         } catch (err) {
           if (err instanceof TakeoverTransitionError) {
@@ -2454,7 +2611,12 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 reasonCode: "owner_answered_cancel",
                 metadata: { selectedOption: answer.selectedOption, cardId: answer.cardId },
               });
-              return { nextState: updated.state };
+              return {
+                nextState: updated.state,
+                approvalId: null as string | null,
+                approvalCreatedExpiresAt: null as number | null,
+                wantsCancel: true,
+              };
             }
 
             const approvalId =
@@ -2464,8 +2626,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             const existingApproval = db
               .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
               .get(approvalId) as { readonly status: string } | undefined;
+            let approvalCreatedExpiresAt: number | null = null;
             if (!existingApproval) {
-              createApprovalRequestRecord(
+              const createdApproval = createApprovalRequestRecord(
                 db,
                 {
                   approvalId,
@@ -2480,6 +2643,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 },
                 nowMs,
               );
+              approvalCreatedExpiresAt = createdApproval.expiresAt;
             }
             const approved = approveRequestRecord(db, approvalId, {
               approvedBy: actor.id,
@@ -2500,7 +2664,43 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
               reasonCode: "owner_answered",
               metadata: { selectedOption: answer.selectedOption, cardId: answer.cardId },
             });
-            return { nextState: updated.state };
+            return {
+              nextState: updated.state,
+              approvalId,
+              approvalCreatedExpiresAt,
+              wantsCancel: false,
+            };
+          });
+          if (outcome.approvalId && outcome.approvalCreatedExpiresAt !== null) {
+            deps.broadcaster?.emitApprovalCreated({
+              approvalId: outcome.approvalId,
+              botId: answer.botId,
+              runId: answer.runId,
+              actionId: answer.cardId,
+              actionClass: "bot_contact",
+              reversible: true,
+              tainted: false,
+              policyEpoch: answer.policyEpoch,
+              expiresAt: new Date(outcome.approvalCreatedExpiresAt).toISOString(),
+            });
+          }
+          if (outcome.approvalId) {
+            deps.broadcaster?.emitApprovalResolved({
+              approvalId: outcome.approvalId,
+              botId: answer.botId,
+              runId: answer.runId,
+              status: "consumed",
+              channel: "desktop",
+              resolvedBy: actor.id,
+              policyEpoch: answer.policyEpoch,
+            });
+          }
+          deps.broadcaster?.emitBotStatusChanged({
+            botId: answer.botId,
+            runId: answer.runId,
+            previousState: "NEEDS_YOU",
+            state: outcome.nextState,
+            reason: outcome.wantsCancel ? "owner_answered_cancel" : "owner_answered",
           });
           return c.json({
             dispatched: true as const,
@@ -2534,13 +2734,20 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           biometricVerified: false,
         });
         if (!consumed.ok) {
-          return { consumed, domainEffect: null as string | null };
+          return {
+            consumed,
+            domainEffect: null as string | null,
+            resolvedRunId: null as string | null,
+            resolvedPolicyEpoch: null as number | null,
+          };
         }
         const approvalId = consumed.approvalId ?? ticket.approvalId;
         const cardId = consumed.cardId ?? ticket.cardId;
         const botId = consumed.botId ?? ticket.botId;
         const nowMs = Date.now();
         let domainEffect = "none";
+        let resolvedRunId: string | null = null;
+        let resolvedPolicyEpoch: number | null = null;
         if (deps.db) {
           const db = deps.db;
           const isEstopTicket =
@@ -2552,7 +2759,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             if (hasTable(db, "bot_approvals")) {
               const approvalRow = db
                 .prepare(
-                  `SELECT approval_id, bot_id, action_class, payload_sha256, policy_epoch, reversible, tainted
+                  `SELECT approval_id, bot_id, run_id, action_class, payload_sha256, policy_epoch, reversible, tainted
                      FROM bot_approvals
                     WHERE approval_id = ?`,
                 )
@@ -2560,6 +2767,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 | {
                     readonly approval_id: string;
                     readonly bot_id: string;
+                    readonly run_id: string;
                     readonly action_class: string;
                     readonly payload_sha256: string;
                     readonly policy_epoch: number;
@@ -2568,6 +2776,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                   }
                 | undefined;
               if (approvalRow) {
+                resolvedRunId = approvalRow.run_id;
+                resolvedPolicyEpoch = approvalRow.policy_epoch;
                 if (
                   approvalRow.bot_id !== botId ||
                   approvalRow.payload_sha256 !== ticket.payloadSha256 ||
@@ -2622,6 +2832,13 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             }
           } else if (consumed.action === "deny" || consumed.action === "skip") {
             if (hasTable(db, "bot_approvals")) {
+              const priorRow = db
+                .prepare("SELECT run_id, policy_epoch FROM bot_approvals WHERE approval_id = ?")
+                .get(approvalId) as
+                | { readonly run_id: string; readonly policy_epoch: number }
+                | undefined;
+              resolvedRunId = priorRow?.run_id ?? null;
+              resolvedPolicyEpoch = priorRow?.policy_epoch ?? null;
               const upd = db
                 .prepare(
                   `UPDATE bot_approvals
@@ -2659,7 +2876,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             domainEffect = "routine_paused";
           }
         }
-        return { consumed, domainEffect };
+        return { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch };
       };
 
       let dispatchOutcome: ReturnType<typeof executeTicketDispatch>;
@@ -2673,7 +2890,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         }
         throw err;
       }
-      const { consumed, domainEffect } = dispatchOutcome;
+      const { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch } = dispatchOutcome;
       if (domainEffect === "estop_engaged") {
         void botPlatform.credentialBroker.isEstopped;
       }
@@ -2688,6 +2905,92 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             ? 403
             : 409;
         return c.json({ error: { code: consumed.code, message: consumed.message } }, status);
+      }
+      const targetBotId = consumed.botId ?? ticket.botId;
+      const targetApprovalId = consumed.approvalId ?? ticket.approvalId;
+      const targetCardId = consumed.cardId ?? ticket.cardId;
+      const targetRunId = resolvedRunId ?? targetCardId;
+      const targetEpoch = resolvedPolicyEpoch ?? ticket.policyEpoch;
+      if (domainEffect === "estop_engaged") {
+        deps.broadcaster?.emitEstopChanged({
+          active: true,
+          estopEpoch: deps.db ? readEstopEpoch(deps.db) : 1,
+          channel,
+          reason: "action_ticket_estop",
+        });
+      } else if (domainEffect === "routine_paused") {
+        deps.broadcaster?.emitApprovalResolved({
+          approvalId: targetApprovalId,
+          botId: targetBotId,
+          runId: targetRunId,
+          status: "consumed",
+          channel,
+          resolvedBy: actor.id,
+          policyEpoch: targetEpoch,
+        });
+        deps.broadcaster?.emitBotStatusChanged({
+          botId: targetBotId,
+          previousState: "enabled",
+          state: "paused",
+          reason: consumed.action,
+        });
+      } else {
+        const resolvedStatus =
+          consumed.action === "deny" || consumed.action === "skip" ? "denied" : "approved";
+        deps.broadcaster?.emitApprovalResolved({
+          approvalId: targetApprovalId,
+          botId: targetBotId,
+          runId: targetRunId,
+          status: resolvedStatus,
+          channel,
+          resolvedBy: actor.id,
+          policyEpoch: targetEpoch,
+        });
+        if (
+          consumed.action === "signoff" &&
+          domainEffect === "approval_approved" &&
+          deps.db &&
+          hasTable(deps.db, "bot_deliverables")
+        ) {
+          const sealedRow = deps.db
+            .prepare(
+              `SELECT deliverable_id, run_id, step_id, type, artifact_sha256, sealed_sha256, sealed_at
+                 FROM bot_deliverables
+                WHERE bot_id = ?
+                  AND (signoff_approval_id = ? OR run_id = ?)
+                  AND receipt_state = 'SEALED'
+                  AND sealed_sha256 IS NOT NULL
+                  AND sealed_at IS NOT NULL
+                ORDER BY sealed_at DESC
+                LIMIT 1`,
+            )
+            .get(targetBotId, targetApprovalId, targetRunId) as
+            | {
+                readonly deliverable_id: string;
+                readonly run_id: string;
+                readonly step_id: string | null;
+                readonly type: string;
+                readonly artifact_sha256: string;
+                readonly sealed_sha256: string;
+                readonly sealed_at: number;
+              }
+            | undefined;
+          if (sealedRow) {
+            const parsedType = P45DeliverableTypeSchema.safeParse(sealedRow.type);
+            if (parsedType.success) {
+              deps.broadcaster?.emitDeliverableSealed({
+                deliverableId: sealedRow.deliverable_id,
+                botId: targetBotId,
+                runId: sealedRow.run_id,
+                stepId: sealedRow.step_id,
+                type: parsedType.data,
+                artifactSha256: sealedRow.artifact_sha256,
+                sealedSha256: sealedRow.sealed_sha256,
+                sealedAt: new Date(Number(sealedRow.sealed_at)).toISOString(),
+              });
+            }
+          }
+        }
       }
       return c.json({
         dispatched: true as const,
@@ -2711,6 +3014,25 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const delegationId = c.req.param("delegationId");
       try {
         const result = await deps.botPlatform.delegationManager.verifyCompletion(delegationId);
+        if (result.status === "DONE_VERIFIED" && result.receipt) {
+          deps.broadcaster?.emitDeliverableSealed({
+            deliverableId: result.delegation.delegationId,
+            botId: result.delegation.botId,
+            runId: result.delegation.runId,
+            stepId: result.delegation.stepId,
+            type: "af_run",
+            artifactSha256: result.receipt.artifactSha256,
+            sealedSha256: result.receipt.compositeArtifactSha256,
+            sealedAt: new Date(result.delegation.observedAt ?? Date.now()).toISOString(),
+          });
+        } else if (result.status === "FAILED" || result.status === "CANCELLED") {
+          deps.broadcaster?.emitBotStatusChanged({
+            botId: result.delegation.botId,
+            runId: result.delegation.runId,
+            state: result.status,
+            reason: result.reason,
+          });
+        }
         return c.json(result);
       } catch (err) {
         const message = err instanceof Error ? err.message : "Delegation verification failed";

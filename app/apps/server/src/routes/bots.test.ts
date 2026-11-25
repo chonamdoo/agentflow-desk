@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  BotRealtimeEvent,
+  type BotRealtimeEvent as BotRealtimeEventType,
+} from "@codeden/contracts";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApprovalRequestRecord } from "../bots/core/bot-approvals-store";
@@ -12,9 +17,19 @@ import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../bots/runti
 import { BUILTIN_SCENARIO_PACK_IDS } from "../bots/scenarios/builtin-packs";
 import { OccurrenceOutbox } from "../bots/watches/occurrence-outbox";
 import { openDatabase } from "../db/client";
+import { EventStore } from "../events/store";
+import { NetworkAccess } from "../network/access";
 import { setRequestMobileSession } from "../network/ingress";
+import { HttpListener } from "../network/listener";
+import { RemoteAccessStore } from "../network/store";
+import { ensureHome } from "../paths";
+import { createBotRealtimeBroadcaster } from "../realtime/bot-events";
+import { RunnerHub } from "../runner/hub";
+import { createServices } from "../services/container";
 import { runnerPort, singleRunner } from "../services/runner-port";
-import { resolveBotRouteActor } from "./api";
+import { MemorySecretStore } from "../services/secrets";
+import { SettingsStore } from "../settings-store";
+import { createApi, resolveBotRouteActor } from "./api";
 import { createBotsRoutes } from "./bots";
 
 const tempDirs: string[] = [];
@@ -54,9 +69,20 @@ function createHarness() {
     resolveRepoPath: () => homeDir,
     runners: singleRunner(runnerPort(() => undefined)),
   });
+  const eventStore = new EventStore(opened.db);
+  const broadcastEvents: BotRealtimeEventType[] = [];
+  const broadcaster = createBotRealtimeBroadcaster({
+    hub: {
+      broadcastBotEvent: (event) => {
+        broadcastEvents.push(BotRealtimeEvent.parse(event));
+      },
+    },
+    store: eventStore,
+  });
   const routes = createBotsRoutes({
     db,
     botPlatform,
+    broadcaster,
     resolveActor: resolveBotRouteActor,
   });
   return {
@@ -65,6 +91,8 @@ function createHarness() {
     botPlatform,
     routes,
     afCalls,
+    eventStore,
+    broadcastEvents,
     close: () => opened.close(),
   };
 }
@@ -1085,6 +1113,358 @@ describe("bots HTTP routes & actor boundaries", () => {
       ).toBe("E_ESTOP");
     } finally {
       h.close();
+    }
+  });
+
+  it("emits typed secret-free bot.* realtime WS events across CRUD, E-Stop, packs, approvals, tickets, and deliverable signoff", async () => {
+    const h = createHarness();
+    try {
+      const createRes = await h.routes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            botId: "bot-ws-1",
+            slug: "ws-alpha",
+            displayName: "WS Alpha",
+            kind: "primary",
+            role: "ops",
+            instructionsMd: "Handle routine ops.",
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(createRes.status).toBe(201);
+
+      const patchRes = await h.routes.request(
+        "/bot-ws-1",
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ displayName: "WS Alpha Renamed", state: "paused" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(patchRes.status).toBe(200);
+
+      const resumePatchRes = await h.routes.request(
+        "/bot-ws-1",
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ state: "active" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(resumePatchRes.status).toBe(200);
+
+      const recipeFiles = [
+        {
+          relPath: "pack.recipe.json",
+          contentUtf8: JSON.stringify({
+            schema: "agentflow.bot-recipe/2",
+            name: "WS Pack Bot",
+            role: "research",
+            category: "research_watch",
+            soulTemplate: "Watch public feeds.",
+          }),
+        },
+      ];
+      const previewRes = await h.routes.request(
+        "/packs/preview",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ format: "native_recipe_v2", files: recipeFiles }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(previewRes.status).toBe(200);
+      const preview = (await previewRes.json()) as { intentId: string; previewSha256: string };
+
+      const createInstallAprRes = await h.routes.request(
+        "/packs/install-approvals",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            intentId: preview.intentId,
+            payloadSha256: preview.previewSha256,
+            policyEpoch: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(createInstallAprRes.status).toBe(201);
+      const installApr = (await createInstallAprRes.json()) as {
+        approval: { approvalId: string };
+      };
+
+      const approveInstallRes = await h.routes.request(
+        `/packs/install-approvals/${installApr.approval.approvalId}/approve`,
+        { method: "POST" },
+        LOOPBACK_ENV,
+      );
+      expect(approveInstallRes.status).toBe(200);
+
+      const commitRes = await h.routes.request(
+        "/packs/commit",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            intentId: preview.intentId,
+            previewSha256: preview.previewSha256,
+            approvalId: installApr.approval.approvalId,
+            policyEpoch: 1,
+            files: recipeFiles,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(commitRes.status).toBe(200);
+
+      const nowMs = Date.now();
+      const signoffSha = sha256Hex("deliverable-ws-seal");
+      createApprovalRequestRecord(
+        h.db,
+        {
+          approvalId: "apr-ws-signoff",
+          botId: "bot-ws-1",
+          runId: "run-ws-1",
+          actionId: "report.seal",
+          actionClass: "deliverable_signoff",
+          reversible: false,
+          tainted: false,
+          payloadSha256: signoffSha,
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+      const runRuntime = new BotRunRuntime(h.db, {
+        vault: { get: () => null },
+        now: () => nowMs,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      runRuntime.createRun({
+        runId: "run-ws-1",
+        botId: "bot-ws-1",
+        domain: "research",
+        chainId: "chain-ws-1",
+        rootPrincipal: "owner",
+        policyEpoch: 1,
+      });
+      runRuntime.transitionRun("run-ws-1", "RUNNING");
+      h.db
+        .prepare(
+          `INSERT INTO bot_deliverables (
+            deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes,
+            vault_ref, receipt_state, required, signoff_required, signoff_approval_id,
+            sealed_sha256, sealed_at
+          ) VALUES (?, ?, ?, NULL, 'bot', 'research_report', ?, 128, 'sha256:vaultref', 'SEALED', 1, 1, ?, ?, ?)`,
+        )
+        .run(
+          "deliv-ws-1",
+          "run-ws-1",
+          "bot-ws-1",
+          signoffSha,
+          "apr-ws-signoff",
+          sha256Hex("sealed-ws-1"),
+          nowMs,
+        );
+
+      const issueSignoffRes = await h.routes.request(
+        "/tickets/issue",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: "apr-ws-signoff",
+            action: "signoff",
+            payloadSha256: signoffSha,
+            policyEpoch: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(issueSignoffRes.status).toBe(201);
+      const issuedSignoff = (await issueSignoffRes.json()) as { ticket: unknown };
+      const dispatchSignoffRes = await h.routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ticket", ticket: issuedSignoff.ticket }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dispatchSignoffRes.status).toBe(200);
+
+      const takeControlRes = await h.routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "control", action: "take_control" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(takeControlRes.status).toBe(200);
+
+      const estopOnRes = await h.routes.request(
+        "/estop",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ active: true, reason: "ws_test_engage" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(estopOnRes.status).toBe(200);
+
+      const estopOffRes = await h.routes.request(
+        "/estop",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ active: false, reason: "ws_test_release" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(estopOffRes.status).toBe(200);
+
+      const deleteRes = await h.routes.request("/bot-ws-1", { method: "DELETE" }, LOOPBACK_ENV);
+      expect(deleteRes.status).toBe(200);
+
+      const types = h.broadcastEvents.map((e) => e.type);
+      expect(types).toContain("bot.updated");
+      expect(types).toContain("bot.status_changed");
+      expect(types).toContain("bot.approval_created");
+      expect(types).toContain("bot.approval_resolved");
+      expect(types).toContain("bot.deliverable_sealed");
+      expect(types).toContain("bot.estop_changed");
+
+      const estopEvents = h.broadcastEvents.filter(
+        (e): e is Extract<BotRealtimeEventType, { type: "bot.estop_changed" }> =>
+          e.type === "bot.estop_changed",
+      );
+      expect(estopEvents.map((e) => e.payload.active)).toEqual([true, false]);
+
+      const archivedEvent = h.broadcastEvents.find(
+        (e) =>
+          e.type === "bot.updated" &&
+          e.payload.botId === "bot-ws-1" &&
+          e.payload.action === "archived",
+      );
+      expect(archivedEvent).toBeDefined();
+
+      const persisted = h.eventStore.listAfter(0, 100);
+      expect(persisted.length).toBe(h.broadcastEvents.length);
+      expect(JSON.stringify(h.broadcastEvents)).not.toContain("vaultref");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("wires BotRealtimeBroadcaster from createApi into both createBotsRoutes and createBotsP45Routes", async () => {
+    const homeDir = makeTempDir("afdesk-api-bot-ws-");
+    const paths = ensureHome(homeDir);
+    const opened = openDatabase(":memory:");
+    const store = new EventStore(opened.db);
+    const runners = new RunnerHub({ db: opened.db, store, mcpUpstreamUrl: () => "" });
+    const services = createServices({
+      db: opened.db,
+      store,
+      paths,
+      settings: new SettingsStore(paths.settings),
+      runner: runners.home(),
+      secrets: new MemorySecretStore(),
+      projectsDir: join(homeDir, "clones"),
+    });
+    const botPlatform = createBotPlatformWiring({
+      db: opened.client,
+      homeDir,
+      afInvoker: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+      resolveRepoPath: () => homeDir,
+      runners: singleRunner(runnerPort(() => undefined)),
+    });
+    const hubEvents: BotRealtimeEventType[] = [];
+    const api = createApi({
+      services,
+      botDb: opened.client,
+      botPlatform,
+      botRealtimeHub: {
+        broadcastBotEvent: (event) => {
+          hubEvents.push(BotRealtimeEvent.parse(event));
+        },
+      },
+      runnerStatus: () => runners.status(),
+      startedAt: Date.now(),
+      shutdown: () => {},
+      network: {
+        network: new NetworkAccess({
+          listener: new HttpListener(createServer()),
+          store: new RemoteAccessStore(paths.remoteAccess),
+        }),
+        token: "test-token",
+        sessionCookie: () => "session-cookie",
+        tokenCookie: () => "token-cookie",
+      },
+    });
+
+    try {
+      const createRes = await api.request(
+        "/bots",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            botId: "bot-api-ws-1",
+            slug: "api-ws-bot",
+            displayName: "API WS Bot",
+            kind: "primary",
+            role: "ops",
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(createRes.status).toBe(201);
+
+      const wfRes = await api.request(
+        "/bots/workflows",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            definition: {
+              workflowId: "wf-api-ws-1",
+              version: 1,
+              botId: "bot-api-ws-1",
+              steps: [
+                {
+                  kind: "check",
+                  stepName: "ready",
+                  predicate: { stateKey: "ready", op: "equals", expected: true },
+                },
+              ],
+            },
+            initialState: { ready: true },
+            execute: false,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(wfRes.status).toBe(201);
+
+      expect(hubEvents.map((e) => e.type)).toEqual(["bot.updated", "bot.workflow_updated"]);
+      expect(store.listAfter(0, 20).map((e) => e.type)).toEqual([
+        "bot.updated",
+        "bot.workflow_updated",
+      ]);
+    } finally {
+      opened.close();
     }
   });
 });

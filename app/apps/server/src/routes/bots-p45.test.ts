@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  BotRealtimeEvent,
+  type BotRealtimeEvent as BotRealtimeEventType,
+} from "@codeden/contracts";
+import {
   WalkthroughGraphSchema,
   type WorkflowDefinition,
   WorktreeCockpitSnapshotSchema,
@@ -14,6 +18,7 @@ import { BotStore } from "../bots/core/bot-store";
 import { PageStore } from "../bots/pages/page-store";
 import { WorktreeStore } from "../bots/worktrees/worktree-store";
 import { createBotComputerStreamHub } from "../bots-computer-stream";
+import { type BotRealtimeBroadcaster, createBotRealtimeBroadcaster } from "../realtime/bot-events";
 import { type BotsP45Actor, registerBotsP45Routes } from "./bots-p45";
 
 function sha256(text: string): string {
@@ -70,12 +75,14 @@ describe("routes/bots-p45", () => {
     nowRef?: { current: number };
     watchTextRef?: { current: string };
     computerStream?: ReturnType<typeof createBotComputerStreamHub>;
+    broadcaster?: BotRealtimeBroadcaster;
   }): Hono {
     const app = new Hono();
     const api = new Hono();
     registerBotsP45Routes(api, {
       db: opts.db,
       homeDir: opts.homeDir,
+      broadcaster: opts.broadcaster,
       computerStream: opts.computerStream,
       nowMs: () => opts.nowRef?.current ?? 1_700_000_000_000,
       watchFetcher: opts.watchTextRef
@@ -712,5 +719,148 @@ describe("routes/bots-p45", () => {
     expect(text).toContain("event: status");
     expect(text).toContain("event: frame");
     expect(text).toContain("Live Computer View");
+  });
+
+  it("emits bot.workflow_updated, bot.page_updated, and bot.updated on P4.5 mutations while enforcing desktop_owner on page mutations", async () => {
+    const db = createBotTestDb();
+    const homeDir = makeTempHome();
+    const nowRef = { current: 1_700_000_000_000 };
+    const watchTextRef = { current: JSON.stringify({ items: [{ id: "i1", price: 10 }] }) };
+    const actorRef: { current: BotsP45Actor | undefined } = {
+      current: { kind: "mobile_owner", id: "mob-owner-1" },
+    };
+    const emitted: BotRealtimeEventType[] = [];
+    const broadcaster = createBotRealtimeBroadcaster({
+      hub: {
+        broadcastBotEvent: (event) => {
+          emitted.push(BotRealtimeEvent.parse(event));
+        },
+      },
+      now: () => new Date(nowRef.current).toISOString(),
+    });
+    const app = createMountedApp({ db, homeDir, actorRef, nowRef, watchTextRef, broadcaster });
+
+    const deniedPageRes = await app.request("/api/bots/bot_alpha/pages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        pageId: "page_live_1",
+        title: "Denied Page",
+        sourceKind: "html_subset",
+        htmlSource: "<p>Blocked</p>",
+        assets: [],
+      }),
+    });
+    expect(deniedPageRes.status).toBe(403);
+    expect(emitted).toHaveLength(0);
+
+    actorRef.current = { kind: "desktop_owner", id: "local-human" };
+
+    const wfRes = await app.request("/api/bots/workflows", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        definition: {
+          workflowId: "wf_live_1",
+          version: 1,
+          botId: "bot_alpha",
+          steps: [
+            {
+              kind: "check",
+              stepName: "ready",
+              predicate: { stateKey: "ok", op: "equals", expected: true },
+            },
+          ],
+        },
+        initialState: { ok: true },
+      }),
+    });
+    expect(wfRes.status).toBe(201);
+
+    const createPageRes = await app.request("/api/bots/bot_alpha/pages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        pageId: "page_live_1",
+        title: "Live KPI Page",
+        sourceKind: "html_subset",
+        htmlSource: "<section><p>OK</p></section>",
+        assets: [],
+      }),
+    });
+    expect(createPageRes.status).toBe(201);
+
+    const updatePageRes = await app.request("/api/bots/bot_alpha/pages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        pageId: "page_live_1",
+        title: "Live KPI Page v2",
+        sourceKind: "html_subset",
+        htmlSource: "<section><p>Updated</p></section>",
+        assets: [],
+      }),
+    });
+    expect(updatePageRes.status).toBe(200);
+
+    const revokePageRes = await app.request("/api/bots/bot_alpha/pages/page_live_1/revoke", {
+      method: "POST",
+    });
+    expect(revokePageRes.status).toBe(200);
+
+    const watchEvalRes = await app.request("/api/bots/watches", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        spec: {
+          watchId: "watch_live_1",
+          botId: "bot_alpha",
+          routineId: "rt_live_1",
+          routineRev: 1,
+          sourceUrl: "https://feeds.example.com/live.json",
+          jsonPointer: "/items",
+          itemKeyPointer: "/id",
+        },
+      }),
+    });
+    expect(watchEvalRes.status).toBe(201);
+
+    const watchDisableRes = await app.request("/api/bots/watches", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "set_disabled", watchId: "watch_live_1", disabled: true }),
+    });
+    expect(watchDisableRes.status).toBe(200);
+
+    const roomRes = await app.request("/api/bots/rooms", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        roomId: "room_live_1",
+        name: "Live Ops Room",
+        mode: "pipeline",
+        memberBotIds: ["bot_alpha", "bot_beta"],
+      }),
+    });
+    expect(roomRes.status).toBe(201);
+
+    expect(emitted.map((e) => e.type)).toEqual([
+      "bot.workflow_updated",
+      "bot.page_updated",
+      "bot.page_updated",
+      "bot.page_updated",
+      "bot.updated",
+      "bot.updated",
+      "bot.updated",
+      "bot.updated",
+    ]);
+
+    const pageEvents = emitted.filter(
+      (e): e is Extract<BotRealtimeEventType, { type: "bot.page_updated" }> =>
+        e.type === "bot.page_updated",
+    );
+    expect(pageEvents.map((e) => e.payload.action)).toEqual(["created", "updated", "revoked"]);
+    expect(pageEvents[0]?.payload.pageId).toBe("page_live_1");
+    expect(pageEvents[2]?.payload.visibility).toBe("private");
   });
 });

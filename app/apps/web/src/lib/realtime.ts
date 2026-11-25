@@ -1,4 +1,6 @@
 import {
+  type BotRealtimeEvent,
+  BotRealtimeEvent as BotRealtimeEventSchema,
   type EventEnvelope,
   EventEnvelope as EventEnvelopeSchema,
   GITHUB_EVENT_TYPES,
@@ -26,13 +28,26 @@ import { applyDomainEvent } from "./snapshot-reducer";
 import { updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
+type BotEventListener = (event: BotRealtimeEvent) => void;
 const GITHUB_EVENTS = new Set<string>(GITHUB_EVENT_TYPES);
 const listeners = new Set<EnvelopeListener>();
+const botListeners = new Set<BotEventListener>();
 
 /** Subscribe to every parsed live event (toasts, notifications, cache invalidation). */
 export function onLiveEvent(listener: EnvelopeListener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+export function onBotEvent(listener: BotEventListener): () => void {
+  botListeners.add(listener);
+  return () => botListeners.delete(listener);
+}
+
+export function dispatchBotEvent(event: BotRealtimeEvent): void {
+  const parsed = BotRealtimeEventSchema.safeParse(event);
+  if (!parsed.success) return;
+  for (const listener of botListeners) listener(parsed.data);
 }
 
 /** Queries that depend on a session's working tree, refreshed when it changes. */
@@ -248,6 +263,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           break;
         case "inbox":
           applyLiveInbox(queryClient, msg);
+          break;
+        case "bot_event":
+          dispatchBotEvent(msg.event);
           break;
         case "events":
           if (!restartInProgress) for (const e of msg.events) apply(e);

@@ -1,3 +1,4 @@
+import { type BotRealtimeEvent, isBotEnvelope } from "@codeden/contracts";
 import type {
   BotLibraryEntry,
   CompiledPageBundle,
@@ -44,6 +45,42 @@ import { WalkthroughSvgGraph } from "@/components/bots/p45-worktrees/Walkthrough
 import { WorktreeCockpitPanel } from "@/components/bots/p45-worktrees/WorktreeCockpitPanel";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { serverOrigin } from "@/lib/api";
+import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+
+const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
+const MAX_RECENT_BOT_EVENTS = 64;
+
+function mapRealtimeBotState(
+  state: string,
+  fallback: BotRosterItem["status"],
+): BotRosterItem["status"] {
+  const normalized = state.toLowerCase();
+  if (
+    normalized === "paused" ||
+    normalized === "archived" ||
+    normalized === "estopped" ||
+    normalized === "cancelled"
+  ) {
+    return "paused";
+  }
+  if (
+    normalized === "needs_you" ||
+    normalized === "waiting_human_wall" ||
+    normalized === "waiting"
+  ) {
+    return "waiting";
+  }
+  if (normalized === "running" || normalized === "executing" || normalized === "thinking") {
+    return "thinking";
+  }
+  if (normalized === "browsing" || normalized === "delegating") {
+    return normalized;
+  }
+  if (normalized === "active" || normalized === "done" || normalized === "idle") {
+    return "idle";
+  }
+  return fallback;
+}
 
 export interface BotsPageProps {
   readonly initialBots?: BotRosterItem[];
@@ -108,14 +145,21 @@ export function BotsPage({
   const [liveComputerConnected, setLiveComputerConnected] = useState(false);
 
   const frameBlobLru = useMemo(() => new PreviewBlobLru({ maxEntries: 4 }), []);
+  const mountedRef = useRef(true);
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
+  const activeBundleRef = useRef(activeBundle);
+  activeBundleRef.current = activeBundle;
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
   const effectiveSelectedBotIdRef = useRef(effectiveSelectedBotId);
   effectiveSelectedBotIdRef.current = effectiveSelectedBotId;
+  const recentBotEventsRef = useRef(new Map<string, number>());
+  const liveRefreshQueuedRef = useRef(false);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       frameBlobLru.clear();
     };
   }, [frameBlobLru]);
@@ -123,11 +167,11 @@ export function BotsPage({
   const loadHydration = useCallback(
     async (signal?: AbortSignal) => {
       const hydrated = await fetchBotsInitialHydration(signal);
-      if (signal?.aborted) return;
+      if (signal?.aborted || !mountedRef.current) return;
       if (hydrated.status) {
         setStatus(hydrated.status);
       }
-      if (hydrated.bots && hydrated.bots.length > 0) {
+      if (hydrated.bots !== null && (hydrated.bots.length > 0 || initialBots.length === 0)) {
         const mapped = hydrated.bots.map(mapApiBotToRosterItem);
         setBots((prev) => {
           const prevById = new Map(prev.map((item) => [item.botId, item]));
@@ -162,7 +206,7 @@ export function BotsPage({
       if (hydrated.packs && hydrated.packs.length > 0) {
         setPacks(hydrated.packs);
       }
-      if (hydrated.rooms && hydrated.rooms.length > 0) {
+      if (hydrated.rooms !== null && (hydrated.rooms.length > 0 || initialRooms.length === 0)) {
         setRooms(hydrated.rooms);
       }
       if (hydrated.studios && hydrated.studios.length > 0) {
@@ -171,34 +215,40 @@ export function BotsPage({
       if (hydrated.afProjects && hydrated.afProjects.length > 0) {
         setAfProjects(hydrated.afProjects);
       }
-      if (hydrated.library && hydrated.library.length > 0) {
+      if (
+        hydrated.library !== null &&
+        (hydrated.library.length > 0 || initialLibrary.length === 0)
+      ) {
         setLibraryEntries(hydrated.library);
       }
     },
-    [initialNeedsYouCards.length],
+    [initialBots.length, initialLibrary.length, initialNeedsYouCards.length, initialRooms.length],
   );
 
-  const loadBotScope = useCallback(async (botId: string, signal?: AbortSignal) => {
-    const scoped = await fetchBotScopedData(botId, signal);
-    if (signal?.aborted) return;
-    if (scoped.detail) {
-      const detail = scoped.detail;
-      setBots((prev) =>
-        prev.map((item) =>
-          item.botId === detail.bot.botId ? mergeBotDetailIntoRosterItem(item, detail) : item,
-        ),
-      );
-    }
-    if (scoped.library && scoped.library.length > 0) {
-      setLibraryEntries(scoped.library);
-    }
-    if (scoped.worktreeSnapshot) {
-      setActiveWorktree(scoped.worktreeSnapshot);
-    }
-    if (scoped.walkthrough) {
-      setActiveWalkthrough(scoped.walkthrough);
-    }
-  }, []);
+  const loadBotScope = useCallback(
+    async (botId: string, signal?: AbortSignal) => {
+      const scoped = await fetchBotScopedData(botId, signal);
+      if (signal?.aborted || !mountedRef.current) return;
+      if (scoped.detail) {
+        const detail = scoped.detail;
+        setBots((prev) =>
+          prev.map((item) =>
+            item.botId === detail.bot.botId ? mergeBotDetailIntoRosterItem(item, detail) : item,
+          ),
+        );
+      }
+      if (scoped.library !== null && (scoped.library.length > 0 || initialLibrary.length === 0)) {
+        setLibraryEntries(scoped.library);
+      }
+      if (scoped.worktreeSnapshot) {
+        setActiveWorktree(scoped.worktreeSnapshot);
+      }
+      if (scoped.walkthrough) {
+        setActiveWalkthrough(scoped.walkthrough);
+      }
+    },
+    [initialLibrary.length],
+  );
 
   const triggerRefresh = useCallback(() => {
     void loadHydration();
@@ -207,6 +257,127 @@ export function BotsPage({
       void loadBotScope(currentBotId);
     }
   }, [loadHydration, loadBotScope]);
+
+  const scheduleLiveRefresh = useCallback(() => {
+    if (liveRefreshQueuedRef.current) return;
+    liveRefreshQueuedRef.current = true;
+    queueMicrotask(() => {
+      liveRefreshQueuedRef.current = false;
+      if (!mountedRef.current) return;
+      triggerRefresh();
+    });
+  }, [triggerRefresh]);
+
+  const handleLiveBotEvent = useCallback(
+    (event: BotRealtimeEvent) => {
+      const now = Date.now();
+      const dedupKey = `${event.type}:${JSON.stringify(event.payload)}`;
+      const seenAt = recentBotEventsRef.current.get(dedupKey);
+      if (seenAt !== undefined && now - seenAt < LIVE_BOT_EVENT_DEDUP_MS) {
+        return;
+      }
+      recentBotEventsRef.current.set(dedupKey, now);
+      if (recentBotEventsRef.current.size > MAX_RECENT_BOT_EVENTS) {
+        const oldestKey = recentBotEventsRef.current.keys().next().value;
+        if (oldestKey !== undefined) {
+          recentBotEventsRef.current.delete(oldestKey);
+        }
+      }
+
+      switch (event.type) {
+        case "bot.estop_changed":
+          setStatus((prev) => ({
+            estop: event.payload.active,
+            estopEpoch: event.payload.estopEpoch,
+            runDriverRunning: prev?.runDriverRunning ?? false,
+            classBEnabled: prev?.classBEnabled ?? false,
+            arbiterOwner: prev?.arbiterOwner ?? null,
+            takeoverState: prev?.takeoverState ?? null,
+            activeBrokerGrants: prev?.activeBrokerGrants,
+            afBridgeReady: prev?.afBridgeReady,
+          }));
+          break;
+        case "bot.updated":
+          if (event.payload.action === "archived" || event.payload.action === "deleted") {
+            setBots((prev) => prev.filter((item) => item.botId !== event.payload.botId));
+          } else if (event.payload.displayName || event.payload.state) {
+            setBots((prev) =>
+              prev.map((item) =>
+                item.botId === event.payload.botId
+                  ? {
+                      ...item,
+                      name: event.payload.displayName ?? item.name,
+                      status: event.payload.state
+                        ? mapRealtimeBotState(event.payload.state, item.status)
+                        : item.status,
+                    }
+                  : item,
+              ),
+            );
+          }
+          break;
+        case "bot.status_changed":
+          setBots((prev) =>
+            prev.map((item) =>
+              item.botId === event.payload.botId
+                ? {
+                    ...item,
+                    status: mapRealtimeBotState(event.payload.state, item.status),
+                    computerState: event.payload.computerState ?? item.computerState,
+                    currentRunId:
+                      event.payload.runId !== undefined ? event.payload.runId : item.currentRunId,
+                  }
+                : item,
+            ),
+          );
+          break;
+        case "bot.approval_resolved":
+          setNeedsYouCards((prev) =>
+            prev.filter((card) => card.approvalId !== event.payload.approvalId),
+          );
+          break;
+        case "bot.page_updated":
+          if (activeBundleRef.current?.pageId === event.payload.pageId) {
+            if (event.payload.action === "revoked" || event.payload.action === "deleted") {
+              setActiveBundle(null);
+            } else {
+              void fetchBotPageBundle(event.payload.botId, event.payload.pageId).then((res) => {
+                if (!mountedRef.current) return;
+                if (res.ok) {
+                  setActiveBundle(res.bundle);
+                } else {
+                  setActiveBundle(null);
+                }
+              });
+            }
+          }
+          break;
+        case "bot.approval_created":
+        case "bot.deliverable_sealed":
+        case "bot.workflow_updated":
+          break;
+      }
+
+      scheduleLiveRefresh();
+    },
+    [scheduleLiveRefresh],
+  );
+
+  useEffect(() => {
+    const offBot = onBotEvent(handleLiveBotEvent);
+    const offLive = onLiveEvent((env) => {
+      if (!isBotEnvelope(env)) return;
+      handleLiveBotEvent({
+        type: env.type,
+        payload: env.payload,
+        ts: env.ts,
+      } as BotRealtimeEvent);
+    });
+    return () => {
+      offBot();
+      offLive();
+    };
+  }, [handleLiveBotEvent]);
 
   useEffect(() => {
     const controller = new AbortController();

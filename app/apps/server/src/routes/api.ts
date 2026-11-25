@@ -33,6 +33,11 @@ import type { SignedWebhookIngress } from "../channels/webhook-ingress";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
 import { getRequestMobileSession } from "../network/ingress";
+import {
+  type BotRealtimeBroadcaster,
+  type BotRealtimeSink,
+  createBotRealtimeBroadcaster,
+} from "../realtime/bot-events";
 import type { InboxSnapshot } from "../realtime/hub";
 import { isRemoteRequest } from "../security";
 import type { AppServices } from "../services/container";
@@ -108,6 +113,8 @@ export interface ApiContext {
   botDb?: DatabaseSync;
   botRunDriver?: P45RunDriver;
   botPlatform?: BotPlatformWiring;
+  botRealtimeHub?: BotRealtimeSink;
+  botBroadcaster?: BotRealtimeBroadcaster;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
   diagnostics?: AfDiagnosticsTracker;
@@ -162,6 +169,11 @@ export function createApi(ctx: ApiContext) {
   const channelPairingStore =
     ctx.channelPairingStore ??
     new ChannelPairingStore({ filePath: join(s.paths.home, "channel-pairings.json") });
+  const botBroadcaster =
+    ctx.botBroadcaster ??
+    (ctx.botRealtimeHub
+      ? createBotRealtimeBroadcaster({ hub: ctx.botRealtimeHub, store: s.store })
+      : undefined);
   const resolveProjectPath = async (id: string): Promise<string | undefined> => {
     const trimmed = id.trim();
     if (
@@ -373,6 +385,7 @@ export function createApi(ctx: ApiContext) {
           db: ctx.botDb,
           runDriver: ctx.botRunDriver,
           botPlatform: ctx.botPlatform,
+          broadcaster: botBroadcaster,
           resolveActor: resolveBotRouteActor,
         }),
       )
@@ -382,6 +395,7 @@ export function createApi(ctx: ApiContext) {
           db: ctx.botDb,
           homeDir: s.paths.home,
           botPlatform: ctx.botPlatform,
+          broadcaster: botBroadcaster,
           resolveActor: resolveBotRouteActor,
         }),
       )

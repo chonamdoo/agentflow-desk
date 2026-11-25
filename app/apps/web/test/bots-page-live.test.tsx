@@ -1,3 +1,4 @@
+import type { BotRealtimeEvent, UiServerMessage } from "@codeden/contracts";
 import {
   type BotLibraryEntry,
   type CompiledPageBundle,
@@ -5,12 +6,15 @@ import {
   type ScenarioPackV1,
   type WalkthroughGraph,
 } from "@codeden/contracts/bots";
+import { QueryClient } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotCardItem } from "@/components/bots/bot-cards";
 import { MobileNavDrawer } from "@/components/shell/mobile-nav";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { SidebarRail } from "@/components/shell/sidebar/sidebar-rail";
+import { createMockClient } from "@/lib/api/mock";
+import { startRealtime } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -776,5 +780,276 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(errorEl.textContent).toBe("Failed to reach AgentFlow server");
       expect(errorEl.textContent).not.toContain("Desk");
     });
+  });
+
+  it("refreshes E-Stop banner, roster, Needs you cards, detail, and P4.5 page viewer live on incoming WS bot_event messages", async () => {
+    let wsListener: ((msg: UiServerMessage) => void) | null = null;
+    const baseClient = createMockClient();
+    const liveClient = {
+      ...baseClient,
+      subscribe: (_fromSeq: number, onMessage: (msg: UiServerMessage) => void) => {
+        wsListener = onMessage;
+        return () => {
+          if (wsListener === onMessage) wsListener = null;
+        };
+      },
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stopRealtime = startRealtime(liveClient, queryClient);
+
+    let estopState = false;
+    let estopEpoch = 1;
+    let liveBots = [
+      {
+        botId: "bot-chief",
+        slug: "chief-of-staff",
+        displayName: "Chief of Staff",
+        kind: "primary",
+        role: "Operations Coordinator",
+        soulSha256: HEX_A,
+        autonomyLevel: 2,
+        execTier: 1,
+        policyEpoch: 1,
+        state: "active",
+      },
+    ];
+    let liveCards: BotCardItem[] = [];
+    let liveLibrary: BotLibraryEntry[] = [
+      {
+        id: "page-daily-1",
+        botId: "bot-chief",
+        category: "pages",
+        subtype: "bot_page",
+        title: "Daily Ops Report",
+        integrity: "SEALED",
+        expectedSha256: HEX_A,
+        observedSha256: HEX_A,
+        updatedAt: 2000,
+      },
+    ];
+    let liveDeliverables = [
+      {
+        deliverableId: "del-1",
+        type: "pdf",
+        receiptState: "pending_signoff",
+      },
+    ];
+    let statusFetchCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        statusFetchCount += 1;
+        return jsonResponse({
+          estop: estopState,
+          estopEpoch,
+          runDriverRunning: true,
+          classBEnabled: true,
+          arbiterOwner: "bot",
+          takeoverState: "AUTONOMOUS",
+        });
+      }
+      if (path === "/api/bots") {
+        return jsonResponse({ bots: liveBots });
+      }
+      if (path === "/api/bots/bot-chief") {
+        return jsonResponse({
+          bot: liveBots[0],
+          currentRunId: "run-live-1",
+          computerState: "bot_control",
+          deliverables: liveDeliverables,
+        });
+      }
+      if (path === "/api/bots/approvals") {
+        return jsonResponse({ estop: estopState, approvals: [], cards: liveCards });
+      }
+      if (path === "/api/bots/packs") {
+        return jsonResponse({ packs: [] });
+      }
+      if (path === "/api/bots/rooms") {
+        return jsonResponse({ rooms: [] });
+      }
+      if (path === "/api/studios") {
+        return jsonResponse({ studios: [] });
+      }
+      if (path === "/api/af/state") {
+        return jsonResponse({ projects: [] });
+      }
+      if (path === "/api/bots/library" || path === "/api/bots/bot-chief/library") {
+        return jsonResponse({ entries: liveLibrary, total: liveLibrary.length });
+      }
+      if (path === "/api/bots/bot-chief/walkthrough") {
+        return jsonResponse({
+          botId: "bot-chief",
+          worktreeId: null,
+          graph: makeSampleWalkthrough(),
+        });
+      }
+      if (path === "/api/bots/bot-chief/worktrees") {
+        return jsonResponse({ worktrees: [] });
+      }
+      if (path === "/api/bots/bot-chief/pages/page-daily-1/bundle") {
+        return jsonResponse({ page: { pageId: "page-daily-1" }, bundle: makeSampleBundle() });
+      }
+      return jsonResponse({});
+    });
+
+    const emitWsBotEvent = (event: BotRealtimeEvent) => {
+      act(() => {
+        wsListener?.({ type: "bot_event", event });
+      });
+    };
+
+    try {
+      render(<BotsPage />);
+
+      await waitFor(() => {
+        expect(wsListener).not.toBeNull();
+        expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: OFF");
+        expect(screen.getByText("1 bots")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByText("Daily Ops Report"));
+      await waitFor(() => {
+        expect(screen.getByTestId("bot-pages-viewer")).toBeTruthy();
+      });
+
+      estopState = true;
+      estopEpoch = 2;
+      emitWsBotEvent({
+        type: "bot.estop_changed",
+        payload: { active: true, estopEpoch: 2, channel: "mobile", reason: "remote_estop" },
+        ts: "2026-11-25T12:00:00.000Z",
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: ACTIVE");
+      });
+
+      const fetchesAfterEstop = statusFetchCount;
+      act(() => {
+        wsListener?.({
+          type: "events",
+          events: [
+            {
+              seq: 99,
+              sessionId: null,
+              type: "bot.estop_changed",
+              payload: { active: true, estopEpoch: 2, channel: "mobile", reason: "remote_estop" },
+              ts: "2026-11-25T12:00:00.000Z",
+            },
+          ],
+        });
+      });
+      await Promise.resolve();
+      expect(statusFetchCount).toBe(fetchesAfterEstop);
+
+      liveBots = [
+        ...liveBots,
+        {
+          botId: "bot-ops-2",
+          slug: "ops-two",
+          displayName: "Ops Two",
+          kind: "specialist",
+          role: "Billing Watch",
+          soulSha256: HEX_B,
+          autonomyLevel: 1,
+          execTier: 1,
+          policyEpoch: 1,
+          state: "active",
+        },
+      ];
+      emitWsBotEvent({
+        type: "bot.updated",
+        payload: {
+          botId: "bot-ops-2",
+          slug: "ops-two",
+          displayName: "Ops Two",
+          state: "active",
+          policyEpoch: 1,
+          action: "created",
+        },
+        ts: "2026-11-25T12:00:01.000Z",
+      });
+      await waitFor(() => {
+        expect(screen.getByText("2 bots")).toBeTruthy();
+      });
+
+      liveCards = [makeSampleCards()[0] as BotCardItem];
+      emitWsBotEvent({
+        type: "bot.approval_created",
+        payload: {
+          approvalId: "appr-1",
+          botId: "bot-chief",
+          runId: "run-1",
+          actionClass: "send",
+          policyEpoch: 3,
+          expiresAt: "2026-11-26T00:00:00.000Z",
+        },
+        ts: "2026-11-25T12:00:02.000Z",
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("needs-you-count").textContent).toBe("1");
+      });
+
+      liveCards = [];
+      emitWsBotEvent({
+        type: "bot.approval_resolved",
+        payload: {
+          approvalId: "appr-1",
+          botId: "bot-chief",
+          runId: "run-1",
+          status: "approved",
+          channel: "desktop",
+          resolvedBy: "local-human",
+          policyEpoch: 3,
+        },
+        ts: "2026-11-25T12:00:03.000Z",
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("needs-you-count").textContent).toBe("0");
+      });
+
+      liveLibrary = [];
+      emitWsBotEvent({
+        type: "bot.page_updated",
+        payload: {
+          pageId: "page-daily-1",
+          botId: "bot-chief",
+          action: "revoked",
+          visibility: "private",
+          updatedAt: "2026-11-25T12:00:04.000Z",
+        },
+        ts: "2026-11-25T12:00:04.000Z",
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("bot-pages-viewer")).toBeNull();
+      });
+
+      liveDeliverables = [
+        {
+          deliverableId: "del-1",
+          type: "pdf",
+          receiptState: "sealed",
+        },
+      ];
+      emitWsBotEvent({
+        type: "bot.deliverable_sealed",
+        payload: {
+          deliverableId: "del-1",
+          botId: "bot-chief",
+          runId: "run-live-1",
+          type: "pdf",
+          artifactSha256: HEX_A,
+          sealedSha256: HEX_B,
+          sealedAt: "2026-11-25T12:00:05.000Z",
+        },
+        ts: "2026-11-25T12:00:05.000Z",
+      });
+      await waitFor(() => {
+        expect(statusFetchCount).toBeGreaterThan(fetchesAfterEstop);
+      });
+    } finally {
+      stopRealtime();
+    }
   });
 });
