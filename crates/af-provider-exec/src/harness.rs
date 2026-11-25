@@ -2,23 +2,27 @@ use std::collections::BTreeMap;
 
 use crate::error::{ExecError, ExecResult};
 use crate::json::JsonValue;
-use crate::scope::ProviderTier;
+use crate::scope::{self, ProviderTier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HarnessEntry {
     pub harness: &'static str,
     pub provider_id: Option<&'static str>,
-    pub tier: Option<ProviderTier>,
     pub spawnable: bool,
     pub kind: &'static str,
     pub aliases: &'static [&'static str],
+}
+
+impl HarnessEntry {
+    pub fn tier(&self) -> Option<ProviderTier> {
+        self.provider_id.and_then(scope::tier_for_provider)
+    }
 }
 
 const HARNESS_TABLE: &[HarnessEntry] = &[
     HarnessEntry {
         harness: "claude-code",
         provider_id: Some("claude"),
-        tier: Some(ProviderTier::Scoped),
         spawnable: true,
         kind: "provider",
         aliases: &["claude-code", "claude_cli", "claude"],
@@ -26,7 +30,6 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
     HarnessEntry {
         harness: "codex",
         provider_id: Some("codex"),
-        tier: Some(ProviderTier::Scoped),
         spawnable: true,
         kind: "provider",
         aliases: &["codex", "codex_cli"],
@@ -34,7 +37,6 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
     HarnessEntry {
         harness: "gemini",
         provider_id: Some("gemini"),
-        tier: Some(ProviderTier::Unscoped),
         spawnable: true,
         kind: "provider",
         aliases: &["gemini", "gemini_cli"],
@@ -42,7 +44,6 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
     HarnessEntry {
         harness: "grok",
         provider_id: Some("grok"),
-        tier: Some(ProviderTier::Unscoped),
         spawnable: true,
         kind: "provider",
         aliases: &["grok"],
@@ -50,7 +51,6 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
     HarnessEntry {
         harness: "cursor",
         provider_id: Some("cursor"),
-        tier: Some(ProviderTier::Unscoped),
         spawnable: true,
         kind: "provider",
         aliases: &["cursor"],
@@ -58,7 +58,6 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
     HarnessEntry {
         harness: "opencode",
         provider_id: Some("opencode"),
-        tier: Some(ProviderTier::Unscoped),
         spawnable: true,
         kind: "provider",
         aliases: &["opencode"],
@@ -66,7 +65,6 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
     HarnessEntry {
         harness: "agy",
         provider_id: Some("agy"),
-        tier: Some(ProviderTier::External),
         spawnable: false,
         kind: "external",
         aliases: &["agy"],
@@ -74,7 +72,6 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
     HarnessEntry {
         harness: "acp",
         provider_id: Some("generic-acp"),
-        tier: Some(ProviderTier::Unscoped),
         spawnable: true,
         kind: "provider",
         aliases: &["acp", "generic-acp"],
@@ -82,7 +79,6 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
     HarnessEntry {
         harness: "ollama",
         provider_id: None,
-        tier: None,
         spawnable: false,
         kind: "local_endpoint",
         aliases: &["ollama"],
@@ -90,7 +86,6 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
     HarnessEntry {
         harness: "lmstudio",
         provider_id: None,
-        tier: None,
         spawnable: false,
         kind: "local_endpoint",
         aliases: &["lmstudio"],
@@ -131,7 +126,7 @@ pub fn format_resolution(input: &str, entry: &HarnessEntry) -> JsonValue {
     );
     map.insert(
         "tier".to_string(),
-        match entry.tier {
+        match entry.tier() {
             Some(tier) => JsonValue::string(tier.as_str()),
             None => JsonValue::Null,
         },
@@ -158,28 +153,129 @@ mod tests {
     #[test]
     fn maps_harnesses_and_providers_bidirectionally() {
         let pairs = [
-            ("claude-code", "claude-code", Some("claude"), true),
-            ("claude_cli", "claude-code", Some("claude"), true),
-            ("claude", "claude-code", Some("claude"), true),
-            ("codex", "codex", Some("codex"), true),
-            ("codex_cli", "codex", Some("codex"), true),
-            ("gemini", "gemini", Some("gemini"), true),
-            ("gemini_cli", "gemini", Some("gemini"), true),
-            ("grok", "grok", Some("grok"), true),
-            ("cursor", "cursor", Some("cursor"), true),
-            ("opencode", "opencode", Some("opencode"), true),
-            ("acp", "acp", Some("generic-acp"), true),
-            ("generic-acp", "acp", Some("generic-acp"), true),
-            ("agy", "agy", Some("agy"), false),
-            ("ollama", "ollama", None, false),
-            ("lmstudio", "lmstudio", None, false),
+            (
+                "claude-code",
+                "claude-code",
+                Some("claude"),
+                Some(ProviderTier::Scoped),
+                true,
+                "provider",
+            ),
+            (
+                "claude_cli",
+                "claude-code",
+                Some("claude"),
+                Some(ProviderTier::Scoped),
+                true,
+                "provider",
+            ),
+            (
+                "claude",
+                "claude-code",
+                Some("claude"),
+                Some(ProviderTier::Scoped),
+                true,
+                "provider",
+            ),
+            (
+                "codex",
+                "codex",
+                Some("codex"),
+                Some(ProviderTier::Scoped),
+                true,
+                "provider",
+            ),
+            (
+                "codex_cli",
+                "codex",
+                Some("codex"),
+                Some(ProviderTier::Scoped),
+                true,
+                "provider",
+            ),
+            (
+                "gemini",
+                "gemini",
+                Some("gemini"),
+                Some(ProviderTier::Unscoped),
+                true,
+                "provider",
+            ),
+            (
+                "gemini_cli",
+                "gemini",
+                Some("gemini"),
+                Some(ProviderTier::Unscoped),
+                true,
+                "provider",
+            ),
+            (
+                "grok",
+                "grok",
+                Some("grok"),
+                Some(ProviderTier::Unscoped),
+                true,
+                "provider",
+            ),
+            (
+                "cursor",
+                "cursor",
+                Some("cursor"),
+                Some(ProviderTier::Unscoped),
+                true,
+                "provider",
+            ),
+            (
+                "opencode",
+                "opencode",
+                Some("opencode"),
+                Some(ProviderTier::Unscoped),
+                true,
+                "provider",
+            ),
+            (
+                "acp",
+                "acp",
+                Some("generic-acp"),
+                Some(ProviderTier::Unscoped),
+                true,
+                "provider",
+            ),
+            (
+                "generic-acp",
+                "acp",
+                Some("generic-acp"),
+                Some(ProviderTier::Unscoped),
+                true,
+                "provider",
+            ),
+            (
+                "agy",
+                "agy",
+                Some("agy"),
+                Some(ProviderTier::External),
+                false,
+                "external",
+            ),
+            ("ollama", "ollama", None, None, false, "local_endpoint"),
+            ("lmstudio", "lmstudio", None, None, false, "local_endpoint"),
         ];
 
-        for (input, expected_harness, expected_provider, expected_spawnable) in pairs {
+        for (
+            input,
+            expected_harness,
+            expected_provider,
+            expected_tier,
+            expected_spawnable,
+            expected_kind,
+        ) in pairs
+        {
             let entry = resolve_harness(input).expect("known harness");
             assert_eq!(entry.harness, expected_harness);
             assert_eq!(entry.provider_id, expected_provider);
+            assert_eq!(entry.tier(), expected_tier);
             assert_eq!(entry.spawnable, expected_spawnable);
+            assert_eq!(entry.kind, expected_kind);
         }
     }
 
@@ -190,6 +286,7 @@ mod tests {
             assert!(!entry.spawnable);
             assert_eq!(entry.kind, "local_endpoint");
             assert_eq!(entry.provider_id, None);
+            assert_eq!(entry.tier(), None);
         }
     }
 

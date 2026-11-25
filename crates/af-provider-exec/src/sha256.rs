@@ -1,8 +1,8 @@
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
 use crate::error::{ExecError, ExecResult};
+use crate::lock;
 
 const INITIAL_STATE: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -180,13 +180,11 @@ pub fn digest_reader<R: Read>(mut reader: R) -> ExecResult<String> {
 }
 
 pub fn digest_file(path: &Path) -> ExecResult<String> {
-    let file = File::open(path).map_err(|err| {
-        ExecError::io(format!(
-            "failed opening file for sha256 ({}): {err}",
-            path.display()
-        ))
-    })?;
-    digest_reader(file)
+    let (mut file, identity, canonical, _) =
+        lock::open_verified_regular_file(path, "path_not_found", "not_a_file")?;
+    let digest = digest_reader(&mut file)?;
+    lock::verify_open_file_identity(&file, &canonical, &identity)?;
+    Ok(digest)
 }
 
 #[cfg(test)]
@@ -214,6 +212,26 @@ mod tests {
     }
 
     #[test]
+    fn matches_block_padding_boundary_lengths() {
+        assert_eq!(
+            digest_hex(&[b'a'; 55]),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        assert_eq!(
+            digest_hex(&[b'a'; 56]),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+        assert_eq!(
+            digest_hex(&[b'a'; 63]),
+            "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+        );
+        assert_eq!(
+            digest_hex(&[b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+    }
+
+    #[test]
     fn streaming_updates_match_single_pass() {
         let payload = vec![b'a'; 1_000_000];
         let mut hasher = Sha256::new();
@@ -224,5 +242,17 @@ mod tests {
             to_hex_lower(&hasher.finalize()),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    #[test]
+    fn rejects_secret_and_non_regular_files() {
+        let err_dir = digest_file(std::env::temp_dir().as_path()).expect_err("dir must fail");
+        assert_eq!(err_dir.code, "not_a_file");
+
+        #[cfg(unix)]
+        {
+            let err_zero = digest_file(Path::new("/dev/zero")).expect_err("/dev/zero must fail");
+            assert_eq!(err_zero.code, "not_a_file");
+        }
     }
 }

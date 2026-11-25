@@ -4,6 +4,7 @@ use crate::error::{ExecError, ExecResult};
 use crate::json::{self, JsonValue};
 
 pub const DEFAULT_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ALLOWED_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn read_bounded_line<R: BufRead>(
     reader: &mut R,
@@ -61,8 +62,7 @@ fn is_valid_rpc_id(value: &JsonValue) -> bool {
     )
 }
 
-pub fn validate_jsonrpc_line(line: &str) -> ExecResult<JsonValue> {
-    let value = json::parse(line)?;
+pub fn validate_jsonrpc_value(value: JsonValue) -> ExecResult<JsonValue> {
     let map = value.as_object().ok_or_else(|| {
         ExecError::new("invalid_rpc", "json-rpc 2.0 frame must be a json object", 2)
     })?;
@@ -161,6 +161,11 @@ pub fn validate_jsonrpc_line(line: &str) -> ExecResult<JsonValue> {
     Ok(value)
 }
 
+pub fn validate_jsonrpc_line(line: &str) -> ExecResult<JsonValue> {
+    let value = json::parse(line)?;
+    validate_jsonrpc_value(value)
+}
+
 pub fn frame_stream<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -170,6 +175,11 @@ pub fn frame_stream<R: BufRead, W: Write>(
         return Err(ExecError::invalid_args(
             "--max-line-bytes must be at least 2",
         ));
+    }
+    if max_line_bytes > MAX_ALLOWED_LINE_BYTES {
+        return Err(ExecError::invalid_args(format!(
+            "--max-line-bytes must not exceed {MAX_ALLOWED_LINE_BYTES}"
+        )));
     }
 
     let mut buffer = Vec::with_capacity(max_line_bytes.min(8192));
@@ -186,7 +196,13 @@ pub fn frame_stream<R: BufRead, W: Write>(
                 2,
             )
         })?;
-        let validated = validate_jsonrpc_line(line)?;
+        let Ok(value) = json::parse(line) else {
+            continue;
+        };
+        if !value.is_object() {
+            continue;
+        }
+        let validated = validate_jsonrpc_value(value)?;
         let encoded = validated.to_json_string();
         writer
             .write_all(encoded.as_bytes())
@@ -228,13 +244,44 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_line_without_unbounded_allocation() {
+    fn skips_non_json_and_non_object_stdout_noise_lines() {
+        let input = concat!(
+            "[debug] booting acp server\n",
+            "   \n",
+            "12345\n",
+            r#""banner""#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            "\n",
+            "warning: trailing noise\n",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#,
+            "\n"
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut output = Vec::new();
+        let count = frame_stream(&mut reader, &mut output, DEFAULT_MAX_LINE_BYTES)
+            .expect("noise lines should be skipped cleanly");
+        assert_eq!(count, 2);
+        let text = String::from_utf8(output).expect("utf8");
+        assert_eq!(
+            text,
+            "{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true}}\n"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_line_and_excessive_max_line_bytes() {
         let huge = vec![b'a'; 2048];
         let mut reader = Cursor::new(huge);
         let mut output = Vec::new();
         let err = frame_stream(&mut reader, &mut output, 128).expect_err("must reject long line");
         assert_eq!(err.code, "line_too_long");
         assert!(output.is_empty());
+
+        let mut empty_reader = Cursor::new(b"" as &[u8]);
+        let bound_err = frame_stream(&mut empty_reader, &mut output, MAX_ALLOWED_LINE_BYTES + 1)
+            .expect_err("must reject excessive max_line_bytes");
+        assert_eq!(bound_err.code, "invalid_args");
     }
 
     #[test]

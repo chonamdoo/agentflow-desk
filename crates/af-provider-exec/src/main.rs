@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufReader, IsTerminal};
+use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use af_provider_exec::bench;
+use af_provider_exec::bench::{self, BenchOptions};
 use af_provider_exec::env;
 use af_provider_exec::error::{ExecError, ExecResult};
 use af_provider_exec::harness;
@@ -119,7 +119,6 @@ fn run_sha256(args: &[String]) -> ExecResult<String> {
 fn run_verify_lock(args: &[String]) -> ExecResult<String> {
     let mut state_root: Option<PathBuf> = None;
     let mut provider: Option<String> = None;
-    let mut min_version: Option<String> = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -133,9 +132,6 @@ fn run_verify_lock(args: &[String]) -> ExecResult<String> {
             }
             "--provider" => {
                 provider = Some(next_flag_value(args, &mut index, "--provider")?);
-            }
-            "--min-version" => {
-                min_version = Some(next_flag_value(args, &mut index, "--min-version")?);
             }
             flag => {
                 return Err(ExecError::invalid_args(format!(
@@ -151,7 +147,6 @@ fn run_verify_lock(args: &[String]) -> ExecResult<String> {
             .ok_or_else(|| ExecError::invalid_args("verify-lock requires --state-root <dir>"))?,
         provider: provider
             .ok_or_else(|| ExecError::invalid_args("verify-lock requires --provider <id>"))?,
-        min_version,
     };
 
     let receipt = lock::verify_lock(&request)?;
@@ -186,6 +181,15 @@ fn run_check_scope(args: &[String]) -> ExecResult<String> {
     Ok(receipt.to_json_string())
 }
 
+fn validate_flag_key(key: &str, flag: &str) -> ExecResult<()> {
+    if !env::is_valid_env_key(key) {
+        return Err(ExecError::invalid_args(format!(
+            "invalid env key for {flag}: must be non-empty without '=' or NUL"
+        )));
+    }
+    Ok(())
+}
+
 fn collect_flag_keys(
     args: &[String],
     index: &mut usize,
@@ -196,12 +200,14 @@ fn collect_flag_keys(
     if first.starts_with("--") {
         return Err(ExecError::invalid_args(format!("missing value for {flag}")));
     }
+    validate_flag_key(&first, flag)?;
     target.insert(first);
     while let Some(next) = args.get(*index + 1) {
         if next.starts_with("--") {
             break;
         }
         *index += 1;
+        validate_flag_key(next, flag)?;
         target.insert(next.clone());
     }
     Ok(())
@@ -229,26 +235,22 @@ fn run_sanitize_env(args: &[String]) -> ExecResult<String> {
         index += 1;
     }
 
-    if force_stdin && force_env {
-        return Err(ExecError::invalid_args(
-            "specify either --stdin or --from-env, not both",
-        ));
-    }
-
-    let source_env = if force_env {
-        std::env::vars().collect::<BTreeMap<String, String>>()
-    } else if force_stdin {
-        let raw = env::read_bounded_utf8(io::stdin().lock())?;
-        env::parse_env_json(&raw)?
-    } else if !io::stdin().is_terminal() {
-        let raw = env::read_bounded_utf8(io::stdin().lock())?;
-        if raw.trim().is_empty() {
-            std::env::vars().collect::<BTreeMap<String, String>>()
-        } else {
+    let source_env = match (force_stdin, force_env) {
+        (true, false) => {
+            let raw = env::read_bounded_utf8(io::stdin().lock())?;
             env::parse_env_json(&raw)?
         }
-    } else {
-        std::env::vars().collect::<BTreeMap<String, String>>()
+        (false, true) => env::collect_os_env(),
+        (true, true) => {
+            return Err(ExecError::invalid_args(
+                "specify either --stdin or --from-env, not both",
+            ));
+        }
+        (false, false) => {
+            return Err(ExecError::invalid_args(
+                "sanitize-env requires --stdin or --from-env",
+            ));
+        }
     };
 
     Ok(env::sanitize_to_json_string(&source_env, &allow, &strip))
@@ -290,6 +292,12 @@ fn run_frame_rpc(args: &[String]) -> ExecResult<()> {
                 max_line_bytes = raw.parse::<usize>().map_err(|_| {
                     ExecError::invalid_args(format!("invalid --max-line-bytes '{raw}'"))
                 })?;
+                if !(2..=rpc::MAX_ALLOWED_LINE_BYTES).contains(&max_line_bytes) {
+                    return Err(ExecError::invalid_args(format!(
+                        "--max-line-bytes must be between 2 and {}",
+                        rpc::MAX_ALLOWED_LINE_BYTES
+                    )));
+                }
             }
             flag => {
                 return Err(ExecError::invalid_args(format!(
@@ -309,16 +317,31 @@ fn run_frame_rpc(args: &[String]) -> ExecResult<()> {
 }
 
 fn run_bench(args: &[String]) -> ExecResult<String> {
-    let mut iterations = 1000usize;
+    let mut options = BenchOptions::new(1000);
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
             "--iterations" => {
                 let raw = next_flag_value(args, &mut index, "--iterations")?;
-                iterations = raw.parse::<usize>().map_err(|_| {
+                options.iterations = raw.parse::<usize>().map_err(|_| {
                     ExecError::invalid_args(format!("invalid --iterations '{raw}'"))
                 })?;
+            }
+            "--require-runtime" => {
+                let raw = next_flag_value(args, &mut index, "--require-runtime")?;
+                match raw.as_str() {
+                    "node" | "bun" => options.require_runtimes.push(raw),
+                    "all" => {
+                        options.require_runtimes.push("node".to_string());
+                        options.require_runtimes.push("bun".to_string());
+                    }
+                    other => {
+                        return Err(ExecError::invalid_args(format!(
+                            "invalid --require-runtime '{other}' (expected node, bun, or all)"
+                        )));
+                    }
+                }
             }
             flag => {
                 return Err(ExecError::invalid_args(format!(
@@ -329,6 +352,6 @@ fn run_bench(args: &[String]) -> ExecResult<String> {
         index += 1;
     }
 
-    let report = bench::run_bench(iterations)?;
+    let report = bench::run_bench_with_options(&options)?;
     Ok(report.to_json_string())
 }

@@ -507,9 +507,16 @@ mod tests {
     }
 
     #[test]
-    fn decodes_surrogate_pair() {
+    fn decodes_surrogate_pair_and_rejects_invalid_surrogates() {
         let parsed = parse(r#""\uD83D\uDE80""#).expect("valid surrogate pair");
         assert_eq!(parsed.as_str(), Some("🚀"));
+        let clef = parse(r#""\uD834\uDD1E""#).expect("valid musical G clef surrogate pair");
+        assert_eq!(clef.as_str(), Some("𝄞"));
+
+        assert!(parse(r#""\uD800""#).is_err());
+        assert!(parse(r#""\uDC00""#).is_err());
+        assert!(parse(r#""\uD800\u0041""#).is_err());
+        assert!(parse(r#""\uD800\uDC""#).is_err());
     }
 
     #[test]
@@ -522,8 +529,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_excessive_nesting() {
-        let deep = "[".repeat(MAX_JSON_DEPTH + 5) + &"]".repeat(MAX_JSON_DEPTH + 5);
-        assert!(parse(&deep).is_err());
+    fn enforces_exact_nesting_depth_128_boundary() {
+        let at_limit = format!(
+            "{}0{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(parse(&at_limit).is_ok());
+
+        let over_limit = format!(
+            "{}0{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(parse(&over_limit).is_err());
     }
 }
