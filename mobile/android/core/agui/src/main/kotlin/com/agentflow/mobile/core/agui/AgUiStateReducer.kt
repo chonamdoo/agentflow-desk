@@ -1,0 +1,313 @@
+package com.agentflow.mobile.core.agui
+
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+
+enum class AgUiConnectionStatus {
+    IDLE,
+    CONNECTING,
+    LIVE,
+    RECONNECTING,
+    FAILED,
+}
+
+data class AgUiTextMessage(
+    val messageId: String,
+    val role: AgUiRole,
+    val content: String,
+    val completed: Boolean,
+    val updatedAt: Long,
+)
+
+data class AgUiToolCall(
+    val toolCallId: String,
+    val toolCallName: String,
+    val parentMessageId: String? = null,
+    val argsBuffer: String = "",
+    val completed: Boolean = false,
+    val resultContent: String? = null,
+    val updatedAt: Long = 0L,
+)
+
+data class AgUiActivity(
+    val messageId: String,
+    val activityType: String,
+    val content: JsonObject,
+    val updatedAt: Long,
+)
+
+data class AgUiCustomRecord(
+    val name: String,
+    val value: JsonElement,
+    val timestamp: Long,
+)
+
+data class AgUiStreamState(
+    val connectionStatus: AgUiConnectionStatus = AgUiConnectionStatus.IDLE,
+    val threadId: String? = null,
+    val activeRunId: String? = null,
+    val isRunning: Boolean = false,
+    val lastOutcome: AgUiRunOutcome? = null,
+    val activeInterrupt: AgUiInterrupt? = null,
+    val lastError: String? = null,
+    val activeSteps: List<String> = emptyList(),
+    val completedSteps: List<String> = emptyList(),
+    val messages: List<AgUiTextMessage> = emptyList(),
+    val toolCalls: List<AgUiToolCall> = emptyList(),
+    val sharedState: JsonObject = JsonObject(emptyMap()),
+    val activities: Map<String, AgUiActivity> = emptyMap(),
+    val customEvents: List<AgUiCustomRecord> = emptyList(),
+    val lastEventTimestamp: Long = 0L,
+)
+
+object AgUiStateReducer {
+    fun reduce(state: AgUiStreamState, event: AgUiEvent): AgUiStreamState =
+        when (event) {
+            is AgUiEvent.RunStarted -> state.copy(
+                threadId = event.threadId,
+                activeRunId = event.runId,
+                isRunning = true,
+                lastOutcome = null,
+                activeInterrupt = null,
+                lastError = null,
+                lastEventTimestamp = event.timestamp,
+            )
+
+            is AgUiEvent.RunFinished -> state.copy(
+                threadId = event.threadId,
+                activeRunId = event.runId,
+                isRunning = false,
+                lastOutcome = event.outcome,
+                activeInterrupt = if (event.outcome == AgUiRunOutcome.INTERRUPT) event.interrupt else null,
+                lastEventTimestamp = event.timestamp,
+            )
+
+            is AgUiEvent.RunError -> state.copy(
+                threadId = event.threadId,
+                activeRunId = event.runId,
+                isRunning = false,
+                lastError = if (event.code != null) "${event.code}: ${event.message}" else event.message,
+                lastEventTimestamp = event.timestamp,
+            )
+
+            is AgUiEvent.StepStarted -> {
+                val updatedActive = if (event.stepName in state.activeSteps) {
+                    state.activeSteps
+                } else {
+                    state.activeSteps + event.stepName
+                }
+                state.copy(
+                    threadId = event.threadId,
+                    activeRunId = event.runId,
+                    activeSteps = updatedActive,
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
+
+            is AgUiEvent.StepFinished -> state.copy(
+                threadId = event.threadId,
+                activeRunId = event.runId,
+                activeSteps = state.activeSteps.filterNot { it == event.stepName },
+                completedSteps = state.completedSteps + event.stepName,
+                lastEventTimestamp = event.timestamp,
+            )
+
+            is AgUiEvent.TextMessageStart -> {
+                val existing = state.messages.indexOfFirst { it.messageId == event.messageId }
+                val message = AgUiTextMessage(
+                    messageId = event.messageId,
+                    role = event.role,
+                    content = "",
+                    completed = false,
+                    updatedAt = event.timestamp,
+                )
+                val updated = if (existing >= 0) {
+                    state.messages.toMutableList().apply { this[existing] = message }
+                } else {
+                    state.messages + message
+                }
+                state.copy(messages = updated, lastEventTimestamp = event.timestamp)
+            }
+
+            is AgUiEvent.TextMessageContent -> {
+                val existing = state.messages.indexOfFirst { it.messageId == event.messageId }
+                val updated = if (existing >= 0) {
+                    state.messages.toMutableList().apply {
+                        val prev = this[existing]
+                        this[existing] = prev.copy(
+                            content = prev.content + event.delta,
+                            updatedAt = event.timestamp,
+                        )
+                    }
+                } else {
+                    state.messages + AgUiTextMessage(
+                        messageId = event.messageId,
+                        role = AgUiRole.ASSISTANT,
+                        content = event.delta,
+                        completed = false,
+                        updatedAt = event.timestamp,
+                    )
+                }
+                state.copy(messages = updated, lastEventTimestamp = event.timestamp)
+            }
+
+            is AgUiEvent.TextMessageEnd -> {
+                val existing = state.messages.indexOfFirst { it.messageId == event.messageId }
+                val updated = if (existing >= 0) {
+                    state.messages.toMutableList().apply {
+                        val prev = this[existing]
+                        this[existing] = prev.copy(completed = true, updatedAt = event.timestamp)
+                    }
+                } else {
+                    state.messages
+                }
+                state.copy(messages = updated, lastEventTimestamp = event.timestamp)
+            }
+
+            is AgUiEvent.ToolCallStart -> {
+                val call = AgUiToolCall(
+                    toolCallId = event.toolCallId,
+                    toolCallName = event.toolCallName,
+                    parentMessageId = event.parentMessageId,
+                    updatedAt = event.timestamp,
+                )
+                val existing = state.toolCalls.indexOfFirst { it.toolCallId == event.toolCallId }
+                val updated = if (existing >= 0) {
+                    state.toolCalls.toMutableList().apply { this[existing] = call }
+                } else {
+                    state.toolCalls + call
+                }
+                state.copy(toolCalls = updated, lastEventTimestamp = event.timestamp)
+            }
+
+            is AgUiEvent.ToolCallArgs -> {
+                val existing = state.toolCalls.indexOfFirst { it.toolCallId == event.toolCallId }
+                val updated = if (existing >= 0) {
+                    state.toolCalls.toMutableList().apply {
+                        val prev = this[existing]
+                        this[existing] = prev.copy(
+                            argsBuffer = prev.argsBuffer + event.delta,
+                            updatedAt = event.timestamp,
+                        )
+                    }
+                } else {
+                    state.toolCalls + AgUiToolCall(
+                        toolCallId = event.toolCallId,
+                        toolCallName = "unknown",
+                        argsBuffer = event.delta,
+                        updatedAt = event.timestamp,
+                    )
+                }
+                state.copy(toolCalls = updated, lastEventTimestamp = event.timestamp)
+            }
+
+            is AgUiEvent.ToolCallEnd -> {
+                val existing = state.toolCalls.indexOfFirst { it.toolCallId == event.toolCallId }
+                val updated = if (existing >= 0) {
+                    state.toolCalls.toMutableList().apply {
+                        val prev = this[existing]
+                        this[existing] = prev.copy(completed = true, updatedAt = event.timestamp)
+                    }
+                } else {
+                    state.toolCalls
+                }
+                state.copy(toolCalls = updated, lastEventTimestamp = event.timestamp)
+            }
+
+            is AgUiEvent.ToolCallResult -> {
+                val existing = state.toolCalls.indexOfFirst { it.toolCallId == event.toolCallId }
+                val updated = if (existing >= 0) {
+                    state.toolCalls.toMutableList().apply {
+                        val prev = this[existing]
+                        this[existing] = prev.copy(
+                            completed = true,
+                            resultContent = event.content,
+                            updatedAt = event.timestamp,
+                        )
+                    }
+                } else {
+                    state.toolCalls + AgUiToolCall(
+                        toolCallId = event.toolCallId,
+                        toolCallName = "tool",
+                        completed = true,
+                        resultContent = event.content,
+                        updatedAt = event.timestamp,
+                    )
+                }
+                state.copy(toolCalls = updated, lastEventTimestamp = event.timestamp)
+            }
+
+            is AgUiEvent.StateSnapshot -> state.copy(
+                sharedState = event.snapshot,
+                lastEventTimestamp = event.timestamp,
+            )
+
+            is AgUiEvent.StateDelta -> {
+                val patched = runCatching {
+                    JsonPatchApplier.apply(state.sharedState, event.delta)
+                }.getOrElse { error ->
+                    return state.copy(
+                        lastError = error.message ?: "STATE_DELTA patch failed",
+                        lastEventTimestamp = event.timestamp,
+                    )
+                }
+                state.copy(
+                    sharedState = patched,
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
+
+            is AgUiEvent.ActivitySnapshot -> {
+                val updatedActivities = LinkedHashMap(state.activities)
+                val existing = updatedActivities[event.messageId]
+                val nextContent = if (event.replace || existing == null) {
+                    event.content
+                } else {
+                    JsonObject(existing.content + event.content)
+                }
+                updatedActivities[event.messageId] = AgUiActivity(
+                    messageId = event.messageId,
+                    activityType = event.activityType,
+                    content = nextContent,
+                    updatedAt = event.timestamp,
+                )
+                state.copy(
+                    activities = updatedActivities,
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
+
+            is AgUiEvent.ActivityDelta -> {
+                val existing = state.activities[event.messageId]
+                val baseContent = existing?.content ?: JsonObject(emptyMap())
+                val patched = runCatching {
+                    JsonPatchApplier.apply(baseContent, event.patch)
+                }.getOrElse { error ->
+                    return state.copy(
+                        lastError = error.message ?: "ACTIVITY_DELTA patch failed",
+                        lastEventTimestamp = event.timestamp,
+                    )
+                }
+                val updatedActivities = LinkedHashMap(state.activities)
+                updatedActivities[event.messageId] = AgUiActivity(
+                    messageId = event.messageId,
+                    activityType = event.activityType,
+                    content = patched,
+                    updatedAt = event.timestamp,
+                )
+                state.copy(
+                    activities = updatedActivities,
+                    lastEventTimestamp = event.timestamp,
+                )
+            }
+
+            is AgUiEvent.Custom -> state.copy(
+                customEvents = state.customEvents + AgUiCustomRecord(
+                    name = event.name,
+                    value = event.value,
+                    timestamp = event.timestamp,
+                ),
+                lastEventTimestamp = event.timestamp,
+            )
+        }
+}

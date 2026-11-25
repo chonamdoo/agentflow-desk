@@ -1,0 +1,189 @@
+package com.agentflow.mobile.domain
+
+import com.agentflow.mobile.core.model.ActionClass
+import com.agentflow.mobile.core.model.ActionDescriptor
+import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.domain.mvi.GlobalHaltReducer
+import com.agentflow.mobile.domain.mvi.GlobalHaltUiIntent
+import com.agentflow.mobile.domain.mvi.GlobalHaltUiState
+import com.agentflow.mobile.domain.mvi.InboxReducer
+import com.agentflow.mobile.domain.mvi.InboxUiEffect
+import com.agentflow.mobile.domain.mvi.InboxUiIntent
+import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.repository.ApprovalRepository
+import com.agentflow.mobile.domain.repository.EstopRepository
+import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
+import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
+import com.agentflow.mobile.domain.usecase.ToggleGlobalHaltUseCase
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DomainUseCasesAndReducersTest {
+
+    private fun sampleApproval(
+        id: String,
+        actionClass: ActionClass,
+        reversible: Boolean = true,
+        expiresAt: Long = 1_000L,
+    ): BotApprovalItem = BotApprovalItem(
+        approvalId = id,
+        botId = "bot-1",
+        botDisplayName = "Finance Recon",
+        runId = "run-1",
+        actionId = "act-$id",
+        descriptor = ActionDescriptor(
+            toolName = "pay.invoice",
+            actionClass = actionClass,
+            target = "Vendor A",
+            payloadSha256 = "90fe12a8c013",
+            policyEpoch = 7,
+            reversible = reversible,
+            tainted = false,
+        ),
+        botProseNote = "청구서 결제 요청입니다.",
+        createdAtEpochMs = 100L,
+        expiresAtEpochMs = expiresAt,
+    )
+
+    @Test
+    fun ordersApprovalsNarrowFirstPuttingHighRiskAndIrreversibleFirst() {
+        val orderer = OrderApprovalsNarrowFirstUseCase()
+        val low = sampleApproval("a-send", ActionClass.SEND, reversible = true, expiresAt = 2_000L)
+        val high = sampleApproval("a-fin", ActionClass.FINANCIAL, reversible = false, expiresAt = 5_000L)
+        val irrev = sampleApproval("a-write", ActionClass.WRITE_EXTERNAL, reversible = false, expiresAt = 3_000L)
+
+        val ordered = orderer(listOf(low, irrev, high))
+        assertEquals(listOf("a-fin", "a-write", "a-send"), ordered.map { it.approvalId })
+    }
+
+    @Test
+    fun resolveApprovalRefusesAlwaysPromotionAndMissingBiometricForFinancialActions() = runTest {
+        var repoInvoked = false
+        val fakeRepo = object : ApprovalRepository {
+            override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
+                repoInvoked = true
+                return Result.success(
+                    ApprovalOutcome(
+                        approvalId = decision.approvalId,
+                        accepted = true,
+                        exitCode = AfExitCode.OK,
+                        awaitingSnapshot = true,
+                        detail = "접수됨 / 다음 스냅숏 대기",
+                    ),
+                )
+            }
+        }
+        val useCase = ResolveApprovalUseCase(fakeRepo)
+        val financialItem = sampleApproval("a-1", ActionClass.FINANCIAL, reversible = false)
+
+        val promoted = useCase(
+            financialItem,
+            ApprovalDecision("a-1", ApprovalScopeChoice.ALWAYS, biometricVerified = true),
+        ).getOrThrow()
+        assertFalse(promoted.accepted)
+        assertEquals(AfExitCode.REFUSED, promoted.exitCode)
+        assertFalse(repoInvoked)
+
+        val noBio = useCase(
+            financialItem,
+            ApprovalDecision("a-1", ApprovalScopeChoice.ONCE, biometricVerified = false),
+        ).getOrThrow()
+        assertFalse(noBio.accepted)
+        assertEquals(AfExitCode.REFUSED, noBio.exitCode)
+        assertFalse(repoInvoked)
+
+        val ok = useCase(
+            financialItem,
+            ApprovalDecision("a-1", ApprovalScopeChoice.ONCE, biometricVerified = true),
+        ).getOrThrow()
+        assertTrue(ok.accepted)
+        assertTrue(ok.awaitingSnapshot)
+        assertTrue(repoInvoked)
+    }
+
+    @Test
+    fun inboxReducerRequiresBiometricEffectForDestructiveAndNeverOptimisticallyDeletes() {
+        val destructive = sampleApproval("a-del", ActionClass.DESTRUCTIVE, reversible = false)
+        val initial = InboxUiState(approvals = listOf(destructive))
+
+        val step1 = InboxReducer.reduce(
+            initial,
+            InboxUiIntent.RequestDecision(destructive, ApprovalScopeChoice.ONCE),
+        )
+        assertEquals(1, step1.effects.size)
+        assertTrue(step1.effects[0] is InboxUiEffect.RequireBiometric)
+
+        val completed = InboxReducer.reduce(
+            step1.state,
+            InboxUiIntent.DecisionCompleted(
+                ApprovalOutcome(
+                    approvalId = "a-del",
+                    accepted = true,
+                    exitCode = AfExitCode.OK,
+                    awaitingSnapshot = true,
+                    detail = "접수됨 · 다음 스냅숏 대기",
+                ),
+            ),
+        )
+        assertEquals(1, completed.state.approvals.size)
+        assertTrue("a-del" in completed.state.awaitingSnapshotIds)
+    }
+
+    @Test
+    fun globalHaltEnforcesTwoStepUnlockWithBiometric() = runTest {
+        val fakeEstop = object : EstopRepository {
+            override suspend fun setGlobalHalt(active: Boolean, reason: String): Result<EstopState> =
+                Result.success(EstopState(active = active))
+        }
+        val toggle = ToggleGlobalHaltUseCase(fakeEstop)
+
+        val engage = toggle(
+            currentlyActive = false,
+            releaseStepOneConfirmed = false,
+            biometricVerified = false,
+            reason = "emergency",
+        )
+        assertTrue(engage.isSuccess)
+        assertTrue(engage.getOrThrow().active)
+
+        val blockedStep1 = toggle(
+            currentlyActive = true,
+            releaseStepOneConfirmed = false,
+            biometricVerified = true,
+            reason = "resume",
+        )
+        assertTrue(blockedStep1.isFailure)
+
+        val blockedBio = toggle(
+            currentlyActive = true,
+            releaseStepOneConfirmed = true,
+            biometricVerified = false,
+            reason = "resume",
+        )
+        assertTrue(blockedBio.isFailure)
+
+        val released = toggle(
+            currentlyActive = true,
+            releaseStepOneConfirmed = true,
+            biometricVerified = true,
+            reason = "resume",
+        )
+        assertTrue(released.isSuccess)
+        assertFalse(released.getOrThrow().active)
+
+        val s0 = GlobalHaltUiState(estop = EstopState(active = true))
+        val s1 = GlobalHaltReducer.reduce(s0, GlobalHaltUiIntent.ConfirmReleaseStepOne).state
+        assertTrue(s1.releaseStepOneConfirmed)
+        val s2 = GlobalHaltReducer.reduce(s1, GlobalHaltUiIntent.SyncState(EstopState(active = false))).state
+        assertFalse(s2.estop.active)
+        assertFalse(s2.releaseStepOneConfirmed)
+    }
+}

@@ -1,0 +1,307 @@
+package com.agentflow.mobile.core.model
+
+import java.net.URI
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+
+@Serializable
+enum class TailscaleTransportKind(val labelKo: String) {
+    TAILSCALE_MAGIC_DNS("Tailscale MagicDNS"),
+    TAILSCALE_CGNAT_IPV4("Tailscale VPN (100.64/10)"),
+    LAN_FALLBACK("로컬 LAN"),
+}
+
+@Serializable
+data class HostProfile(
+    val id: String,
+    val displayName: String,
+    val baseUrl: String,
+    val tailscaleHost: String? = null,
+    val lanHost: String? = null,
+    val transportKind: TailscaleTransportKind,
+    val environmentId: String? = null,
+    val scope: String = "mobile:standard",
+    val agUiTemplate: String = "/api/ag-ui/bots/{botId}/stream",
+    val isActive: Boolean = false,
+)
+
+@Serializable
+data class PairingPayload(
+    val primaryBaseUrl: String,
+    val tailscaleHost: String?,
+    val lanHost: String?,
+    val pairingCodeOrToken: String,
+    val environmentId: String?,
+    val scope: String,
+    val serverVersion: String?,
+    val agUiTemplate: String,
+    val transportKind: TailscaleTransportKind,
+    val isExchangeCode: Boolean,
+)
+
+@Serializable
+data class HostProbeResult(
+    val reachable: Boolean,
+    val serverVersion: String? = null,
+    val latencyMs: Long = 0L,
+    val errorMessage: String? = null,
+)
+
+@Serializable
+data class VpnTransportState(
+    val vpnInterfaceActive: Boolean = false,
+    val hasValidatedInternet: Boolean = false,
+    val activeTransportLabel: String = "연결 확인 중",
+)
+
+sealed interface HostValidationResult {
+    data class Valid(
+        val normalizedBaseUrl: String,
+        val host: String,
+        val transportKind: TailscaleTransportKind,
+    ) : HostValidationResult
+
+    data class Invalid(val reason: String) : HostValidationResult
+}
+
+object TailscaleHostValidator {
+    private val magicDnsRegex = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.ts\\.net$")
+    private val ipv4Regex = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+
+    fun isMagicDnsHost(host: String): Boolean {
+        val normalized = host.trim().lowercase().trimEnd('.')
+        return magicDnsRegex.matches(normalized)
+    }
+
+    fun isTailscaleCgnatIpv4(host: String): Boolean {
+        val octets = parseIpv4Octets(host) ?: return false
+        val first = octets[0]
+        val second = octets[1]
+        return first == 100 && second in 64..127
+    }
+
+    fun isPrivateLanHost(host: String): Boolean {
+        val normalized = host.trim().lowercase()
+        if (normalized == "localhost" || normalized == "127.0.0.1" || normalized.endsWith(".local")) {
+            return true
+        }
+        val octets = parseIpv4Octets(normalized) ?: return false
+        return when {
+            octets[0] == 10 -> true
+            octets[0] == 172 && octets[1] in 16..31 -> true
+            octets[0] == 192 && octets[1] == 168 -> true
+            else -> false
+        }
+    }
+
+    fun classifyHost(host: String): TailscaleTransportKind? {
+        val normalized = host.trim().lowercase().trimEnd('.')
+        if (normalized.isEmpty()) return null
+        return when {
+            isMagicDnsHost(normalized) -> TailscaleTransportKind.TAILSCALE_MAGIC_DNS
+            isTailscaleCgnatIpv4(normalized) -> TailscaleTransportKind.TAILSCALE_CGNAT_IPV4
+            isPrivateLanHost(normalized) -> TailscaleTransportKind.LAN_FALLBACK
+            else -> null
+        }
+    }
+
+    fun validateEndpoint(rawInput: String): HostValidationResult {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            return HostValidationResult.Invalid("호스트 주소를 입력해 주세요")
+        }
+        val candidate = if (trimmed.contains("://")) {
+            trimmed
+        } else {
+            val bareHost = trimmed.substringBefore(":").substringBefore("/")
+            val scheme = if (isMagicDnsHost(bareHost)) "https" else "http"
+            "$scheme://$trimmed"
+        }
+
+        val uri = runCatching { URI(candidate) }.getOrElse {
+            return HostValidationResult.Invalid("잘못된 URL 형식입니다")
+        }
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "https" && scheme != "http") {
+            return HostValidationResult.Invalid("http 또는 https 주소만 허용됩니다")
+        }
+        val host = uri.host?.lowercase()?.trimEnd('.')
+            ?: return HostValidationResult.Invalid("호스트 이름을 확인할 수 없습니다")
+
+        val kind = classifyHost(host)
+            ?: return HostValidationResult.Invalid("Tailscale(*.ts.net, 100.64.0.0/10) 또는 사설 LAN 주소만 허용됩니다")
+
+        if (kind == TailscaleTransportKind.TAILSCALE_MAGIC_DNS && scheme != "https") {
+            return HostValidationResult.Invalid("Tailscale MagicDNS 호스트는 HTTPS를 사용해야 합니다")
+        }
+
+        val portPart = when {
+            uri.port == -1 -> ""
+            scheme == "https" && uri.port == 443 -> ""
+            scheme == "http" && uri.port == 80 -> ""
+            else -> ":${uri.port}"
+        }
+        return HostValidationResult.Valid(
+            normalizedBaseUrl = "$scheme://$host$portPart",
+            host = host,
+            transportKind = kind,
+        )
+    }
+
+    private fun parseIpv4Octets(host: String): IntArray? {
+        val match = ipv4Regex.matchEntire(host.trim()) ?: return null
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val value = match.groupValues[i + 1].toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            octets[i] = value
+        }
+        return octets
+    }
+}
+
+sealed interface PairingParseResult {
+    data class Success(val payload: PairingPayload) : PairingParseResult
+    data class Failure(val reason: String) : PairingParseResult
+}
+
+object PairingUriParser {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun parse(rawPayload: String): PairingParseResult {
+        val trimmed = rawPayload.trim()
+        if (trimmed.isEmpty()) {
+            return PairingParseResult.Failure("페어링 데이터가 비어 있습니다")
+        }
+        if (trimmed.startsWith("{")) {
+            return parseJsonPayload(trimmed)
+        }
+        return parseUriPayload(trimmed)
+    }
+
+    private fun parseUriPayload(rawUri: String): PairingParseResult {
+        val uri = runCatching { URI(rawUri) }.getOrElse {
+            return PairingParseResult.Failure("페어링 URI를 해석할 수 없습니다")
+        }
+        val scheme = uri.scheme?.lowercase()
+        val authority = uri.host?.lowercase()
+        val isAgentFlowPair = scheme == "agentflow" && authority == "pair"
+        val isAfdeskPair = scheme == "afdesk-pair" && (authority == "v1" || authority.isNullOrEmpty())
+        if (!isAgentFlowPair && !isAfdeskPair) {
+            return PairingParseResult.Failure("지원하지 않는 페어링 스킴입니다: ${uri.scheme.orEmpty()}")
+        }
+
+        val params = parseQueryParams(uri.rawQuery.orEmpty())
+        return buildPayload(
+            rawHost = params["url"] ?: params["host"],
+            tailscaleHost = params["tailscaleHost"] ?: params["tsHost"],
+            lanHost = params["lanHost"],
+            tokenOrCode = params["code"] ?: params["token"],
+            env = params["env"] ?: params["hostId"],
+            scope = params["scope"] ?: "mobile:standard",
+            version = params["version"],
+            agUiTemplate = params["agUiTemplate"] ?: "/api/ag-ui/bots/{botId}/stream",
+            explicitCode = params.containsKey("code"),
+        )
+    }
+
+    private fun parseJsonPayload(rawJson: String): PairingParseResult {
+        val obj = runCatching { json.decodeFromString(JsonObject.serializer(), rawJson) }.getOrElse {
+            return PairingParseResult.Failure("QR JSON 페이로드 형식이 올바르지 않습니다")
+        }
+        fun field(name: String): String? = obj[name]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        return buildPayload(
+            rawHost = field("url") ?: field("host"),
+            tailscaleHost = field("tailscaleHost"),
+            lanHost = field("lanHost"),
+            tokenOrCode = field("code") ?: field("token"),
+            env = field("env") ?: field("hostId"),
+            scope = field("scope") ?: "mobile:standard",
+            version = field("version"),
+            agUiTemplate = field("agUiTemplate") ?: "/api/ag-ui/bots/{botId}/stream",
+            explicitCode = field("code") != null,
+        )
+    }
+
+    private fun buildPayload(
+        rawHost: String?,
+        tailscaleHost: String?,
+        lanHost: String?,
+        tokenOrCode: String?,
+        env: String?,
+        scope: String,
+        version: String?,
+        agUiTemplate: String,
+        explicitCode: Boolean,
+    ): PairingParseResult {
+        val secret = tokenOrCode?.trim().orEmpty()
+        if (secret.isEmpty()) {
+            return PairingParseResult.Failure("페어링 코드 또는 토큰이 누락되었습니다")
+        }
+
+        val preferredEndpoint = tailscaleHost?.takeIf { it.isNotBlank() }
+            ?: rawHost?.takeIf { it.isNotBlank() }
+            ?: lanHost?.takeIf { it.isNotBlank() }
+            ?: return PairingParseResult.Failure("연결할 호스트가 누락되었습니다")
+
+        val validated = when (val result = TailscaleHostValidator.validateEndpoint(preferredEndpoint)) {
+            is HostValidationResult.Valid -> result
+            is HostValidationResult.Invalid -> return PairingParseResult.Failure(result.reason)
+        }
+
+        val validatedLan = lanHost?.takeIf { it.isNotBlank() }?.let { candidate ->
+            when (val res = TailscaleHostValidator.validateEndpoint(candidate)) {
+                is HostValidationResult.Valid -> res.normalizedBaseUrl
+                is HostValidationResult.Invalid -> null
+            }
+        }
+
+        val validatedTs = tailscaleHost?.takeIf { it.isNotBlank() }?.let { candidate ->
+            when (val res = TailscaleHostValidator.validateEndpoint(candidate)) {
+                is HostValidationResult.Valid -> res.normalizedBaseUrl
+                is HostValidationResult.Invalid -> null
+            }
+        } ?: if (validated.transportKind != TailscaleTransportKind.LAN_FALLBACK) {
+            validated.normalizedBaseUrl
+        } else {
+            null
+        }
+
+        return PairingParseResult.Success(
+            PairingPayload(
+                primaryBaseUrl = validated.normalizedBaseUrl,
+                tailscaleHost = validatedTs,
+                lanHost = validatedLan,
+                pairingCodeOrToken = secret,
+                environmentId = env?.takeIf { it.isNotBlank() },
+                scope = scope,
+                serverVersion = version?.takeIf { it.isNotBlank() },
+                agUiTemplate = agUiTemplate.ifBlank { "/api/ag-ui/bots/{botId}/stream" },
+                transportKind = validated.transportKind,
+                isExchangeCode = explicitCode || secret.startsWith("afp_"),
+            ),
+        )
+    }
+
+    private fun parseQueryParams(rawQuery: String): Map<String, String> {
+        if (rawQuery.isBlank()) return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        for (pair in rawQuery.split('&')) {
+            if (pair.isBlank()) continue
+            val idx = pair.indexOf('=')
+            val key = if (idx >= 0) pair.substring(0, idx) else pair
+            val value = if (idx >= 0) pair.substring(idx + 1) else ""
+            val decodedKey = URLDecoder.decode(key, StandardCharsets.UTF_8.name())
+            val decodedValue = URLDecoder.decode(value, StandardCharsets.UTF_8.name())
+            if (decodedKey.isNotEmpty()) {
+                result[decodedKey] = decodedValue
+            }
+        }
+        return result
+    }
+}

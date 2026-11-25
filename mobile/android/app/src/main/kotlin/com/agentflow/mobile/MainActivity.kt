@@ -1,0 +1,60 @@
+package com.agentflow.mobile
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.fragment.app.FragmentActivity
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.ui.AgentFlowAppShell
+import com.agentflow.mobile.ui.BiometricAuthGate
+import dagger.hilt.android.AndroidEntryPoint
+
+@AndroidEntryPoint
+class MainActivity : FragmentActivity() {
+
+    private var pendingPairingUri by mutableStateOf<String?>(null)
+    private var darkThemeOverride by mutableStateOf<Boolean?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        capturePairingIntent(intent)
+
+        setContent {
+            val useDark = darkThemeOverride ?: true
+            AgentFlowTheme(darkTheme = useDark) {
+                AgentFlowAppShell(
+                    darkTheme = useDark,
+                    onToggleTheme = { darkThemeOverride = !useDark },
+                    incomingPairingUri = pendingPairingUri,
+                    onPairingUriConsumed = { pendingPairingUri = null },
+                    onRequestBiometric = { title, subtitle, onResult ->
+                        BiometricAuthGate.authenticate(
+                            activity = this@MainActivity,
+                            title = title,
+                            subtitle = subtitle,
+                            onResult = onResult,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        capturePairingIntent(intent)
+    }
+
+    private fun capturePairingIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        val scheme = data.scheme?.lowercase()
+        if (scheme == "agentflow" || scheme == "afdesk-pair") {
+            pendingPairingUri = data.toString()
+        }
+    }
+}
