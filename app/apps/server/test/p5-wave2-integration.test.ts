@@ -251,11 +251,18 @@ describe("P5 Wave 2 server integration and AFDESK_B_OFF=1 matrix", () => {
     expect(estopRes.status).toBe(200);
     const estopJson = (await estopRes.json()) as {
       estop: boolean;
-      mcpTaskEstop?: { stoppedTasks: number; afAbortCalls: number };
+      mcpTaskEstop?: {
+        cancelAttempted: number;
+        cancelSucceeded: number;
+        stoppedTasks: number;
+        afAbortCalls: number;
+      };
     };
     expect(estopJson.estop).toBe(true);
     expect(estopJson.mcpTaskEstop?.afAbortCalls).toBe(0);
-    expect(estopJson.mcpTaskEstop?.stoppedTasks).toBe(1);
+    expect(estopJson.mcpTaskEstop?.cancelAttempted).toBe(1);
+    expect(estopJson.mcpTaskEstop?.cancelSucceeded).toBe(0);
+    expect(estopJson.mcpTaskEstop?.stoppedTasks).toBe(0);
     expect(sub?.getState()).toBe("closed");
 
     const stoppedTask = db
@@ -265,9 +272,9 @@ describe("P5 Wave 2 server integration and AFDESK_B_OFF=1 matrix", () => {
       stop_requested_at: number | null;
       terminal_at: number | null;
     };
-    expect(stoppedTask.status).toBe("stopped");
+    expect(stoppedTask.status).toBe("working");
     expect(stoppedTask.stop_requested_at).not.toBeNull();
-    expect(stoppedTask.terminal_at).not.toBeNull();
+    expect(stoppedTask.terminal_at).toBeNull();
 
     db.prepare("UPDATE desk_flags SET value = '0' WHERE key = 'estop'").run();
     runtime.createRun({

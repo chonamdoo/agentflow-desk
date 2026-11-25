@@ -2783,6 +2783,10 @@ export function createBotPlatformWiring(opts: {
   const fileBridge = new McpFileBridge({
     db: opts.db,
     persistedEstop,
+    vault: ports.vault,
+    mcpClient: outboundMcpClient,
+    resolveConnectorOrigin: (_botId, serverId) =>
+      serverId ? mcpConnectorOrigins.get(serverId) : undefined,
     skipSchemaInit: true,
     onTrace: opts.onExtensionLog
       ? (entry) => {
@@ -2870,43 +2874,36 @@ export function createBotPlatformWiring(opts: {
             requestMeta && typeof requestMeta === "object"
               ? (requestMeta as Record<string, unknown>)
               : {};
-          const gated = (
-            mcpTasksRuntime as {
-              updateTaskGated?: (input: Record<string, unknown>) => Promise<unknown>;
-            }
-          ).updateTaskGated;
-          if (typeof gated === "function") {
-            return gated({
-              serverId: serverIdStr,
-              taskId: taskIdStr,
-              inputResponses: responses,
-              ...extra,
-            });
-          }
           const existingTask = mcpTasksRuntime.store.getTask(serverIdStr, taskIdStr);
-          const approvalId = typeof extra.approvalId === "string" ? extra.approvalId : "";
-          const botId = typeof extra.botId === "string" ? extra.botId : (existingTask?.botId ?? "");
-          const runId = typeof extra.runId === "string" ? extra.runId : (existingTask?.runId ?? "");
-          const botRow = hasSqliteTable(opts.db, "bots")
-            ? (opts.db.prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?").get(botId) as
-                | { policy_epoch?: number }
-                | undefined)
-            : undefined;
-          const policyEpoch =
-            typeof extra.policyEpoch === "number" ? extra.policyEpoch : (botRow?.policy_epoch ?? 0);
+          const approvalId = typeof extra.approvalId === "string" ? extra.approvalId : undefined;
+          const botId =
+            typeof extra.botId === "string" ? extra.botId : (existingTask?.botId ?? undefined);
+          const runId =
+            typeof extra.runId === "string" ? extra.runId : (existingTask?.runId ?? undefined);
+          const stepId =
+            typeof extra.stepId === "string" ? extra.stepId : (existingTask?.stepId ?? undefined);
+          const needsYouCardId =
+            typeof extra.needsYouCardId === "string"
+              ? extra.needsYouCardId
+              : (existingTask?.needsYouCardId ?? undefined);
+          const policyEpoch = typeof extra.policyEpoch === "number" ? extra.policyEpoch : undefined;
+          const action = typeof extra.action === "string" ? extra.action : undefined;
           const actionClass =
             extra.actionClass === "bot_contact" || extra.actionClass === "write_external"
               ? extra.actionClass
               : undefined;
-          return mcpTasksRuntime.submitTaskApprovalResponse({
+          return mcpTasksRuntime.updateTaskGated({
             serverId: serverIdStr,
             taskId: taskIdStr,
-            approvalId,
-            botId,
-            runId,
-            policyEpoch,
             inputResponses: responses,
-            ...(actionClass ? { actionClass } : {}),
+            ...(approvalId !== undefined ? { approvalId } : {}),
+            ...(botId !== undefined ? { botId } : {}),
+            ...(runId !== undefined ? { runId } : {}),
+            ...(stepId !== undefined ? { stepId } : {}),
+            ...(needsYouCardId !== undefined ? { needsYouCardId } : {}),
+            ...(policyEpoch !== undefined ? { policyEpoch } : {}),
+            ...(action !== undefined ? { action } : {}),
+            ...(actionClass !== undefined ? { actionClass } : {}),
           });
         }) as NonNullable<ExtensionHostOptions["ports"]>["taskLedger"] extends infer L
           ? L extends { updateTask: infer U }
@@ -2978,15 +2975,10 @@ export function createBotPlatformWiring(opts: {
               botId: String(input.botId ?? ""),
               ref,
             });
-            const maybeVaultItem = item as { readonly vaultRef?: unknown };
-            const vaultRef =
-              typeof maybeVaultItem.vaultRef === "string" && maybeVaultItem.vaultRef.length > 0
-                ? maybeVaultItem.vaultRef
-                : ports.vault.put(item.bytes).vaultRef;
             totalBytes += item.size;
             downloaded.push({
               uri: item.uri,
-              vaultRef,
+              vaultRef: item.vaultRef,
               sha256: item.sha256,
               size: item.size,
               ...(item.mimeType ? { mimeType: item.mimeType } : {}),

@@ -391,6 +391,8 @@ export function createApi(ctx: ApiContext) {
           broadcaster: botBroadcaster,
           runner: ctx.runner ?? s.runner,
           settings: s.settings,
+          projectionDb: getProjectionDb,
+          getDoctorScope: ctx.getDoctorScope,
           resolveActor: resolveBotRouteActor,
         }),
       )
