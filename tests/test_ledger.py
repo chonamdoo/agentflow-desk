@@ -664,7 +664,8 @@ def _waiting_on_lock(pid: int) -> bool:
     return False
 
 
-def test_continue_recomputes_after_losing_the_cas_race(af_bin: Path, repo: Path):
+@pytest.mark.parametrize("wait_max", ["0", None])
+def test_continue_recomputes_after_losing_the_cas_race(af_bin: Path, repo: Path, wait_max: str | None):
     """원장 #226 — 유지(실제로 잠긴 fd만 인정, CAS 몫 — tail이 바뀐 낡은 전이는 커밋하지 않는다; #210의 동시 approval 보존 몫은 `test_approval.py::test_concurrent_manual_spec_approvals_are_all_preserved`): lock 대기 중 tail이 바뀌면 CAS 실패 → 새 tail로 재계산.
 
     The guard holds the run lock, lets ``continue`` compute its Decision from
@@ -678,7 +679,8 @@ def test_continue_recomputes_after_losing_the_cas_race(af_bin: Path, repo: Path)
     lock = lf.make_lock(lf.run_dir(common, run))
     with open(lock, "r+b") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
-        proc = subprocess.Popen([str(af_bin), "continue", "--run", run], cwd=repo, env=_env(repo),
+        args = ["--wait-max", wait_max] if wait_max is not None else []
+        proc = subprocess.Popen([str(af_bin), "continue", "--run", run, *args], cwd=repo, env=_env(repo),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + 20
         while not _waiting_on_lock(proc.pid):

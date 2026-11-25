@@ -940,6 +940,7 @@ finish()
                          ["continue", "--worktree", wt, "--command", str(command_file)],
                          ["continue", "--worktree", wt, "--clear-stale-lock"]],
             "cost": [["cost", "--run", run]],
+            "retro": [["retro", "--run", run], ["retro", "--json"]],
             "verify-done": [["verify-done", "--worktree", wt]],
             "plan": [["plan", "schema"], ["plan", "submit", str(claim), "--worktree", wt]],
             "spec": [["spec", "confirm", "--worktree", wt, "--spec-rev", "1", "--delta", hexes],

@@ -1304,7 +1304,7 @@ def test_two_concurrent_continues_run_one_review_job(af_bin: Path, tmp_path: Pat
         assert _until(lambda: len(rh.launches(rp)) >= 1)
         live = rh.launches(rp)[0]["pid"]
         seqs = len(vh.records(rp, body))
-        second = vh.cont(rp, body, extra_env=slow)
+        second = vh.cont(rp, body, "--wait-max", "0", extra_env=slow)
         assert second.returncode == 0, second.stdout + second.stderr
         report = sh.report(second)
         assert report["observed"].get("review") == "in_progress", report

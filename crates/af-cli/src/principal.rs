@@ -18,7 +18,6 @@
 //!
 //! `actor.kind` is a self-report; the audit record is `authorized_by` (§13).
 
-use std::collections::BTreeSet;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -477,15 +476,17 @@ fn inspect_scope_with_cgroup(
     pin_verb_guard_disabled: bool,
     deadline: Option<Instant>,
 ) -> (ScopeClass, CallerScope, Option<String>) {
-    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_paths: Vec<PathBuf> = Vec::new();
     let mut error_detail: Option<String> = None;
     let mut check_root = |root: af_sandbox::cgroup::Root,
                           err_out: &mut Option<String>,
                           context: &Path|
      -> Option<(ScopeClass, CallerScope)> {
-        if !seen_paths.insert(root.path().to_path_buf()) {
+        let p = root.path().to_path_buf();
+        if seen_paths.contains(&p) {
             return None;
         }
+        seen_paths.push(p);
         match af_sandbox::cgroup::self_scope_rel(&root) {
             Ok(Some(rel)) => {
                 let inspected = classify_relative_cgroup_with_owner(&rel);

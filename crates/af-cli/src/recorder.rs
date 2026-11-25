@@ -1251,7 +1251,11 @@ fn answer(
         }
         None => None,
     };
-    if if_unanswered && af_core::decisions::answers(&records).contains_key(id) {
+    if if_unanswered
+        && af_core::decisions::answers(&records)
+            .iter()
+            .any(|(did, _, _)| *did == id)
+    {
         return Err((
             "action_unavailable: decision already answered".to_owned(),
             2,

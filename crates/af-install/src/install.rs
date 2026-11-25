@@ -914,7 +914,7 @@ pub(crate) fn kit_skill_names() -> Vec<String> {
             (!rest.contains('/')).then(|| rest.to_owned())
         })
         .collect();
-    names.sort();
+    af_core::sort::ord(&mut names);
     names.dedup();
     names
 }
@@ -2062,18 +2062,17 @@ fn install_inner(
     // `--remove-v1-registrations` in the other registration files.
     let mut v1_rewrites: Vec<V1Rewrite> = Vec::new();
     if opts.remove_v1 {
-        let files: BTreeSet<&'static str> = v1_scan
-            .entries
-            .iter()
-            // The files this install merges anyway strip their v1 entries in
-            // that merge (one write per file).
-            .filter(|e| {
-                e.exact
-                    && !(e.file == claude::SETTINGS && opts.claude)
-                    && !(e.file == claude::CODEX_FILE && opts.codex)
-            })
-            .map(|e| e.file)
-            .collect();
+        let files: BTreeSet<&'static str> = af_core::sort::btree_set(
+            v1_scan
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.exact
+                        && !(e.file == claude::SETTINGS && opts.claude)
+                        && !(e.file == claude::CODEX_FILE && opts.codex)
+                })
+                .map(|e| e.file),
+        );
         for file in files {
             if let Some(bad) = fsutil::unsafe_component(&leader, Path::new(file)) {
                 return out.refuse(format!(

@@ -472,9 +472,7 @@ fn recorded_reviewers(root: &Path) -> Vec<(PathBuf, u32, u64)> {
     for entry in entries.flatten() {
         let ctl = entry.path().join("ctl");
         // Only a dead job's reviewers: a live owner's are its own business.
-        if let Some(text) = crate::scope::read_small_regular_file(&ctl.join("owner"))
-            && let Some((pid, start)) = text.trim().split_once(':')
-            && let (Ok(pid), Ok(start)) = (pid.parse(), start.parse())
+        if let Some((pid, start)) = verify::owner_of(&entry.path())
             && af_sandbox::still_running(pid, start)
         {
             continue;
@@ -894,16 +892,34 @@ fn materialize(
 /// What [`run`] appended.
 pub struct Ran {
     pub appended: Vec<u64>,
-    /// Providers whose reviewer failed to authenticate (display only, §21).
     pub unauthenticated: Vec<String>,
-    /// Another live `continue` owns the review job: nothing was launched,
-    /// ended or recorded.
     pub busy: bool,
-    /// A budget-enabled snapshot was stale; no new batch was attempted.
     pub deferred: bool,
+    pub timed_out: bool,
 }
 
-/// The run's review-job owner directory (`ctl/owner` = `(pid, start_time)`).
+impl Ran {
+    fn plain(appended: Vec<u64>, busy: bool, deferred: bool) -> Self {
+        Self {
+            appended,
+            unauthenticated: Vec::new(),
+            busy,
+            deferred,
+            timed_out: false,
+        }
+    }
+
+    fn timed_out(appended: Vec<u64>) -> Self {
+        Self {
+            appended,
+            unauthenticated: Vec::new(),
+            busy: false,
+            deferred: false,
+            timed_out: true,
+        }
+    }
+}
+
 const JOB_DIR: &str = "review-job";
 
 fn me() -> Option<(u32, u64)> {
@@ -912,10 +928,46 @@ fn me() -> Option<(u32, u64)> {
 }
 
 fn job_owner(root: &Path) -> Option<(u32, u64)> {
-    let text =
-        crate::scope::read_small_regular_file(&root.join(JOB_DIR).join("ctl").join("owner"))?;
-    let (pid, start) = text.trim().split_once(':')?;
-    Some((pid.parse().ok()?, start.parse().ok()?))
+    verify::owner_of(&root.join(JOB_DIR))
+}
+
+pub(crate) fn live_owner(root: &Path) -> Option<(u32, u64)> {
+    job_owner(root).filter(|(pid, start)| {
+        *pid != std::process::id() && af_sandbox::still_running(*pid, *start)
+    })
+}
+
+pub(crate) fn running_note(
+    common: Option<&Path>,
+    records: &[Record],
+    run: &str,
+    decision: &af_core::Decision,
+    next_command: Option<&str>,
+    waited_s: Option<u64>,
+) -> Option<String> {
+    let af_core::Decision::Review = decision else {
+        return None;
+    };
+    let root = verify::read_root(common, records, run)?;
+    live_owner(&root)?;
+    let owner = root.join(JOB_DIR).join("ctl").join("owner");
+    let elapsed = fs::metadata(owner)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .map_or(0, |d| d.as_secs());
+    let next = next_command.unwrap_or("af continue");
+    Some(match waited_s {
+        Some(waited) => format!(
+            "review is running in another process (started {elapsed}s ago); this call waited {waited}s for it; \
+             the run is not stuck — do not end the session; {}: `{next}`",
+            verify::RUNNING_ADVICE
+        ),
+        None => format!(
+            "review is running in another process (started {elapsed}s ago); the run is not stuck — do not end \
+             the session; run `{next}` again (wait 30-60 s between calls)"
+        ),
+    })
 }
 
 /// Whether this process still owns the review job.
@@ -926,14 +978,71 @@ fn owns_job(root: &Path) -> bool {
 /// Releases the review job on every way out of [`run`] by removing its
 /// directory (an owner killed with SIGKILL leaves a dead record, which the
 /// next job takes over and `sweep`/`abort` remove).
-struct JobClaim(PathBuf);
+struct JobClaim<'a> {
+    dir: &'a RunDir,
+    root: PathBuf,
+    expected_owner: Option<(u32, u64)>,
+    holds_lock: bool,
+    drop_lock_timeout: Duration,
+    #[cfg(test)]
+    on_before_lock: Option<std::sync::Arc<std::sync::Barrier>>,
+}
 
-impl Drop for JobClaim {
+impl<'a> JobClaim<'a> {
+    fn new(dir: &'a RunDir, root: PathBuf, holds_lock: bool) -> Self {
+        Self {
+            dir,
+            root,
+            expected_owner: me(),
+            holds_lock,
+            drop_lock_timeout: Duration::from_secs(5),
+            #[cfg(test)]
+            on_before_lock: None,
+        }
+    }
+
+    fn lock_released(&mut self) {
+        self.holds_lock = false;
+    }
+
+    fn release_under_lock(&mut self, _lock: &RunLock) {
+        self.remove_if_owned();
+        self.expected_owner = None;
+        self.holds_lock = false;
+    }
+
+    fn remove_if_owned(&self) {
+        if self.expected_owner.is_some() && job_owner(&self.root) == self.expected_owner {
+            let _ = fs::remove_dir_all(self.root.join(JOB_DIR));
+        }
+    }
+}
+
+impl Drop for JobClaim<'_> {
     fn drop(&mut self) {
-        if owns_job(&self.0) {
-            // The whole record goes with the job: like a verify job
-            // directory it never outlives its owner (§7.1·§14.1).
-            let _ = fs::remove_dir_all(self.0.join(JOB_DIR));
+        if self.holds_lock {
+            self.remove_if_owned();
+            return;
+        }
+        if self.expected_owner.is_none() || job_owner(&self.root) != self.expected_owner {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(barrier) = &self.on_before_lock {
+            barrier.wait();
+        }
+        match self
+            .dir
+            .lock_timeout_with_stale_or_frozen_ignoring_interrupt(self.drop_lock_timeout)
+        {
+            Ok(_lock) => {
+                self.remove_if_owned();
+            }
+            Err(err) => {
+                eprintln!(
+                    "review_claim: skipped review-job cleanup because run lock could not be acquired: {err}"
+                );
+            }
         }
     }
 }
@@ -1311,24 +1420,35 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // Declare `scope_ctx_slot` BEFORE `lock` so every early return drops `lock`
     // before `ControlLeafGuard::drop` runs (#165 M6).
     let mut scope_ctx_slot: Option<crate::scope::WorkScopeContext> = None;
-    let lock = cx
-        .dir
-        .lock_timeout(crate::scope::GATE_LOCK_TIMEOUT)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() {
-                (
-                    "interrupted; the reviewers were ended and nothing was recorded".into(),
-                    130,
-                )
-            } else if e.kind() == std::io::ErrorKind::TimedOut {
-                (
-                    format!("busy: timed out waiting for run {} lock", cx.run),
-                    3,
-                )
-            } else {
-                (format!("run lock: {e}"), 1)
-            }
-        })?;
+    let lock_res = match cx
+        .wait_budget
+        .and_then(|b| b.borrow_mut().next_lock_deadline())
+    {
+        Some(dl) => cx.dir.try_lock_until(dl),
+        None => cx.dir.lock_timeout(crate::scope::GATE_LOCK_TIMEOUT),
+    };
+    let lock = match lock_res {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() => {
+            return Err((
+                "interrupted; the reviewers were ended and nothing was recorded".into(),
+                130,
+            ));
+        }
+        Err(e)
+            if e.kind() == std::io::ErrorKind::TimedOut
+                && cx.wait_budget.is_some_and(|b| b.borrow().bounded()) =>
+        {
+            return Ok(Ran::timed_out(appended));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err((
+                format!("busy: timed out waiting for run {} lock", cx.run),
+                3,
+            ));
+        }
+        Err(e) => return Err((format!("run lock: {e}"), 1)),
+    };
     crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
     crate::scope::check_not_held(cx.common, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
@@ -1336,14 +1456,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Err((format!("run_not_live: run {} is paused", cx.run), 2));
     }
     if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, false, false));
     }
-    // The reviewed pair: the latest tree's `(sha, tree_hash)` (INV-5).
     let tree_hash = records
         .iter()
         .rev()
@@ -1354,18 +1468,11 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             _ => None,
         })
         .unwrap_or_else(|| sha.to_owned());
-    // One review job per run at a time (INV-4): a live owner means another
-    // `continue` is running it — launch, end and record nothing.
     let root = verify::run_root_path(cx.common, &records, cx.run)?;
     if let Some((pid, start)) = job_owner(&root)
         && af_sandbox::still_running(pid, start)
     {
-        return Ok(Ran {
-            appended,
-            busy: true,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, true, false));
     }
     let budget = af_core::next::fold(&records)
         .policy()
@@ -1390,12 +1497,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 orphans,
                 &vec![None; n],
             )?);
-            return Ok(Ran {
-                appended,
-                busy: false,
-                deferred: true,
-                unauthenticated: Vec::new(),
-            });
+            return Ok(Ran::plain(appended, false, true));
         }
         let decision = af_core::next::fold(&records).decide();
         let launch_due = match decision {
@@ -1416,12 +1518,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             _ => false,
         };
         if !launch_due {
-            return Ok(Ran {
-                appended,
-                busy: false,
-                deferred: true,
-                unauthenticated: Vec::new(),
-            });
+            return Ok(Ran::plain(appended, false, true));
         }
     }
     let profile = run_profile(cx.dir, &records);
@@ -1465,23 +1562,13 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             facts,
             &vec![None; n],
         )?);
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, false, false));
     }
 
     if budget.is_some()
         && af_core::budget::admission(&records, budget.as_ref(), slots.len() as u64).is_err()
     {
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: true,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, false, true));
     }
     // Confirm earlier reviewers ended and sweep abandoned directories BEFORE
     // joining `control-<pid>` (while still `Outside`, #165 M4), without creating
@@ -1544,7 +1631,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let scope_ctx = scope_ctx_slot.insert(context);
     verify::ensure_run_root(&root)?;
     verify::own(&root.join(JOB_DIR)).map_err(|e| (format!("review job: {e}"), 1))?;
-    let _claim = JobClaim(root.clone());
+    let mut claim = JobClaim::new(cx.dir, root.clone(), true);
     let reserved_usd = budget.as_ref().and_then(af_core::budget::reservation_usd);
     let review_seq = next_review_seq(&root, records.len() + 1);
     let base_dir = root.join(format!("review-{review_seq}"));
@@ -1553,6 +1640,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // Release `run.lock` immediately after control-leaf join, sweep, and job ownership —
     // BEFORE `materialize` (git checkout) and prompt assembly (#152 M8).
     drop(lock);
+    claim.lock_released();
     let checkout = base_dir.join("checkout");
     let materialized = materialize(cx.ctl, cx.leader, &base_dir.join("ctl"), &checkout, sha);
     let base = verify::base_oid(&records).unwrap_or_default();
@@ -1698,7 +1786,25 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // the bundle fact blocks (`bundle_invalid`, §8.3 V22).
     if damaged {
         let _ = fs::remove_dir_all(&base_dir);
-        let dmg_lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
+        let dmg_lock = if let Some(dl) = cx.wait_budget.and_then(|b| b.borrow().strict_deadline()) {
+            match cx.dir.try_lock_until(dl) {
+                Ok(lock) => lock,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() =>
+                {
+                    return Err((
+                        "interrupted; the reviewers were ended and nothing was recorded".into(),
+                        130,
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    return Ok(Ran::timed_out(appended));
+                }
+                Err(e) => return Err((format!("run lock: {e}"), 1)),
+            }
+        } else {
+            crate::scope::acquire_run_lock(cx.dir, cx.run)?
+        };
         crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &dmg_lock)?;
         crate::scope::check_not_held(cx.common, cx.run)?;
         if af_sandbox::interrupted() {
@@ -1712,12 +1818,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             return Err((format!("run_not_live: run {} is paused", cx.run), 2));
         }
         if !review_job_still_valid(&fresh, invocation, sha, &tree_hash) || !owns_job(&root) {
-            return Ok(Ran {
-                appended,
-                busy: true,
-                deferred: false,
-                unauthenticated: Vec::new(),
-            });
+            return Ok(Ran::plain(appended, true, false));
         }
         let state = skill_copies_state(cx.dir, &fresh).unwrap_or(BundleState::Mismatch);
         appended.extend(verify::append_held(
@@ -1730,12 +1831,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             )],
             &[None],
         )?);
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, false, false));
     }
     // §35 9: the worker notes for the reviewed sha — computed once, so
     // every reviewer of the job gets the same bytes (#25).
@@ -1860,7 +1956,25 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         }
     };
     if !pre.is_empty() {
-        let pre_lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
+        let pre_lock = if let Some(dl) = cx.wait_budget.and_then(|b| b.borrow().strict_deadline()) {
+            match cx.dir.try_lock_until(dl) {
+                Ok(lock) => lock,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() =>
+                {
+                    return Err((
+                        "interrupted; the reviewers were ended and nothing was recorded".into(),
+                        130,
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    return Ok(Ran::timed_out(appended));
+                }
+                Err(e) => return Err((format!("run lock: {e}"), 1)),
+            }
+        } else {
+            crate::scope::acquire_run_lock(cx.dir, cx.run)?
+        };
         crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &pre_lock)?;
         crate::scope::check_not_held(cx.common, cx.run)?;
         if af_sandbox::interrupted() {
@@ -1874,12 +1988,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             return Err((format!("run_not_live: run {} is paused", cx.run), 2));
         }
         if !review_job_still_valid(&fresh, invocation, sha, &tree_hash) || !owns_job(&root) {
-            return Ok(Ran {
-                appended,
-                busy: true,
-                deferred: false,
-                unauthenticated: Vec::new(),
-            });
+            return Ok(Ran::plain(appended, true, false));
         }
         for name in &render_names {
             cx.dir
@@ -1895,6 +2004,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             pre,
             &vec![None; n],
         )?);
+        if let Some(wb) = cx.wait_budget {
+            wb.borrow_mut().mark_launched();
+        }
         budget_crash("after_reservation");
         drop(pre_lock);
     }
@@ -1911,6 +2023,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let mut superseded = false;
     let mut refused: Option<Fail> = None;
     let mut leaf_cleanup_failed = false;
+    let mut any_spawned = false;
     for (slot_idx, slot) in slots.iter().enumerate() {
         if !results.is_empty() {
             crate::seams::fault("review.between_slots")?;
@@ -2211,6 +2324,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             }
             _ => None,
         };
+        if outcome.as_ref().is_some_and(|o| o.spawn_errno.is_none()) {
+            any_spawned = true;
+            if let Some(wb) = cx.wait_budget {
+                wb.borrow_mut().mark_launched();
+            }
+        }
         if refused.is_some() || superseded {
             break;
         }
@@ -2465,18 +2584,31 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         {
             appended.extend(keep_observed_costs(cx, &results)?);
         }
-        return Ok(Ran {
-            appended,
-            busy: true,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, true, false));
     }
     crate::seams::fault("review.collected")?;
-    // Under the lock again (CONTRACTS.md §12: 60s non-gate run lock): append only if not interrupted and job stands (#152 M9).
-    let lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
+    let lock = if !any_spawned
+        && let Some(dl) = cx.wait_budget.and_then(|b| b.borrow().strict_deadline())
+    {
+        match cx.dir.try_lock_until(dl) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() => {
+                return Err((
+                    "interrupted; the reviewers were ended and nothing was recorded".into(),
+                    130,
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                return Ok(Ran::timed_out(appended));
+            }
+            Err(e) => return Err((format!("run lock: {e}"), 1)),
+        }
+    } else {
+        crate::scope::acquire_run_lock(cx.dir, cx.run)?
+    };
     crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
     if af_sandbox::interrupted() {
+        claim.release_under_lock(&lock);
         return Err((
             "interrupted; the reviewers were ended and nothing was recorded".into(),
             130,
@@ -2490,20 +2622,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         && (!current_job || !owns_job(&root))
     {
         appended.extend(keep_observed_costs_locked(cx, &lock, &records, &results)?);
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: true,
-            unauthenticated: Vec::new(),
-        });
+        claim.release_under_lock(&lock);
+        return Ok(Ran::plain(appended, false, true));
     }
     if verify::ended(&records) || !current_job {
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        claim.release_under_lock(&lock);
+        return Ok(Ran::plain(appended, false, false));
     }
     for done in results {
         if let Some(error) = done.provider_error {
@@ -2545,11 +2669,13 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             );
         }
     }
+    claim.release_under_lock(&lock);
     Ok(Ran {
         appended,
         busy: false,
         deferred: false,
         unauthenticated,
+        timed_out: false,
     })
 }
 
@@ -3173,5 +3299,103 @@ diff --git a/crates/af-core/src/lib.rs b/crates/af-core/src/lib.rs
         assert_eq!(stripped.text, None);
         assert_eq!(stripped.effort, None);
         assert_eq!(stripped.usd, Some(0.05));
+    }
+
+    #[test]
+    fn job_claim_drop_acquires_run_lock_and_skips_when_lock_held_or_reclaimed() {
+        let base = std::env::temp_dir().join(format!(
+            "af-review-claim-drop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let run = "0192f3a4-5b6c-7001-8000-0000000000c1";
+        let common = base.join("common");
+        let run_dir = common.join("agent-flow/runs").join(run);
+        let root = base.join("verify-root");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let dir = RunDir::open(&common, run).unwrap();
+
+        verify::own(&root.join(JOB_DIR)).unwrap();
+        {
+            let mut claim = JobClaim::new(&dir, root.clone(), true);
+            claim.lock_released();
+            assert!(root.join(JOB_DIR).exists());
+        }
+        assert!(!root.join(JOB_DIR).exists());
+
+        verify::own(&root.join(JOB_DIR)).unwrap();
+        {
+            let mut claim = JobClaim::new(&dir, root.clone(), true);
+            claim.lock_released();
+            let other = format!(
+                "{{\"schema\":1,\"pid\":{},\"start_time\":999}}\n",
+                std::process::id().saturating_add(1)
+            );
+            fs::write(root.join(JOB_DIR).join("ctl/owner.json"), other).unwrap();
+        }
+        assert!(root.join(JOB_DIR).exists());
+        let _ = fs::remove_dir_all(root.join(JOB_DIR));
+
+        verify::own(&root.join(JOB_DIR)).unwrap();
+        let held = dir.lock().unwrap();
+        {
+            let mut claim = JobClaim::new(&dir, root.clone(), true);
+            claim.lock_released();
+            claim.drop_lock_timeout = Duration::from_millis(120);
+        }
+        assert!(root.join(JOB_DIR).exists());
+        drop(held);
+
+        let held_same = dir.lock().unwrap();
+        {
+            let _claim = JobClaim::new(&dir, root.clone(), true);
+        }
+        assert!(!root.join(JOB_DIR).exists());
+        drop(held_same);
+
+        verify::own(&root.join(JOB_DIR)).unwrap();
+        let held_race = dir.lock().unwrap();
+        let entered_lock_wait = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let entered_lock_wait_bg = std::sync::Arc::clone(&entered_lock_wait);
+        let common_bg = common.clone();
+        let root_bg = root.clone();
+        let dropper = std::thread::spawn(move || {
+            let dir_bg = RunDir::open(&common_bg, run).unwrap();
+            let mut claim = JobClaim::new(&dir_bg, root_bg, true);
+            claim.lock_released();
+            claim.drop_lock_timeout = Duration::from_secs(3);
+            claim.on_before_lock = Some(entered_lock_wait_bg);
+        });
+        entered_lock_wait.wait();
+        let swapped_pid = std::process::id().saturating_add(2);
+        fs::write(
+            root.join(JOB_DIR).join("ctl/owner.json"),
+            format!("{{\"schema\":1,\"pid\":{swapped_pid},\"start_time\":777}}\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join(JOB_DIR).join("ctl/owner"),
+            format!("{swapped_pid}:777"),
+        )
+        .unwrap();
+        drop(held_race);
+        dropper.join().unwrap();
+        assert!(root.join(JOB_DIR).exists());
+
+        verify::own(&root.join(JOB_DIR)).unwrap();
+        let held_release = dir.lock().unwrap();
+        {
+            let mut claim = JobClaim::new(&dir, root.clone(), true);
+            claim.lock_released();
+            claim.release_under_lock(&held_release);
+            assert!(!root.join(JOB_DIR).exists());
+        }
+        drop(held_release);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

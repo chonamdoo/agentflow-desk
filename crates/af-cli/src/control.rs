@@ -2921,7 +2921,7 @@ pub fn has_live_run_for_origin(
     origin: &str,
     exclude_run: Option<&str>,
 ) -> bool {
-    let mut checked_runs = std::collections::HashSet::new();
+    let mut checked_runs = std::collections::BTreeSet::new();
     for req_id in ctl_state.request_order.iter().rev() {
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
             continue;

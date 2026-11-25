@@ -58,7 +58,7 @@ pub(crate) fn parse(args: &[&str]) -> Option<Opts> {
     })
 }
 
-fn snapshot(common: &Path, run: &str) -> Result<Vec<Record>, (String, u8)> {
+pub(crate) fn snapshot(common: &Path, run: &str, verb: &str) -> Result<Vec<Record>, (String, u8)> {
     for _ in 0..3 {
         let dir =
             RunDir::open(common, run).map_err(|e| (format!("cannot open run {run}: {e}"), 2))?;
@@ -87,12 +87,12 @@ fn snapshot(common: &Path, run: &str) -> Result<Vec<Record>, (String, u8)> {
         return Ok(read.ledger.records);
     }
     Err((
-        format!("run {run}: ledger changed while reading; retry `af cost`"),
+        format!("run {run}: ledger changed while reading; retry `{verb}`"),
         2,
     ))
 }
 
-fn calls(run: &str, records: &[Record]) -> Result<Vec<Value>, (String, u8)> {
+pub(crate) fn calls(run: &str, records: &[Record]) -> Result<Vec<Value>, (String, u8)> {
     let mut nodes = BTreeMap::new();
     let composition = records.iter().find_map(|r| match &r.payload {
         Payload::BundlePinned(b) => Some(format!("{}@{}", b.graph.id, b.graph.version)),
@@ -324,7 +324,7 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 
 /// Pin the directory identities even when enumeration yields no runs.
-struct RunIndex {
+pub(crate) struct RunIndex {
     common_path: PathBuf,
     common: OwnedFd,
     root: Option<OwnedFd>,
@@ -352,7 +352,7 @@ fn same(a: Option<&OwnedFd>, b: Option<&OwnedFd>) -> std::io::Result<bool> {
 }
 
 impl RunIndex {
-    fn open(common_path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn open(common_path: &Path) -> std::io::Result<Self> {
         let common = rustix::fs::open(common_path, DIR_FLAGS, Mode::empty())?;
         let root = child(&common, "agent-flow")?;
         let runs = root
@@ -368,7 +368,7 @@ impl RunIndex {
         })
     }
 
-    fn ids(&self) -> std::io::Result<Vec<String>> {
+    pub(crate) fn ids(&self) -> std::io::Result<Vec<String>> {
         let mut ids = Vec::new();
         if let Some(runs) = &self.runs {
             for entry in rustix::fs::Dir::read_from(runs)? {
@@ -384,7 +384,7 @@ impl RunIndex {
         Ok(ids)
     }
 
-    fn validate(&self) -> std::io::Result<()> {
+    pub(crate) fn validate(&self) -> std::io::Result<()> {
         let fresh = Self::open(&self.common_path)?;
         if !same(Some(&self.common), Some(&fresh.common))?
             || !same(self.root.as_ref(), fresh.root.as_ref())?
@@ -431,7 +431,7 @@ pub(crate) fn run(opts: &Opts) -> Outcome {
     let mut all = Vec::new();
     let mut runs = Vec::new();
     for run in ids {
-        let records = snapshot(&common, &run)?;
+        let records = snapshot(&common, &run, "af cost")?;
         // --since selects whole runs by creation time, not call fragments.
         if let Some(since) = &opts.since
             && records.first().is_some_and(|r| r.ts < *since)

@@ -1591,9 +1591,9 @@ fn project_board_with_self<'a>(
     // Compute card states for ALL runs before applying `--run` filter to `runs[]` so `cards[]`
     // never drops or misclassifies sibling runs.
     let mut runs_json = Vec::new();
-    let mut run_card_states: BTreeMap<String, &'static str> = BTreeMap::new();
-    let mut run_origins: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut run_hosts: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut run_card_states: Vec<(String, &'static str)> = Vec::new();
+    let mut run_origins: Vec<(String, Option<String>)> = Vec::new();
+    let mut run_hosts: Vec<(String, Option<String>)> = Vec::new();
     let mut standalone_cards = Vec::new();
     let inside_scope = principal::classify_scope(Some(common), None) != ScopeClass::Outside;
     let mut capacity_counted = 0u64;
@@ -1676,16 +1676,16 @@ fn project_board_with_self<'a>(
             abort_only_recovery: analysis.abort_only_recovery,
             has_active_leaf_members: scope_view.has_members,
         });
-        run_card_states.insert(run_id.clone(), state);
+        run_card_states.push((run_id.clone(), state));
         if recs.is_some() || req_meta.is_some() {
-            run_origins.insert(run_id.clone(), analysis.origin.clone());
+            run_origins.push((run_id.clone(), analysis.origin.clone()));
         }
 
         let run_host = match analysis.origin.as_deref() {
             Some(origin) => ctl_state.host_for_origin(origin),
             None => req_meta.and_then(|req| req.host.as_deref()),
         };
-        run_hosts.insert(run_id.clone(), run_host.map(str::to_owned));
+        run_hosts.push((run_id.clone(), run_host.map(str::to_owned)));
 
         if selected_run.is_none_or(|t| t == run_id) {
             let leaves_json: Vec<Value> = scope_view
@@ -1858,7 +1858,7 @@ fn project_board_with_self<'a>(
                         let answered = af_core::decisions::answers(records);
                         let opened_all = af_core::decisions::opened(records);
                         for (_, opened) in opened_all {
-                            if answered.contains_key(opened.id.as_str()) {
+                            if answered.iter().any(|(id, _, _)| *id == opened.id.as_str()) {
                                 continue;
                             }
                             if opened.options.is_empty() {
@@ -2015,7 +2015,12 @@ fn project_board_with_self<'a>(
         let has_genesis = probe_genesis_ro(common, &req.run) != GenesisProbe::Absent;
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
         let cs = if has_genesis {
-            run_card_states.get(&req.run).copied().unwrap_or("IDLE")
+            run_card_states
+                .iter()
+                .rev()
+                .find(|(id, _)| id == &req.run)
+                .map(|(_, s)| *s)
+                .unwrap_or("IDLE")
         } else {
             card_state(&CardStateInput {
                 req_tombstoned: cancelled,
@@ -2043,25 +2048,33 @@ fn project_board_with_self<'a>(
         cards_by_origin.insert(req.origin.clone(), card);
     }
     let mut cards: Vec<Value> = cards_by_origin.into_values().collect();
-    let mut seen_keys: BTreeSet<String> = cards
-        .iter()
-        .filter_map(|c| c.get("key").and_then(|k| k.as_str()).map(str::to_owned))
-        .collect();
-    let origin_runs: BTreeSet<String> = cards
-        .iter()
-        .filter_map(|c| c.get("run").and_then(|r| r.as_str()).map(str::to_owned))
-        .collect();
+    let mut seen_keys: BTreeSet<String> = af_core::sort::btree_set(
+        cards
+            .iter()
+            .filter_map(|c| c.get("key").and_then(|k| k.as_str()).map(str::to_owned)),
+    );
+    let origin_runs: BTreeSet<String> = af_core::sort::btree_set(
+        cards
+            .iter()
+            .filter_map(|c| c.get("run").and_then(|r| r.as_str()).map(str::to_owned)),
+    );
 
     for run_id in all_run_ids {
         if !origin_runs.contains(run_id.as_str()) {
             let req_meta = ctl_state.request_for_run(run_id);
             let req_origin = req_meta.map(|r| r.origin.as_str()).unwrap_or("");
             let originless = run_origins
-                .get(run_id)
-                .is_some_and(|o| o.as_deref().is_none_or(str::is_empty));
+                .iter()
+                .rev()
+                .find(|(id, _)| id == run_id)
+                .is_some_and(|(_, o)| o.as_deref().is_none_or(str::is_empty));
             if req_origin.is_empty() && originless {
                 let card_key = format!("run:{run_id}");
-                if let Some(&cs) = run_card_states.get(run_id)
+                if let Some(cs) = run_card_states
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| id == run_id)
+                    .map(|(_, s)| *s)
                     && seen_keys.insert(card_key.clone())
                 {
                     cards.push(json!({
@@ -2072,7 +2085,11 @@ fn project_board_with_self<'a>(
                         "request_id": req_meta.map(|r| &r.request_id),
                         "run": run_id,
                         "card_state": cs,
-                        "host": run_hosts.get(run_id).and_then(|h| h.as_deref()),
+                        "host": run_hosts
+                            .iter()
+                            .rev()
+                            .find(|(id, _)| id == run_id)
+                            .and_then(|(_, h)| h.as_deref()),
                     }));
                 }
             }

@@ -84,9 +84,9 @@ def test_a_busy_continue_says_the_verify_is_running_and_changes_nothing_else(af_
         time.sleep(2)
         # The first busy call may record the integrity observation once (a
         # fact the starter has not appended yet); a repeat appends nothing.
-        vh.cont(rp, body, "--worktree", f"int-{body['run']}")
+        vh.cont(rp, body, "--worktree", f"int-{body['run']}", "--wait-max", "0")
         before = _ledger(rp, body)
-        result = vh.cont(rp, body, "--worktree", f"int-{body['run']}")
+        result = vh.cont(rp, body, "--worktree", f"int-{body['run']}", "--wait-max", "0")
         report = sh.report(result)
         status = _status_line(result)
         assert report["decision"] == {"decision": "verify", "sha": sha, "stacks": ["default"]}, report

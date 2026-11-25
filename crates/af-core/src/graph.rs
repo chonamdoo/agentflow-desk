@@ -1201,13 +1201,17 @@ fn reachable(adj: &Adj, start: &str) -> BTreeSet<String> {
 /// `dom[n]` = the nodes on every path from `entry` to `n` (n included).
 fn dominators(adj: &Adj, entry: &str) -> BTreeMap<String, BTreeSet<String>> {
     let all: BTreeSet<String> = reachable(adj, entry);
-    let mut preds: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut preds: Vec<(&str, Vec<&str>)> = Vec::new();
     for (from, tos) in adj {
         if !all.contains(from) {
             continue;
         }
         for to in tos {
-            preds.entry(to.as_str()).or_default().push(from.as_str());
+            if let Some((_, list)) = preds.iter_mut().find(|(k, _)| *k == to.as_str()) {
+                list.push(from.as_str());
+            } else {
+                preds.push((to.as_str(), vec![from.as_str()]));
+            }
         }
     }
     let mut dom: BTreeMap<String, BTreeSet<String>> = crate::sort::btree_map(all.iter().map(|n| {
@@ -1225,7 +1229,12 @@ fn dominators(adj: &Adj, entry: &str) -> BTreeMap<String, BTreeSet<String>> {
                 continue;
             }
             let mut acc: Option<BTreeSet<String>> = None;
-            for p in preds.get(n.as_str()).into_iter().flatten() {
+            for p in preds
+                .iter()
+                .find(|(k, _)| *k == n.as_str())
+                .map(|(_, list)| list.as_slice())
+                .unwrap_or(&[])
+            {
                 let pd = &dom[*p];
                 acc = Some(match acc {
                     None => pd.clone(),
@@ -1406,7 +1415,7 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     }
 
     // V03: declared keys are emits of their kind; stale keys are never declared.
-    let mut seen: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut seen: Vec<((&str, &str), usize)> = Vec::new();
     for e in &g.edges {
         let path = format!("routes.{}.{}", e.from, e.key);
         let Some(from) = g.node(&e.from) else {
@@ -1448,13 +1457,22 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
                 &["#287"],
             ));
         }
-        *seen.entry((e.from.as_str(), e.key.as_str())).or_insert(0) += 1;
+        let k = (e.from.as_str(), e.key.as_str());
+        if let Some(entry) = seen.iter_mut().find(|(ek, _)| *ek == k) {
+            entry.1 += 1;
+        } else {
+            seen.push((k, 1));
+        }
     }
 
     // V04: every emit key (and every generated stale key) has exactly one edge.
     for n in &g.nodes {
         for key in n.kind.emits() {
-            let count = seen.get(&(n.name.as_str(), key)).copied().unwrap_or(0);
+            let count = seen
+                .iter()
+                .find(|(ek, _)| *ek == (n.name.as_str(), key))
+                .map(|(_, c)| *c)
+                .unwrap_or(0);
             if count != 1 {
                 out.push(finding(
                     "V04",
@@ -1469,10 +1487,16 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
             }
         }
     }
-    let mut stale: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut stale: Vec<((&str, &str), usize)> = Vec::new();
     for e in exp.edges.iter().filter(|e| e.generated) {
-        *stale.entry((e.from.as_str(), e.key.as_str())).or_insert(0) += 1;
+        let k = (e.from.as_str(), e.key.as_str());
+        if let Some(entry) = stale.iter_mut().find(|(ek, _)| *ek == k) {
+            entry.1 += 1;
+        } else {
+            stale.push((k, 1));
+        }
     }
+    crate::sort::by(&mut stale, &mut |a, b| a.0.cmp(&b.0));
     for ((from, key), count) in &stale {
         if *count != 1 {
             out.push(finding(
@@ -2391,11 +2415,10 @@ pub fn builtin(id: &str, version: u64) -> Option<Graph> {
 pub fn order(exp: &Expanded) -> Vec<String> {
     let g = &exp.graph;
     let forward = adjacency(g, exp.edges.iter().filter(|e| e.class == Class::Forward));
-    let mut indegree: BTreeMap<&str, usize> =
-        crate::sort::btree_map(g.nodes.iter().map(|n| (n.name.as_str(), 0)));
+    let mut indegree: Vec<(&str, usize)> = g.nodes.iter().map(|n| (n.name.as_str(), 0)).collect();
     for tos in forward.values() {
         for t in tos {
-            if let Some(d) = indegree.get_mut(t.as_str()) {
+            if let Some((_, d)) = indegree.iter_mut().find(|(k, _)| *k == t.as_str()) {
                 *d += 1;
             }
         }
@@ -2406,13 +2429,19 @@ pub fn order(exp: &Expanded) -> Vec<String> {
         let next = g
             .nodes
             .iter()
-            .find(|n| !done.contains(n.name.as_str()) && indegree[n.name.as_str()] == 0)
+            .find(|n| {
+                !done.contains(n.name.as_str())
+                    && indegree
+                        .iter()
+                        .find(|(k, _)| *k == n.name.as_str())
+                        .is_some_and(|(_, d)| *d == 0)
+            })
             .or_else(|| g.nodes.iter().find(|n| !done.contains(n.name.as_str())));
         let Some(n) = next else { break };
         done.insert(n.name.as_str());
         out.push(n.name.clone());
         for t in forward.get(&n.name).into_iter().flatten() {
-            if let Some(d) = indegree.get_mut(t.as_str()) {
+            if let Some((_, d)) = indegree.iter_mut().find(|(k, _)| *k == t.as_str()) {
                 *d = d.saturating_sub(1);
             }
         }

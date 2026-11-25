@@ -18,7 +18,7 @@ use af_evidence::contract::{self as ct, Broken};
 use af_evidence::glob;
 use serde_json::json;
 
-use crate::test_first::{changed, closure_blobs, verified};
+use crate::test_first::{Verified, changed, closure_blobs, probe_lock, verified};
 use crate::verify::{self, Context};
 
 type Fail = (String, u8);
@@ -31,6 +31,7 @@ pub struct Probed {
     pub outcome: String,
     /// Whether an `evidence.contract` was appended.
     pub recorded: bool,
+    pub timed_out: bool,
 }
 
 /// The one task of the latest validated plan rev (`max_tasks: 1`).
@@ -50,6 +51,13 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         appended,
         outcome: why.to_owned(),
         recorded: false,
+        timed_out: false,
+    };
+    let timed_out_res = |appended: Vec<u64>| Probed {
+        appended,
+        outcome: "lock_held".to_owned(),
+        recorded: false,
+        timed_out: true,
     };
     let records = verify::read_locked(cx.dir, cx.run)?;
     let Some(base) = verify::base_oid(&records) else {
@@ -75,11 +83,15 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         })
         .collect();
     // 1. The base and 2. HEAD, on the verify job's path.
-    let Some((base_run, base_seq)) = verified(cx, &stacks, &base, &mut appended)? else {
-        return Ok(unrecorded(appended, "profile_copy_invalid"));
+    let (base_run, base_seq) = match verified(cx, &stacks, &base, &mut appended)? {
+        Verified::Ready(run, seq) => (run, seq),
+        Verified::BundleInvalid => return Ok(unrecorded(appended, "profile_copy_invalid")),
+        Verified::TimedOut => return Ok(timed_out_res(appended)),
     };
-    let Some((head_run, head_seq)) = verified(cx, &stacks, head, &mut appended)? else {
-        return Ok(unrecorded(appended, "profile_copy_invalid"));
+    let (head_run, head_seq) = match verified(cx, &stacks, head, &mut appended)? {
+        Verified::Ready(run, seq) => (run, seq),
+        Verified::BundleInvalid => return Ok(unrecorded(appended, "profile_copy_invalid")),
+        Verified::TimedOut => return Ok(timed_out_res(appended)),
     };
     // 3. The closure blobs and 5. the change outside the closure.
     let base_blobs = closure_blobs(cx, &base, &closure)?;
@@ -109,7 +121,9 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         "cases_lost": cases_lost,
         "broken": codes,
     });
-    let lock = crate::scope::lock_run_bounded(cx.dir, cx.run)?;
+    let Some(lock) = probe_lock(cx)? else {
+        return Ok(timed_out_res(appended));
+    };
     crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
     crate::scope::check_not_held(cx.common, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
@@ -143,5 +157,6 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
             format!("broken:{}", codes.join(","))
         },
         recorded: true,
+        timed_out: false,
     })
 }

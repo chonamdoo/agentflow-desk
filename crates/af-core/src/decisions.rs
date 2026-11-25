@@ -7,7 +7,6 @@
 //! open, which blocking answer an exit must follow, and whether a clean
 //! tree is attested by a handoff that states its open decisions.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::ledger::Record;
@@ -56,12 +55,19 @@ pub fn opened(records: &[Record]) -> Vec<(Seq, &DecisionOpened)> {
         .collect()
 }
 
+pub type AnswerRow<'a> = (&'a str, Seq, &'a ApprovalUserDecision);
+
 /// The latest answer per decision id.
-pub fn answers(records: &[Record]) -> BTreeMap<&str, (Seq, &ApprovalUserDecision)> {
-    let mut out = BTreeMap::new();
+pub fn answers(records: &[Record]) -> Vec<AnswerRow<'_>> {
+    let mut out: Vec<AnswerRow<'_>> = Vec::new();
     for r in records {
         if let Payload::ApprovalUserDecision(a) = &r.payload {
-            out.insert(a.decision_id.as_str(), (r.seq, a));
+            let key = a.decision_id.as_str();
+            if let Some(slot) = out.iter_mut().find(|(id, _, _)| *id == key) {
+                *slot = (key, r.seq, a);
+            } else {
+                out.push((key, r.seq, a));
+            }
         }
     }
     out
@@ -72,7 +78,7 @@ pub fn open_blocking(records: &[Record]) -> Vec<(Seq, &str)> {
     let answered = answers(records);
     opened(records)
         .into_iter()
-        .filter(|(_, d)| d.blocking && !answered.contains_key(d.id.as_str()))
+        .filter(|(_, d)| d.blocking && !answered.iter().any(|(id, _, _)| *id == d.id.as_str()))
         .map(|(seq, d)| (seq, d.id.as_str()))
         .collect()
 }
@@ -82,7 +88,7 @@ pub fn open_non_blocking(records: &[Record]) -> Vec<(Seq, &str)> {
     let answered = answers(records);
     opened(records)
         .into_iter()
-        .filter(|(_, d)| !d.blocking && !answered.contains_key(d.id.as_str()))
+        .filter(|(_, d)| !d.blocking && !answered.iter().any(|(id, _, _)| *id == d.id.as_str()))
         .map(|(seq, d)| (seq, d.id.as_str()))
         .collect()
 }
