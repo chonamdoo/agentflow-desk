@@ -1,0 +1,936 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono } from "hono";
+import { afterEach, describe, expect, it } from "vitest";
+import { createApprovalRequestRecord } from "../bots/core/bot-approvals-store";
+import { BotStore } from "../bots/core/bot-store";
+import { ensureMemorySqliteSchema } from "../bots/memory/memory-sqlite-store";
+import { createBotPlatformWiring } from "../bots/p45-wiring/adapters";
+import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../bots/runtime/run-fsm";
+import { BUILTIN_SCENARIO_PACK_IDS } from "../bots/scenarios/builtin-packs";
+import { OccurrenceOutbox } from "../bots/watches/occurrence-outbox";
+import { openDatabase } from "../db/client";
+import { setRequestMobileSession } from "../network/ingress";
+import { runnerPort, singleRunner } from "../services/runner-port";
+import { resolveBotRouteActor } from "./api";
+import { createBotsRoutes } from "./bots";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+const LOOPBACK_ENV = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+const REMOTE_ENV = { incoming: { socket: { remoteAddress: "100.64.0.9" } } };
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createHarness() {
+  const homeDir = makeTempDir("afdesk-bots-routes-");
+  const opened = openDatabase(":memory:");
+  const db = opened.client;
+  const afCalls: Array<{ kind: string; argv: string[] }> = [];
+  const botPlatform = createBotPlatformWiring({
+    db,
+    homeDir,
+    afInvoker: async (call) => {
+      afCalls.push({ kind: call.kind, argv: [...call.argv] });
+      return { code: 0, stdout: "{}", stderr: "" };
+    },
+    resolveRepoPath: () => homeDir,
+    runners: singleRunner(runnerPort(() => undefined)),
+  });
+  const routes = createBotsRoutes({
+    db,
+    botPlatform,
+    resolveActor: resolveBotRouteActor,
+  });
+  return {
+    homeDir,
+    db,
+    botPlatform,
+    routes,
+    afCalls,
+    close: () => opened.close(),
+  };
+}
+
+describe("bots HTTP routes & actor boundaries", () => {
+  it("allows mobile:readonly on GET /api/bots/* and fails closed with 403 on all mutations", async () => {
+    const h = createHarness();
+    try {
+      const botStore = new BotStore(h.db, { skipSchemaInit: true });
+      const created = botStore.createBot({
+        botId: "bot-ro-1",
+        slug: "bot-ro-1",
+        displayName: "ReadOnly Target",
+        kind: "specialist",
+        role: "research",
+        soulSha256: sha256Hex("soul-ro-1"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+
+      const roGetPaths = [
+        "/status",
+        "/",
+        "/packs",
+        "/approvals",
+        `/${created.bot.botId}`,
+        `/${created.bot.botId}/pages`,
+        `/${created.bot.botId}/worktrees`,
+        `/${created.bot.botId}/skills`,
+        `/${created.bot.botId}/playbooks`,
+      ];
+      for (const path of roGetPaths) {
+        const req = new Request(`http://127.0.0.1${path}`, { method: "GET" });
+        setRequestMobileSession(req, { id: "mob-ro-1", scope: "mobile:readonly" });
+        const res = await h.routes.request(req, undefined, REMOTE_ENV);
+        expect(res.status, `GET ${path} for mobile:readonly`).toBe(200);
+      }
+
+      const roMutations: Array<{ method: string; path: string; body?: unknown }> = [
+        {
+          method: "POST",
+          path: "/",
+          body: { slug: "ro-blocked", displayName: "Blocked", role: "ops" },
+        },
+        { method: "PATCH", path: `/${created.bot.botId}`, body: { autonomyLevel: 2 } },
+        { method: "DELETE", path: `/${created.bot.botId}` },
+        { method: "POST", path: "/estop", body: { active: true } },
+        { method: "POST", path: "/estop", body: { active: false } },
+        {
+          method: "POST",
+          path: "/tickets/issue",
+          body: {
+            approvalId: "apr-1",
+            action: "approve",
+            payloadSha256: sha256Hex("x"),
+            policyEpoch: 1,
+          },
+        },
+        {
+          method: "POST",
+          path: "/tickets/dispatch",
+          body: { kind: "control", action: "take_control" },
+        },
+        { method: "POST", path: "/delegations/del-1/verify" },
+        { method: "POST", path: "/workspace/scan", body: { workspaceRoot: "/tmp" } },
+        { method: "POST", path: "/packs/preview", body: { format: "native_recipe_v2", files: [] } },
+      ];
+      for (const mut of roMutations) {
+        const req = new Request(`http://127.0.0.1${mut.path}`, {
+          method: mut.method,
+          headers: mut.body ? { "content-type": "application/json" } : undefined,
+          body: mut.body ? JSON.stringify(mut.body) : undefined,
+        });
+        setRequestMobileSession(req, { id: "mob-ro-1", scope: "mobile:readonly" });
+        const res = await h.routes.request(req, undefined, REMOTE_ENV);
+        expect(res.status, `${mut.method} ${mut.path} for mobile:readonly`).toBe(403);
+        const json = (await res.json()) as { error?: { code?: string } };
+        expect(json.error?.code).toBe("mobile_scope_denied");
+      }
+
+      const unauthGet = await h.routes.request("/status", undefined, REMOTE_ENV);
+      expect(unauthGet.status).toBe(401);
+      const unauthPost = await h.routes.request(
+        "/estop",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ active: true }),
+        },
+        REMOTE_ENV,
+      );
+      expect(unauthPost.status).toBe(401);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("supports full Bot CRUD, detail hydration, policy epoch bumping, and P4.5 path passthrough", async () => {
+    const h = createHarness();
+    try {
+      const botStore = new BotStore(h.db, { skipSchemaInit: true });
+      botStore.upsertProviderBinding({
+        bindingId: "bind-ollama-1",
+        harness: "ollama",
+        model: "llama3.2",
+        authMode: "vault_ref",
+        vaultRef: "vault:provider.ollama.key",
+        endpoint: "http://127.0.0.1:11434",
+      });
+
+      const mobileCreateReq = new Request("http://127.0.0.1/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          slug: "mob-denied-bot",
+          displayName: "Denied",
+          role: "ops",
+        }),
+      });
+      setRequestMobileSession(mobileCreateReq, { id: "mob-owner-1", scope: "mobile:standard" });
+      const mobileCreateRes = await h.routes.request(mobileCreateReq, undefined, REMOTE_ENV);
+      expect(mobileCreateRes.status).toBe(403);
+      expect(((await mobileCreateRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "desktop_owner_required",
+      );
+
+      const createRes = await h.routes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            botId: "bot-crud-1",
+            slug: "research-alpha",
+            displayName: "Research Alpha",
+            kind: "primary",
+            role: "research",
+            instructionsMd: "Summarize verified feeds only.",
+            autonomyLevel: 1,
+            execTier: 1,
+            bindingId: "bind-ollama-1",
+            capabilities: [{ capability: "net.fetch.public_https", scopeJson: "{}" }],
+            guards: [
+              {
+                guard: "send",
+                mode: "daily_allowance",
+                dailyCap: 5,
+                perActionCapMinor: null,
+                tz: "UTC",
+              },
+            ],
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(createRes.status).toBe(201);
+      const createdJson = (await createRes.json()) as {
+        bot: { botId: string; policyEpoch: number; autonomyLevel: number; state: string };
+        warnings: unknown[];
+      };
+      expect(createdJson.bot.botId).toBe("bot-crud-1");
+      expect(createdJson.bot.autonomyLevel).toBe(1);
+      expect(createdJson.bot.policyEpoch).toBe(1);
+
+      const dupPrimaryRes = await h.routes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            slug: "second-primary",
+            displayName: "Second Primary",
+            kind: "primary",
+            role: "ops",
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dupPrimaryRes.status).toBe(409);
+
+      const badGuardRes = await h.routes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            slug: "bad-fin-guard",
+            displayName: "Bad Guard",
+            role: "finance",
+            guards: [
+              {
+                guard: "financial",
+                mode: "daily_allowance",
+                dailyCap: 10,
+                perActionCapMinor: null,
+                tz: "UTC",
+              },
+            ],
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(badGuardRes.status).toBe(400);
+
+      botStore.updatePermissions("bot-crud-1", {
+        connections: [
+          {
+            connectorId: "mail.imap",
+            toolManifestSha256: sha256Hex("manifest-mail"),
+            verifiedReadOnly: true,
+            vaultRef: "vault:mail.imap.cred",
+          },
+        ],
+      });
+
+      const nowMs = Date.now();
+      ensureMemorySqliteSchema(h.db);
+      h.db
+        .prepare(
+          `INSERT INTO p4_bot_memory_notes (
+            bot_id, note_id, title, body, body_sha256, provenance, status, source_run_id,
+            source_taint, source_ref, pinned, priority, expires_at, created_at, updated_at,
+            expiry_notice_emitted
+          ) VALUES (?, ?, ?, ?, ?, 'owner', 'active', NULL, 0, NULL, 1, 10, NULL, ?, ?, 0)`,
+        )
+        .run(
+          "bot-crud-1",
+          "note-1",
+          "Scope rule",
+          "Stay read-only.",
+          sha256Hex("Stay read-only."),
+          nowMs,
+          nowMs,
+        );
+
+      const outbox = new OccurrenceOutbox(h.db);
+      outbox.enqueueOccurrenceAtomic({
+        botId: "bot-crud-1",
+        routineId: "rt-watch-1",
+        routineRev: 1,
+        source: "watch",
+        externalOccurrenceKey: "watch-key-1",
+        taint: 1,
+        authorityCeiling: 1,
+        payload: { delta: 1 },
+        nowMs,
+        cursorUpdate: {
+          watchId: "w-1",
+          botId: "bot-crud-1",
+          routineId: "rt-watch-1",
+          baselineRecorded: true,
+          changeSeq: 1,
+          lastDigestSha256: sha256Hex("d1"),
+          watermark: { k: sha256Hex("v1") },
+          consecutiveErrors: 0,
+          needsYouCardId: null,
+        },
+      });
+
+      const runtime = new BotRunRuntime(h.db, {
+        vault: { get: () => null },
+        now: () => nowMs,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      runtime.createRun({
+        runId: "run-detail-1",
+        botId: "bot-crud-1",
+        domain: "research",
+        chainId: "chain-1",
+        rootPrincipal: "owner",
+        policyEpoch: 2,
+      });
+      runtime.transitionRun("run-detail-1", "RUNNING");
+      h.db
+        .prepare("UPDATE bot_runs SET tokens_used = 4200, updated_at = ? WHERE run_id = ?")
+        .run(nowMs, "run-detail-1");
+      h.db
+        .prepare(
+          `INSERT INTO bot_deliverables (
+            deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes,
+            vault_ref, receipt_state, required, signoff_required
+          ) VALUES (?, ?, ?, NULL, 'bot', 'research_report', ?, 512, 'sha256:abc', 'SEALED', 1, 0)`,
+        )
+        .run("deliv-1", "run-detail-1", "bot-crud-1", sha256Hex("report-1"));
+
+      const detailRes = await h.routes.request("/bot-crud-1", undefined, LOOPBACK_ENV);
+      expect(detailRes.status).toBe(200);
+      const detail = (await detailRes.json()) as {
+        bot: { botId: string; policyEpoch: number };
+        providerBinding: { bindingId: string } | null;
+        currentRunId: string | null;
+        memoryNotes: Array<{ noteId: string }>;
+        guards: Array<{ guard: string }>;
+        capabilities: Array<{ capability: string }>;
+        routines: Array<{ routineId: string }>;
+        deliverables: Array<{ deliverableId: string; receiptState: string }>;
+        vaultCredentialRefs: Array<{ refId: string; connectorId: string }>;
+        usageSummary: {
+          windowHours: number;
+          tokens24h: number;
+          runCount24h: number;
+          activeRunCount: number;
+        };
+      };
+      expect(detail.bot.botId).toBe("bot-crud-1");
+      expect(detail.providerBinding?.bindingId).toBe("bind-ollama-1");
+      expect(detail.currentRunId).toBe("run-detail-1");
+      expect(detail.memoryNotes.map((n) => n.noteId)).toEqual(["note-1"]);
+      expect(detail.guards.map((g) => g.guard)).toEqual(["send"]);
+      expect(detail.capabilities.map((c) => c.capability)).toEqual(["net.fetch.public_https"]);
+      expect(detail.routines.map((r) => r.routineId)).toEqual(["rt-watch-1"]);
+      expect(detail.deliverables.map((d) => d.deliverableId)).toEqual(["deliv-1"]);
+      expect(detail.vaultCredentialRefs.map((v) => v.refId).sort()).toEqual([
+        "vault:mail.imap.cred",
+        "vault:provider.ollama.key",
+      ]);
+      expect(detail.usageSummary.windowHours).toBe(24);
+      expect(detail.usageSummary.tokens24h).toBe(4200);
+      expect(detail.usageSummary.runCount24h).toBe(1);
+      expect(detail.usageSummary.activeRunCount).toBe(1);
+
+      const pendingApr = createApprovalRequestRecord(
+        h.db,
+        {
+          approvalId: "apr-before-patch",
+          botId: "bot-crud-1",
+          runId: "run-detail-1",
+          actionId: "act-patch",
+          actionClass: "send",
+          reversible: false,
+          tainted: false,
+          payloadSha256: sha256Hex("before-patch"),
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+      expect(pendingApr.policyEpoch).toBe(detail.bot.policyEpoch);
+
+      const patchRes = await h.routes.request(
+        "/bot-crud-1",
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            displayName: "Research Alpha Updated",
+            autonomyLevel: 2,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(patchRes.status).toBe(200);
+      const patched = (await patchRes.json()) as {
+        bot: { displayName: string; autonomyLevel: number; policyEpoch: number };
+      };
+      expect(patched.bot.displayName).toBe("Research Alpha Updated");
+      expect(patched.bot.autonomyLevel).toBe(2);
+      expect(patched.bot.policyEpoch).toBe(detail.bot.policyEpoch + 1);
+      const voidedRow = h.db
+        .prepare("SELECT status FROM bot_approvals WHERE approval_id = 'apr-before-patch'")
+        .get() as { status: string };
+      expect(voidedRow.status).toBe("void");
+
+      const deleteRes = await h.routes.request("/bot-crud-1", { method: "DELETE" }, LOOPBACK_ENV);
+      expect(deleteRes.status).toBe(200);
+      const deleted = (await deleteRes.json()) as { archived: boolean; bot: { state: string } };
+      expect(deleted.archived).toBe(true);
+      expect(deleted.bot.state).toBe("archived");
+
+      const listDefaultRes = await h.routes.request("/", undefined, LOOPBACK_ENV);
+      const listDefault = (await listDefaultRes.json()) as { bots: Array<{ botId: string }> };
+      expect(listDefault.bots).toHaveLength(0);
+
+      const listAllRes = await h.routes.request("/?includeArchived=true", undefined, LOOPBACK_ENV);
+      const listAll = (await listAllRes.json()) as { bots: Array<{ botId: string }> };
+      expect(listAll.bots.map((b) => b.botId)).toEqual(["bot-crud-1"]);
+
+      const patchArchivedRes = await h.routes.request(
+        "/bot-crud-1",
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ displayName: "Should Fail" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(patchArchivedRes.status).toBe(409);
+
+      const combinedApp = new Hono().route("/bots", h.routes).route(
+        "/bots",
+        new Hono().get("/rooms", (c) => c.json({ rooms: [{ roomId: "r-1" }] })),
+      );
+      const roomsRes = await combinedApp.request("/bots/rooms", undefined, LOOPBACK_ENV);
+      expect(roomsRes.status).toBe(200);
+      expect(
+        ((await roomsRes.json()) as { rooms: Array<{ roomId: string }> }).rooms[0]?.roomId,
+      ).toBe("r-1");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("exposes all 8 built-in scenario packs via GET /api/bots/packs", async () => {
+    const h = createHarness();
+    try {
+      const res = await h.routes.request("/packs", undefined, LOOPBACK_ENV);
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as {
+        packs: Array<{
+          packId: string;
+          autonomyLevel: number;
+          providerBinding: unknown;
+          enabledCapabilities: unknown[];
+        }>;
+      };
+      expect(json.packs).toHaveLength(8);
+      expect(json.packs.map((p) => p.packId)).toEqual([...BUILTIN_SCENARIO_PACK_IDS]);
+      for (const pack of json.packs) {
+        expect(pack.autonomyLevel).toBe(0);
+        expect(pack.providerBinding).toBeNull();
+        expect(pack.enabledCapabilities).toEqual([]);
+      }
+    } finally {
+      h.close();
+    }
+  });
+
+  it("lists pending approvals/cards and verifies desktop-owner ActionTicket issue + dispatch & NEEDS_YOU answer", async () => {
+    const h = createHarness();
+    try {
+      const botStore = new BotStore(h.db, { skipSchemaInit: true });
+      botStore.createBot({
+        botId: "bot-apr-1",
+        slug: "bot-apr-1",
+        displayName: "Approvals Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-apr-1"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+
+      const nowMs = Date.now();
+      const sendSha = sha256Hex("send-email-1");
+      createApprovalRequestRecord(
+        h.db,
+        {
+          approvalId: "apr-send-1",
+          botId: "bot-apr-1",
+          runId: "run-apr-1",
+          actionId: "mail.send",
+          actionClass: "send",
+          reversible: false,
+          tainted: false,
+          payloadSha256: sendSha,
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+
+      const signoffSha = sha256Hex("signoff-deck-1");
+      createApprovalRequestRecord(
+        h.db,
+        {
+          approvalId: "apr-signoff-1",
+          botId: "bot-apr-1",
+          runId: "run-apr-2",
+          actionId: "deck.seal",
+          actionClass: "deliverable_signoff",
+          reversible: false,
+          tainted: false,
+          payloadSha256: signoffSha,
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+
+      h.db
+        .prepare(
+          "INSERT INTO trigger_routine_state (routine_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES ('rt-noisy-1', NULL, 0, 'enabled')",
+        )
+        .run();
+      const pauseSha = sha256Hex("pause-rt-noisy-1");
+      h.botPlatform.ticketStore.registerApproval({
+        approvalId: "apr-gov-1",
+        cardId: "rt-noisy-1",
+        botId: "bot-apr-1",
+        payloadSha256: pauseSha,
+        policyEpoch: 1,
+        riskClass: "governance",
+      });
+
+      const runtime = new BotRunRuntime(h.db, {
+        vault: { get: () => null },
+        now: () => nowMs,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      runtime.createRun({
+        runId: "run-needs-you-1",
+        botId: "bot-apr-1",
+        domain: "research",
+        chainId: "chain-ny-1",
+        rootPrincipal: "owner",
+        policyEpoch: 1,
+      });
+      runtime.transitionRun("run-needs-you-1", "NEEDS_YOU", { reasonCode: "question_pending" });
+
+      const approvalsRes = await h.routes.request("/approvals", undefined, LOOPBACK_ENV);
+      expect(approvalsRes.status).toBe(200);
+      const approvalsJson = (await approvalsRes.json()) as {
+        estop: boolean;
+        approvals: Array<{ approvalId: string; cardId: string; riskClass: string }>;
+        cards: Array<{
+          cardId: string;
+          approvalId: string;
+          kind: string;
+          payloadSha256: string;
+          policyEpoch: number;
+          runId: string;
+          botId: string;
+        }>;
+      };
+      expect(approvalsJson.estop).toBe(false);
+      expect(approvalsJson.approvals.map((a) => a.approvalId).sort()).toEqual([
+        "apr-gov-1",
+        "apr-send-1",
+        "apr-signoff-1",
+      ]);
+      const cardKinds = approvalsJson.cards.map((c) => c.kind).sort();
+      expect(cardKinds).toEqual(["approval", "governance", "question", "signoff"]);
+
+      const mobileIssueReq = new Request("http://127.0.0.1/tickets/issue", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          approvalId: "apr-send-1",
+          action: "approve",
+          payloadSha256: sendSha,
+          policyEpoch: 1,
+        }),
+      });
+      setRequestMobileSession(mobileIssueReq, { id: "mob-owner-1", scope: "mobile:standard" });
+      const mobileIssueRes = await h.routes.request(mobileIssueReq, undefined, REMOTE_ENV);
+      expect(mobileIssueRes.status).toBe(403);
+      expect(((await mobileIssueRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "desktop_owner_required",
+      );
+
+      const issueSendRes = await h.routes.request(
+        "/tickets/issue",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: "apr-send-1",
+            action: "approve",
+            payloadSha256: sendSha,
+            policyEpoch: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(issueSendRes.status).toBe(201);
+      const issuedSend = (await issueSendRes.json()) as {
+        ticket: { mac: string; ticketId: string };
+      };
+
+      const tamperedRes = await h.routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            kind: "ticket",
+            ticket: { ...issuedSend.ticket, mac: "0".repeat(64) },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(tamperedRes.status).toBe(403);
+      expect(((await tamperedRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "invalid_mac",
+      );
+
+      const dispatchSendRes = await h.routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ticket", ticket: issuedSend.ticket }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dispatchSendRes.status).toBe(200);
+      expect(
+        (
+          h.db
+            .prepare("SELECT status FROM bot_approvals WHERE approval_id = 'apr-send-1'")
+            .get() as { status: string }
+        ).status,
+      ).toBe("approved");
+
+      const replayRes = await h.routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ticket", ticket: issuedSend.ticket }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(replayRes.status).toBe(409);
+
+      const issueSignoffRes = await h.routes.request(
+        "/tickets/issue",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: "apr-signoff-1",
+            action: "signoff",
+            payloadSha256: signoffSha,
+            policyEpoch: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(issueSignoffRes.status).toBe(201);
+      const issuedSignoff = (await issueSignoffRes.json()) as { ticket: unknown };
+      const dispatchSignoffRes = await h.routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ticket", ticket: issuedSignoff.ticket }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dispatchSignoffRes.status).toBe(200);
+
+      const issuePauseRes = await h.routes.request(
+        "/tickets/issue",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: "apr-gov-1",
+            cardId: "rt-noisy-1",
+            action: "pause_routine",
+            payloadSha256: pauseSha,
+            policyEpoch: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(issuePauseRes.status).toBe(201);
+      const issuedPause = (await issuePauseRes.json()) as { ticket: unknown };
+      const dispatchPauseRes = await h.routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ticket", ticket: issuedPause.ticket }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dispatchPauseRes.status).toBe(200);
+      expect(
+        (
+          h.db
+            .prepare("SELECT state FROM trigger_routine_state WHERE routine_id = 'rt-noisy-1'")
+            .get() as { state: string }
+        ).state,
+      ).toBe("paused");
+
+      const questionCard = approvalsJson.cards.find((c) => c.kind === "question");
+      expect(questionCard).toBeDefined();
+      const currentNyRun = runtime.requireRun("run-needs-you-1");
+      expect(questionCard?.payloadSha256).toBe(
+        computeNeedsYouResumePayloadSha256({
+          runId: "run-needs-you-1",
+          to: "RUNNING",
+          lastEventSeq: currentNyRun.lastEventSeq,
+          lastEventSha256: currentNyRun.lastEventSha256,
+        }),
+      );
+
+      const mobileAnswerReq = new Request("http://127.0.0.1/tickets/dispatch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "answer",
+          cardId: questionCard?.cardId,
+          botId: "bot-apr-1",
+          runId: "run-needs-you-1",
+          selectedOption: "Resume run",
+          payloadSha256: questionCard?.payloadSha256,
+          policyEpoch: 1,
+        }),
+      });
+      setRequestMobileSession(mobileAnswerReq, { id: "mob-owner-1", scope: "mobile:standard" });
+      expect((await h.routes.request(mobileAnswerReq, undefined, REMOTE_ENV)).status).toBe(403);
+
+      const answerRes = await h.routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            kind: "answer",
+            cardId: questionCard?.cardId,
+            botId: "bot-apr-1",
+            runId: "run-needs-you-1",
+            selectedOption: "Resume run",
+            payloadSha256: questionCard?.payloadSha256,
+            policyEpoch: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(answerRes.status).toBe(200);
+      const answerJson = (await answerRes.json()) as { nextState: string };
+      expect(answerJson.nextState).toBe("RUNNING");
+      expect(runtime.requireRun("run-needs-you-1").state).toBe("RUNNING");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("enforces E-Stop engage (mobile_owner + desktop_owner) vs clear (desktop_owner only) without touching af runs", async () => {
+    const h = createHarness();
+    try {
+      const botStore = new BotStore(h.db, { skipSchemaInit: true });
+      botStore.createBot({
+        botId: "bot-es-1",
+        slug: "bot-es-1",
+        displayName: "Estop Target",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-es-1"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+
+      const nowMs = Date.now();
+      createApprovalRequestRecord(
+        h.db,
+        {
+          approvalId: "apr-es-1",
+          botId: "bot-es-1",
+          runId: "run-es-1",
+          actionId: "send-1",
+          actionClass: "send",
+          reversible: false,
+          tainted: false,
+          payloadSha256: sha256Hex("es-payload"),
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+
+      const runtime = new BotRunRuntime(h.db, {
+        vault: { get: () => null },
+        now: () => nowMs,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      runtime.createRun({
+        runId: "run-es-1",
+        botId: "bot-es-1",
+        domain: "custom",
+        chainId: "chain-es-1",
+        rootPrincipal: "owner",
+      });
+      runtime.transitionRun("run-es-1", "RUNNING");
+      runtime.planStep({
+        stepId: "step-es-1",
+        runId: "run-es-1",
+        kind: "tool",
+        actionClass: "send",
+        sideEffect: true,
+      });
+      runtime.startStep("step-es-1");
+
+      const mobileEngageReq = new Request("http://127.0.0.1/estop", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ active: true, reason: "emergency" }),
+      });
+      setRequestMobileSession(mobileEngageReq, { id: "mob-owner-1", scope: "mobile:standard" });
+      const engageRes = await h.routes.request(mobileEngageReq, undefined, REMOTE_ENV);
+      expect(engageRes.status).toBe(200);
+      const engaged = (await engageRes.json()) as {
+        estop: boolean;
+        estopEpoch: number;
+        bumpedBots: number;
+        voidedApprovals: number;
+        estoppedRuns: number;
+        updatedSteps: number;
+        actorKind: string;
+      };
+      expect(engaged.estop).toBe(true);
+      expect(engaged.estopEpoch).toBeGreaterThanOrEqual(1);
+      expect(engaged.bumpedBots).toBe(1);
+      expect(engaged.voidedApprovals).toBe(1);
+      expect(engaged.estoppedRuns).toBe(1);
+      expect(engaged.updatedSteps).toBe(1);
+      expect(engaged.actorKind).toBe("mobile_owner");
+      expect(h.afCalls).toHaveLength(0);
+
+      expect(botStore.getBot("bot-es-1")?.state).toBe("estopped");
+      expect(runtime.requireRun("run-es-1").state).toBe("ESTOPPED");
+      expect(runtime.getStep("step-es-1")?.state).toBe("uncertain");
+      expect(h.botPlatform.takeover.getState()).toBe("ESTOPPED");
+
+      const blockedActivateRes = await h.routes.request(
+        "/bot-es-1",
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ state: "active" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(blockedActivateRes.status).toBe(409);
+
+      const mobileClearReq = new Request("http://127.0.0.1/estop", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ active: false }),
+      });
+      setRequestMobileSession(mobileClearReq, { id: "mob-owner-1", scope: "mobile:standard" });
+      const mobileClearRes = await h.routes.request(mobileClearReq, undefined, REMOTE_ENV);
+      expect(mobileClearRes.status).toBe(403);
+      expect(((await mobileClearRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "desktop_owner_required",
+      );
+
+      const desktopClearRes = await h.routes.request(
+        "/estop",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ active: false }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(desktopClearRes.status).toBe(200);
+      const cleared = (await desktopClearRes.json()) as {
+        estop: boolean;
+        pausedBots: number;
+        channel: string;
+      };
+      expect(cleared.estop).toBe(false);
+      expect(cleared.pausedBots).toBe(1);
+      expect(cleared.channel).toBe("desktop");
+      expect(botStore.getBot("bot-es-1")?.state).toBe("paused");
+
+      const statusRes = await h.routes.request("/status", undefined, LOOPBACK_ENV);
+      expect(statusRes.status).toBe(200);
+      const statusJson = (await statusRes.json()) as { estop: boolean; estopEpoch: number };
+      expect(statusJson.estop).toBe(false);
+      expect(statusJson.estopEpoch).toBe(engaged.estopEpoch);
+    } finally {
+      h.close();
+    }
+  });
+});

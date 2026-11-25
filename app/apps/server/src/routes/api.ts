@@ -76,7 +76,7 @@ export function resolveBotRouteActor(
   const mobile = getRequestMobileSession(c.req.raw);
   if (mobile) {
     return mobile.scope === "mobile:readonly"
-      ? undefined
+      ? { kind: "mobile_readonly", id: mobile.id ?? "mobile-readonly" }
       : { kind: "mobile_owner", id: mobile.id ?? "mobile-human" };
   }
   if (isRemoteRequest(c)) return undefined;
