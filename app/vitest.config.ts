@@ -246,7 +246,13 @@ async function idleShare(ms: number): Promise<number> {
  * past their timeouts, and Vitest's own workers could not start within its fixed 60 s.
  * `VITEST_MAX_WORKERS` (which Vitest reads for every project) or `--maxWorkers` still wins.
  */
-async function capWorkersWhenBusy(): Promise<void> {
+function capWorkersWhenBusy(): Promise<void> {
+  const run = globalThis as { codedenBusyCheck?: Promise<void> };
+  run.codedenBusyCheck ??= checkBusy();
+  return run.codedenBusyCheck;
+}
+
+async function checkBusy(): Promise<void> {
   if (process.env.VITEST_MAX_WORKERS) return;
   if (process.argv.some((arg) => arg.startsWith("--maxWorkers"))) return;
   const idle = await idleShare(300);

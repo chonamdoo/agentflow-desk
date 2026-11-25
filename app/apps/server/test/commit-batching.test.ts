@@ -267,12 +267,9 @@ describe("dependency-aware SQLite commit batching", () => {
         { type: "pty.exited", sessionId: null, payload: { ptyId: "p1", exitCode: 0 } },
       ]);
 
-      expect(seenOrder).toEqual([
-        "agent.item.delta",
-        "agent.item.delta",
-        "agent.item.delta",
-        "pty.exited",
-      ]);
+      expect(seenOrder).toEqual(["agent.item.delta", "agent.item.delta", "pty.exited"]);
+      const row = database.db.select().from(items).where(eq(items.id, "i1")).get();
+      expect((row?.data as { text?: string } | undefined)?.text).toBe("ABC");
     } finally {
       batcher.dispose();
     }

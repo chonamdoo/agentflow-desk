@@ -126,7 +126,19 @@ async function gitLine(
   return result.code === absentCode ? null : undefined;
 }
 
-function githubCloneCoordinates(url: string): string | null {
+async function gitRaw(
+  exec: Exec,
+  cwd: string,
+  args: string[],
+  absentCode?: number,
+): Promise<string | null | undefined> {
+  const result = await exec("git", ["-C", cwd, ...args], { timeoutMs: 10_000 });
+  if (result.timedOut || result.notFound) return undefined;
+  if (result.code === 0) return result.stdout || null;
+  return result.code === absentCode ? null : undefined;
+}
+
+export function githubCloneCoordinates(url: string): string | null {
   if (/[\r\n]/.test(url)) return null;
   const repo = parseGitHubRemote(url);
   if (!repo) return null;
@@ -144,27 +156,30 @@ function githubCloneCoordinates(url: string): string | null {
   return coordinates.toLowerCase();
 }
 
+export async function readCheckoutOriginUrls(exec: Exec, folder: string): Promise<string[] | null> {
+  if (!lstatSync(join(folder, ".git"), { throwIfNoEntry: false })?.isDirectory()) {
+    return null;
+  }
+  const [root, rawOrigin] = await Promise.all([
+    gitLine(exec, folder, ["rev-parse", "--show-toplevel"]),
+    gitRaw(exec, folder, ["config", "--local", "--null", "--get-all", "remote.origin.url"], 1),
+  ]);
+  if (!root || !sameRealPath(root, folder) || rawOrigin === undefined) return null;
+  if (rawOrigin === null) return [];
+  const values = rawOrigin.split("\0");
+  if (values.at(-1) === "") values.pop();
+  return values.filter((value) => value.length > 0);
+}
+
 export async function matchesExistingGitHubClone(
   exec: Exec,
   folder: string,
   url: string,
 ): Promise<boolean> {
   const requested = githubCloneCoordinates(url);
-  if (!requested || !lstatSync(join(folder, ".git"), { throwIfNoEntry: false })?.isDirectory()) {
-    return false;
-  }
-  const [root, rawOrigin] = await Promise.all([
-    gitLine(exec, folder, ["rev-parse", "--show-toplevel"]),
-    git(exec, folder, ["config", "--local", "--null", "--get-all", "remote.origin.url"]),
-  ]);
-  const originValues = rawOrigin?.split("\0");
-  const originUrl = originValues?.length === 2 && originValues[1] === "" ? originValues[0] : null;
-  return Boolean(
-    root &&
-      sameRealPath(root, folder) &&
-      originUrl &&
-      githubCloneCoordinates(originUrl) === requested,
-  );
+  if (!requested) return false;
+  const origins = await readCheckoutOriginUrls(exec, folder);
+  return origins?.length === 1 && githubCloneCoordinates(origins[0] ?? "") === requested;
 }
 
 /** A folder's git root (null: none) and package manager, before any remote or branch is read. */

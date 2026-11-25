@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Exec } from "../src/services/exec";
+import { cloneDestination } from "../src/services/projects/clone-destination";
 import {
   detectProject,
   matchesExistingGitHubClone,
@@ -85,5 +86,8 @@ describe("project detection with trailing-space repository paths", () => {
     await expect(
       matchesExistingGitHubClone(realGitExec, repoDir, "https://github.com/acme/demo-space.git"),
     ).resolves.toBe(true);
+    await expect(
+      cloneDestination(realGitExec, repoDir, "https://github.com/acme/demo-space.git"),
+    ).resolves.toBe("reuse");
   });
 });
