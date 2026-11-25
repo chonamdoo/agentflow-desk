@@ -139,10 +139,10 @@ export function AutomationPage({
         }
       />
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-        <div className="mx-auto grid w-full max-w-6xl gap-6 px-6 py-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+        <div className="mx-auto grid w-full max-w-[1120px] gap-6 px-6 py-6 lg:grid-cols-[minmax(0,1fr)_320px]">
           <div className="min-w-0 space-y-3">
             {readOnly && (
-              <p className="rounded-lg border border-border bg-surface px-3 py-2 text-2xs text-muted-foreground">
+              <p className="rounded-[var(--r-lg,12px)] border border-border bg-card px-3.5 py-2.5 text-2xs text-muted-foreground shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
                 This automation comes from{" "}
                 <code className="font-mono">{item.path ?? "a built-in template"}</code>. Edit the
                 file, or use <span className="font-medium text-foreground">Duplicate to edit</span>{" "}
@@ -150,7 +150,7 @@ export function AutomationPage({
               </p>
             )}
             {a.createdBy === "pm" && (
-              <p className="rounded-lg border border-primary/20 bg-primary/[0.04] px-3 py-2 text-2xs text-muted-foreground">
+              <p className="rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_28%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))] px-3.5 py-2.5 text-2xs text-muted-foreground">
                 Created by the PM. It stays off until you switch it on; check the prompt and
                 permissions first.
               </p>

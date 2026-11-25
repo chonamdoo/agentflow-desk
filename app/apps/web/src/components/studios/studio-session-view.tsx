@@ -211,10 +211,10 @@ export function StudioSessionView({
   const clampedContextPct = Math.max(0, Math.min(100, Math.round(session.contextUsedPct)));
   const contextToneClass =
     clampedContextPct >= 90
-      ? "border-red-500/40 bg-red-500/15 text-red-700 dark:text-red-300"
+      ? "border-[color-mix(in_oklch,var(--status-failed)_40%,transparent)] bg-status-failed/12 text-status-failed"
       : clampedContextPct >= 75
-        ? "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300"
-        : "border-border bg-muted/60 text-muted-foreground";
+        ? "border-[color-mix(in_oklch,var(--status-waiting)_40%,transparent)] bg-status-waiting/12 text-status-waiting"
+        : "border-border bg-[var(--s2,var(--muted))] text-muted-foreground";
 
   const handleSend = () => {
     if (readOnly) return;
@@ -280,22 +280,24 @@ export function StudioSessionView({
   return (
     <section
       data-testid="studio-session-view"
-      className="flex flex-col gap-4 rounded-xl border border-border bg-card p-4 text-card-foreground shadow-xs"
+      className="flex flex-col gap-4 rounded-[var(--r-xl,16px)] border border-border bg-card p-4 text-card-foreground shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
     >
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
         <div className="min-w-0">
           <p className="text-xs font-medium text-muted-foreground">{studioName}</p>
-          <h2 className="truncate text-base font-semibold">{session.title}</h2>
+          <h2 className="truncate text-base font-semibold tracking-[-0.012em]">{session.title}</h2>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span
             className={cn(
               "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium",
               session.status === "running"
-                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                ? "bg-status-done/12 text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]"
                 : session.status === "needs_review"
-                  ? "bg-amber-500/15 text-amber-800 dark:text-amber-300"
-                  : "bg-muted text-muted-foreground",
+                  ? "bg-status-waiting/12 text-status-waiting shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-waiting)_28%,transparent)]"
+                  : session.status === "failed"
+                    ? "bg-status-failed/12 text-status-failed shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-failed)_28%,transparent)]"
+                    : "bg-[var(--s2,var(--muted))] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]",
             )}
           >
             {SESSION_STATUS_LABELS[session.status]}
@@ -303,7 +305,7 @@ export function StudioSessionView({
           {readOnly && (
             <span
               data-testid="studio-readonly-badge"
-              className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-300"
+              className="inline-flex items-center gap-1 rounded-full border border-[color-mix(in_oklch,var(--status-waiting)_40%,transparent)] bg-status-waiting/10 px-2.5 py-0.5 text-xs font-medium text-status-waiting"
             >
               <Lock className="size-3" />
               읽기 전용
@@ -317,13 +319,13 @@ export function StudioSessionView({
           role="status"
           aria-label="미검증 산출물 확인 필요"
           data-testid="unverified-warning-banner"
-          className="flex flex-col gap-3 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3.5 text-amber-950 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-100"
+          className="flex flex-col gap-3 rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--status-waiting)_45%,transparent)] bg-[color-mix(in_oklch,var(--status-waiting)_8%,var(--s1,var(--card)))] p-3.5 text-foreground"
         >
           <div className="flex items-start gap-2.5">
-            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-waiting" />
             <div className="min-w-0 flex-1">
-              <p className="text-sm font-semibold">미검증 / 확인 필요</p>
-              <p className="text-xs opacity-90">
+              <p className="text-sm font-semibold text-status-waiting">미검증 / 확인 필요</p>
+              <p className="text-xs text-muted-foreground">
                 아래 산출물의 수치·라이선스·출처는 자동 확인되지 않았습니다. 게시 전 사람이 직접
                 검수자 이름과 함께 확인 완료를 확정해야 검증됨으로 전환됩니다.
               </p>
@@ -333,7 +335,7 @@ export function StudioSessionView({
             {unverifiedDeliverables.map((item) => (
               <li
                 key={item.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-background/70 px-3 py-2 text-xs"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--status-waiting)_28%,var(--border))] bg-card/85 px-3 py-2 text-xs"
               >
                 <div className="min-w-0 flex-1">
                   <span className="font-semibold text-foreground">{item.filename}</span>
@@ -407,7 +409,7 @@ export function StudioSessionView({
                 />
               </div>
               {signOffError && (
-                <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                <p role="alert" className="text-xs text-status-failed">
                   {signOffError}
                 </p>
               )}
@@ -442,16 +444,16 @@ export function StudioSessionView({
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
             시각 근거 콘택트시트 ({evidence.length})
           </h3>
-          <div className="flex items-center gap-1">
+          <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[2px] shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
             <button
               type="button"
               aria-pressed={gridMode === "contact_sheet"}
               onClick={() => setGridMode("contact_sheet")}
               className={cn(
-                "rounded-md border px-2 py-0.5 text-[11px] font-medium",
+                "rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
                 gridMode === "contact_sheet"
-                  ? "border-primary bg-primary/10 text-foreground"
-                  : "border-border text-muted-foreground hover:text-foreground",
+                  ? "bg-[var(--s2,var(--card))] text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]"
+                  : "text-muted-foreground hover:text-foreground",
               )}
             >
               프레임 QA 시트
@@ -461,10 +463,10 @@ export function StudioSessionView({
               aria-pressed={gridMode === "cardnews_4x2"}
               onClick={() => setGridMode("cardnews_4x2")}
               className={cn(
-                "rounded-md border px-2 py-0.5 text-[11px] font-medium",
+                "rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
                 gridMode === "cardnews_4x2"
-                  ? "border-primary bg-primary/10 text-foreground"
-                  : "border-border text-muted-foreground hover:text-foreground",
+                  ? "bg-[var(--s2,var(--card))] text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]"
+                  : "text-muted-foreground hover:text-foreground",
               )}
             >
               4x2 카드뉴스 그리드
@@ -472,7 +474,7 @@ export function StudioSessionView({
           </div>
         </div>
         {evidence.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">
+          <div className="rounded-[var(--r-lg,12px)] border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">
             등록된 시각 근거 이미지가 없습니다. PNG, JPEG, WebP 이미지를 첨부해 검수할 수 있습니다.
           </div>
         ) : (
@@ -495,8 +497,10 @@ export function StudioSessionView({
                   type="button"
                   onClick={() => setSelectedEvidenceId(isSelected ? null : item.id)}
                   className={cn(
-                    "group relative flex flex-col overflow-hidden rounded-lg border text-left transition-colors",
-                    isSelected ? "border-primary ring-2 ring-primary/30" : "border-border",
+                    "group relative flex flex-col overflow-hidden rounded-[var(--r-lg,12px)] border text-left transition-colors",
+                    isSelected
+                      ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_60%,transparent)] ring-2 ring-[color-mix(in_oklch,var(--ember,var(--primary))_25%,transparent)]"
+                      : "border-border",
                   )}
                 >
                   {safe ? (
@@ -511,7 +515,7 @@ export function StudioSessionView({
                   ) : (
                     <div
                       data-testid={`blocked-evidence-${item.id}`}
-                      className="flex aspect-video w-full flex-col items-center justify-center gap-1 bg-red-500/10 p-2 text-center text-xs text-red-700 dark:text-red-300"
+                      className="flex aspect-video w-full flex-col items-center justify-center gap-1 bg-status-failed/10 p-2 text-center text-xs text-status-failed"
                     >
                       <ShieldAlert className="size-4" />
                       <span>허용되지 않은 형식 차단됨</span>
@@ -573,8 +577,8 @@ export function StudioSessionView({
                 className={cn(
                   "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
                   active
-                    ? "border-primary bg-primary/10 text-foreground"
-                    : "border-border bg-background text-foreground hover:bg-muted/60",
+                    ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_10%,var(--s1,var(--card)))] text-foreground"
+                    : "border-border bg-[var(--s1,var(--card))] text-foreground hover:bg-[var(--s2,var(--accent))]",
                 )}
               >
                 <FileText className="size-3.5 text-muted-foreground" />
@@ -583,10 +587,10 @@ export function StudioSessionView({
                   className={cn(
                     "rounded-full px-1.5 py-0.5 text-[10px]",
                     artifact.verified
-                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                      ? "bg-status-done/12 text-status-done"
                       : artifact.verificationStatus === "recheck_requested"
-                        ? "bg-red-500/15 text-red-700 dark:text-red-300"
-                        : "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+                        ? "bg-status-failed/12 text-status-failed"
+                        : "bg-status-waiting/12 text-status-waiting",
                   )}
                 >
                   {artifact.verified
@@ -602,7 +606,7 @@ export function StudioSessionView({
         {selectedArtifact && (
           <div
             data-testid="selected-deliverable-meta"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] px-3 py-2 text-xs shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
           >
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span className="font-semibold">{selectedArtifact.filename}</span>
@@ -615,9 +619,7 @@ export function StudioSessionView({
               </span>
             </div>
             {selectedArtifact.unverifiedReason && (
-              <span className="text-amber-800 dark:text-amber-300">
-                사유: {selectedArtifact.unverifiedReason}
-              </span>
+              <span className="text-status-waiting">사유: {selectedArtifact.unverifiedReason}</span>
             )}
           </div>
         )}
@@ -625,7 +627,7 @@ export function StudioSessionView({
 
       <div
         data-testid="studio-composer"
-        className="flex flex-col gap-2.5 rounded-lg border border-border bg-background p-3"
+        className="flex flex-col gap-2.5 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-2,inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_6px_18px_-6px_oklch(0_0_0/36%))]"
       >
         <div
           data-testid="bot-command-hints"
@@ -638,7 +640,7 @@ export function StudioSessionView({
               type="button"
               disabled={readOnly}
               onClick={() => setDraft(hint.template)}
-              className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-[11px] text-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))] transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
             >
               {hint.label}
             </button>
@@ -656,11 +658,11 @@ export function StudioSessionView({
               ? "읽기 전용 세션에서는 메시지를 보낼 수 없습니다."
               : "대본 수정, 컷 검수, 카드뉴스 시안 요청 또는 /bot 명령을 입력하세요..."
           }
-          className="w-full resize-none rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus-visible:border-ring disabled:cursor-not-allowed disabled:opacity-60"
+          className="w-full resize-none rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,transparent)] px-3 py-2 text-sm outline-none focus-visible:border-ring disabled:cursor-not-allowed disabled:opacity-60"
         />
 
         {attachmentError && (
-          <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+          <p role="alert" className="text-xs text-status-failed">
             {attachmentError}
           </p>
         )}

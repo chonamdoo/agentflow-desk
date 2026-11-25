@@ -38,10 +38,10 @@ export function SettingsSection({
   children: ReactNode;
 }) {
   return (
-    <section className="mb-10">
-      <h2 className="text-[15px] font-semibold tracking-tight">{title}</h2>
+    <section className="mb-7">
+      <h2 className="text-[15.5px] font-semibold tracking-[-0.012em]">{title}</h2>
       {description && <p className="mt-1 text-[13px] text-muted-foreground">{description}</p>}
-      <div className="mt-4 divide-y divide-border rounded-xl border border-border bg-card">
+      <div className="mt-3.5 divide-y divide-border rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
         {children}
       </div>
     </section>
@@ -90,7 +90,7 @@ export function Segmented<T extends string>({
   onChange: (v: T) => void;
 }) {
   return (
-    <div className="inline-flex h-8 items-center rounded-lg border border-border bg-background/50 p-0.5">
+    <div className="inline-flex h-8 items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[3px] shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
       {options.map((o) => (
         <button
           key={o.value}
@@ -100,8 +100,9 @@ export function Segmented<T extends string>({
           title={o.title}
           onClick={() => onChange(o.value)}
           className={cn(
-            "h-full rounded-md px-2.5 text-xs text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-muted-foreground",
-            value === o.value && "bg-accent text-foreground shadow-xs",
+            "h-full rounded-full px-3 text-xs text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-muted-foreground",
+            value === o.value &&
+              "bg-[var(--s2,var(--card))] font-medium text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]",
           )}
         >
           {o.label}

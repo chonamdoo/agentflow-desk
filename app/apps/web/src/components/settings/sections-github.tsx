@@ -33,8 +33,10 @@ export function GithubSettings() {
         <div className="flex items-center gap-2" data-testid="github-connection">
           <span
             className={cn(
-              "inline-flex items-center gap-1 text-xs",
-              connected ? "text-status-done" : "text-status-waiting",
+              "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-2xs font-medium",
+              connected
+                ? "bg-status-done/12 text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]"
+                : "bg-status-waiting/12 text-status-waiting shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-waiting)_28%,transparent)]",
             )}
           >
             {connected ? (

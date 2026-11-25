@@ -33,7 +33,7 @@ export function NotificationsRow() {
     }
   };
   return (
-    <div className="flex items-center gap-3 px-4 py-3.5" data-testid="setup-notifications">
+    <div className="flex items-center gap-3.5 px-5 py-3.5" data-testid="setup-notifications">
       <BellRing className="size-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1">
         <div className="text-[13.5px] font-medium">Browser notifications</div>
@@ -46,11 +46,13 @@ export function NotificationsRow() {
         </div>
       </div>
       {permission === "granted" ? (
-        <span className="flex items-center gap-1 text-2xs text-status-done">
+        <span className="inline-flex items-center gap-1 rounded-full bg-status-done/12 px-2.5 py-0.5 text-2xs font-medium text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]">
           <Check className="size-3" /> Allowed
         </span>
       ) : unavailable ? (
-        <span className="text-2xs text-muted-foreground">Unavailable</span>
+        <span className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 text-2xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+          Unavailable
+        </span>
       ) : permission === "denied" ? (
         <Button size="sm" variant="outline" onClick={checkAgain}>
           <RotateCw /> Check again

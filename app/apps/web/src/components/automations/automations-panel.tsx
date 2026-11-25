@@ -38,27 +38,27 @@ export function AutomationSwitches({ projectId }: { projectId: string }) {
     },
   });
   return (
-    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
-      <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-[var(--r-lg,12px)] border border-border bg-card px-4 py-2.5 text-2xs shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+      <div className="flex items-center gap-2.5">
         <Switch
           checked={globalOn}
           onCheckedChange={(v) => setGlobal.mutate(v)}
           aria-label="Automations on globally"
         />
-        <span>All projects</span>
+        <span className="font-medium text-foreground/85">All projects</span>
       </div>
-      <div className={cn("flex items-center gap-2", !globalOn && "opacity-60")}>
+      <div className={cn("flex items-center gap-2.5", !globalOn && "opacity-55")}>
         <Switch
           checked={settings.data?.enabled ?? true}
           onCheckedChange={(v) => setProject.mutate(v)}
           aria-label="Automations on for this project"
         />
-        <span>This project</span>
+        <span className="font-medium text-foreground/85">This project</span>
       </div>
       <Button
-        size="xs"
-        variant="ghost"
-        className="ml-auto text-muted-foreground"
+        size="sm"
+        variant="outline"
+        className="ml-auto h-7 text-2xs"
         onClick={() => reload.mutate()}
         disabled={reload.isPending}
       >
@@ -100,12 +100,12 @@ export function AutomationsPanel({
       {data?.errors.map((e) => (
         <div
           key={e.path}
-          className="flex items-start gap-2 rounded-lg border border-status-failed/30 bg-status-failed/5 px-3 py-2 text-2xs"
+          className="flex items-start gap-2.5 rounded-[var(--r-xl,16px)] border border-status-failed/30 bg-card px-4 py-3 text-2xs shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
         >
-          <AlertTriangle className="mt-px size-3.5 shrink-0 text-status-failed" />
+          <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-failed" />
           <span className="min-w-0">
-            <code className="font-mono">{e.path}</code>
-            <span className="block text-muted-foreground">{e.message}</span>
+            <code className="font-mono font-semibold text-status-failed">{e.path}</code>
+            <span className="mt-1 block text-muted-foreground">{e.message}</span>
           </span>
         </div>
       ))}
@@ -117,10 +117,11 @@ export function AutomationsPanel({
         />
       )}
       {!isLoading && items.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-border">
+        <div className="rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
           <EmptyState
             icon={<Workflow />}
             title="No automations yet"
+            className="py-14"
             action={
               <div className="flex flex-wrap justify-center gap-2">
                 <Button size="sm" asChild>
@@ -153,7 +154,7 @@ export function AutomationsPanel({
         </div>
       ) : (
         <div
-          className="overflow-hidden rounded-xl border border-border bg-card"
+          className="overflow-hidden rounded-[var(--r-lg,12px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
           data-testid="automations-list"
         >
           {sorted.map((item) => (

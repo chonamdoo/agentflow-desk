@@ -24,10 +24,10 @@ const STEPS = ["Check your tools", "Voice & notifications", "First project"];
 function Extras() {
   const { settings, update } = useSettings();
   const readAloudId = useId();
-  const row = "flex items-center gap-3 px-4 py-3.5";
+  const row = "flex items-center gap-3.5 px-5 py-3.5";
   const browserStt = stt.supported;
   return (
-    <div className="divide-y divide-border rounded-xl border border-border bg-card">
+    <div className="divide-y divide-border rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
       <div className={row}>
         <Mic className="size-4 text-muted-foreground" />
         <div className="flex-1">
@@ -38,7 +38,14 @@ function Extras() {
               : "This browser has no speech recognition. Use local Whisper below, or a cloud engine in Settings."}
           </div>
         </div>
-        <span className={cn("text-2xs", browserStt ? "text-status-done" : "text-muted-foreground")}>
+        <span
+          className={cn(
+            "rounded-full px-2.5 py-0.5 text-2xs font-medium",
+            browserStt
+              ? "bg-status-done/12 text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]"
+              : "bg-[var(--s2,var(--muted))] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]",
+          )}
+        >
           {browserStt ? "Available" : "Unavailable"}
         </span>
       </div>
@@ -133,17 +140,21 @@ export function SetupPage() {
         aria-hidden
         className="pointer-events-none absolute inset-x-0 top-0 h-96 bg-[radial-gradient(50%_100%_at_50%_0%,var(--glow),transparent)]"
       />
-      <div className="relative w-full max-w-2xl">
+      <div className="relative w-full max-w-[740px]">
         <div className="mb-8 flex flex-col items-center text-center">
-          <Logo className="mb-4 size-12" />
-          <h1 className="text-2xl font-semibold tracking-tight">Welcome to AgentFlow</h1>
-          <p className="mt-1.5 max-w-md text-sm text-muted-foreground">
+          <div className="mb-4 flex size-16 items-center justify-center rounded-[16px] border border-border bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_6px_18px_-6px_oklch(0_0_0/36%))]">
+            <Logo className="size-10" />
+          </div>
+          <h1 className="text-[28px] leading-[1.15] font-[680] tracking-[-0.024em]">
+            Welcome to AgentFlow
+          </h1>
+          <p className="mt-2 max-w-md text-sm text-muted-foreground">
             We'll reuse what's already set up on this machine. Nothing to type if you're already
             signed in.
           </p>
         </div>
 
-        <ol className="mb-6 flex items-center justify-center gap-2">
+        <ol className="mb-7 flex items-center justify-center gap-2">
           {STEPS.map((label, i) => (
             <li key={label} className="flex items-center gap-2">
               <button
@@ -151,7 +162,9 @@ export function SetupPage() {
                 onClick={() => i <= step && setStep(i)}
                 className={cn(
                   "flex items-center gap-2 rounded-full py-1 pr-3 pl-1 text-xs transition-colors",
-                  i === step ? "bg-accent text-foreground" : "text-muted-foreground",
+                  i === step
+                    ? "bg-[var(--s2,var(--accent))] font-medium text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/18%)]"
+                    : "text-muted-foreground",
                 )}
               >
                 <span
@@ -160,7 +173,7 @@ export function SetupPage() {
                     i < step
                       ? "bg-status-done/15 text-status-done"
                       : i === step
-                        ? "bg-primary text-primary-foreground"
+                        ? "bg-[var(--ember,var(--primary))] text-[var(--ember-ink,var(--primary-foreground))]"
                         : "border border-border",
                   )}
                 >

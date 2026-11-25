@@ -33,56 +33,75 @@ export function AutomationRow({
   const blocked = on && state && !state.enabled;
   return (
     <div
-      className="group flex items-center gap-3 border-b border-border px-3.5 py-2.5 last:border-0 hover:bg-accent/30"
+      className="group flex items-center gap-3 border-b border-border px-4 py-3.5 transition-colors last:border-0 hover:bg-[var(--s2,var(--accent))]/50"
       data-testid="automation-row"
       data-automation={a.id}
     >
       <span
         className={cn(
-          "flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-muted-foreground",
-          state?.enabled && "border-primary/25 bg-primary/8 text-primary",
+          "flex size-7 shrink-0 items-center justify-center rounded-[var(--r-md,9px)] border border-border bg-[var(--s2,var(--surface))] text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]",
+          state?.enabled &&
+            "border-[color-mix(in_oklch,var(--ember,var(--primary))_35%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_10%,transparent)] text-[var(--ember,var(--primary))]",
         )}
       >
         <Icon className="size-3.5" />
       </span>
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Link
             to="/projects/$projectId/automations/$automationId"
             params={{ projectId, automationId: a.id }}
-            className="truncate text-[13px] font-medium hover:underline"
+            className="truncate text-[12.5px] font-semibold tracking-[-0.005em] hover:underline"
           >
             {a.name}
           </Link>
           <OriginBadges item={item} />
           {state?.paused && (
-            <span className="rounded bg-status-waiting/12 px-1.5 py-px text-3xs text-status-waiting">
+            <span className="rounded-full bg-status-idle/15 px-2 py-0.5 text-3xs font-semibold text-status-idle shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-idle)_30%,transparent)]">
               Paused
             </span>
           )}
           {state?.enabledOverride != null && (
-            <span className="rounded bg-muted px-1.5 py-px text-3xs text-muted-foreground">
+            <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-semibold text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
               Project override
             </span>
           )}
         </div>
         {!compact && a.description && (
-          <p className="truncate text-2xs text-muted-foreground">{a.description}</p>
+          <p className="mt-0.5 truncate text-2xs text-muted-foreground">{a.description}</p>
         )}
-        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-3xs text-muted-foreground/90">
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted-foreground">
           <span>{describeTrigger(a.trigger)}</span>
           {state?.nextRunAt && (
-            <span className="text-foreground/70">
+            <span className="text-foreground/75">
               · next {until(state.nextRunAt)}
               {state.skipNextAt === state.nextRunAt && " (skipped)"}
             </span>
           )}
           {blocked && <span className="text-status-waiting">· off for this project</span>}
           {last && (
-            <span className="flex items-center gap-1" title={last.purpose}>
-              · <StatusDot tone={RUN_STATUS[last.status].tone} className="size-1.5" />
-              {RUN_STATUS[last.status].label}
-              {last.skipReason && ` (${SKIP_REASON[last.skipReason].toLowerCase()})`}{" "}
+            <span
+              className="flex items-center gap-1.5 text-3xs text-muted-foreground/85"
+              title={last.purpose}
+            >
+              ·{" "}
+              {last.status === "skipped" ? (
+                <span
+                  aria-hidden="true"
+                  className="inline-block size-1.5 shrink-0 rounded-full bg-[var(--refusal,oklch(0.50_0.05_250))] dark:bg-[var(--refusal,oklch(0.705_0.05_250))]"
+                />
+              ) : (
+                <StatusDot tone={RUN_STATUS[last.status].tone} className="size-1.5" />
+              )}
+              <span
+                className={cn(
+                  last.status === "skipped" &&
+                    "text-[var(--refusal,oklch(0.50_0.05_250))] dark:text-[var(--refusal,oklch(0.705_0.05_250))]",
+                )}
+              >
+                {RUN_STATUS[last.status].label}
+                {last.skipReason && ` (${SKIP_REASON[last.skipReason].toLowerCase()})`}
+              </span>{" "}
               {ago(last.startedAt)}
             </span>
           )}
@@ -100,9 +119,9 @@ export function AutomationRow({
         </Button>
       )}
       <Button
-        size="xs"
-        variant="ghost"
-        className="text-muted-foreground"
+        size="sm"
+        variant="outline"
+        className="h-7 text-2xs"
         disabled={actions.run.isPending || a.action.type === "triage"}
         title={a.action.type === "triage" ? "Triage runs when an issue opens" : "Run now"}
         onClick={() => actions.run.mutate({ id: a.id, name: a.name })}

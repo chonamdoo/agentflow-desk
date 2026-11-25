@@ -45,7 +45,7 @@ function toQuery(range: UsageRange, filters: Filter[]): UsageQuery {
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="space-y-3">
-      <h2 className="text-sm font-medium">{title}</h2>
+      <h2 className="text-[15.5px] font-semibold tracking-[-0.012em]">{title}</h2>
       {children}
     </section>
   );
@@ -109,7 +109,10 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
         }
       />
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-        <div className="mx-auto w-full max-w-6xl space-y-6 px-6 py-6" data-testid="reports-page">
+        <div
+          className="mx-auto w-full max-w-[1120px] space-y-6 px-6 py-6"
+          data-testid="reports-page"
+        >
           <div className="flex flex-wrap items-center gap-2">
             <RangePicker
               value={range}
@@ -124,7 +127,7 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
                 type="button"
                 onClick={() => setFilters((fs) => fs.filter((x) => x.field !== f.field))}
                 aria-label={`Remove filter ${FIELD_NAMES[f.field]}: ${f.label}`}
-                className="inline-flex h-7 items-center gap-1.5 rounded-full border border-primary/40 bg-primary/10 pr-2 pl-3 text-xs hover:bg-primary/20"
+                className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,var(--s2,var(--card)))] pr-2 pl-3 text-xs shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_35%,transparent)] transition-colors hover:bg-[color-mix(in_oklch,var(--ember,var(--primary))_18%,var(--s2,var(--card)))]"
               >
                 <span className="text-muted-foreground">{FIELD_NAMES[f.field]}</span>
                 <span className="font-medium">{f.label}</span>
@@ -134,8 +137,8 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
           </div>
 
           {data && isApiEquivalent(data.billing) && (
-            <div className="flex items-start gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-              <Info className="mt-0.5 size-3.5 shrink-0" />
+            <div className="flex items-start gap-2.5 rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--status-running)_28%,var(--border))] bg-[color-mix(in_oklch,var(--status-running)_5%,var(--s1,var(--card)))] px-3.5 py-2.5 text-xs text-muted-foreground shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+              <Info className="mt-0.5 size-3.5 shrink-0 text-status-running" />
               <p>
                 Costs are <span className="font-medium text-foreground">API-equivalent</span>: you
                 use a subscription login, so this is what the same work would cost on API credits,
@@ -173,9 +176,9 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
                 onPick={pick}
               />
               {drill && (
-                <section className="rounded-xl border border-primary/40 bg-card">
-                  <div className="flex items-center gap-2 border-b border-border px-4 py-2.5">
-                    <h2 className="text-sm font-medium">
+                <section className="rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_45%,var(--border))] bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+                  <div className="flex items-center gap-2 border-b border-border px-4 py-3">
+                    <h2 className="text-[14px] font-semibold tracking-[-0.01em]">
                       Sessions behind {longDay(drill.day)} · {drill.label}
                     </h2>
                     <Button
@@ -198,7 +201,7 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
               </Section>
               <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
                 <Section title="Top sessions by cost">
-                  <div className="rounded-xl border border-border bg-card px-2">
+                  <div className="rounded-[var(--r-xl,16px)] border border-border bg-card px-2 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
                     <TopSessionsTable sessions={data.topSessions} />
                   </div>
                 </Section>

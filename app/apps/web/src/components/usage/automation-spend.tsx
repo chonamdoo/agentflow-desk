@@ -15,12 +15,14 @@ export function AutomationSpend({ report }: { report: UsageReport }) {
     { label: "Factory", value: factoryCostUsd, color: SERIES_COLORS[6]?.[theme] },
   ];
   return (
-    <div className="rounded-xl border border-border bg-card px-4 py-3">
+    <div className="rounded-[var(--r-xl,16px)] border border-border bg-card px-4 py-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
       <div className="flex items-center gap-2">
         <Workflow className="size-4 text-muted-foreground" />
-        <h3 className="text-sm font-medium">Automation and factory spend</h3>
+        <h3 className="text-[14px] font-semibold tracking-[-0.01em]">
+          Automation and factory spend
+        </h3>
       </div>
-      <div className="mt-3 flex h-2.5 gap-0.5 overflow-hidden rounded-full bg-muted">
+      <div className="mt-3 flex h-2.5 gap-0.5 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))] shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
         {total > 0 &&
           parts.map((p) =>
             p.value > 0 ? (

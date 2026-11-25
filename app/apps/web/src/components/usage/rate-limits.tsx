@@ -15,7 +15,7 @@ function toneOf(w: RateLimitWindow, warnPercent: number): Tone {
 }
 
 const BAR: Record<Tone, string> = {
-  ok: "bg-status-running",
+  ok: "bg-status-done",
   warning: "bg-status-waiting",
   limited: "bg-status-failed",
   stale: "bg-muted-foreground/40",
@@ -52,8 +52,14 @@ function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: numb
         <span className="font-medium">{w.label}</span>
         <span
           className={cn(
-            "inline-flex items-center gap-1 tabular-nums",
-            tone === "stale" ? "text-muted-foreground" : "text-foreground",
+            "inline-flex items-center gap-1 font-mono tabular-nums",
+            tone === "limited"
+              ? "font-semibold text-status-failed"
+              : tone === "warning"
+                ? "font-semibold text-status-waiting"
+                : tone === "stale"
+                  ? "text-muted-foreground"
+                  : "text-foreground",
           )}
         >
           {tone === "warning" && <AlertTriangle className="size-3 text-status-waiting" />}
@@ -70,7 +76,7 @@ function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: numb
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={Math.round(used)}
-          className="h-2 overflow-hidden rounded-full bg-muted"
+          className="h-2 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))] shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
         >
           <div
             className={cn("h-full rounded-full transition-[width]", BAR[tone])}
@@ -98,7 +104,7 @@ export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined
   const providers = [...new Set(windows.map((w) => w.provider))];
   if (!data || providers.length === 0) {
     return (
-      <div className="flex items-start gap-3 rounded-xl border border-dashed border-border p-4 text-xs text-muted-foreground">
+      <div className="flex items-start gap-3 rounded-[var(--r-xl,16px)] border border-dashed border-border bg-card/50 p-4 text-xs text-muted-foreground">
         <Gauge className="mt-0.5 size-4 shrink-0" />
         <p>
           No limit readings yet. Claude reports its 5-hour and weekly windows while it runs, and
@@ -113,11 +119,16 @@ export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined
       {providers.map((provider) => {
         const billing = data.billing[provider];
         return (
-          <div key={provider} className="space-y-4 rounded-xl border border-border bg-card p-4">
+          <div
+            key={provider}
+            className="space-y-4 rounded-[var(--r-xl,16px)] border border-border bg-card p-5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
+          >
             <div className="flex items-center gap-2">
               <ProviderMark provider={provider} className="size-5 text-[10px]" />
-              <span className="text-sm font-medium">{PROVIDER_NAMES[provider] ?? provider}</span>
-              <span className="ml-auto text-2xs text-muted-foreground">
+              <span className="text-[14px] font-semibold">
+                {PROVIDER_NAMES[provider] ?? provider}
+              </span>
+              <span className="ml-auto rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
                 {billing === "subscription"
                   ? "Subscription login"
                   : billing === "api"
