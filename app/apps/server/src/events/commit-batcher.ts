@@ -84,7 +84,9 @@ export class RunnerCommitBatcher {
 
   attachBarrier(): void {
     if (this.unregisterBarrier) return;
-    this.unregisterBarrier = this.opts.store.registerFlushBarrier(() => this.flush());
+    this.unregisterBarrier = this.opts.store.registerFlushBarrier(() =>
+      this.flush({ skipScheduledRetries: true }),
+    );
   }
 
   enqueue(runnerId: string, msg: RunnerEventMessage, source: RunnerEventSource = {}): void {
@@ -112,39 +114,49 @@ export class RunnerCommitBatcher {
 
     queue.messages.push(msg);
 
+    if (queue.failedPrefix && queue.retryTimer !== undefined) {
+      if (queue.messages.length >= this.maxPendingPerRunner) {
+        this.flushRunner(runnerId);
+      }
+      return;
+    }
+
     if (
       this.windowMs <= 0 ||
       isCommitBarrier(msg.event) ||
       queue.messages.length >= this.maxBatchSize
     ) {
-      this.flushRunner(runnerId);
+      this.flushRunner(runnerId, { skipScheduledRetries: true });
       return;
     }
 
     if (this.timer === undefined) {
       this.timer = setTimeout(() => {
         this.timer = undefined;
-        this.flush();
+        this.flush({ skipScheduledRetries: true });
       }, this.windowMs);
       this.timer.unref?.();
     }
   }
 
-  flush(): void {
+  flush(opts?: { skipScheduledRetries?: boolean }): void {
     if (this.timer !== undefined) {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
     if (this.flushing || this.queues.size === 0) return;
     for (const runnerId of [...this.queues.keys()]) {
-      this.flushRunner(runnerId);
+      this.flushRunner(runnerId, opts);
     }
   }
 
-  flushRunner(runnerId: string): boolean {
+  flushRunner(runnerId: string, opts?: { skipScheduledRetries?: boolean }): boolean {
     if (this.flushing) return false;
     const queue = this.queues.get(runnerId);
     if (!queue || queue.halted || queue.messages.length === 0) return false;
+    if (opts?.skipScheduledRetries && queue.failedPrefix && queue.retryTimer !== undefined) {
+      return false;
+    }
 
     if (this.timer !== undefined && this.queues.size <= 1) {
       clearTimeout(this.timer);

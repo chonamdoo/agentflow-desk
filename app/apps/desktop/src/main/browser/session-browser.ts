@@ -13,8 +13,9 @@ import {
 import { sameRect, type ViewRect } from "./bounds";
 import { contextMenuTemplate } from "./context-menu";
 import { type BrowserKeyAction, routeKey } from "./keys";
+import { isAllowedBrowserEgressUrl } from "./policy";
 import { CdpRelay, type RelayHost, type RelayTarget } from "./relay";
-import { isAllowedBrowserUrl, isExternalOnlyUrl } from "./urls";
+import { isExternalOnlyUrl } from "./urls";
 import { ViewTarget } from "./view-target";
 
 /** What a session's browser needs from the app. */
@@ -28,6 +29,7 @@ export interface SessionBrowserHost {
   onShortcut(shortcut: NativeBrowserShortcut): void;
   product: string;
   userAgent: string;
+  reservedPorts?: () => readonly number[];
   log(message: string): void;
 }
 
@@ -53,6 +55,25 @@ export interface NativeTab {
   visible: boolean;
 }
 
+const guardedPartitions = new WeakSet<Session>();
+
+function redactUrlForLog(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.protocol === "http:" ||
+      parsed.protocol === "https:" ||
+      parsed.protocol === "ws:" ||
+      parsed.protocol === "wss:"
+    ) {
+      return `${parsed.origin}${parsed.pathname}`.slice(0, 200);
+    }
+    return `${parsed.protocol}//<redacted>`;
+  } catch {
+    return rawUrl.split(/[?#]/)[0]?.slice(0, 200) ?? "<invalid-url>";
+  }
+}
+
 /**
  * One CodeDen session's native browser (§17 Phase 2): its tabs as `WebContentsView`s in the
  * session's own partition, laid over the CodeDen window, and the CDP relay the runner drives
@@ -71,6 +92,17 @@ export class SessionBrowser implements RelayHost {
     readonly sessionId: string,
     private readonly host: SessionBrowserHost,
   ) {
+    if (!guardedPartitions.has(host.partition) && host.partition.webRequest) {
+      guardedPartitions.add(host.partition);
+      host.partition.webRequest.onBeforeRequest((details, callback) => {
+        if (isAllowedBrowserEgressUrl(details.url, host.reservedPorts?.())) {
+          callback({});
+          return;
+        }
+        host.log(`browser: blocked subresource egress to ${redactUrlForLog(details.url)}`);
+        callback({ cancel: true });
+      });
+    }
     this.relay = new CdpRelay(this, {
       product: host.product,
       userAgent: host.userAgent,
@@ -164,7 +196,11 @@ export class SessionBrowser implements RelayHost {
     for (const listener of this.added) listener(target);
     this.host.changed();
     if (!opts.popup && opts.url && opts.url !== "about:blank") {
-      contents.loadURL(opts.url).catch((e: unknown) => this.host.log(`browser: ${String(e)}`));
+      if (isAllowedBrowserEgressUrl(opts.url, this.host.reservedPorts?.())) {
+        contents.loadURL(opts.url).catch((e: unknown) => this.host.log(`browser: ${String(e)}`));
+      } else {
+        this.host.log(`browser: blocked initial navigation to ${redactUrlForLog(opts.url)}`);
+      }
     }
     return tab;
   }
@@ -196,10 +232,10 @@ export class SessionBrowser implements RelayHost {
   private guard(tab: NativeTab): void {
     const contents = tab.view.webContents;
     const refuse = (event: { preventDefault(): void }, url: string) => {
-      if (isAllowedBrowserUrl(url)) return;
+      if (isAllowedBrowserEgressUrl(url, this.host.reservedPorts?.())) return;
       event.preventDefault();
       if (isExternalOnlyUrl(url)) void shell.openExternal(url);
-      else this.host.log(`browser: blocked navigation to ${url.slice(0, 200)}`);
+      else this.host.log(`browser: blocked navigation to ${redactUrlForLog(url)}`);
     };
     contents.on("will-navigate", (event, url) => refuse(event, url));
     contents.on("will-frame-navigate", (event) => refuse(event, event.url));
@@ -210,7 +246,7 @@ export class SessionBrowser implements RelayHost {
         void shell.openExternal(url);
         return { action: "deny" };
       }
-      if (!isAllowedBrowserUrl(url)) return { action: "deny" };
+      if (!isAllowedBrowserEgressUrl(url, this.host.reservedPorts?.())) return { action: "deny" };
       // Popups become tabs of the same session, keeping `window.opener`.
       return {
         action: "allow",

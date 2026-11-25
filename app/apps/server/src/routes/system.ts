@@ -17,6 +17,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import type { AppServices } from "../services/container";
 import { badRequest } from "../services/errors";
+import { buildDiffWalkthrough } from "../services/file-review/diff-walkthrough";
 import { listDirectories } from "../services/files/fs-browser";
 import { refreshProviderModels } from "../services/runner-port";
 import { contentDisposition } from "./content-disposition";
@@ -84,6 +85,16 @@ export function providerRoutes(s: AppServices) {
     });
 }
 
+const DiffWalkthroughRequest = z
+  .object({
+    numstat: z.string().min(1),
+    fileContents: z.record(z.string(), z.string()).optional(),
+    knownRepoFiles: z.array(z.string()).max(20_000).optional(),
+    maxLocThreshold: z.number().int().min(1).max(1_000_000).optional(),
+    maxFilesThreshold: z.number().int().min(1).max(10_000).optional(),
+  })
+  .strict();
+
 /** `/api/fs` (folder picker) and `/api/files` (config editors). */
 export function fileRoutes(s: AppServices) {
   return new Hono()
@@ -102,6 +113,9 @@ export function fileRoutes(s: AppServices) {
     .get("/files", queryOf(FileReadQuery), (c) => c.json(s.configFiles.read(c.req.valid("query"))))
     .put("/files", jsonBody(FileWriteRequest), (c) =>
       c.json(s.configFiles.write(c.req.valid("json"))),
+    )
+    .post("/files/walkthrough", jsonBody(DiffWalkthroughRequest), (c) =>
+      c.json(buildDiffWalkthrough(c.req.valid("json"))),
     );
 }
 

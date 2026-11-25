@@ -1,5 +1,5 @@
 import { ChevronRight, CircleX, FileDiff, Loader2 } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { duration } from "@/lib/format";
 import type { WorkEntry } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
@@ -8,9 +8,34 @@ import { CommandOutput } from "./command-output";
 import { useShownOutput } from "./cut-output";
 import { entryIcon, entryLabel } from "./tool-meta";
 
+export const MAX_TOOL_INPUT_PREVIEW_CHARS = 32_768;
+
+export function formatToolInput(value: unknown): string | null {
+  if (value === undefined) return null;
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(value, null, 2);
+  } catch {
+    text = String(value);
+  }
+  if (text === undefined) return null;
+  if (text.length <= MAX_TOOL_INPUT_PREVIEW_CHARS) return text;
+  let cut = MAX_TOOL_INPUT_PREVIEW_CHARS;
+  const lastCode = text.charCodeAt(cut - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    cut -= 1;
+  }
+  return `${text.slice(0, cut)}\n…`;
+}
+
 function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) {
   const openTab = useLayoutStore((s) => s.openRightTab);
   const shown = useShownOutput(sessionId, entry);
+  const rawInput =
+    entry.kind === "tool_call" && entry.toolKind !== "command" && entry.toolKind !== "file_edit"
+      ? entry.input
+      : undefined;
+  const formattedInput = useMemo(() => formatToolInput(rawInput), [rawInput]);
   if (entry.kind === "reasoning") {
     return (
       <p className="text-[13px] leading-relaxed whitespace-pre-wrap wrap-break-word text-muted-foreground italic">
@@ -65,7 +90,7 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
         </div>
       );
     default: {
-      const input = entry.input !== undefined ? JSON.stringify(entry.input, null, 2) : null;
+      const input = formattedInput;
       const output = shown.text;
       if (!input && !output && !shown.notice && !entry.error) return null;
       return (

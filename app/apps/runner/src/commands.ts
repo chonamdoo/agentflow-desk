@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import type {
   McpLinkResponse,
   RunnerBackendId,
@@ -27,6 +29,7 @@ import { listPorts } from "./ports";
 import type { ProcessSupervisor } from "./process/supervisor";
 import type { TerminalHost } from "./pty/terminal-host";
 import type { SessionHost } from "./session-host";
+import { scanNestedProtectedRepos } from "./workspace/bot-worktrees/nested-repo-guard";
 import type { CheckRunner } from "./workspace/checks";
 import type { WorkspaceFsHost } from "./workspace/fs";
 import { removeWithLeftovers, stopWithLeftovers } from "./workspace/leftover-processes";
@@ -300,6 +303,39 @@ async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Pr
     case "transfer.write":
     case "transfer.close":
       return core.files.execute(command);
+
+    case "botWorkspace.scanNestedRepos": {
+      const resolveRealOrNormalized = (rawPath: string): string => {
+        const abs = resolve(rawPath);
+        try {
+          return realpathSync(abs);
+        } catch {
+          return abs;
+        }
+      };
+      const isSameOrInside = (parentPath: string, childPath: string): boolean => {
+        const rel = relative(parentPath, childPath);
+        return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+      };
+      const normalizedTarget = resolveRealOrNormalized(command.workspaceRoot);
+      const blocked = command.forbiddenCodingRoots ?? [];
+      for (const root of blocked) {
+        const normalizedBlocked = resolveRealOrNormalized(root);
+        if (isSameOrInside(normalizedBlocked, normalizedTarget)) {
+          throw new CommandError(
+            "invalid",
+            "botWorkspace command refused: target overlaps forbidden coding common root",
+          );
+        }
+      }
+      if (host.isAfWorktree(normalizedTarget)) {
+        throw new CommandError(
+          "invalid",
+          "botWorkspace command refused: target is inside an af coding worktree",
+        );
+      }
+      return scanNestedProtectedRepos(normalizedTarget, { maxDepth: command.maxDepth });
+    }
 
     default: {
       // Only `browser.*` commands reach here (checked by the type below).

@@ -34,6 +34,7 @@ import {
 import type { ProjectionProjectRecord } from "../af/projection-db";
 import { type AfInvokeFn, toAfInvokeFn } from "../af/routes-table";
 import { isTailscaleIngress } from "../security";
+import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import type { AppServices } from "../services/container";
 import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
 import {
@@ -73,6 +74,9 @@ export function sessionRoutes(
       })
       .post("/", jsonBody(StartSessionRequest), async (c) => {
         const req = c.req.valid("json");
+        if (req.input?.text) {
+          assertNoPlaintextSecrets({ text: req.input.text });
+        }
         let projectPath: string | null = null;
         let projectToMaterialize: ProjectionProjectRecord | undefined;
         if (req.projectId) {
@@ -137,6 +141,7 @@ export function sessionRoutes(
         }
         afGuard.assertAfSessionLive(session, "messages");
         const req = c.req.valid("json");
+        assertNoPlaintextSecrets({ text: req.input.text });
         if (session.role === "pm" || session.role === "orchestrator") {
           const woke = await s.orchestration.wakeRole(session.role, session.projectId, {
             kind: "user_message",
@@ -164,6 +169,7 @@ export function sessionRoutes(
         if (session.archivedAt) throw conflict("Session is archived", "archived_session");
         afGuard.assertAfSessionLive(session, "steer");
         const { input } = c.req.valid("json");
+        assertNoPlaintextSecrets({ text: input.text });
         if (session.role === "pm" || session.role === "orchestrator") {
           await s.orchestration.wakeRole(session.role, session.projectId, {
             kind: "user_message",

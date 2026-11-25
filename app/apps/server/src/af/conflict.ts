@@ -14,10 +14,17 @@ export interface AfWorktreeOverlap {
   readonly files: readonly string[];
 }
 
+export const DEFAULT_MAX_CONFLICT_RUNS_PER_PROJECT = 25;
+export const DEFAULT_MAX_CONFLICT_PAIRS_PER_PROJECT = 300;
+export const DEFAULT_MAX_CONFLICT_TOTAL_RUNS = 100;
+
 export interface AfConflictTrackerDeps {
   readonly db: ProjectionDb;
   readonly exec: Exec;
   readonly intervalMs?: number;
+  readonly maxRunsPerProject?: number;
+  readonly maxPairsPerProject?: number;
+  readonly maxTotalRuns?: number;
   readonly onUpdated?: () => void;
   readonly log?: (message: string) => void;
 }
@@ -63,12 +70,55 @@ function intersectFiles(a: readonly string[], b: readonly string[]): string[] {
   return a.filter((path) => bSet.has(path));
 }
 
+function selectRunsForStep<T>(
+  allSortedRuns: readonly T[],
+  projectBudget: number,
+  step: number,
+): T[] {
+  if (allSortedRuns.length <= projectBudget) {
+    return [...allSortedRuns];
+  }
+  const halfBudget = Math.max(1, Math.floor(projectBudget / 2));
+  const blocks: Array<readonly T[]> = [];
+  for (let i = 0; i < allSortedRuns.length; i += halfBudget) {
+    blocks.push(allSortedRuns.slice(i, i + halfBudget));
+  }
+  const blockPairs: Array<readonly [number, number]> = [];
+  for (let a = 0; a < blocks.length; a += 1) {
+    for (let b = a + 1; b < blocks.length; b += 1) {
+      blockPairs.push([a, b]);
+    }
+  }
+  const pair = blockPairs[step % blockPairs.length];
+  if (!pair) {
+    return allSortedRuns.slice(0, projectBudget);
+  }
+  const [blockAIdx, blockBIdx] = pair;
+  const blockA = blocks[blockAIdx] ?? [];
+  const blockB = blocks[blockBIdx] ?? [];
+  const selected: T[] = [...blockA, ...blockB];
+  if (selected.length < projectBudget) {
+    const selectedSet = new Set<T>(selected);
+    const fillStart = (step * 7) % allSortedRuns.length;
+    for (let i = 0; i < allSortedRuns.length && selected.length < projectBudget; i += 1) {
+      const candidate = allSortedRuns[(fillStart + i) % allSortedRuns.length];
+      if (candidate !== undefined && !selectedSet.has(candidate)) {
+        selectedSet.add(candidate);
+        selected.push(candidate);
+      }
+    }
+  }
+  return selected.slice(0, projectBudget);
+}
+
 export class AfConflictTracker {
   private readonly shutdown = new AbortController();
   private overlaps: AfWorktreeOverlap[] = [];
   private inFlight: Promise<AfWorktreeOverlap[]> | undefined;
   private rerunPending = false;
   private timer: ReturnType<typeof setInterval> | undefined;
+  private readonly loggedCapState = new Map<string, string>();
+  private rotationStep = 0;
 
   constructor(private readonly deps: AfConflictTrackerDeps) {}
 
@@ -151,12 +201,57 @@ export class AfConflictTracker {
       liveByProject.set(run.project, list);
     }
 
+    const maxRunsPerProject =
+      typeof this.deps.maxRunsPerProject === "number" &&
+      Number.isFinite(this.deps.maxRunsPerProject) &&
+      this.deps.maxRunsPerProject >= 2
+        ? Math.floor(this.deps.maxRunsPerProject)
+        : DEFAULT_MAX_CONFLICT_RUNS_PER_PROJECT;
+    const maxPairsPerProject =
+      typeof this.deps.maxPairsPerProject === "number" &&
+      Number.isFinite(this.deps.maxPairsPerProject) &&
+      this.deps.maxPairsPerProject >= 1
+        ? Math.floor(this.deps.maxPairsPerProject)
+        : DEFAULT_MAX_CONFLICT_PAIRS_PER_PROJECT;
+    const maxTotalRuns =
+      typeof this.deps.maxTotalRuns === "number" &&
+      Number.isFinite(this.deps.maxTotalRuns) &&
+      this.deps.maxTotalRuns >= 2
+        ? Math.floor(this.deps.maxTotalRuns)
+        : DEFAULT_MAX_CONFLICT_TOTAL_RUNS;
+    let remainingTotalRuns = maxTotalRuns;
+    const step = this.rotationStep;
+    this.rotationStep += 1;
+
     const result: AfWorktreeOverlap[] = [];
-    for (const [projectId, projectRuns] of liveByProject) {
-      if (projectRuns.length < 2 || this.shutdown.signal.aborted) continue;
+    const liveEntries = [...liveByProject.entries()].sort(([a], [b]) => a.localeCompare(b));
+    const projectOffset = liveEntries.length > 0 ? step % liveEntries.length : 0;
+    const orderedEntries =
+      projectOffset === 0
+        ? liveEntries
+        : [...liveEntries.slice(projectOffset), ...liveEntries.slice(0, projectOffset)];
+    for (const trackedProject of this.loggedCapState.keys()) {
+      if (!liveByProject.has(trackedProject)) this.loggedCapState.delete(trackedProject);
+    }
+    for (const [projectId, projectRuns] of orderedEntries) {
+      if (projectRuns.length < 2 || remainingTotalRuns < 2 || this.shutdown.signal.aborted) {
+        continue;
+      }
       const project = projectById.get(projectId);
       if (!project) continue;
-      const sortedRuns = [...projectRuns].sort((a, b) => a.run.localeCompare(b.run));
+      const allSortedRuns = [...projectRuns].sort((a, b) => a.run.localeCompare(b.run));
+      const projectBudget = Math.min(maxRunsPerProject, remainingTotalRuns);
+      const sortedRuns = selectRunsForStep(allSortedRuns, projectBudget, step);
+      remainingTotalRuns -= sortedRuns.length;
+      if (allSortedRuns.length > sortedRuns.length) {
+        const capSignature = `${sortedRuns.length}/${allSortedRuns.length}`;
+        if (this.loggedCapState.get(projectId) !== capSignature) {
+          this.loggedCapState.set(projectId, capSignature);
+          this.deps.log?.(`conflict tracker: capped live runs for ${projectId} (${capSignature})`);
+        }
+      } else {
+        this.loggedCapState.delete(projectId);
+      }
       const changedByRun = new Map<string, string[]>();
 
       for (const run of sortedRuns) {
@@ -187,7 +282,8 @@ export class AfConflictTracker {
         }
       }
 
-      for (let i = 0; i < sortedRuns.length; i += 1) {
+      let pairsChecked = 0;
+      outer: for (let i = 0; i < sortedRuns.length; i += 1) {
         const a = sortedRuns[i];
         const filesA = a ? changedByRun.get(a.run) : undefined;
         if (!a || !filesA) continue;
@@ -195,6 +291,13 @@ export class AfConflictTracker {
           const b = sortedRuns[j];
           const filesB = b ? changedByRun.get(b.run) : undefined;
           if (!b || !filesB) continue;
+          if (pairsChecked >= maxPairsPerProject) {
+            this.deps.log?.(
+              `conflict tracker: capped pairwise comparisons for ${projectId} at ${maxPairsPerProject}`,
+            );
+            break outer;
+          }
+          pairsChecked += 1;
           const overlapFiles = intersectFiles(filesA, filesB);
           if (overlapFiles.length === 0) continue;
           const cardA = cardsByRun.get(`${projectId}:${a.run}`);

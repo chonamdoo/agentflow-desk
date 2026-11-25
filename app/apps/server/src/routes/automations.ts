@@ -25,11 +25,21 @@ import {
 } from "@codeden/contracts";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { z } from "zod";
+import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import { zipAutomations } from "../services/automations/import";
 import { exportAutomation } from "../services/automations/markdown";
+import { validateExtraAgentArgs } from "../services/automations/precheck-runner";
 import type { AppServices } from "../services/container";
 import { featureGateMiddleware } from "./feature-guard";
 import { jsonBody, queryOf } from "./validate";
+
+const ValidateExtraArgsRequest = z
+  .object({
+    args: z.array(z.string()).max(64),
+    projectId: z.string().min(1).max(160).optional(),
+  })
+  .strict();
 
 /** Item for one automation, scoped to a project when given. */
 function itemOf(s: AppServices, automation: Automation, projectId?: string) {
@@ -57,7 +67,9 @@ export function automationRoutes(s: AppServices) {
     .use("*", featureGateMiddleware(s.flags, "automations"))
     .get("/", queryOf(ListAutomationsQuery), (c) => c.json(a.list(c.req.valid("query").projectId)))
     .post("/", jsonBody(CreateAutomationRequest), (c) => {
-      const created = a.definitions.create(c.req.valid("json"));
+      const req = c.req.valid("json");
+      assertNoPlaintextSecrets({ text: JSON.stringify(req) });
+      const created = a.definitions.create(req);
       a.refresh();
       return c.json(itemOf(s, created), 201);
     })
@@ -82,6 +94,7 @@ export function automationRoutes(s: AppServices) {
     )
     .post("/import", importLimit, jsonBody(ImportAutomationsRequest), (c) => {
       const req = c.req.valid("json");
+      assertNoPlaintextSecrets({ text: JSON.stringify(req) });
       const result = a.definitions.importFrom(req);
       a.refresh();
       const body: ImportAutomationsResponse = {
@@ -114,9 +127,26 @@ export function automationRoutes(s: AppServices) {
     .post("/triage/:itemId/decline", jsonBody(TriageDecisionRequest), (c) =>
       c.json(a.triage.decline(c.req.param("itemId"), c.req.valid("json"))),
     )
+    .get("/power-gate", (c) =>
+      c.json({
+        settled: s.backgroundPower.settled(),
+        fullWake: s.backgroundPower.checkFullWake(),
+        epoch: s.backgroundPower.currentEpoch(),
+        awakeNow: s.backgroundPower.awakeNow(),
+        wallNow: s.backgroundPower.wallNow(),
+      }),
+    )
+    .post("/precheck/validate-args", jsonBody(ValidateExtraArgsRequest), (c) => {
+      const req = c.req.valid("json");
+      const allowedAddDirRoots = req.projectId ? [s.projects.get(req.projectId).path] : [];
+      const result = validateExtraAgentArgs(req.args, { allowedAddDirRoots });
+      return c.json(result, result.ok ? 200 : 400);
+    })
     .get("/:id", (c) => c.json(itemOf(s, a.definitions.get(c.req.param("id")))))
     .patch("/:id", jsonBody(UpdateAutomationRequest), (c) => {
-      const updated = a.definitions.update(c.req.param("id"), c.req.valid("json"));
+      const req = c.req.valid("json");
+      assertNoPlaintextSecrets({ text: JSON.stringify(req) });
+      const updated = a.definitions.update(c.req.param("id"), req);
       a.refresh();
       return c.json(itemOf(s, updated));
     })

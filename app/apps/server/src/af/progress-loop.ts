@@ -9,6 +9,7 @@ export const DEFAULT_PROVIDER_BACKOFF_DEADLINE_MS = 30 * 60_000;
 export const DEFAULT_CI_DEADLINE_MS = 60 * 60_000;
 export const DEFAULT_WORKER_TURN_DEADLINE_MS = 30 * 60_000;
 export const DEFAULT_MAX_RETRIES = 3;
+export const DEFAULT_MAX_CONCURRENT_RUNS = 4;
 
 const ALLOWED_CONTROLLER_VERBS = new Set(["continue", "run-tasks"]);
 
@@ -32,6 +33,7 @@ export interface AfProgressLoopOptions {
   readonly ciDeadlineMs?: number;
   readonly workerTurnDeadlineMs?: number;
   readonly maxRetries?: number;
+  readonly maxConcurrentRuns?: number;
   readonly now?: () => number;
 }
 
@@ -120,6 +122,8 @@ export class AfProgressLoop {
   private inFlightTick: Promise<AfProgressTickResult> | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private cachedHostId: string | undefined;
+  private projectRoundRobinOffset = 0;
+  private readonly roundRobinOffsetByProject = new Map<string, number>();
 
   constructor(
     readonly deps: AfProgressLoopDeps,
@@ -156,6 +160,14 @@ export class AfProgressLoop {
 
   inFlightCount(): number {
     return this.inFlightRuns.size;
+  }
+
+  private resolveMaxConcurrentRuns(): number {
+    const raw = this.options.maxConcurrentRuns;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
+      return Math.floor(raw);
+    }
+    return DEFAULT_MAX_CONCURRENT_RUNS;
   }
 
   async waitForInFlight(): Promise<void> {
@@ -223,23 +235,58 @@ export class AfProgressLoop {
     }
 
     const cfg = this.resolveSettings();
+    const maxConcurrentRuns = this.resolveMaxConcurrentRuns();
     const bOff = this.isBOff();
     const retryCapEnabled = !bOff && cfg.maxRetries > 0;
     const nowMs = this.now();
     const seenLiveBackoffKeys = new Set<string>();
     const seenLiveControllerKeys = new Set<string>();
+    const seenProjectIds = new Set<string>();
+    const unreadableProjectIds = new Set<string>();
+    let completedFullScan = true;
 
-    for (const project of this.deps.db.getProjects()) {
-      if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) break;
-      if (!this.deps.db.canReadProjectSnapshot(project.id)) continue;
+    const projects = this.deps.db.getProjects();
+    const projectStartIndex =
+      projects.length > 0 ? this.projectRoundRobinOffset % projects.length : 0;
+    const orderedProjects =
+      projectStartIndex === 0
+        ? projects
+        : [...projects.slice(projectStartIndex), ...projects.slice(0, projectStartIndex)];
+    if (projects.length > 1) {
+      this.projectRoundRobinOffset = (projectStartIndex + 1) % projects.length;
+    } else {
+      this.projectRoundRobinOffset = 0;
+    }
+
+    for (const project of orderedProjects) {
+      if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) {
+        completedFullScan = false;
+        break;
+      }
+      if (!this.deps.db.canReadProjectSnapshot(project.id)) {
+        unreadableProjectIds.add(project.id);
+        continue;
+      }
+      seenProjectIds.add(project.id);
 
       const cardByRun = new Map<string, ProjectionCardRecord>();
       for (const card of this.deps.db.getCards(project.id)) {
         if (card.run) cardByRun.set(card.run, card);
       }
 
-      for (const runRecord of this.deps.db.getRuns(project.id)) {
-        if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) break;
+      const runs = this.deps.db.getRuns(project.id);
+      const prevOffset = this.roundRobinOffsetByProject.get(project.id) ?? 0;
+      const startIndex = runs.length > 0 ? prevOffset % runs.length : 0;
+      let lastLaunchedRunIndex = -1;
+
+      for (let idx = 0; idx < runs.length; idx += 1) {
+        const originalIndex = (startIndex + idx) % runs.length;
+        const runRecord = runs[originalIndex];
+        if (!runRecord) continue;
+        if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) {
+          completedFullScan = false;
+          break;
+        }
         const compositeKey = `${project.id}:${runRecord.run}`;
         const row = runRecord.row;
         const waiting = row.waiting;
@@ -281,8 +328,13 @@ export class AfProgressLoop {
             skippedRuns.push(compositeKey);
             continue;
           }
+          if (this.inFlightRuns.size >= maxConcurrentRuns) {
+            skippedRuns.push(compositeKey);
+            continue;
+          }
           this.launchAfCall(compositeKey, project.path, argv, { controllerToken });
           startedControllerRuns.push(compositeKey);
+          lastLaunchedRunIndex = originalIndex;
           continue;
         }
 
@@ -325,21 +377,47 @@ export class AfProgressLoop {
             skippedRuns.push(compositeKey);
             continue;
           }
+          if (this.inFlightRuns.size >= maxConcurrentRuns) {
+            skippedRuns.push(compositeKey);
+            continue;
+          }
           this.attemptedRetries.set(compositeKey, retryToken);
           this.launchAfCall(compositeKey, project.path, argv, { retryToken });
           startedRetryRuns.push(compositeKey);
+          lastLaunchedRunIndex = originalIndex;
           continue;
         }
 
         this.attemptedRetries.delete(compositeKey);
       }
+
+      if (runs.length <= 1) {
+        this.roundRobinOffsetByProject.delete(project.id);
+      } else if (lastLaunchedRunIndex >= 0) {
+        this.roundRobinOffsetByProject.set(project.id, (lastLaunchedRunIndex + 1) % runs.length);
+      }
     }
 
-    for (const key of this.attemptedRetries.keys()) {
-      if (!seenLiveBackoffKeys.has(key)) this.attemptedRetries.delete(key);
-    }
-    for (const key of this.suppressedControllers.keys()) {
-      if (!seenLiveControllerKeys.has(key)) this.suppressedControllers.delete(key);
+    if (completedFullScan) {
+      const isUnreadableKey = (compositeKey: string): boolean => {
+        const sep = compositeKey.indexOf(":");
+        return sep >= 0 && unreadableProjectIds.has(compositeKey.slice(0, sep));
+      };
+      for (const key of this.attemptedRetries.keys()) {
+        if (!seenLiveBackoffKeys.has(key) && !isUnreadableKey(key)) {
+          this.attemptedRetries.delete(key);
+        }
+      }
+      for (const key of this.suppressedControllers.keys()) {
+        if (!seenLiveControllerKeys.has(key) && !isUnreadableKey(key)) {
+          this.suppressedControllers.delete(key);
+        }
+      }
+      for (const projectId of this.roundRobinOffsetByProject.keys()) {
+        if (!seenProjectIds.has(projectId) && !unreadableProjectIds.has(projectId)) {
+          this.roundRobinOffsetByProject.delete(projectId);
+        }
+      }
     }
 
     if (this.deps.onDeadlineChanged) {

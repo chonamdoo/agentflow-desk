@@ -1,4 +1,5 @@
 import { rmSync } from "node:fs";
+import { join } from "node:path";
 import { CODEDEN_VERSION, type ServerLock } from "@codeden/contracts";
 import { ImageEngineRegistry } from "@codeden/providers";
 import { upgradeWebSocket } from "@hono/node-server";
@@ -7,6 +8,8 @@ import { presentAfDomainEvents } from "./af/realtime";
 import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
 import { isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
+import { createBotPlatformWiring, recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
+import { P45RunDriver } from "./bots/p45-wiring/run-driver";
 import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
@@ -176,6 +179,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     autoRetry: opts.autoRetry,
     gitBroker: opts.gitBroker,
     afdeskFlags: opts.afdeskFlags,
+    powerStateProvider: opts.powerStateProvider,
     afLegacyGuard: afGuard,
     projectionDb: projectionDb ?? undefined,
     afInvoker,
@@ -192,6 +196,47 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           }
         : undefined,
     log,
+  });
+  const botPlatform = createBotPlatformWiring({
+    db: database.client,
+    homeDir: paths.home,
+    runners,
+    afInvoker,
+    resolveRepoPath: (repoId) => {
+      const matched = services.projects
+        .list({ includeArchived: true })
+        .find((project) => project.id === repoId || project.name === repoId);
+      if (!matched?.path) {
+        throw new Error(`Unknown registered project for repoId "${repoId}"`);
+      }
+      return matched.path;
+    },
+  });
+  recoverBotPlatformOnBoot({
+    db: database.client,
+    homeDir: paths.home,
+    arbiter: botPlatform.arbiter,
+    takeover: botPlatform.takeover,
+  });
+  const botRunDriver = new P45RunDriver({
+    db: database.client,
+    botsRoot: join(paths.home, "bots"),
+    skillTreeFs: botPlatform.ports.skillTreeFs,
+    grants: botPlatform.ports.toolGrants,
+    jail: botPlatform.jail,
+    workflowRunner: botPlatform.workflowRunner,
+    resolveWorkflowDefinition: botPlatform.resolveWorkflowDefinition,
+    onHandoffDispatched: (event) => {
+      botPlatform.handoffConsumer.onHandoffDispatched(event);
+    },
+    approvals: botPlatform.ports.approvals,
+    policy: botPlatform.ports.policy,
+    secrets: botPlatform.ports.secrets,
+    estop: botPlatform.ports.estop,
+    vault: botPlatform.ports.vault,
+    onRunQueued: (runId) => {
+      botRunDriver.advanceQueuedRunToPrecheck(runId);
+    },
   });
   const afStarted = af.start();
   // Find out early whether `generate_image` can be offered to agents.
@@ -221,6 +266,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   services.checksLoop.start();
   // Settles failed runs whose work moved on, including those left from before a restart.
   services.inboxSettler.start();
+  botRunDriver.start();
   const stopUpdateEvents = services.updates.onChange((status) => hub.broadcastUpdate(status));
   if (isAfdeskFeatureEnabled(flags, "selfUpdate")) services.updates.start();
 
@@ -240,12 +286,20 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     });
   const api = createApi({
     services,
+    botDb: database.client,
+    botRunDriver,
+    botPlatform,
     runnerStatus,
     inboxSnapshot: afInbox.httpSnapshot,
     afInboxCount: afInbox.httpCount,
     isInboxReady: af.isInboxReady,
     startedAt,
     network: { network, tailscale, sessionCookie, tokenCookie, token: opts.token },
+    channelPairingStore: opts.channelPairingStore,
+    channelGateway: opts.channelGateway,
+    deliverChannelPairingCode: opts.deliverChannelPairingCode,
+    webhookIngress: opts.webhookIngress,
+    serverPort: () => port,
     log,
     shutdown: ({ stopRunner }) => {
       opts.onShutdownStart?.();
@@ -384,6 +438,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       services.autoRetry.stop();
       services.checksLoop.stop();
       services.inboxSettler.stop();
+      botRunDriver.stop();
       afInbox.stop();
       const prObserverStopped = services.prObserver.stop();
       services.updates.stop();
@@ -425,6 +480,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     projectionDb,
     afInvoker,
     afGuard,
+    botPlatform,
+    botRunDriver,
     projector,
     broadcastResync: (
       reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",

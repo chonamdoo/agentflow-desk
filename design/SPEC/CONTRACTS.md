@@ -95,7 +95,7 @@
 | `run.resumed` (M1) | 새 레코드. 같은 덧붙이기에서 `attempt.reserved{cause: "resume", nonce, supersedes_attempt}`를 함께 쓴다(`AttemptCause`에 `Resume`을 더한다, `record.rs:597`) | `af resume` |
 
 - **세션 task.** genesis가 `attempt.reserved{attempt: 1, cause: "initial"}`을 쓰는 task다. 보통 `t1`, fan-out 그래프에서는 `_run`(`af:af-cli/src/start.rs:3731-3745`).
-- `run.aborted`와 `run.done`은 끝 레코드다. 그 뒤에 어떤 레코드도 쓰지 않는다.
+- `run.aborted`와 `run.done`은 끝 레코드다. 그 뒤에 어떤 레코드도 쓰지 않는다. 코딩 실행의 유일한 완료 진실은 `af` run 원장의 `run.done`이며, 비코딩 Desk 봇 산출물 영수증(`deliverable.sealed`)은 별도 도메인이다(§26).
 
 ### 2.2 제어 원장 (저장소와 전체)
 
@@ -626,12 +626,20 @@ card_state(req, run):
 ## 9. 데이터베이스 (M1)
 
 - 투영 DB(`<home>/projection.db`)는 `af status --board`의 스냅숏으로만 채운다. 지워도 된다.
-- 서버 DB의 표와 열 이름에 `abort`, `cancel`, `pause`, `hold`, `card_state`, `approval_answer`, `desired`가 들어가면 스키마 검사가 실패한다(기존 열은 허용 목록에 이유와 함께).
-- 스키마는 §20.
+- 서버 DB(`<home>/desk.db`, `§20.2`)의 표와 열 이름에 `abort`, `cancel`, `pause`, `hold`, `card_state`, `approval_answer`, `desired`가 들어가면 스키마 검사가 실패한다(기존 열과 비코딩 P4 봇 도메인 전용 열은 허용 목록에 사유와 함께 등재한다. 어떤 경우에도 `af` 코딩 상태를 저장하지 않는다).
+- 스키마는 §20. 비코딩 Desk 봇 플랫폼 테이블의 Drizzle 통합 및 백업·복원 계약은 §26.4다.
 
 ## 10. watch의 줄
 
-`af status --watch --events`의 줄 형식은 지금 그대로다(`af:af-cli/src/watch.rs:129-155`). 호스트는 줄의 내용을 쓰지 않고, 줄이 오면 `af status --board`를 다시 읽는다. watch가 종료 코드 1(3,600초 또는 1,000줄, `watch.rs:23-27`)이면 바로 다시 띄운다.
+`af status --watch --events`의 기본 이벤트 레코드 형식은 지금 그대로다(`af:af-cli/src/watch.rs:129-155`). 호스트 투영기(`projector.ts`)는 이벤트 본문으로 카드 상태를 재구성하지 않으며(`projection.db`와 보드 상태는 항상 `af status --board` / `--all --board`에서만 읽는다), 줄이 오면 보드를 다시 읽고 회전 인계용 커서 메타(`watch_seq`·종료 stderr의 `--cursor`)만 추출한다.
+
+- **커서 형식과 인계 (Wave 0.2, `M-11`).** `af status --watch --events [--since-seq <u64>] [--cursor <v1:...>]`는 선택적 단조 커서 플래그를 받는다(생략 시 스트림 시작부터 읽는 기존 동작과 하위 호환; 잘못된 형식·범위 초과·`65,536 B` 초과 `--cursor`는 `watch.rs` `parse_cursor`/`run_all_with_sink`가 종료 코드 `2`로 거부).
+  - **단일 run watch (`--run <run> --watch --events`):** 해당 단일 run의 `ledger.jsonl`만 추적하며 기존 줄 형식을 바꾸지 않는다(`watch_seq` 미부착). `--since-seq <u64>`(및 `--after-seq`와의 최댓값)로 그 run 원장의 영속 레코드 `seq` 이후부터 이어받는다. 밀린 이벤트를 전부 출력한 **뒤에** 종결 여부를 검사하므로, 종결된 run은 `run.done`을 포함한 모든 이벤트를 출력하고 즉시 종료 코드 `0`으로 끝난다(단일 run 이벤트가 1,000건을 넘어 종료 코드 `1`로 끊기면 stderr의 `--after-seq <seq>`로 종료 코드 `0`이 될 때까지 이어받는다).
+  - **전역 watch (`--all --watch --events`):** `<state>/control.jsonl`과 등록된 모든 프로젝트의 run 원장을 추적하며, 내보내는 각 이벤트 JSON 객체에 누적 순번 필드 `"watch_seq": <u64>`를 덧붙인다. 1,000줄 상한(`MAX_EVENTS_DEFAULT`) 도달 시 `format_max_events_error`가 stderr로 `watch_seq`와 영속 위치 기반 복합 커서 `v1:<stream_seq>:<global_seq>[;<project_id>/<run_id>=<seq>,...]`(`stream_seq` = 누적 출력 `watch_seq`, `global_seq` = `<state>/control.jsonl` tail `seq`, `project_id/run_id=seq` = 종결된 run을 포함해 정렬된 `BTreeMap` 순서의 각 run 원장 tail `seq`)를 출력하고 종료 코드 `1`로 끝난다. 커서가 `65,536 B`를 넘어 생략될 때의 대체 경로인 `--since-seq <u64>`는 `run_all_with_sink`가 출력 스트림 앞부분 `watch_seq <= since_seq` 이벤트를 미출력으로 건너뛰며 내부 `cursor.runs`를 전진시킨다. 3,600초 시간 만료 종료 시에는 `watch_seq`를 포함한 타임아웃 줄을 stderr에 내고 종료 코드 `1`로 끝난다. 저장소 제어 원장 변화는 이벤트 수신 시 호출하는 `af status --all --board` 전체 스냅숏으로 수렴한다.
+  - **플래그 우선순위:** `--all` watch에 `--cursor`와 `--since-seq`가 함께 주어지면 `--cursor`가 우선한다(`--since-seq`는 `--cursor`가 없을 때만 적용).
+- **회전과 재기동 백오프 (Wave 0.2, `M-11`).** 호스트 투영기(`projector.ts`)는 `watch`가 종료 코드 1로 끝났을 때 상호 배타적인 두 규칙을 적용한다(여기서 "커서 전진"은 `global_seq` 또는 하나 이상의 `(project_id, run_id)` 영속 `seq`가 증가했거나 직전 영속 위치 이후 새 이벤트 `>= 1`건이 출력된 경우만 뜻한다):
+  1. **정상 회전(즉시 재시작):** 커서가 전진했거나 3,600초 시간 창(`TIMEOUT_DEFAULT_S`)이 만료되어 종료한 경우, 직전 종료에서 새 `--cursor`를 받았으면 그 `--cursor`로, 타임아웃 등 새 커서가 없고 기존에 `--cursor`로 시작했던 프로세스면 마지막 `--cursor`로, 커서 없이 시작했거나 `65,536 B` 초과로 커서가 생략된 경우에만 `--since-seq <watch_seq>`로 바로 다시 띄운다.
+  2. **무진전 회전(지수 백오프):** 커서가 전진하지 않았고 **그리고** 경과 시간이 3,600초 미만인 채 종료 코드 1이면(첫 회부터 즉시 적용) `0ms` 즉시 재기동하지 않고 지수 백오프(초기 `1,000 ms`, 배수 `2×`, 상한 `60,000 ms`; 커서가 전진하면 `0`으로 리셋)를 적용한다.
 
 ---
 
@@ -985,7 +993,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - 더하는 것은 `sessions`의 표시용 열 셋뿐이다: `af_run TEXT`, `af_task TEXT`, `af_attempt INTEGER`.
 - **이 DB를 지워도 af 카드의 동작은 같다.** 붙이기 루프의 대상(§7.3), 대기열의 입력(§15.2의 `start_args`)은 제어 원장에 있다. 사라지는 것은 대화 기록과 화면 설정이다.
 - **af 세션의 프로세스 사건(종료, 충돌)은 세션을 `failed`로 바꾸지 않고 INBOX 행을 만들지 않는다**(§7.5의 P3). 화면의 상태는 투영의 `card_state`뿐이다.
-- 금지 이름은 §9.
+- 금지 이름은 §9. 서버 DB 파일(`<home>/desk.db`, `apps/server/src/db/client.ts` Drizzle 관리)은 UI·세션 테이블과 비코딩 P4 봇 도메인 테이블을 단일 스키마로 수용하며, 백업·복원 안전 정화는 §26.4를 따른다(이 DB를 지우거나 복원해도 `af` 코딩 원장과 `<home>/projection.db` 진실은 변하지 않는다).
 
 ## 21. 등급 C·D의 계약 (M4)
 
@@ -1113,7 +1121,67 @@ gates:
 
 ---
 
+## 26. 비코딩 Desk 봇 플랫폼 경계 (P4)
+
+범용 자율 봇 운영 플랫폼(세부 명세는 `P4-BOT-PLATFORM.md`, 경로 표기는 Desk `app/` 기준 상대 경로)이 기존 단일 코어 `af` 계약을 훼손하지 않도록 코딩 도메인과 비코딩 도메인의 경계를 고정한다.
+
+### 26.1 단일 코어 경계와 완료 진실 분리 (`F-01`)
+
+- **코딩 실행 완료 단일성(`AGENTS.md` §3).** 저장소와 `.agent-flow/` 원장(`ledger.jsonl`, `control.jsonl`, `abort.intent`, `commit.gate`)을 바꾸는 것은 `af` 동사뿐이며, 코딩 run의 유일한 완료 진실은 `af` run 원장의 `run.done`이다(§2.1, §2.4, §8). Desk에서 `af` 프로세스를 띄우는 유일한 파일은 `apps/server/src/af/invoke.ts`(§7.1)이며, `apps/server/src/af/control-bridge.ts`는 `invoke.ts`를 주입받아 호출할 뿐 별도 spawner를 두지 않는다. Desk TypeScript 코드는 `.agent-flow/*/ledger.jsonl`을 직접 파싱하지 않고 오직 `invoke.ts`가 실행한 `af` CLI 읽기 출력만 소비한다.
+- **샌드박스·저장소 비접촉 경계.** Desk 봇 런타임과 봇 샌드박스(Tier 1/2)는 `.agent-flow/`에 쓰기 파일 디스크립터를 열지 않으며, `af`가 관리하는 저장소 작업 트리를 봇 워크스페이스(`<home>/bots/<bot_id>/workspace`)에 쓰기 가능으로 마운트하지 않는다. 봇 샌드박스 안에서는 `af`/`afx` 실행 파일 호출을 금지한다.
+- **비코딩 봇 산출물 영수증(`deliverable.sealed` / `SEALED`).** 리서치·브라우저·스튜디오·인박스·캘린더·재무·운영 등 비코딩 봇 작업(`bot_runs.domain`, 코딩 값 금지)은 서버 DB(`<home>/desk.db`)의 `bot_runs`·`bot_run_events`·`bot_run_steps`·`bot_deliverables`에 기록된다. `bot_run_events.type`은 `<home>/desk.db` 전용 `bot.*`/`deliverable.*` 이름 공간을 쓰며 `af` 원장 `run.*`과 섞이지 않는다. 비코딩 산출물의 완료 영수증 정본 이벤트는 **`deliverable.sealed`**(영수증 상태 **`SEALED`**; 초기 초안의 `receipt.sealed`와 동일 개념이며 정본 명칭을 `deliverable.sealed`로 통일한다)뿐이며, 모델의 완료 문장은 상태 전이 입력이 아니다.
+- **비교차 투영 금지.** `deliverable.sealed` / `SEALED` 및 `bot_runs.state = 'DONE'`은 비코딩 Desk 도메인 전용 영수증이며, 결코 `af` 게이트 입력·`af` 원장 레코드·코딩 카드의 `DONE`/`READY_TO_MERGE`로 투영될 수 없다.
+
+### 26.2 Outer-Loop 코딩 위임과 승인 CAS (`M-01`, `M-02`, `M-03`, `M-04`, `M-06`, `M-08`)
+
+- **닫힌 `ActionClass` 집합과 강제 부작용·상태 가드(`M-06`).** 닫힌 `ActionClass` 12종은 `read_local`, `read_remote_verified`, `read_remote`, `draft_local`, `write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`다. `bot_run_steps`에서 `kind = 'af_delegate'` 또는 부작용 8종(`write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`)은 호출자 입력과 무관하게 `side_effect = 1`을 강제한다. `startStep`은 `kind = 'precheck'`는 `PRECHECK`, `kind = 'validate'`는 `VERIFYING`, 실행 스텝(`llm_turn`, `tool`, `af_delegate`, `wait`)은 `RUNNING`일 때만 허용하며 `WAITING_APPROVAL`·`WAITING_HUMAN_WALL`·`WAITING_DELEGATION`·`NEEDS_YOU` 및 종결 상태에서는 거부한다.
+- **위임 제출 경로·`origin` 분리·멱등성·원문 승인 결속(`M-04`, `M-08`).** 위임 승인 `payloadSha256`은 UTF-8 문자열 3-튜플 `JSON.stringify([repoId, rawTask, rawAcceptance])`의 무손실 SHA-256으로 계산한다(정규화 해시는 반복 실패 탐지 전용). 위임 제출은 `apps/server/src/af/invoke.ts`를 통해 `cwd = <repoPath>`에서 기존 `af start --request-id <uuid> --origin bot:<stepId> <task>` 경로(§1 `origin` 규칙 `^[a-z]+:[A-Za-z0-9_-]{1,64}$`, §3.4 멱등성·§15.2 제어 원장·§16.7 동시 실행 상한·§25.2 대상 지정 적용)로만 호출한다. `stepId`는 모든 봇과 봇 run에 걸쳐 **전역 고유**(UUID/ULID 등 `^[A-Za-z0-9_-]{1,64}$`, `<= 64`자)여야 하므로 같은 봇의 다른 위임이나 `estop` 이후 새 위임이 §3.4 4단계 `conflict_state`에 걸리지 않는다. `--request-id`는 `@codeden/contracts/bots`에 정의한 고정 네임스페이스 상수(`AF_DELEGATION_REQUEST_ID_NAMESPACE`)와 UTF-8 `botRunId + ":" + stepId`로 생성한 결정적 RFC 9562 UUIDv5(36자 소문자 `8-4-4-4-12`)를 `<home>/desk.db`에 먼저 영속한 뒤 직후 `desk_flags.estop`을 재확인한다. 생성된 코딩 run은 §8 `card_state`에 `bot:<stepId>` origin 카드로 투영되며, 인간 승인·병합은 기존 `af-board/1` `actions[].argv` 경로(§7.2, §19)만 사용한다.
+- **위임 완료 검증과 정본 `AfRunReceipt`(`M-01`, `M-02`, `F-07`).** `af_delegate` 스텝의 `DONE_VERIFIED` 및 `type = 'af_run'` 산출물 봉인은 캐시가 아닌 새 `af` CLI 읽기(`invoke.ts` 경유)에서 다음 세 조건을 모두 확인할 때만 허용한다:
+  1. §3.7·§19·§25.2의 `af status --project <repoId> --board --run <afRunId>`와 `af status --project <repoId> --run <afRunId> --summary`를 호출해 반환된 최상위 `project.id`(§19)가 `record.repoId`와 일치하고, `runs[0].run === record.afRunId`, `runs[0].desired === "done"`이며, `.summary.sha`(40자 소문자 hex `headCommitSha`)와 `.summary.verify` 배열이 존재함을 확인한다.
+  2. 종결된 run에 대해 기존 단일 run watch 명령 `af status --project <repoId> --run <afRunId> --watch --events`(§10·§25.2: `watch_seq` 미부착)를 호출한다. 1,000건 상한으로 종료 코드 `1`이 나오면 stderr의 `--after-seq <seq>`로 종료 코드 `0`이 될 때까지 이어 호출해 `run.done` 이벤트 JSON 줄 원문(개행 제외)을 추출한다.
+  3. Desk `test-tamper-gate.ts`의 판정 결과가 **`passed === true`**여야 한다(공개 `humanOverride` 불리언 금지, `F-13`; Desk 코딩 위임 diff의 lockfile 규칙 `missing_lockfile_update`·`unpinned_dependency_range`에 한해 예외를 허용하더라도 `(approvalId, ownerId, decidedAt, baseCommit, headCommit, ruleVersion, payloadSha256, policyEpoch)`에 결속된 1회용 CAS `bot_approvals` 소비를 통과해 `passed === true`를 얻어야 하며, `deleted_test_file`·`skipped_or_disabled_test`·`protected_profile_or_hook_edit` 및 Rust Core `af` `evidence.integrity`는 결코 우회 불가).
+  정본 `AfRunReceipt` 필수 8필드(`@codeden/contracts/bots` 단일 정의)는 비어 있지 않은 문자열 식별자 3필드(`stepId`, `afRunId`, `repoId`), 40자 소문자 hex `headCommitSha`, 64자 소문자 hex 4필드다:
+  - `runDoneEventSha256`: 2단계에서 추출한 `run.done` JSON 줄 원문(개행 제외)의 UTF-8 SHA-256.
+  - `tamperVerdictSha256`: `test-tamper-gate.ts`의 결정적 `resultSha256` — 고정 키 순서 `{ ruleVersion, baseCommit, headCommit, passed, inspectedFiles, violations, ownerOverride }` 직렬화의 UTF-8 SHA-256(`baseCommit`/`headCommit`/`ownerOverride` 미지정 시 JSON `null`; `ownerOverride` 존재 시 고정 키 순서 `{ approvalId, ownerId, decidedAt, reason }`; `inspectedFiles`는 UTF-16 코드 단위 오름차순 정렬; `violations`는 고정 키 순서 `{ ruleId, file, line, message, snippet }` 원소를 `(file [UTF-16], line [숫자 오름차순], ruleId [UTF-16], message [UTF-16], snippet [UTF-16])` 순으로 정렬).
+  - `scopeExecOutputSha256`: 1단계 `--summary` 응답의 `.summary.verify` 배열에 대한 `JSON.stringify(summary.verify)` UTF-8 SHA-256.
+  - `compositeArtifactSha256`: `SHA-256(UTF-8(JSON.stringify([afRunId, headCommitSha, runDoneEventSha256, scopeExecOutputSha256])))`.
+  `bot_deliverables.artifact_sha256`(`type = 'af_run'`)은 8필드 고정 배열 튜플 `JSON.stringify([stepId, afRunId, repoId, headCommitSha, runDoneEventSha256, tamperVerdictSha256, scopeExecOutputSha256, compositeArtifactSha256])`의 UTF-8 SHA-256으로 계산해 `stepId`·`repoId`·`tamperVerdictSha256` 전부가 결정적으로 `sealed_sha256`에 결속되게 한다.
+- **영수증·서명·복귀 승인 CAS(`M-03`).** 영수증 수명주기는 `DRAFT → VALIDATED → (signoff_required=1이면 SIGNED_OFF → SEALED, 아니면 SEALED)`이며 검증 실패 시 `INVALID`다. 봉인 해시는 `SHA-256(UTF-8(JSON.stringify([artifactSha256, validatorsSha256, signoffApprovalId ?? "", externalEffectRef ?? ""])))`로 고정한다(`null`/미지정은 빈 문자열 `""`로 정규화). `signOffDeliverable`(`VALIDATED → SIGNED_OFF`)과 `NEEDS_YOU` 복귀는 단일 SQLite 트랜잭션 안에서 `(botId, botRunId, actionClass, payloadSha256, policyEpoch)` 조건부 CAS 소비(`bot_approvals`, 변경 행 1)가 성공할 때만 전이한다. `bot_runs.state = 'DONE'`은 모든 `required = 1` 산출물이 `SEALED`이고 `deliverable.sealed`가 기록된 경우에만 허용한다.
+
+### 26.3 Desk 봇 `estop`과 코딩 `af` 중단의 비침범 (`M-07`, `F-05`, `F-06`)
+
+- **코딩 `af` 비침범(`M-07`).** Desk 봇 `estop`(`desk_flags.estop = 1` 영속 및 `estop_epoch` 증가)은 **Desk 봇 도메인(봇 턴, 루틴 디스패치, 위임 폴링·대기, `HarnessGate`, `CredentialBroker`, `InputArbiter`)만 즉시 정지**(`WAITING_DELEGATION` 포함 비종결 봇 run은 종결 상태 `ESTOPPED`로 전이)하며, **진행 중인 코딩 `af` run에 `af abort`나 취소 신호를 보내지 않는다.** 진행 중인 위임 `af` run은 UI에 읽기 전용 링크로 노출해 사람이 §7.2 경로로 직접 조회·중단할 수 있게 하며, `estop` 해제 뒤 후속 확인은 새 `af` CLI 읽기로 상태를 조회한다.
+- **재기동 내구화(`F-05`).** 서버 재기동 시 `HarnessGate`와 `CredentialBroker`를 포함한 모든 봇 게이트는 영속 `desk_flags.estop`과 `estop_epoch`를 필수 재수화하며(읽기 실패 시 fail-closed `estopped = true`), `HarnessGate`는 프로세스당 임시 무작위 서명 키(`randomBytes(32)`)만 사용해 재기동 이전 capability 토큰을 자동 무효화하고, `CredentialBroker`도 재기동 시 기존 `af_tok_*` 토큰을 전부 무효화한다.
+- **호스트 제어 평면 경계(`F-06`, §6·§7 연동).** TypeScript 측 `fenced-lease`나 OOB 직렬 큐는 Core `af` 최종 writer가 lock 안에서 호스트 lease epoch를 원자적으로 검증하도록 `design/model/abort_model.py`·`gates_model.py`와 `CONTRACTS.md`를 선행 개정하기 전까지 `af` 쓰기 루프에 배선하지 않는다. 사람의 `af abort` / `af hold`는 어떤 경우에도 OOB 큐 뒤에 줄 서지 않고 §7.2 직접 호출 경로를 유지한다.
+
+### 26.4 서버 DB(`<home>/desk.db`) Drizzle 통합과 백업·복원 안전 정화 (`F-04`, `M-05`, `F-26`)
+
+- **단일 Drizzle 스키마와 트랜잭션(`F-04`).** 비코딩 봇 도메인의 영속 테이블(P4 코어·런타임·룸·메모리·위임·트리거·티켓)은 `apps/server/src/db/schema.ts`와 Drizzle 마이그레이션으로 통합 관리하며, 운영 DB에 Drizzle 밖의 `CREATE TABLE IF NOT EXISTS` 자동 생성이나 다중 `DatabaseSync` 핸들 중첩 `BEGIN IMMEDIATE`를 두지 않는다(단일 핸들 + `SAVEPOINT` 지원 코디네이터).
+- **온라인 백업 및 민감 상태 제외(`F-26`).** `<home>/desk.db` 백업은 실행 중 파일 복사가 아닌 SQLite 온라인 일관 스냅샷(`VACUUM INTO`)으로 생성하며, 기본값(`!includeVault`)에서는 `vault/`와 Chromium 쿠키·세션·`*-wal`/`*-shm` 파일을 명시적으로 제외하고 암호문구 최소 길이(`>= 12` Unicode 코드포인트)를 강제한다.
+- **복원 시 `<home>/desk.db` 원자적 정화 및 교체(`M-05`).** Desk 서버는 **살아 있는 동안 내내** `<home>/desk.server.lock`의 배타 잠금(POSIX `flock`, Windows `LockFileEx`)을 보유한다. 복원은 같은 `<home>/desk.server.lock` 배타 잠금을 획득해 **열린 서버 프로세스·DB 연결이 0임을 커널 잠금으로 증명한 상태**에서만 수행하며, 스테이징 디렉터리는 원자적 `rename()`을 위해 `<home>/desk.db`와 **동일 파일시스템**에 둔다. 기존 운영 `<home>/desk.db`가 있으면 먼저 `PRAGMA wal_checkpoint(TRUNCATE)`로 WAL(특히 WAL에만 있을 수 있는 `estop=1`)을 본 파일에 플러시한 뒤 `live_epoch = MAX(bots.policy_epoch)`, `live_estop`, `live_estop_epoch`를 읽고 닫는다(빈 `<home>`이면 `0`). 이어 스테이징 `desk.db`를 열어 단일 `BEGIN IMMEDIATE` 트랜잭션 안에서 다음 다섯 항목을 모두 커밋하고 `PRAGMA wal_checkpoint(TRUNCATE)` → 닫기 → 읽기 전용 재열람 검증 → 닫기 및 스테이징 측 임시 `-wal`/`-shm` 제거에 성공한 뒤에만 기존 운영 `desk.db-wal`/`desk.db-shm`을 제거하고 `rename()` + 부모 디렉터리 `fsync`로 교체한 뒤 잠금을 해제한다(하나라도 실패하면 fail-closed 거부, 운영 경로 무변경):
+  1. `desk_flags.estop = MAX(COALESCE(live_estop, 0), COALESCE(backup_estop, 0))` 및 `estop_epoch = MAX(COALESCE(live_estop_epoch, 0), COALESCE(backup_estop_epoch, 0)) + 1`로 비상정지 fail-closed 상태를 보존한다.
+  2. 모든 봇의 `policy_epoch`를 `MAX(COALESCE(policy_epoch, 0), COALESCE(live_epoch, 0)) + 1`로 상향한다.
+  3. 미결 `bot_approvals` 및 대기 action ticket을 전량 `void` 처리한다.
+  4. 진행 중(`pending`/`claimed`) credential 사용 기록과 실행 중(`executing`) `side_effect = 1` 스텝을 `uncertain`으로 표기하고, 해당 비종결 `bot_runs`를 `NEEDS_YOU`로 전이한다.
+  5. 모든 `routines`를 `paused`로 전환한다.
+
+### 26.5 Opaque Fill 및 샌드박스 격리 경계 (`F-09`, `F-17`, `M-12`, `M-13`)
+
+- **Vault 키 보관·AAD 분리·단일 신뢰 경계(`F-09`).** AES-256-GCM 암호·복호 순수 라이브러리(`vault-crypto.ts`; 초기 P3-2 위치는 `apps/server/src/security/vault-crypto.ts`이며 Wave 7 배선 시 `lint-electron-boundaries` 준수를 위해 `apps/desktop`과 `apps/server`가 공유하는 워크스페이스 패키지 `packages/security/src/vault-crypto.ts`로 승격한다)의 저장 시점 복호화 AAD는 정적 `VaultAadBinding`(`[VAULT_MAGIC, hostId, ownerId, vaultId, origin, purpose]`)만 사용한다. 1회성 `(botId, botRunId, origin, urlSha256, elementSha256, policyEpoch, useId)` 결속은 `bot_approvals` CAS와 `VaultUses.claim`에서 원자적으로 검증한다. Vault 마스터 키 보관(OS 키체인 언래핑)·암호화/복호화·CDP `Input.insertText` 및 직후 `Buffer` 0-초기화는 Electron Main 단일 신뢰 실행기가 전담하며, Server는 암호문과 `VaultAadBinding` 메타데이터만 전달한다(IPC 평문·키 직렬화 0; Electron Main이 없는 헤드리스 모드에서는 `credential_fill`을 fail-closed 거부).
+- **Fail-closed 입력·스크린샷·중첩 저장소 보호(`F-17`, `M-12`, `M-13`).** `InputArbiter` 부팅 기본 소유자는 `"none"`이다. 민감 필드가 활성화된 페이지의 스크린샷 마스킹은 프레임별 `liveBoxes`와 `dpr`을 필수 요구한다(누락 시 전송 거부). 중첩된 `.git`·`.agent-flow` 쓰기 차단은 macOS Seatbelt(정규식 재귀 차단), Linux `bwrap`(재귀 탐색 마스킹, 안전 마운트 불가 시 fail-closed 거부), Windows(AppContainer 거부 ACL 또는 `D5` Tier 2 전용) 전 플랫폼에서 동등하게 집행한다.
+
+---
+
 ## 변경 기록
+
+### 2026-11-25, 설계 변경 Wave 0.2 (P4 비코딩 봇 플랫폼 경계 `F-01`·`M-05`·`M-07` 및 `watch` 커서·백오프 `M-11`, 이슈 번호는 PR 발행 시 연결)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§26`을 신설하고 `§2.1`·`§9`·`§20.2`에서 연결해 (a) 코딩 실행 완료는 오직 `af` 원장의 `run.done`뿐이고 Desk TS는 `invoke.ts` CLI 출력만 소비하며, (b) 비코딩 Desk 봇 산출물 영수증은 정본 이벤트 `deliverable.sealed`(`SEALED`)이며 `af` 게이트·코딩 `DONE`으로 투영될 수 없음을 고정했다(`F-01`, `M-01`, `M-02`, `M-03`, `M-04`, `M-06`, `M-08`). 정본 명세 `design/SPEC/P4-BOT-PLATFORM.md`를 추가해 초기 설계 가정 `A-1`–`A-9`를 저장소 실사와 정합했다 | 3-모델 구조 검증(`F-01`, `M-01..M-06`)에서 P4-2의 `deliverable.sealed`/해시 체인 FSM과 `AGENTS.md` §3 `run.done` 단일성 및 `AfRunReceipt` 스키마·해시 경계가 규범 문서에 빠져 있던 공백을 `IMPLEMENTER-GUIDE.md` §8 절차로 닫기 위함 | `P4-1`, `P4-2`, `P4-3`, `P4-4`, `P4-5`, `P4-6`, `P4-7`, `P4-8` |
+| 2 | `§26.3`에 Desk 봇 `estop`이 Desk 봇 도메인(턴·루틴·위임 대기·게이트)만 정지하고 진행 중 코딩 `af` run에 `af abort`를 호출하지 않음을 명시(`M-07`)하고, 재기동 시 `desk_flags.estop`/`estop_epoch` fail-closed 재수화 및 `HarnessGate`/`CredentialBroker` 토큰 무효화(`F-05`), Core 모델·계약 선행 개정 전 `control-plane/fenced-lease`·`oob-control-queue` 배선 금지(`F-06`)를 고정했다 | `af-delegation.ts`의 `estop()`이 코딩 `af` 취소를 호출하는 경계 침범(`M-07`)과 재시작 우회(`F-05`) 및 `abort_model.py` 밖의 OOB abort 큐잉(`F-06`)을 차단하기 위함(`abort_model.py` 변이 38/38·`gates_model.py` 변이 34/34, 반례 0, 모델 diff 0) | `P4-5`, `P4-6`, Desk `control-plane` |
+| 3 | `§26.4`·`§26.5`에 봇 테이블의 Drizzle 단일 마이그레이션(`F-04`), 온라인 `VACUUM INTO` 백업·쿠키 제외(`F-26`), 서버 종료·선행 `wal_checkpoint(TRUNCATE)`·동일 파일시스템 스테이징 기반 `<home>/desk.db` 5항목 원자적 정화(`M-05`), Electron Main 키 보관·정적 `VaultAadBinding`·`InputArbiter` 부팅 `"none"`·필수 `liveBoxes`/`dpr`·전 플랫폼 재귀 `.git`/`.agent-flow` 보호(`F-09`, `F-17`, `M-12`, `M-13`)를 명시했다 | 복원 시 JSON sidecar만 정화하고 `desk.db` 원본을 복사하던 결함(`M-05`), 복원 시 `estop` 해제 위험, `VaultCrypto` AAD 불일치(`F-09`), raw DDL 분산(`F-04`)을 계약 차원에서 봉쇄하기 위함 | `P4-1`, `P4-2`, `P4-4`, `P4-7`, `P4-8` |
+| 4 | `§10`(`watch`의 줄)을 개정해 `af status --watch --events [--since-seq <u64>] [--cursor <v1:...>]`의 영속 위치 기반 단조 커서 인계(미지정 시 하위 호환, `--cursor` 우선, 잘못된 커서 종료 코드 `2`)와 호스트 `projector.ts`의 상호 배타적 회전 규칙(진전·3,600초 시간 만료 시 즉시 재시작; 무진전·3,600초 미만 종료 코드 1이면 첫 회부터 `1,000 ms`→`60,000 ms` 지수 백오프)을 고정했다(`M-11`) | 누적 1,000줄 초과 시 커서 없는 `watch.rs` 종료 코드 1과 `projector.ts`의 `0ms` 즉시 재기동이 결합해 발생하던 무한 CPU 스핀 루프(`M-11`)를 N=20–50 확장 전에 해소하기 위함 | Core `watch.rs`, Desk `projector.ts` |
 
 ### 2026-11-21, 설계 변경 #66 (`§2.3` 취소 의사 표지와 commit gate 본문 복원)
 

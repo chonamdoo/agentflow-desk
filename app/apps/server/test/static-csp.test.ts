@@ -62,11 +62,10 @@ describe("web UI Content-Security-Policy (#317)", () => {
         headers: { ...headers, "content-type": "application/json" },
         body: JSON.stringify({ url }),
       });
-    const grant = (await (await click(`${s.url}/api/health`)).json()) as { id: string };
-    const local = await fetch(`${s.url}/api/remote-image/${grant.id}`, { headers: auth });
+    const local = await click(`${s.url}/api/health`);
     expect(local.status).toBe(403);
     expect(((await local.json()) as { error: { code: string } }).error.code).toBe(
-      "address_blocked",
+      "destination_blocked",
     );
     expect((await click("javascript:alert(1)")).status).toBe(400);
     // Only the click's id fetches (#341): `?url=` fetches nothing, even with the token.

@@ -265,6 +265,10 @@ export class Scrollback {
         const rest = first.slice(skipped.index);
         if (rest.length === 0) this.chunks.shift();
         else this.chunks[0] = rest;
+      } else if (first.length === 0) {
+        this.chunks.shift();
+      } else if (skipped.mode === this.droppedEndedMode) {
+        break;
       }
       this.droppedEndedMode = skipped.mode;
     }

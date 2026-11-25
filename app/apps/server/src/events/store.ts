@@ -17,6 +17,7 @@ export class EventStore {
   private readonly listeners = new Set<Listener>();
   private readonly flushBarriersSet = new Set<() => void>();
   private flushingBarriers = false;
+  private dispatching = false;
 
   constructor(private readonly db: Db) {}
 
@@ -28,7 +29,7 @@ export class EventStore {
   }
 
   flushPending(): void {
-    if (this.flushingBarriers || this.flushBarriersSet.size === 0) return;
+    if (this.flushingBarriers || this.dispatching || this.flushBarriersSet.size === 0) return;
     this.flushingBarriers = true;
     try {
       for (const flush of [...this.flushBarriersSet]) flush();
@@ -37,13 +38,17 @@ export class EventStore {
     }
   }
 
-  headSeq(): number {
-    this.flushPending();
+  headSeqRaw(): number {
     const row = this.db
       .select({ seq: max(events.seq) })
       .from(events)
       .get();
     return row?.seq ?? 0;
+  }
+
+  headSeq(): number {
+    this.flushPending();
+    return this.headSeqRaw();
   }
 
   append(newEvents: NewEvent[], extra?: (tx: Tx) => void): RawEventEnvelope[] {
@@ -74,7 +79,7 @@ export class EventStore {
       extra?.(tx);
       return out;
     });
-    if (stored.length > 0) for (const listener of this.listeners) listener(stored);
+    if (stored.length > 0) this.notifyListeners(stored);
     return stored;
   }
 
@@ -99,6 +104,16 @@ export class EventStore {
     return () => this.listeners.delete(listener);
   }
 
+  private notifyListeners(stored: RawEventEnvelope[]): void {
+    const prev = this.dispatching;
+    this.dispatching = true;
+    try {
+      for (const listener of this.listeners) listener(stored);
+    } finally {
+      this.dispatching = prev;
+    }
+  }
+
   private transact(build: (tx: Tx) => NewEvent[], extra?: (tx: Tx) => void): RawEventEnvelope[] {
     const ts = new Date().toISOString();
     const stored = this.db.transaction((tx) => {
@@ -107,7 +122,7 @@ export class EventStore {
       extra?.(tx);
       return out;
     });
-    if (stored.length > 0) for (const listener of this.listeners) listener(stored);
+    if (stored.length > 0) this.notifyListeners(stored);
     return stored;
   }
 }

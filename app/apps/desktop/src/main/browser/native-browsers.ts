@@ -19,6 +19,7 @@ export interface NativeBrowsersOptions {
   downloads: () => string;
   /** An app shortcut pressed inside a view, for the UI. */
   onShortcut: (shortcut: NativeBrowserShortcut) => void;
+  reservedPorts?: () => readonly number[];
   log: (message: string) => void;
 }
 
@@ -74,6 +75,7 @@ export class NativeBrowsers {
         onShortcut: this.opts.onShortcut,
         product: `Chrome/${process.versions.chrome}`,
         userAgent: browserUserAgent(app.userAgentFallback),
+        reservedPorts: this.opts.reservedPorts,
         log: this.opts.log,
       });
       this.sessions.set(sessionId, browser);

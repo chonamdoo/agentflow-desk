@@ -2,14 +2,17 @@ import { lstat, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { RunnerCommandOf, RunnerCommandResult } from "@codeden/contracts";
 import { CommandError } from "../errors";
-import { git, gitText } from "../git/exec";
+import { git } from "../git/exec";
+import { currentBranch } from "../git/ops";
 import { isInside } from "../util/paths";
 import {
   clearPendingPrune,
+  listRepoWorktrees,
   pendingPruneGeneration,
   recordPendingPrune,
   retryPendingPrunes,
 } from "./pending-prunes";
+import { withCommonDirLock } from "./repo-lock";
 import { discardFolder, isManagedWorktreePath } from "./trash";
 
 /**
@@ -37,16 +40,8 @@ async function canonical(path: string): Promise<string> {
   return process.platform === "win32" ? real.toLowerCase() : real;
 }
 
-async function listWorktrees(repo: string): Promise<{ path: string; locked: boolean }[]> {
-  const out = await gitText(repo, ["worktree", "list", "--porcelain"]).catch(() => "");
-  const list: { path: string; locked: boolean }[] = [];
-  for (const block of out.split(/\r?\n\r?\n/)) {
-    const lines = block.split(/\r?\n/);
-    if (!lines[0]?.startsWith("worktree ")) continue;
-    const locked = lines.some((l) => l === "locked" || l.startsWith("locked "));
-    list.push({ path: lines[0].slice("worktree ".length), locked });
-  }
-  return list;
+export async function listWorktrees(repo: string): Promise<{ path: string; locked: boolean }[]> {
+  return listRepoWorktrees(repo);
 }
 
 /** Classify `path` against the worktrees of `repo` (see `WorktreeState`). */
@@ -55,7 +50,8 @@ export async function worktreeState(repo: string, path: string): Promise<Worktre
   let registered = false;
   let locked = false;
   let containsOther = false;
-  for (const wt of await listWorktrees(repo)) {
+  const listed = await listWorktrees(repo).catch(() => [] as { path: string; locked: boolean }[]);
+  for (const wt of listed) {
     const other = await canonical(wt.path);
     if (other === target) {
       registered = true;
@@ -124,6 +120,8 @@ export interface PruneWorktreesOptions {
   targetPath?: string;
   log?: (message: string) => void;
   runPrune?: (repo: string) => Promise<unknown>;
+  listWorktrees?: (repo: string) => Promise<{ path: string; locked: boolean }[]>;
+  skipLock?: boolean;
 }
 
 /** Drop git's records of worktrees whose folders are gone. */
@@ -132,15 +130,20 @@ export async function pruneWorktrees(
   opts: PruneWorktreesOptions = {},
 ): Promise<boolean> {
   const runPrune = opts.runPrune ?? ((dir: string) => git(dir, ["worktree", "prune"]));
-  const genBefore = opts.home ? pendingPruneGeneration(opts.home, repo) : undefined;
+  const readWorktrees = opts.listWorktrees ?? listWorktrees;
+  const execute = () =>
+    opts.skipLock ? runPrune(repo) : withCommonDirLock(repo, "worktree", () => runPrune(repo));
+  const genBefore = opts.home
+    ? pendingPruneGeneration(opts.home, repo, opts.targetPath)
+    : undefined;
   try {
-    await runPrune(repo);
+    await execute();
   } catch (error) {
     opts.log?.(
       `worktree prune deferred for ${repo}: ${error instanceof Error ? error.message : String(error)}`,
     );
     if (opts.home) {
-      await recordPendingPrune(opts.home, repo).catch((recordErr) => {
+      await recordPendingPrune(opts.home, repo, opts.targetPath, opts.log).catch((recordErr) => {
         opts.log?.(
           `worktree prune record failed for ${repo}: ${recordErr instanceof Error ? recordErr.message : String(recordErr)}`,
         );
@@ -151,15 +154,22 @@ export async function pruneWorktrees(
   if (opts.targetPath) {
     const target = await canonical(opts.targetPath);
     let remaining = false;
-    for (const wt of await listWorktrees(repo)) {
-      if ((await canonical(wt.path)) === target) {
-        remaining = true;
-        break;
+    try {
+      for (const wt of await readWorktrees(repo)) {
+        if ((await canonical(wt.path)) === target) {
+          remaining = true;
+          break;
+        }
       }
+    } catch (error) {
+      remaining = true;
+      opts.log?.(
+        `worktree list check failed for ${repo}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
     if (remaining) {
       if (opts.home) {
-        await recordPendingPrune(opts.home, repo).catch((recordErr) => {
+        await recordPendingPrune(opts.home, repo, opts.targetPath, opts.log).catch((recordErr) => {
           opts.log?.(
             `worktree prune record failed for ${repo}: ${recordErr instanceof Error ? recordErr.message : String(recordErr)}`,
           );
@@ -169,11 +179,13 @@ export async function pruneWorktrees(
     }
   }
   if (opts.home) {
-    await clearPendingPrune(opts.home, repo, genBefore).catch((clearErr) => {
-      opts.log?.(
-        `worktree prune clear failed for ${repo}: ${clearErr instanceof Error ? clearErr.message : String(clearErr)}`,
-      );
-    });
+    await clearPendingPrune(opts.home, repo, genBefore, opts.targetPath, opts.log).catch(
+      (clearErr) => {
+        opts.log?.(
+          `worktree prune clear failed for ${repo}: ${clearErr instanceof Error ? clearErr.message : String(clearErr)}`,
+        );
+      },
+    );
   }
   return true;
 }
@@ -192,6 +204,7 @@ export async function removeWorkspace(
   const path = resolve(cmd.path);
   const info = await assertRemovable(cmd, home);
   const registered = info.state === "registered";
+  const wasDetached = registered && (await currentBranch(path)) === null;
   const discardedChanges = registered && cmd.force === true && (await isDirty(path));
   try {
     if (registered && info.locked) {
@@ -208,7 +221,7 @@ export async function removeWorkspace(
       );
     });
   }
-  if (cmd.deleteBranch) {
+  if (cmd.deleteBranch && !wasDetached) {
     await git(cmd.repoPath, ["branch", "-D", cmd.deleteBranch]).catch(() => undefined);
   }
   return { removed: true, ...(discardedChanges ? { discardedChanges } : {}) };

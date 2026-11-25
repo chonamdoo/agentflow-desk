@@ -24,6 +24,7 @@ export * from "./entities/inbox";
 export * from "./entities/project";
 export * from "./entities/session";
 export * from "./events";
+export * from "./evidence-bundle";
 export * from "./execution";
 export * from "./factory";
 export * from "./factory-api";

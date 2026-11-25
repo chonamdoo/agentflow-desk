@@ -63,7 +63,7 @@ export const ProjectRemoveSchema = z
   })
   .strict();
 
-const StartBaseObject = z
+export const StartBaseObject = z
   .object({
     project: SafeIdSchema,
     card: CardIdSchema.optional(),
@@ -86,8 +86,8 @@ const StartBaseObject = z
   })
   .strict();
 
-function refineFlowReason(
-  val: z.infer<typeof StartBaseObject>,
+export function refineFlowReason(
+  val: Partial<z.infer<typeof StartBaseObject>>,
   ctx: z.RefinementCtx,
   requireCompositionOrFlow: boolean,
 ): void {

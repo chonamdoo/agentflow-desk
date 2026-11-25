@@ -36,6 +36,7 @@ const NewAutomationPage = lazyRouteComponent(
   "NewAutomationPage",
 );
 const AutomationsPage = lazyRouteComponent(() => import("@/routes/automations"), "AutomationsPage");
+const BotsPage = lazyRouteComponent(() => import("@/routes/bots"), "BotsPage");
 const FactoryItemPage = lazyRouteComponent(
   () => import("@/routes/factory-item"),
   "FactoryItemPage",
@@ -344,6 +345,7 @@ const routeTree = rootRoute.addChildren([
     }),
     settingsSectionRoute,
     agentsRoute,
+    createRoute({ getParentRoute: () => shell, path: "/bots", component: BotsPage }),
   ]),
   createRoute({ getParentRoute: () => rootRoute, path: "/setup", component: SetupPage }),
   factoryViewRoute,

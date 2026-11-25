@@ -376,6 +376,10 @@ describe("migrations", { timeout: 30_000 }, () => {
           { name: "item_search_ad" },
           { name: "item_search_ai" },
           { name: "item_search_au" },
+          { name: "trg_bot_worktrees_block_retired_insert" },
+          { name: "trg_bot_worktrees_block_retired_update" },
+          { name: "trg_retired_worktree_slugs_no_delete" },
+          { name: "trg_retired_worktree_slugs_no_update" },
         ]);
         database.client.exec(
           "INSERT INTO item_search_fts(item_search_fts) VALUES ('integrity-check')",

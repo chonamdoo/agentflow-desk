@@ -12,6 +12,7 @@ import { UserInput } from "../input";
 import { CHECK_MAX_TIMEOUT_SEC, ProjectConfigFile } from "../project-config";
 import { ProviderInfo, ProviderStatus, RuntimeResponse, SessionOptions } from "../provider";
 import { ProviderHistoryCommandResults, ProviderHistoryCommands } from "../provider-history";
+import { BotWorkspaceCommandResults, BotWorkspaceCommands } from "./bot-workspace";
 import { BrowserCommandResults, BrowserCommands } from "./browser";
 import { BrowserFormCommandResults, BrowserFormCommands } from "./browser-forms";
 import { GitCredential, WorkspaceFsCommandResults, WorkspaceFsCommands } from "./workspace-fs";
@@ -128,6 +129,10 @@ export const RunnerCommand = z.discriminatedUnion("name", [
       path: z.string().optional(),
       branch: z.string().optional(),
       baseRef: z.string().optional(),
+      detachedSha: z
+        .string()
+        .regex(/^[0-9a-fA-F]{7,64}$/)
+        .optional(),
       setupCommands: z.array(z.string()).default([]),
       /** Used for the default worktree path `<home>/wt/<projectSlug>/<sessionShort>`. */
       projectSlug: z
@@ -166,6 +171,29 @@ export const RunnerCommand = z.discriminatedUnion("name", [
           path: [cmd.strategy === "clone" ? "remoteUrl" : "repoPath"],
           message: cmd.strategy === "clone" ? "clone needs remoteUrl" : "repoPath is required",
         });
+      }
+      if (cmd.detachedSha !== undefined) {
+        if (cmd.strategy !== "worktree") {
+          ctx.addIssue({
+            code: "custom",
+            path: ["detachedSha"],
+            message: "detachedSha is only supported with worktree strategy",
+          });
+        }
+        if (cmd.branch !== undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["branch"],
+            message: "detachedSha cannot be combined with branch",
+          });
+        }
+        if (cmd.restoreCheckpoint !== undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["restoreCheckpoint"],
+            message: "detachedSha cannot be combined with restoreCheckpoint",
+          });
+        }
       }
     }),
   /**
@@ -381,6 +409,7 @@ export const RunnerCommand = z.discriminatedUnion("name", [
   }),
   /** `fs.*` and `transfer.*` (`docs/remote-runners.md` §10), defined in `./workspace-fs`. */
   ...WorkspaceFsCommands,
+  ...BotWorkspaceCommands,
 ]);
 export type RunnerCommand = z.infer<typeof RunnerCommand>;
 export type RunnerCommandName = RunnerCommand["name"];
@@ -421,6 +450,10 @@ export const RunnerCommandResults = {
     cwd: z.string(),
     branch: z.string().nullable(),
     created: z.boolean(),
+    detachedSha: z
+      .string()
+      .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+      .optional(),
     /** Parsed `.codeden/project.json`, when present and valid. */
     config: ProjectConfigFile.nullable().optional(),
     /** Setup commands that ran, in order (stops at the first failure). */
@@ -544,6 +577,7 @@ export const RunnerCommandResults = {
   }),
   "mcp.test": McpServerTestResult,
   ...WorkspaceFsCommandResults,
+  ...BotWorkspaceCommandResults,
 } satisfies Record<RunnerCommandName, z.ZodType>;
 
 /** Result type of a command: `RunnerCommandResult<"session.start">`. */

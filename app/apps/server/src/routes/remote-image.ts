@@ -1,5 +1,10 @@
 import { RemoteImageRequest } from "@codeden/contracts";
 import { Hono } from "hono";
+import {
+  assertDestinationAllowed,
+  assertLexicalDestinationAllowed,
+  type SsrfPolicyOptions,
+} from "../security/ssrf-policy";
 import { notFound } from "../services/errors";
 import { type FetchRemoteImage, fetchRemoteImage } from "../services/remote-image";
 import { RemoteImageGrants } from "../services/remote-image-grants";
@@ -9,6 +14,7 @@ export interface RemoteImageRouteOptions {
   /** The downloader (tests script it); `fetchRemoteImage` otherwise. */
   fetchImage?: FetchRemoteImage;
   grants?: RemoteImageGrants;
+  ssrf?: SsrfPolicyOptions;
 }
 
 /**
@@ -19,14 +25,27 @@ export interface RemoteImageRouteOptions {
  * Nothing else fetches: `?url=`, or an unknown, expired or used id, answers 404.
  */
 export function remoteImageRoutes(opts: RemoteImageRouteOptions = {}) {
-  const fetchImage = opts.fetchImage ?? ((url: string) => fetchRemoteImage(url));
+  const fetchImage =
+    opts.fetchImage ?? ((url: string) => fetchRemoteImage(url, { ssrf: opts.ssrf }));
   const grants = opts.grants ?? new RemoteImageGrants();
+  const enforceFullDns = opts.fetchImage === undefined || opts.ssrf !== undefined;
   return new Hono()
-    .post("/", jsonBody(RemoteImageRequest), (c) => c.json(grants.grant(c.req.valid("json").url)))
+    .post("/", jsonBody(RemoteImageRequest), async (c) => {
+      const { url } = c.req.valid("json");
+      assertLexicalDestinationAllowed(url, opts.ssrf);
+      if (enforceFullDns) {
+        await assertDestinationAllowed(url, opts.ssrf);
+      }
+      return c.json(grants.grant(url));
+    })
     .get("/:id", async (c) => {
       const url = grants.take(c.req.param("id"));
       if (url === undefined) {
         throw notFound("This image link has expired; load the image again", "image_not_found");
+      }
+      assertLexicalDestinationAllowed(url, opts.ssrf);
+      if (enforceFullDns) {
+        await assertDestinationAllowed(url, opts.ssrf);
       }
       const image = await fetchImage(url);
       return c.body(new Uint8Array(image.body), 200, {

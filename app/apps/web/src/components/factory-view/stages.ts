@@ -1,5 +1,9 @@
 import {
+  classifyNonActionableWait,
+  classifySupersededStop,
+  extractWorkReference,
   type FactoryNeedKind,
+  type FactoryNonActionableWaitKind,
   type FactoryPrEntry,
   type FactoryStatus,
   type FactoryWorkItem,
@@ -98,6 +102,12 @@ export interface SessionInfo {
   workKey?: string;
 }
 
+export interface ViewSupersededItem {
+  item: FactoryWorkItem;
+  originalRef: string | null;
+  label: string;
+}
+
 export interface ViewCard {
   item: FactoryWorkItem;
   place: ViewPlace;
@@ -112,11 +122,14 @@ export interface ViewCard {
   sessionId: string | null;
   /** What it needs from a person; set on the cards of the "Needs you" lane only. */
   need: ViewNeed | null;
+  waitBadge: string | null;
+  ownerLabel: string | null;
 }
 
 export interface ViewPipeline {
   stages: Record<ViewStageId, ViewCard[]>;
   needsYou: ViewCard[];
+  superseded: ViewSupersededItem[];
   /** Work that waits on a person: the "Needs you" lane, so the header counts what it lists. */
   needsPerson: number;
   /** Failed work (the item, or its agent's session), wherever it is drawn. */
@@ -173,6 +186,77 @@ function openPrNumber(w: FactoryWorkItem, pr: FactoryPrEntry | null): number | n
   return w.ownedPr?.number ?? w.pr?.number ?? null;
 }
 
+function isDraftPr(w: FactoryWorkItem, pr: FactoryPrEntry | null): boolean {
+  return (pr?.pr.state ?? w.ownedPr?.state ?? w.pr?.state) === "draft";
+}
+
+function isSupersededPr(w: FactoryWorkItem, pr: FactoryPrEntry | null): boolean {
+  return (
+    (w.stage === "failed" || w.stage === "rejected") &&
+    pr !== null &&
+    pr.state === "superseded" &&
+    w.ownedPr === null &&
+    (w.pr === null || w.pr.number === pr.pr.number)
+  );
+}
+
+function nonActionableWaitOf(
+  w: FactoryWorkItem,
+  pr: FactoryPrEntry | null,
+  session: SessionInfo | undefined,
+): FactoryNonActionableWaitKind | null {
+  return classifyNonActionableWait(w, {
+    ownsOpenPr: ownsOpenPr(w, pr),
+    prIsDraft: isDraftPr(w, pr),
+    prNote: pr?.note ?? null,
+    agentWaiting: session?.status === "waiting",
+    specPending: w.specApproval === "pending",
+  });
+}
+
+function waitBadgeOf(
+  w: FactoryWorkItem,
+  pr: FactoryPrEntry | null,
+  waitKind: FactoryNonActionableWaitKind | null,
+): string | null {
+  if (!waitKind) return null;
+  if (waitKind === "draft_pr") return "Draft PR";
+  const ref =
+    extractWorkReference(pr?.note) ??
+    extractWorkReference(w.reason) ??
+    extractWorkReference(w.note);
+  return ref ? `Blocked by ${ref}` : "Waiting on dependency";
+}
+
+function roleLabel(role: string, session: SessionInfo | undefined): string {
+  return session?.provider ? `${role} · ${session.provider}` : role;
+}
+
+function ownerLabelOf(
+  w: FactoryWorkItem,
+  pr: FactoryPrEntry | null,
+  sessions: ReadonlyMap<string, SessionInfo>,
+): string | null {
+  if (!w.issue && !w.pr && !pr) return null;
+  if (w.activeSessionId) {
+    const active = sessions.get(w.activeSessionId);
+    const isReviewer =
+      w.activeSessionId === w.reviewerSessionId ||
+      Boolean(active?.workKey?.startsWith("factory:review:"));
+    const isIntegrator = Boolean(active?.workKey?.startsWith("factory:integrate:"));
+    const role = isReviewer ? "Reviewer" : isIntegrator ? "Integrator" : "Builder";
+    return roleLabel(role, active);
+  }
+  if (w.reviewerSessionId && w.stage === "verifying") {
+    return roleLabel("Reviewer", sessions.get(w.reviewerSessionId));
+  }
+  if (w.sessionId && (w.stage === "building" || w.stage === "verifying")) {
+    return roleLabel("Builder", sessions.get(w.sessionId));
+  }
+  if (w.author) return `Author @${w.author}`;
+  return null;
+}
+
 /**
  * What a work item needs from a person, by the factory's one definition (`factoryNeed`): the
  * lane shows these cards and the header counts them. Null when nothing waits on a person.
@@ -188,6 +272,9 @@ export function needOf(
     ownsOpenPr: ownsOpenPr(w, pr),
     recovering: w.recovering,
     prWaitsForYou: pr?.state === "waiting_for_you",
+    prIsDraft: isDraftPr(w, pr),
+    prSuperseded: isSupersededPr(w, pr),
+    prNote: pr?.note ?? null,
     agentWaiting: session?.status === "waiting",
     specPending: w.specApproval === "pending",
   });
@@ -205,8 +292,14 @@ export function placeOf(
   pr: FactoryPrEntry | null,
   now: number,
   need: ViewNeed | null = null,
+  session?: SessionInfo,
 ): ViewPlace | null {
   if (need) return "needs_you";
+  if (
+    classifySupersededStop(w, { prSuperseded: isSupersededPr(w, pr), prNote: pr?.note ?? null })
+  ) {
+    return null;
+  }
   switch (w.stage) {
     case "candidate":
       return "intake";
@@ -223,9 +316,12 @@ export function placeOf(
     case "failed":
       // A failure outside its code goes back by itself, to review when its PR is open (and
       // within the last day, as the server keeps them); others that need nothing are old news.
-      if (!w.recovering) return null;
-      if (ownsOpenPr(w, pr)) return "reviewing";
-      return now - Date.parse(w.finishedAt ?? w.updatedAt) < DAY_MS ? "building" : null;
+      if (w.recovering) {
+        if (ownsOpenPr(w, pr)) return "reviewing";
+        return now - Date.parse(w.finishedAt ?? w.updatedAt) < DAY_MS ? "building" : null;
+      }
+      if (ownsOpenPr(w, pr) && nonActionableWaitOf(w, pr, session)) return "reviewing";
+      return null;
     default:
       // Ignored (counted on Intake), rejected and reverted (counted in the stats); escalated
       // work always needs you.
@@ -240,6 +336,12 @@ export function stateOf(
   session: SessionInfo | undefined,
 ): CardState {
   if (w.stage === "escalated" || isStuck(w, pr)) return "person";
+  if (
+    classifySupersededStop(w, { prSuperseded: isSupersededPr(w, pr), prNote: pr?.note ?? null })
+  ) {
+    return "waiting";
+  }
+  if (nonActionableWaitOf(w, pr, session)) return "waiting";
   if (w.stage === "failed") return "failed";
   // Its spec waits for a person's approval before it is built.
   if (w.stage === "building" && w.specApproval === "pending") return "person";
@@ -284,6 +386,7 @@ export function viewPipeline(
     merged: [],
   };
   const needsYou: ViewCard[] = [];
+  const superseded: ViewSupersededItem[] = [];
   const seen = new Set<string>();
   // `viewRecent` holds the finished work the view needs beyond the capped `recent` list.
   for (const w of [...f.backlog, ...f.inProgress, ...f.viewRecent, ...f.recent]) {
@@ -292,8 +395,26 @@ export function viewPipeline(
     const pr = currentPr(w, f.pullRequests);
     const sessionId = w.activeSessionId ?? w.sessionId;
     const session = sessionId ? sessions.get(sessionId) : undefined;
+    const supersededStop = classifySupersededStop(w, {
+      prSuperseded: isSupersededPr(w, pr),
+      prNote: pr?.note ?? null,
+    });
+    if (supersededStop) {
+      const at = Date.parse(w.finishedAt ?? w.updatedAt);
+      if (now - at < DAY_MS) {
+        superseded.push({
+          item: w,
+          originalRef: supersededStop.originalRef,
+          label: supersededStop.originalRef
+            ? `Superseded by ${supersededStop.originalRef}`
+            : (w.reason ?? w.note ?? "Stopped (superseded)"),
+        });
+      }
+      continue;
+    }
+    const waitKind = nonActionableWaitOf(w, pr, session);
     const need = needOf(w, pr, session, now);
-    const place = placeOf(w, pr, now, need);
+    const place = placeOf(w, pr, now, need, session);
     if (!place) continue;
     const card: ViewCard = {
       item: w,
@@ -304,6 +425,8 @@ export function viewPipeline(
       since: w.stepSince ?? w.updatedAt,
       sessionId,
       need,
+      waitBadge: waitBadgeOf(w, pr, waitKind),
+      ownerLabel: ownerLabelOf(w, pr, sessions),
     };
     (place === "needs_you" ? needsYou : stages[place]).push(card);
   }
@@ -334,8 +457,10 @@ export function viewPipeline(
   return {
     stages,
     needsYou,
+    superseded,
     needsPerson: needsYou.length,
-    failed: all.filter((c) => c.state === "failed" || c.item.stage === "failed").length,
+    failed: all.filter((c) => c.state === "failed" || (c.item.stage === "failed" && !c.waitBadge))
+      .length,
   };
 }
 

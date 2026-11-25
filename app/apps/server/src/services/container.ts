@@ -23,13 +23,28 @@ import { noSandboxes, type SandboxService } from "../execution/sandboxes";
 import { ToolRegistry } from "../mcp/registry";
 import { McpTokenStore } from "../mcp/tokens";
 import { allTools } from "../mcp/tools";
+import { wrapBrowserToolsWithCommitGate } from "../mcp/tools/browser";
+import {
+  type BrowserTargetBinding,
+  type ComputerBrowserStep,
+  ComputerCommitGate,
+  computeBrowserTargetBinding,
+  createComputerCommitTool,
+} from "../mcp/tools/computer-commit-gate";
 import type { HomePaths } from "../paths";
 import type { SettingsStore } from "../settings-store";
+import { StudioStore } from "../studios/studio-store";
 import { AgentConfigService } from "./agent-config/agent-config-service";
 import { reportedCommands } from "./agent-config/slash-commands";
 import { ArtifactService } from "./artifacts";
 import { AutomationService, type AutomationServiceDeps } from "./automations/automation-service";
+import {
+  BackgroundRunPower,
+  createFailClosedPowerStateProvider,
+  type PowerStateProvider,
+} from "./automations/power-gate";
 import { BrowserService } from "./browser/browser-service";
+import { badRequest } from "./errors";
 import { type Exec, runTool } from "./exec";
 import { type FactoryOptions, FactoryService } from "./factory/factory-service";
 import { type FactoryGithub, GithubFactoryPort } from "./factory/github-port";
@@ -157,6 +172,9 @@ export interface ServicesOptions {
     Parameters<typeof createAfRuntime>[0],
     "db" | "invoker" | "getHostId" | "isProjectionReady" | "onBackoffChanged"
   >;
+  computerCommitGate?: ComputerCommitGate;
+  studioStore?: StudioStore;
+  powerStateProvider?: PowerStateProvider;
   log?: (message: string) => void;
 }
 
@@ -202,6 +220,9 @@ export interface AppServices {
   artifacts: ArtifactService;
   /** Session browsers in the runner (§12.2), for the panel and the agent tools. */
   browser: BrowserService;
+  computerCommitGate: ComputerCommitGate;
+  studios: StudioStore;
+  backgroundPower: BackgroundRunPower;
   /** `generate_image` engines, caps and the settings test (§12.5). */
   images: ImageService;
   /** Optional cloud text to speech and transcription (§11.3). */
@@ -610,6 +631,11 @@ export function createServices(opts: ServicesOptions): AppServices {
       settings: () => opts.settings.get(),
       log: opts.log,
     }),
+    computerCommitGate: opts.computerCommitGate ?? new ComputerCommitGate(),
+    studios: opts.studioStore ?? new StudioStore({ home: opts.paths.home }),
+    backgroundPower: new BackgroundRunPower(
+      opts.powerStateProvider ?? createFailClosedPowerStateProvider(),
+    ),
     updates: createUpdates(opts, flags),
     images: new ImageService({
       registry: opts.imageEngines ?? defaultImageEngines(opts.secrets),
@@ -700,8 +726,126 @@ export function createServices(opts: ServicesOptions): AppServices {
     workspaceFs: (session) =>
       workspaceFsFor({ runner: opts.runner, runners, home: opts.paths.home }, session),
   };
-  services.tools = new ToolRegistry(allTools, services, opts.log);
+  const computerCommitTool = createComputerCommitTool({
+    gate: services.computerCommitGate,
+    readLiveTarget: async ({
+      sessionId,
+      step,
+    }): Promise<Partial<BrowserTargetBinding> | undefined> => {
+      const state = await services.browser.tabs(sessionId);
+      if (!state.open || state.tabs.length === 0) return undefined;
+      const activeTab = state.tabs.find((tab) => tab.active) ?? state.tabs[0];
+      if (!activeTab?.url) return undefined;
+      let parsed: URL;
+      try {
+        parsed = new URL(activeTab.url);
+      } catch {
+        return undefined;
+      }
+      const liveBinding = computeBrowserTargetBinding({
+        ...step,
+        url: parsed.toString(),
+      });
+      return {
+        origin: liveBinding.origin,
+        url: liveBinding.url,
+        targetHash: liveBinding.targetHash,
+        tabId: activeTab.tabId,
+      };
+    },
+    dispatchStep: async ({ sessionId, step, destination, liveTabId }) =>
+      dispatchComputerBrowserStep(
+        services.browser,
+        sessionId,
+        step,
+        destination.url.toString(),
+        liveTabId,
+      ),
+  });
+  services.tools = new ToolRegistry(
+    [...wrapBrowserToolsWithCommitGate(allTools), computerCommitTool],
+    services,
+    opts.log,
+  );
   return services;
+}
+
+async function dispatchComputerBrowserStep(
+  browser: BrowserService,
+  sessionId: string,
+  step: ComputerBrowserStep,
+  validatedUrl: string,
+  tabId?: string,
+): Promise<string> {
+  if (step.action === "navigate") {
+    const res = await browser.agentNavigate(sessionId, validatedUrl, tabId);
+    return JSON.stringify({
+      action: step.action,
+      url: res.url ?? validatedUrl,
+      status: res.status ?? null,
+    });
+  }
+  if (step.action === "snapshot") {
+    const snap = await browser.agentCommand({ name: "browser.snapshot", sessionId, tabId });
+    return `${snap.title} - ${snap.url}\n${snap.snapshot}`;
+  }
+  if (step.action === "screenshot") {
+    const shot = await browser.agentCommand({ name: "browser.screenshot", sessionId, tabId });
+    return JSON.stringify({ action: step.action, bytes: shot.data?.length ?? 0 });
+  }
+  if (step.action === "click") {
+    if (!step.ref) {
+      throw badRequest("computer_browser_step click requires ref", "missing_browser_ref");
+    }
+    await browser.agentCommand({ name: "browser.click", sessionId, ref: step.ref, tabId });
+    return `Clicked ${step.ref}`;
+  }
+  if (step.action === "type") {
+    await browser.agentCommand({
+      name: "browser.type",
+      sessionId,
+      ref: step.ref,
+      text: step.text ?? "",
+      submit: step.submitsForm,
+      tabId,
+    });
+    return "Typed text";
+  }
+  if (step.action === "press") {
+    await browser.agentCommand({
+      name: "browser.press",
+      sessionId,
+      key: step.key ?? "Enter",
+      tabId,
+    });
+    return `Pressed ${step.key ?? "Enter"}`;
+  }
+  if (step.action === "accept_dialog") {
+    const dialogId = typeof step.args?.dialogId === "string" ? step.args.dialogId : "";
+    if (!dialogId) {
+      throw badRequest(
+        "computer_browser_step accept_dialog requires args.dialogId",
+        "missing_dialog_id",
+      );
+    }
+    await browser.agentCommand({ name: "browser.dialog", sessionId, dialogId, accept: true });
+    return "Accepted dialog";
+  }
+  if (step.action === "evaluate") {
+    const expression =
+      typeof step.args?.expression === "string" ? step.args.expression : (step.text ?? "null");
+    const evalRes = await browser.agentCommand({
+      name: "browser.evaluate",
+      sessionId,
+      expression,
+      tabId,
+    });
+    return JSON.stringify(evalRes);
+  }
+  throw badRequest(
+    `Unsupported computer_browser_step action: ${step.action}`,
+    "unsupported_browser_action",
+  );
 }
 
 /** The built-in image engines, reading Gemini and OpenAI keys from the OS keychain. */

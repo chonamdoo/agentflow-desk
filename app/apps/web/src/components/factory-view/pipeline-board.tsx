@@ -1,4 +1,5 @@
 import type { FactoryStatus } from "@codeden/contracts";
+import { Link } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, UserRound } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { InfoHint } from "@/components/common/info-hint";
@@ -9,6 +10,7 @@ import { useWide } from "./hooks";
 import { NeedsYouCard } from "./need-actions";
 import { ScoutCard } from "./scout-card";
 import {
+  cardNumber,
   describeMoves,
   NEEDS_YOU_LABEL,
   placesOf,
@@ -17,6 +19,7 @@ import {
   type ViewPipeline,
   type ViewPlace,
   type ViewStageId,
+  type ViewSupersededItem,
 } from "./stages";
 import { ViewCardButton } from "./view-card";
 
@@ -229,23 +232,110 @@ function NeedsYou({
   );
 }
 
+function ScopeBanner({
+  projectId,
+  refreshing,
+  hasFactoryWork,
+  activeProjectSessionsCount,
+}: {
+  projectId: string;
+  refreshing: boolean;
+  hasFactoryWork: boolean;
+  activeProjectSessionsCount: number;
+}) {
+  if (hasFactoryWork) return null;
+  if (refreshing) {
+    return (
+      <div
+        role="status"
+        data-testid="factory-view-scope-banner"
+        data-scope="refreshing"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface/60 px-3 py-2 text-xs text-muted-foreground"
+      >
+        <span>Refreshing factory pipeline...</span>
+      </div>
+    );
+  }
+  if (activeProjectSessionsCount > 0) {
+    return (
+      <div
+        role="status"
+        data-testid="factory-view-scope-banner"
+        data-scope="project-active"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/[0.04] px-3 py-2 text-xs"
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-medium text-foreground">No factory-owned work in progress</span>
+          <span className="text-muted-foreground">
+            · {activeProjectSessionsCount} active project session
+            {activeProjectSessionsCount === 1 ? "" : "s"} outside the factory
+          </span>
+        </div>
+        <Link
+          to="/projects/$projectId"
+          params={{ projectId }}
+          className="shrink-0 font-medium text-primary hover:underline"
+        >
+          View project activity
+        </Link>
+      </div>
+    );
+  }
+  return (
+    <div
+      role="status"
+      data-testid="factory-view-scope-banner"
+      data-scope="idle"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface/60 px-3 py-2 text-xs text-muted-foreground"
+    >
+      <span>No active project work</span>
+    </div>
+  );
+}
+
+function SupersededStrip({ items }: { items: ViewSupersededItem[] }) {
+  if (items.length === 0) return null;
+  return (
+    <section
+      aria-label="Stopped and superseded items"
+      data-testid="factory-view-superseded"
+      className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border/80 bg-surface/40 px-3 py-1.5 text-2xs text-muted-foreground"
+    >
+      <span className="font-medium">Stopped / superseded ({items.length})</span>
+      {items.map((entry) => (
+        <span key={entry.item.id} className="truncate">
+          {cardNumber(entry.item)} · {entry.label}
+        </span>
+      ))}
+    </section>
+  );
+}
+
 /** The Factory view's pipeline: Intake → Identify type → Building → Reviewing → Merge queue → Merged. */
 export function PipelineBoard({
   f,
   pipeline,
   now,
   onOpen,
+  refreshing = false,
+  activeProjectSessionsCount = 0,
 }: {
   f: FactoryStatus;
   pipeline: ViewPipeline;
   now: number;
   onOpen: (card: ViewCard) => void;
+  refreshing?: boolean;
+  activeProjectSessionsCount?: number;
 }) {
   const wide = useWide();
   const announcement = useMoveAnnouncement(pipeline);
   const scout = f.mode === "dark_factory" ? f.scout : null;
   const ignored = f.ignored.length;
   const extra = (id: ViewStageId) => (id === "intake" ? (scout ? 1 : 0) : 0);
+  const hasFactoryWork =
+    pipeline.needsYou.length > 0 ||
+    VIEW_STAGES.some((stage) => pipeline.stages[stage.id].length > 0) ||
+    Boolean(scout);
   return (
     <div className={cn("flex min-h-0 flex-col gap-3", wide && "flex-1")}>
       <div
@@ -263,6 +353,13 @@ export function PipelineBoard({
         wide={wide}
         projectId={f.projectId}
       />
+      <ScopeBanner
+        projectId={f.projectId}
+        refreshing={refreshing}
+        hasFactoryWork={hasFactoryWork}
+        activeProjectSessionsCount={activeProjectSessionsCount}
+      />
+      <SupersededStrip items={pipeline.superseded} />
       <div
         // Six columns that never squeeze a card below a readable width: past that the pipeline
         // scrolls sideways instead.

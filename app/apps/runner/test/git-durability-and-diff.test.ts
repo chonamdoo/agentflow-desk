@@ -6,8 +6,10 @@ import { diffWorkingTree, mergeBase } from "../src/git/diff";
 import { diff as gitDiff } from "../src/git/ops";
 import { ProcessSupervisor } from "../src/process/supervisor";
 import {
+  MAX_PENDING_PRUNES,
   pendingPruneGeneration,
   pendingPrunesFile,
+  readPendingPruneEntries,
   readPendingPrunes,
   recordPendingPrune,
   retryPendingPrunes,
@@ -218,7 +220,7 @@ describe("worktree metadata prune durability (#41386)", () => {
     expect(pendingPruneGeneration(home, repo)).toBe(0);
   });
 
-  it("treats only ENOENT as empty and surfaces corrupt or unreadable pending-prunes files", async () => {
+  it("quarantines corrupt JSON for recovery, surfaces real IO errors, evicts past cap, and keeps markers until target is absent", async () => {
     const home = tempDir("codeden-prune-corrupt-home-");
     dirs.push(home);
     homes.push(home);
@@ -231,9 +233,16 @@ describe("worktree metadata prune durability (#41386)", () => {
     mkdirSync(resolve(home, "wt"), { recursive: true });
     writeFileSync(file, "{ not valid json");
 
-    await expect(readPendingPrunes(home)).rejects.toThrow();
-    await expect(recordPendingPrune(home, repo)).rejects.toThrow();
-    await expect(retryPendingPrunes(home)).rejects.toThrow();
+    const logs: string[] = [];
+    expect(await readPendingPrunes(home, (msg) => logs.push(msg))).toEqual([]);
+    expect(logs.some((msg) => msg.includes("corrupt"))).toBe(true);
+    const quarantined = readdirSync(resolve(home, "wt")).filter((name) =>
+      name.startsWith(".pending-prunes.json.corrupt."),
+    );
+    expect(quarantined.length).toBe(1);
+
+    await recordPendingPrune(home, repo);
+    expect(await readPendingPrunes(home)).toEqual([repo]);
 
     rmSync(file, { force: true });
     mkdirSync(file, { recursive: true });
@@ -242,6 +251,86 @@ describe("worktree metadata prune durability (#41386)", () => {
 
     rmSync(file, { recursive: true, force: true });
     expect(await readPendingPrunes(home)).toEqual([]);
+
+    writeFileSync(file, `${JSON.stringify([repo])}\n`, { mode: 0o600 });
+    expect(await readPendingPruneEntries(home)).toEqual([{ repo }]);
+    rmSync(file, { force: true });
+
+    const targetPath = resolve(home, "wt", "demo", "sess-keep");
+    const listFailed = await pruneWorktrees(repo, {
+      home,
+      targetPath,
+      runPrune: async () => undefined,
+      listWorktrees: async () => {
+        throw new Error("git worktree list failed");
+      },
+    });
+    expect(listFailed).toBe(false);
+    expect(await readPendingPruneEntries(home)).toEqual([{ repo, target: targetPath }]);
+
+    const stillRegistered = await retryPendingPrunes(home, {
+      runPrune: async () => undefined,
+      listWorktrees: async () => [{ path: targetPath, locked: false }],
+    });
+    expect(stillRegistered).toEqual({ pruned: [], remaining: [repo] });
+    expect(await readPendingPruneEntries(home)).toEqual([{ repo, target: targetPath }]);
+
+    const listStillBroken = await retryPendingPrunes(home, {
+      runPrune: async () => undefined,
+      listWorktrees: async () => {
+        throw new Error("still failing");
+      },
+    });
+    expect(listStillBroken).toEqual({ pruned: [], remaining: [repo] });
+
+    const cleared = await retryPendingPrunes(home, {
+      runPrune: async () => undefined,
+      listWorktrees: async () => [{ path: repo, locked: false }],
+    });
+    expect(cleared).toEqual({ pruned: [repo], remaining: [] });
+    expect(await readPendingPruneEntries(home)).toEqual([]);
+
+    const targetA = resolve(home, "wt", "demo", "sess-a");
+    const targetB = resolve(home, "wt", "demo", "sess-b");
+    await recordPendingPrune(home, repo, targetA);
+    await recordPendingPrune(home, repo, targetB);
+    let pruneCalls = 0;
+    let listCalls = 0;
+    const grouped = await retryPendingPrunes(home, {
+      runPrune: async () => {
+        pruneCalls += 1;
+      },
+      listWorktrees: async () => {
+        listCalls += 1;
+        return [{ path: targetB, locked: false }];
+      },
+    });
+    expect(pruneCalls).toBe(1);
+    expect(listCalls).toBe(1);
+    expect(grouped).toEqual({ pruned: [repo], remaining: [repo] });
+    expect(await readPendingPruneEntries(home)).toEqual([{ repo, target: targetB }]);
+    await retryPendingPrunes(home, {
+      runPrune: async () => undefined,
+      listWorktrees: async () => [],
+    });
+
+    const capHome = tempDir("codeden-prune-cap-home-");
+    dirs.push(capHome);
+    homes.push(capHome);
+    const seedEntries = Array.from({ length: MAX_PENDING_PRUNES }, (_, idx) => ({
+      repo: resolve(capHome, `repo-${idx}`),
+    }));
+    mkdirSync(resolve(capHome, "wt"), { recursive: true });
+    writeFileSync(pendingPrunesFile(capHome), `${JSON.stringify(seedEntries)}\n`, { mode: 0o600 });
+
+    const capLogs: string[] = [];
+    const newestRepo = resolve(capHome, "repo-newest");
+    await recordPendingPrune(capHome, newestRepo, undefined, (msg) => capLogs.push(msg));
+    const afterCap = await readPendingPruneEntries(capHome);
+    expect(afterCap).toHaveLength(MAX_PENDING_PRUNES);
+    expect(afterCap.some((entry) => entry.repo === newestRepo)).toBe(true);
+    expect(afterCap.some((entry) => entry.repo === resolve(capHome, "repo-0"))).toBe(false);
+    expect(capLogs.some((msg) => msg.includes("evicted oldest entry"))).toBe(true);
   });
 });
 

@@ -79,6 +79,9 @@ export class RelayConnection {
     this.watched.clear();
     for (const set of this.pending.values()) for (const p of set) clearTimeout(p.timer);
     this.pending.clear();
+    this.pages.clear();
+    this.children.clear();
+    this.browserSessions.clear();
   }
 
   private async dispatch(id: number, method: string, params: Json, sessionId: string) {
@@ -230,6 +233,7 @@ export class RelayConnection {
       const ms = this.opts.captureTimeoutMs ?? CAPTURE_TIMEOUT_MS;
       entry.timer = setTimeout(() => {
         if (!set.delete(entry)) return;
+        if (set.size === 0 && this.pending.get(target) === set) this.pending.delete(target);
         this.fail(id, sessionId, new CdpError(`${method} timed out after ${ms}ms`));
       }, ms);
       entry.timer.unref?.();
@@ -241,6 +245,7 @@ export class RelayConnection {
       if (set.delete(entry)) this.fail(id, sessionId, error);
     } finally {
       clearTimeout(entry.timer);
+      if (set.size === 0 && this.pending.get(target) === set) this.pending.delete(target);
     }
   }
 

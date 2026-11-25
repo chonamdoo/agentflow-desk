@@ -137,7 +137,7 @@ function isLoopbackOnlyPath(path: string, loopbackOnlyPaths?: ReadonlySet<string
 }
 
 function isTailscaleDeniedPath(method: string, path: string): boolean {
-  if (path === "/ws/terminal" || path.startsWith("/ws/terminal/")) return true;
+  if (path.startsWith("/ws/")) return true;
   if (path === "/api/shutdown" || path.startsWith("/api/shutdown/")) return true;
   if (path === "/api/secrets" || path.startsWith("/api/secrets/")) return true;
   if (path === "/api/files" || path.startsWith("/api/files/")) return true;
@@ -148,10 +148,13 @@ function isTailscaleDeniedPath(method: string, path: string): boolean {
   if (path === "/api/setup" || path.startsWith("/api/setup/")) return true;
   if (path === "/api/updates" || path.startsWith("/api/updates/")) return true;
   if (path === "/api/execution" || path.startsWith("/api/execution/")) return true;
-  if (path === "/api/network/tailscale" || path.startsWith("/api/network/tailscale/")) return true;
-  if (path === "/api/network/password") return true;
-  if (path === "/api/network/devices" && method === "DELETE") return true;
-  if (path === "/api/network" && method !== "GET" && method !== "HEAD") return true;
+  if (path === "/api/network" || path.startsWith("/api/network/")) return true;
+  if (path === "/api/webhooks" || path.startsWith("/api/webhooks/")) return true;
+  if (path === "/api/automations/precheck" || path.startsWith("/api/automations/precheck/")) {
+    return true;
+  }
+  if (path === "/api/channels/pairings" || path.startsWith("/api/channels/pairings/")) return true;
+  if (path === "/api/channels/tickets" || path.startsWith("/api/channels/tickets/")) return true;
   if (
     method !== "GET" &&
     method !== "HEAD" &&
@@ -318,6 +321,18 @@ async function tailscaleGate(
         error: {
           code: "mobile_scope_denied",
           message: "This endpoint is restricted to the local machine.",
+        },
+      },
+      403,
+    );
+  }
+
+  if (path !== "/ws" && c.req.header("upgrade")?.trim()) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "Only the primary event WebSocket is reachable over Tailscale.",
         },
       },
       403,
