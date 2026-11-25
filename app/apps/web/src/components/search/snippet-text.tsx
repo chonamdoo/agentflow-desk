@@ -1,22 +1,25 @@
 import type { SnippetPart } from "@codeden/contracts";
 import { cn } from "@/lib/utils";
 
-/** A search snippet with its matches highlighted. Plain text only: parts are never HTML. */
 export function SnippetText({ parts, className }: { parts: SnippetPart[]; className?: string }) {
+  let offset = 0;
+  const keyed = parts.map((part) => {
+    const key = `${offset}:${part.match ? "m" : "t"}:${part.text.length}`;
+    offset += part.text.length;
+    return { key, part };
+  });
   return (
     <span className={cn("min-w-0", className)}>
-      {parts.map((part, i) =>
+      {keyed.map(({ key, part }) =>
         part.match ? (
           <mark
-            // biome-ignore lint/suspicious/noArrayIndexKey: parts are static text in order.
-            key={i}
+            key={key}
             className="rounded-[3px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_24%,transparent)] px-0.5 font-medium text-foreground"
           >
             {part.text}
           </mark>
         ) : (
-          // biome-ignore lint/suspicious/noArrayIndexKey: parts are static text in order.
-          <span key={i}>{part.text}</span>
+          <span key={key}>{part.text}</span>
         ),
       )}
     </span>

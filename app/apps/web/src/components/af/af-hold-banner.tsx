@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { AlertOctagon, CheckCircle2, PauseCircle, ShieldAlert } from "lucide-react";
+import { AlertOctagon, CheckCircle2, Pause, PauseCircle, ShieldAlert, Square } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -11,8 +11,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useClient } from "@/lib/api";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { cn } from "@/lib/utils";
 import { afPendingMessage } from "./af-feedback";
 
 export function AfHoldBanner({
@@ -223,16 +225,25 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
   );
 }
 
-export function AfGlobalHoldButton({ compact = false }: { compact?: boolean }) {
+export function AfGlobalHoldButton({
+  compact = false,
+  variant = "default",
+  activeRuns = 0,
+  limitedGrade = null,
+}: {
+  compact?: boolean;
+  variant?: "default" | "statusbar";
+  activeRuns?: number;
+  limitedGrade?: string | null;
+}) {
   const client = useClient();
   const queryClient = useQueryClient();
   const afState = useSnapshotData((s) => s.af, undefined);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  if (!afState) return null;
-
-  const globalHold = afState.hold ?? null;
+  const globalHold = afState?.hold ?? null;
 
   const applyGlobalHold = async (mode: "pause" | "cancel" | "clear") => {
     setBusy(true);
@@ -256,6 +267,207 @@ export function AfGlobalHoldButton({ compact = false }: { compact?: boolean }) {
       setBusy(false);
     }
   };
+
+  if (variant === "statusbar") {
+    const idle = activeRuns === 0 && !globalHold;
+    const tooltip = globalHold
+      ? `Global hold active (${globalHold.mode}) — click to resume or escalate`
+      : activeRuns === 0
+        ? "Nothing running right now — start a run to pause or stop it here"
+        : `Pause new work or cancel ${activeRuns} active ${activeRuns === 1 ? "run" : "runs"}`;
+
+    return (
+      <>
+        <Popover open={menuOpen} onOpenChange={setMenuOpen}>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              data-testid="statusbar-stop-trigger"
+              data-idle={idle ? "true" : undefined}
+              data-hold={globalHold ? globalHold.mode : undefined}
+              aria-label="Global pause or stop"
+              title={tooltip}
+              disabled={busy}
+              className={cn(
+                "sb-stop transition-opacity hover:bg-s3 hover:text-fg",
+                idle && "opacity-45",
+                globalHold &&
+                  "text-[var(--needs)] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs)_44%,transparent)]",
+              )}
+            >
+              <Pause className="size-3 fill-current" />
+            </button>
+          </PopoverTrigger>
+          <PopoverContent
+            side="top"
+            align="end"
+            sideOffset={8}
+            data-testid="statusbar-stop-menu"
+            className="w-80 gap-0 overflow-hidden p-0"
+          >
+            {idle ? (
+              <div
+                data-testid="statusbar-stop-empty"
+                className="grid grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left"
+              >
+                <span className="mt-1 flex justify-center">
+                  <span className="size-2.5 rounded-full bg-fg4" />
+                </span>
+                <div>
+                  <div className="text-[12.5px] font-medium text-fg2">Nothing running to stop</div>
+                  <p className="mt-1 text-2xs leading-relaxed text-fg3">
+                    No runs are active right now. Start a session or run to pause new work or cancel
+                    active runs from here.
+                  </p>
+                </div>
+              </div>
+            ) : globalHold ? (
+              <div className="divide-y divide-[var(--line)]">
+                <button
+                  type="button"
+                  disabled={busy || !afState}
+                  data-testid="af-global-hold-button-clear"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void applyGlobalHold("clear");
+                  }}
+                  className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left transition-colors hover:bg-s2 disabled:opacity-40"
+                >
+                  <CheckCircle2 className="mt-0.5 size-4 text-[var(--needs)]" />
+                  <div>
+                    <div className="text-[12.5px] font-medium text-fg">Resume all work</div>
+                    <p className="mt-1 text-2xs leading-relaxed text-fg3">
+                      Clears the global {globalHold.mode} hold so new turns and scheduled
+                      automations can start again.
+                    </p>
+                  </div>
+                </button>
+                {globalHold.mode === "pause" && afState && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    data-testid="af-global-hold-cancel-trigger"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setCancelDialogOpen(true);
+                    }}
+                    className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left transition-colors hover:bg-s2 disabled:opacity-40"
+                  >
+                    <Square className="mt-0.5 size-3.5 fill-current text-[var(--failed)]" />
+                    <div>
+                      <div className="text-[12.5px] font-medium text-[var(--failed)]">
+                        Stop active runs too
+                      </div>
+                      <p className="mt-1 text-2xs leading-relaxed text-fg3">
+                        Sends cancel to {activeRuns} active {activeRuns === 1 ? "run" : "runs"}.
+                        {limitedGrade
+                          ? ` In Grade ${limitedGrade}, child processes are not guaranteed to be gone.`
+                          : ""}
+                      </p>
+                    </div>
+                  </button>
+                )}
+              </div>
+            ) : afState ? (
+              <div className="divide-y divide-[var(--line)]">
+                <button
+                  type="button"
+                  disabled={busy}
+                  data-testid="af-global-hold-pause"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void applyGlobalHold("pause");
+                  }}
+                  className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left transition-colors hover:bg-s2 disabled:opacity-40"
+                >
+                  <Pause className="mt-0.5 size-4 text-fg3" />
+                  <div>
+                    <div className="text-[12.5px] font-medium text-fg">Pause new work only</div>
+                    <p className="mt-1 text-2xs leading-relaxed text-fg3">
+                      {activeRuns} active {activeRuns === 1 ? "run finishes" : "runs finish"}{" "}
+                      cleanly. New turns and scheduled automations do not start.
+                    </p>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  data-testid="af-global-hold-cancel-trigger"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setCancelDialogOpen(true);
+                  }}
+                  className="grid w-full grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left transition-colors hover:bg-s2 disabled:opacity-40"
+                >
+                  <Square className="mt-0.5 size-3.5 fill-current text-[var(--failed)]" />
+                  <div>
+                    <div className="text-[12.5px] font-medium text-[var(--failed)]">
+                      Stop active runs too
+                    </div>
+                    <p className="mt-1 text-2xs leading-relaxed text-fg3">
+                      Sends cancel to {activeRuns} active {activeRuns === 1 ? "run" : "runs"}.
+                      {limitedGrade
+                        ? ` In Grade ${limitedGrade}, child processes are not guaranteed to be gone.`
+                        : ""}
+                    </p>
+                  </div>
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left">
+                <Pause className="mt-0.5 size-4 text-fg3" />
+                <div>
+                  <div className="text-[12.5px] font-medium text-fg2">
+                    {activeRuns} active {activeRuns === 1 ? "session" : "sessions"}
+                  </div>
+                  <p className="mt-1 text-2xs leading-relaxed text-fg3">
+                    Stop individual sessions from their thread header, or use E-Stop in the top bar
+                    for an emergency halt.
+                  </p>
+                </div>
+              </div>
+            )}
+          </PopoverContent>
+        </Popover>
+
+        {afState && (!globalHold || globalHold.mode === "pause") && (
+          <Dialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
+            <DialogContent data-testid="af-global-cancel-hold-dialog">
+              <DialogHeader>
+                <DialogTitle>전체 중단 · 보류 확인</DialogTitle>
+                <DialogDescription>
+                  등록된 모든 저장소의 작업을 취소하고 전체 보류 상태로 전환하시겠습니까? 진행 중인
+                  모든 프로세스가 중단됩니다.
+                </DialogDescription>
+              </DialogHeader>
+              <DialogFooter>
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => setCancelDialogOpen(false)}
+                >
+                  닫기
+                </Button>
+                <Button
+                  variant="destructive"
+                  disabled={busy}
+                  onClick={async () => {
+                    setCancelDialogOpen(false);
+                    await applyGlobalHold("cancel");
+                  }}
+                  data-testid="af-global-cancel-hold-confirm"
+                >
+                  전체 중단 · 보류 실행
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        )}
+      </>
+    );
+  }
+
+  if (!afState) return null;
 
   const cancelTrigger = (
     <Button
