@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AfScope, SessionOptions } from "@codeden/contracts";
@@ -329,9 +329,27 @@ describe("ACP resumeMethod and fail-closed resume", () => {
   });
 
   it("fails closed on resume failure when afScope is active instead of falling back to session/new", async () => {
+    const fakeAf = join(dir, "fake-af.sh");
+    writeFileSync(
+      fakeAf,
+      [
+        "#!/bin/sh",
+        'while [ "$#" -gt 0 ]; do',
+        '  if [ "$1" = "--" ]; then shift; break; fi',
+        "  shift",
+        "done",
+        'exec "$@"',
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    chmodSync(fakeAf, 0o755);
     const scoped = new AcpSession(
       baseSessionOptions({
-        afScope: SAMPLE_AF_SCOPE,
+        afScope: {
+          ...SAMPLE_AF_SCOPE,
+          statusFile: join(dir, "af-status.json"),
+          afPath: fakeAf,
+        },
         resumeToken: "tok-scoped-lost",
         env: { HARNESS_LOAD_BEHAVIOR: "fail" },
       }),

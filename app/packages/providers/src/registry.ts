@@ -1,10 +1,15 @@
 import type { ProviderInfo } from "@codeden/contracts";
+import {
+  GenericAcpAdapter,
+  type GenericAcpAdapterOptions,
+  type GenericAcpConfig,
+} from "./acp/generic-adapter";
 import { type ProviderAdapter, providerInfo, type RefreshModelsOptions } from "./adapter";
-import { AgyAdapter } from "./agy/adapter";
 import { ClaudeAdapter } from "./claude/adapter";
 import { CodexAdapter } from "./codex/adapter";
 import { CursorAdapter } from "./cursor/adapter";
 import { GeminiAdapter } from "./gemini/adapter";
+import { GrokAdapter } from "./grok/adapter";
 import { OpenCodeAdapter } from "./opencode/adapter";
 
 /** The set of adapters a runner has loaded, keyed by id. */
@@ -22,6 +27,15 @@ export class ProviderRegistry {
     }
     this.adapters.set(adapter.id, adapter);
     adapter.onModelsChanged?.(() => this.notify());
+  }
+
+  registerGenericAcp(
+    config: GenericAcpConfig,
+    options?: GenericAcpAdapterOptions,
+  ): GenericAcpAdapter {
+    const adapter = new GenericAcpAdapter(config, options);
+    this.register(adapter);
+    return adapter;
   }
 
   get(id: string): ProviderAdapter | undefined {
@@ -56,21 +70,21 @@ export class ProviderRegistry {
       try {
         listener();
       } catch {
-        // One failing listener must not stop the others.
+        void 0;
       }
     }
   }
 }
 
-/** Fresh instances of the built-in real providers (Claude Code, Codex, OpenCode, Cursor, Gemini CLI). */
+/** Fresh instances of the built-in real providers (Claude Code, Codex, OpenCode, Cursor, Gemini CLI, Grok). */
 export function builtinProviders(): ProviderAdapter[] {
   return [
     new ClaudeAdapter(),
     new CodexAdapter(),
-    new AgyAdapter(),
     new OpenCodeAdapter(),
     new CursorAdapter(),
     new GeminiAdapter(),
+    new GrokAdapter(),
   ];
 }
 
@@ -82,7 +96,7 @@ export function defaultProviderRegistry(): ProviderRegistry {
   return defaultRegistry;
 }
 
-/** A built-in provider by id (`claude`, `codex`, `opencode`, `cursor`). */
+/** A built-in provider by id (`claude`, `codex`, `opencode`, `cursor`, `gemini`, `grok`). */
 export function getProvider(id: string): ProviderAdapter | undefined {
   return defaultProviderRegistry().get(id);
 }

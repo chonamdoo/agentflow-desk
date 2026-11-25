@@ -10,6 +10,8 @@ export * from "./cursor";
 export { FakeProvider, type FakeProviderOptions } from "./fake/adapter";
 export { FakeSession } from "./fake/session";
 export * from "./gemini";
+export * from "./grok";
+export * from "./harness-map";
 export * from "./image";
 export { ModelCatalog } from "./models";
 export * from "./opencode";
@@ -26,7 +28,11 @@ export {
 } from "./policy/risk";
 export * from "./registry";
 export * from "./replay";
-export { agentEnv } from "./util/agent-env";
+export {
+  type AgentEnvFilterOptions,
+  agentEnv,
+  isAllowedAgentEnvKey,
+} from "./util/agent-env";
 export {
   isTextAttachment,
   isUtf8File,
@@ -44,6 +50,23 @@ export {
   resolveExecutable,
   scriptRuntime,
 } from "./util/exec";
+export {
+  asExecutablePath,
+  assertScopeSupported,
+  buildProviderEnv,
+  type ExecutablePathResult,
+  type ExecutionEnvelope,
+  isPinnedAfPath,
+  type PreparedSpawnInput,
+  type ProviderEnvOptions,
+  type ProviderScopeTier,
+  resolveNativeProviderExec,
+  SCOPE_TIER_BY_PROVIDER,
+  scopeTierForProvider,
+  spawnPreparedProcess,
+  spawnWithEnvelope,
+  stripPathIfPinned,
+} from "./util/execution-envelope";
 export { noAutoMaintenanceOverrides, withNoAutoMaintenanceEnv } from "./util/git-env";
 export { acquireInstallLock, type InstallLockOptions } from "./util/install-lock";
 export { type KnownLocationOptions, knownLocations } from "./util/known-locations";

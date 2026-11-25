@@ -109,6 +109,7 @@ export interface AcpAgentSpec {
 }
 
 export interface AcpSessionConfig {
+  providerId?: string;
   executable: ResolvedCommand;
   spec: AcpAgentSpec;
   /** The agent reported its session setup (models, modes): for the adapter's model list. */

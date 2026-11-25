@@ -4,13 +4,11 @@ import type {
   ProviderStatus,
   SessionOptions,
 } from "@codeden/contracts";
-import { agentCan, modeIds, modelsOf } from "../acp/config";
+import type { AcpModel } from "../acp/config";
 import { classifyAcpError } from "../acp/errors";
 import type { AcpAgentSpec } from "../acp/extensions";
-import type { AcpInitializeResult, AcpSessionSetup } from "../acp/protocol";
-import { AcpSession } from "../acp/session";
-import { type ProviderAdapter, type ProviderSession, ProviderSessionError } from "../adapter";
-import { ModelCatalog } from "../models";
+import { AcpFlavorAdapter, type AcpSessionLaunch } from "../acp/flavor-adapter";
+import { ProviderSessionError } from "../adapter";
 import type { ResolvedCommand } from "../util/exec";
 import { findExecutable, type LocateOptions } from "../util/locate";
 import { detectGrok, GROK_LOGIN_COMMAND, resolveGrokAuthMethod, XAI_API_KEY_ENV } from "./detect";
@@ -62,15 +60,21 @@ export interface GrokAdapterOptions {
   xaiApiKey?: string;
 }
 
-export class GrokAdapter implements ProviderAdapter {
-  readonly id = GROK_PROVIDER_ID;
-  readonly displayName = "Grok";
-  private readonly catalog = new ModelCatalog(fallbackGrokModels());
-  private info: AcpInitializeResult | undefined;
-  private planListed: boolean | undefined;
+export class GrokAdapter extends AcpFlavorAdapter {
   private found: ResolvedCommand | undefined;
 
-  constructor(private readonly options: GrokAdapterOptions = {}) {}
+  constructor(private readonly options: GrokAdapterOptions = {}) {
+    super({
+      id: GROK_PROVIDER_ID,
+      displayName: "Grok",
+      baseCapabilities: BASE_CAPABILITIES,
+      fallbackModels: fallbackGrokModels(),
+      allowAfScope: false,
+      planModeId: GROK_AGENT.modes.plan ?? "plan",
+      ...(options.startTimeoutMs ? { startTimeoutMs: options.startTimeoutMs } : {}),
+      ...(options.interruptTimeoutMs ? { interruptTimeoutMs: options.interruptTimeoutMs } : {}),
+    });
+  }
 
   private async executable(): Promise<ResolvedCommand | undefined> {
     if (this.options.executable) return this.options.executable;
@@ -97,39 +101,7 @@ export class GrokAdapter implements ProviderAdapter {
     });
   }
 
-  capabilities(): ProviderCapabilities {
-    const info = this.info;
-    const caps = info?.agentCapabilities;
-    return {
-      ...BASE_CAPABILITIES,
-      ...(info && caps
-        ? {
-            resume: caps.loadSession === true,
-            images: caps.promptCapabilities?.image === true,
-            mcp: caps.mcpCapabilities?.http === true,
-            subagents: agentCan(info, "subagents"),
-          }
-        : {}),
-      ...(this.planListed === false ? { planMode: false } : {}),
-    };
-  }
-
-  models(): ModelInfo[] {
-    return this.catalog.list();
-  }
-
-  onModelsChanged(listener: () => void): () => void {
-    return this.catalog.subscribe(listener);
-  }
-
-  async openSession(opts: SessionOptions): Promise<ProviderSession> {
-    if (opts.afScope) {
-      throw new ProviderSessionError(
-        "unsupported",
-        "Grok does not support scoped af execution (unscoped provider).",
-        "setup",
-      );
-    }
+  protected async resolveSessionLaunch(opts: SessionOptions): Promise<AcpSessionLaunch> {
     const executable = await this.executable();
     if (!executable) {
       throw new ProviderSessionError(
@@ -144,43 +116,25 @@ export class GrokAdapter implements ProviderAdapter {
       ...(this.options.xaiApiKey ? { xaiApiKey: this.options.xaiApiKey } : {}),
       ...(opts.env ? { sessionEnv: opts.env } : {}),
     });
-    const sessionOpts = buildGrokSessionOptions(opts, authMethod, explicitApiKey);
+    const sessionOptions = buildGrokSessionOptions(opts, authMethod, explicitApiKey);
     const spec: AcpAgentSpec = { ...GROK_AGENT, authMethod };
-    const session = new AcpSession(sessionOpts, {
+    return {
       executable,
       spec,
-      onSetup: (setup, info) => this.onSetup(setup, info),
-      ...(this.options.startTimeoutMs ? { startTimeoutMs: this.options.startTimeoutMs } : {}),
-      ...(this.options.interruptTimeoutMs
-        ? { interruptTimeoutMs: this.options.interruptTimeoutMs }
-        : {}),
-    });
-    try {
-      await session.start();
-    } catch (error) {
-      await session.close();
-      throw sanitizeGrokSessionError(error, explicitApiKey);
-    }
-    return session;
+      sessionOptions,
+      mapStartError: (error) => sanitizeGrokSessionError(error, explicitApiKey),
+    };
   }
 
-  private onSetup(setup: AcpSessionSetup, info: AcpInitializeResult): void {
-    this.info = info;
-    const modes = modeIds(setup);
-    if (modes.length > 0) {
-      this.planListed = modes.includes(GROK_AGENT.modes.plan ?? "plan");
-    }
-    const reported = modelsOf(setup);
-    if (reported?.models.length) {
-      this.catalog.set(grokModelInfos(reported.models));
-    }
+  protected override toModelInfos(models: readonly AcpModel[]): ModelInfo[] {
+    return grokModelInfos(models);
   }
 
   private async probe(exe: ResolvedCommand): Promise<GrokProbe> {
     const result = await probeGrok(exe, {
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
     });
-    if (result.info) this.info = result.info;
+    this.recordInitializeInfo(result.info);
     return result;
   }
 }

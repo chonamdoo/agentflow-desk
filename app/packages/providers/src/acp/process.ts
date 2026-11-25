@@ -1,17 +1,9 @@
 import { CODEDEN_VERSION } from "@codeden/contracts";
-import { agentEnv } from "../util/agent-env";
-import { type ResolvedCommand, spawnResolved } from "../util/exec";
+import type { ResolvedCommand } from "../util/exec";
+import { buildProviderEnv, spawnWithEnvelope } from "../util/execution-envelope";
+import type { AfScope } from "../util/scope";
 import { type AcpInitializeResult, DEFAULT_ACP_PROTOCOL_VERSIONS } from "./protocol";
 import { AcpRpc, AcpRpcError, type AcpRpcHandlers } from "./rpc";
-
-const ALWAYS_BLOCKED_PREFIX = /^(?:CODEDEN_|AF_TEST_)/i;
-const ALWAYS_BLOCKED_EXACT = new Set([
-  "ELECTRON_RUN_AS_NODE",
-  "DBUS_SESSION_BUS_ADDRESS",
-  "AF_HUMAN_SURFACE",
-  "AF_HOST_SESSION",
-  "AF_CGROUP_ROOT",
-]);
 
 export interface AcpEnvPolicy {
   envAllowKeys?: readonly string[];
@@ -19,6 +11,8 @@ export interface AcpEnvPolicy {
 }
 
 export interface StartAgentOptions extends AcpEnvPolicy {
+  providerId?: string;
+  sessionId?: string;
   args: readonly string[];
   label: string;
   authMethod?: string;
@@ -26,6 +20,9 @@ export interface StartAgentOptions extends AcpEnvPolicy {
   clientCapabilities?: Record<string, unknown>;
   cwd?: string;
   env?: Record<string, string>;
+  afScope?: AfScope;
+  allowAfScope?: boolean;
+  ownedProcessGroup?: boolean;
   timeoutMs?: number;
   protocolVersions?: readonly number[];
   maxLineBytes?: number;
@@ -36,29 +33,11 @@ export function sanitizeAcpEnv(
   policy: AcpEnvPolicy = {},
   base: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
-  const allow = new Set((policy.envAllowKeys ?? []).map((key) => key.toUpperCase()));
-  const strip = new Set((policy.envStripKeys ?? []).map((key) => key.toUpperCase()));
-  const out = agentEnv({}, base);
-  for (const [key, value] of Object.entries(base)) {
-    if (value === undefined) continue;
-    const upper = key.toUpperCase();
-    if (strip.has(upper)) {
-      delete out[key];
-      continue;
-    }
-    if (allow.has(upper) && !ALWAYS_BLOCKED_PREFIX.test(key) && !ALWAYS_BLOCKED_EXACT.has(upper)) {
-      out[key] = value;
-    }
-  }
-  for (const [key, value] of Object.entries(extra)) {
-    const upper = key.toUpperCase();
-    if (strip.has(upper)) continue;
-    out[key] = value;
-  }
-  for (const key of Object.keys(out)) {
-    if (strip.has(key.toUpperCase())) delete out[key];
-  }
-  return out;
+  return buildProviderEnv(extra, {
+    allowKeys: policy.envAllowKeys,
+    stripKeys: policy.envStripKeys,
+    base,
+  });
 }
 
 export function clientCapabilities(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -74,14 +53,24 @@ export async function startAgent(
     ? opts.protocolVersions
     : DEFAULT_ACP_PROTOCOL_VERSIONS;
   const requestedVersion = Math.max(...acceptedVersions);
-  const child = spawnResolved(exe, opts.args, {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: sanitizeAcpEnv(opts.env, {
+  const child = spawnWithEnvelope(
+    {
+      providerId: opts.providerId ?? opts.label.toLowerCase(),
+      tier: opts.allowAfScope === true ? "scoped" : "unscoped",
+      executable: exe,
+      ...(opts.afScope ? { afScope: opts.afScope } : {}),
+      ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
       ...(opts.envAllowKeys ? { envAllowKeys: opts.envAllowKeys } : {}),
       ...(opts.envStripKeys ? { envStripKeys: opts.envStripKeys } : {}),
-    }),
-    ...(opts.cwd ? { cwd: opts.cwd } : {}),
-  });
+      ownedProcessGroup: opts.ownedProcessGroup ?? !opts.afScope,
+    },
+    opts.args,
+    {
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
   const rpc = new AcpRpc(child, handlers, opts.label, {
     ...(opts.maxLineBytes !== undefined ? { maxLineBytes: opts.maxLineBytes } : {}),
   });

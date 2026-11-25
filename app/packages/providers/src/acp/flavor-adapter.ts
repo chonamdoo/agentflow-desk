@@ -4,9 +4,10 @@ import type {
   ProviderStatus,
   SessionOptions,
 } from "@codeden/contracts";
-import { type ProviderAdapter, type ProviderSession, ProviderSessionError } from "../adapter";
+import type { ProviderAdapter, ProviderSession } from "../adapter";
 import { ModelCatalog } from "../models";
 import type { ResolvedCommand } from "../util/exec";
+import { assertScopeSupported } from "../util/execution-envelope";
 import { DEFAULT_MODEL_ID } from "../util/model";
 import { type AcpModel, agentCan, modeIds, modelsOf } from "./config";
 import type { AcpAgentSpec } from "./extensions";
@@ -27,6 +28,8 @@ export interface AcpFlavorAdapterOptions {
 export interface AcpSessionLaunch {
   readonly executable: ResolvedCommand;
   readonly spec: AcpAgentSpec;
+  readonly sessionOptions?: SessionOptions;
+  readonly mapStartError?: (error: unknown) => unknown;
 }
 
 export abstract class AcpFlavorAdapter implements ProviderAdapter {
@@ -82,18 +85,13 @@ export abstract class AcpFlavorAdapter implements ProviderAdapter {
   }
 
   async openSession(opts: SessionOptions): Promise<ProviderSession> {
-    if (opts.afScope && !this.allowAfScope) {
-      throw new ProviderSessionError(
-        "unsupported",
-        `${this.displayName} does not support afScope execution`,
-        "setup",
-      );
-    }
-    const { executable, spec } = await this.resolveSessionLaunch(opts);
-    const session = new AcpSession(opts, {
-      executable,
-      spec,
-      onSetup: (setup, info) => this.onSetup(setup, info, executable),
+    assertScopeSupported(this.id, this.allowAfScope ? "scoped" : "unscoped", opts.afScope);
+    const launch = await this.resolveSessionLaunch(opts);
+    const session = new AcpSession(launch.sessionOptions ?? opts, {
+      providerId: this.id,
+      executable: launch.executable,
+      spec: launch.spec,
+      onSetup: (setup, info) => this.onSetup(setup, info, launch.executable),
       ...(this.startTimeoutMs ? { startTimeoutMs: this.startTimeoutMs } : {}),
       ...(this.interruptTimeoutMs ? { interruptTimeoutMs: this.interruptTimeoutMs } : {}),
     });
@@ -101,7 +99,7 @@ export abstract class AcpFlavorAdapter implements ProviderAdapter {
       await session.start();
     } catch (error) {
       await session.close();
-      throw this.mapStartError(error);
+      throw launch.mapStartError ? launch.mapStartError(error) : this.mapStartError(error);
     }
     return session;
   }

@@ -10,6 +10,7 @@ import {
 import { type ProviderSession, ProviderSessionError, type SessionConfigChange } from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
+import { assertScopeSupported } from "../util/execution-envelope";
 import { explicitModel } from "../util/model";
 import { answerPermission } from "./approvals";
 import { acpMcpServers, agentCan, modelsOf, skippedNotice } from "./config";
@@ -191,14 +192,16 @@ export class AcpSession implements ProviderSession {
     await this.rpc?.close();
   }
 
+  private providerId(): string {
+    return this.config.providerId ?? this.config.spec.label.toLowerCase();
+  }
+
   private assertAfScopeAllowed(): void {
-    if (this.opts.afScope && this.config.spec.allowAfScope !== true) {
-      throw new ProviderSessionError(
-        "unsupported",
-        `${this.config.spec.label} does not support afScope execution`,
-        "setup",
-      );
-    }
+    assertScopeSupported(
+      this.providerId(),
+      this.config.spec.allowAfScope === true ? "scoped" : "unscoped",
+      this.opts.afScope,
+    );
   }
 
   private clearInterruptTimer(): void {
@@ -263,6 +266,8 @@ export class AcpSession implements ProviderSession {
         },
       },
       {
+        providerId: this.providerId(),
+        sessionId: this.opts.sessionId,
         args: spec.args,
         label: spec.label,
         ...(spec.authMethod ? { authMethod: spec.authMethod } : {}),
@@ -278,6 +283,9 @@ export class AcpSession implements ProviderSession {
         ...(spec.protocolVersions ? { protocolVersions: spec.protocolVersions } : {}),
         ...(spec.envAllowKeys ? { envAllowKeys: spec.envAllowKeys } : {}),
         ...(spec.envStripKeys ? { envStripKeys: spec.envStripKeys } : {}),
+        ...(this.opts.afScope ? { afScope: this.opts.afScope } : {}),
+        ...(spec.allowAfScope !== undefined ? { allowAfScope: spec.allowAfScope } : {}),
+        ownedProcessGroup: !this.opts.afScope,
         cwd: this.opts.cwd,
         ...(this.opts.env ? { env: this.opts.env } : {}),
         ...(this.config.startTimeoutMs ? { timeoutMs: this.config.startTimeoutMs } : {}),
