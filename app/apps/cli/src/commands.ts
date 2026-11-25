@@ -16,6 +16,7 @@ import {
   startServer,
 } from "@codeden/server";
 import { DEFAULT_PORT, HELP, type ParsedCli } from "./args";
+import { botsCommand } from "./bots-commands";
 import { doctor } from "./doctor";
 import type { LaunchInfo } from "./launcher";
 import { networkCommand, passwordCommand } from "./network-command";
@@ -59,6 +60,18 @@ export async function runCommand(args: string[], parsed: ParsedCli): Promise<num
   if (command === "update") return updateCommand(home, { rollback: values.rollback, launch });
   if (command === "password") return passwordCommand(home, { generate: values.generate });
   if (command === "network") return networkCommand(home, positionals[1]);
+  if (command === "bots") {
+    return botsCommand(home, positionals.slice(1), {
+      json: values.json,
+      all: values.all,
+      bot: values.bot,
+      status: values.status,
+      routine: values.routine,
+      limit: values.limit,
+      reason: values.reason,
+      url: values.url,
+    });
+  }
   if (command) {
     console.error(`Unknown command "${command}".\n\n${HELP}`);
     return 2;
@@ -91,6 +104,7 @@ export async function runCommand(args: string[], parsed: ParsedCli): Promise<num
       dataDir: home,
       token,
       enableFakeProvider: process.env.CODEDEN_FAKE_PROVIDER === "1",
+      ...(values["tailscale-mobile"] ? { afdeskFlags: { tailscaleMobile: true } } : {}),
       onShutdownRequest: (exitCode) => process.exit(exitCode),
       selfUpdate: {
         source: launch.source,
