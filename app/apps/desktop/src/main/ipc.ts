@@ -16,8 +16,23 @@ import {
 } from "electron";
 import { z } from "zod";
 import { CHANNELS } from "../shared/channels";
+import {
+  AMBIENT_IPC_CHANNELS,
+  type AmbientControllerStats,
+  type AmbientStatus,
+  AmbientStatusSchema,
+  type EstopTriggerEvent,
+} from "./ambient/ambient-controller";
 import { createNotifier } from "./notifications";
 import { externalUrl, isServerUrl } from "./security";
+
+export interface AmbientBridgeHost {
+  pushStatus(status: AmbientStatus): void;
+  getStatus(): AmbientStatus | null;
+  getStats(): AmbientControllerStats;
+  triggerEstop(source?: EstopTriggerEvent["source"]): void;
+  jumpToCard(cardId: string): void;
+}
 
 export interface BridgeHost {
   info: () => DesktopInfo;
@@ -36,7 +51,16 @@ export interface BridgeHost {
     capture(sessionId: string): Promise<string | null>;
     inspect(sessionId: string): void;
   };
+  ambient?: AmbientBridgeHost;
 }
+
+const AmbientCardIdSchema = z.string().regex(/^[a-zA-Z0-9._-]{1,96}$/);
+const EstopTriggerSourceSchema = z.enum([
+  "tray_menu",
+  "focused_shortcut",
+  "global_shortcut",
+  "api",
+]);
 
 const PickFolder = z
   .object({ title: z.string().max(200).optional(), defaultPath: z.string().max(4096).optional() })
@@ -126,5 +150,30 @@ export function registerBridge(host: BridgeHost): void {
     if (!trusted(event)) return;
     const sessionId = Id.safeParse(raw);
     if (sessionId.success) host.browser.inspect(sessionId.data);
+  });
+
+  ipcMain.on(AMBIENT_IPC_CHANNELS.statusPush, (event, raw) => {
+    if (!trusted(event) || !host.ambient) return;
+    const parsed = AmbientStatusSchema.safeParse(raw);
+    if (parsed.success) host.ambient.pushStatus(parsed.data);
+  });
+  ipcMain.handle(AMBIENT_IPC_CHANNELS.statusGet, (event) => {
+    if (!trusted(event) || !host.ambient) return null;
+    return host.ambient.getStatus();
+  });
+  ipcMain.handle(AMBIENT_IPC_CHANNELS.statsGet, (event) => {
+    if (!trusted(event) || !host.ambient) return null;
+    return host.ambient.getStats();
+  });
+  ipcMain.handle(AMBIENT_IPC_CHANNELS.estopTrigger, (event, rawSource) => {
+    if (!trusted(event) || !host.ambient) return null;
+    const parsedSource = EstopTriggerSourceSchema.safeParse(rawSource);
+    host.ambient.triggerEstop(parsedSource.success ? parsedSource.data : "api");
+    return host.ambient.getStatus();
+  });
+  ipcMain.on(AMBIENT_IPC_CHANNELS.jumpToCard, (event, rawCardId) => {
+    if (!trusted(event) || !host.ambient) return;
+    const parsed = AmbientCardIdSchema.safeParse(rawCardId);
+    if (parsed.success) host.ambient.jumpToCard(parsed.data);
   });
 }

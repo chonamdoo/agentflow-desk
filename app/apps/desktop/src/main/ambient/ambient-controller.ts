@@ -1,33 +1,26 @@
-import { z } from "zod";
+import { type AmbientStatus, AmbientStatusSchema } from "@codeden/contracts/bots";
+import type { z } from "zod";
+
+export { type AmbientStatus, AmbientStatusSchema };
 
 export const MAX_AMBIENT_STATUS_BYTES = 1024;
 export const DEFAULT_AMBIENT_COALESCE_MS = 1000;
 export const FOCUSED_ESTOP_ACCELERATOR = "CommandOrControl+.";
 export const DEFAULT_GLOBAL_ESTOP_ACCELERATOR = "Control+Alt+Command+.";
 
-export const AmbientWorkingVerbSchema = z.enum(["thinking", "browsing", "waiting", "delegating"]);
+export const AMBIENT_IPC_CHANNELS = {
+  statusPush: "codeden:ambient-status-push",
+  statusGet: "codeden:ambient-status-get",
+  statusUpdated: "codeden:ambient-status-updated",
+  estopTrigger: "codeden:ambient-estop-trigger",
+  jumpToCard: "codeden:ambient-jump-to-card",
+  statsGet: "codeden:ambient-stats-get",
+} as const;
+
+export const AmbientWorkingBotSchema = AmbientStatusSchema.shape.working.element;
+export const AmbientWorkingVerbSchema = AmbientWorkingBotSchema.shape.verb;
 
 export type AmbientWorkingVerb = z.infer<typeof AmbientWorkingVerbSchema>;
-
-export const AmbientWorkingBotSchema = z
-  .object({
-    botId: z.string().min(1).max(64),
-    name: z.string().min(1).max(80),
-    verb: AmbientWorkingVerbSchema,
-  })
-  .strict();
-
-export const AmbientStatusSchema = z
-  .object({
-    working: z.array(AmbientWorkingBotSchema).max(5),
-    pendingApprovals: z.number().int().nonnegative(),
-    openTakeovers: z.number().int().nonnegative(),
-    needsYou: z.number().int().nonnegative(),
-    estop: z.boolean(),
-  })
-  .strict();
-
-export type AmbientStatus = z.infer<typeof AmbientStatusSchema>;
 
 export interface AmbientTimerHandle {
   cancel: () => void;
@@ -330,4 +323,78 @@ export class AmbientStatusController {
     this.onTrayUpdate(bounded, json);
     this.onNotchSocketWrite?.(json);
   }
+}
+
+export function createElectronShortcutRegistrar(
+  registrar: ShortcutRegistrar | undefined,
+): ShortcutRegistrar | undefined {
+  if (!registrar || typeof registrar.register !== "function") return undefined;
+  return {
+    register: (accelerator, handler) => {
+      try {
+        return Boolean(registrar.register(accelerator, handler));
+      } catch {
+        return false;
+      }
+    },
+    unregister: (accelerator) => {
+      try {
+        registrar.unregister(accelerator);
+      } catch {
+        return;
+      }
+    },
+    isRegistered: registrar.isRegistered
+      ? (accelerator) => {
+          try {
+            return Boolean(registrar.isRegistered?.(accelerator));
+          } catch {
+            return false;
+          }
+        }
+      : undefined,
+  };
+}
+
+export interface AmbientEstopDispatchOptions {
+  getServer: () => { url: string; token: string } | null;
+  fetchImpl?: typeof fetch;
+  log: (message: string) => void;
+}
+
+export function createAmbientEstopDispatcher(
+  options: AmbientEstopDispatchOptions,
+): (event: EstopTriggerEvent) => Promise<boolean> {
+  const fetchFn = options.fetchImpl ?? fetch;
+  return async (event) => {
+    const server = options.getServer();
+    if (!server) {
+      options.log(`ambient: estop (${event.source}) recorded locally; server not connected`);
+      return false;
+    }
+    try {
+      const response = await fetchFn(`${server.url}/api/bots/estop`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${server.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          active: true,
+          reason: `desktop:${event.source}`,
+        }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!response.ok) {
+        options.log(`ambient: estop (${event.source}) server returned HTTP ${response.status}`);
+        return false;
+      }
+      return true;
+    } catch (error) {
+      options.log(
+        `ambient: estop (${event.source}) dispatch failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+  };
 }
