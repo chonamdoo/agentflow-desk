@@ -480,6 +480,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     billing: async () => (setup.lastStatus ? billingFromSetup(setup.lastStatus) : {}),
     log: opts.log,
   });
+  const roleScopeInvoker = opts.afRuntime?.invoker ?? afInvoker;
   const resolveAfStateRoot =
     opts.afRuntime?.invoker.resolveStateRoot ??
     (typeof afInvoker === "object" ? afInvoker.resolveStateRoot : undefined);
@@ -513,6 +514,7 @@ export function createServices(opts: ServicesOptions): AppServices {
         projects,
         projectionDb,
         resolveAfStateRoot,
+        afInvoker: roleScopeInvoker,
       }),
     options: opts.orchestration,
     log: opts.log,

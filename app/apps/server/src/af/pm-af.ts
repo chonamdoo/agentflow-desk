@@ -5,8 +5,8 @@ import type { AfScope, Project, Session } from "@codeden/contracts";
 import { conflict } from "../services/errors";
 import { canonicalPath } from "./legacy-guard";
 import type { ProjectionDb, ProjectionProjectRecord } from "./projection-db";
-import { AF_PM_ROUTES, type AfInvokerLike, invokeAf } from "./routes-table";
-import { AfToolsError, isLoginShellPathApplied, readToolsLock } from "./tools";
+import { AF_PM_ROUTES, type AfInvokerLike, type AfResult, invokeAf } from "./routes-table";
+import { AfToolsError, diagnoseAfExit, isLoginShellPathApplied, readToolsLock } from "./tools";
 import type { PmStartPermission } from "./wake-provenance";
 
 export { renderAfStatusBoardSummary } from "./pm-summary";
@@ -114,12 +114,51 @@ export function isSessionCardCancelled(
   return false;
 }
 
+async function ensureRoleScopeInitialized(
+  stateRoot: string,
+  afInvoker: AfInvokerLike,
+): Promise<void> {
+  if (existsSync(join(stateRoot, "scope.json"))) return;
+  let result: AfResult;
+  try {
+    result = await invokeAf(afInvoker, {
+      argv: ["scope", "init"],
+      cwd: stateRoot,
+      kind: "write",
+      human: false,
+    });
+  } catch (error) {
+    if (
+      error instanceof AfToolsError &&
+      (error.code === "tools_lock_missing" || error.code === "af_not_executable")
+    ) {
+      return;
+    }
+    throw error;
+  }
+  if (!result.timedOut && result.code === 0) return;
+  const diagnostic = diagnoseAfExit(result);
+  if (diagnostic) {
+    throw new AfToolsError(diagnostic.code, diagnostic.message, diagnostic.hint);
+  }
+  const detail = (result.stderr || result.stdout).trim();
+  throw new AfToolsError(
+    "no_scope",
+    detail ||
+      (result.timedOut
+        ? "af scope init timed out"
+        : `af scope init failed with exit code ${result.code}`),
+    "Run `af scope init` or `af doctor` to verify execution scope support.",
+  );
+}
+
 export async function resolveAfRoleScope(opts: {
   role: "pm" | "orchestrator";
   projectId: string | null;
   projects: { get: (id: string) => Project };
   projectionDb?: ProjectionDb | null;
   resolveAfStateRoot?: () => Promise<string>;
+  afInvoker?: AfInvokerLike;
 }): Promise<AfScope | undefined> {
   if (!opts.resolveAfStateRoot) {
     return undefined;
@@ -162,6 +201,9 @@ export async function resolveAfRoleScope(opts: {
       throw error;
     }
     afPath = undefined;
+  }
+  if (opts.afInvoker) {
+    await ensureRoleScopeInitialized(stateRoot, opts.afInvoker);
   }
   const statusFile = join(
     stateRoot,

@@ -54,6 +54,33 @@ async function digest(file: string): Promise<string> {
   return hash.digest("hex");
 }
 
+function isUnsafePath(file: string): boolean {
+  return isSecretPath(file) || isProviderLoginFile(file);
+}
+
+async function resolveVerifiedAf(
+  file: string,
+  provider: Provider,
+  unsafeReason: string,
+  unresolvableReason: string,
+): Promise<{ canonical: string; identity: string }> {
+  if (!isAbsolute(file) || isUnsafePath(file)) {
+    throw unavailable(provider, unsafeReason);
+  }
+  try {
+    await executableIdentity(file);
+    const canonical = await realpath(file);
+    if (isUnsafePath(canonical)) {
+      throw unavailable(provider, unsafeReason);
+    }
+    const identity = await executableIdentity(canonical);
+    return { canonical, identity };
+  } catch (error) {
+    if (error instanceof ProviderSessionError) throw error;
+    throw unavailable(provider, unresolvableReason);
+  }
+}
+
 export async function resolveAfProvider(
   opts: SessionOptions & { afScope: AfScope },
   provider: Provider,
@@ -74,9 +101,6 @@ export async function resolveAfProvider(
   if (lock?.schema !== 1 || typeof afPath !== "string" || !isAbsolute(afPath)) {
     throw unavailable(provider, "tools.lock.json has an invalid af entry");
   }
-  if (opts.afScope.afPath !== undefined && opts.afScope.afPath !== afPath) {
-    throw unavailable(provider, "scope af path does not match tools.lock.json");
-  }
   if (
     typeof path !== "string" ||
     !isAbsolute(path) ||
@@ -86,10 +110,27 @@ export async function resolveAfProvider(
     throw unavailable(provider, `tools.lock.json has no valid ${provider} entry`);
   }
 
+  const lockedAf = await resolveVerifiedAf(
+    afPath,
+    provider,
+    "unsafe executable path",
+    "executable could not be verified",
+  );
+  if (opts.afScope.afPath !== undefined && opts.afScope.afPath !== afPath) {
+    const scopeAf = await resolveVerifiedAf(
+      opts.afScope.afPath,
+      provider,
+      "scope af path does not match tools.lock.json",
+      "scope af path does not match tools.lock.json",
+    );
+    if (scopeAf.canonical !== lockedAf.canonical || scopeAf.identity !== lockedAf.identity) {
+      throw unavailable(provider, "scope af path does not match tools.lock.json");
+    }
+  }
+
   try {
-    await executableIdentity(afPath);
     const target = await realpath(path);
-    if ([path, target].some((file) => isSecretPath(file) || isProviderLoginFile(file))) {
+    if ([path, target].some(isUnsafePath)) {
       throw unavailable(provider, "unsafe executable path");
     }
     const identity = await executableIdentity(target);
