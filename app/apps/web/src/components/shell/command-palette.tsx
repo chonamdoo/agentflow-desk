@@ -8,6 +8,7 @@ import {
   GitFork,
   Inbox,
   Keyboard,
+  MessageSquare,
   MessageSquarePlus,
   MonitorPlay,
   Moon,
@@ -219,6 +220,13 @@ export function CommandPalette() {
               hint="Autonomous bots & Needs you"
               value="bots workspace needs you approvals estop"
               onSelect={run(() => navigate({ to: "/bots" }))}
+            />
+            <Row
+              icon={<MessageSquare />}
+              label="Channels"
+              hint="Telegram, Slack, Discord & WhatsApp"
+              value="channels telegram slack discord whatsapp webhooks pairings"
+              onSelect={run(() => navigate({ to: "/channels" }))}
             />
             <Row
               icon={<TextSearch />}

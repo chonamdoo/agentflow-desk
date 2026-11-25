@@ -50,7 +50,7 @@ export function MobileNavDrawer() {
       >
         <SheetTitle className="sr-only">Navigation</SheetTitle>
         <SheetDescription className="sr-only">
-          Orchestrator, inbox, bots and projects
+          Orchestrator, inbox, bots, channels and projects
         </SheetDescription>
         <Sidebar width="100%" onClose={() => setOpen(false)} />
       </SheetContent>

@@ -19,7 +19,7 @@ Options:
   --routine <id>     Filter watches by routine ID
   --limit <n>        Limit returned items
   --reason <text>    Reason for engaging or releasing E-Stop
-  --url <baseUrl>    Override Desk server base URL
+  --url <baseUrl>    Override AgentFlow server base URL
 `;
 
 export interface BotsCommandOptions {

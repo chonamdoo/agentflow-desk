@@ -67,11 +67,12 @@ it("forwards tailscaleMobile flag and AFDESK_TAILSCALE_MOBILE env to startServer
     await serve({ home, port: 0, fake: true, tailscaleMobile: true });
     expect(capturedFlags[0]).toEqual({ tailscaleMobile: true });
     expect(servers[0]?.services.flags.tailscaleMobile).toBe(true);
+    await servers.pop()?.close();
 
     vi.stubEnv("AFDESK_TAILSCALE_MOBILE", "1");
     await serve({ home, port: 0, fake: true });
     expect(capturedFlags[1]).toEqual({ tailscaleMobile: true });
-    expect(servers[1]?.services.flags.tailscaleMobile).toBe(true);
+    expect(servers[0]?.services.flags.tailscaleMobile).toBe(true);
   } finally {
     for (const [event, listener] of on.mock.calls) process.off(event, listener);
     while (servers.length > 0) await servers.pop()?.close();

@@ -49,6 +49,7 @@ import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
 import { apiBodyLimitMiddleware } from "./body-limit";
 import { type BotRouteActor, createBotsRoutes } from "./bots";
+import { createBotsP45Routes } from "./bots-p45";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
 import { channelGatewayRoutes, webhookIngressRoutes } from "./channels";
 import { executionRoutes } from "./execution";
@@ -371,6 +372,15 @@ export function createApi(ctx: ApiContext) {
         createBotsRoutes({
           db: ctx.botDb,
           runDriver: ctx.botRunDriver,
+          botPlatform: ctx.botPlatform,
+          resolveActor: resolveBotRouteActor,
+        }),
+      )
+      .route(
+        "/bots",
+        createBotsP45Routes({
+          db: ctx.botDb,
+          homeDir: s.paths.home,
           botPlatform: ctx.botPlatform,
           resolveActor: resolveBotRouteActor,
         }),

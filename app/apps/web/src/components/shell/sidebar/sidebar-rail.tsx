@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { Bot, Cpu, Inbox, PanelLeftOpen, Search } from "lucide-react";
+import { Bot, Cpu, Inbox, MessageSquare, PanelLeftOpen, Search } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSnapshot } from "@/lib/queries";
@@ -47,6 +47,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
   const orchestratorActive = useIsActive("/");
   const inboxActive = useIsActive("/inbox");
   const botsActive = useIsActive("/bots");
+  const channelsActive = useIsActive("/channels");
   const inboxCount = data?.inbox.filter((i) => i.status === "open").length ?? 0;
 
   return (
@@ -86,6 +87,11 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
         <RailItem label="Bots" active={botsActive}>
           <Link to="/bots" aria-label="Bots">
             <Cpu className="size-4" />
+          </Link>
+        </RailItem>
+        <RailItem label="Channels" active={channelsActive}>
+          <Link to="/channels" aria-label="Channels">
+            <MessageSquare className="size-4" />
           </Link>
         </RailItem>
       </div>

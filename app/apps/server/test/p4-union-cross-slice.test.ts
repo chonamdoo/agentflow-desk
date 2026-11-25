@@ -1146,7 +1146,15 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
 
       const roReq = new Request("http://127.0.0.1/status");
       setRequestMobileSession(roReq, { id: "mob-ro-1", scope: "mobile:readonly" });
-      expect((await routes.request(roReq)).status).toBe(401);
+      expect((await routes.request(roReq)).status).toBe(200);
+
+      const roMutReq = new Request("http://127.0.0.1/packs/commit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ intentId: "intent-ro-1" }),
+      });
+      setRequestMobileSession(roMutReq, { id: "mob-ro-1", scope: "mobile:readonly" });
+      expect((await routes.request(roMutReq)).status).toBe(403);
 
       const mobGetReq = new Request("http://127.0.0.1/");
       setRequestMobileSession(mobGetReq, { id: "mob-owner-1", scope: "mobile:standard" });

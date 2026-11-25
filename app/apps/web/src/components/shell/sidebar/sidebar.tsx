@@ -7,6 +7,7 @@ import {
   FolderPlus,
   Inbox,
   Lightbulb,
+  MessageSquare,
   PanelLeftClose,
   Pin,
   Plus,
@@ -167,6 +168,10 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         <NavRow href="/bots" link={{ to: "/bots" }}>
           <Cpu className="size-4 text-muted-foreground" data-testid="sidebar-bots" />
           <span className="flex-1">Bots</span>
+        </NavRow>
+        <NavRow href="/channels" link={{ to: "/channels" }}>
+          <MessageSquare className="size-4 text-muted-foreground" data-testid="sidebar-channels" />
+          <span className="flex-1">Channels</span>
         </NavRow>
         <NavRow href="/reports" link={{ to: "/reports" }}>
           <ChartColumnBig className="size-4 text-muted-foreground" />
