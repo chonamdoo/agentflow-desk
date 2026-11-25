@@ -53,6 +53,7 @@ const capabilities: ProviderCapabilities = {
   hookRuns: true,
   // `--append-system-prompt` is sent on every start and resume and survives compaction.
   systemPrompt: true,
+  oneShot: true,
 };
 
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];

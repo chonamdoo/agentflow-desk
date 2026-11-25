@@ -128,4 +128,4 @@ export {
   workspaceRoot,
   workspaceTarget,
 } from "./util/workspace-guard";
-export type { OneShotRequest, UtilityModel } from "./utility";
+export { type OneShotRequest, oneShotSignal, type UtilityModel } from "./utility";

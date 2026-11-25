@@ -83,6 +83,7 @@ export const ProviderCapabilities = z.object({
    * the provider get no token saver note.
    */
   systemPrompt: z.boolean().optional(),
+  oneShot: z.boolean().optional(),
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilities>;
 

@@ -46,6 +46,7 @@ const capabilities: ProviderCapabilities = {
   liveAutonomy: true,
   readOnly: true,
   compact: true,
+  oneShot: true,
 };
 
 export interface OpenCodeAdapterOptions {

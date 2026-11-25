@@ -49,6 +49,7 @@ const BASE_CAPABILITIES: ProviderCapabilities = {
   skills: false,
   liveAutonomy: true,
   readOnly: true,
+  oneShot: true,
 };
 
 export interface GrokAdapterOptions {

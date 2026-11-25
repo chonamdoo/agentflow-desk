@@ -34,6 +34,7 @@ const CONSERVATIVE_CAPABILITIES: ProviderCapabilities = {
   skills: false,
   liveAutonomy: false,
   readOnly: false,
+  oneShot: true,
 };
 
 export interface GenericAcpConfig {

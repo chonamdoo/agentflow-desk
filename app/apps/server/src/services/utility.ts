@@ -94,8 +94,10 @@ export interface OneShotPort {
       model?: string;
       timeoutMs?: number;
       sessionId?: string;
+      oneShotRequestId?: string;
     },
   ): Promise<string>;
+  abort?(oneShotRequestId: string): Promise<void>;
   /** Providers that can run one-shots, in preference order. */
   available(): string[];
 }
@@ -109,7 +111,14 @@ export function runnerOneShot(runner: RunnerPort): OneShotPort {
           (req.timeoutMs ?? 60_000) + 5_000,
         )
       ).text,
-    available: () => runner.providers().map((p) => p.id),
+    abort: async (oneShotRequestId) => {
+      await runner.request({ name: "provider.oneShot.abort", oneShotRequestId }, 5_000);
+    },
+    available: () =>
+      runner
+        .providers()
+        .filter((p) => (p.capabilities.oneShot !== undefined ? p.capabilities.oneShot : true))
+        .map((p) => p.id),
   };
 }
 

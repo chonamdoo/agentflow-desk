@@ -23,6 +23,10 @@ export class ClaudeUtilityModel implements UtilityModel {
     const exe = this.resolveExecutable();
     if (!exe) throw new Error("Claude Code is not installed");
     const { signal, dispose } = oneShotSignal(request);
+    if (signal.aborted) {
+      dispose();
+      throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+    }
     const abortController = new AbortController();
     signal.addEventListener("abort", () => abortController.abort(), { once: true });
     try {

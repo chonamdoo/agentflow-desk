@@ -1138,12 +1138,94 @@ describe("live bot model execution", () => {
           },
         },
       });
-      expect(runnerErrRes.ok).toBe(false);
+      expect(runnerErrRes).toMatchObject({ ok: false, status: 502, code: "provider_timeout" });
       if (!runnerErrRes.ok) {
-        expect(runnerErrRes.status).toBe(502);
-        expect(runnerErrRes.code).toBe("provider_timeout");
         expect(runnerErrRes.message.length).toBeLessThanOrEqual(512);
       }
+    } finally {
+      env.close();
+    }
+  });
+
+  it("filters oneShot:false providers in runnerOneShot and propagates provider.oneShot.abort on E-Stop", async () => {
+    const env = createTestEnv();
+    try {
+      const bot = env.botStore.createBot({
+        botId: "bot-abort-prop",
+        slug: "abort-prop",
+        displayName: "Abort Propagation Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-abort-prop"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+
+      const abortedIds: string[] = [];
+      let startedRequestId: string | undefined;
+      let releaseOneShot: ((value: string) => void) | undefined;
+
+      const runner: RunnerPort = {
+        isConnected: () => true,
+        runnerId: () => "runner-abort-test",
+        providers: () => [
+          {
+            id: "agy",
+            displayName: "Antigravity (agy)",
+            capabilities: { ...makeCapabilities(), oneShot: false },
+            models: [{ id: "default", label: "Default", efforts: [], isDefault: true }],
+          },
+          {
+            id: "grok",
+            displayName: "Grok",
+            capabilities: { ...makeCapabilities(), oneShot: true },
+            models: [{ id: "grok-3", label: "Grok 3", efforts: [], isDefault: true }],
+          },
+        ],
+        mcpProxyUrl: () => null,
+        waitForConnection: async () => true,
+        request: async <N extends RunnerCommandName>(
+          command: RunnerCommandOf<N>,
+        ): Promise<RunnerCommandResult<N>> => {
+          if (command.name === "provider.oneShot") {
+            const cmd = command as RunnerCommandOf<"provider.oneShot">;
+            expect(cmd.providerId).toBe("grok");
+            startedRequestId = cmd.oneShotRequestId;
+            const text = await new Promise<string>((resolve) => {
+              releaseOneShot = resolve;
+            });
+            return { text, model: cmd.model ?? "grok-3" } as RunnerCommandResult<N>;
+          }
+          if (command.name === "provider.oneShot.abort") {
+            const cmd = command as RunnerCommandOf<"provider.oneShot.abort">;
+            abortedIds.push(cmd.oneShotRequestId);
+            releaseOneShot?.("");
+            return { aborted: true } as RunnerCommandResult<N>;
+          }
+          throw new Error(`Unexpected command: ${command.name}`);
+        },
+      };
+
+      const executor = createRunnerBotModelExecutor(runner);
+      expect(executor).toBeDefined();
+
+      const runPromise = executeBotRunLive({
+        db: env.db,
+        botId: bot.botId,
+        prompt: "Watch cluster health",
+        actorId: "local-human",
+        vault: env.vault,
+        broadcaster: env.broadcaster,
+        modelExecutor: executor,
+      });
+
+      await vi.waitFor(() => expect(startedRequestId).toBeDefined());
+      env.botStore.triggerEstop();
+      expect(abortActiveBotRuns(env.db, "estop")).toBe(1);
+
+      const res = await runPromise;
+      expect(res).toMatchObject({ ok: false, status: 409, code: "E_ESTOP" });
+      await vi.waitFor(() => expect(abortedIds).toEqual([startedRequestId]));
     } finally {
       env.close();
     }

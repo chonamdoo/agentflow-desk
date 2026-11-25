@@ -42,6 +42,7 @@ const EXTERNAL_ONLY_CAPABILITIES: ProviderCapabilities = {
   skills: false,
   liveAutonomy: false,
   readOnly: false,
+  oneShot: false,
 };
 
 export interface AgyAdapterOptions {

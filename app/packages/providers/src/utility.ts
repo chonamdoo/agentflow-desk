@@ -27,10 +27,15 @@ export function oneShotSignal(request: OneShotRequest): {
   dispose: () => void;
 } {
   const controller = new AbortController();
+  if (request.signal?.aborted) {
+    controller.abort(request.signal.reason);
+    return { signal: controller.signal, dispose: () => {} };
+  }
   const timer = setTimeout(
     () => controller.abort(new Error("Utility model timed out")),
     request.timeoutMs ?? 60_000,
   );
+  timer.unref?.();
   const onAbort = () => controller.abort(request.signal?.reason);
   request.signal?.addEventListener("abort", onAbort, { once: true });
   return {

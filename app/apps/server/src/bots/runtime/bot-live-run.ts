@@ -286,16 +286,25 @@ export function createRunnerBotModelExecutor(
   if (!runner) return undefined;
   const oneShot = runnerOneShot(runner);
   const initialDisabled = resolveDisabledProviders(options);
+  const initialRunnerIds = runner
+    .providers()
+    .map((p) => p.id)
+    .filter((id) => !isTestOnlyProviderId(id));
   const initialAvailable = oneShot
     .available()
     .filter((id) => !isTestOnlyProviderId(id) && !initialDisabled.has(id));
-  if (initialAvailable.length === 0) return undefined;
+  if (initialAvailable.length === 0 && !initialRunnerIds.includes("agy")) return undefined;
 
   return {
     async execute(req: BotModelExecutionRequest): Promise<string> {
       const disabled = resolveDisabledProviders(options);
-      const rawAvailable = oneShot.available().filter((id) => !isTestOnlyProviderId(id));
-      const available = rawAvailable.filter((id) => !disabled.has(id));
+      const rawAvailable = runner
+        .providers()
+        .map((p) => p.id)
+        .filter((id) => !isTestOnlyProviderId(id));
+      const available = oneShot
+        .available()
+        .filter((id) => !isTestOnlyProviderId(id) && !disabled.has(id));
       const target = resolveLiveExecutionTarget(
         req.binding,
         available,
@@ -304,15 +313,32 @@ export function createRunnerBotModelExecutor(
         resolveUtilityModel(options),
       );
       const model = req.binding ? target.model : (target.model ?? undefined);
-      const response = await awaitWithAbort(
-        oneShot.oneShot(target.providerId, {
-          prompt: req.prompt,
-          system: req.bot.role,
-          ...(model ? { model } : {}),
-          timeoutMs: LIVE_BOT_ONESHOT_TIMEOUT_MS,
-        }),
-        req.signal,
-      );
+      const oneShotRequestId = randomUUID();
+      const onAbort = () => {
+        void oneShot.abort?.(oneShotRequestId).catch(() => {});
+      };
+      if (req.signal) {
+        if (req.signal.aborted) {
+          onAbort();
+        } else {
+          req.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
+      let response: string;
+      try {
+        response = await awaitWithAbort(
+          oneShot.oneShot(target.providerId, {
+            prompt: req.prompt,
+            system: req.bot.role,
+            ...(model ? { model } : {}),
+            timeoutMs: LIVE_BOT_ONESHOT_TIMEOUT_MS,
+            oneShotRequestId,
+          }),
+          req.signal,
+        );
+      } finally {
+        req.signal?.removeEventListener("abort", onAbort);
+      }
       const trimmed = response.trim();
       if (trimmed.length === 0) {
         throw new BotModelExecutionError(
