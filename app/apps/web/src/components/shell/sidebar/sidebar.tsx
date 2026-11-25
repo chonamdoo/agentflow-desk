@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import {
   Bot,
   ChartColumnBig,
+  Cpu,
   FolderPlus,
   Inbox,
   Lightbulb,
@@ -162,6 +163,10 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
               {inbox.length}
             </span>
           )}
+        </NavRow>
+        <NavRow href="/bots" link={{ to: "/bots" }}>
+          <Cpu className="size-4 text-muted-foreground" data-testid="sidebar-bots" />
+          <span className="flex-1">Bots</span>
         </NavRow>
         <NavRow href="/reports" link={{ to: "/reports" }}>
           <ChartColumnBig className="size-4 text-muted-foreground" />

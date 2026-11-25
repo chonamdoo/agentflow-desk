@@ -1,0 +1,855 @@
+import type {
+  ActionTicket,
+  BotLibraryEntry,
+  CompiledPageBundle,
+  ImportBundleFile,
+  InstallIntentPreview,
+  PackInstallPreview,
+  ScenarioPackV1,
+  WalkthroughGraph,
+  WorktreeCockpitSnapshot,
+} from "@codeden/contracts/bots";
+import { serverOrigin } from "@/lib/api";
+import type { BotCardItem, CardTicketDispatch } from "./bot-cards";
+import type { CreateBotFormValues } from "./bot-create-modal";
+import type {
+  BotRoomSummary,
+  BotRosterItem,
+  LiveComputerFrame,
+  WorkspaceLinkItem,
+} from "./bot-workspace";
+
+export interface BotsStatusPayload {
+  readonly estop: boolean;
+  readonly estopEpoch?: number;
+  readonly runDriverRunning: boolean;
+  readonly classBEnabled: boolean;
+  readonly arbiterOwner?: string | null;
+  readonly takeoverState?: string | null;
+  readonly activeBrokerGrants?: number;
+  readonly afBridgeReady?: boolean;
+}
+
+export interface BotApiSummaryRow {
+  readonly botId: string;
+  readonly slug: string;
+  readonly displayName: string;
+  readonly kind: string;
+  readonly role: string;
+  readonly soulSha256?: string;
+  readonly autonomyLevel: number;
+  readonly execTier: number;
+  readonly bindingId?: string | null;
+  readonly policyEpoch: number;
+  readonly state: string;
+}
+
+export interface BotDetailPayload {
+  readonly bot: BotApiSummaryRow;
+  readonly providerBinding?: {
+    readonly harness?: string;
+    readonly model?: string;
+  } | null;
+  readonly currentRunId?: string | null;
+  readonly computerState?: "idle" | "bot_control" | "wall_wait" | "human_control";
+  readonly ephemeralSessions?: ReadonlyArray<{
+    readonly botId: string;
+    readonly displayName: string;
+  }>;
+  readonly memoryNotes?: ReadonlyArray<{
+    readonly noteId: string;
+    readonly title: string;
+    readonly provenance: "owner" | "bot_proposed" | "external";
+    readonly status: "active" | "pending" | "quarantined";
+    readonly expiresAt?: string | number | null;
+  }>;
+  readonly guards?: ReadonlyArray<{
+    readonly guard: string;
+    readonly mode: string;
+  }>;
+  readonly capabilities?: ReadonlyArray<{
+    readonly capability: string;
+  }>;
+  readonly routines?: ReadonlyArray<{
+    readonly routineId: string;
+    readonly triggerKind: string;
+    readonly state: string;
+    readonly watchDisabled?: boolean;
+    readonly lastTickResult?: string | null;
+  }>;
+  readonly deliverables?: ReadonlyArray<{
+    readonly deliverableId: string;
+    readonly type: string;
+    readonly receiptState: string;
+    readonly vaultRef?: string | null;
+  }>;
+  readonly vaultCredentialRefs?: ReadonlyArray<{
+    readonly refId: string;
+    readonly connectorId: string;
+  }>;
+  readonly usageSummary?: {
+    readonly tokens24h: number;
+    readonly costUsd24h: number;
+    readonly detectorAlert?: string | null;
+  };
+}
+
+export interface WorktreeSummaryRow {
+  readonly worktreeId: string;
+  readonly botId: string;
+  readonly repoId: string;
+  readonly slug: string;
+  readonly status: string;
+  readonly commitSha: string;
+  readonly updatedAt: number;
+}
+
+export interface ComputerStreamStatusEvent {
+  readonly type: "status";
+  readonly botId: string;
+  readonly at: number;
+  readonly computerState: "idle" | "bot_control" | "wall_wait" | "human_control";
+  readonly arbiterOwner: string | null;
+  readonly takeoverState: string | null;
+  readonly estop: boolean;
+  readonly blockedReason?: string;
+}
+
+export interface ComputerStreamFrameEvent {
+  readonly type: "frame";
+  readonly botId: string;
+  readonly seq: number;
+  readonly capturedAt: number;
+  readonly mimeType: string;
+  readonly dataBase64: string;
+  readonly width: number;
+  readonly height: number;
+  readonly dpr?: number;
+  readonly url?: string | null;
+  readonly title?: string | null;
+  readonly redacted: boolean;
+  readonly maskedBoxCount?: number;
+  readonly computerState: "idle" | "bot_control" | "wall_wait" | "human_control";
+}
+
+export const SERVER_UNREACHABLE_MESSAGE = "Failed to reach AgentFlow server";
+
+function clampAutonomyLevel(level: number): 0 | 1 | 2 | 3 {
+  if (level === 1 || level === 2 || level === 3) return level;
+  return 0;
+}
+
+function mapBotStateToStatus(state: string): BotRosterItem["status"] {
+  if (state === "paused" || state === "archived" || state === "estopped") {
+    return "paused";
+  }
+  return "idle";
+}
+
+function mapReceiptStatus(state: string): "sealed" | "pending_signoff" | "failed" {
+  const normalized = state.toLowerCase();
+  if (normalized === "sealed") return "sealed";
+  if (normalized === "invalid" || normalized === "failed") return "failed";
+  return "pending_signoff";
+}
+
+function mapPrecheckStatus(
+  state: string,
+  watchDisabled?: boolean,
+): "ok" | "quiet" | "failed" | "paused" {
+  if (watchDisabled || state === "paused") return "paused";
+  if (state === "failed" || state === "error") return "failed";
+  if (state === "quiet" || state === "quiet_skip") return "quiet";
+  return "ok";
+}
+
+export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
+  return {
+    botId: row.botId,
+    name: row.displayName,
+    role: row.role,
+    isPrimary: row.kind === "primary",
+    status: mapBotStateToStatus(row.state),
+    autonomyLevel: clampAutonomyLevel(row.autonomyLevel),
+    soulSha256: row.soulSha256 ?? "",
+    modelLabel: "default",
+    harnessLabel: `tier-${row.execTier}`,
+    currentRunId: null,
+    ephemeralSessions: [],
+    computerState: "idle",
+    memoryNotes: [],
+    guards: [],
+    capabilities: [],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+  };
+}
+
+export function mergeBotDetailIntoRosterItem(
+  base: BotRosterItem,
+  detail: BotDetailPayload,
+): BotRosterItem {
+  const bot = detail.bot;
+  return {
+    ...base,
+    name: bot.displayName,
+    role: bot.role,
+    isPrimary: bot.kind === "primary",
+    status: mapBotStateToStatus(bot.state),
+    autonomyLevel: clampAutonomyLevel(bot.autonomyLevel),
+    soulSha256: bot.soulSha256 ?? base.soulSha256,
+    modelLabel: detail.providerBinding?.model ?? base.modelLabel,
+    harnessLabel: detail.providerBinding?.harness ?? `tier-${bot.execTier}`,
+    currentRunId: detail.currentRunId ?? null,
+    computerState: detail.computerState ?? base.computerState,
+    ephemeralSessions: (detail.ephemeralSessions ?? []).map((sess) => ({
+      sessionId: sess.botId,
+      title: sess.displayName,
+    })),
+    memoryNotes: (detail.memoryNotes ?? []).map((note) => ({
+      noteId: note.noteId,
+      title: note.title,
+      provenance: note.provenance,
+      status: note.status,
+      ...(note.expiresAt !== null && note.expiresAt !== undefined
+        ? {
+            expiresAt:
+              typeof note.expiresAt === "number"
+                ? new Date(note.expiresAt).toISOString()
+                : note.expiresAt,
+          }
+        : {}),
+    })),
+    guards: (detail.guards ?? []).map((g) => ({
+      actionClass: g.guard,
+      mode: g.mode,
+    })),
+    capabilities: (detail.capabilities ?? []).map((c) => ({
+      capability: c.capability,
+      granted: true,
+    })),
+    routines: (detail.routines ?? []).map((r) => ({
+      routineId: r.routineId,
+      name: r.routineId,
+      triggerKind: r.triggerKind,
+      precheckStatus: mapPrecheckStatus(r.state, r.watchDisabled),
+      lastTickResult: r.lastTickResult ?? r.state,
+    })),
+    deliverables: (detail.deliverables ?? []).map((d) => ({
+      artifactId: d.deliverableId,
+      filename: `${d.type}:${d.deliverableId}`,
+      receiptStatus: mapReceiptStatus(d.receiptState),
+    })),
+    vaultCredentialRefs: (detail.vaultCredentialRefs ?? []).map((v) => ({
+      refId: v.refId,
+      label: v.connectorId,
+      scopeHost: v.connectorId,
+    })),
+    usageSummary: {
+      tokens24h: detail.usageSummary?.tokens24h ?? 0,
+      costUsd24h: detail.usageSummary?.costUsd24h ?? 0,
+      ...(detail.usageSummary?.detectorAlert
+        ? { detectorAlert: detail.usageSummary.detectorAlert }
+        : {}),
+    },
+  };
+}
+
+export function buildPackRecipeFiles(pack: ScenarioPackV1): ImportBundleFile[] {
+  const recipe = {
+    schema: "agentflow.bot-recipe/2",
+    name: pack.title,
+    role: pack.summary,
+    category: pack.category,
+    soulTemplate: pack.instructionsMd,
+    capabilityRequests: pack.requestedCapabilities,
+    connectorRequirements: pack.connectorSlots.map((slot) => ({
+      connectorId: slot.slot,
+      access: slot.access === "write" ? "write" : "read",
+    })),
+    routines: pack.routines.map((routine) => ({
+      routineId: routine.routineId,
+      title: routine.title,
+      triggerKind: routine.triggerKind,
+      ...(routine.cron ? { cron: routine.cron } : {}),
+      ...(routine.timezone ? { timezone: routine.timezone } : {}),
+      promptMd: routine.promptMd,
+      paused: true,
+    })),
+    deliverableSpecs: pack.deliverables.map((d) => ({
+      deliverableId: d.deliverableId,
+      type: d.type,
+      required: d.required,
+      signoffRequired: d.signoffRequired,
+    })),
+  };
+  return [
+    {
+      relPath: `${pack.packId}.recipe.json`,
+      contentUtf8: JSON.stringify(recipe),
+    },
+  ];
+}
+
+export function toPackInstallPreview(
+  raw: InstallIntentPreview,
+  fallbackName: string,
+): PackInstallPreview {
+  const blockers = raw.findings
+    .filter((f) => f.severity === "blocker")
+    .map((f) => `${f.code}: ${f.locator}`);
+  const warnings = raw.findings
+    .filter((f) => f.severity !== "blocker")
+    .map((f) => `${f.code}: ${f.locator}`);
+  return {
+    intentId: raw.intentId,
+    packName: raw.pack?.title ?? fallbackName,
+    sourceFormat: raw.format,
+    bundleSha256: raw.bundleSha256,
+    previewSha256: raw.previewSha256,
+    targetAutonomyLevel: 0,
+    routinesPaused: true,
+    scriptsInert: true,
+    enabledCapabilities: [],
+    skillsCount: raw.pack?.skills.length ?? 0,
+    blockers,
+    lossReport: {
+      droppedFields: raw.lossReport.droppedKeys,
+      droppedMultiAgentTopology: raw.lossReport.droppedMultiAgentTopology,
+      warnings,
+    },
+  };
+}
+
+export async function readApiErrorMessage(res: Response, fallback: string): Promise<string> {
+  const err = (await res.json().catch(() => null)) as {
+    error?: { message?: string; code?: string } | string;
+  } | null;
+  if (typeof err?.error === "string" && err.error.trim()) {
+    return err.error;
+  }
+  if (err?.error && typeof err.error === "object") {
+    if (err.error.message) return err.error.message;
+    if (err.error.code) return err.error.code;
+  }
+  return `${fallback} (${res.status})`;
+}
+
+async function fetchJsonOptional<T>(path: string, signal?: AbortSignal): Promise<T | null> {
+  try {
+    const res = await fetch(`${serverOrigin}${path}`, {
+      credentials: "include",
+      signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+export interface BotsInitialHydration {
+  readonly status: BotsStatusPayload | null;
+  readonly bots: BotApiSummaryRow[] | null;
+  readonly needsYouCards: BotCardItem[] | null;
+  readonly packs: ScenarioPackV1[] | null;
+  readonly rooms: BotRoomSummary[] | null;
+  readonly studios: WorkspaceLinkItem[] | null;
+  readonly afProjects: WorkspaceLinkItem[] | null;
+  readonly library: BotLibraryEntry[] | null;
+}
+
+export async function fetchBotsInitialHydration(
+  signal?: AbortSignal,
+): Promise<BotsInitialHydration> {
+  const [statusRaw, botsRaw, approvalsRaw, packsRaw, roomsRaw, studiosRaw, afStateRaw, libraryRaw] =
+    await Promise.all([
+      fetchJsonOptional<BotsStatusPayload>("/api/bots/status", signal),
+      fetchJsonOptional<{ bots?: BotApiSummaryRow[] }>("/api/bots", signal),
+      fetchJsonOptional<{ cards?: BotCardItem[] }>("/api/bots/approvals", signal),
+      fetchJsonOptional<{ packs?: ScenarioPackV1[] }>("/api/bots/packs", signal),
+      fetchJsonOptional<{
+        rooms?: Array<{
+          roomId: string;
+          name: string;
+          memberCount: number;
+          activeChainStatus: "idle" | "running" | "halted_loop";
+        }>;
+      }>("/api/bots/rooms", signal),
+      fetchJsonOptional<{
+        studios?: Array<{
+          id: string;
+          name: string;
+          category?: string;
+          updatedAt?: string;
+        }>;
+      }>("/api/studios", signal),
+      fetchJsonOptional<{
+        projects?: Array<{
+          id: string;
+          path?: string;
+          name?: string;
+          updatedAt?: string;
+        }>;
+      }>("/api/af/state", signal),
+      fetchJsonOptional<{ entries?: BotLibraryEntry[] }>("/api/bots/library", signal),
+    ]);
+
+  const studios: WorkspaceLinkItem[] | null = Array.isArray(studiosRaw?.studios)
+    ? studiosRaw.studios.map((s) => ({
+        id: s.id,
+        name: s.name,
+        kind: "studio" as const,
+        categoryLabel: s.category ?? "studio",
+        updatedAt: s.updatedAt ?? "",
+      }))
+    : null;
+
+  const afProjects: WorkspaceLinkItem[] | null = Array.isArray(afStateRaw?.projects)
+    ? afStateRaw.projects.map((p) => ({
+        id: p.id,
+        name: p.name ?? p.id,
+        kind: "af_project" as const,
+        categoryLabel: p.path ?? "af",
+        updatedAt: p.updatedAt ?? "",
+      }))
+    : null;
+
+  return {
+    status: statusRaw,
+    bots: Array.isArray(botsRaw?.bots) ? botsRaw.bots : null,
+    needsYouCards: Array.isArray(approvalsRaw?.cards) ? approvalsRaw.cards : null,
+    packs: Array.isArray(packsRaw?.packs) ? packsRaw.packs : null,
+    rooms: Array.isArray(roomsRaw?.rooms) ? roomsRaw.rooms : null,
+    studios,
+    afProjects,
+    library: Array.isArray(libraryRaw?.entries) ? libraryRaw.entries : null,
+  };
+}
+
+export async function fetchBotScopedData(
+  botId: string,
+  signal?: AbortSignal,
+): Promise<{
+  readonly detail: BotDetailPayload | null;
+  readonly library: BotLibraryEntry[] | null;
+  readonly walkthrough: WalkthroughGraph | null;
+  readonly worktreeSnapshot: WorktreeCockpitSnapshot | null;
+}> {
+  const encodedId = encodeURIComponent(botId);
+  const [detail, libraryRes, walkthroughRes, worktreesRes] = await Promise.all([
+    fetchJsonOptional<BotDetailPayload>(`/api/bots/${encodedId}`, signal),
+    fetchJsonOptional<{ entries?: BotLibraryEntry[] }>(`/api/bots/${encodedId}/library`, signal),
+    fetchJsonOptional<{ graph?: WalkthroughGraph }>(`/api/bots/${encodedId}/walkthrough`, signal),
+    fetchJsonOptional<{ worktrees?: WorktreeSummaryRow[] }>(
+      `/api/bots/${encodedId}/worktrees`,
+      signal,
+    ),
+  ]);
+
+  let worktreeSnapshot: WorktreeCockpitSnapshot | null = null;
+  const firstWorktree = Array.isArray(worktreesRes?.worktrees) ? worktreesRes.worktrees[0] : null;
+  if (firstWorktree && !signal?.aborted) {
+    const cockpitRes = await fetchJsonOptional<{ snapshot?: WorktreeCockpitSnapshot }>(
+      `/api/bots/${encodedId}/worktrees/${encodeURIComponent(firstWorktree.worktreeId)}/cockpit`,
+      signal,
+    );
+    worktreeSnapshot = cockpitRes?.snapshot ?? null;
+  }
+
+  return {
+    detail: detail && typeof detail.bot?.botId === "string" ? detail : null,
+    library: Array.isArray(libraryRes?.entries) ? libraryRes.entries : null,
+    walkthrough: walkthroughRes?.graph ?? null,
+    worktreeSnapshot,
+  };
+}
+
+export async function fetchBotPageBundle(
+  botId: string,
+  pageId: string,
+): Promise<{ ok: true; bundle: CompiledPageBundle } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/pages/${encodeURIComponent(pageId)}/bundle`,
+      { credentials: "include" },
+    );
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Failed to load page bundle") };
+    }
+    const payload = (await res.json()) as { bundle?: CompiledPageBundle };
+    if (!payload.bundle) {
+      return { ok: false, error: "Page bundle missing from response" };
+    }
+    return { ok: true, bundle: payload.bundle };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function postCreateBot(
+  values: CreateBotFormValues,
+): Promise<{ ok: true; bot: BotApiSummaryRow } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(values),
+    });
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Create bot failed") };
+    }
+    const payload = (await res.json()) as { bot?: BotApiSummaryRow };
+    if (!payload.bot) {
+      return { ok: false, error: "Bot record missing from response" };
+    }
+    return { ok: true, bot: payload.bot };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function patchBot(
+  botId: string,
+  patch: { autonomyLevel?: 0 | 1 | 2 | 3; state?: "active" | "paused" },
+): Promise<{ ok: true; bot?: BotApiSummaryRow } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
+      method: "PATCH",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Update bot failed") };
+    }
+    const payload = (await res.json().catch(() => ({}))) as { bot?: BotApiSummaryRow };
+    return { ok: true, bot: payload.bot };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function deleteBot(
+  botId: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
+      method: "DELETE",
+      credentials: "include",
+    });
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Archive bot failed") };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function postToggleEstop(
+  active: boolean,
+  reason?: string,
+): Promise<{ ok: true; estop: boolean; estopEpoch?: number } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/estop`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ active, ...(reason ? { reason } : {}) }),
+    });
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "E-Stop toggle failed") };
+    }
+    const payload = (await res.json()) as { estop?: boolean; estopEpoch?: number };
+    return { ok: true, estop: payload.estop ?? active, estopEpoch: payload.estopEpoch };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function postControlHandoff(
+  action: "take_control" | "hand_back" | "recover_autonomous",
+  site?: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "control",
+        action,
+        ...(site ? { site } : {}),
+      }),
+    });
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Dispatch failed") };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function dispatchCardTicket(
+  ticket: CardTicketDispatch,
+  sourceCard?: BotCardItem,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (ticket.action === "take_control" || ticket.action === "hand_back") {
+    return postControlHandoff(ticket.action, sourceCard?.descriptor.target);
+  }
+
+  if (ticket.action === "answer") {
+    try {
+      const res = await fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "answer",
+          cardId: ticket.cardId,
+          approvalId: ticket.approvalId,
+          botId: sourceCard?.botId ?? "",
+          runId: sourceCard?.runId ?? "",
+          selectedOption: ticket.selectedOption ?? "",
+          payloadSha256: ticket.payloadSha256,
+          policyEpoch: ticket.policyEpoch,
+        }),
+      });
+      if (!res.ok) {
+        return { ok: false, error: await readApiErrorMessage(res, "Answer dispatch failed") };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+    }
+  }
+
+  try {
+    const issueRes = await fetch(`${serverOrigin}/api/bots/tickets/issue`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        approvalId: ticket.approvalId,
+        cardId: ticket.cardId,
+        action: ticket.action,
+        payloadSha256: ticket.payloadSha256,
+        policyEpoch: ticket.policyEpoch,
+      }),
+    });
+    if (!issueRes.ok) {
+      return { ok: false, error: await readApiErrorMessage(issueRes, "Ticket signing failed") };
+    }
+    const issued = (await issueRes.json()) as { ticket?: ActionTicket };
+    if (!issued.ticket) {
+      return { ok: false, error: "Signed action ticket missing from server response" };
+    }
+
+    const dispatchRes = await fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        kind: "ticket",
+        ticket: issued.ticket,
+      }),
+    });
+    if (!dispatchRes.ok) {
+      return { ok: false, error: await readApiErrorMessage(dispatchRes, "Dispatch failed") };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function previewPackInstall(
+  pack: ScenarioPackV1,
+): Promise<
+  | { ok: true; preview: PackInstallPreview; files: ImportBundleFile[] }
+  | { ok: false; error: string }
+> {
+  const files = buildPackRecipeFiles(pack);
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/packs/preview`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        format: "native_recipe_v2",
+        files,
+      }),
+    });
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Pack preview failed") };
+    }
+    const raw = (await res.json()) as InstallIntentPreview;
+    return { ok: true, preview: toPackInstallPreview(raw, pack.title), files };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function approveAndCommitPackInstall(params: {
+  readonly intentId: string;
+  readonly previewSha256: string;
+  readonly files: ImportBundleFile[];
+  readonly policyEpoch?: number;
+}): Promise<{ ok: true; botId?: string } | { ok: false; error: string }> {
+  const policyEpoch = params.policyEpoch ?? 1;
+  try {
+    const createApprovalRes = await fetch(`${serverOrigin}/api/bots/packs/install-approvals`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        intentId: params.intentId,
+        payloadSha256: params.previewSha256,
+        policyEpoch,
+      }),
+    });
+    if (!createApprovalRes.ok) {
+      return {
+        ok: false,
+        error: await readApiErrorMessage(createApprovalRes, "Install approval creation failed"),
+      };
+    }
+    const createdApproval = (await createApprovalRes.json()) as {
+      approval?: { approvalId?: string };
+    };
+    const approvalId = createdApproval.approval?.approvalId;
+    if (!approvalId) {
+      return { ok: false, error: "Install approval ID missing from response" };
+    }
+
+    const approveRes = await fetch(
+      `${serverOrigin}/api/bots/packs/install-approvals/${encodeURIComponent(approvalId)}/approve`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      },
+    );
+    if (!approveRes.ok) {
+      return {
+        ok: false,
+        error: await readApiErrorMessage(approveRes, "Install approval confirmation failed"),
+      };
+    }
+
+    const commitRes = await fetch(`${serverOrigin}/api/bots/packs/commit`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        intentId: params.intentId,
+        previewSha256: params.previewSha256,
+        approvalId,
+        policyEpoch,
+        files: params.files,
+      }),
+    });
+    if (!commitRes.ok) {
+      return {
+        ok: false,
+        error: await readApiErrorMessage(commitRes, "Pack commit failed"),
+      };
+    }
+    const committed = (await commitRes.json()) as { botId?: string };
+    return { ok: true, botId: committed.botId };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export function decodeBase64ToBlob(base64: string, mimeType: string): Blob | null {
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mimeType });
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeBotComputerStream(params: {
+  readonly botId: string;
+  readonly onConnected: (connected: boolean) => void;
+  readonly onStatus: (event: ComputerStreamStatusEvent) => void;
+  readonly onFrame: (frame: LiveComputerFrame, rawBlob: Blob | null) => void;
+}): () => void {
+  if (typeof EventSource === "undefined") {
+    params.onConnected(false);
+    return () => {};
+  }
+
+  const url = `${serverOrigin}/api/bots/${encodeURIComponent(params.botId)}/computer/stream`;
+  const source = new EventSource(url, { withCredentials: true });
+
+  const handleOpen = () => {
+    params.onConnected(true);
+  };
+
+  const handleError = () => {
+    params.onConnected(false);
+  };
+
+  const handleStatus = (evt: Event) => {
+    const messageEvent = evt as MessageEvent<string>;
+    try {
+      const parsed = JSON.parse(messageEvent.data) as ComputerStreamStatusEvent;
+      if (parsed && parsed.type === "status") {
+        params.onStatus(parsed);
+      }
+    } catch {}
+  };
+
+  const handleFrame = (evt: Event) => {
+    const messageEvent = evt as MessageEvent<string>;
+    try {
+      const parsed = JSON.parse(messageEvent.data) as ComputerStreamFrameEvent;
+      if (parsed && parsed.type === "frame") {
+        const blob =
+          !parsed.redacted && parsed.dataBase64
+            ? decodeBase64ToBlob(parsed.dataBase64, parsed.mimeType)
+            : null;
+        params.onFrame(
+          {
+            seq: parsed.seq,
+            botId: parsed.botId,
+            timestamp: parsed.capturedAt,
+            url: parsed.url ?? null,
+            mimeType: parsed.mimeType,
+            width: parsed.width,
+            height: parsed.height,
+            redacted: parsed.redacted,
+          },
+          blob,
+        );
+      }
+    } catch {}
+  };
+
+  source.addEventListener("open", handleOpen);
+  source.addEventListener("error", handleError);
+  source.addEventListener("status", handleStatus);
+  source.addEventListener("frame", handleFrame);
+
+  return () => {
+    source.removeEventListener("open", handleOpen);
+    source.removeEventListener("error", handleError);
+    source.removeEventListener("status", handleStatus);
+    source.removeEventListener("frame", handleFrame);
+    source.close();
+    params.onConnected(false);
+  };
+}

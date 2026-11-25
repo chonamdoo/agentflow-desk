@@ -98,6 +98,23 @@ const CARD_KIND_BADGES: Record<BotCardKind, string> = {
   governance: "비용·반복 점검",
 };
 
+const CARD_KIND_STYLES: Record<BotCardKind, string> = {
+  approval: "border-status-waiting/35 bg-status-waiting/15 text-status-waiting",
+  question: "border-status-running/35 bg-status-running/15 text-status-running",
+  takeover: "border-sky-500/35 bg-sky-500/15 text-sky-700 dark:text-sky-300",
+  signoff: "border-indigo-500/35 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300",
+  delegation: "border-status-done/35 bg-status-done/15 text-status-done",
+  governance: "border-orange-500/35 bg-orange-500/15 text-orange-700 dark:text-orange-300",
+};
+
+const ACTION_VARIANT_STYLES: Record<NonNullable<BotCardActionSpec["variant"]>, string> = {
+  primary:
+    "border-primary bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50",
+  danger:
+    "border-destructive/40 bg-destructive/10 text-destructive hover:bg-destructive/20 disabled:opacity-50",
+  secondary: "border-border bg-surface text-foreground hover:bg-accent disabled:opacity-50",
+};
+
 const SAFE_AF_HREF_RE =
   /^(?:\/(?!\/)[a-zA-Z0-9._~/%?#=&-]*|agentflow-desk:[a-zA-Z0-9._~/%?#=&-]+)$/;
 
@@ -114,7 +131,7 @@ export interface BotCardViewProps {
 export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [confirmedHuman, setConfirmedHuman] = useState(false);
-  const deskSummary = formatActionDescriptorSummary(card.descriptor);
+  const verifiedSummary = formatActionDescriptorSummary(card.descriptor);
   const isAfReadOnlyLink =
     card.isAfItem === true || card.source === "af_workflow" || card.kind === "delegation";
 
@@ -137,20 +154,26 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
     <article
       data-testid={`bot-card-${card.cardId}`}
       data-card-kind={card.kind}
-      className="rounded-lg border p-3 flex flex-col gap-2"
+      className="flex flex-col gap-2.5 rounded-xl border border-border bg-card p-3.5 shadow-xs"
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold">{CARD_KIND_BADGES[card.kind]}</span>
-        <span className="text-xs opacity-70">{card.botName}</span>
+        <span
+          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${CARD_KIND_STYLES[card.kind]}`}
+        >
+          {CARD_KIND_BADGES[card.kind]}
+        </span>
+        <span className="text-xs font-medium text-muted-foreground">{card.botName}</span>
       </div>
 
       <div
         data-testid={`desk-action-summary-${card.cardId}`}
-        className="rounded border px-2.5 py-2 text-sm font-medium"
+        className="rounded-lg border border-border bg-surface px-3 py-2 text-sm font-medium text-foreground"
       >
-        <div className="text-[11px] uppercase opacity-70">Desk 검증 요약</div>
-        <div>{deskSummary}</div>
-        <div className="text-[11px] opacity-60">
+        <div className="text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
+          AgentFlow 검증 요약
+        </div>
+        <div className="mt-0.5">{verifiedSummary}</div>
+        <div className="mt-1 font-mono text-[11px] text-muted-foreground">
           SHA-256: {card.payloadSha256.slice(0, 12)} · epoch {card.policyEpoch} · 만료{" "}
           {card.expiresAt}
         </div>
@@ -159,10 +182,10 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
       {card.botExplanation ? (
         <div
           data-testid={`bot-explanation-${card.cardId}`}
-          className="rounded border border-dashed px-2.5 py-1.5 text-xs opacity-80"
+          className="rounded-lg border border-dashed border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
         >
-          <div className="font-medium">봇의 설명 (참고용 · 판정 입력 아님)</div>
-          <p>{card.botExplanation}</p>
+          <div className="font-medium text-foreground/80">봇의 설명 (참고용 · 판정 입력 아님)</div>
+          <p className="mt-0.5">{card.botExplanation}</p>
         </div>
       ) : null}
 
@@ -179,7 +202,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
               return (
                 <label
                   key={`${card.cardId}-opt-${opt}-${count}`}
-                  className="flex items-center gap-1 rounded border px-2 py-1 text-xs cursor-pointer"
+                  className="flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-xs transition-colors hover:border-primary/50"
                 >
                   <input
                     type="radio"
@@ -197,7 +220,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
       ) : null}
 
       {card.kind === "signoff" && !isAfReadOnlyLink ? (
-        <label className="flex items-center gap-2 text-xs">
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
           <input
             type="checkbox"
             checked={confirmedHuman}
@@ -212,7 +235,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
           <a
             data-testid={`af-link-only-${card.cardId}`}
             href={safeAfHref(card.afWorkflowHref)}
-            className="text-xs underline font-medium"
+            className="text-xs font-medium text-primary underline underline-offset-2"
           >
             af 워크플로에서 승인 열기
           </a>
@@ -226,7 +249,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
                 (card.kind === "question" && act.action === "answer" && !selectedOption)
               }
               onClick={() => triggerAction(act.action)}
-              className="rounded border px-2.5 py-1 text-xs font-medium"
+              className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${ACTION_VARIANT_STYLES[act.variant ?? "secondary"]}`}
             >
               {act.label}
             </button>

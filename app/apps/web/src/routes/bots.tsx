@@ -1,73 +1,57 @@
 import type {
   BotLibraryEntry,
   CompiledPageBundle,
+  ImportBundleFile,
   PackInstallPreview,
+  ScenarioPackV1,
   WalkthroughGraph,
   WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
-import { useEffect, useState } from "react";
-import type { CardTicketDispatch } from "@/components/bots/bot-cards";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
+import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
+import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
 import {
   type BotRoomSummary,
   type BotRosterItem,
   BotWorkspace,
+  type LiveComputerFrame,
+  type WorkspaceLinkItem,
 } from "@/components/bots/bot-workspace";
+import {
+  approveAndCommitPackInstall,
+  type BotsStatusPayload,
+  deleteBot,
+  dispatchCardTicket,
+  fetchBotPageBundle,
+  fetchBotScopedData,
+  fetchBotsInitialHydration,
+  mapApiBotToRosterItem,
+  mergeBotDetailIntoRosterItem,
+  patchBot,
+  postControlHandoff,
+  postCreateBot,
+  postToggleEstop,
+  previewPackInstall,
+  readApiErrorMessage,
+  SERVER_UNREACHABLE_MESSAGE,
+  subscribeBotComputerStream,
+} from "@/components/bots/bots-api";
 import { BotLibraryPanel } from "@/components/bots/p45-pages/BotLibraryPanel";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
-import { BotPagesViewer } from "@/components/bots/p45-pages/BotPagesViewer";
+import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotPagesViewer";
 import { WalkthroughSvgGraph } from "@/components/bots/p45-worktrees/WalkthroughSvgGraph";
 import { WorktreeCockpitPanel } from "@/components/bots/p45-worktrees/WorktreeCockpitPanel";
+import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { serverOrigin } from "@/lib/api";
-
-interface BotApiSummaryRow {
-  readonly botId: string;
-  readonly slug: string;
-  readonly displayName: string;
-  readonly kind: string;
-  readonly role: string;
-  readonly autonomyLevel: number;
-  readonly execTier: number;
-  readonly policyEpoch: number;
-  readonly state: string;
-}
-
-interface BotsStatusPayload {
-  readonly estop: boolean;
-  readonly runDriverRunning: boolean;
-  readonly classBEnabled: boolean;
-}
-
-function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
-  const clampedAutonomy: 0 | 1 | 2 | 3 =
-    row.autonomyLevel === 1 || row.autonomyLevel === 2 || row.autonomyLevel === 3
-      ? row.autonomyLevel
-      : 0;
-  return {
-    botId: row.botId,
-    name: row.displayName,
-    role: row.role,
-    isPrimary: row.kind === "primary",
-    status: row.state === "paused" || row.state === "archived" ? "paused" : "idle",
-    autonomyLevel: clampedAutonomy,
-    soulSha256: "",
-    modelLabel: "default",
-    harnessLabel: `tier-${row.execTier}`,
-    currentRunId: null,
-    ephemeralSessions: [],
-    computerState: "idle",
-    memoryNotes: [],
-    guards: [],
-    capabilities: [],
-    routines: [],
-    deliverables: [],
-    vaultCredentialRefs: [],
-    usageSummary: { tokens24h: 0, costUsd24h: 0 },
-  };
-}
 
 export interface BotsPageProps {
   readonly initialBots?: BotRosterItem[];
   readonly initialRooms?: BotRoomSummary[];
+  readonly initialNeedsYouCards?: BotCardItem[];
+  readonly initialStudios?: WorkspaceLinkItem[];
+  readonly initialAfProjects?: WorkspaceLinkItem[];
+  readonly initialPacks?: ScenarioPackV1[];
   readonly initialLibrary?: readonly BotLibraryEntry[];
   readonly initialPageBundle?: CompiledPageBundle | null;
   readonly initialWorktree?: WorktreeCockpitSnapshot | null;
@@ -80,6 +64,10 @@ export interface BotsPageProps {
 export function BotsPage({
   initialBots = [],
   initialRooms = [],
+  initialNeedsYouCards = [],
+  initialStudios = [],
+  initialAfProjects = [],
+  initialPacks = [],
   initialLibrary = [],
   initialPageBundle = null,
   initialWorktree = null,
@@ -89,84 +77,388 @@ export function BotsPage({
   onHumanSteer,
 }: BotsPageProps = {}) {
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
+  const [selectedBotId, setSelectedBotId] = useState<string>(initialBots[0]?.botId ?? "");
+  const [rooms, setRooms] = useState<BotRoomSummary[]>(initialRooms);
+  const [needsYouCards, setNeedsYouCards] = useState<BotCardItem[]>(initialNeedsYouCards);
+  const [studios, setStudios] = useState<WorkspaceLinkItem[]>(initialStudios);
+  const [afProjects, setAfProjects] = useState<WorkspaceLinkItem[]>(initialAfProjects);
+  const [packs, setPacks] = useState<ScenarioPackV1[]>(initialPacks);
+  const [libraryEntries, setLibraryEntries] = useState<readonly BotLibraryEntry[]>(initialLibrary);
   const [status, setStatus] = useState<BotsStatusPayload | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [installPreview, setInstallPreview] = useState<PackInstallPreview | null>(
     initialInstallPreview,
   );
-  const [activeBundle] = useState<CompiledPageBundle | null>(initialPageBundle);
+  const [pendingPackFiles, setPendingPackFiles] = useState<ImportBundleFile[] | null>(null);
+  const [installingPackId, setInstallingPackId] = useState<string | null>(null);
+  const [activeBundle, setActiveBundle] = useState<CompiledPageBundle | null>(initialPageBundle);
+  const [activeWorktree, setActiveWorktree] = useState<WorktreeCockpitSnapshot | null>(
+    initialWorktree,
+  );
+  const [activeWalkthrough, setActiveWalkthrough] = useState<WalkthroughGraph | null>(
+    initialWalkthrough,
+  );
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [estopBusy, setEstopBusy] = useState(false);
+  const [liveComputerFrame, setLiveComputerFrame] = useState<LiveComputerFrame | null>(null);
+  const [liveComputerConnected, setLiveComputerConnected] = useState(false);
+
+  const frameBlobLru = useMemo(() => new PreviewBlobLru({ maxEntries: 4 }), []);
+  const needsYouCardsRef = useRef(needsYouCards);
+  needsYouCardsRef.current = needsYouCards;
+  const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
+  const effectiveSelectedBotIdRef = useRef(effectiveSelectedBotId);
+  effectiveSelectedBotIdRef.current = effectiveSelectedBotId;
+
+  useEffect(() => {
+    return () => {
+      frameBlobLru.clear();
+    };
+  }, [frameBlobLru]);
+
+  const loadHydration = useCallback(
+    async (signal?: AbortSignal) => {
+      const hydrated = await fetchBotsInitialHydration(signal);
+      if (signal?.aborted) return;
+      if (hydrated.status) {
+        setStatus(hydrated.status);
+      }
+      if (hydrated.bots && hydrated.bots.length > 0) {
+        const mapped = hydrated.bots.map(mapApiBotToRosterItem);
+        setBots((prev) => {
+          const prevById = new Map(prev.map((item) => [item.botId, item]));
+          return mapped.map((nextItem) => {
+            const existing = prevById.get(nextItem.botId);
+            return existing
+              ? {
+                  ...existing,
+                  name: nextItem.name,
+                  role: nextItem.role,
+                  isPrimary: nextItem.isPrimary,
+                  status: nextItem.status,
+                  autonomyLevel: nextItem.autonomyLevel,
+                  soulSha256: nextItem.soulSha256 || existing.soulSha256,
+                }
+              : nextItem;
+          });
+        });
+        setSelectedBotId((prev) =>
+          prev && mapped.some((b) => b.botId === prev) ? prev : (mapped[0]?.botId ?? ""),
+        );
+      }
+      if (hydrated.needsYouCards !== null) {
+        setNeedsYouCards((prev) =>
+          hydrated.needsYouCards && hydrated.needsYouCards.length > 0
+            ? hydrated.needsYouCards
+            : prev.length > 0 && initialNeedsYouCards.length > 0
+              ? prev
+              : [],
+        );
+      }
+      if (hydrated.packs && hydrated.packs.length > 0) {
+        setPacks(hydrated.packs);
+      }
+      if (hydrated.rooms && hydrated.rooms.length > 0) {
+        setRooms(hydrated.rooms);
+      }
+      if (hydrated.studios && hydrated.studios.length > 0) {
+        setStudios(hydrated.studios);
+      }
+      if (hydrated.afProjects && hydrated.afProjects.length > 0) {
+        setAfProjects(hydrated.afProjects);
+      }
+      if (hydrated.library && hydrated.library.length > 0) {
+        setLibraryEntries(hydrated.library);
+      }
+    },
+    [initialNeedsYouCards.length],
+  );
+
+  const loadBotScope = useCallback(async (botId: string, signal?: AbortSignal) => {
+    const scoped = await fetchBotScopedData(botId, signal);
+    if (signal?.aborted) return;
+    if (scoped.detail) {
+      const detail = scoped.detail;
+      setBots((prev) =>
+        prev.map((item) =>
+          item.botId === detail.bot.botId ? mergeBotDetailIntoRosterItem(item, detail) : item,
+        ),
+      );
+    }
+    if (scoped.library && scoped.library.length > 0) {
+      setLibraryEntries(scoped.library);
+    }
+    if (scoped.worktreeSnapshot) {
+      setActiveWorktree(scoped.worktreeSnapshot);
+    }
+    if (scoped.walkthrough) {
+      setActiveWalkthrough(scoped.walkthrough);
+    }
+  }, []);
+
+  const triggerRefresh = useCallback(() => {
+    void loadHydration();
+    const currentBotId = effectiveSelectedBotIdRef.current;
+    if (currentBotId) {
+      void loadBotScope(currentBotId);
+    }
+  }, [loadHydration, loadBotScope]);
 
   useEffect(() => {
     const controller = new AbortController();
-    const load = async () => {
-      try {
-        const [statusRes, botsRes] = await Promise.all([
-          fetch(`${serverOrigin}/api/bots/status`, {
-            credentials: "include",
-            signal: controller.signal,
-          }),
-          fetch(`${serverOrigin}/api/bots`, {
-            credentials: "include",
-            signal: controller.signal,
-          }),
-        ]);
-        if (controller.signal.aborted) return;
-        if (statusRes.ok) {
-          const parsedStatus = (await statusRes.json()) as BotsStatusPayload;
-          setStatus(parsedStatus);
-        }
-        if (botsRes.ok) {
-          const parsedBots = (await botsRes.json()) as { bots?: BotApiSummaryRow[] };
-          if (Array.isArray(parsedBots.bots) && parsedBots.bots.length > 0) {
-            setBots(parsedBots.bots.map(mapApiBotToRosterItem));
-          }
-        }
-      } catch {}
-    };
-    void load();
+    void loadHydration(controller.signal);
     return () => controller.abort();
+  }, [loadHydration]);
+
+  useEffect(() => {
+    if (!effectiveSelectedBotId) return;
+    const controller = new AbortController();
+    void loadBotScope(effectiveSelectedBotId, controller.signal);
+    return () => controller.abort();
+  }, [effectiveSelectedBotId, loadBotScope]);
+
+  const handleDispatchTicket = useCallback(
+    (ticket: CardTicketDispatch) => {
+      setDispatchError(null);
+      const sourceCard = needsYouCardsRef.current.find((c) => c.cardId === ticket.cardId);
+      void dispatchCardTicket(ticket, sourceCard).then((result) => {
+        if (result.ok) {
+          setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
+          onTicketDispatched?.(ticket);
+          triggerRefresh();
+          return;
+        }
+        setDispatchError(result.error);
+      });
+    },
+    [onTicketDispatched, triggerRefresh],
+  );
+
+  const handleTakeControl = useCallback(
+    (botId: string) => {
+      setDispatchError(null);
+      void postControlHandoff("take_control").then((result) => {
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        setBots((prev) =>
+          prev.map((b) => (b.botId === botId ? { ...b, computerState: "human_control" } : b)),
+        );
+        setLastDispatchedTicket(`${botId}:take_control`);
+        triggerRefresh();
+      });
+    },
+    [triggerRefresh],
+  );
+
+  const handleHandBackControl = useCallback(
+    (botId: string) => {
+      setDispatchError(null);
+      void postControlHandoff("hand_back").then((result) => {
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        setBots((prev) =>
+          prev.map((b) => (b.botId === botId ? { ...b, computerState: "bot_control" } : b)),
+        );
+        setLastDispatchedTicket(`${botId}:hand_back`);
+        triggerRefresh();
+      });
+    },
+    [triggerRefresh],
+  );
+
+  const handleAutonomyChange = useCallback(
+    (botId: string, level: 0 | 1 | 2 | 3) => {
+      setDispatchError(null);
+      setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, autonomyLevel: level } : b)));
+      void patchBot(botId, { autonomyLevel: level }).then((result) => {
+        if (!result.ok) {
+          setDispatchError(result.error);
+          triggerRefresh();
+        }
+      });
+    },
+    [triggerRefresh],
+  );
+
+  const handleToggleBotState = useCallback(
+    (botId: string, nextState: "active" | "paused") => {
+      setDispatchError(null);
+      void patchBot(botId, { state: nextState }).then((result) => {
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        setBots((prev) =>
+          prev.map((b) =>
+            b.botId === botId ? { ...b, status: nextState === "paused" ? "paused" : "idle" } : b,
+          ),
+        );
+        triggerRefresh();
+      });
+    },
+    [triggerRefresh],
+  );
+
+  const handleDeleteBot = useCallback(
+    (botId: string) => {
+      setDispatchError(null);
+      void deleteBot(botId).then((result) => {
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        setBots((prev) => prev.filter((b) => b.botId !== botId));
+        triggerRefresh();
+      });
+    },
+    [triggerRefresh],
+  );
+
+  const handleSubscribeComputerFrames = useCallback(
+    (botId: string) => {
+      return subscribeBotComputerStream({
+        botId,
+        onConnected: setLiveComputerConnected,
+        onStatus: (evt) => {
+          setBots((prev) =>
+            prev.map((b) =>
+              b.botId === evt.botId ? { ...b, computerState: evt.computerState } : b,
+            ),
+          );
+          setLiveComputerFrame((prev) => ({
+            botId: evt.botId,
+            timestamp: evt.at,
+            seq: prev?.seq,
+            url: prev?.url ?? null,
+            previewUrl: prev?.botId === evt.botId ? prev.previewUrl : null,
+            redacted: evt.computerState === "human_control",
+            arbiterOwner: evt.arbiterOwner,
+          }));
+        },
+        onFrame: (frame, blob) => {
+          let previewUrl: string | null = null;
+          if (blob) {
+            previewUrl = frameBlobLru.put(`${frame.botId}:${frame.seq ?? frame.timestamp}`, blob);
+          }
+          setLiveComputerFrame({
+            ...frame,
+            previewUrl,
+          });
+        },
+      });
+    },
+    [frameBlobLru],
+  );
+
+  const handleToggleEstop = useCallback(() => {
+    if (estopBusy) return;
+    const nextActive = !(status?.estop ?? false);
+    setEstopBusy(true);
+    setDispatchError(null);
+    void postToggleEstop(
+      nextActive,
+      nextActive ? "owner_ui_estop_engage" : "owner_ui_estop_release",
+    ).then((result) => {
+      setEstopBusy(false);
+      if (!result.ok) {
+        setDispatchError(result.error);
+        return;
+      }
+      setStatus((prev) => ({
+        estop: result.estop,
+        estopEpoch: result.estopEpoch ?? prev?.estopEpoch,
+        runDriverRunning: prev?.runDriverRunning ?? false,
+        classBEnabled: prev?.classBEnabled ?? false,
+        arbiterOwner: prev?.arbiterOwner ?? null,
+        takeoverState: prev?.takeoverState ?? null,
+      }));
+      triggerRefresh();
+    });
+  }, [estopBusy, status?.estop, triggerRefresh]);
+
+  const handleCreateBot = useCallback(
+    (values: CreateBotFormValues) => {
+      setCreateBusy(true);
+      setCreateError(null);
+      void postCreateBot(values).then((result) => {
+        setCreateBusy(false);
+        if (!result.ok) {
+          setCreateError(result.error);
+          return;
+        }
+        const createdItem = mapApiBotToRosterItem(result.bot);
+        setBots((prev) => [...prev, createdItem]);
+        setSelectedBotId(createdItem.botId);
+        setCreateModalOpen(false);
+        triggerRefresh();
+      });
+    },
+    [triggerRefresh],
+  );
+
+  const handlePreviewPack = useCallback((pack: ScenarioPackV1) => {
+    setDispatchError(null);
+    setInstallingPackId(pack.packId);
+    void previewPackInstall(pack).then((result) => {
+      setInstallingPackId(null);
+      if (!result.ok) {
+        setDispatchError(result.error);
+        return;
+      }
+      setPendingPackFiles(result.files);
+      setInstallPreview(result.preview);
+    });
   }, []);
 
-  const handleDispatchTicket = (ticket: CardTicketDispatch) => {
+  const handleConfirmPackInstall = useCallback(
+    (intentId: string) => {
+      if (!installPreview || !pendingPackFiles) {
+        setInstallPreview(null);
+        return;
+      }
+      setDispatchError(null);
+      void approveAndCommitPackInstall({
+        intentId,
+        previewSha256: installPreview.previewSha256,
+        files: pendingPackFiles,
+      }).then((result) => {
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        setInstallPreview(null);
+        setPendingPackFiles(null);
+        if (result.botId) {
+          setSelectedBotId(result.botId);
+        }
+        triggerRefresh();
+      });
+    },
+    [installPreview, pendingPackFiles, triggerRefresh],
+  );
+
+  const handleSelectLibraryEntry = useCallback((entry: BotLibraryEntry) => {
+    if (entry.category !== "pages") return;
     setDispatchError(null);
-    if (ticket.action === "take_control" || ticket.action === "hand_back") {
-      void fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
-        method: "POST",
-        credentials: "include",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          kind: "control",
-          action: ticket.action,
-        }),
-      })
-        .then(async (res) => {
-          if (res.ok) {
-            setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
-            onTicketDispatched?.(ticket);
-            return;
-          }
-          const err = (await res.json().catch(() => null)) as {
-            error?: { message?: string };
-          } | null;
-          setDispatchError(err?.error?.message ?? `Dispatch failed (${res.status})`);
-        })
-        .catch(() => {
-          setDispatchError("Failed to reach Desk server");
-        });
-      return;
-    }
-    if (onTicketDispatched) {
-      setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
-      onTicketDispatched(ticket);
-      return;
-    }
-    setDispatchError(`Signed action ticket required for "${ticket.action}"`);
-  };
+    void fetchBotPageBundle(entry.botId, entry.id).then((result) => {
+      if (!result.ok) {
+        setDispatchError(result.error);
+        return;
+      }
+      setActiveBundle(result.bundle);
+    });
+  }, []);
 
   const handleHumanSteer = (message: string) => {
-    const sessionId = initialWorktree?.activeCodingSessionId;
+    const sessionId = activeWorktree?.activeCodingSessionId;
     const trimmed = message.trim();
     if (!sessionId || !trimmed) return;
     setDispatchError(null);
@@ -184,57 +476,155 @@ export function BotsPage({
           onHumanSteer?.(sessionId, trimmed);
           return;
         }
-        const err = (await res.json().catch(() => null)) as {
-          error?: { message?: string };
-        } | null;
-        setDispatchError(err?.error?.message ?? `Steer failed (${res.status})`);
+        setDispatchError(await readApiErrorMessage(res, "Steer failed"));
       })
       .catch(() => {
-        setDispatchError("Failed to reach Desk server");
+        setDispatchError(SERVER_UNREACHABLE_MESSAGE);
       });
   };
 
   return (
-    <div className="flex h-full flex-col gap-4 overflow-y-auto p-4">
+    <div className="flex h-full flex-col gap-4 overflow-y-auto p-4" data-testid="bots-page">
+      <header className="flex flex-wrap items-center gap-2.5 rounded-xl border border-border bg-card px-4 py-2.5">
+        <MobileNavButton />
+        <div className="mr-auto flex items-center gap-2">
+          <h1 className="text-sm font-semibold text-foreground">Bot Workspace</h1>
+          <span className="rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+            {bots.length} bots
+          </span>
+        </div>
+        <button
+          type="button"
+          data-testid="open-create-bot-btn"
+          disabled={status?.estop === true}
+          onClick={() => {
+            setCreateError(null);
+            setCreateModalOpen(true);
+          }}
+          className="rounded-md border border-border bg-surface px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+        >
+          + New Bot
+        </button>
+        <button
+          type="button"
+          data-testid="estop-toggle-btn"
+          disabled={estopBusy}
+          onClick={handleToggleEstop}
+          className={`rounded-md border px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-50 ${
+            status?.estop
+              ? "border-status-done/40 bg-status-done/15 text-status-done hover:bg-status-done/25"
+              : "border-destructive/50 bg-destructive/15 text-destructive hover:bg-destructive hover:text-white"
+          }`}
+        >
+          {status?.estop ? "Release E-STOP" : "Engage E-STOP"}
+        </button>
+      </header>
+
       {status ? (
         <div
-          className="flex items-center gap-3 rounded-md border px-3 py-2 text-xs text-muted-foreground"
+          className={`flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2 text-xs ${
+            status.estop
+              ? "border-destructive/50 bg-destructive/10 text-destructive"
+              : "border-border bg-surface text-muted-foreground"
+          }`}
           data-testid="bots-status-bar"
         >
-          <span>E-STOP: {status.estop ? "ACTIVE" : "OFF"}</span>
+          <span className="font-semibold">E-STOP: {status.estop ? "ACTIVE" : "OFF"}</span>
           <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
           <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
+          {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
           {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
-          {dispatchError ? <span className="text-destructive">{dispatchError}</span> : null}
+          {dispatchError ? (
+            <span data-testid="bots-dispatch-error" className="font-medium text-destructive">
+              {dispatchError}
+            </span>
+          ) : null}
+        </div>
+      ) : dispatchError ? (
+        <div
+          data-testid="bots-dispatch-error"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          {dispatchError}
         </div>
       ) : null}
+
       <BotWorkspace
         bots={bots}
-        rooms={initialRooms}
-        needsYouCards={[]}
-        studios={[]}
-        afProjects={[]}
+        rooms={rooms}
+        needsYouCards={needsYouCards}
+        studios={studios}
+        afProjects={afProjects}
+        selectedBotId={effectiveSelectedBotId}
+        onSelectBot={setSelectedBotId}
         onDispatchTicket={handleDispatchTicket}
+        onTakeControl={handleTakeControl}
+        onHandBackControl={handleHandBackControl}
+        onAutonomyChange={handleAutonomyChange}
+        onSubscribeComputerFrames={handleSubscribeComputerFrames}
+        liveComputerFrame={liveComputerFrame}
+        liveComputerConnected={liveComputerConnected}
+        onToggleBotState={handleToggleBotState}
+        onDeleteBot={handleDeleteBot}
       />
-      {initialLibrary.length > 0 ? <BotLibraryPanel entries={initialLibrary} /> : null}
-      {activeBundle ? <BotPagesViewer bundle={activeBundle} /> : null}
-      {initialWorktree ? (
-        <WorktreeCockpitPanel snapshot={initialWorktree} onHumanSteer={handleHumanSteer} />
+
+      <BotPackGallery
+        packs={packs}
+        installingPackId={installingPackId}
+        estopActive={status?.estop === true}
+        onPreviewPack={handlePreviewPack}
+      />
+
+      {libraryEntries.length > 0 ? (
+        <BotLibraryPanel entries={libraryEntries} onSelectEntry={handleSelectLibraryEntry} />
       ) : null}
-      {initialWalkthrough ? (
+
+      {activeBundle ? (
+        <div className="flex flex-col gap-2">
+          <div className="flex justify-end">
+            <button
+              type="button"
+              data-testid="close-page-viewer-btn"
+              onClick={() => setActiveBundle(null)}
+              className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
+            >
+              Close Page Viewer
+            </button>
+          </div>
+          <BotPagesViewer bundle={activeBundle} />
+        </div>
+      ) : null}
+
+      {activeWorktree ? (
+        <WorktreeCockpitPanel snapshot={activeWorktree} onHumanSteer={handleHumanSteer} />
+      ) : null}
+
+      {activeWalkthrough && !activeWorktree ? (
         <WalkthroughSvgGraph
-          graph={initialWalkthrough}
+          graph={activeWalkthrough}
           selectedNodeId={selectedNodeId}
           onSelectNode={setSelectedNodeId}
         />
       ) : null}
+
       {installPreview ? (
         <BotPackInstallerModal
           preview={installPreview}
-          onConfirmInstall={() => setInstallPreview(null)}
-          onCancel={() => setInstallPreview(null)}
+          onConfirmInstall={handleConfirmPackInstall}
+          onCancel={() => {
+            setInstallPreview(null);
+            setPendingPackFiles(null);
+          }}
         />
       ) : null}
+
+      <BotCreateModal
+        open={createModalOpen}
+        busy={createBusy}
+        error={createError}
+        onSubmit={handleCreateBot}
+        onCancel={() => setCreateModalOpen(false)}
+      />
     </div>
   );
 }

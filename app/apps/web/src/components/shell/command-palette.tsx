@@ -3,6 +3,7 @@ import { useNavigate, useParams } from "@tanstack/react-router";
 import {
   ArrowRightLeft,
   Bot,
+  Cpu,
   FolderPlus,
   GitFork,
   Inbox,
@@ -211,6 +212,13 @@ export function CommandPalette() {
               label="Inbox"
               keys="inbox"
               onSelect={run(() => navigate({ to: "/inbox" }))}
+            />
+            <Row
+              icon={<Cpu />}
+              label="Bots"
+              hint="Autonomous bots & Needs you"
+              value="bots workspace needs you approvals estop"
+              onSelect={run(() => navigate({ to: "/bots" }))}
             />
             <Row
               icon={<TextSearch />}
