@@ -20,6 +20,7 @@ import { writeJsonFile } from "./json-file";
 import { createMcpHandler } from "./mcp/endpoint";
 import { getRequestMobileSession } from "./network/ingress";
 import { ensureHome } from "./paths";
+import { createBotRealtimeBroadcaster } from "./realtime/bot-events";
 import { mountBrowserSockets } from "./realtime/browser-routes";
 import { WsHub } from "./realtime/hub";
 import { mountTerminalSocket } from "./realtime/terminal-routes";
@@ -164,6 +165,7 @@ async function startServerWithLock(
         services,
       ),
   });
+  const botBroadcaster = createBotRealtimeBroadcaster({ hub, store });
   const secrets =
     opts.secrets === "memory"
       ? new MemorySecretStore()
@@ -218,6 +220,8 @@ async function startServerWithLock(
 
   const services = createServices({
     db: database.db,
+    botDb: database.client,
+    botBroadcaster,
     store,
     settings,
     paths,
@@ -356,6 +360,7 @@ async function startServerWithLock(
     botRunDriver,
     botPlatform,
     botRealtimeHub: hub,
+    botBroadcaster,
     runnerStatus,
     inboxSnapshot: afInbox.httpSnapshot,
     afInboxCount: afInbox.httpCount,

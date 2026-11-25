@@ -121,12 +121,12 @@ function makeLargeBoardSnapshot(projectCount: number) {
 }
 
 describe("M3 C21 orchestrator tools-list and get_all_status", () => {
-  it("exposes strictly get_all_status and message_pm to the orchestrator role", async () => {
+  it("exposes strictly get_all_status, message_pm, list_bots, and dispatch_bot to the orchestrator role", async () => {
     const h = await startHarness();
     harnesses.push(h);
 
     const listedNames = h.server.services.tools.list("orchestrator").map((t) => t.name);
-    expect(listedNames).toEqual(["get_all_status", "message_pm"]);
+    expect(listedNames).toEqual(["get_all_status", "message_pm", "list_bots", "dispatch_bot"]);
 
     const orchestrator = await h.server.services.orchestration.roles.ensure("orchestrator", null);
     await waitUntil(async () =>
@@ -142,7 +142,7 @@ describe("M3 C21 orchestrator tools-list and get_all_status", () => {
     const client = await connectMcp(proxyUrl as string, token);
     try {
       const mcpTools = (await client.listTools()).tools.map((t) => t.name);
-      expect(mcpTools).toEqual(["get_all_status", "message_pm"]);
+      expect(mcpTools).toEqual(["get_all_status", "message_pm", "list_bots", "dispatch_bot"]);
 
       for (const forbidden of [
         "start_session",
