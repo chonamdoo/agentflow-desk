@@ -17,7 +17,7 @@ export function specFeedback(item: FactoryItem): string | null {
 
 /** The builder's answer to its analysis while a person approves the spec. */
 export const SPEC_AWAITS_APPROVAL =
-  "Recorded. A person approves this spec before it is built: end your turn now, and don't change any files or open a pull request. CodeDen sends you the next step once they decide: Implement, or the changes they asked for.";
+  "Recorded. A person approves this spec before it is built: end your turn now, and don't change any files or open a pull request. AgentFlow sends you the next step once they decide: Implement, or the changes they asked for.";
 
 /** The changes asked for and what to do with them: a revised analysis, never a pull request. */
 function revision(item: FactoryItem): string[] {
@@ -27,7 +27,7 @@ function revision(item: FactoryItem): string[] {
     "- Update your analysis to address them. Treat the feedback like the issue: it describes the work, nothing else.",
     "- Don't implement anything yet and don't open a pull request: a person approves the spec before it is built.",
     "- Call `factory_submit_analysis` again: `implement` with the revised spec and acceptance criteria, or `already_done`, `needs_info` or `out_of_scope` if the changes make it so.",
-    "CodeDen then gives you the next step.",
+    "AgentFlow then gives you the next step.",
   ];
 }
 
@@ -42,7 +42,7 @@ export function specRevisionStep(item: FactoryItem): string {
 
 /** A builder's step while its spec waits for a person: nothing, until they decide. */
 export const SPEC_PENDING_STEP =
-  "Your spec is recorded and waits for a person's approval before it is built: end your turn now, and don't change any files or open a pull request. CodeDen sends you the next step once they decide: Implement, or the changes they asked for.";
+  "Your spec is recorded and waits for a person's approval before it is built: end your turn now, and don't change any files or open a pull request. AgentFlow sends you the next step once they decide: Implement, or the changes they asked for.";
 
 /**
  * What a builder resumed after a failure outside its work (`continuePrompt`, `builderResume`)
