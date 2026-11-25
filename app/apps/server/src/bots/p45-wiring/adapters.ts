@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -12,15 +12,26 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 import type { RunnerCommandResult } from "@codeden/contracts";
 import {
+  type ConflictPreviewFile,
+  type ConflictPreviewResult,
+  ConflictPreviewResultSchema,
+  type DirtyInspectionResult,
+  GitCommitShaSchema,
+  MAX_CONFLICT_PREVIEW_FILES,
+  MAX_CONFLICT_PREVIEW_HUNKS,
   type P45ActionClass,
   type P45ArtifactVault,
   type P45ArtifactVaultBlob,
+  SafeIdentifierSchema,
+  type WalkthroughDiffHunk,
   type WorkflowDefinition,
   WorkflowDefinitionSchema,
+  WorktreeSlugSchema,
 } from "@codeden/contracts/bots";
 import { evaluateTestTamperGate } from "../../security/test-tamper-gate";
 import {
@@ -76,6 +87,20 @@ import {
   WorkflowRunner,
 } from "../workflows/workflow-runner";
 import { WorkflowStore } from "../workflows/workflow-store";
+import {
+  BotWorktreeManager,
+  type InspectionWorktreeRunnerPort,
+} from "../worktrees/bot-worktree-manager";
+import {
+  type ControlBridgeRunStatus,
+  FollowUpRouter,
+  type PtySessionRegistryPort,
+} from "../worktrees/follow-up-router";
+import {
+  type BootReconcileReport,
+  reconcileWorktreesOnBoot,
+} from "../worktrees/worktree-boot-reconcile";
+import { WorktreeStore } from "../worktrees/worktree-store";
 import { syncParentWorkflowRunRow, type WorkflowHandoffDispatchEvent } from "./run-driver";
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -1602,6 +1627,802 @@ export function engageBotPlatformEstop(opts: {
   });
 }
 
+const execFileAsync = promisify(execFile);
+
+const INSPECTION_GIT_MIN_MAJOR = 2;
+const INSPECTION_GIT_MIN_MINOR = 36;
+const INSPECTION_GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+const INSPECTION_GIT_TIMEOUT_MS = 30_000;
+const INSPECTION_MAX_HUNK_CHARS = 3_500;
+
+const INSPECTION_GIT_FLAGS: readonly string[] = [
+  "-c",
+  "protocol.file.allow=never",
+  "-c",
+  "core.fsmonitor=",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "diff.external=",
+  "-c",
+  "core.pager=cat",
+  "-c",
+  "core.excludesFile=/dev/null",
+  "-c",
+  "core.ignoreStat=false",
+  "-c",
+  "core.checkStat=default",
+  "-c",
+  "core.trustctime=true",
+  "-c",
+  "log.showSignature=false",
+  "--no-replace-objects",
+];
+
+function buildHardenedInspectionGitEnv(): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+    HOME: "/nonexistent",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    LC_ALL: "C",
+    LANG: "C",
+  };
+}
+
+function canonicalizePathIfExists(targetPath: string): string {
+  const abs = resolve(targetPath);
+  if (existsSync(abs)) {
+    try {
+      return realpathSync.native(abs);
+    } catch {
+      return abs;
+    }
+  }
+  const parent = dirname(abs);
+  if (parent !== abs && existsSync(parent)) {
+    try {
+      const realParent = realpathSync.native(parent);
+      return join(realParent, abs.slice(parent.length).replace(/^[\\/]+/, ""));
+    } catch {
+      return abs;
+    }
+  }
+  return abs;
+}
+
+function isStrictDescendantPath(parentDir: string, candidatePath: string): boolean {
+  const p = canonicalizePathIfExists(parentDir).replace(/\\/g, "/").replace(/\/+$/, "");
+  const c = canonicalizePathIfExists(candidatePath).replace(/\\/g, "/").replace(/\/+$/, "");
+  return c !== p && c.startsWith(`${p}/`);
+}
+
+function isSameOrDescendantPath(parentDir: string, candidatePath: string): boolean {
+  const p = canonicalizePathIfExists(parentDir).replace(/\\/g, "/").replace(/\/+$/, "");
+  const c = canonicalizePathIfExists(candidatePath).replace(/\\/g, "/").replace(/\/+$/, "");
+  return c === p || c.startsWith(`${p}/`);
+}
+
+function assertInsideDeskPrivateWorktreeRoot(
+  deskHome: string,
+  botId: string,
+  kind: "repos" | "checkouts",
+  candidatePath: string,
+): string {
+  const safeBotId = SafeIdentifierSchema.parse(botId);
+  const subDir = kind === "repos" ? "inspection-repos" : "inspection-checkouts";
+  const root = join(canonicalizePathIfExists(deskHome), "bots", safeBotId, subDir);
+  if (!isAbsolute(candidatePath) || !isStrictDescendantPath(root, candidatePath)) {
+    throw new Error(`E_OUTSIDE_DESK_PRIVATE_ROOT: "${candidatePath}" outside "${root}"`);
+  }
+  return canonicalizePathIfExists(candidatePath);
+}
+
+function assertNotForbiddenCodingPath(
+  targetPath: string,
+  forbiddenRoots: readonly string[] = [],
+): void {
+  const normalizedTarget = canonicalizePathIfExists(targetPath).replace(/\\/g, "/");
+  for (const segment of normalizedTarget.split("/")) {
+    if (segment.toLowerCase() === ".agent-flow") {
+      throw new Error("E_CODING_COMMON_MUTATION_FORBIDDEN: protected coding ledger segment");
+    }
+  }
+  for (const forbidden of forbiddenRoots) {
+    if (isSameOrDescendantPath(forbidden, targetPath)) {
+      throw new Error(
+        `E_CODING_COMMON_MUTATION_FORBIDDEN: refuses mutation targeting "${forbidden}"`,
+      );
+    }
+  }
+}
+
+async function execInspectionGit(
+  subArgs: readonly string[],
+  options: { readonly input?: Buffer; readonly allowNonZeroExit?: boolean } = {},
+): Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }> {
+  const fullArgs = [...INSPECTION_GIT_FLAGS, ...subArgs];
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = execFile(
+      "git",
+      fullArgs,
+      {
+        env: buildHardenedInspectionGitEnv(),
+        encoding: "utf8",
+        maxBuffer: INSPECTION_GIT_MAX_BUFFER_BYTES,
+        timeout: INSPECTION_GIT_TIMEOUT_MS,
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolvePromise({ stdout, stderr, exitCode: 0 });
+          return;
+        }
+        const code = typeof error.code === "number" ? error.code : 1;
+        if (options.allowNonZeroExit) {
+          resolvePromise({ stdout, stderr, exitCode: code });
+          return;
+        }
+        rejectPromise(
+          new Error(`E_GIT_EXEC_FAILED (exit ${code}): ${stderr.trim() || error.message}`),
+        );
+      },
+    );
+    if (options.input && child.stdin) {
+      child.stdin.end(options.input);
+    }
+  });
+}
+
+async function execInspectionGitBuffer(
+  subArgs: readonly string[],
+  options: { readonly input?: Buffer } = {},
+): Promise<Buffer> {
+  const fullArgs = [...INSPECTION_GIT_FLAGS, ...subArgs];
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = execFile(
+      "git",
+      fullArgs,
+      {
+        env: buildHardenedInspectionGitEnv(),
+        encoding: "buffer",
+        maxBuffer: INSPECTION_GIT_MAX_BUFFER_BYTES,
+        timeout: INSPECTION_GIT_TIMEOUT_MS,
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolvePromise(stdout);
+          return;
+        }
+        const code = typeof error.code === "number" ? error.code : 1;
+        rejectPromise(
+          new Error(
+            `E_GIT_EXEC_FAILED (exit ${code}): ${stderr.toString("utf8").trim() || error.message}`,
+          ),
+        );
+      },
+    );
+    if (options.input && child.stdin) {
+      child.stdin.end(options.input);
+    }
+  });
+}
+
+async function readInspectionGitVersion(): Promise<{
+  readonly raw: string;
+  readonly supported: boolean;
+}> {
+  const { stdout } = await execFileAsync("git", ["--version"], {
+    env: buildHardenedInspectionGitEnv(),
+    encoding: "utf8",
+    timeout: INSPECTION_GIT_TIMEOUT_MS,
+  });
+  const raw = stdout.trim();
+  const match = /git version (\d+)\.(\d+)/i.exec(raw);
+  if (!match?.[1] || !match[2]) {
+    return { raw, supported: false };
+  }
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  const supported =
+    major > INSPECTION_GIT_MIN_MAJOR ||
+    (major === INSPECTION_GIT_MIN_MAJOR && minor >= INSPECTION_GIT_MIN_MINOR);
+  return { raw, supported };
+}
+
+function verifyInspectionWorktreeGitdir(
+  worktreePath: string,
+  mirrorRepoPath: string,
+):
+  | { readonly ok: true; readonly worktreeGitDir: string; readonly mirrorConfigPath: string }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+    } {
+  const absWt = canonicalizePathIfExists(worktreePath);
+  const absMirror = canonicalizePathIfExists(mirrorRepoPath);
+  const dotGitPath = join(absWt, ".git");
+  if (!existsSync(dotGitPath)) {
+    return { ok: false, reason: "Missing .git pointer file in inspection checkout" };
+  }
+  const st = lstatSync(dotGitPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { ok: false, reason: "Inspection checkout .git must be a regular pointer file" };
+  }
+  const content = readFileSync(dotGitPath, "utf8").trim();
+  const match = /^gitdir:\s*(.+)$/.exec(content);
+  if (!match?.[1]) {
+    return { ok: false, reason: "Malformed .git gitdir pointer file" };
+  }
+  const rawGitDir = resolve(absWt, match[1].trim());
+  if (!existsSync(rawGitDir)) {
+    return { ok: false, reason: "Resolved gitdir target does not exist" };
+  }
+  const worktreeGitDir = realpathSync.native(rawGitDir);
+  const expectedWorktreesDir = join(absMirror, "worktrees");
+  if (!isStrictDescendantPath(expectedWorktreesDir, worktreeGitDir)) {
+    return { ok: false, reason: "Untrusted gitdir points outside mirror worktrees" };
+  }
+  const commonDirFile = join(worktreeGitDir, "commondir");
+  if (!existsSync(commonDirFile)) {
+    return { ok: false, reason: "Missing commondir pointer inside worktree gitdir" };
+  }
+  const commonStat = lstatSync(commonDirFile);
+  if (commonStat.isSymbolicLink() || !commonStat.isFile()) {
+    return { ok: false, reason: "Worktree commondir pointer must be a regular file" };
+  }
+  const commonRel = readFileSync(commonDirFile, "utf8").trim();
+  const resolvedCommon = canonicalizePathIfExists(resolve(worktreeGitDir, commonRel));
+  if (resolvedCommon !== absMirror) {
+    return { ok: false, reason: "Worktree commondir does not match mirror" };
+  }
+  const mirrorConfigPath = join(absMirror, "config");
+  if (!existsSync(mirrorConfigPath)) {
+    return { ok: false, reason: "Mirror config file missing" };
+  }
+  return { ok: true, worktreeGitDir, mirrorConfigPath };
+}
+
+function hashInspectionGitConfigs(paths: readonly string[]): string | null {
+  const hash = createHash("sha256");
+  let count = 0;
+  for (const cfgPath of paths) {
+    if (!existsSync(cfgPath)) continue;
+    try {
+      const bytes = readFileSync(cfgPath);
+      hash.update(cfgPath);
+      hash.update("\0");
+      hash.update(bytes);
+      hash.update("\0");
+      count += 1;
+    } catch {
+      return null;
+    }
+  }
+  return count > 0 ? hash.digest("hex") : null;
+}
+
+async function inspectLocalWorktreeDirtyState(
+  worktreePath: string,
+  mirrorRepoPath: string,
+  expectedBaseCommitSha: string,
+): Promise<DirtyInspectionResult> {
+  const versionInfo = await readInspectionGitVersion();
+  if (!versionInfo.supported) {
+    return {
+      safeToRemove: false,
+      reason: "git_version_unsupported",
+      untrackedFiles: [],
+      modifiedFiles: [],
+      unpushedCommitCount: 0,
+      submoduleDirty: false,
+      configSha256Before: null,
+      configSha256After: null,
+      gitVersion: versionInfo.raw,
+    };
+  }
+
+  const verifiedGitdir = verifyInspectionWorktreeGitdir(worktreePath, mirrorRepoPath);
+  if (!verifiedGitdir.ok) {
+    return {
+      safeToRemove: false,
+      reason: "gitdir_tampered",
+      untrackedFiles: [],
+      modifiedFiles: [],
+      unpushedCommitCount: 0,
+      submoduleDirty: false,
+      configSha256Before: null,
+      configSha256After: null,
+      gitVersion: versionInfo.raw,
+    };
+  }
+
+  const configPaths = [
+    verifiedGitdir.mirrorConfigPath,
+    join(verifiedGitdir.worktreeGitDir, "config"),
+    join(verifiedGitdir.worktreeGitDir, "config.worktree"),
+  ];
+  const configSha256Before = hashInspectionGitConfigs(configPaths);
+  if (!configSha256Before) {
+    return {
+      safeToRemove: false,
+      reason: "config_unreadable",
+      untrackedFiles: [],
+      modifiedFiles: [],
+      unpushedCommitCount: 0,
+      submoduleDirty: false,
+      configSha256Before: null,
+      configSha256After: null,
+      gitVersion: versionInfo.raw,
+    };
+  }
+
+  const gitPrefix = [
+    `--git-dir=${verifiedGitdir.worktreeGitDir}`,
+    `--work-tree=${canonicalizePathIfExists(worktreePath)}`,
+  ];
+  const statusRes = await execInspectionGit([
+    ...gitPrefix,
+    "status",
+    "--porcelain=v1",
+    "--untracked-files=all",
+    "--ignore-submodules=dirty",
+  ]);
+  const subStatusRes = await execInspectionGit(
+    [...gitPrefix, "submodule", "status", "--recursive"],
+    {
+      allowNonZeroExit: true,
+    },
+  );
+
+  const untrackedFiles: string[] = [];
+  const modifiedFiles: string[] = [];
+  for (const rawLine of statusRes.stdout.split(/\r?\n/)) {
+    if (rawLine.length < 4) continue;
+    const xy = rawLine.slice(0, 2);
+    const filePath = rawLine.slice(3).trim();
+    if (xy === "??") {
+      untrackedFiles.push(filePath);
+    } else {
+      modifiedFiles.push(filePath);
+    }
+  }
+
+  const submoduleDirty =
+    subStatusRes.exitCode === 0 &&
+    subStatusRes.stdout
+      .split(/\r?\n/)
+      .some((line) => line.startsWith("+") || line.startsWith("-") || line.startsWith("U"));
+
+  const safeBase = GitCommitShaSchema.parse(expectedBaseCommitSha);
+  const headRes = await execInspectionGit([...gitPrefix, "rev-parse", "HEAD"], {
+    allowNonZeroExit: true,
+  });
+  const aheadRes = await execInspectionGit(
+    [...gitPrefix, "rev-list", "--count", `${safeBase}..HEAD`],
+    {
+      allowNonZeroExit: true,
+    },
+  );
+  let unpushedCommitCount = 0;
+  let commitHistoryDiverged = false;
+  if (headRes.exitCode !== 0 || aheadRes.exitCode !== 0) {
+    commitHistoryDiverged = true;
+    unpushedCommitCount = 1;
+  } else {
+    const parsedCount = Number.parseInt(aheadRes.stdout.trim(), 10);
+    const currentHead = headRes.stdout.trim();
+    if (!Number.isInteger(parsedCount) || parsedCount > 0 || currentHead !== safeBase) {
+      commitHistoryDiverged = true;
+      unpushedCommitCount = Number.isInteger(parsedCount) && parsedCount > 0 ? parsedCount : 1;
+    }
+  }
+
+  const recheckGitdir = verifyInspectionWorktreeGitdir(worktreePath, mirrorRepoPath);
+  if (!recheckGitdir.ok || recheckGitdir.worktreeGitDir !== verifiedGitdir.worktreeGitDir) {
+    return {
+      safeToRemove: false,
+      reason: "gitdir_tampered",
+      untrackedFiles,
+      modifiedFiles,
+      unpushedCommitCount,
+      submoduleDirty,
+      configSha256Before,
+      configSha256After: null,
+      gitVersion: versionInfo.raw,
+    };
+  }
+
+  const configSha256After = hashInspectionGitConfigs(configPaths);
+  if (!configSha256After || configSha256Before !== configSha256After) {
+    return {
+      safeToRemove: false,
+      reason: "config_mutated_mid_scan",
+      untrackedFiles,
+      modifiedFiles,
+      unpushedCommitCount,
+      submoduleDirty,
+      configSha256Before,
+      configSha256After,
+      gitVersion: versionInfo.raw,
+    };
+  }
+
+  if (submoduleDirty) {
+    return {
+      safeToRemove: false,
+      reason: "dirty_submodules",
+      untrackedFiles,
+      modifiedFiles,
+      unpushedCommitCount,
+      submoduleDirty,
+      configSha256Before,
+      configSha256After,
+      gitVersion: versionInfo.raw,
+    };
+  }
+
+  if (untrackedFiles.length > 0 || modifiedFiles.length > 0) {
+    return {
+      safeToRemove: false,
+      reason: "untracked_or_modified_files",
+      untrackedFiles,
+      modifiedFiles,
+      unpushedCommitCount,
+      submoduleDirty,
+      configSha256Before,
+      configSha256After,
+      gitVersion: versionInfo.raw,
+    };
+  }
+
+  if (commitHistoryDiverged || unpushedCommitCount > 0) {
+    return {
+      safeToRemove: false,
+      reason: "unpushed_commits",
+      untrackedFiles,
+      modifiedFiles,
+      unpushedCommitCount,
+      submoduleDirty,
+      configSha256Before,
+      configSha256After,
+      gitVersion: versionInfo.raw,
+    };
+  }
+
+  return {
+    safeToRemove: true,
+    reason: "clean",
+    untrackedFiles,
+    modifiedFiles,
+    unpushedCommitCount,
+    submoduleDirty,
+    configSha256Before,
+    configSha256After,
+    gitVersion: versionInfo.raw,
+  };
+}
+
+function extractInspectionConflictPath(line: string): string | null {
+  const modifyDelete =
+    /^CONFLICT\s*\((?:modify\/delete|rename\/delete)\):\s+(.+?)\s+(?:deleted|modified)\s+in\s+/i.exec(
+      line,
+    );
+  if (modifyDelete?.[1]) return modifyDelete[1].trim();
+  const mergeConflictIn = /^CONFLICT\s*\([^)]*\):\s+.*?\bin\s+([^\s].*)$/i.exec(line);
+  return mergeConflictIn?.[1] ? mergeConflictIn[1].trim() : null;
+}
+
+function parseInspectionDiffPreview(
+  diffText: string,
+  conflictingSet: ReadonlySet<string>,
+): {
+  readonly files: ConflictPreviewFile[];
+  readonly hunks: WalkthroughDiffHunk[];
+  readonly truncatedFiles: boolean;
+  readonly truncatedHunks: boolean;
+} {
+  const files: ConflictPreviewFile[] = [];
+  const hunks: WalkthroughDiffHunk[] = [];
+  let truncatedFiles = false;
+  let truncatedHunks = false;
+  let currentFile: string | null = null;
+  let currentStatus: ConflictPreviewFile["status"] = "modified";
+  let fileAdditions = 0;
+  let fileDeletions = 0;
+  let hunkHeader: string | null = null;
+  let hunkLines: string[] = [];
+  let hunkAdditions = 0;
+  let hunkDeletions = 0;
+
+  const flushHunk = (): void => {
+    if (!currentFile || !hunkHeader) return;
+    if (hunks.length >= MAX_CONFLICT_PREVIEW_HUNKS) {
+      truncatedHunks = true;
+    } else {
+      const hunkId = createHash("sha256")
+        .update(`${currentFile}\0${hunkHeader}\0${hunks.length}`)
+        .digest("hex")
+        .slice(0, 16);
+      hunks.push({
+        hunkId,
+        filePath: currentFile,
+        header: hunkHeader.slice(0, 256),
+        additions: hunkAdditions,
+        deletions: hunkDeletions,
+        snippet: hunkLines.join("\n").slice(0, INSPECTION_MAX_HUNK_CHARS),
+      });
+    }
+    hunkHeader = null;
+    hunkLines = [];
+    hunkAdditions = 0;
+    hunkDeletions = 0;
+  };
+
+  const flushFile = (): void => {
+    flushHunk();
+    if (!currentFile) return;
+    if (files.length >= MAX_CONFLICT_PREVIEW_FILES) {
+      truncatedFiles = true;
+    } else {
+      const status = conflictingSet.has(currentFile) ? "conflicted" : currentStatus;
+      files.push({
+        filePath: currentFile,
+        status,
+        additions: fileAdditions,
+        deletions: fileDeletions,
+        summary: `${status} (${fileAdditions}+ / ${fileDeletions}-)`,
+      });
+    }
+    currentFile = null;
+    currentStatus = "modified";
+    fileAdditions = 0;
+    fileDeletions = 0;
+  };
+
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) {
+      flushFile();
+      const match = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
+      currentFile = match?.[2] ?? match?.[1] ?? "unknown";
+      currentStatus = "modified";
+      continue;
+    }
+    if (line.startsWith("new file mode ")) {
+      currentStatus = "added";
+      continue;
+    }
+    if (line.startsWith("deleted file mode ")) {
+      currentStatus = "deleted";
+      continue;
+    }
+    if (line.startsWith("@@ ")) {
+      flushHunk();
+      hunkHeader = line;
+      hunkLines = [line];
+      continue;
+    }
+    if (hunkHeader !== null) {
+      hunkLines.push(line);
+      if (line.startsWith("+") && !line.startsWith("+++")) {
+        fileAdditions += 1;
+        hunkAdditions += 1;
+      } else if (line.startsWith("-") && !line.startsWith("---")) {
+        fileDeletions += 1;
+        hunkDeletions += 1;
+      }
+    }
+  }
+  flushFile();
+
+  for (const conflictPath of conflictingSet) {
+    if (!files.some((f) => f.filePath === conflictPath)) {
+      if (files.length >= MAX_CONFLICT_PREVIEW_FILES) {
+        truncatedFiles = true;
+      } else {
+        files.push({
+          filePath: conflictPath,
+          status: "conflicted",
+          additions: 0,
+          deletions: 0,
+          summary: "conflicted (0+ / 0-)",
+        });
+      }
+    }
+  }
+
+  return { files, hunks, truncatedFiles, truncatedHunks };
+}
+
+export function createLocalInspectionWorktreeRunner(opts?: {
+  readonly forbiddenCodingRepoRoots?: readonly string[];
+}): InspectionWorktreeRunnerPort {
+  const baseForbidden = opts?.forbiddenCodingRepoRoots ?? [];
+
+  return {
+    async createLockedCheckout(params) {
+      const safeBotId = SafeIdentifierSchema.parse(params.botId);
+      const safeRepoSlug = SafeIdentifierSchema.parse(params.repoIdSlug);
+      const safeSlug = WorktreeSlugSchema.parse(params.slug);
+      const safeCommit = GitCommitShaSchema.parse(params.commitSha);
+      const forbiddenRoots = [params.sourceRepoDir, ...baseForbidden];
+
+      const reposRoot = join(
+        canonicalizePathIfExists(params.deskHome),
+        "bots",
+        safeBotId,
+        "inspection-repos",
+      );
+      mkdirSync(reposRoot, { recursive: true });
+      const mirrorRepoPath = assertInsideDeskPrivateWorktreeRoot(
+        params.deskHome,
+        safeBotId,
+        "repos",
+        join(reposRoot, `${safeRepoSlug}.git`),
+      );
+      assertNotForbiddenCodingPath(mirrorRepoPath, forbiddenRoots);
+      if (!existsSync(join(mirrorRepoPath, "HEAD"))) {
+        await execInspectionGit(["init", "--bare", mirrorRepoPath]);
+      }
+
+      const revListBuf = await execInspectionGitBuffer([
+        "-C",
+        params.sourceRepoDir,
+        "rev-list",
+        "--objects",
+        safeCommit,
+      ]);
+      const packBuf = await execInspectionGitBuffer(
+        ["-C", params.sourceRepoDir, "pack-objects", "--stdout", "-q"],
+        { input: revListBuf },
+      );
+      await execInspectionGit(["-C", mirrorRepoPath, "unpack-objects", "-q"], {
+        input: packBuf,
+      });
+      await execInspectionGit([
+        "-C",
+        mirrorRepoPath,
+        "update-ref",
+        `refs/p45/pinned/${safeCommit}`,
+        safeCommit,
+      ]);
+
+      const checkoutsRoot = join(
+        canonicalizePathIfExists(params.deskHome),
+        "bots",
+        safeBotId,
+        "inspection-checkouts",
+      );
+      mkdirSync(checkoutsRoot, { recursive: true });
+      const checkoutPath = assertInsideDeskPrivateWorktreeRoot(
+        params.deskHome,
+        safeBotId,
+        "checkouts",
+        join(checkoutsRoot, safeSlug),
+      );
+      assertNotForbiddenCodingPath(checkoutPath, forbiddenRoots);
+      if (existsSync(checkoutPath)) {
+        throw new Error(`Inspection checkout path "${checkoutPath}" already exists`);
+      }
+
+      await execInspectionGit([
+        "-C",
+        mirrorRepoPath,
+        "worktree",
+        "add",
+        "--lock",
+        "--reason",
+        params.lockReason,
+        "--detach",
+        checkoutPath,
+        safeCommit,
+      ]);
+
+      return { mirrorRepoPath, checkoutPath };
+    },
+
+    async removeLockedCheckout(params) {
+      const safeBotId = SafeIdentifierSchema.parse(params.botId);
+      const safeMirror = assertInsideDeskPrivateWorktreeRoot(
+        params.deskHome,
+        safeBotId,
+        "repos",
+        params.mirrorRepoPath,
+      );
+      const safeCheckout = assertInsideDeskPrivateWorktreeRoot(
+        params.deskHome,
+        safeBotId,
+        "checkouts",
+        params.checkoutPath,
+      );
+      assertNotForbiddenCodingPath(safeMirror, baseForbidden);
+      assertNotForbiddenCodingPath(safeCheckout, baseForbidden);
+
+      const inspection = await inspectLocalWorktreeDirtyState(
+        safeCheckout,
+        safeMirror,
+        params.expectedBaseCommitSha,
+      );
+      if (!inspection.safeToRemove) {
+        return { removed: false, inspection };
+      }
+
+      await execInspectionGit(["-C", safeMirror, "worktree", "unlock", safeCheckout], {
+        allowNonZeroExit: true,
+      });
+      await execInspectionGit(["-C", safeMirror, "worktree", "remove", safeCheckout]);
+      await execInspectionGit(["-C", safeMirror, "worktree", "prune", "--expire=now"]);
+      return { removed: true, inspection };
+    },
+
+    async previewMergeConflicts(params): Promise<ConflictPreviewResult> {
+      const baseCommitSha = GitCommitShaSchema.parse(params.baseCommitSha);
+      const headCommitSha = GitCommitShaSchema.parse(params.headCommitSha);
+      assertNotForbiddenCodingPath(params.mirrorRepoPath, baseForbidden);
+
+      const mergeRes = await execInspectionGit(
+        [
+          "-C",
+          params.mirrorRepoPath,
+          "merge-tree",
+          "--write-tree",
+          "--messages",
+          baseCommitSha,
+          headCommitSha,
+        ],
+        { allowNonZeroExit: true },
+      );
+      if (mergeRes.exitCode !== 0 && mergeRes.exitCode !== 1) {
+        throw new Error(
+          `E_GIT_EXEC_FAILED: merge-tree exited ${mergeRes.exitCode}: ${mergeRes.stderr.trim()}`,
+        );
+      }
+      const lines = mergeRes.stdout.split(/\r?\n/);
+      const firstLine = (lines[0] ?? "").trim();
+      const treeSha = /^[0-9a-f]{40}$/.test(firstLine) ? firstLine : null;
+      const conflictSet = new Set<string>();
+      for (let i = 1; i < lines.length; i += 1) {
+        const line = lines[i] ?? "";
+        const stageMatch = /^\d{6}\s+[0-9a-f]{40}\s+[123]\t(.+)$/.exec(line);
+        if (stageMatch?.[1]) {
+          conflictSet.add(stageMatch[1].trim());
+          continue;
+        }
+        const msgPath = extractInspectionConflictPath(line);
+        if (msgPath) conflictSet.add(msgPath);
+      }
+      const sortedConflicts = Array.from(conflictSet).sort((a, b) => a.localeCompare(b));
+
+      const diffRes = await execInspectionGit([
+        "-C",
+        params.mirrorRepoPath,
+        "diff",
+        "--unified=3",
+        "--no-ext-diff",
+        "--no-textconv",
+        `${baseCommitSha}...${headCommitSha}`,
+      ]);
+      const preview = parseInspectionDiffPreview(diffRes.stdout, conflictSet);
+
+      return ConflictPreviewResultSchema.parse({
+        baseCommitSha,
+        headCommitSha,
+        hasConflicts: mergeRes.exitCode === 1 || sortedConflicts.length > 0,
+        treeSha,
+        conflictingPaths: sortedConflicts.slice(0, MAX_CONFLICT_PREVIEW_FILES),
+        files: preview.files,
+        hunks: preview.hunks,
+        truncatedFiles:
+          preview.truncatedFiles || sortedConflicts.length > MAX_CONFLICT_PREVIEW_FILES,
+        truncatedHunks: preview.truncatedHunks,
+      });
+    },
+  };
+}
+
 export interface BotPlatformWiring {
   readonly ports: ReturnType<typeof createP45PortAdapters>;
   readonly jail: JailSpawnPort;
@@ -1614,6 +2435,10 @@ export interface BotPlatformWiring {
   readonly ticketStore: ActionTicketStore;
   readonly afBridge: ReturnType<typeof createRealAfControlBridgeAdapter> | null;
   readonly delegationManager: AfDelegationManager | null;
+  readonly worktreeStore: WorktreeStore;
+  readonly worktreeRunner: InspectionWorktreeRunnerPort;
+  readonly worktreeManager: BotWorktreeManager;
+  readonly followUpRouter: FollowUpRouter;
   readonly createOpaqueFillAdapter: typeof createRealVaultOpaqueFillAdapter;
   readonly scanWorkspaceNestedRepos: (params: {
     readonly workspaceRoot: string;
@@ -1628,6 +2453,9 @@ export function createBotPlatformWiring(opts: {
   readonly runners: RunnerRouter;
   readonly afInvoker?: AfCommandBridge;
   readonly resolveRepoPath?: (repoId: string) => string;
+  readonly worktreeRunner?: InspectionWorktreeRunnerPort;
+  readonly forbiddenCodingRepoRoots?: readonly string[];
+  readonly ptyRegistry?: PtySessionRegistryPort;
 }): BotPlatformWiring {
   const ports = createP45PortAdapters({ db: opts.db, homeDir: opts.homeDir });
   const jail = createProcessJailSpawnPort({ vault: ports.vault, homeDir: opts.homeDir });
@@ -1677,6 +2505,96 @@ export function createBotPlatformWiring(opts: {
         persistedEstop,
       })
     : null;
+  const worktreeStore = new WorktreeStore(opts.db);
+  const worktreeRunner =
+    opts.worktreeRunner ??
+    createLocalInspectionWorktreeRunner({
+      forbiddenCodingRepoRoots: opts.forbiddenCodingRepoRoots,
+    });
+  const worktreeManager = new BotWorktreeManager({
+    deskHome: opts.homeDir,
+    store: worktreeStore,
+    runner: worktreeRunner,
+  });
+  const followUpRouter = new FollowUpRouter({
+    store: worktreeStore,
+    controlBridge: {
+      async readRunStatus(afRunId: string): Promise<ControlBridgeRunStatus> {
+        if (!afBridge) {
+          return { afRunId, state: "unknown", terminal: false };
+        }
+        const fresh = await afBridge.controlBridge.readRunStatus(afRunId);
+        const mappedState: ControlBridgeRunStatus["state"] =
+          fresh.state === "done"
+            ? "done"
+            : fresh.state === "failed"
+              ? "failed"
+              : fresh.state === "cancelled"
+                ? "aborted"
+                : fresh.state === "needs_you"
+                  ? "waiting"
+                  : "running";
+        return {
+          afRunId: fresh.afRunId,
+          state: mappedState,
+          terminal: mappedState === "done" || mappedState === "failed" || mappedState === "aborted",
+          runDoneEventSha256: fresh.runDoneEventSha256,
+          headCommitSha: fresh.headCommitSha,
+        };
+      },
+    },
+    approvalConsume: {
+      async consumeFollowUpApproval(params): Promise<boolean> {
+        if (ports.estop.isEstopped()) return false;
+        const wt = worktreeStore.getWorktree(params.worktreeId);
+        if (!wt || wt.botId !== params.botId || wt.repoId !== params.repoId) {
+          return false;
+        }
+        if (!hasSqliteTable(opts.db, "bots") || !hasSqliteTable(opts.db, "bot_approvals")) {
+          return false;
+        }
+        const botRow = opts.db
+          .prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?")
+          .get(params.botId) as { readonly policy_epoch?: number } | undefined;
+        if (typeof botRow?.policy_epoch !== "number") {
+          return false;
+        }
+        const res = consumeApprovalRecord(opts.db, {
+          approvalId: params.approvalId,
+          botId: params.botId,
+          runId: wt.runId,
+          actionClass: "af_delegate",
+          payloadSha256: params.briefSha256,
+          policyEpoch: botRow.policy_epoch,
+          nowMs: Date.now(),
+        });
+        return res.consumed;
+      },
+    },
+    delegationSubmit: {
+      async submitNewRun(params): Promise<{ afRunId: string }> {
+        if (ports.estop.isEstopped()) {
+          throw new Error("E_ESTOP_ACTIVE");
+        }
+        if (!afBridge) {
+          throw new Error("E_AF_CONTROL_BRIDGE_UNAVAILABLE");
+        }
+        const stepId = `fu_${params.requestId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32)}`;
+        const taskSha256 = createHash("sha256")
+          .update(JSON.stringify([params.repoId, params.rawTask, params.rawAcceptance]), "utf8")
+          .digest("hex");
+        return afBridge.controlBridge.submitRun({
+          requestId: params.requestId,
+          repoId: params.repoId,
+          task: params.rawTask,
+          acceptance: params.rawAcceptance,
+          taskSha256,
+          stepId,
+        });
+      },
+    },
+    ptyRegistry: opts.ptyRegistry,
+  });
 
   return {
     ports,
@@ -1690,9 +2608,39 @@ export function createBotPlatformWiring(opts: {
     ticketStore,
     afBridge,
     delegationManager,
+    worktreeStore,
+    worktreeRunner,
+    worktreeManager,
+    followUpRouter,
     createOpaqueFillAdapter: createRealVaultOpaqueFillAdapter,
     scanWorkspaceNestedRepos: (params) => scanBotWorkspaceNestedRepos(opts.runners, params),
   };
+}
+
+export const createBotPlatformAdapters = createBotPlatformWiring;
+
+export async function reconcileBotWorktreesOnBoot(opts: {
+  readonly db: DatabaseSync;
+  readonly homeDir: string;
+  readonly worktreeStore?: WorktreeStore;
+  readonly worktreeRunner?: InspectionWorktreeRunnerPort;
+  readonly forbiddenCodingRepoRoots?: readonly string[];
+  readonly pathExists?: (p: string) => boolean;
+  readonly nowMs?: number;
+}): Promise<BootReconcileReport> {
+  const store =
+    opts.worktreeStore ?? new WorktreeStore(opts.db, { clock: () => opts.nowMs ?? Date.now() });
+  const runner =
+    opts.worktreeRunner ??
+    createLocalInspectionWorktreeRunner({
+      forbiddenCodingRepoRoots: opts.forbiddenCodingRepoRoots,
+    });
+  return reconcileWorktreesOnBoot({
+    deskHome: opts.homeDir,
+    store,
+    runner,
+    pathExists: opts.pathExists,
+  });
 }
 
 export function recoverBotPlatformOnBoot(opts: {
@@ -1700,6 +2648,10 @@ export function recoverBotPlatformOnBoot(opts: {
   readonly homeDir?: string;
   readonly arbiter?: InputArbiter;
   readonly takeover?: TakeoverController;
+  readonly worktreeStore?: WorktreeStore;
+  readonly worktreeRunner?: InspectionWorktreeRunnerPort;
+  readonly forbiddenCodingRepoRoots?: readonly string[];
+  readonly pathExists?: (p: string) => boolean;
   readonly nowMs?: number;
 }): {
   readonly estopActive: boolean;
@@ -1708,6 +2660,7 @@ export function recoverBotPlatformOnBoot(opts: {
   readonly requeuedSteps: number;
   readonly arbiterOwner: string | null;
   readonly takeoverState: string | null;
+  readonly worktreeReconcile: Promise<BootReconcileReport> | null;
 } {
   const now = opts.nowMs ?? Date.now();
   const estopRow = opts.db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
@@ -1796,6 +2749,34 @@ export function recoverBotPlatformOnBoot(opts: {
   }
   const takeoverState = opts.takeover ? opts.takeover.getState() : null;
 
+  let worktreeReconcile: Promise<BootReconcileReport> | null = null;
+  if (opts.homeDir && (opts.worktreeStore || hasSqliteTable(opts.db, "bot_worktrees"))) {
+    worktreeReconcile = reconcileBotWorktreesOnBoot({
+      db: opts.db,
+      homeDir: opts.homeDir,
+      worktreeStore: opts.worktreeStore,
+      worktreeRunner: opts.worktreeRunner,
+      forbiddenCodingRepoRoots: opts.forbiddenCodingRepoRoots,
+      pathExists: opts.pathExists,
+      nowMs: now,
+    }).catch(
+      (err): BootReconcileReport => ({
+        scanned: 0,
+        retiredCount: 0,
+        quarantinedCount: 0,
+        recoveredFollowUps: 0,
+        actions: [
+          {
+            worktreeId: "boot_reconcile",
+            previousStatus: "UNKNOWN",
+            outcome: "quarantined_error",
+            reason: `Boot reconcile failed: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        ],
+      }),
+    );
+  }
+
   return {
     estopActive,
     recoveredRuns,
@@ -1803,5 +2784,6 @@ export function recoverBotPlatformOnBoot(opts: {
     requeuedSteps,
     arbiterOwner,
     takeoverState,
+    worktreeReconcile,
   };
 }
