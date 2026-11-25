@@ -95,6 +95,7 @@ export interface OneShotPort {
       timeoutMs?: number;
       sessionId?: string;
       oneShotRequestId?: string;
+      allowedMcpTools?: readonly string[];
     },
   ): Promise<string>;
   abort?(oneShotRequestId: string): Promise<void>;
@@ -104,13 +105,20 @@ export interface OneShotPort {
 
 export function runnerOneShot(runner: RunnerPort): OneShotPort {
   return {
-    oneShot: async (providerId, req) =>
-      (
+    oneShot: async (providerId, req) => {
+      const { allowedMcpTools, ...rest } = req;
+      return (
         await runner.request(
-          { name: "provider.oneShot", providerId, ...req },
+          {
+            name: "provider.oneShot",
+            providerId,
+            ...rest,
+            ...(allowedMcpTools !== undefined ? { allowedMcpTools: [...allowedMcpTools] } : {}),
+          },
           (req.timeoutMs ?? 60_000) + 5_000,
         )
-      ).text,
+      ).text;
+    },
     abort: async (oneShotRequestId) => {
       await runner.request({ name: "provider.oneShot.abort", oneShotRequestId }, 5_000);
     },

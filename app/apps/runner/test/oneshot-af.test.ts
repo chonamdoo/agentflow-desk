@@ -272,4 +272,166 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
     });
     expect(secondAbort).toEqual({ aborted: false });
   });
+
+  it("enforces allowedMcpTools strictly in ephemeral one-shot and forwards [] vs list to utilityModel", async () => {
+    const receivedAllowed: Array<readonly string[] | undefined> = [];
+    const trackingUtility: UtilityModel = {
+      providerId: "fake",
+      defaultModel: "small",
+      runOneShot: async (req) => {
+        receivedAllowed.push(req.allowedMcpTools);
+        return "ok";
+      },
+    };
+    class TrackingUtilityProvider extends FakeProvider {
+      utilityModel(): UtilityModel {
+        return trackingUtility;
+      }
+    }
+    const utilRegistry = new ProviderRegistry([new TrackingUtilityProvider()]);
+    const utilHost = new SessionHost(utilRegistry, () => {});
+    const utilCore = { host: utilHost, registry: utilRegistry } as unknown as RunnerCore;
+
+    await executeCommand(utilCore, {
+      name: "provider.oneShot",
+      providerId: "fake",
+      prompt: "no tools",
+      allowedMcpTools: [],
+    });
+    await executeCommand(utilCore, {
+      name: "provider.oneShot",
+      providerId: "fake",
+      prompt: "scoped tools",
+      allowedMcpTools: ["docs.read"],
+    });
+    await executeCommand(utilCore, {
+      name: "provider.oneShot",
+      providerId: "fake",
+      prompt: "unrestricted",
+    });
+    expect(receivedAllowed).toEqual([[], ["docs.read"], undefined]);
+
+    let capturedOpts: SessionOptions | undefined;
+    let interrupted = false;
+    let closed = false;
+    const makeToolEmittingAdapter = (toolName: string): ProviderAdapter => ({
+      id: "grok",
+      displayName: "Grok",
+      detect: async () => {
+        throw new Error("unused");
+      },
+      capabilities: (): ProviderCapabilities => ({
+        resume: true,
+        steer: false,
+        interrupt: true,
+        approvals: true,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: false,
+        mcp: true,
+        skills: false,
+        oneShot: true,
+      }),
+      models: () => [{ id: "grok-3", label: "Grok 3", efforts: [], isDefault: true }],
+      openSession: async (opts): Promise<ProviderSession> => {
+        capturedOpts = opts;
+        const events: AgentEvent[] = [
+          { type: "turn.started", threadId: "t1", turnId: "turn1" },
+          {
+            type: "item.started",
+            threadId: "t1",
+            turnId: "turn1",
+            item: {
+              id: "tc1",
+              kind: "tool_call",
+              toolKind: "mcp",
+              toolName,
+              server: "srv",
+              tool: toolName,
+              status: "in_progress",
+            },
+          },
+          {
+            type: "item.completed",
+            threadId: "t1",
+            turnId: "turn1",
+            item: {
+              id: "m1",
+              kind: "assistant_message",
+              status: "completed",
+              text: "Done",
+            },
+          },
+          { type: "turn.completed", threadId: "t1", turnId: "turn1" },
+        ];
+        return {
+          events: (async function* () {
+            for (const ev of events) yield ev;
+          })(),
+          send: async () => {},
+          interrupt: async () => {
+            interrupted = true;
+          },
+          respond: async () => {},
+          close: async () => {
+            closed = true;
+          },
+          resumeToken: () => undefined,
+        };
+      },
+    });
+
+    const emptyRegistry = new ProviderRegistry([makeToolEmittingAdapter("docs.read")]);
+    const emptyCore = {
+      host: new SessionHost(emptyRegistry, () => {}),
+      registry: emptyRegistry,
+    } as unknown as RunnerCore;
+    await expect(
+      executeCommand(emptyCore, {
+        name: "provider.oneShot",
+        providerId: "grok",
+        prompt: "try tool with empty allowlist",
+        allowedMcpTools: [],
+      }),
+    ).rejects.toThrow(/capability_unavailable/);
+    expect(capturedOpts?.mcpServers).toEqual([]);
+    expect(interrupted).toBe(true);
+    expect(closed).toBe(true);
+
+    interrupted = false;
+    closed = false;
+    const allowRegistry = new ProviderRegistry([makeToolEmittingAdapter("docs.read")]);
+    const allowCore = {
+      host: new SessionHost(allowRegistry, () => {}),
+      registry: allowRegistry,
+    } as unknown as RunnerCore;
+    await expect(
+      executeCommand(allowCore, {
+        name: "provider.oneShot",
+        providerId: "grok",
+        prompt: "permitted tool",
+        allowedMcpTools: ["docs.read"],
+      }),
+    ).resolves.toEqual({ text: "Done", model: "grok-3" });
+    expect(interrupted).toBe(false);
+
+    const denyRegistry = new ProviderRegistry([makeToolEmittingAdapter("shell.exec")]);
+    const denyCore = {
+      host: new SessionHost(denyRegistry, () => {}),
+      registry: denyRegistry,
+    } as unknown as RunnerCore;
+    await expect(
+      executeCommand(denyCore, {
+        name: "provider.oneShot",
+        providerId: "grok",
+        prompt: "disallowed tool",
+        allowedMcpTools: ["docs.read"],
+      }),
+    ).rejects.toThrow(/capability_unavailable/);
+    expect(interrupted).toBe(true);
+  });
 });

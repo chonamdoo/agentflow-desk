@@ -8,6 +8,7 @@ export interface OneShotRequest {
   /** Default 60s. */
   timeoutMs?: number;
   signal?: AbortSignal;
+  allowedMcpTools?: readonly string[];
 }
 
 /**

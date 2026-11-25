@@ -40,7 +40,9 @@ CREATE TABLE `bot_mcp_tasks` (
 	`send_intent_id` text,
 	`send_intent_state` text,
 	`send_intent_payload_sha256` text,
+	`send_intent_input_key` text,
 	`stop_requested_at` integer,
+	`remote_stop_confirmed_at` integer,
 	`result_sha256` text,
 	`result_is_error` integer DEFAULT 0 NOT NULL,
 	`error_json` text,
@@ -72,6 +74,10 @@ CREATE TABLE `bot_skill_staging` (
 	`manifest_sha256` text NOT NULL,
 	`tree_sha256` text NOT NULL,
 	`is_dynamic` integer DEFAULT 0 NOT NULL,
+	`route_mode` text,
+	`shim_id` text,
+	`run_id` text,
+	`approval_id` text,
 	`files_json` text NOT NULL,
 	`status` text NOT NULL,
 	`created_at` integer NOT NULL,
@@ -79,8 +85,37 @@ CREATE TABLE `bot_skill_staging` (
 	CONSTRAINT `fk_bot_skill_staging_bot_id_bots_bot_id_fk` FOREIGN KEY (`bot_id`) REFERENCES `bots`(`bot_id`),
 	CONSTRAINT `bot_skill_staging_bot_server_uri_tree_uniq` UNIQUE(`bot_id`,`server_id`,`skill_uri`,`tree_sha256`),
 	CONSTRAINT "bot_skill_staging_dynamic_chk" CHECK("is_dynamic" IN (0, 1)),
+	CONSTRAINT "bot_skill_staging_route_mode_chk" CHECK("route_mode" IS NULL OR "route_mode" IN ('native', 'shim')),
 	CONSTRAINT "bot_skill_staging_files_json_chk" CHECK(json_valid("files_json")),
 	CONSTRAINT "bot_skill_staging_status_chk" CHECK("status" IN ('staged', 'verified', 'rejected', 'promoted'))
+);
+--> statement-breakpoint
+CREATE TABLE `bot_verification_receipts` (
+	`receipt_id` text PRIMARY KEY,
+	`bot_id` text NOT NULL,
+	`run_id` text NOT NULL,
+	`deliverable_id` text,
+	`git_sha` text NOT NULL,
+	`verified_scope_json` text NOT NULL,
+	`unverified_scope_json` text NOT NULL,
+	`created_at` integer NOT NULL,
+	CONSTRAINT `fk_bot_verification_receipts_bot_id_bots_bot_id_fk` FOREIGN KEY (`bot_id`) REFERENCES `bots`(`bot_id`),
+	CONSTRAINT `fk_bot_verification_receipts_run_id_bot_runs_run_id_fk` FOREIGN KEY (`run_id`) REFERENCES `bot_runs`(`run_id`),
+	CONSTRAINT `fk_bot_verification_receipts_deliverable_id_bot_deliverables_deliverable_id_fk` FOREIGN KEY (`deliverable_id`) REFERENCES `bot_deliverables`(`deliverable_id`),
+	CONSTRAINT "bot_verification_receipts_git_sha_chk" CHECK(length("git_sha") BETWEEN 7 AND 40 AND "git_sha" NOT GLOB '*[^0-9a-f]*'),
+	CONSTRAINT "bot_verification_receipts_verified_json_chk" CHECK(json_valid("verified_scope_json")),
+	CONSTRAINT "bot_verification_receipts_unverified_json_chk" CHECK(json_valid("unverified_scope_json"))
+);
+--> statement-breakpoint
+CREATE TABLE `p45_install_intent_raw` (
+	`intent_id` text PRIMARY KEY,
+	`policy_epoch` integer NOT NULL,
+	`pack_version` integer,
+	`raw_files_json` text NOT NULL,
+	CONSTRAINT `fk_p45_install_intent_raw_intent_id_p45_install_intents_intent_id_fk` FOREIGN KEY (`intent_id`) REFERENCES `p45_install_intents`(`intent_id`) ON DELETE CASCADE,
+	CONSTRAINT "p45_install_intent_raw_policy_epoch_chk" CHECK("policy_epoch" >= 1),
+	CONSTRAINT "p45_install_intent_raw_pack_version_chk" CHECK("pack_version" IS NULL OR "pack_version" >= 1),
+	CONSTRAINT "p45_install_intent_raw_files_json_chk" CHECK(json_valid("raw_files_json"))
 );
 --> statement-breakpoint
 CREATE TABLE `shim_firings` (
@@ -107,4 +142,5 @@ ALTER TABLE `bots` ADD `avatar_seed` text;--> statement-breakpoint
 ALTER TABLE `trigger_routine_state` ADD `bot_id` text;--> statement-breakpoint
 CREATE INDEX `idx_trigger_routine_state_bot_routine` ON `trigger_routine_state` (`bot_id`,`routine_id`);--> statement-breakpoint
 CREATE INDEX `idx_bot_mcp_tasks_poll` ON `bot_mcp_tasks` (`status`,`next_poll_at`);--> statement-breakpoint
-CREATE INDEX `idx_bot_mcp_tasks_run` ON `bot_mcp_tasks` (`run_id`,`status`);
+CREATE INDEX `idx_bot_mcp_tasks_run` ON `bot_mcp_tasks` (`run_id`,`status`);--> statement-breakpoint
+CREATE INDEX `idx_bot_verification_receipts_bot_run` ON `bot_verification_receipts` (`bot_id`,`run_id`,`created_at`);

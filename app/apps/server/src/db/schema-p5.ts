@@ -8,7 +8,8 @@ import {
   text,
   unique,
 } from "drizzle-orm/sqlite-core";
-import { botRuns, bots } from "./schema-p4";
+import { botDeliverables, botRuns, bots } from "./schema-p4";
+import { p45InstallIntents } from "./schema-p45";
 
 export const botMcpTasks = sqliteTable(
   "bot_mcp_tasks",
@@ -38,7 +39,9 @@ export const botMcpTasks = sqliteTable(
     sendIntentId: text("send_intent_id"),
     sendIntentState: text("send_intent_state"),
     sendIntentPayloadSha256: text("send_intent_payload_sha256"),
+    sendIntentInputKey: text("send_intent_input_key"),
     stopRequestedAt: integer("stop_requested_at"),
+    remoteStopConfirmedAt: integer("remote_stop_confirmed_at"),
     resultSha256: text("result_sha256"),
     resultIsError: integer("result_is_error").notNull().default(0),
     errorJson: text("error_json"),
@@ -127,6 +130,10 @@ export const botSkillStaging = sqliteTable(
     manifestSha256: text("manifest_sha256").notNull(),
     treeSha256: text("tree_sha256").notNull(),
     isDynamic: integer("is_dynamic").notNull().default(0),
+    routeMode: text("route_mode"),
+    shimId: text("shim_id"),
+    runId: text("run_id"),
+    approvalId: text("approval_id"),
     filesJson: text("files_json").notNull(),
     status: text("status").notNull(),
     createdAt: integer("created_at").notNull(),
@@ -140,6 +147,10 @@ export const botSkillStaging = sqliteTable(
       t.treeSha256,
     ),
     check("bot_skill_staging_dynamic_chk", sql`${t.isDynamic} IN (0, 1)`),
+    check(
+      "bot_skill_staging_route_mode_chk",
+      sql`${t.routeMode} IS NULL OR ${t.routeMode} IN ('native', 'shim')`,
+    ),
     check("bot_skill_staging_files_json_chk", sql`json_valid(${t.filesJson})`),
     check(
       "bot_skill_staging_status_chk",
@@ -176,6 +187,56 @@ export const botExecHosts = sqliteTable(
     check(
       "bot_exec_hosts_state_chk",
       sql`${t.state} IN ('ready', 'server_required', 'unreachable')`,
+    ),
+  ],
+);
+
+export const p45InstallIntentRaw = sqliteTable(
+  "p45_install_intent_raw",
+  {
+    intentId: text("intent_id")
+      .primaryKey()
+      .references(() => p45InstallIntents.intentId, { onDelete: "cascade" }),
+    policyEpoch: integer("policy_epoch").notNull(),
+    packVersion: integer("pack_version"),
+    rawFilesJson: text("raw_files_json").notNull(),
+  },
+  (t) => [
+    check("p45_install_intent_raw_policy_epoch_chk", sql`${t.policyEpoch} >= 1`),
+    check(
+      "p45_install_intent_raw_pack_version_chk",
+      sql`${t.packVersion} IS NULL OR ${t.packVersion} >= 1`,
+    ),
+    check("p45_install_intent_raw_files_json_chk", sql`json_valid(${t.rawFilesJson})`),
+  ],
+);
+
+export const botVerificationReceipts = sqliteTable(
+  "bot_verification_receipts",
+  {
+    receiptId: text("receipt_id").primaryKey(),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    runId: text("run_id")
+      .notNull()
+      .references(() => botRuns.runId),
+    deliverableId: text("deliverable_id").references(() => botDeliverables.deliverableId),
+    gitSha: text("git_sha").notNull(),
+    verifiedScopeJson: text("verified_scope_json").notNull(),
+    unverifiedScopeJson: text("unverified_scope_json").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    index("idx_bot_verification_receipts_bot_run").on(t.botId, t.runId, t.createdAt),
+    check(
+      "bot_verification_receipts_git_sha_chk",
+      sql`length(${t.gitSha}) BETWEEN 7 AND 40 AND ${t.gitSha} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check("bot_verification_receipts_verified_json_chk", sql`json_valid(${t.verifiedScopeJson})`),
+    check(
+      "bot_verification_receipts_unverified_json_chk",
+      sql`json_valid(${t.unverifiedScopeJson})`,
     ),
   ],
 );

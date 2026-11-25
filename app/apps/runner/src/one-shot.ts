@@ -36,6 +36,24 @@ function abortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error("One-shot aborted");
 }
 
+function matchesAllowedToolPattern(pattern: string, toolName: string): boolean {
+  if (pattern === "*") return true;
+  if (pattern === toolName) return true;
+  if (pattern.endsWith(".*")) {
+    return toolName.startsWith(pattern.slice(0, -1));
+  }
+  return false;
+}
+
+function isToolPermitted(
+  allowedMcpTools: readonly string[] | undefined,
+  toolName: string,
+): boolean {
+  if (allowedMcpTools === undefined) return true;
+  if (allowedMcpTools.length === 0) return false;
+  return allowedMcpTools.some((pattern) => matchesAllowedToolPattern(pattern, toolName));
+}
+
 async function runEphemeralSessionOneShot(
   adapter: ProviderAdapter,
   command: RunnerCommandOf<"provider.oneShot">,
@@ -101,11 +119,32 @@ async function runEphemeralSessionOneShot(
         if (event.type === "item.started") {
           if (event.item.kind === "assistant_message") {
             ensureMessage(event.item.id, event.item.text);
+          } else if (event.item.kind === "tool_call") {
+            if (!isToolPermitted(command.allowedMcpTools, event.item.toolName)) {
+              void session.interrupt().catch(() => undefined);
+              void closeSession();
+              throw new CommandError(
+                "unsupported",
+                `capability_unavailable: Tool '${event.item.toolName}' is not permitted by allowedMcpTools`,
+              );
+            }
           } else if (
             event.item.kind === "approval_request" ||
             event.item.kind === "user_question"
           ) {
-            void session.respond(event.item.id, { kind: "cancel" }).catch(() => {});
+            void session.respond(event.item.id, { kind: "cancel" }).catch(() => undefined);
+            if (
+              event.item.kind === "approval_request" &&
+              command.allowedMcpTools !== undefined &&
+              command.allowedMcpTools.length === 0
+            ) {
+              void session.interrupt().catch(() => undefined);
+              void closeSession();
+              throw new CommandError(
+                "unsupported",
+                "capability_unavailable: Tool approval refused because allowedMcpTools is empty",
+              );
+            }
           }
           continue;
         }
@@ -115,12 +154,22 @@ async function runEphemeralSessionOneShot(
           }
           continue;
         }
-        if (
-          (event.type === "item.updated" || event.type === "item.completed") &&
-          event.item.kind === "assistant_message"
-        ) {
-          if (event.item.text.length > 0 || !messages.has(event.item.id)) {
-            ensureMessage(event.item.id, event.item.text);
+        if (event.type === "item.updated" || event.type === "item.completed") {
+          if (
+            event.item.kind === "tool_call" &&
+            !isToolPermitted(command.allowedMcpTools, event.item.toolName)
+          ) {
+            void session.interrupt().catch(() => undefined);
+            void closeSession();
+            throw new CommandError(
+              "unsupported",
+              `capability_unavailable: Tool '${event.item.toolName}' is not permitted by allowedMcpTools`,
+            );
+          }
+          if (event.item.kind === "assistant_message") {
+            if (event.item.text.length > 0 || !messages.has(event.item.id)) {
+              ensureMessage(event.item.id, event.item.text);
+            }
           }
           continue;
         }
@@ -195,6 +244,9 @@ export async function runAdapterOneShot(
           model,
           timeoutMs: command.timeoutMs,
           signal: controller.signal,
+          ...(command.allowedMcpTools !== undefined
+            ? { allowedMcpTools: [...command.allowedMcpTools] }
+            : {}),
         })
       : await runEphemeralSessionOneShot(adapter, command, model, controller.signal);
     return { text, model };

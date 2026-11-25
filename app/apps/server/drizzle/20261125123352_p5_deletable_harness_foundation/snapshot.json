@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "049fdb67-7fd7-49bf-a315-d98615deb214",
+  "id": "892e2121-e4fd-4df4-9dd3-0709cc2772e8",
   "prevIds": [
     "359b0147-702a-47da-9f82-ad3e7130d99c"
   ],
@@ -356,6 +356,14 @@
     },
     {
       "name": "bot_skill_staging",
+      "entityType": "tables"
+    },
+    {
+      "name": "bot_verification_receipts",
+      "entityType": "tables"
+    },
+    {
+      "name": "p45_install_intent_raw",
       "entityType": "tables"
     },
     {
@@ -9054,7 +9062,27 @@
     },
     {
       "table": "bot_mcp_tasks",
+      "name": "send_intent_input_key",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_mcp_tasks",
       "name": "stop_requested_at",
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_mcp_tasks",
+      "name": "remote_stop_confirmed_at",
       "type": "integer",
       "notNull": false,
       "autoincrement": false,
@@ -9194,6 +9222,46 @@
     },
     {
       "table": "bot_skill_staging",
+      "name": "route_mode",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_skill_staging",
+      "name": "shim_id",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_skill_staging",
+      "name": "run_id",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_skill_staging",
+      "name": "approval_id",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_skill_staging",
       "name": "files_json",
       "type": "text",
       "notNull": true,
@@ -9226,6 +9294,126 @@
       "table": "bot_skill_staging",
       "name": "updated_at",
       "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "receipt_id",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "bot_id",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "run_id",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "deliverable_id",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "git_sha",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "verified_scope_json",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "unverified_scope_json",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "created_at",
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "p45_install_intent_raw",
+      "name": "intent_id",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "p45_install_intent_raw",
+      "name": "policy_epoch",
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "p45_install_intent_raw",
+      "name": "pack_version",
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "p45_install_intent_raw",
+      "name": "raw_files_json",
+      "type": "text",
       "notNull": true,
       "autoincrement": false,
       "default": null,
@@ -10505,6 +10693,28 @@
       "entityType": "indexes"
     },
     {
+      "table": "bot_verification_receipts",
+      "name": "idx_bot_verification_receipts_bot_run",
+      "columns": [
+        {
+          "value": "bot_id",
+          "isExpression": false
+        },
+        {
+          "value": "run_id",
+          "isExpression": false
+        },
+        {
+          "value": "created_at",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
       "table": "runners",
       "name": "runners_runner_id",
       "columns": [
@@ -11287,6 +11497,66 @@
       ],
       "onUpdate": "NO ACTION",
       "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "entityType": "fks"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "fk_bot_verification_receipts_bot_id_bots_bot_id_fk",
+      "columns": [
+        "bot_id"
+      ],
+      "tableTo": "bots",
+      "columnsTo": [
+        "bot_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "entityType": "fks"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "fk_bot_verification_receipts_run_id_bot_runs_run_id_fk",
+      "columns": [
+        "run_id"
+      ],
+      "tableTo": "bot_runs",
+      "columnsTo": [
+        "run_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "entityType": "fks"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "fk_bot_verification_receipts_deliverable_id_bot_deliverables_deliverable_id_fk",
+      "columns": [
+        "deliverable_id"
+      ],
+      "tableTo": "bot_deliverables",
+      "columnsTo": [
+        "deliverable_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "entityType": "fks"
+    },
+    {
+      "table": "p45_install_intent_raw",
+      "name": "fk_p45_install_intent_raw_intent_id_p45_install_intents_intent_id_fk",
+      "columns": [
+        "intent_id"
+      ],
+      "tableTo": "p45_install_intents",
+      "columnsTo": [
+        "intent_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
       "nameExplicit": false,
       "entityType": "fks"
     },
@@ -12139,6 +12409,24 @@
       "name": "bot_skill_staging_pk",
       "columns": [
         "staging_id"
+      ],
+      "nameExplicit": false,
+      "entityType": "pks"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "bot_verification_receipts_pk",
+      "columns": [
+        "receipt_id"
+      ],
+      "nameExplicit": false,
+      "entityType": "pks"
+    },
+    {
+      "table": "p45_install_intent_raw",
+      "name": "p45_install_intent_raw_pk",
+      "columns": [
+        "intent_id"
       ],
       "nameExplicit": false,
       "entityType": "pks"
@@ -13129,6 +13417,12 @@
     },
     {
       "table": "bot_skill_staging",
+      "name": "bot_skill_staging_route_mode_chk",
+      "value": "\"route_mode\" IS NULL OR \"route_mode\" IN ('native', 'shim')",
+      "entityType": "checks"
+    },
+    {
+      "table": "bot_skill_staging",
       "name": "bot_skill_staging_files_json_chk",
       "value": "json_valid(\"files_json\")",
       "entityType": "checks"
@@ -13137,6 +13431,42 @@
       "table": "bot_skill_staging",
       "name": "bot_skill_staging_status_chk",
       "value": "\"status\" IN ('staged', 'verified', 'rejected', 'promoted')",
+      "entityType": "checks"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "bot_verification_receipts_git_sha_chk",
+      "value": "length(\"git_sha\") BETWEEN 7 AND 40 AND \"git_sha\" NOT GLOB '*[^0-9a-f]*'",
+      "entityType": "checks"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "bot_verification_receipts_verified_json_chk",
+      "value": "json_valid(\"verified_scope_json\")",
+      "entityType": "checks"
+    },
+    {
+      "table": "bot_verification_receipts",
+      "name": "bot_verification_receipts_unverified_json_chk",
+      "value": "json_valid(\"unverified_scope_json\")",
+      "entityType": "checks"
+    },
+    {
+      "table": "p45_install_intent_raw",
+      "name": "p45_install_intent_raw_policy_epoch_chk",
+      "value": "\"policy_epoch\" >= 1",
+      "entityType": "checks"
+    },
+    {
+      "table": "p45_install_intent_raw",
+      "name": "p45_install_intent_raw_pack_version_chk",
+      "value": "\"pack_version\" IS NULL OR \"pack_version\" >= 1",
+      "entityType": "checks"
+    },
+    {
+      "table": "p45_install_intent_raw",
+      "name": "p45_install_intent_raw_files_json_chk",
+      "value": "json_valid(\"raw_files_json\")",
       "entityType": "checks"
     },
     {
