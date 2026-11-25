@@ -11,6 +11,7 @@ import {
   isRunCompletedFromBoard,
 } from "./action-tickets";
 import {
+  type AllowedChannelCommand,
   assertChannelProvenanceBoundary,
   evaluateCommandGate,
   parseChannelCommand,
@@ -222,6 +223,55 @@ export class ChannelGateway {
     return this.processInbound(request);
   }
 
+  async handleVerifiedConnectorInbound(request: {
+    readonly verifiedProvider: RawInboundChannelPayload["provider"];
+    readonly payload: RawInboundChannelPayload;
+  }): Promise<ChannelGatewayResponse> {
+    if (request.verifiedProvider !== request.payload.provider) {
+      throw new ChannelGatewayError(
+        403,
+        "channel_sender_mismatch",
+        "Verified connector provider does not match inbound payload provider",
+      );
+    }
+    const nowMs = this.now();
+    const taggedMessage = tagInboundChannelMessage(request.payload, new Date(nowMs).toISOString());
+    const caller = this.pairingStore.findActiveBySender(
+      taggedMessage.provider,
+      taggedMessage.senderId,
+      nowMs,
+    );
+    if (!caller) {
+      throw new ChannelGatewayError(
+        401,
+        "channel_unauthorized",
+        "Sender is not actively paired for this channel provider",
+      );
+    }
+    this.recordAndAssertUniqueMessage(taggedMessage, caller.id, nowMs);
+    assertNoPlaintextSecrets({ text: taggedMessage.rawText });
+
+    const parsed = parseChannelCommand(taggedMessage.rawText);
+    if (parsed.kind === "untrusted_text") {
+      return { handled: false, kind: "untrusted_text", taggedMessage };
+    }
+    if (parsed.kind === "rejected") {
+      throw new ChannelGatewayError(
+        parsed.code === "command_not_allowed" ? 403 : 400,
+        parsed.code,
+        parsed.reason,
+      );
+    }
+
+    const authorizedRecord = this.pairingStore.verifyActiveSenderScope(
+      taggedMessage.provider,
+      taggedMessage.senderId,
+      parsed.requiredScope,
+      nowMs,
+    );
+    return this.dispatchAuthorizedCommand(authorizedRecord, taggedMessage, parsed);
+  }
+
   private async processInbound(request: InboundGatewayRequest): Promise<ChannelGatewayResponse> {
     const nowMs = this.now();
     const taggedMessage = tagInboundChannelMessage(request.payload, new Date(nowMs).toISOString());
@@ -265,12 +315,20 @@ export class ChannelGateway {
       command: parsed,
       nowMs,
     });
-    const publicRecord = toPublicPairedRecord(decision.record);
+    return this.dispatchAuthorizedCommand(decision.record, taggedMessage, decision.command);
+  }
 
-    if (decision.command.kind === "board_status") {
-      assertProjectAccess(decision.record, decision.command.projectId, false);
-      const rawStatus = await this.bridge.readBoardStatus(decision.command.projectId);
-      const allowedProjects = decision.record.allowedProjects;
+  private async dispatchAuthorizedCommand(
+    record: PairedChannelRecord,
+    taggedMessage: TaggedChannelMessage,
+    command: AllowedChannelCommand,
+  ): Promise<ChannelGatewayResponse> {
+    const publicRecord = toPublicPairedRecord(record);
+
+    if (command.kind === "board_status") {
+      assertProjectAccess(record, command.projectId, false);
+      const rawStatus = await this.bridge.readBoardStatus(command.projectId);
+      const allowedProjects = record.allowedProjects;
       const status: ChannelBoardStatus = allowedProjects
         ? {
             cards: rawStatus.cards.filter((card) => allowedProjects.includes(card.projectId)),
@@ -285,11 +343,11 @@ export class ChannelGateway {
       };
     }
 
-    if (decision.command.kind === "request_start") {
-      assertProjectAccess(decision.record, decision.command.projectId, true);
+    if (command.kind === "request_start") {
+      assertProjectAccess(record, command.projectId, true);
       const result = await this.bridge.startRequest({
-        projectId: decision.command.projectId,
-        task: decision.command.task,
+        projectId: command.projectId,
+        task: command.task,
         provenance: taggedMessage,
       });
       return {
@@ -301,14 +359,12 @@ export class ChannelGateway {
       };
     }
 
-    if (decision.command.kind === "action_approve") {
-      const ticket = this.actionTickets.consume(decision.command.actionId, {
-        recordId: decision.record.id,
+    if (command.kind === "action_approve") {
+      const ticket = this.actionTickets.consume(command.actionId, {
+        recordId: record.id,
         provider: taggedMessage.provider,
         channelId: taggedMessage.channelId,
-        ...(decision.record.allowedProjects
-          ? { allowedProjects: decision.record.allowedProjects }
-          : {}),
+        ...(record.allowedProjects ? { allowedProjects: record.allowedProjects } : {}),
       });
       const result = await this.bridge.approveAction({
         project: ticket.project,
@@ -329,13 +385,13 @@ export class ChannelGateway {
       };
     }
 
-    assertProjectAccess(decision.record, decision.command.projectId, true);
-    if (decision.command.projectId) {
-      await this.assertRunBelongsToProject(decision.command.projectId, decision.command.runId);
+    assertProjectAccess(record, command.projectId, true);
+    if (command.projectId) {
+      await this.assertRunBelongsToProject(command.projectId, command.runId);
     }
     const result = await this.bridge.abortRun({
-      ...(decision.command.projectId ? { projectId: decision.command.projectId } : {}),
-      runId: decision.command.runId,
+      ...(command.projectId ? { projectId: command.projectId } : {}),
+      runId: command.runId,
       provenance: taggedMessage,
     });
     return {

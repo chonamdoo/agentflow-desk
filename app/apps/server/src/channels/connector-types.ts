@@ -1,0 +1,432 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { z } from "zod";
+import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
+import {
+  assertDestinationAllowed,
+  assertLexicalDestinationAllowed,
+  type DnsResolveAll,
+} from "../security/ssrf-policy";
+import type { ChannelActionTicket } from "./action-tickets";
+import type { RawInboundChannelPayload } from "./command-gate";
+import { decodeStrictUtf8, parseJsonObjectSafe } from "./webhook-crypto";
+
+export const MESSENGER_PROVIDERS = ["telegram", "slack", "discord", "whatsapp"] as const;
+
+export type MessengerProvider = (typeof MESSENGER_PROVIDERS)[number];
+
+export const MessengerProviderSchema = z.enum(MESSENGER_PROVIDERS);
+
+export type MessengerConnectorMode = "webhook" | "polling" | "socket";
+
+export type MessengerAdapterStatusCode = 400 | 401 | 403 | 404 | 409 | 502;
+
+export class MessengerAdapterError extends Error {
+  constructor(
+    readonly status: MessengerAdapterStatusCode,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "MessengerAdapterError";
+  }
+}
+
+export interface MessengerHttpRequest {
+  readonly url: string;
+  readonly method: "GET" | "POST";
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body?: string;
+}
+
+export interface MessengerHttpResponse {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly bodyText: string;
+}
+
+export type MessengerHttpTransport = (
+  request: MessengerHttpRequest,
+) => Promise<MessengerHttpResponse>;
+
+export interface OutboundActionButton {
+  readonly label: string;
+  readonly actionId: string;
+  readonly style?: "primary" | "danger" | "secondary";
+}
+
+export interface OutboundChannelCard {
+  readonly title: string;
+  readonly body: string;
+  readonly project?: string;
+  readonly run?: string;
+  readonly riskLabel?: string;
+  readonly expiresAt?: string;
+  readonly ticket?: Pick<ChannelActionTicket, "actionId" | "op" | "project" | "run" | "expiresAt">;
+  readonly buttons?: readonly OutboundActionButton[];
+}
+
+export interface OutboundDeliveryRequest {
+  readonly channelId: string;
+  readonly text?: string;
+  readonly card?: OutboundChannelCard;
+  readonly threadId?: string;
+}
+
+export interface OutboundDeliveryResult {
+  readonly ok: boolean;
+  readonly provider: MessengerProvider;
+  readonly channelId: string;
+  readonly externalMessageId: string | null;
+  readonly status: number;
+  readonly deliveredAt: string;
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+}
+
+export type NormalizedInboundResult =
+  | {
+      readonly kind: "message";
+      readonly payload: RawInboundChannelPayload;
+      readonly replyTarget: {
+        readonly channelId: string;
+        readonly threadId?: string;
+      };
+      readonly callbackActionId?: string;
+      readonly rawEventType: string;
+    }
+  | {
+      readonly kind: "challenge";
+      readonly responseStatus: number;
+      readonly responseBody: unknown;
+      readonly contentType?: string;
+    }
+  | {
+      readonly kind: "ignored";
+      readonly reason: string;
+      readonly rawEventType: string;
+    };
+
+export interface MessengerAdapterStatus {
+  readonly provider: MessengerProvider;
+  readonly configured: boolean;
+  readonly enabled: boolean;
+  readonly mode: MessengerConnectorMode;
+  readonly webhookPath: string;
+  readonly signatureAlgorithm: string;
+  readonly signatureHeader: string;
+  readonly signatureVerified: boolean;
+  readonly hasCredentials: boolean;
+  readonly credentialFingerprint: string | null;
+  readonly lastInboundAt: string | null;
+  readonly lastOutboundAt: string | null;
+  readonly lastError: string | null;
+  readonly pollingActive: boolean;
+}
+
+export interface MessengerWebhookInput {
+  readonly headers: Readonly<Record<string, string | undefined>>;
+  readonly rawBody: Buffer;
+  readonly nowMs?: number;
+}
+
+export interface MessengerConnector {
+  readonly provider: MessengerProvider;
+  readonly mode: MessengerConnectorMode;
+  readonly signatureAlgorithm: string;
+  readonly signatureHeader: string;
+  verifyWebhookSignature(input: MessengerWebhookInput): boolean;
+  normalizeInboundWebhook(input: MessengerWebhookInput): NormalizedInboundResult;
+  formatOutboundPayload(request: OutboundDeliveryRequest): Readonly<Record<string, unknown>>;
+  sendMessage(request: OutboundDeliveryRequest): Promise<OutboundDeliveryResult>;
+  sendActionTicketCard(
+    ticket: ChannelActionTicket,
+    opts?: {
+      readonly title?: string;
+      readonly summary?: string;
+      readonly riskLabel?: string;
+    },
+  ): Promise<OutboundDeliveryResult>;
+  getPublicStatus(): MessengerAdapterStatus;
+  recordInboundSuccess(atIso: string): void;
+  recordError(message: string): void;
+}
+
+export const DEFAULT_MAX_WEBHOOK_SKEW_SECONDS = 300;
+export const MIN_CONNECTOR_SECRET_BYTES = 16;
+
+export const DEFAULT_PROVIDER_METADATA: Readonly<
+  Record<
+    MessengerProvider,
+    {
+      readonly defaultMode: MessengerConnectorMode;
+      readonly webhookPath: string;
+      readonly signatureAlgorithm: string;
+      readonly signatureHeader: string;
+    }
+  >
+> = Object.freeze({
+  telegram: Object.freeze({
+    defaultMode: "webhook",
+    webhookPath: "/api/channels/connectors/telegram/webhook",
+    signatureAlgorithm: "X-Telegram-Bot-Api-Secret-Token (timingSafeEqual)",
+    signatureHeader: "x-telegram-bot-api-secret-token",
+  }),
+  slack: Object.freeze({
+    defaultMode: "webhook",
+    webhookPath: "/api/channels/connectors/slack/webhook",
+    signatureAlgorithm: "HMAC-SHA256 v0 (timestamp + rawBody)",
+    signatureHeader: "x-slack-signature",
+  }),
+  discord: Object.freeze({
+    defaultMode: "webhook",
+    webhookPath: "/api/channels/connectors/discord/webhook",
+    signatureAlgorithm: "Ed25519 (timestamp + rawBody)",
+    signatureHeader: "x-signature-ed25519",
+  }),
+  whatsapp: Object.freeze({
+    defaultMode: "webhook",
+    webhookPath: "/api/channels/connectors/whatsapp/webhook",
+    signatureAlgorithm: "HMAC-SHA256 sha256 (Meta X-Hub-Signature-256)",
+    signatureHeader: "x-hub-signature-256",
+  }),
+});
+
+export function normalizeHeadersMap(
+  headers: Readonly<Record<string, string | undefined>>,
+): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+  for (const [key, value] of Object.entries(headers)) {
+    if (typeof value === "string") {
+      map.set(key.toLowerCase(), value.trim());
+    }
+  }
+  return map;
+}
+
+export function constantTimeEqualUtf8(left: string, right: string): boolean {
+  const a = Buffer.from(left, "utf8");
+  const b = Buffer.from(right, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export function constantTimeEqualHex(leftHex: string, rightHex: string): boolean {
+  if (leftHex.length !== rightHex.length || leftHex.length === 0 || leftHex.length % 2 !== 0) {
+    return false;
+  }
+  if (!/^[0-9a-fA-F]+$/.test(leftHex) || !/^[0-9a-fA-F]+$/.test(rightHex)) {
+    return false;
+  }
+  const a = Buffer.from(leftHex, "hex");
+  const b = Buffer.from(rightHex, "hex");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export function computeCredentialFingerprint(secret: string): string {
+  const digest = createHash("sha256").update(secret, "utf8").digest("hex").slice(0, 8);
+  return `sha256:${digest}`;
+}
+
+export function sanitizeSecretError(
+  rawMessage: string,
+  secrets: readonly (string | undefined)[],
+): string {
+  let clean = rawMessage;
+  for (const secret of secrets) {
+    if (secret && secret.length >= 6) {
+      clean = clean.split(secret).join("[redacted]");
+    }
+  }
+  return clean.slice(0, 300);
+}
+
+export function assertHttpsApiBaseUrl(rawUrl: string, label: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, "");
+  let validated: ReturnType<typeof assertLexicalDestinationAllowed>;
+  try {
+    validated = assertLexicalDestinationAllowed(trimmed);
+  } catch {
+    throw new MessengerAdapterError(
+      400,
+      "invalid_connector_endpoint",
+      `${label} must be a valid public HTTPS endpoint`,
+    );
+  }
+  if (validated.url.protocol !== "https:") {
+    throw new MessengerAdapterError(400, "invalid_connector_endpoint", `${label} must use https:`);
+  }
+  return trimmed;
+}
+
+export interface DefaultMessengerTransportOptions {
+  readonly resolveAll?: DnsResolveAll;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
+}
+
+const DEFAULT_MESSENGER_TIMEOUT_MS = 15_000;
+
+export function createDefaultMessengerTransport(
+  opts: DefaultMessengerTransportOptions = {},
+): MessengerHttpTransport {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_MESSENGER_TIMEOUT_MS;
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  return async (request: MessengerHttpRequest): Promise<MessengerHttpResponse> => {
+    assertHttpsApiBaseUrl(request.url, "Messenger API URL");
+    const validated = await assertDestinationAllowed(
+      request.url,
+      opts.resolveAll ? { resolveAll: opts.resolveAll } : {},
+    );
+    if (validated.url.protocol !== "https:") {
+      throw new MessengerAdapterError(
+        400,
+        "invalid_connector_endpoint",
+        "Messenger API URL must use https:",
+      );
+    }
+    const response = await fetchImpl(request.url, {
+      method: request.method,
+      headers: request.headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+      ...(request.body !== undefined ? { body: request.body } : {}),
+    });
+    const bodyText = await response.text();
+    return {
+      status: response.status,
+      ok: response.ok,
+      bodyText,
+    };
+  };
+}
+
+export function assertSafeOutboundContent(request: OutboundDeliveryRequest): void {
+  const parts: string[] = [];
+  if (request.text) parts.push(request.text);
+  if (request.card) {
+    parts.push(request.card.title, request.card.body);
+    if (request.card.project) parts.push(request.card.project);
+    if (request.card.run) parts.push(request.card.run);
+    if (request.card.riskLabel) parts.push(request.card.riskLabel);
+    if (request.card.buttons) {
+      for (const button of request.card.buttons) {
+        parts.push(button.label, button.actionId);
+      }
+    }
+  }
+  const combined = parts.join("\n").trim();
+  if (combined.length === 0) {
+    throw new MessengerAdapterError(
+      400,
+      "empty_outbound_message",
+      "Outbound channel delivery requires text or a card",
+    );
+  }
+  assertNoPlaintextSecrets({ text: combined });
+}
+
+export function buildActionTicketCard(
+  ticket: ChannelActionTicket,
+  opts?: {
+    readonly title?: string;
+    readonly summary?: string;
+    readonly riskLabel?: string;
+  },
+): OutboundChannelCard {
+  const title = opts?.title?.trim() || `Action Approval Required (${ticket.op})`;
+  const summaryLines = [
+    opts?.summary?.trim() || `Project ${ticket.project} · Run ${ticket.run}`,
+    `Action: ${ticket.op} (${ticket.actionId})`,
+    `Expires: ${ticket.expiresAt}`,
+  ];
+  return Object.freeze({
+    title,
+    body: summaryLines.join("\n"),
+    project: ticket.project,
+    run: ticket.run,
+    ...(opts?.riskLabel ? { riskLabel: opts.riskLabel } : {}),
+    expiresAt: ticket.expiresAt,
+    ticket: Object.freeze({
+      actionId: ticket.actionId,
+      op: ticket.op,
+      project: ticket.project,
+      run: ticket.run,
+      expiresAt: ticket.expiresAt,
+    }),
+    buttons: Object.freeze([
+      Object.freeze({
+        label: ticket.op === "decide" ? "Confirm Decision" : "Approve Action",
+        actionId: ticket.actionId,
+        style: "primary" as const,
+      }),
+    ]),
+  });
+}
+
+export function renderCardFallbackText(card: OutboundChannelCard): string {
+  const lines = [card.title, card.body];
+  if (card.riskLabel) {
+    lines.push(`Risk: ${card.riskLabel}`);
+  }
+  if (card.ticket) {
+    lines.push(`Command: /approve ${card.ticket.actionId}`);
+  }
+  return lines.join("\n");
+}
+
+export function parseWebhookJsonBody(rawBody: Buffer): Readonly<Record<string, unknown>> {
+  const text = decodeStrictUtf8(rawBody);
+  try {
+    return parseJsonObjectSafe(text);
+  } catch {
+    throw new MessengerAdapterError(
+      400,
+      "invalid_webhook_payload",
+      "Webhook body must be a valid JSON object",
+    );
+  }
+}
+
+export function toSafeEnvelopeId(raw: string, prefix: string): string {
+  const trimmed = raw.trim();
+  if (/^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/.test(trimmed)) {
+    return trimmed;
+  }
+  const cleaned = trimmed.replace(/[^A-Za-z0-9._@-]/g, "_").replace(/^[^A-Za-z0-9]+/, "");
+  if (cleaned.length > 0 && cleaned.length <= 100) {
+    return `${prefix}_${cleaned}`.slice(0, 128);
+  }
+  const digest = createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 24);
+  return `${prefix}_${digest}`;
+}
+
+export function extractActionCommandFromCallback(rawCallback: string): {
+  readonly text: string;
+  readonly callbackActionId?: string;
+} {
+  const trimmed = rawCallback.trim();
+  if (trimmed.startsWith("/approve ")) {
+    const id = trimmed.slice("/approve ".length).trim();
+    return { text: trimmed, ...(id ? { callbackActionId: id } : {}) };
+  }
+  if (trimmed.startsWith("approve:")) {
+    const id = trimmed.slice("approve:".length).trim();
+    return { text: `/approve ${id}`, ...(id ? { callbackActionId: id } : {}) };
+  }
+  if (trimmed.startsWith("af_t:")) {
+    const id = trimmed.slice("af_t:".length).trim();
+    return { text: `/approve ${id}`, ...(id ? { callbackActionId: id } : {}) };
+  }
+  return { text: trimmed };
+}
+
+export function isTimestampWithinWindow(
+  timestampSec: number,
+  nowMs: number,
+  maxSkewSeconds = DEFAULT_MAX_WEBHOOK_SKEW_SECONDS,
+): boolean {
+  if (!Number.isInteger(timestampSec) || timestampSec <= 0) return false;
+  const nowSec = Math.floor(nowMs / 1_000);
+  return Math.abs(nowSec - timestampSec) <= maxSkewSeconds;
+}

@@ -1,0 +1,207 @@
+import { MessageSquare, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { ActionTicketsPanel } from "@/components/channels/action-tickets-panel";
+import {
+  type ChannelActionTicket,
+  type ChannelConnectorEvent,
+  configureChannelConnector,
+  confirmChannelPairing,
+  fetchChannelConnectors,
+  fetchChannelPairings,
+  fetchChannelTickets,
+  issueChannelTicket,
+  type MessengerAdapterStatus,
+  type PairedChannelRecord,
+  type PendingPairingRequest,
+  removeChannelConnector,
+  requestChannelPairing,
+  revokeChannelPairing,
+  revokeChannelTicket,
+  sendChannelTicketCard,
+  simulateChannelInbound,
+  testChannelConnector,
+} from "@/components/channels/channels-api";
+import { ConnectorCards } from "@/components/channels/connector-cards";
+import { InboundInspectorPanel } from "@/components/channels/inbound-inspector-panel";
+import { PairingsPanel } from "@/components/channels/pairings-panel";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
+import { PageHeader } from "@/routes/page-header";
+
+export type ChannelsTab = "connectors" | "pairings" | "tickets" | "inbound";
+
+const CHANNEL_TABS: readonly { readonly id: ChannelsTab; readonly label: string }[] = [
+  { id: "connectors", label: "Providers" },
+  { id: "pairings", label: "Pairings" },
+  { id: "tickets", label: "ActionTickets" },
+  { id: "inbound", label: "Webhooks & Test" },
+];
+
+export interface ChannelsPageProps {
+  readonly initialTab?: ChannelsTab;
+}
+
+export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = {}) {
+  const [activeTab, setActiveTab] = useState<ChannelsTab>(initialTab);
+  const [connectors, setConnectors] = useState<MessengerAdapterStatus[]>([]);
+  const [recentEvents, setRecentEvents] = useState<ChannelConnectorEvent[]>([]);
+  const [pairings, setPairings] = useState<PairedChannelRecord[]>([]);
+  const [pending, setPending] = useState<PendingPairingRequest[]>([]);
+  const [tickets, setTickets] = useState<ChannelActionTicket[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const reloadAll = useCallback(async (signal?: AbortSignal) => {
+    setLoadError(null);
+    try {
+      const [connectorData, pairingData, ticketData] = await Promise.all([
+        fetchChannelConnectors(signal),
+        fetchChannelPairings(signal),
+        fetchChannelTickets(signal),
+      ]);
+      if (signal?.aborted) return;
+      setConnectors(connectorData.connectors);
+      setRecentEvents(connectorData.recentEvents);
+      setPairings(pairingData.pairings);
+      setPending(pairingData.pending);
+      setTickets(ticketData.tickets);
+    } catch (error) {
+      if (signal?.aborted) return;
+      setLoadError(error instanceof Error ? error.message : "Failed to load channel state");
+    } finally {
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void reloadAll(controller.signal);
+    return () => controller.abort();
+  }, [reloadAll]);
+
+  const configuredCount = connectors.filter((item) => item.configured).length;
+  const activePairingCount = pairings.filter((item) => item.revokedAt === null).length;
+  const pendingTicketCount = tickets.filter((item) => item.consumedAt === null).length;
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden" data-testid="channels-page">
+      <PageHeader
+        icon={<MessageSquare />}
+        title="Channels"
+        meta={`${configuredCount}/4 connected · ${activePairingCount} paired · ${pendingTicketCount} pending tickets`}
+        actions={
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="channels-refresh-btn"
+            onClick={() => void reloadAll()}
+            disabled={loading}
+          >
+            <RefreshCw className={cn("mr-1.5 size-3.5", loading && "animate-spin")} />
+            Refresh
+          </Button>
+        }
+      />
+
+      <div className="flex items-center gap-1 border-b border-border px-4 py-2 sm:px-5">
+        {CHANNEL_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            data-testid={`channels-tab-${tab.id}`}
+            onClick={() => setActiveTab(tab.id)}
+            className={cn(
+              "rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+              activeTab === tab.id
+                ? "bg-primary/15 text-primary"
+                : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+            )}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+        {loadError ? (
+          <div
+            className="mb-4 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            data-testid="channels-load-error"
+          >
+            {loadError}
+          </div>
+        ) : null}
+
+        {activeTab === "connectors" ? (
+          <ConnectorCards
+            connectors={connectors}
+            onConfigure={async (provider, config) => {
+              await configureChannelConnector(provider, config);
+              await reloadAll();
+            }}
+            onDisconnect={async (provider) => {
+              await removeChannelConnector(provider);
+              await reloadAll();
+            }}
+            onTestDelivery={async (provider, input) => {
+              const res = await testChannelConnector(provider, input);
+              await reloadAll();
+              return res;
+            }}
+          />
+        ) : null}
+
+        {activeTab === "pairings" ? (
+          <PairingsPanel
+            pairings={pairings}
+            pending={pending}
+            onRequestPairing={async (input) => {
+              await requestChannelPairing(input);
+              await reloadAll();
+            }}
+            onConfirmPairing={async (input) => {
+              const confirmed = await confirmChannelPairing(input);
+              await reloadAll();
+              return confirmed;
+            }}
+            onRevokePairing={async (id) => {
+              await revokeChannelPairing(id);
+              await reloadAll();
+            }}
+          />
+        ) : null}
+
+        {activeTab === "tickets" ? (
+          <ActionTicketsPanel
+            tickets={tickets}
+            pairings={pairings}
+            connectors={connectors}
+            onIssueTicket={async (input) => {
+              await issueChannelTicket(input);
+              await reloadAll();
+            }}
+            onRevokeTicket={async (actionId) => {
+              await revokeChannelTicket(actionId);
+              await reloadAll();
+            }}
+            onDeliverTicketCard={async (provider, ticketId, channelId) => {
+              await sendChannelTicketCard(provider, { ticketId, channelId });
+              await reloadAll();
+            }}
+          />
+        ) : null}
+
+        {activeTab === "inbound" ? (
+          <InboundInspectorPanel
+            connectors={connectors}
+            recentEvents={recentEvents}
+            onSimulateInbound={(input) => simulateChannelInbound(input)}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
