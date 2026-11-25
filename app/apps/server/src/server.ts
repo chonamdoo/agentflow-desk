@@ -226,6 +226,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     jail: botPlatform.jail,
     workflowRunner: botPlatform.workflowRunner,
     resolveWorkflowDefinition: botPlatform.resolveWorkflowDefinition,
+    onHandoffDispatched: (event) => {
+      botPlatform.handoffConsumer.onHandoffDispatched(event);
+    },
     approvals: botPlatform.ports.approvals,
     policy: botPlatform.ports.policy,
     secrets: botPlatform.ports.secrets,

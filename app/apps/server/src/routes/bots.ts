@@ -14,7 +14,7 @@ import { approveRequestRecord, consumeApprovalRecord } from "../bots/core/bot-ap
 import { BotStore } from "../bots/core/bot-store";
 import { BotStoreError } from "../bots/core/bot-validation";
 import { type ActionRiskClass, ActionTicketSchema } from "../bots/omnichannel/omnichannel-tickets";
-import type { BotPlatformWiring } from "../bots/p45-wiring/adapters";
+import { type BotPlatformWiring, engageBotPlatformEstop } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
 import { runInSavepointTx } from "../bots/runtime/run-fsm";
 import { ProgressiveSkillLoader } from "../bots/scenarios/progressive-skill-loader";
@@ -798,17 +798,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           const isEstopTicket =
             approvalBefore?.riskClass === "estop_engage" || cardId.startsWith("estop:");
           if (isEstopTicket) {
-            if (hasTable(db, "desk_flags")) {
-              db.prepare(
-                `INSERT INTO desk_flags (key, value, updated_at)
-                 VALUES ('estop', '1', ?)
-                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
-              ).run(nowMs);
-            }
-            if (botPlatform.takeover.getState() !== "ESTOPPED") {
-              botPlatform.takeover.estop();
-            }
-            botPlatform.ticketStore.voidAllPending();
+            engageBotPlatformEstop({ db, botPlatform, nowMs });
             domainEffect = "estop_engaged";
           } else if (consumed.action === "approve" || consumed.action === "signoff") {
             if (hasTable(db, "bot_approvals")) {

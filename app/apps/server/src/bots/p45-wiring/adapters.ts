@@ -55,7 +55,7 @@ import {
   type ArtifactVaultBlob,
   detectSecretLeaks,
 } from "../receipts/receipt-validators";
-import { BotRunRuntime } from "../runtime/run-fsm";
+import { BotRunRuntime, runInSavepointTx } from "../runtime/run-fsm";
 import { BUILTIN_SCENARIO_PACKS } from "../scenarios/builtin-packs";
 import {
   type ApprovalsPort,
@@ -70,8 +70,13 @@ import {
 import { ScenarioStore } from "../scenarios/scenario-store";
 import { createFsSkillTreeReader } from "../scenarios/skill-tree-verify";
 import { HandoffDispatch } from "../workflows/handoff-dispatch";
-import { computeWorkflowDefinitionSha256, WorkflowRunner } from "../workflows/workflow-runner";
+import {
+  computeWorkflowDefinitionSha256,
+  type WorkflowExecutionOutcome,
+  WorkflowRunner,
+} from "../workflows/workflow-runner";
 import { WorkflowStore } from "../workflows/workflow-store";
+import { syncParentWorkflowRunRow, type WorkflowHandoffDispatchEvent } from "./run-driver";
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
@@ -1194,7 +1199,7 @@ export function createWorkflowDefinitionResolver(opts: {
                 {
                   kind: "ai",
                   stepName: routine.routineId,
-                  goal: routine.promptMd,
+                  goalPrompt: routine.promptMd,
                   inputStateKeys: ["trigger"],
                   outputKey: "result",
                   deadlineMs: 300_000,
@@ -1214,6 +1219,17 @@ export function createWorkflowDefinitionResolver(opts: {
   };
 }
 
+const WORKFLOW_INTERNAL_REGISTERED_TOOLS = [
+  { tool: "workflow.handoff.ai", class: "read_remote" as const, reversible: true },
+  { tool: "workflow.handoff.review", class: "read_remote" as const, reversible: true },
+  { tool: "workflow.handoff.ask_owner", class: "read_local" as const, reversible: true },
+  { tool: "workflow.handoff.delegate_af", class: "af_delegate" as const, reversible: false },
+  { tool: "workflow.file.read", class: "read_local" as const, reversible: true },
+  { tool: "workflow.file.write", class: "draft_local" as const, reversible: true },
+  { tool: "workflow.connector.read", class: "read_remote" as const, reversible: true },
+  { tool: "workflow.code.exec", class: "draft_local" as const, reversible: true },
+] as const;
+
 export function createProductionWorkflowRunner(opts: {
   readonly db: DatabaseSync;
   readonly homeDir: string;
@@ -1223,23 +1239,58 @@ export function createProductionWorkflowRunner(opts: {
 }): WorkflowRunner {
   const store = new WorkflowStore(opts.db);
   const handoffs = new HandoffDispatch(opts.db);
+  const botStore = new BotStore(opts.db, { skipSchemaInit: true });
   return new WorkflowRunner({
     store,
     handoffs,
     policy: {
       decide: (req) => {
-        const res = opts.policy.decide({
-          botId: req.botId,
-          runId: req.runId,
-          actionClass: req.actionClass,
-          target: req.target,
-          payloadSha256: req.payloadSha256,
-          taint: req.taint,
-          policyEpoch: req.policyEpoch,
-        });
-        if (res.verdict === "allow") return { kind: "allow", rule: "p45_policy_allow" };
-        if (res.verdict === "ask") return { kind: "ask", rule: res.reason };
-        return { kind: "deny", rule: res.reason };
+        try {
+          const clampedCeiling =
+            req.authorityCeiling <= 0
+              ? 0
+              : req.authorityCeiling === 1
+                ? 1
+                : req.authorityCeiling === 2
+                  ? 2
+                  : 3;
+          const snapshot = botStore.buildPolicySnapshot(req.botId, {
+            chainAuthorityCeiling: clampedCeiling,
+            registeredTools: [...WORKFLOW_INTERNAL_REGISTERED_TOOLS],
+          });
+          const decision = evaluateBotPolicy(
+            {
+              actionId: `${req.runId}:${req.tool}:${req.actionClass}`,
+              botId: req.botId,
+              runId: req.runId,
+              chainId: req.runId,
+              tool: req.tool,
+              class: req.actionClass as P45ActionClass,
+              reversible: req.reversible,
+              target: { kind: "path", value: req.target },
+              payloadSha256: req.payloadSha256,
+              taint: req.taint === 1,
+              policyEpoch: snapshot.policyEpoch,
+            },
+            snapshot,
+          );
+          if (decision.kind === "allow") return { kind: "allow", rule: decision.rule };
+          if (decision.kind === "ask") return { kind: "ask", rule: decision.rule };
+          return { kind: "deny", rule: decision.rule };
+        } catch {
+          const res = opts.policy.decide({
+            botId: req.botId,
+            runId: req.runId,
+            actionClass: req.actionClass,
+            target: req.target,
+            payloadSha256: req.payloadSha256,
+            taint: req.taint,
+            policyEpoch: req.policyEpoch,
+          });
+          if (res.verdict === "allow") return { kind: "allow", rule: "p45_policy_allow" };
+          if (res.verdict === "ask") return { kind: "ask", rule: res.reason };
+          return { kind: "deny", rule: res.reason };
+        }
       },
     },
     files: {
@@ -1298,11 +1349,265 @@ export function createProductionWorkflowRunner(opts: {
   });
 }
 
+export type SanitizedWorkflowExecutionOutcome = Omit<WorkflowExecutionOutcome, "pendingHandoff"> & {
+  readonly pendingHandoff?: Omit<
+    NonNullable<WorkflowExecutionOutcome["pendingHandoff"]>,
+    "rawToken"
+  >;
+};
+
+export interface WorkflowHandoffConsumer {
+  readonly onHandoffDispatched: (event: WorkflowHandoffDispatchEvent) => void;
+  readonly listPendingHandoffs: () => ReadonlyArray<Omit<WorkflowHandoffDispatchEvent, "rawToken">>;
+  readonly completeHandoff: (input: {
+    readonly handoffId: string;
+    readonly output: unknown;
+    readonly nowMs?: number;
+  }) => Promise<SanitizedWorkflowExecutionOutcome>;
+  readonly voidAllPending: () => void;
+}
+
+export function createWorkflowHandoffConsumer(opts: {
+  readonly db: DatabaseSync;
+  readonly workflowRunner: WorkflowRunner;
+  readonly resolveWorkflowDefinition: (workflowId: string) => WorkflowDefinition | null;
+  readonly estop?: EstopPort;
+  readonly maxRetained?: number;
+}): WorkflowHandoffConsumer {
+  const handoffs = new HandoffDispatch(opts.db);
+  const maxRetained = Math.max(1, opts.maxRetained ?? 256);
+  const pending = new Map<string, WorkflowHandoffDispatchEvent & { readonly rawToken: string }>();
+
+  const isEstopped = (): boolean => {
+    if (opts.estop) return opts.estop.isEstopped();
+    try {
+      const row = opts.db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+        | { value?: string }
+        | undefined;
+      return row !== undefined && row.value !== "0";
+    } catch {
+      return true;
+    }
+  };
+
+  const retain = (event: WorkflowHandoffDispatchEvent): void => {
+    if (!event.rawToken || isEstopped()) return;
+    if (pending.size >= maxRetained) {
+      const oldestKey = pending.keys().next().value;
+      if (oldestKey !== undefined) {
+        pending.delete(oldestKey);
+      }
+    }
+    pending.set(event.handoffId, { ...event, rawToken: event.rawToken });
+  };
+
+  return {
+    onHandoffDispatched: retain,
+    listPendingHandoffs: () =>
+      Array.from(pending.values(), ({ rawToken: _omit, ...summary }) => summary),
+    completeHandoff: async (input) => {
+      if (isEstopped()) {
+        throw new Error("E_ESTOP_ACTIVE");
+      }
+      const entry = pending.get(input.handoffId);
+      if (!entry) {
+        throw new Error("E_HANDOFF_TOKEN_UNAVAILABLE");
+      }
+      const nowMs = input.nowMs ?? Date.now();
+      const runRow = opts.db
+        .prepare("SELECT workflow_id FROM workflow_runs WHERE workflow_run_id = ?")
+        .get(entry.workflowRunId) as { workflow_id?: string } | undefined;
+      if (!runRow?.workflow_id) {
+        throw new Error("E_WORKFLOW_RUN_NOT_FOUND");
+      }
+      const definition = opts.resolveWorkflowDefinition(runRow.workflow_id);
+      if (!definition) {
+        throw new Error("E_WORKFLOW_DEFINITION_NOT_FOUND");
+      }
+      const outcome = await opts.workflowRunner.resumeAfterHandoff({
+        workflowRunId: entry.workflowRunId,
+        definition,
+        handoffId: entry.handoffId,
+        generation: entry.generation,
+        rawToken: entry.rawToken,
+        output: input.output,
+        nowMs,
+      });
+      pending.delete(input.handoffId);
+      const parentWorkflowRunId =
+        entry.parentWorkflowRunId ??
+        (entry.workflowRunId.endsWith(":exec")
+          ? entry.workflowRunId.slice(0, -":exec".length)
+          : undefined);
+      if (parentWorkflowRunId) {
+        syncParentWorkflowRunRow(opts.db, parentWorkflowRunId, outcome.run);
+      }
+      if (outcome.pendingHandoff && !isEstopped()) {
+        handoffs.dispatchHandoff(
+          outcome.pendingHandoff.handoffId,
+          outcome.pendingHandoff.generation,
+          nowMs,
+        );
+        retain({
+          handoffId: outcome.pendingHandoff.handoffId,
+          workflowRunId: outcome.run.workflowRunId,
+          parentWorkflowRunId,
+          stepIndex: outcome.run.currentStepIndex,
+          generation: outcome.pendingHandoff.generation,
+          kind: outcome.pendingHandoff.kind,
+          rawToken: outcome.pendingHandoff.rawToken,
+        });
+      }
+      if (!outcome.pendingHandoff) {
+        return {
+          run: outcome.run,
+          totalLlmCalls: outcome.totalLlmCalls,
+          ...(outcome.failureCode !== undefined ? { failureCode: outcome.failureCode } : {}),
+        };
+      }
+      const { rawToken: _omitRawToken, ...sanitizedHandoff } = outcome.pendingHandoff;
+      return {
+        run: outcome.run,
+        totalLlmCalls: outcome.totalLlmCalls,
+        pendingHandoff: sanitizedHandoff,
+        ...(outcome.failureCode !== undefined ? { failureCode: outcome.failureCode } : {}),
+      };
+    },
+    voidAllPending: () => {
+      pending.clear();
+    },
+  };
+}
+
+export interface EngageBotPlatformEstopResult {
+  readonly estopEpoch: number;
+  readonly bumpedBots: number;
+  readonly voidedApprovals: number;
+  readonly voidedInstallApprovals: number;
+  readonly estoppedRuns: number;
+  readonly updatedSteps: number;
+}
+
+function hasSqliteTable(db: DatabaseSync, tableName: string): boolean {
+  return Boolean(
+    db
+      .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(tableName),
+  );
+}
+
+export function engageBotPlatformEstop(opts: {
+  readonly db: DatabaseSync;
+  readonly botPlatform: Pick<
+    BotPlatformWiring,
+    "delegationManager" | "takeover" | "ticketStore" | "handoffConsumer"
+  >;
+  readonly nowMs?: number;
+}): EngageBotPlatformEstopResult {
+  const nowMs = opts.nowMs ?? Date.now();
+  const db = opts.db;
+  return runInSavepointTx(db, () => {
+    const estopStore = new SqliteEstopStore(db, { now: () => nowMs });
+    let beforeEpoch = 0;
+    try {
+      beforeEpoch = estopStore.readEstopState().estopEpoch;
+    } catch {
+      beforeEpoch = 0;
+    }
+    if (opts.botPlatform.delegationManager) {
+      opts.botPlatform.delegationManager.estop();
+    }
+    const afterState = estopStore.readEstopState();
+    const targetEpoch = Math.max(afterState.estopEpoch, beforeEpoch + 1);
+    if (!afterState.estopped || afterState.estopEpoch < targetEpoch) {
+      estopStore.writeEstopState({ estopped: true, estopEpoch: targetEpoch });
+    }
+    const verifiedState = estopStore.readEstopState();
+    if (!verifiedState.estopped || verifiedState.estopEpoch < 1) {
+      throw new Error("E_ESTOP_PERSIST_FAILED");
+    }
+    const estopEpoch = verifiedState.estopEpoch;
+
+    let bumpedBots = 0;
+    if (hasSqliteTable(db, "bots")) {
+      const res = db
+        .prepare(
+          "UPDATE bots SET policy_epoch = policy_epoch + 1, updated_at = ? WHERE state != 'archived'",
+        )
+        .run(nowMs);
+      bumpedBots = Number(res.changes);
+    }
+
+    let voidedApprovals = 0;
+    if (hasSqliteTable(db, "bot_approvals")) {
+      const res = db
+        .prepare("UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')")
+        .run();
+      voidedApprovals = Number(res.changes);
+    }
+
+    let voidedInstallApprovals = 0;
+    if (hasSqliteTable(db, "owner_install_approvals")) {
+      const res = db
+        .prepare(
+          "UPDATE owner_install_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
+        )
+        .run();
+      voidedInstallApprovals = Number(res.changes);
+    }
+
+    let updatedSteps = 0;
+    if (hasSqliteTable(db, "bot_run_steps") && hasSqliteTable(db, "bot_runs")) {
+      const res = db
+        .prepare(
+          `UPDATE bot_run_steps
+              SET state = CASE WHEN side_effect = 1 THEN 'uncertain' ELSE 'failed' END,
+                  ended_at = ?
+            WHERE state = 'executing'
+              AND run_id IN (
+                SELECT run_id FROM bot_runs
+                 WHERE state NOT IN ('QUIET_SKIP','DONE','FAILED','CANCELLED','ESTOPPED')
+              )`,
+        )
+        .run(nowMs);
+      updatedSteps = Number(res.changes);
+    }
+
+    let estoppedRuns = 0;
+    if (hasSqliteTable(db, "bot_runs")) {
+      const res = db
+        .prepare(
+          `UPDATE bot_runs
+              SET state = 'ESTOPPED', updated_at = ?, finished_at = ?
+            WHERE state NOT IN ('QUIET_SKIP','DONE','FAILED','CANCELLED','ESTOPPED')`,
+        )
+        .run(nowMs, nowMs);
+      estoppedRuns = Number(res.changes);
+    }
+
+    if (opts.botPlatform.takeover.getState() !== "ESTOPPED") {
+      opts.botPlatform.takeover.estop();
+    }
+    opts.botPlatform.ticketStore.voidAllPending();
+    opts.botPlatform.handoffConsumer.voidAllPending();
+
+    return {
+      estopEpoch,
+      bumpedBots,
+      voidedApprovals,
+      voidedInstallApprovals,
+      estoppedRuns,
+      updatedSteps,
+    };
+  });
+}
+
 export interface BotPlatformWiring {
   readonly ports: ReturnType<typeof createP45PortAdapters>;
   readonly jail: JailSpawnPort;
   readonly workflowRunner: WorkflowRunner;
   readonly resolveWorkflowDefinition: (workflowId: string) => WorkflowDefinition | null;
+  readonly handoffConsumer: WorkflowHandoffConsumer;
   readonly arbiter: InputArbiter;
   readonly takeover: TakeoverController;
   readonly credentialBroker: CredentialBroker;
@@ -1336,6 +1641,12 @@ export function createBotPlatformWiring(opts: {
   const resolveWorkflowDefinition = createWorkflowDefinitionResolver({
     db: opts.db,
     homeDir: opts.homeDir,
+  });
+  const handoffConsumer = createWorkflowHandoffConsumer({
+    db: opts.db,
+    workflowRunner,
+    resolveWorkflowDefinition,
+    estop: ports.estop,
   });
   const arbiter = new InputArbiter();
   const takeover = new TakeoverController({ arbiter });
@@ -1372,6 +1683,7 @@ export function createBotPlatformWiring(opts: {
     jail,
     workflowRunner,
     resolveWorkflowDefinition,
+    handoffConsumer,
     arbiter,
     takeover,
     credentialBroker,

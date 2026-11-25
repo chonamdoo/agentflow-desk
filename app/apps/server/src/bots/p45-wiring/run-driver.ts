@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  type HandoffKind,
   PROGRESSIVE_SKILL_META_TOOLS,
   stableStringify,
   type WorkflowDefinition,
+  type WorkflowRunRecord,
 } from "@codeden/contracts/bots";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import type { ArtifactVault } from "../receipts/receipt-validators";
@@ -29,9 +31,48 @@ import {
 } from "../tool-catalog/lazy-tool-catalog";
 import { type ClaimedOutboxItem, OccurrenceOutbox } from "../watches/occurrence-outbox";
 import { HandoffDispatch } from "../workflows/handoff-dispatch";
-import type { WorkflowRunner } from "../workflows/workflow-runner";
+import type { WorkflowExecutionOutcome, WorkflowRunner } from "../workflows/workflow-runner";
 
 export type OccurrenceDispatchOutcome = "completed" | "retry" | "failed";
+
+export interface WorkflowHandoffDispatchEvent {
+  readonly handoffId: string;
+  readonly workflowRunId: string;
+  readonly parentWorkflowRunId?: string;
+  readonly stepIndex: number;
+  readonly generation: number;
+  readonly kind?: HandoffKind;
+  readonly rawToken?: string;
+}
+
+export function syncParentWorkflowRunRow(
+  db: DatabaseSync,
+  parentWorkflowRunId: string,
+  execRun: WorkflowRunRecord,
+): void {
+  db.prepare(
+    `UPDATE workflow_runs
+        SET status = ?,
+            step_count = ?,
+            completed_steps = ?,
+            current_step_index = ?,
+            state_seq = ?,
+            state_json = ?,
+            state_sha256 = ?,
+            updated_at = ?
+      WHERE workflow_run_id = ?`,
+  ).run(
+    execRun.status,
+    execRun.stepCount,
+    execRun.completedSteps,
+    execRun.currentStepIndex,
+    execRun.stateSeq,
+    execRun.stateJson,
+    execRun.stateSha256,
+    execRun.updatedAt,
+    parentWorkflowRunId,
+  );
+}
 
 export interface RunDriverTurnContext {
   readonly runId: string;
@@ -59,12 +100,10 @@ export interface P45RunDriverOptions {
   readonly grants?: CatalogToolGrantPort;
   readonly workflowRunner?: WorkflowRunner;
   readonly resolveWorkflowDefinition?: (workflowId: string) => WorkflowDefinition | null;
-  readonly onWorkflowHandoffDispatched?: (input: {
-    readonly handoffId: string;
-    readonly workflowRunId: string;
-    readonly stepIndex: number;
-    readonly generation: number;
-  }) => void | Promise<void>;
+  readonly onHandoffDispatched?: (event: WorkflowHandoffDispatchEvent) => void | Promise<void>;
+  readonly onWorkflowHandoffDispatched?: (
+    event: WorkflowHandoffDispatchEvent,
+  ) => void | Promise<void>;
   readonly scratchRoot?: string;
   readonly catalogTools?: readonly RegisteredCatalogTool[];
   readonly pollIntervalMs?: number;
@@ -81,6 +120,7 @@ export class P45RunDriver {
   private readonly handoffDispatch: HandoffDispatch;
   private readonly workflowRunner?: WorkflowRunner;
   private readonly resolveWorkflowDefinition?: (workflowId: string) => WorkflowDefinition | null;
+  private readonly onHandoffDispatched?: P45RunDriverOptions["onHandoffDispatched"];
   private readonly onWorkflowHandoffDispatched?: P45RunDriverOptions["onWorkflowHandoffDispatched"];
   private readonly skillStore: SkillCatalogStore;
   private readonly skillLoader: ProgressiveSkillLoader;
@@ -118,6 +158,7 @@ export class P45RunDriver {
     this.handoffDispatch = new HandoffDispatch(this.db);
     this.workflowRunner = opts.workflowRunner;
     this.resolveWorkflowDefinition = opts.resolveWorkflowDefinition;
+    this.onHandoffDispatched = opts.onHandoffDispatched;
     this.onWorkflowHandoffDispatched = opts.onWorkflowHandoffDispatched;
     this.skillStore = new SkillCatalogStore(this.db, { skipSchemaInit: true });
     this.runRuntime = new BotRunRuntime(this.db, {
@@ -322,11 +363,20 @@ export class P45RunDriver {
     return "completed";
   }
 
+  private async deliverWorkflowHandoff(event: WorkflowHandoffDispatchEvent): Promise<void> {
+    if (this.onHandoffDispatched) {
+      await this.onHandoffDispatched(event);
+    }
+    if (this.onWorkflowHandoffDispatched) {
+      await this.onWorkflowHandoffDispatched(event);
+    }
+  }
+
   private async dispatchPendingHandoffs(nowMs: number): Promise<number> {
     let dispatched = 0;
     const rows = this.db
       .prepare(
-        `SELECT handoff_id, workflow_run_id, step_index, generation
+        `SELECT handoff_id, workflow_run_id, step_index, generation, kind
          FROM workflow_handoffs
          WHERE state = 'queued' AND deadline_at > ?
          ORDER BY created_at ASC
@@ -337,23 +387,86 @@ export class P45RunDriver {
       readonly workflow_run_id: string;
       readonly step_index: number;
       readonly generation: number;
+      readonly kind: HandoffKind;
     }>;
     for (const row of rows) {
       if (this.estop.isEstopped()) break;
       const moved = this.handoffDispatch.dispatchHandoff(row.handoff_id, row.generation, nowMs);
       if (moved) {
         dispatched += 1;
-        if (this.onWorkflowHandoffDispatched) {
-          await this.onWorkflowHandoffDispatched({
-            handoffId: row.handoff_id,
-            workflowRunId: row.workflow_run_id,
-            stepIndex: row.step_index,
-            generation: row.generation,
-          });
-        }
+        const parentWorkflowRunId = row.workflow_run_id.endsWith(":exec")
+          ? row.workflow_run_id.slice(0, -":exec".length)
+          : undefined;
+        await this.deliverWorkflowHandoff({
+          handoffId: row.handoff_id,
+          workflowRunId: row.workflow_run_id,
+          parentWorkflowRunId,
+          stepIndex: row.step_index,
+          generation: row.generation,
+          kind: row.kind,
+        });
       }
     }
     return dispatched;
+  }
+
+  async resumeWorkflowHandoff(input: {
+    readonly workflowRunId: string;
+    readonly handoffId: string;
+    readonly generation: number;
+    readonly rawToken: string;
+    readonly output: unknown;
+    readonly nowMs?: number;
+  }): Promise<WorkflowExecutionOutcome> {
+    if (this.estop.isEstopped()) {
+      throw new Error("E_ESTOP_ACTIVE");
+    }
+    if (!this.workflowRunner || !this.resolveWorkflowDefinition) {
+      throw new Error("E_WORKFLOW_RUNNER_UNCONFIGURED");
+    }
+    const nowMs = input.nowMs ?? this.clock.nowMs();
+    const runRow = this.db
+      .prepare("SELECT workflow_id FROM workflow_runs WHERE workflow_run_id = ?")
+      .get(input.workflowRunId) as { workflow_id?: string } | undefined;
+    if (!runRow?.workflow_id) {
+      throw new Error("E_WORKFLOW_RUN_NOT_FOUND");
+    }
+    const definition = this.resolveWorkflowDefinition(runRow.workflow_id);
+    if (!definition) {
+      throw new Error("E_WORKFLOW_DEFINITION_NOT_FOUND");
+    }
+    const outcome = await this.workflowRunner.resumeAfterHandoff({
+      workflowRunId: input.workflowRunId,
+      definition,
+      handoffId: input.handoffId,
+      generation: input.generation,
+      rawToken: input.rawToken,
+      output: input.output,
+      nowMs,
+    });
+    const parentWorkflowRunId = input.workflowRunId.endsWith(":exec")
+      ? input.workflowRunId.slice(0, -":exec".length)
+      : undefined;
+    if (parentWorkflowRunId) {
+      syncParentWorkflowRunRow(this.db, parentWorkflowRunId, outcome.run);
+    }
+    if (outcome.pendingHandoff && !this.estop.isEstopped()) {
+      this.handoffDispatch.dispatchHandoff(
+        outcome.pendingHandoff.handoffId,
+        outcome.pendingHandoff.generation,
+        nowMs,
+      );
+      await this.deliverWorkflowHandoff({
+        handoffId: outcome.pendingHandoff.handoffId,
+        workflowRunId: outcome.run.workflowRunId,
+        parentWorkflowRunId,
+        stepIndex: outcome.run.currentStepIndex,
+        generation: outcome.pendingHandoff.generation,
+        kind: outcome.pendingHandoff.kind,
+        rawToken: outcome.pendingHandoff.rawToken,
+      });
+    }
+    return outcome;
   }
 
   private async progressPendingWorkflowRuns(nowMs: number): Promise<number> {
@@ -392,8 +505,9 @@ export class P45RunDriver {
           initialState = parsed as Record<string, unknown>;
         }
       } catch {}
+      let execResult: WorkflowExecutionOutcome;
       try {
-        await this.workflowRunner.startRun({
+        execResult = await this.workflowRunner.startRun({
           workflowRunId: `${row.workflow_run_id}:exec`,
           definition,
           initialState,
@@ -409,6 +523,23 @@ export class P45RunDriver {
           )
           .run(this.clock.nowMs(), row.workflow_run_id);
         throw err;
+      }
+      syncParentWorkflowRunRow(this.db, row.workflow_run_id, execResult.run);
+      if (execResult.pendingHandoff && !this.estop.isEstopped()) {
+        this.handoffDispatch.dispatchHandoff(
+          execResult.pendingHandoff.handoffId,
+          execResult.pendingHandoff.generation,
+          nowMs,
+        );
+        await this.deliverWorkflowHandoff({
+          handoffId: execResult.pendingHandoff.handoffId,
+          workflowRunId: execResult.run.workflowRunId,
+          parentWorkflowRunId: row.workflow_run_id,
+          stepIndex: execResult.run.currentStepIndex,
+          generation: execResult.pendingHandoff.generation,
+          kind: execResult.pendingHandoff.kind,
+          rawToken: execResult.pendingHandoff.rawToken,
+        });
       }
       progressed += 1;
     }

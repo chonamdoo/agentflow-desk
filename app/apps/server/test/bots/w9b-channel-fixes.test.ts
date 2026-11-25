@@ -1,18 +1,32 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { WorkflowDefinition } from "@codeden/contracts/bots";
+import { type WorkflowDefinition, WorkflowDefinitionSchema } from "@codeden/contracts/bots";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApprovalRequestRecord } from "../../src/bots/core/bot-approvals-store";
 import { BotStore } from "../../src/bots/core/bot-store";
-import { createBotPlatformWiring } from "../../src/bots/p45-wiring/adapters";
-import { P45RunDriver } from "../../src/bots/p45-wiring/run-driver";
+import {
+  createBotPlatformWiring,
+  engageBotPlatformEstop,
+} from "../../src/bots/p45-wiring/adapters";
+import {
+  P45RunDriver,
+  type WorkflowHandoffDispatchEvent,
+} from "../../src/bots/p45-wiring/run-driver";
 import { createDefaultValidatorRegistry } from "../../src/bots/receipts/receipt-validators";
 import { TriggerPipeline } from "../../src/bots/routines/trigger-pipeline";
+import { BotRunRuntime } from "../../src/bots/runtime/run-fsm";
+import {
+  approveOwnerInstallApproval,
+  createOwnerInstallApproval,
+} from "../../src/bots/scenarios/scenario-importer";
 import { OccurrenceOutbox } from "../../src/bots/watches/occurrence-outbox";
 import { HandoffDispatch } from "../../src/bots/workflows/handoff-dispatch";
-import { WorkflowRunner } from "../../src/bots/workflows/workflow-runner";
+import {
+  computeWorkflowDefinitionSha256,
+  WorkflowRunner,
+} from "../../src/bots/workflows/workflow-runner";
 import { WorkflowStore } from "../../src/bots/workflows/workflow-store";
 import { openDatabase } from "../../src/db/client";
 import { createBotsRoutes } from "../../src/routes/bots";
@@ -420,9 +434,13 @@ describe("Wave-9b Track C hardening regressions", () => {
       expect(second.progressedWorkflows).toBe(0);
 
       const origRow = db
-        .prepare("SELECT status FROM workflow_runs WHERE workflow_run_id = 'wfrun-pending-1'")
-        .get() as { status: string };
-      expect(origRow.status).toBe("RUNNING");
+        .prepare(
+          "SELECT status, completed_steps, state_seq FROM workflow_runs WHERE workflow_run_id = 'wfrun-pending-1'",
+        )
+        .get() as { status: string; completed_steps: number; state_seq: number };
+      expect(origRow.status).toBe("SUCCEEDED");
+      expect(origRow.completed_steps).toBe(1);
+      expect(origRow.state_seq).toBeGreaterThanOrEqual(1);
 
       db.prepare(
         `INSERT INTO workflow_runs (
@@ -532,5 +550,465 @@ describe("Wave-9b Track C hardening regressions", () => {
     }
     expect(seenRevs).toEqual([7, 7]);
     expect(queuedCalls).toBe(1);
+  });
+
+  it("executes complete CONTRACTS §26.3 estop transition on ticket dispatch and blocks BotRunRuntime.startStep fail-closed (PR #126 Finding #2)", async () => {
+    const homeDir = makeTempDir("afdesk-pr126-estop-");
+    const opened = openDatabase(":memory:");
+    try {
+      const db = opened.client;
+      const botStore = new BotStore(db, { skipSchemaInit: true });
+      botStore.createBot({
+        botId: "bot-estop-active",
+        slug: "bot-estop-active",
+        displayName: "Active Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-active"),
+        autonomyLevel: 1,
+        execTier: 1,
+        bindingId: null,
+      });
+      botStore.createBot({
+        botId: "bot-estop-archived",
+        slug: "bot-estop-archived",
+        displayName: "Archived Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-archived"),
+        autonomyLevel: 0,
+        execTier: 1,
+        bindingId: null,
+      });
+      db.prepare("UPDATE bots SET state = 'archived' WHERE bot_id = 'bot-estop-archived'").run();
+
+      const nowMs = Date.now();
+      createApprovalRequestRecord(
+        db,
+        {
+          approvalId: "appr-before-estop",
+          botId: "bot-estop-active",
+          runId: "run-estop-1",
+          actionId: "act-estop-1",
+          actionClass: "send",
+          reversible: false,
+          tainted: false,
+          payloadSha256: sha256Hex("send-before-estop"),
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+      const botPlatform = createBotPlatformWiring({
+        db,
+        homeDir,
+        runners: singleRunner(runnerPort(() => undefined)),
+      });
+      const routes = createBotsRoutes({
+        db,
+        botPlatform,
+        resolveActor: () => ({ kind: "desktop_owner", id: "owner-estop-1" }),
+      });
+
+      const previewRes = await routes.request("/packs/preview", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          format: "grok_bot_prompt_json_v1",
+          files: [
+            {
+              relPath: "pack.json",
+              contentBase64: Buffer.from(
+                JSON.stringify({
+                  packId: "estop-pack",
+                  title: "Estop Pack Bot",
+                  summary: "Pack pending install during estop",
+                  instructions: "Read only.",
+                }),
+                "utf8",
+              ).toString("base64"),
+            },
+          ],
+        }),
+      });
+      expect(previewRes.status).toBe(200);
+      const preview = (await previewRes.json()) as { intentId: string; previewSha256: string };
+      const installAppr = createOwnerInstallApproval(db, {
+        ownerId: "owner-estop-1",
+        intentId: preview.intentId,
+        payloadSha256: preview.previewSha256,
+        nowMs,
+      });
+      approveOwnerInstallApproval(db, {
+        approvalId: installAppr.approvalId,
+        ownerId: "owner-estop-1",
+        approvedBy: "owner-estop-1",
+        channel: "desktop",
+        nowMs,
+      });
+
+      const runtime = new BotRunRuntime(db, {
+        vault: { get: () => null },
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      runtime.createRun({
+        runId: "run-estop-active",
+        botId: "bot-estop-active",
+        domain: "custom",
+        chainId: "chain-estop-1",
+        rootPrincipal: "owner",
+      });
+      runtime.transitionRun("run-estop-active", "RUNNING");
+      runtime.planStep({
+        stepId: "step-se-exec",
+        runId: "run-estop-active",
+        kind: "tool",
+        actionClass: "send",
+        sideEffect: true,
+      });
+      runtime.startStep("step-se-exec");
+      runtime.planStep({
+        stepId: "step-ro-exec",
+        runId: "run-estop-active",
+        kind: "tool",
+        actionClass: "read_local",
+        sideEffect: false,
+      });
+      runtime.startStep("step-ro-exec");
+      runtime.planStep({
+        stepId: "step-planned-later",
+        runId: "run-estop-active",
+        kind: "tool",
+        actionClass: "read_local",
+        sideEffect: false,
+      });
+
+      runtime.createRun({
+        runId: "run-already-failed",
+        botId: "bot-estop-active",
+        domain: "custom",
+        chainId: "chain-estop-2",
+        rootPrincipal: "owner",
+      });
+      runtime.transitionRun("run-already-failed", "FAILED");
+
+      botPlatform.ticketStore.registerApproval({
+        approvalId: "appr-estop-engage",
+        cardId: "estop:global",
+        botId: "bot-estop-active",
+        payloadSha256: sha256Hex("estop-now"),
+        policyEpoch: 1,
+        riskClass: "estop_engage",
+      });
+      const estopTicket = botPlatform.ticketStore.issueTicket({
+        approvalId: "appr-estop-engage",
+        action: "approve",
+        channel: "desktop",
+        deviceBinding: "owner-estop-1",
+      });
+
+      const res = await routes.request("/tickets/dispatch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "ticket", ticket: estopTicket }),
+      });
+      expect(res.status).toBe(200);
+
+      const estopFlag = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as {
+        value: string;
+      };
+      const estopEpoch = db
+        .prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'")
+        .get() as { value: string };
+      expect(estopFlag.value).toBe("1");
+      expect(Number(estopEpoch.value)).toBeGreaterThanOrEqual(1);
+
+      const activeBot = db
+        .prepare("SELECT policy_epoch FROM bots WHERE bot_id = 'bot-estop-active'")
+        .get() as { policy_epoch: number };
+      const archivedBot = db
+        .prepare("SELECT policy_epoch FROM bots WHERE bot_id = 'bot-estop-archived'")
+        .get() as { policy_epoch: number };
+      expect(activeBot.policy_epoch).toBe(2);
+      expect(archivedBot.policy_epoch).toBe(1);
+
+      const voidedAppr = db
+        .prepare("SELECT status FROM bot_approvals WHERE approval_id = 'appr-before-estop'")
+        .get() as { status: string };
+      const voidedInstall = db
+        .prepare("SELECT status FROM owner_install_approvals WHERE approval_id = ?")
+        .get(installAppr.approvalId) as { status: string };
+      expect(voidedAppr.status).toBe("void");
+      expect(voidedInstall.status).toBe("void");
+
+      const runActive = db
+        .prepare("SELECT state, finished_at FROM bot_runs WHERE run_id = 'run-estop-active'")
+        .get() as { state: string; finished_at: number | null };
+      const runTerminal = db
+        .prepare("SELECT state FROM bot_runs WHERE run_id = 'run-already-failed'")
+        .get() as { state: string };
+      expect(runActive.state).toBe("ESTOPPED");
+      expect(runActive.finished_at).not.toBeNull();
+      expect(runTerminal.state).toBe("FAILED");
+
+      const seStep = db
+        .prepare("SELECT state FROM bot_run_steps WHERE step_id = 'step-se-exec'")
+        .get() as { state: string };
+      const roStep = db
+        .prepare("SELECT state FROM bot_run_steps WHERE step_id = 'step-ro-exec'")
+        .get() as { state: string };
+      expect(seStep.state).toBe("uncertain");
+      expect(roStep.state).toBe("failed");
+      expect(botPlatform.takeover.getState()).toBe("ESTOPPED");
+
+      runtime.createRun({
+        runId: "run-during-estop",
+        botId: "bot-estop-active",
+        domain: "custom",
+        chainId: "chain-estop-3",
+        rootPrincipal: "owner",
+        policyEpoch: 2,
+      });
+      runtime.transitionRun("run-during-estop", "RUNNING");
+      runtime.planStep({
+        stepId: "step-blocked-by-estop",
+        runId: "run-during-estop",
+        kind: "tool",
+        actionClass: "read_local",
+        sideEffect: false,
+      });
+      expect(() => runtime.startStep("step-blocked-by-estop")).toThrow(/emergency stop/i);
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("delivers pendingHandoff.rawToken to production handoffConsumer and syncs parent workflow_runs on start and resumeAfterHandoff (PR #126 Findings #3 & #4)", async () => {
+    const homeDir = makeTempDir("afdesk-pr126-handoff-");
+    const opened = openDatabase(":memory:");
+    try {
+      const db = opened.client;
+      const botStore = new BotStore(db, { skipSchemaInit: true });
+      botStore.createBot({
+        botId: "bot-hoff-1",
+        slug: "bot-hoff-1",
+        displayName: "Handoff Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-hoff"),
+        autonomyLevel: 2,
+        execTier: 1,
+        bindingId: null,
+        capabilities: [{ capability: "read_remote", scopeJson: JSON.stringify({}) }],
+      });
+
+      const wfDef: WorkflowDefinition = WorkflowDefinitionSchema.parse({
+        workflowId: "wf-handoff-roundtrip",
+        version: 1,
+        botId: "bot-hoff-1",
+        steps: [
+          {
+            kind: "check",
+            stepName: "has_input",
+            predicate: { stateKey: "prompt", op: "non_empty" },
+            outputKey: "inputReady",
+          },
+          {
+            kind: "ai",
+            stepName: "draft_answer",
+            goalPrompt: "Summarize prompt cleanly",
+            inputStateKeys: ["prompt"],
+            outputKey: "aiSummary",
+            deadlineMs: 60_000,
+          },
+        ],
+      });
+
+      const wfDir = join(homeDir, "bots", "bot-hoff-1", "workflows");
+      mkdirSync(wfDir, { recursive: true });
+      writeFileSync(join(wfDir, "wf-handoff-roundtrip.json"), JSON.stringify(wfDef), "utf8");
+
+      const nowMs = Date.now();
+      const initState = JSON.stringify({ prompt: "hello world" });
+      db.prepare(
+        `INSERT INTO workflow_runs (
+          workflow_run_id, workflow_id, definition_version, definition_sha256,
+          bot_id, status, step_count, completed_steps, current_step_index,
+          state_seq, state_json, state_sha256, taint, authority_ceiling,
+          policy_epoch, created_at, updated_at
+        ) VALUES (?, ?, 1, ?, ?, 'PENDING', 2, 0, 0, 0, ?, ?, 0, 2, 1, ?, ?)`,
+      ).run(
+        "wfrun-hoff-parent-1",
+        wfDef.workflowId,
+        computeWorkflowDefinitionSha256(wfDef),
+        "bot-hoff-1",
+        initState,
+        sha256Hex(initState),
+        nowMs,
+        nowMs,
+      );
+
+      const botPlatform = createBotPlatformWiring({
+        db,
+        homeDir,
+        runners: singleRunner(runnerPort(() => undefined)),
+      });
+
+      const deliveredEvents: WorkflowHandoffDispatchEvent[] = [];
+      const driver = new P45RunDriver({
+        db,
+        workflowRunner: botPlatform.workflowRunner,
+        resolveWorkflowDefinition: botPlatform.resolveWorkflowDefinition,
+        onHandoffDispatched: (event) => {
+          deliveredEvents.push(event);
+          botPlatform.handoffConsumer.onHandoffDispatched(event);
+        },
+      });
+
+      const drain = await driver.drainOnce();
+      expect(drain.progressedWorkflows).toBe(1);
+      expect(deliveredEvents).toHaveLength(1);
+      const dispatched = deliveredEvents[0];
+      expect(dispatched?.rawToken).toMatch(/^af_hoff_[0-9a-f]+$/);
+      expect(dispatched?.parentWorkflowRunId).toBe("wfrun-hoff-parent-1");
+      expect(dispatched?.workflowRunId).toBe("wfrun-hoff-parent-1:exec");
+
+      const parentWaiting = db
+        .prepare(
+          "SELECT status, completed_steps, current_step_index FROM workflow_runs WHERE workflow_run_id = 'wfrun-hoff-parent-1'",
+        )
+        .get() as { status: string; completed_steps: number; current_step_index: number };
+      expect(parentWaiting.status).toBe("WAITING_HANDOFF");
+      expect(parentWaiting.completed_steps).toBe(1);
+      expect(parentWaiting.current_step_index).toBe(1);
+
+      const pendingList = botPlatform.handoffConsumer.listPendingHandoffs();
+      expect(pendingList).toHaveLength(1);
+      expect("rawToken" in (pendingList[0] as Record<string, unknown>)).toBe(false);
+
+      const resumed = await botPlatform.handoffConsumer.completeHandoff({
+        handoffId: dispatched?.handoffId ?? "",
+        output: { summary: "verified-42" },
+        nowMs: nowMs + 1_000,
+      });
+      expect(resumed.run.status).toBe("SUCCEEDED");
+      expect(botPlatform.handoffConsumer.listPendingHandoffs()).toHaveLength(0);
+
+      const parentDone = db
+        .prepare(
+          "SELECT status, completed_steps, state_json FROM workflow_runs WHERE workflow_run_id = 'wfrun-hoff-parent-1'",
+        )
+        .get() as { status: string; completed_steps: number; state_json: string };
+      expect(parentDone.status).toBe("SUCCEEDED");
+      expect(parentDone.completed_steps).toBe(2);
+      expect(JSON.parse(parentDone.state_json)).toMatchObject({
+        prompt: "hello world",
+        inputReady: true,
+        aiSummary: { summary: "verified-42" },
+      });
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("persists desk_flags estop + real estopEpoch with delegationManager wired, makes 0 af abort calls, and guards handoffConsumer during estop (Opus R10 MEDIUM + LOWs)", async () => {
+    const homeDir = makeTempDir("afdesk-r10-deleg-estop-");
+    const opened = openDatabase(":memory:");
+    try {
+      const db = opened.client;
+      const botStore = new BotStore(db, { skipSchemaInit: true });
+      botStore.createBot({
+        botId: "bot-r10-1",
+        slug: "bot-r10-1",
+        displayName: "Delegation Estop Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-r10"),
+        autonomyLevel: 2,
+        execTier: 1,
+        bindingId: null,
+      });
+
+      const invokedCalls: unknown[] = [];
+      const botPlatform = createBotPlatformWiring({
+        db,
+        homeDir,
+        runners: singleRunner(runnerPort(() => undefined)),
+        afInvoker: async (call) => {
+          invokedCalls.push(call);
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        resolveRepoPath: () => homeDir,
+      });
+      expect(botPlatform.delegationManager).not.toBeNull();
+
+      botPlatform.handoffConsumer.onHandoffDispatched({
+        handoffId: "hoff-before-estop",
+        workflowRunId: "wfrun-1:exec",
+        parentWorkflowRunId: "wfrun-1",
+        stepIndex: 0,
+        generation: 1,
+        kind: "ai",
+        rawToken: "af_hoff_00112233445566778899aabbccddeeff0011223344556677",
+      });
+      expect(botPlatform.handoffConsumer.listPendingHandoffs()).toHaveLength(1);
+
+      const estopRes = engageBotPlatformEstop({
+        db,
+        botPlatform,
+        nowMs: Date.now(),
+      });
+      expect(estopRes.estopEpoch).toBe(1);
+      expect(invokedCalls).toHaveLength(0);
+
+      const estopFlag = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as {
+        value: string;
+      };
+      const estopEpochRow = db
+        .prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'")
+        .get() as { value: string };
+      expect(estopFlag.value).toBe("1");
+      expect(estopEpochRow.value).toBe("1");
+
+      expect(botPlatform.handoffConsumer.listPendingHandoffs()).toHaveLength(0);
+      botPlatform.handoffConsumer.onHandoffDispatched({
+        handoffId: "hoff-during-estop",
+        workflowRunId: "wfrun-2:exec",
+        stepIndex: 0,
+        generation: 1,
+        kind: "ai",
+        rawToken: "af_hoff_ffeeddccbbaa99887766554433221100ffeeddccbbaa9988",
+      });
+      expect(botPlatform.handoffConsumer.listPendingHandoffs()).toHaveLength(0);
+      await expect(
+        botPlatform.handoffConsumer.completeHandoff({
+          handoffId: "hoff-during-estop",
+          output: { ok: true },
+        }),
+      ).rejects.toThrow("E_ESTOP_ACTIVE");
+
+      const runtime = new BotRunRuntime(db, {
+        vault: { get: () => null },
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      runtime.createRun({
+        runId: "run-r10-blocked",
+        botId: "bot-r10-1",
+        domain: "custom",
+        chainId: "chain-r10-1",
+        rootPrincipal: "owner",
+        policyEpoch: 2,
+      });
+      runtime.transitionRun("run-r10-blocked", "RUNNING");
+      runtime.planStep({
+        stepId: "step-r10-blocked",
+        runId: "run-r10-blocked",
+        kind: "tool",
+        actionClass: "read_local",
+        sideEffect: false,
+      });
+      expect(() => runtime.startStep("step-r10-blocked")).toThrow(/emergency stop/i);
+    } finally {
+      opened.close();
+    }
   });
 });

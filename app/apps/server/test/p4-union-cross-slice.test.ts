@@ -1561,6 +1561,13 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
           .prepare("SELECT status FROM workflow_runs WHERE workflow_run_id = 'wfrun-prod-1:exec'")
           .get() as { status?: string } | undefined;
         expect(execWfRow?.status).toBe("SUCCEEDED");
+        const parentWfRow = db.client
+          .prepare(
+            "SELECT status, completed_steps FROM workflow_runs WHERE workflow_run_id = 'wfrun-prod-1'",
+          )
+          .get() as { status?: string; completed_steps?: number } | undefined;
+        expect(parentWfRow?.status).toBe("SUCCEEDED");
+        expect(parentWfRow?.completed_steps).toBe(1);
         writeFileSync(prodWfPath, JSON.stringify({ ...prodWfDef, version: 99 }), "utf8");
         expect(botPlatform.resolveWorkflowDefinition("wf-prod-1")).toBeNull();
 

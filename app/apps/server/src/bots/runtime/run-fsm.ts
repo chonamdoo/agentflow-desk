@@ -1242,8 +1242,23 @@ export class BotRunRuntime {
     });
   }
 
+  private isEstopEngaged(): boolean {
+    const table = this.db
+      .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'desk_flags'")
+      .get();
+    if (!table) return false;
+    const row = this.db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+      | { value?: string }
+      | undefined;
+    if (row === undefined) return false;
+    return row.value !== "0";
+  }
+
   startStep(stepId: string): BotRunStepRecord {
     return this.runInTransaction(() => {
+      if (this.isEstopEngaged()) {
+        throw new Error("Cannot execute step while emergency stop is active");
+      }
       const step = this.getStep(stepId);
       if (!step) throw new Error(`Step '${stepId}' not found`);
       if (step.state === "uncertain") {
