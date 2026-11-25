@@ -90,7 +90,9 @@ public final class BotLiveStreamViewModel {
                 self.sessionState.connectionStatus = .failed("No connected AgentFlow Desk profile.")
                 return
             }
-            let token = await self.profileStore.bearerToken(for: profile.id)
+            let rawToken = await self.profileStore.bearerToken(for: profile.id)
+            let isSecureTransport = profile.transport == .loopback || profile.baseURL.scheme?.lowercased() == "https"
+            let token = isSecureTransport ? rawToken : nil
             for await output in self.client.stream(url: url, bearerToken: token) {
                 if Task.isCancelled { break }
                 switch output {

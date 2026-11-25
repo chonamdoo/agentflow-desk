@@ -205,6 +205,7 @@ public struct ConnectionState: Sendable, Equatable {
     public var isCheckingHealth: Bool
     public var isPairing: Bool
     public var pairingInput: String
+    public var pendingConfirmation: PendingPairingConfirmation?
     public var errorMessage: String?
 
     public init(
@@ -220,6 +221,7 @@ public struct ConnectionState: Sendable, Equatable {
         isCheckingHealth: Bool = false,
         isPairing: Bool = false,
         pairingInput: String = "",
+        pendingConfirmation: PendingPairingConfirmation? = nil,
         errorMessage: String? = nil
     ) {
         self.profiles = profiles
@@ -229,6 +231,7 @@ public struct ConnectionState: Sendable, Equatable {
         self.isCheckingHealth = isCheckingHealth
         self.isPairing = isPairing
         self.pairingInput = pairingInput
+        self.pendingConfirmation = pendingConfirmation
         self.errorMessage = errorMessage
     }
 
@@ -242,7 +245,10 @@ public enum ConnectionIntent: Sendable, Equatable {
     case load
     case loaded(profiles: [RemoteHostProfile], activeId: String?, vpn: VpnInterfaceStatus)
     case updatePairingInput(String)
+    case receiveDeepLinkURI(String)
     case submitPairingURI(String)
+    case confirmPendingPairing
+    case cancelPendingPairing
     case pairingSucceeded(RemoteHostProfile)
     case pairingFailed(String)
     case selectProfile(String)
@@ -287,19 +293,70 @@ public struct ConnectionReducer: MviReducer {
             next.pairingInput = value
             return ReduceResult(state: next)
 
+        case .receiveDeepLinkURI(let rawURI):
+            let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+            next.pairingInput = trimmed
+            next.errorMessage = nil
+            guard !trimmed.isEmpty else {
+                next.pendingConfirmation = nil
+                return ReduceResult(state: next)
+            }
+            do {
+                let payload = try PairingUriParser.parse(trimmed)
+                let existing = matchingProfile(for: payload, in: next.profiles)
+                next.pendingConfirmation = PendingPairingConfirmation(
+                    rawURI: trimmed,
+                    payload: payload,
+                    existingProfile: existing
+                )
+            } catch {
+                next.pendingConfirmation = nil
+                next.errorMessage = error.localizedDescription
+            }
+            return ReduceResult(state: next)
+
         case .submitPairingURI(let uri):
             let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 next.errorMessage = "Enter an agentflow://pair URI."
                 return ReduceResult(state: next)
             }
+            do {
+                let payload = try PairingUriParser.parse(trimmed)
+                if let existing = matchingProfile(for: payload, in: next.profiles) {
+                    next.errorMessage = nil
+                    next.pendingConfirmation = PendingPairingConfirmation(
+                        rawURI: trimmed,
+                        payload: payload,
+                        existingProfile: existing
+                    )
+                    return ReduceResult(state: next)
+                }
+            } catch {
+                next.errorMessage = error.localizedDescription
+                return ReduceResult(state: next)
+            }
             next.isPairing = true
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.pairURI(trimmed)])
 
+        case .confirmPendingPairing:
+            guard let pending = next.pendingConfirmation else {
+                return ReduceResult(state: next)
+            }
+            next.pendingConfirmation = nil
+            next.isPairing = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.pairURI(pending.rawURI)])
+
+        case .cancelPendingPairing:
+            next.pendingConfirmation = nil
+            return ReduceResult(state: next)
+
         case .pairingSucceeded(let profile):
             next.isPairing = false
             next.pairingInput = ""
+            next.pendingConfirmation = nil
             if let index = next.profiles.firstIndex(where: { $0.id == profile.id }) {
                 next.profiles[index] = profile
             } else {
@@ -352,6 +409,16 @@ public struct ConnectionReducer: MviReducer {
         case .vpnUpdated(let status):
             next.vpnStatus = status
             return ReduceResult(state: next)
+        }
+    }
+
+    private func matchingProfile(
+        for payload: PairingPayload,
+        in profiles: [RemoteHostProfile]
+    ) -> RemoteHostProfile? {
+        let canonicalId = payload.canonicalProfileId
+        return profiles.first {
+            $0.id == canonicalId || RemoteHostProfile.canonicalProfileId(for: $0.baseURL) == canonicalId
         }
     }
 }

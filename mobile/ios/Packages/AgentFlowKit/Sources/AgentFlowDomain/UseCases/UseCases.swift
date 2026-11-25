@@ -50,7 +50,7 @@ public struct ResolveApprovalUseCase: Sendable {
         }
 
         return try await repository.submitApprovalDecision(
-            approvalId: approval.id,
+            approval: approval,
             decision: decision,
             biometricAttested: biometricAttested
         )
@@ -64,6 +64,17 @@ public struct PairRemoteHostUseCase: Sendable {
         self.repository = repository
     }
 
+    public func prepareConfirmation(rawURI: String) async throws -> PendingPairingConfirmation {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = try PairingUriParser.parse(trimmed)
+        let profiles = await repository.loadProfiles()
+        let canonicalId = payload.canonicalProfileId
+        let existing = profiles.first {
+            $0.id == canonicalId || RemoteHostProfile.canonicalProfileId(for: $0.baseURL) == canonicalId
+        }
+        return PendingPairingConfirmation(rawURI: trimmed, payload: payload, existingProfile: existing)
+    }
+
     public func execute(rawURI: String, deviceLabel: String) async throws -> RemoteHostProfile {
         let payload = try PairingUriParser.parse(rawURI)
         let label = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -73,8 +84,8 @@ public struct PairRemoteHostUseCase: Sendable {
 
         if let token = payload.bearerToken, payload.pairingCode == nil {
             let profile = RemoteHostProfile(
-                id: payload.environmentId ?? payload.primaryURL.host ?? UUID().uuidString,
-                label: payload.tailscaleHost ?? payload.primaryURL.host ?? "AgentFlow Desk",
+                id: payload.canonicalProfileId,
+                label: payload.primaryURL.host ?? "AgentFlow Desk",
                 baseURL: payload.primaryURL,
                 tailscaleHost: payload.tailscaleHost,
                 lanHost: payload.lanHost,

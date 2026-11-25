@@ -51,7 +51,7 @@ final class GenUiGateTests: XCTestCase {
             .fallbackToPlainText(reason: "unknown_kind:custom_modal", text: "Raw fallback")
         )
 
-        for label in ["Approve", "allow", "CONFIRM", "승인", "허용", "확인"] {
+        for label in ["Approve", "Approve now", "allow", "CONFIRM", "승인", "지금 승인", "허용", "확인"] {
             let spoofedForm = GenUiBlock(
                 id: "form-\(label)",
                 rawKind: "form",

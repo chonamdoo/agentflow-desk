@@ -26,6 +26,87 @@ public struct ConnectionSettingsView: View {
         .refreshable {
             store.send(.load)
         }
+        .sheet(
+            item: Binding(
+                get: { store.state.pendingConfirmation },
+                set: { updated in
+                    if updated == nil {
+                        store.send(.cancelPendingPairing)
+                    }
+                }
+            )
+        ) { confirmation in
+            pairingConfirmationSheet(confirmation: confirmation, palette: palette)
+        }
+    }
+
+    private func pairingConfirmationSheet(
+        confirmation: PendingPairingConfirmation,
+        palette: AgentFlowPalette
+    ) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        Text("Confirm Desk Pairing")
+                            .font(AgentFlowFont.h2)
+                            .foregroundStyle(palette.fg)
+                        Text("Verify the destination host and transport before saving credentials or connecting.")
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg2)
+                    }
+
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        confirmationRow(label: "Target Host", value: confirmation.targetHost, palette: palette)
+                        confirmationRow(label: "Transport", value: confirmation.transport.displayLabel, palette: palette)
+                        confirmationRow(label: "Scope", value: confirmation.payload.scope.rawValue, palette: palette)
+                        confirmationRow(
+                            label: "Auth Mode",
+                            value: confirmation.payload.pairingCode != nil ? "One-time Pairing Code" : "Direct Bearer Token",
+                            palette: palette
+                        )
+                    }
+                    .padding(AgentFlowSpace.u4)
+                    .agentFlowCard()
+
+                    if let existing = confirmation.existingProfile {
+                        RefusalNoticeBanner(
+                            title: "Existing Profile Will Be Overwritten",
+                            detail: "A saved Desk profile (\(existing.label) · \(existing.baseURL.absoluteString)) already exists for this host. Confirming will replace its stored Keychain token and switch the active host."
+                        )
+                    }
+
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Button("Cancel") {
+                            store.send(.cancelPendingPairing)
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+
+                        Button(confirmation.willOverwriteExistingProfile ? "Overwrite & Pair" : "Confirm & Pair") {
+                            store.send(.confirmPendingPairing)
+                        }
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                    }
+                }
+                .padding(AgentFlowSpace.u4)
+            }
+            .background(palette.bg.ignoresSafeArea())
+            .navigationTitle("Verify Pairing Link")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+        }
+    }
+
+    private func confirmationRow(label: String, value: String, palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+            Text(value)
+                .font(AgentFlowFont.monoSmall)
+                .foregroundStyle(palette.fg)
+        }
     }
 
     private func vpnCard(palette: AgentFlowPalette) -> some View {

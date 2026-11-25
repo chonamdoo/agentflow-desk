@@ -67,10 +67,20 @@ public final class AgentFlowAPIClient: Sendable {
         bearerToken: String?,
         bodyData: Data?
     ) throws -> URLRequest {
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: true) else {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: true),
+              let host = components.host,
+              !host.isEmpty else {
             throw DomainError.invalidInput("Invalid base URL")
         }
-        components.path = path.hasPrefix("/") ? path : "/\(path)"
+        let scheme = (components.scheme ?? "").lowercased()
+        let transport = TailscaleAddressClassifier.classify(host: host)
+        if transport == .external {
+            throw DomainError.invalidInput("External hosts are not permitted.")
+        }
+        if let bearerToken, !bearerToken.isEmpty, transport != .loopback, scheme != "https" {
+            throw DomainError.invalidInput("HTTPS is required for authenticated remote requests.")
+        }
+        components.percentEncodedPath = path.hasPrefix("/") ? path : "/\(path)"
         if !queryItems.isEmpty {
             components.queryItems = queryItems
         }

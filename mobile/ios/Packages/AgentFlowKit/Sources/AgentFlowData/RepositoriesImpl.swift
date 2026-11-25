@@ -78,7 +78,9 @@ public actor RemoteProfileStore: ConnectionRepository {
     }
 
     public func checkHealth(profile: RemoteHostProfile) async throws -> ServerHealth {
-        let token = bearerToken(for: profile.id)
+        let rawToken = bearerToken(for: profile.id)
+        let isSecureTransport = profile.transport == .loopback || profile.baseURL.scheme?.lowercased() == "https"
+        let token = isSecureTransport ? rawToken : nil
         return try await apiClient.get(
             baseURL: profile.baseURL,
             path: "/api/health",
@@ -104,9 +106,13 @@ public actor RemoteProfileStore: ConnectionRepository {
             body: body
         )
         let resolvedScope = MobileScope(rawValue: response.scope) ?? payload.scope
+        let canonicalId = RemoteHostProfile.canonicalProfileId(for: payload.primaryURL)
+        let label = response.boundHost.isEmpty
+            ? (payload.primaryURL.host ?? "AgentFlow Desk")
+            : response.boundHost
         let profile = RemoteHostProfile(
-            id: response.hostId,
-            label: response.boundHost,
+            id: canonicalId,
+            label: label,
             baseURL: payload.primaryURL,
             tailscaleHost: payload.tailscaleHost ?? response.boundHost,
             lanHost: payload.lanHost,
@@ -148,6 +154,13 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         return (profile, token)
     }
 
+    private func encodedSegment(_ value: String, field: String) throws -> String {
+        guard let encoded = RemoteHostProfile.encodePathSegment(value) else {
+            throw DomainError.invalidInput("Invalid \(field).")
+        }
+        return encoded
+    }
+
     public func fetchBots() async throws -> [BotSummary] {
         let (profile, token) = try await activeContext()
         let dto: BotsListResponseDTO = try await apiClient.get(
@@ -159,20 +172,34 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
     }
 
     public func fetchDeliverables(botId: String) async throws -> [DeliverableReceipt] {
-        _ = try await activeContext()
-        return []
+        let (profile, token) = try await activeContext()
+        let encodedBot = try encodedSegment(botId, field: "botId")
+        let dto: BotDetailResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/\(encodedBot)",
+            bearerToken: token
+        )
+        return DtoMapper.mapDeliverables(dto)
     }
 
     public func fetchRunDiff(runId: String) async throws -> [DiffFile] {
-        _ = try await activeContext()
-        return []
+        let (profile, token) = try await activeContext()
+        let encodedRun = try encodedSegment(runId, field: "runId")
+        let dto: SessionDiffResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedRun)/diff",
+            body: SessionDiffScopeRequestDTO(kind: "session"),
+            bearerToken: token
+        )
+        return DtoMapper.mapDiffFiles(dto)
     }
 
     public func sendBotPrompt(botId: String, prompt: String) async throws -> String {
         let (profile, token) = try await activeContext()
+        let encodedBot = try encodedSegment(botId, field: "botId")
         let response: BotRunPromptResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
-            path: "/api/bots/\(botId)/runs",
+            path: "/api/bots/\(encodedBot)/runs",
             body: BotRunPromptRequestDTO(prompt: prompt),
             bearerToken: token
         )
@@ -184,33 +211,118 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         let dto: ApprovalsListResponseDTO = try await apiClient.get(
             baseURL: profile.baseURL,
             path: "/api/bots/approvals",
+            queryItems: [URLQueryItem(name: "status", value: "pending")],
             bearerToken: token
         )
-        return dto.approvals.map(DtoMapper.mapApproval)
+        let cardByApprovalId: [String: ApprovalsListResponseDTO.NeedsYouCardDTO] =
+            (dto.cards ?? []).reduce(into: [:]) { acc, card in
+                acc[card.approvalId] = card
+            }
+        var results = dto.approvals.map { item in
+            DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
+        }
+        if let inboxItems: [InboxItemDTO] = try? await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/inbox",
+            queryItems: [URLQueryItem(name: "status", value: "open")],
+            bearerToken: token
+        ) {
+            let approvalInboxItems = inboxItems
+                .filter { $0.kind == "approval" }
+                .map(DtoMapper.mapInboxApproval)
+            results.append(contentsOf: approvalInboxItems)
+        }
+        return results
     }
 
     public func submitApprovalDecision(
-        approvalId: String,
+        approval: ApprovalRequest,
         decision: ApprovalResolution,
         biometricAttested: Bool
     ) async throws -> ApprovalOutcome {
+        _ = biometricAttested
         let (profile, token) = try await activeContext()
-        let response: ApprovalDecisionResponseDTO = try await apiClient.post(
-            baseURL: profile.baseURL,
-            path: "/api/inbox/\(approvalId)/resolve",
-            body: ApprovalDecisionRequestDTO(
-                decision: decision.rawValue,
-                biometricAttested: biometricAttested
-            ),
-            bearerToken: token
-        )
-        return ApprovalOutcome(
-            approvalId: approvalId,
-            decision: decision,
-            acceptedByServer: response.ok ?? true,
-            refusalCode: response.code,
-            message: response.message ?? "Submitted to Desk; awaiting next authoritative snapshot."
-        )
+        switch approval.source {
+        case .decisionInbox:
+            let encodedId = try encodedSegment(approval.id, field: "approvalId")
+            let mappedDecision: String
+            switch decision {
+            case .approve:
+                mappedDecision = "allow_session"
+            case .narrowScope:
+                mappedDecision = "allow_once"
+            case .deny:
+                mappedDecision = "deny"
+            }
+            do {
+                let response: ResolveInboxResponseDTO = try await apiClient.post(
+                    baseURL: profile.baseURL,
+                    path: "/api/inbox/\(encodedId)/resolve",
+                    body: ResolveInboxRequestDTO(
+                        response: RuntimeApprovalResponseDTO(
+                            kind: "approval",
+                            decision: mappedDecision,
+                            decidedBy: "user"
+                        ),
+                        status: "resolved"
+                    ),
+                    bearerToken: token
+                )
+                return ApprovalOutcome(
+                    approvalId: approval.id,
+                    decision: decision,
+                    acceptedByServer: response.status == "resolved" || response.id != nil,
+                    refusalCode: nil,
+                    message: "Resolved on Desk; awaiting next authoritative snapshot."
+                )
+            } catch DomainError.serverRefused(let code, let message) {
+                return ApprovalOutcome(
+                    approvalId: approval.id,
+                    decision: decision,
+                    acceptedByServer: false,
+                    refusalCode: code,
+                    message: message
+                )
+            }
+
+        case .botApproval:
+            let ticketAction = decision == .deny ? "deny" : "approve"
+            do {
+                let issued: IssueTicketResponseDTO = try await apiClient.post(
+                    baseURL: profile.baseURL,
+                    path: "/api/bots/tickets/issue",
+                    body: IssueTicketRequestDTO(
+                        approvalId: approval.id,
+                        cardId: approval.cardId,
+                        action: ticketAction,
+                        payloadSha256: approval.payloadSha256,
+                        policyEpoch: approval.policyEpoch
+                    ),
+                    bearerToken: token
+                )
+                let dispatched: DispatchTicketResponseDTO = try await apiClient.post(
+                    baseURL: profile.baseURL,
+                    path: "/api/bots/tickets/dispatch",
+                    body: DispatchTicketRequestDTO(kind: "ticket", ticket: issued.ticket),
+                    bearerToken: token
+                )
+                return ApprovalOutcome(
+                    approvalId: approval.id,
+                    decision: decision,
+                    acceptedByServer: dispatched.dispatched,
+                    refusalCode: nil,
+                    message: dispatched.domainEffect ?? "Dispatched signed approval ticket to Desk."
+                )
+            } catch DomainError.serverRefused(let code, let message) {
+                return ApprovalOutcome(
+                    approvalId: approval.id,
+                    decision: decision,
+                    acceptedByServer: false,
+                    refusalCode: code,
+                    message: message
+                )
+            }
+        }
     }
 
     public func fetchProjects() async throws -> [ProjectSummary] {
@@ -233,8 +345,18 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
     }
 
     public func fetchIssues(projectId: String) async throws -> [IssueSummary] {
-        _ = try await activeContext()
-        return []
+        let (profile, token) = try await activeContext()
+        let encodedProject = try encodedSegment(projectId, field: "projectId")
+        let dto: GithubIssuesResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/projects/\(encodedProject)/github/issues",
+            queryItems: [
+                URLQueryItem(name: "state", value: "open"),
+                URLQueryItem(name: "limit", value: "50")
+            ],
+            bearerToken: token
+        )
+        return DtoMapper.mapIssues(dto)
     }
 
     public func sendOrchestratorPrompt(_ prompt: String) async throws -> OrchestratorMessage {
@@ -271,15 +393,16 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
             body: EstopEngageRequestDTO(active: true, reason: reason),
             bearerToken: token
         )
-        return EstopState(active: dto.isEstopActive, estopEpoch: dto.estopEpoch ?? 1, reason: dto.reason, updatedAt: Date())
+        return EstopState(active: dto.isEstopActive, estopEpoch: dto.estopEpoch ?? 0, reason: dto.reason, updatedAt: Date())
     }
 
     public func releaseEstop(confirmationToken: String) async throws -> EstopState {
+        _ = confirmationToken
         let (profile, token) = try await activeContext()
         let dto: EstopResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/estop",
-            body: EstopReleaseRequestDTO(active: false, confirmationToken: confirmationToken),
+            body: EstopReleaseRequestDTO(active: false, reason: "Mobile biometric release confirmed"),
             bearerToken: token
         )
         return EstopState(active: dto.isEstopActive, estopEpoch: dto.estopEpoch ?? 0, reason: dto.reason, updatedAt: Date())

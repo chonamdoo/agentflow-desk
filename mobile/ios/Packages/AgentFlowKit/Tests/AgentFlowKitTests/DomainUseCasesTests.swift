@@ -26,13 +26,13 @@ private final class StubInboxRepository: InboxRepository, @unchecked Sendable {
     }
 
     func submitApprovalDecision(
-        approvalId: String,
+        approval: ApprovalRequest,
         decision: ApprovalResolution,
         biometricAttested: Bool
     ) async throws -> ApprovalOutcome {
         lastSubmittedBiometric = biometricAttested
         return ApprovalOutcome(
-            approvalId: approvalId,
+            approvalId: approval.id,
             decision: decision,
             acceptedByServer: true,
             message: "Accepted"
@@ -65,7 +65,11 @@ private actor StubConnectionRepository: ConnectionRepository {
     func activeProfile() async -> RemoteHostProfile? { profiles.first(where: { $0.id == selected }) }
 
     func saveProfile(_ profile: RemoteHostProfile, bearerToken: String?) async throws {
-        profiles.append(profile)
+        if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+            profiles[idx] = profile
+        } else {
+            profiles.append(profile)
+        }
         if let bearerToken {
             savedTokens[profile.id] = bearerToken
         }
@@ -92,9 +96,10 @@ private actor StubConnectionRepository: ConnectionRepository {
         deviceLabel: String
     ) async throws -> (profile: RemoteHostProfile, bearerToken: String) {
         let profile = RemoteHostProfile(
-            id: payload.environmentId ?? "exchanged-host",
+            id: payload.canonicalProfileId,
             label: payload.primaryURL.host ?? "Desk",
             baseURL: payload.primaryURL,
+            environmentId: payload.environmentId,
             scope: payload.scope
         )
         return (profile, "cds_exchanged_token")
@@ -206,14 +211,31 @@ final class DomainUseCasesTests: XCTestCase {
             rawURI: "agentflow://pair?host=https://desk.tail.ts.net&token=cds_tok1&env=env-1",
             deviceLabel: "iPhone 16 Pro"
         )
-        XCTAssertEqual(directProfile.id, "env-1")
+        XCTAssertEqual(directProfile.id, "https://desk.tail.ts.net")
         XCTAssertEqual(directProfile.transport, .tailscaleMagicDNS)
+
+        let attackerProfile = try await pair.execute(
+            rawURI: "agentflow://pair?host=https://other.tail.ts.net&token=cds_other&env=https://desk.tail.ts.net",
+            deviceLabel: "iPhone 16 Pro"
+        )
+        XCTAssertEqual(attackerProfile.id, "https://other.tail.ts.net")
+        let savedTokens = await connRepo.savedTokens
+        XCTAssertEqual(savedTokens["https://desk.tail.ts.net"], "cds_tok1")
+        XCTAssertEqual(savedTokens["https://other.tail.ts.net"], "cds_other")
+
+        let confirmation = try await pair.prepareConfirmation(
+            rawURI: "agentflow://pair?host=https://desk.tail.ts.net&token=cds_replacement"
+        )
+        XCTAssertTrue(confirmation.willOverwriteExistingProfile)
+        XCTAssertEqual(confirmation.existingProfile?.id, "https://desk.tail.ts.net")
+        let tokensAfterPrepare = await connRepo.savedTokens
+        XCTAssertEqual(tokensAfterPrepare["https://desk.tail.ts.net"], "cds_tok1")
 
         let exchangedProfile = try await pair.execute(
             rawURI: "afdesk-pair://v1?url=https://box.tail.ts.net&code=afp_123&env=env-2&scope=mobile:readonly",
             deviceLabel: "iPhone 16 Pro"
         )
-        XCTAssertEqual(exchangedProfile.id, "env-2")
+        XCTAssertEqual(exchangedProfile.id, "https://box.tail.ts.net")
         XCTAssertEqual(exchangedProfile.scope, .readonly)
     }
 

@@ -223,8 +223,7 @@ struct AgentFlowApp: App {
             .onOpenURL { url in
                 router.handleDeepLink(url)
                 if let pending = router.pendingDeepLinkURI {
-                    connectionStore.send(.updatePairingInput(pending))
-                    connectionStore.send(.submitPairingURI(pending))
+                    connectionStore.send(.receiveDeepLinkURI(pending))
                     router.pendingDeepLinkURI = nil
                 }
             }

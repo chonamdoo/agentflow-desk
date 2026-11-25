@@ -133,9 +133,11 @@ public enum GenUiGateEvaluator {
         }
 
         if let submit = block.submitLabel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           forbiddenSubmitTokens.contains(submit) {
+           let matchedToken = forbiddenSubmitTokens.first(where: { token in
+               submit == token || submit.contains(token)
+           }) {
             return .fallbackToPlainText(
-                reason: "forbidden_submit_label:\(submit)",
+                reason: "forbidden_submit_label:\(matchedToken)",
                 text: block.plainTextFallback
             )
         }

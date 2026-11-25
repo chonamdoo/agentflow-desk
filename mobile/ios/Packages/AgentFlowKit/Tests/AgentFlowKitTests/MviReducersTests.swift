@@ -136,6 +136,40 @@ final class MviReducersTests: XCTestCase {
             [.pairURI("agentflow://pair?host=https://desk.tail.ts.net&token=cds_abc")]
         )
 
+        let existingProfile = RemoteHostProfile(
+            id: "https://desk.tail.ts.net",
+            label: "Desk Primary",
+            baseURL: URL(string: "https://desk.tail.ts.net")!
+        )
+        let seededState = ConnectionState(profiles: [existingProfile], activeProfileId: existingProfile.id)
+        let deepLinkURI = "agentflow://pair?host=https://desk.tail.ts.net&token=cds_new_token"
+
+        let deepLinkStep = connReducer.reduce(state: seededState, intent: .receiveDeepLinkURI(deepLinkURI))
+        XCTAssertFalse(deepLinkStep.state.isPairing)
+        XCTAssertTrue(deepLinkStep.effects.isEmpty)
+        XCTAssertEqual(deepLinkStep.state.pendingConfirmation?.targetHost, "https://desk.tail.ts.net")
+        XCTAssertEqual(deepLinkStep.state.pendingConfirmation?.transport, .tailscaleMagicDNS)
+        XCTAssertEqual(deepLinkStep.state.pendingConfirmation?.willOverwriteExistingProfile, true)
+        XCTAssertEqual(deepLinkStep.state.pendingConfirmation?.existingProfile, existingProfile)
+
+        let cancelStep = connReducer.reduce(state: deepLinkStep.state, intent: .cancelPendingPairing)
+        XCTAssertNil(cancelStep.state.pendingConfirmation)
+        XCTAssertFalse(cancelStep.state.isPairing)
+        XCTAssertTrue(cancelStep.effects.isEmpty)
+
+        let confirmStep = connReducer.reduce(state: deepLinkStep.state, intent: .confirmPendingPairing)
+        XCTAssertNil(confirmStep.state.pendingConfirmation)
+        XCTAssertTrue(confirmStep.state.isPairing)
+        XCTAssertEqual(confirmStep.effects, [.pairURI(deepLinkURI)])
+
+        let externalDeepLink = connReducer.reduce(
+            state: seededState,
+            intent: .receiveDeepLinkURI("agentflow://pair?host=https://evil.example&token=cds_hijack")
+        )
+        XCTAssertNil(externalDeepLink.state.pendingConfirmation)
+        XCTAssertNotNil(externalDeepLink.state.errorMessage)
+        XCTAssertTrue(externalDeepLink.effects.isEmpty)
+
         let botsReducer = BotsReducer()
         let bot = BotSummary(
             id: "bot-1",

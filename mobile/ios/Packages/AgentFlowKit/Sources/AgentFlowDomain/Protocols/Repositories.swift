@@ -22,7 +22,7 @@ public protocol BotRepository: Sendable {
 public protocol InboxRepository: Sendable {
     func fetchPendingApprovals() async throws -> [ApprovalRequest]
     func submitApprovalDecision(
-        approvalId: String,
+        approval: ApprovalRequest,
         decision: ApprovalResolution,
         biometricAttested: Bool
     ) async throws -> ApprovalOutcome

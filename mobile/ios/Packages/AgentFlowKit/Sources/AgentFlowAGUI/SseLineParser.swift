@@ -1,5 +1,16 @@
 import Foundation
 
+public enum SseParserError: Error, Sendable, Equatable, LocalizedError {
+    case frameSizeExceeded(maxBytes: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .frameSizeExceeded(let maxBytes):
+            return "SSE frame exceeded maximum allowed size of \(maxBytes) bytes."
+        }
+    }
+}
+
 public struct SseFrame: Sendable, Equatable {
     public let event: String?
     public let id: String?
@@ -15,18 +26,59 @@ public struct SseFrame: Sendable, Equatable {
 }
 
 public struct SseLineParser: Sendable {
+    public static let defaultMaxFrameBytes: Int = 4 * 1024 * 1024
+
+    public let maxFrameBytes: Int
     private var eventName: String?
     private var eventId: String?
     private var dataLines: [String] = []
     private var retryMs: Int?
+    private var lineBuffer: [UInt8] = []
+    private var accumulatedDataBytes: Int = 0
 
-    public init() {}
+    public init(maxFrameBytes: Int = SseLineParser.defaultMaxFrameBytes) {
+        self.maxFrameBytes = max(1, maxFrameBytes)
+    }
 
-    public mutating func feed(line rawLine: String) -> SseFrame? {
+    public mutating func feed(byte: UInt8) throws -> SseFrame? {
+        if byte == 0x0A {
+            if lineBuffer.last == 0x0D {
+                lineBuffer.removeLast()
+            }
+            let line = String(decoding: lineBuffer, as: UTF8.self)
+            lineBuffer.removeAll(keepingCapacity: true)
+            return try feed(line: line)
+        }
+
+        if lineBuffer.count >= maxFrameBytes {
+            resetAllBuffers()
+            throw SseParserError.frameSizeExceeded(maxBytes: maxFrameBytes)
+        }
+
+        lineBuffer.append(byte)
+        return nil
+    }
+
+    public mutating func feed<S: Sequence>(bytes: S) throws -> [SseFrame] where S.Element == UInt8 {
+        var frames: [SseFrame] = []
+        for byte in bytes {
+            if let frame = try feed(byte: byte) {
+                frames.append(frame)
+            }
+        }
+        return frames
+    }
+
+    public mutating func feed(line rawLine: String) throws -> SseFrame? {
         let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
 
         if line.isEmpty {
             return flush()
+        }
+
+        if line.utf8.count > maxFrameBytes {
+            resetFrameState()
+            throw SseParserError.frameSizeExceeded(maxBytes: maxFrameBytes)
         }
 
         if line.hasPrefix(":") {
@@ -56,6 +108,13 @@ public struct SseLineParser: Sendable {
                 eventId = value
             }
         case "data":
+            let separatorBytes = dataLines.isEmpty ? 0 : 1
+            let nextTotal = accumulatedDataBytes + separatorBytes + value.utf8.count
+            if nextTotal > maxFrameBytes {
+                resetFrameState()
+                throw SseParserError.frameSizeExceeded(maxBytes: maxFrameBytes)
+            }
+            accumulatedDataBytes = nextTotal
             dataLines.append(value)
         case "retry":
             if let parsed = Int(value), parsed >= 0 {
@@ -68,15 +127,35 @@ public struct SseLineParser: Sendable {
         return nil
     }
 
-    public mutating func finish() -> SseFrame? {
-        flush()
+    public mutating func finish() throws -> SseFrame? {
+        if !lineBuffer.isEmpty {
+            if lineBuffer.last == 0x0D {
+                lineBuffer.removeLast()
+            }
+            let trailingLine = String(decoding: lineBuffer, as: UTF8.self)
+            lineBuffer.removeAll(keepingCapacity: true)
+            if let flushed = try feed(line: trailingLine) {
+                return flushed
+            }
+        }
+        return flush()
+    }
+
+    private mutating func resetAllBuffers() {
+        lineBuffer.removeAll(keepingCapacity: false)
+        resetFrameState()
+    }
+
+    private mutating func resetFrameState() {
+        eventName = nil
+        dataLines.removeAll(keepingCapacity: true)
+        retryMs = nil
+        accumulatedDataBytes = 0
     }
 
     private mutating func flush() -> SseFrame? {
         defer {
-            eventName = nil
-            dataLines.removeAll(keepingCapacity: true)
-            retryMs = nil
+            resetFrameState()
         }
 
         guard !dataLines.isEmpty else { return nil }

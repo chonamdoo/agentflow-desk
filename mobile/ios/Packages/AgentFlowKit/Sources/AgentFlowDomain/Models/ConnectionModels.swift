@@ -66,13 +66,41 @@ public struct RemoteHostProfile: Identifiable, Codable, Sendable, Equatable, Has
         self.lastCheckedAt = lastCheckedAt
     }
 
+    public static let pathSegmentAllowedCharacters: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
+
+    public static func encodePathSegment(_ raw: String) -> String? {
+        guard !raw.isEmpty, raw != ".", raw != ".." else {
+            return nil
+        }
+        return raw.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowedCharacters)
+    }
+
+    public static func canonicalProfileId(for url: URL) -> String {
+        let scheme = (url.scheme ?? "https").lowercased()
+        let host = (url.host ?? "unknown").lowercased()
+        if let port = url.port {
+            let isDefaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+            if !isDefaultPort {
+                return "\(scheme)://\(host):\(port)"
+            }
+        }
+        return "\(scheme)://\(host)"
+    }
+
     public func agUiStreamURL(botId: String, runId: String? = nil) -> URL? {
-        let encodedBot = botId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? botId
-        let path = agUiStreamTemplate.replacingOccurrences(of: "{botId}", with: encodedBot)
+        guard PairingUriParser.isValidAgUiTemplate(agUiStreamTemplate),
+              let encodedBot = RemoteHostProfile.encodePathSegment(botId) else {
+            return nil
+        }
+        let encodedPath = agUiStreamTemplate.replacingOccurrences(of: "{botId}", with: encodedBot)
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: true) else {
             return nil
         }
-        components.path = path.hasPrefix("/") ? path : "/\(path)"
+        components.percentEncodedPath = encodedPath
         if let runId, !runId.isEmpty {
             components.queryItems = [URLQueryItem(name: "runId", value: runId)]
         }
@@ -165,18 +193,83 @@ public struct PairingPayload: Sendable, Equatable, Hashable {
     public var preferredTransport: TransportKind {
         TailscaleAddressClassifier.classify(host: primaryURL.host ?? "")
     }
+
+    public var canonicalProfileId: String {
+        RemoteHostProfile.canonicalProfileId(for: primaryURL)
+    }
 }
 
-public enum PairingParseError: Error, Sendable, Equatable {
+public struct PendingPairingConfirmation: Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let rawURI: String
+    public let payload: PairingPayload
+    public let targetHost: String
+    public let transport: TransportKind
+    public let existingProfile: RemoteHostProfile?
+
+    public init(
+        rawURI: String,
+        payload: PairingPayload,
+        existingProfile: RemoteHostProfile?
+    ) {
+        self.id = payload.canonicalProfileId
+        self.rawURI = rawURI
+        self.payload = payload
+        self.targetHost = payload.primaryURL.absoluteString
+        self.transport = payload.preferredTransport
+        self.existingProfile = existingProfile
+    }
+
+    public var willOverwriteExistingProfile: Bool {
+        existingProfile != nil
+    }
+}
+
+public enum PairingParseError: Error, Sendable, Equatable, LocalizedError {
     case invalidURI
     case unsupportedScheme(String)
     case missingHost
     case invalidHostURL(String)
+    case externalHostNotAllowed(String)
+    case insecureSchemeRequiredHTTPS(String)
+    case invalidEndpointComponents(String)
+    case invalidAgUiTemplate(String)
     case missingCredential
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURI:
+            return "Invalid pairing URI format."
+        case .unsupportedScheme(let scheme):
+            return "Unsupported pairing scheme: \(scheme)."
+        case .missingHost:
+            return "Pairing URI is missing a host."
+        case .invalidHostURL(let host):
+            return "Invalid Desk host URL: \(host)."
+        case .externalHostNotAllowed(let host):
+            return "Public external host is not allowed for Desk pairing: \(host)."
+        case .insecureSchemeRequiredHTTPS(let host):
+            return "HTTPS is required for this Desk host: \(host)."
+        case .invalidEndpointComponents(let host):
+            return "Base host URL must not contain userinfo, query, or fragment: \(host)."
+        case .invalidAgUiTemplate(let template):
+            return "Invalid AG-UI stream template path: \(template)."
+        case .missingCredential:
+            return "Pairing URI is missing a pairing code or bearer token."
+        }
+    }
 }
 
 public enum PairingUriParser {
     private static let supportedSchemes: Set<String> = ["agentflow", "afdesk-pair"]
+    private static let agUiTemplatePattern = #"^/api/ag-ui/[A-Za-z0-9_{}/-]+$"#
+
+    public static func isValidAgUiTemplate(_ template: String) -> Bool {
+        guard !template.contains(".."), !template.contains("//") else {
+            return false
+        }
+        return template.range(of: agUiTemplatePattern, options: .regularExpression) != nil
+    }
 
     public static func parse(_ raw: String) throws -> PairingPayload {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -210,7 +303,6 @@ public enum PairingUriParser {
             throw PairingParseError.missingHost
         }
 
-        let resolvedURL = try normalizeEndpointURL(rawHost)
         let pairingCode = queryMap["code"]
         let bearerToken = queryMap["token"]
 
@@ -218,8 +310,13 @@ public enum PairingUriParser {
             throw PairingParseError.missingCredential
         }
 
+        let resolvedURL = try normalizeEndpointURL(rawHost, carriesBearerToken: bearerToken != nil)
+
         let scope = MobileScope(rawValue: queryMap["scope"] ?? "") ?? .standard
         let agUiTemplate = queryMap["agUiTemplate"] ?? "/api/ag-ui/bots/{botId}/stream"
+        guard isValidAgUiTemplate(agUiTemplate) else {
+            throw PairingParseError.invalidAgUiTemplate(agUiTemplate)
+        }
 
         return PairingPayload(
             primaryURL: resolvedURL,
@@ -234,7 +331,7 @@ public enum PairingUriParser {
         )
     }
 
-    private static func normalizeEndpointURL(_ raw: String) throws -> URL {
+    private static func normalizeEndpointURL(_ raw: String, carriesBearerToken: Bool) throws -> URL {
         let candidate: String
         if raw.contains("://") {
             candidate = raw
@@ -244,11 +341,37 @@ public enum PairingUriParser {
             candidate = "\(scheme)://\(raw)"
         }
 
-        guard let url = URL(string: candidate),
-              let scheme = url.scheme?.lowercased(),
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              let host = url.host,
+              let host = components.host,
               !host.isEmpty else {
+            throw PairingParseError.invalidHostURL(raw)
+        }
+
+        if components.user != nil
+            || components.password != nil
+            || components.query != nil
+            || components.percentEncodedQuery != nil
+            || components.fragment != nil
+            || components.percentEncodedFragment != nil {
+            throw PairingParseError.invalidEndpointComponents(raw)
+        }
+
+        let transport = TailscaleAddressClassifier.classify(host: host)
+        if transport == .external {
+            throw PairingParseError.externalHostNotAllowed(host)
+        }
+
+        if transport == .tailscaleMagicDNS && scheme != "https" {
+            throw PairingParseError.insecureSchemeRequiredHTTPS(raw)
+        }
+
+        if carriesBearerToken && transport != .loopback && scheme != "https" {
+            throw PairingParseError.insecureSchemeRequiredHTTPS(raw)
+        }
+
+        guard let url = components.url else {
             throw PairingParseError.invalidHostURL(raw)
         }
         return url

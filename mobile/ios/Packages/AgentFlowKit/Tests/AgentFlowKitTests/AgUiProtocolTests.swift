@@ -5,13 +5,13 @@ import XCTest
 final class AgUiProtocolTests: XCTestCase {
     func testSseLineParserHandlesCommentsMultiLineDataAndCRLF() throws {
         var parser = SseLineParser()
-        XCTAssertNil(parser.feed(line: ": keep-alive\r"))
-        XCTAssertNil(parser.feed(line: "\r"))
+        XCTAssertNil(try parser.feed(line: ": keep-alive\r"))
+        XCTAssertNil(try parser.feed(line: "\r"))
 
-        XCTAssertNil(parser.feed(line: "id: 42\r"))
-        XCTAssertNil(parser.feed(line: "data: {\"type\":\"RUN_STARTED\",\r"))
-        XCTAssertNil(parser.feed(line: "data: \"threadId\":\"bot-1\",\"runId\":\"run-7\",\"timestamp\":1764115200000}\r"))
-        let frame = parser.feed(line: "\r")
+        XCTAssertNil(try parser.feed(line: "id: 42\r"))
+        XCTAssertNil(try parser.feed(line: "data: {\"type\":\"RUN_STARTED\",\r"))
+        XCTAssertNil(try parser.feed(line: "data: \"threadId\":\"bot-1\",\"runId\":\"run-7\",\"timestamp\":1764115200000}\r"))
+        let frame = try parser.feed(line: "\r")
         XCTAssertNotNil(frame)
         XCTAssertEqual(frame?.id, "42")
 
@@ -20,6 +20,42 @@ final class AgUiProtocolTests: XCTestCase {
             event,
             .runStarted(threadId: "bot-1", runId: "run-7", timestamp: 1_764_115_200_000)
         )
+    }
+
+    func testRawByteSseParserFlushesMultipleFramesLiveOnLFAndCRLF() throws {
+        var parser = SseLineParser()
+        let firstLF = "data: {\"type\":\"RUN_STARTED\",\"threadId\":\"b1\",\"runId\":\"r1\",\"timestamp\":1}\n\n"
+        let secondCRLF = ": keepalive\r\n\r\ndata: {\"type\":\"STEP_STARTED\",\"threadId\":\"b1\",\"runId\":\"r1\",\"stepName\":\"plan\",\"timestamp\":2}\r\n\r\n"
+
+        let frames1 = try parser.feed(bytes: Data(firstLF.utf8))
+        XCTAssertEqual(frames1.count, 1)
+        let event1 = try SseLineParser.decodeAgUiEvent(from: frames1[0])
+        XCTAssertEqual(event1, .runStarted(threadId: "b1", runId: "r1", timestamp: 1))
+
+        let frames2 = try parser.feed(bytes: Data(secondCRLF.utf8))
+        XCTAssertEqual(frames2.count, 1)
+        let event2 = try SseLineParser.decodeAgUiEvent(from: frames2[0])
+        XCTAssertEqual(event2, .stepStarted(threadId: "b1", runId: "r1", stepName: "plan", timestamp: 2))
+
+        XCTAssertNil(try parser.finish())
+    }
+
+    func testRawByteSseParserRejectsFramesExceedingFourMiB() throws {
+        var lineOverflowParser = SseLineParser()
+        let fourMiB = SseLineParser.defaultMaxFrameBytes
+        XCTAssertEqual(fourMiB, 4 * 1024 * 1024)
+        let oversizedSingleLine = Data(repeating: UInt8(ascii: "a"), count: fourMiB + 16)
+        XCTAssertThrowsError(try lineOverflowParser.feed(bytes: oversizedSingleLine)) { error in
+            XCTAssertEqual(error as? SseParserError, .frameSizeExceeded(maxBytes: fourMiB))
+        }
+
+        var multiDataParser = SseLineParser(maxFrameBytes: 128)
+        let chunkA = "data: " + String(repeating: "x", count: 80) + "\n"
+        let chunkB = "data: " + String(repeating: "y", count: 80) + "\n"
+        XCTAssertEqual(try multiDataParser.feed(bytes: Data(chunkA.utf8)).count, 0)
+        XCTAssertThrowsError(try multiDataParser.feed(bytes: Data(chunkB.utf8))) { error in
+            XCTAssertEqual(error as? SseParserError, .frameSizeExceeded(maxBytes: 128))
+        }
     }
 
     func testAll17AgUiEventTypesDecodeAndReduce() throws {

@@ -37,18 +37,22 @@ public protocol AgUiStreamingClient: Sendable {
 public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
     private let session: URLSession
     private let reconnectPolicy: AgUiReconnectPolicy
+    private let maxFrameBytes: Int
 
     public init(
         session: URLSession = .shared,
-        reconnectPolicy: AgUiReconnectPolicy = AgUiReconnectPolicy()
+        reconnectPolicy: AgUiReconnectPolicy = AgUiReconnectPolicy(),
+        maxFrameBytes: Int = SseLineParser.defaultMaxFrameBytes
     ) {
         self.session = session
         self.reconnectPolicy = reconnectPolicy
+        self.maxFrameBytes = maxFrameBytes
     }
 
     public func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput> {
         let session = self.session
         let policy = self.reconnectPolicy
+        let maxFrameBytes = self.maxFrameBytes
         return AsyncStream { continuation in
             let task = Task {
                 var attempt = 0
@@ -75,17 +79,17 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                         attempt = 0
                         continuation.yield(.status(.connected))
 
-                        var parser = SseLineParser()
-                        for try await line in bytes.lines {
+                        var parser = SseLineParser(maxFrameBytes: maxFrameBytes)
+                        for try await byte in bytes {
                             if Task.isCancelled { break }
-                            if let frame = parser.feed(line: line) {
+                            if let frame = try parser.feed(byte: byte) {
                                 if let event = try? SseLineParser.decodeAgUiEvent(from: frame) {
                                     continuation.yield(.event(event))
                                 }
                             }
                         }
 
-                        if let trailing = parser.finish(),
+                        if let trailing = try parser.finish(),
                            let event = try? SseLineParser.decodeAgUiEvent(from: trailing) {
                             continuation.yield(.event(event))
                         }
@@ -99,6 +103,9 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                         let delay = policy.delaySeconds(forAttempt: attempt)
                         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     } catch is CancellationError {
+                        break
+                    } catch let parserError as SseParserError {
+                        continuation.yield(.status(.failed(parserError.localizedDescription)))
                         break
                     } catch {
                         attempt += 1

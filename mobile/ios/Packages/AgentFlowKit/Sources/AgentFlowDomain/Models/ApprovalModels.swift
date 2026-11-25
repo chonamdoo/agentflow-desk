@@ -29,8 +29,15 @@ public enum MobileCapabilityAction: String, CaseIterable, Sendable, Equatable, H
     }
 }
 
+public enum ApprovalSource: String, Codable, Sendable, Equatable, Hashable {
+    case botApproval = "bot_approval"
+    case decisionInbox = "decision_inbox"
+}
+
 public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
+    public let cardId: String?
+    public let source: ApprovalSource
     public let botId: String
     public let botName: String
     public let runId: String
@@ -50,6 +57,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
 
     public init(
         id: String,
+        cardId: String? = nil,
+        source: ApprovalSource = .botApproval,
         botId: String,
         botName: String,
         runId: String,
@@ -68,6 +77,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         narrowerOptionLabel: String? = nil
     ) {
         self.id = id
+        self.cardId = cardId
+        self.source = source
         self.botId = botId
         self.botName = botName
         self.runId = runId
