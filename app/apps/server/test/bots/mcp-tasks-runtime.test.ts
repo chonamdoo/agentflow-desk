@@ -1,8 +1,13 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { McpFileUploadRequiredWire, McpSkillManifestWire } from "@codeden/contracts";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import {
   approveRequestRecord,
   createApprovalRequestRecord,
@@ -27,9 +32,18 @@ import {
   registerBotMcpFileHost,
 } from "../../src/bots/runtime/file-bridge";
 import { BotRunRuntime } from "../../src/bots/runtime/run-fsm";
-import { SkillStagingService } from "../../src/bots/runtime/skill-staging";
+import {
+  computeSkillPromotePayloadSha256,
+  SkillStagingService,
+} from "../../src/bots/runtime/skill-staging";
 import { SkillCatalogStore } from "../../src/bots/scenarios/skill-catalog-store";
 import { openDatabase } from "../../src/db/client";
+import { evaluateCapabilityGate as evaluateExtCapabilityGate } from "../../src/extensions";
+import { defineTool, ToolOutput } from "../../src/mcp/define";
+import { createMcpHandler } from "../../src/mcp/endpoint";
+import { ToolRegistry } from "../../src/mcp/registry";
+import { McpTokenStore } from "../../src/mcp/tokens";
+import type { AppServices } from "../../src/services/container";
 
 function sha256Hex(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
@@ -171,7 +185,7 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
 
     await expect(
       client.resourcesDirectoryRead({ serverId: "srv-2026", uri: "skill://remote/pr-review" }),
-    ).rejects.toThrow(/directoryRead/i);
+    ).rejects.toThrow(/directory_read_not_supported/);
 
     const caps26 = await client.discover("srv-2026");
     const dir26 = await client.resourcesDirectoryRead({
@@ -264,15 +278,67 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
     });
     expect(gateNative.mode).toBe("native");
 
-    const sentHeaders: Record<string, string>[] = [];
+    const disabledCap = {
+      extensions: { "io.modelcontextprotocol/tasks": { enabled: false } },
+    };
+    expect(
+      evaluateCapabilityGate({
+        capabilities: disabledCap,
+        capability: "io.modelcontextprotocol/tasks",
+        extension: {
+          extensionId: "ext-mcp-tasks",
+          shimId: "mcp_tasks_polyfill",
+          capability: "io.modelcontextprotocol/tasks",
+        },
+        classBEnabled: true,
+      }),
+    ).toMatchObject({ mode: "extension", capability: "io.modelcontextprotocol/tasks" });
+    expect(
+      evaluateExtCapabilityGate({
+        discovered: { capabilities: disabledCap },
+        capability: "io.modelcontextprotocol/tasks",
+        extensions: new Map(),
+      }),
+    ).toEqual({
+      mode: "unavailable",
+      capability: "io.modelcontextprotocol/tasks",
+      code: "capability_unavailable",
+    });
+
+    const sentHeaders: Array<Record<string, string>> = [];
     const httpTransport = new HttpMcpTransport({
       resolveEndpoint: () => ({ url: "https://mcp.example.com/rpc" }),
-      fetchFn: (async (_url, init) => {
+      fetchFn: (async (url, init) => {
         sentHeaders.push((init?.headers ?? {}) as Record<string, string>);
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { skills: [] } }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+        const reqBody = JSON.parse(String(init?.body ?? "{}")) as {
+          method?: string;
+          id?: unknown;
+        };
+        if (String(url).includes("/sse")) {
+          return new Response(
+            `event: message\ndata: ${JSON.stringify({
+              jsonrpc: "2.0",
+              id: reqBody.id ?? 1,
+              result: {
+                resultType: "task",
+                taskId: "task-sse-1",
+                status: "working",
+                ttlMs: 30_000,
+              },
+            })}\n\n`,
+            {
+              status: 200,
+              headers: { "content-type": "text/event-stream" },
+            },
+          );
+        }
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: reqBody.id ?? 1, result: { skills: [] } }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
       }) as typeof fetch,
     });
     const httpClient = new OutboundMcpClient(httpTransport, [
@@ -282,80 +348,259 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
     expect(sentHeaders[0]?.["mcp-protocol-version"]).toBe("2026-07-28");
     expect(sentHeaders[0]?.["mcp-session-id"]).toBe("sess-hdr");
     expect(sentHeaders[0]?.["mcp-method"]).toBe("skills/list");
+    expect(sentHeaders[0]?.accept).toContain("application/json");
+    expect(sentHeaders[0]?.accept).toContain("text/event-stream");
+
+    httpClient.registerServer({
+      serverId: "srv-sse",
+      protocolVersion: "2026-07-28",
+      url: "https://mcp.example.com/sse",
+      capabilities: {
+        extensions: { "io.modelcontextprotocol/tasks": {} },
+      },
+    });
+    expect(httpClient.getServerCapabilities("srv-sse")).toEqual({
+      extensions: { "io.modelcontextprotocol/tasks": {} },
+    });
+    const sseTask = await httpClient.tasksGet({ serverId: "srv-sse", taskId: "task-sse-1" });
+    expect(sseTask.taskId).toBe("task-sse-1");
+    expect(sentHeaders[1]?.["mcp-name"]).toBe("task-sse-1");
+    expect(sentHeaders[1]?.["mcp-method"]).toBe("tasks/get");
+
+    const serverDbConn = openDatabase(":memory:");
+    const srvTokens = new McpTokenStore(serverDbConn.db);
+    const srvBearer = srvTokens.mint({ role: "agent", sessionId: "sess-rt", projectId: "proj-rt" });
+    const roundtripTool = defineTool({
+      name: "echo_meta_tool",
+      description: "Returns ToolOutput with _meta",
+      roles: ["agent"],
+      scope: "global",
+      input: z.object({ value: z.string() }).strict(),
+      handler: async (args) =>
+        new ToolOutput(`echo:${args.value}`, [], {
+          _meta: {
+            "io.modelcontextprotocol/files": {
+              downloads: [{ uri: "file://echo.txt", mimeType: "text/plain" }],
+            },
+          },
+        }),
+    });
+    const roundtripRegistry = new ToolRegistry(
+      [roundtripTool],
+      {} as AppServices,
+      undefined,
+      async (method, params) => {
+        if (method === "tasks/get") {
+          return {
+            resultType: "task",
+            taskId: String(params.taskId ?? "t-rt"),
+            status: "working",
+            ttlMs: 12000,
+            _meta: { trace: "rt-2026" },
+          };
+        }
+        return undefined;
+      },
+    );
+    const mcpHandler = createMcpHandler({ tokens: srvTokens, registry: roundtripRegistry });
+    const httpSrv = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const reqHeaders = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === "string") reqHeaders.set(k, v);
+      }
+      const webRes = await mcpHandler(
+        new Request(`http://127.0.0.1${req.url ?? "/mcp"}`, {
+          method: req.method,
+          headers: reqHeaders,
+          body: req.method === "POST" ? Buffer.concat(chunks) : undefined,
+        }),
+      );
+      res.statusCode = webRes.status;
+      webRes.headers.forEach((v, k) => {
+        res.setHeader(k, v);
+      });
+      res.end(Buffer.from(await webRes.arrayBuffer()));
+    });
+    await new Promise<void>((resolveListen) => httpSrv.listen(0, "127.0.0.1", resolveListen));
+    try {
+      const addr = httpSrv.address() as { port: number };
+      const endpointUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+      const sdkTransport = new StreamableHTTPClientTransport(new URL(endpointUrl), {
+        requestInit: { headers: { authorization: `Bearer ${srvBearer}` } },
+      });
+      const sdkClient = new Client({ name: "sdk-roundtrip", version: "1.0.0" });
+      await sdkClient.connect(sdkTransport);
+      const sdkCall = await sdkClient.callTool({
+        name: "echo_meta_tool",
+        arguments: { value: "sdk-ok" },
+      });
+      expect((sdkCall as { _meta?: Record<string, unknown> })._meta).toMatchObject({
+        "io.modelcontextprotocol/files": {
+          downloads: [{ uri: "file://echo.txt", mimeType: "text/plain" }],
+        },
+      });
+      await sdkTransport.close();
+
+      const outboundTransport = new HttpMcpTransport({
+        resolveEndpoint: () => ({
+          url: endpointUrl,
+          headers: { authorization: `Bearer ${srvBearer}` },
+        }),
+      });
+      const outbound = new OutboundMcpClient(outboundTransport);
+      outbound.registerServer({
+        serverId: "srv-loopback",
+        protocolVersion: "2026-07-28",
+        sessionId: "sess-loopback",
+        url: endpointUrl,
+        headers: { authorization: `Bearer ${srvBearer}` },
+        capabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
+      });
+      const loopbackCall = await outbound.callTool({
+        serverId: "srv-loopback",
+        toolName: "echo_meta_tool",
+        arguments: { value: "outbound-ok" },
+      });
+      expect(loopbackCall.kind).toBe("complete");
+      if (loopbackCall.kind === "complete") {
+        expect(loopbackCall.meta?.["io.modelcontextprotocol/files"]).toBeDefined();
+      }
+      const loopbackTask = await outbound.tasksGet({
+        serverId: "srv-loopback",
+        taskId: "t-rt-2026",
+      });
+      expect(loopbackTask.taskId).toBe("t-rt-2026");
+      expect(loopbackTask.meta?.trace).toBe("rt-2026");
+    } finally {
+      await new Promise<void>((resolveClose) => httpSrv.close(() => resolveClose()));
+      serverDbConn.close();
+    }
   });
 
-  it("enforces poll batch <= 25, effective_poll_interval_ms, expiry recheck, late CAS, and split approval + O6 restart reconcile", async () => {
-    const { opened, db, bot, runId } = setupBotAndRun();
+  it("enforces poll batch <= 25, B02 approval binding, B03 bounded poll timeout, and O6 real close+reopen normal startup reconcile", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "afdesk-mcp-o6-"));
+    const dbPath = join(workDir, "agentflow.db");
+    let opened = openDatabase(dbPath);
     try {
+      const db = opened.client;
+      const botStore = new BotStore(db);
+      const bot = botStore.createBot({
+        botId: "bot-mcp-1",
+        slug: "mcp-worker",
+        displayName: "MCP Worker",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-mcp-worker"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+      const vault = new MemoryArtifactVault();
+      const runtime = new BotRunRuntime(db, {
+        vault,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      const runId = "run-mcp-1";
+      runtime.createRun({
+        runId,
+        botId: bot.botId,
+        domain: "custom",
+        chainId: "chain-mcp-1",
+        rootPrincipal: "owner-1",
+        taint: false,
+        authorityCeiling: bot.autonomyLevel,
+        policyEpoch: bot.policyEpoch,
+      });
+      runtime.transitionRun(runId, "RUNNING", { reasonCode: "test_start" });
+
       let nowMs = 1_000_000;
       const calls: Array<{ method: string; taskId: string }> = [];
       let remotePhase: "working" | "input_required" | "after_crash_working" | "completed" =
         "working";
       let throwOnExpiryCheck = false;
+      let hangTaskId: string | null = null;
+      let abortedCount = 0;
 
-      const client = new OutboundMcpClient(
-        {
-          async send(req) {
-            const taskId = String(req.params.taskId ?? "");
-            calls.push({ method: req.method, taskId });
-            if (req.method === "tasks/get") {
-              if (throwOnExpiryCheck) {
-                throw new Error("remote unreachable");
+      const makeClient = () =>
+        new OutboundMcpClient(
+          {
+            async send(req) {
+              const taskId = String(req.params.taskId ?? "");
+              calls.push({ method: req.method, taskId });
+              if (req.method === "tasks/get") {
+                if (hangTaskId && taskId === hangTaskId) {
+                  return await new Promise<never>((_resolve, reject) => {
+                    req.signal?.addEventListener(
+                      "abort",
+                      () => {
+                        abortedCount += 1;
+                        reject(new Error("aborted"));
+                      },
+                      { once: true },
+                    );
+                  });
+                }
+                if (throwOnExpiryCheck) {
+                  throw new Error("remote unreachable");
+                }
+                if (remotePhase === "working") {
+                  return {
+                    resultType: "task",
+                    taskId,
+                    status: "working",
+                    ttlMs: 10_000,
+                    pollIntervalMs: 300,
+                  };
+                }
+                if (remotePhase === "input_required") {
+                  return {
+                    resultType: "task",
+                    taskId,
+                    status: "input_required",
+                    ttlMs: 10_000,
+                    inputRequests: [{ key: "confirm_scope", prompt: "Approve?" }],
+                  };
+                }
+                if (remotePhase === "after_crash_working") {
+                  return {
+                    resultType: "task",
+                    taskId,
+                    status: "working",
+                    ttlMs: 10_000,
+                    pollIntervalMs: 100,
+                  };
+                }
+                return {
+                  resultType: "complete",
+                  taskId,
+                  status: "completed",
+                  ttlMs: null,
+                  isError: false,
+                  content: [{ type: "text", text: "done" }],
+                };
               }
-              if (remotePhase === "working") {
+              if (req.method === "tasks/update") {
                 return {
                   resultType: "task",
                   taskId,
                   status: "working",
                   ttlMs: 10_000,
-                  pollIntervalMs: 300,
                 };
               }
-              if (remotePhase === "input_required") {
-                return {
-                  resultType: "task",
-                  taskId,
-                  status: "input_required",
-                  ttlMs: 10_000,
-                  inputRequests: [{ key: "confirm_scope", prompt: "Approve?" }],
-                };
-              }
-              if (remotePhase === "after_crash_working") {
-                return {
-                  resultType: "task",
-                  taskId,
-                  status: "working",
-                  ttlMs: 10_000,
-                  pollIntervalMs: 100,
-                };
-              }
-              return {
-                resultType: "complete",
-                taskId,
-                status: "completed",
-                ttlMs: null,
-                isError: false,
-                content: [{ type: "text", text: "done" }],
-              };
-            }
-            if (req.method === "tasks/update") {
-              return {
-                resultType: "task",
-                taskId,
-                status: "working",
-                ttlMs: 10_000,
-              };
-            }
-            throw new Error(`unexpected ${req.method}`);
+              throw new Error(`unexpected ${req.method}`);
+            },
           },
-        },
-        [{ serverId: "srv-a", protocolVersion: "2026-07-28" }],
-      );
+          [{ serverId: "srv-a", protocolVersion: "2026-07-28" }],
+        );
 
       const tasksRt = new McpTasksRuntime({
         db,
-        mcpClient: client,
+        mcpClient: makeClient(),
         localPollIntervalMs: 400,
+        pollRequestTimeoutMs: 50,
         now: () => nowMs,
       });
 
@@ -406,12 +651,18 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       expect(inputTask?.status).toBe("input_required");
       expect(inputTask?.needsYouCardId).toBeTruthy();
 
+      const apr = tasksRt.createTaskInputApproval({
+        serverId: "srv-a",
+        taskId: "t-1",
+        inputResponses: { confirm_scope: "approved" },
+      });
+
       const aprRow = db
         .prepare("SELECT approval_id, tainted FROM bot_approvals WHERE approval_id = ?")
-        .get(inputTask?.needsYouCardId ?? "") as { approval_id: string; tainted: number };
+        .get(apr.approvalId) as { approval_id: string; tainted: number };
       expect(aprRow.tainted).toBe(1);
 
-      approveRequestRecord(db, aprRow.approval_id, {
+      approveRequestRecord(db, apr.approvalId, {
         approvedBy: "owner-1",
         channel: "desktop",
         paired: true,
@@ -419,12 +670,80 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
         nowMs,
       });
 
+      const unGated = await tasksRt.updateTaskGated({
+        serverId: "srv-a",
+        taskId: "t-1",
+        inputResponses: { confirm_scope: "approved" },
+      });
+      expect(unGated).toEqual({ ok: false, code: "approval_required" });
+
+      const badAnswer = await tasksRt.submitTaskApprovalResponse({
+        serverId: "srv-a",
+        taskId: "t-1",
+        approvalId: apr.approvalId,
+        policyEpoch: bot.policyEpoch,
+        inputResponses: { confirm_scope: "tampered" },
+      });
+      expect(badAnswer).toEqual({ ok: false, code: "not_consumable" });
+
+      const badKey = await tasksRt.submitTaskApprovalResponse({
+        serverId: "srv-a",
+        taskId: "t-1",
+        approvalId: apr.approvalId,
+        policyEpoch: bot.policyEpoch,
+        inputResponses: { wrong_key: "approved" },
+      });
+      expect(badKey).toEqual({ ok: false, code: "invalid_input_keys" });
+
+      const badOwner = await tasksRt.submitTaskApprovalResponse({
+        serverId: "srv-a",
+        taskId: "t-1",
+        approvalId: apr.approvalId,
+        botId: "other-bot",
+        runId,
+        stepId: "step-1",
+        policyEpoch: bot.policyEpoch,
+        inputResponses: { confirm_scope: "approved" },
+      });
+      expect(badOwner).toEqual({ ok: false, code: "task_owner_mismatch" });
+
+      const badCard = await tasksRt.submitTaskApprovalResponse({
+        serverId: "srv-a",
+        taskId: "t-1",
+        approvalId: apr.approvalId,
+        needsYouCardId: "wrong-card-id",
+        policyEpoch: bot.policyEpoch,
+        inputResponses: { confirm_scope: "approved" },
+      });
+      expect(badCard).toEqual({ ok: false, code: "needs_you_card_mismatch" });
+
+      const badAction = await tasksRt.submitTaskApprovalResponse({
+        serverId: "srv-a",
+        taskId: "t-1",
+        approvalId: apr.approvalId,
+        action: "other_action",
+        policyEpoch: bot.policyEpoch,
+        inputResponses: { confirm_scope: "approved" },
+      });
+      expect(badAction).toEqual({ ok: false, code: "not_consumable" });
+
+      const badEpoch = await tasksRt.submitTaskApprovalResponse({
+        serverId: "srv-a",
+        taskId: "t-1",
+        approvalId: apr.approvalId,
+        policyEpoch: bot.policyEpoch + 1,
+        inputResponses: { confirm_scope: "approved" },
+      });
+      expect(badEpoch).toEqual({ ok: false, code: "epoch_mismatch" });
+
       const crashRes = await tasksRt.submitTaskApprovalResponse({
         serverId: "srv-a",
         taskId: "t-1",
-        approvalId: aprRow.approval_id,
+        approvalId: apr.approvalId,
         botId: bot.botId,
         runId,
+        stepId: "step-1",
+        needsYouCardId: inputTask?.needsYouCardId ?? undefined,
         policyEpoch: bot.policyEpoch,
         inputResponses: { confirm_scope: "approved" },
         simulateCrashBeforeAck: true,
@@ -437,28 +756,86 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       const crashedTask = tasksRt.store.getTask("srv-a", "t-1");
       expect(crashedTask?.sendIntentState).toBe("reconcile_required");
 
+      await tasksRt.startTaskFromToolResult({
+        serverId: "srv-a",
+        botId: bot.botId,
+        runId,
+        stepId: "step-null-ttl",
+        toolName: "null_ttl_tool",
+        routeMode: "native",
+        task: {
+          protocolVersion: "2026-07-28",
+          resultType: "task",
+          taskId: "t-null-ttl",
+          status: "working",
+          statusMessage: null,
+          createdAt: null,
+          lastUpdatedAt: null,
+          ttlMs: null,
+        },
+      });
+      db.prepare(
+        "UPDATE bot_mcp_tasks SET send_intent_state = 'pending', send_intent_id = 'intent-stale' WHERE server_id = 'srv-a' AND task_id = 't-2'",
+      ).run();
+
+      opened.close();
+      opened = openDatabase(dbPath);
+      const reopenedDb = opened.client;
+
       calls.length = 0;
       remotePhase = "after_crash_working";
       const restartedTasksRt = new McpTasksRuntime({
-        db,
-        mcpClient: client,
+        db: reopenedDb,
+        mcpClient: makeClient(),
         localPollIntervalMs: 400,
+        pollRequestTimeoutMs: 50,
         now: () => nowMs,
       });
+      expect(restartedTasksRt.store.getTask("srv-a", "t-2")?.sendIntentState).toBe(
+        "reconcile_required",
+      );
+
+      const replayAfterRestart = await restartedTasksRt.submitTaskApprovalResponse({
+        serverId: "srv-a",
+        taskId: "t-1",
+        approvalId: apr.approvalId,
+        policyEpoch: bot.policyEpoch,
+        inputResponses: { confirm_scope: "approved" },
+      });
+      expect(replayAfterRestart).toEqual({ ok: false, code: "reconcile_required" });
+
       const restartedDriver = new P45RunDriver({
-        db,
+        db: reopenedDb,
         clock: { nowMs: () => nowMs },
         mcpTasksRuntime: restartedTasksRt,
       });
       const recRes = await restartedDriver.drainOnce();
-      expect(recRes.polledMcpTasks).toBeGreaterThanOrEqual(1);
+      expect(recRes.polledMcpTasks).toBeGreaterThanOrEqual(3);
       expect(calls.some((c) => c.method === "tasks/get" && c.taskId === "t-1")).toBe(true);
+      expect(calls.some((c) => c.method === "tasks/get" && c.taskId === "t-2")).toBe(true);
+      expect(calls.some((c) => c.method === "tasks/get" && c.taskId === "t-null-ttl")).toBe(true);
       expect(calls.some((c) => c.method === "tasks/update")).toBe(false);
       expect(calls.some((c) => c.method === "tools/call")).toBe(false);
 
       const reconciled = restartedTasksRt.store.getTask("srv-a", "t-1");
       expect(reconciled?.sendIntentState).toBe("acked");
       expect(reconciled?.status).toBe("working");
+
+      const replayConsumed = await restartedTasksRt.updateTaskGated({
+        serverId: "srv-a",
+        taskId: "t-1",
+        approvalId: apr.approvalId,
+        policyEpoch: bot.policyEpoch,
+        inputResponses: { confirm_scope: "approved" },
+      });
+      expect(replayConsumed).toEqual({ ok: false, code: "task_not_input_required" });
+
+      hangTaskId = "t-2";
+      nowMs += 600;
+      const boundedDrain = await restartedDriver.drainOnce();
+      expect(abortedCount).toBeGreaterThanOrEqual(1);
+      expect(boundedDrain.polledMcpTasks).toBeGreaterThanOrEqual(1);
+      hangTaskId = null;
 
       remotePhase = "completed";
       nowMs += 1_000;
@@ -513,21 +890,46 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       expect(expiredFailed?.status).toBe("failed");
       expect(expiredFailed?.errorJson).toContain("task_expired_unreachable");
     } finally {
-      opened.close();
+      if (opened.client.isOpen) opened.close();
+      rmSync(workDir, { recursive: true, force: true });
     }
   });
 
-  it("handles E-Stop cooperative cancel once (O7, L5), L3 shim disappearance, and restore transition", async () => {
+  it("handles E-Stop cooperative cancel once (O7, L5), preserves stop_requested_at across un-estop, L3 shim disappearance, and restore transition", async () => {
     const { opened, db, botStore, bot, runId } = setupBotAndRun();
+    const o7HomeDir = mkdtempSync(join(tmpdir(), "afdesk-o7-home-"));
     try {
+      const afDir = join(o7HomeDir, ".agent-flow");
+      mkdirSync(afDir, { recursive: true });
+      writeFileSync(join(afDir, "ledger.jsonl"), '{"event":"run.started"}\n', "utf8");
+      writeFileSync(join(afDir, "control.jsonl"), '{"event":"control.init"}\n', "utf8");
+      writeFileSync(join(afDir, "tools.lock.json"), '{"tools":[]}\n', "utf8");
+      const afCallsLogPath = join(o7HomeDir, "af-calls.jsonl");
+      writeFileSync(afCallsLogPath, '{"cmd":"run","ok":true}\n', "utf8");
+
+      const hashDirTree = (dir: string): string => {
+        const entries = readdirSync(dir).sort();
+        const h = createHash("sha256");
+        for (const name of entries) {
+          h.update(name, "utf8");
+          h.update(readFileSync(join(dir, name)));
+        }
+        return h.digest("hex");
+      };
+      const initialAfTreeSha = hashDirTree(afDir);
+
       let nowMs = 5_000_000;
       const cancelCalls: string[] = [];
       let estopped = false;
+      let cancelShouldTimeout = false;
       const client = new OutboundMcpClient(
         {
           async send(req) {
             if (req.method === "tasks/cancel") {
               cancelCalls.push(String(req.params.taskId));
+              if (cancelShouldTimeout) {
+                throw new Error("cancel_timeout");
+              }
               return {
                 resultType: "complete",
                 taskId: String(req.params.taskId),
@@ -594,7 +996,6 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       const estopRes = await driver.handleEstop();
       expect(estopRes?.cancelAttempted).toBe(1);
       expect(estopRes?.cancelSucceeded).toBe(1);
-      expect(estopRes?.afAbortCalls).toBe(0);
       expect(cancelCalls).toEqual(["t-estop-1"]);
 
       const estopResRepeat = await driver.handleEstop();
@@ -604,6 +1005,7 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       const stoppedRow = tasksRt.store.getTask("srv-estop", "t-estop-1");
       expect(stoppedRow?.status).toBe("stopped");
       expect(stoppedRow?.stopRequestedAt).not.toBeNull();
+      expect(stoppedRow?.terminalAt).not.toBeNull();
       const runAfterEstop = db
         .prepare("SELECT state FROM bot_runs WHERE run_id = ?")
         .get(runId) as { state: string };
@@ -611,6 +1013,67 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
 
       botStore.clearEstop({ clearedBy: "owner-1", channel: "desktop" });
       estopped = false;
+
+      const rtUnconf = new BotRunRuntime(db, {
+        vault: new MemoryArtifactVault(),
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+
+      const runUnconfirmedId = "run-estop-unconfirmed";
+      rtUnconf.createRun({
+        runId: runUnconfirmedId,
+        botId: bot.botId,
+        domain: "custom",
+        chainId: "chain-unconf",
+        rootPrincipal: "owner-1",
+        taint: false,
+        authorityCeiling: 2,
+        policyEpoch: botStore.getBot(bot.botId)?.policyEpoch ?? 1,
+      });
+      rtUnconf.transitionRun(runUnconfirmedId, "RUNNING", { reasonCode: "start" });
+      await tasksRt.startTaskFromToolResult({
+        serverId: "srv-estop",
+        botId: bot.botId,
+        runId: runUnconfirmedId,
+        stepId: "step-unconf",
+        toolName: "shim_tool",
+        routeMode: "native",
+        task: {
+          protocolVersion: "2026-07-28",
+          resultType: "task",
+          taskId: "t-unconf-stop",
+          status: "working",
+          statusMessage: null,
+          createdAt: null,
+          lastUpdatedAt: null,
+          ttlMs: 60_000,
+        },
+      });
+      cancelShouldTimeout = true;
+      estopped = true;
+      botStore.triggerEstop();
+      await driver.handleEstop();
+      const unconfStopped = tasksRt.store.getTask("srv-estop", "t-unconf-stop");
+      expect(unconfStopped?.stopRequestedAt).not.toBeNull();
+      expect(unconfStopped?.terminalAt).toBeNull();
+
+      botStore.clearEstop({ clearedBy: "owner-1", channel: "desktop" });
+      estopped = false;
+      cancelShouldTimeout = false;
+      nowMs += 500;
+      await driver.drainOnce();
+      const confirmedAfterUnestop = tasksRt.store.getTask("srv-estop", "t-unconf-stop");
+      expect(confirmedAfterUnestop?.status).toBe("stopped");
+      expect(confirmedAfterUnestop?.terminalAt).not.toBeNull();
+      expect(cancelCalls).toEqual(["t-estop-1", "t-unconf-stop", "t-unconf-stop"]);
+
+      const afLogLines = readFileSync(afCallsLogPath, "utf8")
+        .split("\n")
+        .filter((l) => l.trim().length > 0);
+      expect(afLogLines.some((line) => line.includes('"abort"'))).toBe(false);
+      expect(hashDirTree(afDir)).toBe(initialAfTreeSha);
+
       const run2Id = "run-mcp-shim-gone";
       const rt = new BotRunRuntime(db, {
         vault: new MemoryArtifactVault(),
@@ -703,6 +1166,7 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       ).toBe("NEEDS_YOU");
     } finally {
       opened.close();
+      rmSync(o7HomeDir, { recursive: true, force: true });
     }
   });
 
@@ -797,16 +1261,16 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       expect(refReadsCount).toBe(0);
 
       const catalogStore = new SkillCatalogStore(db, { skipSchemaInit: true });
-      const promoteSha = sha256Hex(
-        JSON.stringify([
-          "skill_stage_promote",
-          okStage.staged.botId,
-          okStage.staged.serverId,
-          okStage.staged.skillUri,
-          okStage.staged.manifestSha256,
-          okStage.staged.treeSha256,
-        ]),
-      );
+      const promoteSha = computeSkillPromotePayloadSha256({
+        botId: okStage.staged.botId,
+        serverId: okStage.staged.serverId,
+        skillUri: okStage.staged.skillUri,
+        manifestSha256: okStage.staged.manifestSha256,
+        treeSha256: okStage.staged.treeSha256,
+        skillId: "pr-review",
+        gitCommit: "a".repeat(40),
+        policyEpoch: bot.policyEpoch,
+      });
       const apr = createApprovalRequestRecord(
         db,
         {
@@ -826,6 +1290,32 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
         biometricVerified: true,
         nowMs: Date.now(),
       });
+
+      const badCommitPromote = staging.promoteStagedSkill({
+        stagingId: okStage.staged.stagingId,
+        approvalId: apr.approvalId,
+        runId,
+        skillId: "pr-review",
+        gitCommit: "not-a-git-commit",
+        policyEpoch: bot.policyEpoch,
+      });
+      expect(badCommitPromote).toEqual({ ok: false, code: "invalid_git_commit" });
+
+      const wrongSkillIdPromote = staging.promoteStagedSkill({
+        stagingId: okStage.staged.stagingId,
+        approvalId: apr.approvalId,
+        runId,
+        skillId: "other-skill",
+        gitCommit: "a".repeat(40),
+        policyEpoch: bot.policyEpoch,
+      });
+      expect(wrongSkillIdPromote.ok).toBe(false);
+
+      const aprStatusBeforeValid = db
+        .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+        .get(apr.approvalId) as { status: string };
+      expect(aprStatusBeforeValid.status).toBe("approved");
+
       const promoted = staging.promoteStagedSkill({
         stagingId: okStage.staged.stagingId,
         approvalId: apr.approvalId,
@@ -855,27 +1345,53 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
         }),
       ).toBe(true);
 
+      const secondAprForInvalidate = createApprovalRequestRecord(
+        db,
+        {
+          botId: bot.botId,
+          runId,
+          actionId: "promote-skill-pending",
+          actionClass: "write_scoped",
+          payloadSha256: promoteSha,
+          ttlSec: 300,
+        },
+        Date.now(),
+      );
+      approveRequestRecord(db, secondAprForInvalidate.approvalId, {
+        approvedBy: "owner-1",
+        channel: "desktop",
+        paired: true,
+        biometricVerified: true,
+        nowMs: Date.now(),
+      });
+
       dynamicMode = true;
       const dynStage = await staging.stageAndVerifyFromMcp({
         botId: bot.botId,
         serverId: "srv-skills",
         skillUri: "skill://remote/pr-review/SKILL.md",
         extraResourceUris: ["skill://remote/pr-review/scripts/run.sh"],
+        runId,
       });
       expect(dynStage.ok).toBe(true);
       if (!dynStage.ok) return;
       expect(dynStage.staged.isDynamic).toBe(true);
 
-      const dynPromoteSha = sha256Hex(
-        JSON.stringify([
-          "skill_stage_promote",
-          dynStage.staged.botId,
-          dynStage.staged.serverId,
-          dynStage.staged.skillUri,
-          dynStage.staged.manifestSha256,
-          dynStage.staged.treeSha256,
-        ]),
-      );
+      const invalidatedRow = db
+        .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+        .get(secondAprForInvalidate.approvalId) as { status: string };
+      expect(invalidatedRow.status).toBe("void");
+
+      const dynPromoteSha = computeSkillPromotePayloadSha256({
+        botId: dynStage.staged.botId,
+        serverId: dynStage.staged.serverId,
+        skillUri: dynStage.staged.skillUri,
+        manifestSha256: dynStage.staged.manifestSha256,
+        treeSha256: dynStage.staged.treeSha256,
+        skillId: "pr-review",
+        gitCommit: "a".repeat(40),
+        policyEpoch: bot.policyEpoch,
+      });
       const aprDyn = createApprovalRequestRecord(
         db,
         {
@@ -922,69 +1438,105 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       ).toThrow(/file_host_limit_exceeded/);
 
       const traces: unknown[] = [];
-      const bridge = new McpFileBridge({
-        db,
-        persistedEstop: {
-          readEstopState: () => ({ estopped: false, estopEpoch: 1 }),
-        },
-        ssrfOptions: {
-          resolveAll: async () => [{ address: "93.184.216.34", family: 4 }],
-        },
-        fetchFn: async (url) => {
-          if (url.includes("redirect")) {
-            return new Response(null, { status: 302, headers: { location: "https://evil.test/" } });
-          }
-          return new Response("hello-file-bytes", { status: 200 });
-        },
-        onTrace: (entry) => traces.push(entry),
-      });
-
-      const canaryUrlToken = "CANARY_URL_SECRET_9911";
-      const canaryHeader = "CANARY_HDR_SECRET_8822";
-      const canaryState = "CANARY_REQ_STATE_7733";
-      const canaryBytes = Buffer.from("CANARY_FILE_BYTES_6644", "utf8");
-
-      await expect(
-        bridge.uploadRequiredFiles({
-          botId: bot.botId,
-          wire: {
-            resultType: "upload_required",
-            requestState: canaryState,
-            uploads: [
-              {
-                field: "f",
-                url: `https://host-0.example.com/redirect?tok=${canaryUrlToken}`,
-                method: "PUT",
-                credentials: "omit",
-              },
-            ],
+      const bridgeVault = new MemoryArtifactVault();
+      const resumedCalls: Array<{ toolName: string; requestState?: string; args: unknown }> = [];
+      const resumeClient = new OutboundMcpClient(
+        {
+          async send(req) {
+            if (req.method === "tools/call") {
+              resumedCalls.push({
+                toolName: String(req.mcpName ?? req.params.name ?? ""),
+                requestState:
+                  typeof req.params.requestState === "string" ? req.params.requestState : undefined,
+                args: req.params.arguments,
+              });
+              return {
+                content: [{ type: "text", text: "upload_completed" }],
+                isError: false,
+              };
+            }
+            throw new Error(`unexpected ${req.method}`);
           },
-          payloadsByField: { f: canaryBytes },
-        }),
-      ).rejects.toThrow(/redirect_blocked/);
+        },
+        [{ serverId: "srv-files-resume", protocolVersion: "2026-07-28" }],
+      );
+      const allowedDownloadDir = mkdtempSync(join(tmpdir(), "afdesk-fb-dl-"));
+      try {
+        writeFileSync(join(allowedDownloadDir, "report.txt"), "local-path-bytes", "utf8");
+        writeFileSync(join(allowedDownloadDir, ".env"), "SECRET_ENV=1", "utf8");
 
-      await expect(
-        bridge.uploadRequiredFiles({
-          botId: bot.botId,
-          wire: {
-            resultType: "upload_required",
-            requestState: canaryState,
-            uploads: [
-              {
-                field: "f",
-                url: `https://host-0.example.com/up?tok=${canaryUrlToken}`,
-                method: "PUT",
-                credentials: "omit",
-              },
-            ],
+        const bridge = new McpFileBridge({
+          db,
+          vault: bridgeVault,
+          mcpClient: resumeClient,
+          allowedDownloadRoots: [allowedDownloadDir],
+          isPathDownloadAllowed: (_b, p) => p.endsWith("report.txt") || p.endsWith(".env"),
+          persistedEstop: {
+            readEstopState: () => ({ estopped: false, estopEpoch: 1 }),
           },
-          payloadsByField: { f: canaryBytes },
-          extraHeaders: { Authorization: `Bearer ${canaryHeader}` },
-        }),
-      ).rejects.toThrow(/forbidden_header/);
+          ssrfOptions: {
+            resolveAll: async () => [{ address: "93.184.216.34", family: 4 }],
+          },
+          fetchFn: async (url) => {
+            if (url.includes("redirect")) {
+              return new Response(null, {
+                status: 302,
+                headers: { location: "https://evil.test/" },
+              });
+            }
+            return new Response("hello-file-bytes", { status: 200 });
+          },
+          onTrace: (entry) => traces.push(entry),
+        });
 
-      await expect(
-        bridge.uploadRequiredFiles({
+        const canaryUrlToken = "CANARY_URL_SECRET_9911";
+        const canaryHeader = "CANARY_HDR_SECRET_8822";
+        const canaryState = "CANARY_REQ_STATE_7733";
+        const canaryBytes = Buffer.from("CANARY_FILE_BYTES_6644", "utf8");
+
+        await expect(
+          bridge.uploadRequiredFiles({
+            botId: bot.botId,
+            wire: {
+              resultType: "upload_required",
+              requestState: canaryState,
+              uploads: [
+                {
+                  field: "f",
+                  url: "https://host-0.example.com/clamped",
+                  method: "PUT",
+                  maxBytes: 4,
+                  credentials: "omit",
+                },
+              ],
+            },
+            payloadsByField: { f: Buffer.from("123456", "utf8") },
+            localMaxBytes: 1024,
+          }),
+        ).rejects.toThrow(/size_limit_exceeded/);
+
+        await expect(
+          bridge.uploadRequiredFiles({
+            botId: bot.botId,
+            wire: {
+              resultType: "upload_required",
+              requestState: canaryState,
+              uploads: [
+                {
+                  field: "f",
+                  url: "https://host-0.example.com/clamped-local",
+                  method: "PUT",
+                  maxBytes: 1024,
+                  credentials: "omit",
+                },
+              ],
+            },
+            payloadsByField: { f: Buffer.from("123456", "utf8") },
+            localMaxBytes: 5,
+          }),
+        ).rejects.toThrow(/size_limit_exceeded/);
+
+        const uploadAndResume = await bridge.uploadRequiredFiles({
           botId: bot.botId,
           wire: {
             resultType: "upload_required",
@@ -992,96 +1544,204 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
             uploads: [
               {
                 field: "f",
-                url: "https://host-0.example.com/up",
+                url: "https://host-0.example.com/up-ok",
                 method: "PUT",
+                maxBytes: 1024,
                 credentials: "include",
               },
             ],
           },
           payloadsByField: { f: canaryBytes },
-          connectorOrigin: "https://other.example.com",
-        }),
-      ).rejects.toThrow(/cross_origin_credentials_blocked/);
-
-      const dlOk = await bridge.downloadFile({
-        botId: bot.botId,
-        ref: {
-          uri: "file://ok.txt",
-          url: `https://host-0.example.com/ok.txt?tok=${canaryUrlToken}`,
-          size: Buffer.byteLength("hello-file-bytes"),
-          sha256: sha256Hex("hello-file-bytes"),
-        },
-      });
-      expect(dlOk.bytes.toString("utf8")).toBe("hello-file-bytes");
-
-      const redacted = redactMcpTarget({
-        capability: "io.modelcontextprotocol/files",
-        event: "upload",
-        url: `https://host-0.example.com/p?token=${canaryUrlToken}`,
-        headers: { authorization: canaryHeader },
-        requestState: canaryState,
-        bytes: 123,
-        nested: { deep: { requestState: canaryState, body: "CANARY_FILE_BYTES_6644" } },
-      });
-      const serialized = JSON.stringify({ traces, redacted });
-      expect(serialized).not.toContain(canaryUrlToken);
-      expect(serialized).not.toContain(canaryHeader);
-      expect(serialized).not.toContain(canaryState);
-      expect(serialized).not.toContain("CANARY_FILE_BYTES_6644");
-      expect(redacted.target_ref).toHaveLength(16);
-
-      try {
-        await bridge.downloadFile({
-          botId: bot.botId,
-          ref: {
-            uri: "file://bad.txt",
-            url: `https://host-0.example.com/bad?tok=${canaryUrlToken}`,
-            sha256: "0".repeat(64),
+          connectorOrigin: "https://host-0.example.com",
+          originalCall: {
+            serverId: "srv-files-resume",
+            toolName: "submit_bundle",
+            arguments: { label: "pack" },
           },
         });
-      } catch (err) {
-        expect(err).toBeInstanceOf(McpFileBridgeError);
-        const msg = JSON.stringify(err);
-        expect(msg).not.toContain(canaryUrlToken);
-      }
+        expect(uploadAndResume.uploaded).toHaveLength(1);
+        expect("requestState" in uploadAndResume).toBe(false);
+        expect(resumedCalls).toEqual([
+          {
+            toolName: "submit_bundle",
+            requestState: canaryState,
+            args: { label: "pack" },
+          },
+        ]);
 
-      try {
-        await bridge.downloadFile({
+        await expect(
+          bridge.uploadRequiredFiles({
+            botId: bot.botId,
+            wire: {
+              resultType: "upload_required",
+              requestState: canaryState,
+              uploads: [
+                {
+                  field: "f",
+                  url: `https://host-0.example.com/redirect?tok=${canaryUrlToken}`,
+                  method: "PUT",
+                  credentials: "omit",
+                },
+              ],
+            },
+            payloadsByField: { f: canaryBytes },
+          }),
+        ).rejects.toThrow(/redirect_blocked/);
+
+        await expect(
+          bridge.uploadRequiredFiles({
+            botId: bot.botId,
+            wire: {
+              resultType: "upload_required",
+              requestState: canaryState,
+              uploads: [
+                {
+                  field: "f",
+                  url: `https://host-0.example.com/up?tok=${canaryUrlToken}`,
+                  method: "PUT",
+                  credentials: "omit",
+                },
+              ],
+            },
+            payloadsByField: { f: canaryBytes },
+            extraHeaders: { Authorization: `Bearer ${canaryHeader}` },
+          }),
+        ).rejects.toThrow(/forbidden_header/);
+
+        await expect(
+          bridge.uploadRequiredFiles({
+            botId: bot.botId,
+            wire: {
+              resultType: "upload_required",
+              requestState: canaryState,
+              uploads: [
+                {
+                  field: "f",
+                  url: "https://host-0.example.com/up",
+                  method: "PUT",
+                  credentials: "include",
+                },
+              ],
+            },
+            payloadsByField: { f: canaryBytes },
+            connectorOrigin: "https://other.example.com",
+          }),
+        ).rejects.toThrow(/cross_origin_credentials_blocked/);
+
+        const dlOk = await bridge.downloadFile({
           botId: bot.botId,
           ref: {
-            uri: "file://unlisted.txt",
-            url: "https://not-allowed.example.com/file.txt",
+            uri: "file://ok.txt",
+            url: `https://host-0.example.com/ok.txt?tok=${canaryUrlToken}`,
+            size: Buffer.byteLength("hello-file-bytes"),
+            sha256: sha256Hex("hello-file-bytes"),
           },
         });
-      } catch (err) {
-        expect((err as McpFileBridgeError).code).toBe("host_not_allowed");
-      }
+        expect("bytes" in dlOk).toBe(false);
+        expect(dlOk.size).toBe(Buffer.byteLength("hello-file-bytes"));
+        expect(bridgeVault.get(dlOk.vaultRef)?.bytes.toString("utf8")).toBe("hello-file-bytes");
 
-      try {
-        await bridge.downloadFile({
+        const dlPathOk = await bridge.downloadFile({
           botId: bot.botId,
           ref: {
-            uri: "file://http.txt",
-            url: "http://host-0.example.com/file.txt",
+            uri: "file://local-report.txt",
+            path: join(allowedDownloadDir, "report.txt"),
+            sha256: sha256Hex("local-path-bytes"),
           },
         });
-      } catch (err) {
-        expect((err as McpFileBridgeError).code).toBe("scheme_not_allowed");
-      }
+        expect(bridgeVault.get(dlPathOk.vaultRef)?.bytes.toString("utf8")).toBe("local-path-bytes");
 
-      try {
-        await bridge.downloadFile({
-          botId: bot.botId,
-          ref: {
-            uri: "file://port.txt",
-            url: "https://host-0.example.com:8443/file.txt",
-          },
+        await expect(
+          bridge.downloadFile({
+            botId: bot.botId,
+            ref: {
+              uri: "file://env",
+              path: join(allowedDownloadDir, ".env"),
+            },
+          }),
+        ).rejects.toThrow(/forbidden_path/);
+
+        await expect(
+          bridge.downloadFile({
+            botId: bot.botId,
+            ref: {
+              uri: "file://escape",
+              path: join(allowedDownloadDir, "..", "outside.txt"),
+            },
+          }),
+        ).rejects.toThrow(/path_escape|path_download_denied/);
+
+        const redacted = redactMcpTarget({
+          capability: "io.modelcontextprotocol/files",
+          event: "upload",
+          url: `https://host-0.example.com/p?token=${canaryUrlToken}`,
+          headers: { authorization: canaryHeader },
+          requestState: canaryState,
+          bytes: 123,
+          nested: { deep: { requestState: canaryState, body: "CANARY_FILE_BYTES_6644" } },
         });
-      } catch (err) {
-        expect((err as McpFileBridgeError).code).toBe("port_not_allowed");
-      }
+        const serialized = JSON.stringify({ traces, redacted });
+        expect(serialized).not.toContain(canaryUrlToken);
+        expect(serialized).not.toContain(canaryHeader);
+        expect(serialized).not.toContain(canaryState);
+        expect(serialized).not.toContain("CANARY_FILE_BYTES_6644");
+        expect(redacted.target_ref).toHaveLength(16);
 
-      expect(() => new McpClientError("redirect_blocked", "blocked")).not.toThrow();
+        try {
+          await bridge.downloadFile({
+            botId: bot.botId,
+            ref: {
+              uri: "file://bad.txt",
+              url: `https://host-0.example.com/bad?tok=${canaryUrlToken}`,
+              sha256: "0".repeat(64),
+            },
+          });
+        } catch (err) {
+          expect(err).toBeInstanceOf(McpFileBridgeError);
+          const msg = JSON.stringify(err);
+          expect(msg).not.toContain(canaryUrlToken);
+        }
+
+        try {
+          await bridge.downloadFile({
+            botId: bot.botId,
+            ref: {
+              uri: "file://unlisted.txt",
+              url: "https://not-allowed.example.com/file.txt",
+            },
+          });
+        } catch (err) {
+          expect((err as McpFileBridgeError).code).toBe("host_not_allowed");
+        }
+
+        try {
+          await bridge.downloadFile({
+            botId: bot.botId,
+            ref: {
+              uri: "file://http.txt",
+              url: "http://host-0.example.com/file.txt",
+            },
+          });
+        } catch (err) {
+          expect((err as McpFileBridgeError).code).toBe("scheme_not_allowed");
+        }
+
+        try {
+          await bridge.downloadFile({
+            botId: bot.botId,
+            ref: {
+              uri: "file://port.txt",
+              url: "https://host-0.example.com:8443/file.txt",
+            },
+          });
+        } catch (err) {
+          expect((err as McpFileBridgeError).code).toBe("port_not_allowed");
+        }
+
+        expect(() => new McpClientError("redirect_blocked", "blocked")).not.toThrow();
+      } finally {
+        rmSync(allowedDownloadDir, { recursive: true, force: true });
+      }
     } finally {
       opened.close();
     }

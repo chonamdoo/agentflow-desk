@@ -8,10 +8,11 @@ import {
   type McpSkillManifestWire,
   McpSkillManifestWireSchema,
   type McpTaskStatus,
-  McpTaskWire2025Schema,
   McpTaskWire2026Schema,
 } from "@codeden/contracts";
 import { z } from "zod";
+
+export type McpTaskWireMethod = "create" | "get" | "result" | "update" | "cancel";
 
 export interface NormalizedMcpTask {
   readonly protocolVersion: McpProtocolVersion;
@@ -84,6 +85,9 @@ export interface McpServerDiscoverCapabilities {
   readonly protocolVersion?: McpProtocolVersion;
   readonly resources?: Readonly<Record<string, unknown>>;
   readonly tools?: Readonly<Record<string, unknown>>;
+  readonly tasks?: Readonly<Record<string, unknown>>;
+  readonly skills?: Readonly<Record<string, unknown>>;
+  readonly files?: Readonly<Record<string, unknown>>;
   readonly extensions?: Readonly<Record<string, unknown>>;
 }
 
@@ -112,8 +116,23 @@ const McpResourcesReadWireSchema = z.object({
   _meta: z.record(z.string(), z.unknown()).optional(),
 });
 
+const Mcp2025TaskObjectSchema = z.object({
+  taskId: z.string().min(1),
+  status: z.enum(["working", "input_required", "completed", "failed", "cancelled"]),
+  statusMessage: z.string().optional(),
+  createdAt: z.string().optional(),
+  lastUpdatedAt: z.string().optional(),
+  ttl: z.number().int().positive().nullable().optional(),
+  pollInterval: z.number().int().nonnegative().optional(),
+  inputRequests: z.array(z.record(z.string(), z.unknown())).optional(),
+});
+
 const Mcp2025TaskEnvelopeSchema = z.object({
-  task: McpTaskWire2025Schema.shape.task,
+  task: Mcp2025TaskObjectSchema,
+  _meta: z.record(z.string(), z.unknown()).optional(),
+});
+
+const Mcp2025FlatTaskSchema = Mcp2025TaskObjectSchema.extend({
   _meta: z.record(z.string(), z.unknown()).optional(),
 });
 
@@ -124,7 +143,7 @@ const Mcp2026TaskEnvelopeSchema = z.object({
   statusMessage: McpTaskWire2026Schema.shape.statusMessage,
   createdAt: McpTaskWire2026Schema.shape.createdAt,
   lastUpdatedAt: McpTaskWire2026Schema.shape.lastUpdatedAt,
-  ttlMs: McpTaskWire2026Schema.shape.ttlMs,
+  ttlMs: McpTaskWire2026Schema.shape.ttlMs.optional().default(null),
   pollIntervalMs: McpTaskWire2026Schema.shape.pollIntervalMs,
   inputRequests: McpTaskWire2026Schema.shape.inputRequests,
   isError: McpTaskWire2026Schema.shape.isError,
@@ -154,29 +173,46 @@ export function extractDownloadsFromMeta(
   return filesBlock.downloads.map((item) => McpFileDownloadRefWireSchema.parse(item));
 }
 
+function map2025TaskObject(
+  task: z.infer<typeof Mcp2025TaskObjectSchema>,
+  meta: Record<string, unknown> | undefined,
+): NormalizedMcpTask {
+  const status = normalizeWireTaskStatus(task.status);
+  return {
+    protocolVersion: "2025-11-25",
+    resultType:
+      status === "completed" || status === "failed" || status === "stopped" ? "complete" : "task",
+    taskId: task.taskId,
+    status,
+    statusMessage: task.statusMessage ?? null,
+    createdAt: task.createdAt ?? null,
+    lastUpdatedAt: task.lastUpdatedAt ?? null,
+    ttlMs: task.ttl ?? null,
+    ...(task.pollInterval !== undefined ? { pollIntervalMs: task.pollInterval } : {}),
+    ...(task.inputRequests !== undefined ? { inputRequests: task.inputRequests } : {}),
+    ...(meta !== undefined ? { meta } : {}),
+  };
+}
+
 export function normalizeMcpTaskWire(
   protocolVersion: McpProtocolVersion,
   raw: unknown,
+  method?: McpTaskWireMethod,
 ): NormalizedMcpTask {
   const version = McpProtocolVersionSchema.parse(protocolVersion);
+  const rec = asPlainRecord(raw);
+
   if (version === "2025-11-25") {
-    const parsed = Mcp2025TaskEnvelopeSchema.parse(raw);
-    const status = normalizeWireTaskStatus(parsed.task.status);
-    return {
-      protocolVersion: "2025-11-25",
-      resultType:
-        status === "completed" || status === "failed" || status === "stopped" ? "complete" : "task",
-      taskId: parsed.task.taskId,
-      status,
-      statusMessage: parsed.task.statusMessage ?? null,
-      createdAt: null,
-      lastUpdatedAt: null,
-      ttlMs: parsed.task.ttl ?? null,
-      ...(parsed.task.pollInterval !== undefined
-        ? { pollIntervalMs: parsed.task.pollInterval }
-        : {}),
-      ...(parsed._meta !== undefined ? { meta: parsed._meta } : {}),
-    };
+    if (method === "create") {
+      const parsed = Mcp2025TaskEnvelopeSchema.parse(raw);
+      return map2025TaskObject(parsed.task, parsed._meta);
+    }
+    if (rec && "task" in rec && rec.task !== undefined) {
+      const parsed = Mcp2025TaskEnvelopeSchema.parse(raw);
+      return map2025TaskObject(parsed.task, parsed._meta);
+    }
+    const parsedFlat = Mcp2025FlatTaskSchema.parse(raw);
+    return map2025TaskObject(parsedFlat, parsedFlat._meta);
   }
 
   const parsed = Mcp2026TaskEnvelopeSchema.parse(raw);
@@ -268,7 +304,7 @@ export function normalizeMcpToolCallResponse(
   if (version === "2025-11-25" && rec && "task" in rec) {
     return {
       kind: "task",
-      task: normalizeMcpTaskWire("2025-11-25", raw),
+      task: normalizeMcpTaskWire("2025-11-25", raw, "create"),
       ...(meta !== undefined ? { meta } : {}),
     };
   }
@@ -276,7 +312,7 @@ export function normalizeMcpToolCallResponse(
   if (version === "2026-07-28" && rec?.resultType === "task") {
     return {
       kind: "task",
-      task: normalizeMcpTaskWire("2026-07-28", raw),
+      task: normalizeMcpTaskWire("2026-07-28", raw, "create"),
       ...(meta !== undefined ? { meta } : {}),
     };
   }

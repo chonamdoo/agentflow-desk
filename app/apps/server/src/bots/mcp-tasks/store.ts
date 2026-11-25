@@ -150,6 +150,10 @@ export function ensureBotMcpTasksSchema(db: DatabaseSync, skipSchemaInit = false
   );
 }
 
+export function taskCompositeKey(serverId: string, taskId: string): string {
+  return `${serverId}\0${taskId}`;
+}
+
 export class McpTasksStore {
   readonly db: DatabaseSync;
 
@@ -218,23 +222,117 @@ export class McpTasksStore {
     return rows.map(mapBotMcpTaskRow);
   }
 
-  listDueTasks(nowMs: number, limit = 25): readonly McpTaskRecord[] {
+  reconcileUncertainOnStartup(nowMs: number): {
+    readonly movedToReconcile: number;
+    readonly startupCheckKeys: readonly string[];
+  } {
+    const hasTasksTable = Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bot_mcp_tasks'",
+        )
+        .get(),
+    );
+    if (!hasTasksTable) {
+      return { movedToReconcile: 0, startupCheckKeys: [] };
+    }
+    return runInSavepointTx(this.db, () => {
+      const movedRes = this.db
+        .prepare(
+          `UPDATE bot_mcp_tasks
+           SET send_intent_state = 'reconcile_required',
+               next_poll_at = MIN(next_poll_at, ?),
+               updated_at = ?
+           WHERE terminal_at IS NULL
+             AND send_intent_state IN ('pending', 'sent')`,
+        )
+        .run(nowMs, nowMs);
+
+      this.db
+        .prepare(
+          `UPDATE bot_mcp_tasks
+           SET next_poll_at = MIN(next_poll_at, ?),
+               updated_at = ?
+           WHERE terminal_at IS NULL
+             AND (
+               status = 'input_required'
+               OR ttl_ms IS NULL
+               OR send_intent_state = 'reconcile_required'
+               OR stop_requested_at IS NOT NULL
+             )`,
+        )
+        .run(nowMs, nowMs);
+
+      const rows = this.db
+        .prepare(
+          `SELECT server_id, task_id
+           FROM bot_mcp_tasks
+           WHERE terminal_at IS NULL
+             AND (
+               status = 'input_required'
+               OR ttl_ms IS NULL
+               OR send_intent_state = 'reconcile_required'
+               OR stop_requested_at IS NOT NULL
+             )
+           ORDER BY next_poll_at ASC, created_at ASC`,
+        )
+        .all() as unknown as Array<{ readonly server_id: string; readonly task_id: string }>;
+
+      return {
+        movedToReconcile: Number(movedRes.changes),
+        startupCheckKeys: rows.map((r) => taskCompositeKey(r.server_id, r.task_id)),
+      };
+    });
+  }
+
+  listDueTasks(
+    nowMs: number,
+    limit = 25,
+    startupCheckKeys?: ReadonlySet<string>,
+  ): readonly McpTaskRecord[] {
     const capped = Math.max(1, Math.min(25, Math.floor(limit)));
-    const rows = this.db
+    const dueRows = this.db
       .prepare(
         `SELECT * FROM bot_mcp_tasks
          WHERE terminal_at IS NULL
-           AND stop_requested_at IS NULL
            AND (
-             (status = 'working' AND next_poll_at <= ?)
-             OR send_intent_state = 'reconcile_required'
-             OR (expires_at IS NOT NULL AND expires_at <= ?)
+             (stop_requested_at IS NOT NULL AND next_poll_at <= ?)
+             OR (
+               stop_requested_at IS NULL
+               AND (
+                 (status = 'working' AND next_poll_at <= ?)
+                 OR send_intent_state = 'reconcile_required'
+                 OR (expires_at IS NOT NULL AND expires_at <= ?)
+               )
+             )
            )
-         ORDER BY next_poll_at ASC
+         ORDER BY next_poll_at ASC, created_at ASC
          LIMIT ?`,
       )
-      .all(nowMs, nowMs, capped) as unknown as RawBotMcpTaskRow[];
-    return rows.map(mapBotMcpTaskRow);
+      .all(nowMs, nowMs, nowMs, capped) as unknown as RawBotMcpTaskRow[];
+
+    const result: McpTaskRecord[] = dueRows.map(mapBotMcpTaskRow);
+    if (!startupCheckKeys || startupCheckKeys.size === 0 || result.length >= capped) {
+      return result;
+    }
+
+    const seen = new Set(result.map((r) => taskCompositeKey(r.serverId, r.taskId)));
+    const nonTerminalRows = this.db
+      .prepare(
+        `SELECT * FROM bot_mcp_tasks
+         WHERE terminal_at IS NULL
+         ORDER BY next_poll_at ASC, created_at ASC`,
+      )
+      .all() as unknown as RawBotMcpTaskRow[];
+    for (const row of nonTerminalRows) {
+      if (result.length >= capped) break;
+      const key = taskCompositeKey(row.server_id, row.task_id);
+      if (startupCheckKeys.has(key) && !seen.has(key)) {
+        seen.add(key);
+        result.push(mapBotMcpTaskRow(row));
+      }
+    }
+    return result;
   }
 
   listActiveForEstop(): readonly McpTaskRecord[] {
@@ -270,18 +368,59 @@ export class McpTasksStore {
     return Number(res.changes) === 1;
   }
 
-  markStoppedIfNonTerminal(serverId: string, taskId: string, nowMs: number): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE bot_mcp_tasks
-         SET status = 'stopped',
-             stop_requested_at = COALESCE(stop_requested_at, ?),
-             terminal_at = ?,
-             updated_at = ?
-         WHERE server_id = ? AND task_id = ? AND terminal_at IS NULL`,
-      )
-      .run(nowMs, nowMs, nowMs, serverId, taskId);
+  markTerminalConfirmed(
+    serverId: string,
+    taskId: string,
+    status: "stopped" | "completed" | "failed",
+    nowMs: number,
+    opts: {
+      readonly resultSha256?: string | null;
+      readonly resultIsError?: boolean;
+      readonly errorJson?: string | null;
+      readonly preserveStopRequestedAt?: boolean;
+    } = {},
+  ): boolean {
+    const stopExpr = opts.preserveStopRequestedAt
+      ? "stop_requested_at"
+      : "COALESCE(stop_requested_at, ?)";
+    const stmt = this.db.prepare(
+      `UPDATE bot_mcp_tasks
+       SET status = ?,
+           stop_requested_at = ${stopExpr},
+           result_sha256 = COALESCE(?, result_sha256),
+           result_is_error = ?,
+           error_json = COALESCE(?, error_json),
+           terminal_at = ?,
+           updated_at = ?
+       WHERE server_id = ? AND task_id = ? AND terminal_at IS NULL`,
+    );
+    const res = opts.preserveStopRequestedAt
+      ? stmt.run(
+          status,
+          opts.resultSha256 ?? null,
+          opts.resultIsError ? 1 : 0,
+          opts.errorJson ?? null,
+          nowMs,
+          nowMs,
+          serverId,
+          taskId,
+        )
+      : stmt.run(
+          status,
+          nowMs,
+          opts.resultSha256 ?? null,
+          opts.resultIsError ? 1 : 0,
+          opts.errorJson ?? null,
+          nowMs,
+          nowMs,
+          serverId,
+          taskId,
+        );
     return Number(res.changes) === 1;
+  }
+
+  markStoppedIfNonTerminal(serverId: string, taskId: string, nowMs: number): boolean {
+    return this.markTerminalConfirmed(serverId, taskId, "stopped", nowMs);
   }
 
   applyPollUpdateIfNonTerminal(input: {

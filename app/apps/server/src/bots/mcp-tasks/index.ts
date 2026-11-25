@@ -1,4 +1,7 @@
 export {
+  type CreateTaskInputApprovalInput,
+  computeMcpTaskApprovalPayloadSha256,
+  formatMcpTaskApprovalActionId,
   type HandleMcpTasksEstopResult,
   McpTasksRuntime,
   type McpTasksRuntimeOptions,
@@ -16,4 +19,5 @@ export {
   McpTasksStore,
   mapBotMcpTaskRow,
   type RawBotMcpTaskRow,
+  taskCompositeKey,
 } from "./store";

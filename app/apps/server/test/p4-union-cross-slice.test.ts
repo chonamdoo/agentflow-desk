@@ -849,6 +849,22 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         .prepare("UPDATE desk_flags SET value = '0', updated_at = ? WHERE key = 'estop'")
         .run(now + 2000);
       const outbox = new OccurrenceOutbox(db.client);
+      outbox.recordWatchCursorOnly(
+        {
+          watchId: "watch-rt-union-1",
+          botId: "bot-boot-1",
+          routineId: "rt-union-1",
+          baselineRecorded: true,
+          changeSeq: 0,
+          lastDigestSha256: null,
+          watermark: {},
+          consecutiveErrors: 0,
+          needsYouCardId: null,
+          watchDisabled: false,
+        },
+        "baseline",
+        now + 2050,
+      );
       const recorded = outbox.enqueueOccurrenceAtomic({
         botId: "bot-boot-1",
         routineId: "rt-union-1",

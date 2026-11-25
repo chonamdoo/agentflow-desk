@@ -2,6 +2,7 @@ export {
   type CapabilityGateInput,
   type DiscoveredServerCapabilities,
   evaluateCapabilityGate,
+  isExtensionNegotiatedValue,
   isNativeCapabilityNegotiated,
   type LoadedExtensionDescriptor,
 } from "./capability-gate";

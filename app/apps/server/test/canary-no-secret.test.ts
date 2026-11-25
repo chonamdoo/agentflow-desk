@@ -3,6 +3,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
+import { BotStore } from "../src/bots/core/bot-store";
+import { HttpMcpTransport, OutboundMcpClient } from "../src/bots/mcp-client";
+import { McpTasksRuntime } from "../src/bots/mcp-tasks";
+import { MemoryArtifactVault } from "../src/bots/receipts/receipt-validators";
+import { McpFileBridge, registerBotMcpFileHost } from "../src/bots/runtime/file-bridge";
+import { BotRunRuntime } from "../src/bots/runtime/run-fsm";
 import { openDatabase } from "../src/db/client";
 import {
   ExtensionHost,
@@ -10,9 +17,11 @@ import {
   redactMcpTarget,
   withMcpRedactionDisabledForTest,
 } from "../src/extensions";
+import { defineTool } from "../src/mcp/define";
 import { createMcpHandler } from "../src/mcp/endpoint";
-import type { ToolRegistry } from "../src/mcp/registry";
+import { ToolRegistry } from "../src/mcp/registry";
 import { McpTokenStore } from "../src/mcp/tokens";
+import type { AppServices } from "../src/services/container";
 
 const REPO_EXTENSIONS_DIR = resolve(
   fileURLToPath(new URL("../../../../extensions", import.meta.url)),
@@ -47,6 +56,9 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
 
   async function runCanaryPipeline(): Promise<{
     logsText: string;
+    registryLogsText: string;
+    toolResultsText: string;
+    clientErrorsText: string;
     dbDump: string;
     ipcText: string;
   }> {
@@ -54,7 +66,11 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
     tempDirs.push(workDir);
     const dbConn = openDatabase(join(workDir, "agentflow.db"));
     const logs: string[] = [];
+    const registryLogs: string[] = [];
+    const toolResults: unknown[] = [];
+    const clientErrors: string[] = [];
     const ipcPayloads: unknown[] = [];
+    const vault = new MemoryArtifactVault();
 
     const host = new ExtensionHost({
       extensionsDir: REPO_EXTENSIONS_DIR,
@@ -131,21 +147,92 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
       },
     );
 
+    const canaryBlob = `${CANARIES.signedUrl} ${CANARIES.headerSecret} ${CANARIES.requestState} ${CANARIES.fileBytes} ${CANARIES.dotEnvSecret} ${CANARIES.authJsonSecret}`;
     const tokens = new McpTokenStore(dbConn.db);
     const bearer = tokens.mint({ role: "agent", sessionId: "s-canary", projectId: "p-canary" });
-    const failingRegistry = {
-      listNow: async () => [],
-      call: async () => {
-        throw new Error(
-          `leaked ${CANARIES.signedUrl} ${CANARIES.headerSecret} ${CANARIES.requestState} ${CANARIES.fileBytes} ${CANARIES.dotEnvSecret} ${CANARIES.authJsonSecret}`,
-        );
+
+    const registry = new ToolRegistry(
+      [
+        defineTool({
+          name: "canary_fail",
+          description: "Throws an error with secrets",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () => {
+            throw new Error(`leaked ${canaryBlob}`);
+          },
+        }),
+        defineTool({
+          name: "canary_state",
+          description: "Returns plain object with requestState",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () => ({
+            ok: true,
+            requestState: CANARIES.requestState,
+          }),
+        }),
+        defineTool({
+          name: "canary_describe_fail",
+          description: "Fails during input description",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({ mode: z.string().optional() }).strict(),
+          describeInput: async () => {
+            throw new Error(`describe ${canaryBlob}`);
+          },
+          handler: async () => "ok",
+        }),
+      ],
+      {} as AppServices,
+      (msg) => {
+        registryLogs.push(msg);
+        logs.push(msg);
       },
-    } as unknown as ToolRegistry;
+    );
+
+    const listed = await registry.listNow("agent", {
+      sessionId: "s-canary",
+      projectId: "p-canary",
+    });
+    toolResults.push(listed);
+
+    const stateCallResult = await registry.call(
+      "canary_state",
+      {},
+      {
+        caller: "mcp",
+        role: "agent",
+        sessionId: "s-canary",
+        projectId: "p-canary",
+        signal: new AbortController().signal,
+      },
+    );
+    toolResults.push(stateCallResult);
+    expect(stateCallResult.text).not.toContain(CANARIES.requestState);
+
+    const failCallResult = await registry.call(
+      "canary_fail",
+      {},
+      {
+        caller: "mcp",
+        role: "agent",
+        sessionId: "s-canary",
+        projectId: "p-canary",
+        signal: new AbortController().signal,
+      },
+    );
+    toolResults.push(failCallResult);
 
     const handler = createMcpHandler({
       tokens,
-      registry: failingRegistry,
-      log: (msg) => logs.push(msg),
+      registry,
+      log: (msg) => {
+        logs.push(msg);
+        ipcPayloads.push({ channel: "mcp.handler.log", msg });
+      },
     });
 
     const resp = await handler(
@@ -155,45 +242,192 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
           authorization: `Bearer ${bearer}`,
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
-          "mcp-protocol-version": "2026-07-28",
-          "x-canary-header": CANARIES.headerSecret,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
-          id: 1,
+          id: 99,
           method: "tools/call",
-          params: { name: "broken", arguments: {} },
+          params: { name: "canary_fail", arguments: {} },
         }),
       }),
     );
-    ipcPayloads.push({ channel: "mcp.response", body: await resp.text() });
+    const respBody = await resp.text();
+    ipcPayloads.push({ channel: "mcp.http.response", status: resp.status, body: respBody });
 
-    host.registry.flushToDb(dbConn.client);
-    const dbRows = dbConn.client.prepare("SELECT * FROM shim_firings").all();
-    const taskRows = dbConn.client.prepare("SELECT * FROM bot_mcp_tasks").all();
-    const stagingRows = dbConn.client.prepare("SELECT * FROM bot_skill_staging").all();
+    const rpcErrTransport = new HttpMcpTransport({
+      resolveEndpoint: () => ({ url: "https://mcp.example.com/rpc" }),
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            error: { code: -32000, message: canaryBlob },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const outClient = new OutboundMcpClient(rpcErrTransport, [
+      { serverId: "srv-err", protocolVersion: "2026-07-28" },
+    ]);
+    try {
+      await outClient.callTool({ serverId: "srv-err", toolName: "canary_fail", arguments: {} });
+    } catch (err) {
+      clientErrors.push(JSON.stringify(err));
+      if (err instanceof Error) clientErrors.push(err.message);
+    }
+
+    const httpErrTransport = new HttpMcpTransport({
+      resolveEndpoint: () => ({ url: CANARIES.signedUrl }),
+      fetchFn: async () => new Response(canaryBlob, { status: 502 }),
+    });
+    try {
+      await httpErrTransport.send({
+        serverId: "srv-http",
+        protocolVersion: "2026-07-28",
+        method: "tools/list",
+        params: {},
+      });
+    } catch (err) {
+      clientErrors.push(JSON.stringify(err));
+      if (err instanceof Error) clientErrors.push(err.message);
+    }
+
+    const netErrTransport = new HttpMcpTransport({
+      resolveEndpoint: () => ({ url: CANARIES.signedUrl }),
+      fetchFn: async () => {
+        throw new Error(`socket failed ${canaryBlob}`);
+      },
+    });
+    try {
+      await netErrTransport.send({
+        serverId: "srv-net",
+        protocolVersion: "2026-07-28",
+        method: "tools/list",
+        params: {},
+      });
+    } catch (err) {
+      clientErrors.push(JSON.stringify(err));
+      if (err instanceof Error) clientErrors.push(err.message);
+    }
+
+    const botStore = new BotStore(dbConn.client);
+    const bot = botStore.createBot({
+      botId: "bot-canary",
+      slug: "canary-bot",
+      displayName: "Canary Bot",
+      kind: "specialist",
+      role: "ops",
+      soulSha256: "a".repeat(64),
+      autonomyLevel: 2,
+      execTier: 1,
+    }).bot;
+    const botRt = new BotRunRuntime(dbConn.client, {
+      vault,
+      skipSchemaInit: true,
+      approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+    });
+    botRt.createRun({
+      runId: "run-canary-1",
+      botId: bot.botId,
+      domain: "custom",
+      chainId: "chain-canary",
+      rootPrincipal: "owner",
+      taint: false,
+      authorityCeiling: 2,
+      policyEpoch: bot.policyEpoch,
+    });
+    botRt.transitionRun("run-canary-1", "RUNNING", { reasonCode: "start" });
+
+    registerBotMcpFileHost(dbConn.client, {
+      botId: bot.botId,
+      host: "uploads.example.com",
+    });
+    const bridge = new McpFileBridge({
+      db: dbConn.client,
+      vault,
+      persistedEstop: { readEstopState: () => ({ estopped: false, estopEpoch: 1 }) },
+      ssrfOptions: { resolveAll: async () => [{ address: "93.184.216.34", family: 4 }] },
+      fetchFn: async () => new Response(CANARIES.fileBytes, { status: 200 }),
+      onTrace: (entry) => {
+        logs.push(JSON.stringify(entry));
+        ipcPayloads.push({ channel: "file_bridge.trace", entry });
+      },
+    });
+    const dlResult = await bridge.downloadFile({
+      botId: bot.botId,
+      ref: { uri: "file://canary.bin", url: CANARIES.signedUrl },
+    });
+    ipcPayloads.push({ channel: "file_bridge.download", dlResult });
+    expect(vault.get(dlResult.vaultRef)?.bytes.toString("utf8")).toBe(CANARIES.fileBytes);
+
+    let taskClockMs = 1_000_000;
+    const tasksRt = new McpTasksRuntime({
+      db: dbConn.client,
+      mcpClient: outClient,
+      now: () => taskClockMs,
+    });
+    await tasksRt.startTaskFromToolResult({
+      serverId: "srv-err",
+      botId: bot.botId,
+      runId: "run-canary-1",
+      stepId: "step-canary-1",
+      toolName: "canary_fail",
+      routeMode: "native",
+      task: {
+        protocolVersion: "2026-07-28",
+        resultType: "task",
+        taskId: "t-canary-1",
+        status: "working",
+        statusMessage: null,
+        createdAt: null,
+        lastUpdatedAt: null,
+        ttlMs: 60_000,
+      },
+    });
+    taskClockMs += 5_000;
+    await tasksRt.pollDueTasks();
+
+    await host.flushShimTelemetry(dbConn.client);
+
+    const tableRows = dbConn.client
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .all() as Array<{ name: string }>;
+    const dbRows: unknown[] = [];
+    for (const row of tableRows) {
+      dbRows.push({
+        table: row.name,
+        rows: dbConn.client.prepare(`SELECT * FROM "${row.name}"`).all(),
+      });
+    }
     dbConn.close();
 
     return {
       logsText: logs.join("\n"),
-      dbDump: JSON.stringify({ dbRows, taskRows, stagingRows }),
+      registryLogsText: registryLogs.join("\n"),
+      toolResultsText: JSON.stringify(toolResults),
+      clientErrorsText: clientErrors.join("\n"),
+      dbDump: JSON.stringify(dbRows),
       ipcText: JSON.stringify(ipcPayloads),
     };
   }
 
-  it("produces 0 canary leaks in logs, SQLite DB, and IPC payloads", async () => {
+  it("leaks zero canary secrets across ToolRegistry logs/outputs, OutboundMcpClient, FileBridge, DB rows, and IPC payloads", async () => {
     const result = await runCanaryPipeline();
-    expect(result.logsText).toContain("target_ref");
     expect(countCanaryLeaks(result.logsText)).toEqual([]);
+    expect(countCanaryLeaks(result.registryLogsText)).toEqual([]);
+    expect(countCanaryLeaks(result.toolResultsText)).toEqual([]);
+    expect(countCanaryLeaks(result.clientErrorsText)).toEqual([]);
     expect(countCanaryLeaks(result.dbDump)).toEqual([]);
     expect(countCanaryLeaks(result.ipcText)).toEqual([]);
   });
 
   it("fails the canary assertion when redaction is disabled (device-off negative check)", async () => {
     const result = await withMcpRedactionDisabledForTest(() => runCanaryPipeline());
-    const leakedInLogs = countCanaryLeaks(result.logsText);
-    const leakedInIpc = countCanaryLeaks(result.ipcText);
-    expect(leakedInLogs.length).toBeGreaterThan(0);
-    expect(leakedInIpc.length).toBeGreaterThan(0);
+    expect(countCanaryLeaks(result.registryLogsText).length).toBeGreaterThan(0);
+    expect(countCanaryLeaks(result.toolResultsText).length).toBeGreaterThan(0);
+    expect(countCanaryLeaks(result.logsText).length).toBeGreaterThan(0);
+    expect(countCanaryLeaks(result.ipcText).length).toBeGreaterThan(0);
   });
 });

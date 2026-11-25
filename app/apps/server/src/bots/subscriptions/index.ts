@@ -1,7 +1,6 @@
 export {
   type SubscriptionStepInput,
   subscriptionStep,
-  subscriptionStepTs,
 } from "./fsm";
 export {
   ManagedSubscription,

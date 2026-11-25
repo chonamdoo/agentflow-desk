@@ -8,8 +8,12 @@ import {
   TriggerPipeline,
   type TriggerSource,
 } from "../../src/bots/routines/trigger-pipeline";
-import { SubscriptionManager, subscriptionStepTs } from "../../src/bots/subscriptions";
-import { computeOccurrenceId, OccurrenceOutbox } from "../../src/bots/watches/occurrence-outbox";
+import { SubscriptionManager, subscriptionStep } from "../../src/bots/subscriptions";
+import {
+  computeOccurrenceId,
+  isRoutineActiveForOutboxDispatch,
+  OccurrenceOutbox,
+} from "../../src/bots/watches/occurrence-outbox";
 import { openDatabase } from "../../src/db/client";
 
 function sha256Hex(value: string): string {
@@ -17,32 +21,48 @@ function sha256Hex(value: string): string {
 }
 
 describe("Unified Subscription + AbortSignal Pipeline & Dedup Invariance", () => {
-  it("evaluates the subscriptionStep FSM deterministically across all states and events", () => {
-    expect(subscriptionStepTs({ state: "open", event: "push" })).toEqual({
+  it("evaluates the canonical subscriptionStep FSM deterministically across all states and events", () => {
+    expect(subscriptionStep({ state: "open", event: "push" })).toEqual({
       nextState: "open",
       action: "deliver",
-      reason: "open_deliver",
+      reason: "open",
     });
-    expect(subscriptionStepTs({ state: "open", event: "abort" })).toEqual({
+    expect(subscriptionStep({ state: "open", event: "abort" })).toEqual({
       nextState: "closing",
-      action: "noop",
-      reason: "abort_closing",
+      action: "close_now",
+      reason: "aborted",
     });
-    expect(subscriptionStepTs({ state: "closing", event: "push" })).toEqual({
+    expect(subscriptionStep({ state: "open", event: "handler_settled" })).toEqual({
+      nextState: "closed",
+      action: "noop",
+      reason: "handler_settled",
+    });
+    expect(subscriptionStep({ state: "closing", event: "push" })).toEqual({
       nextState: "closing",
       action: "drop_aborted",
-      reason: "closing_drop_push",
+      reason: "closing_aborted",
     });
-    expect(subscriptionStepTs({ state: "closing", event: "handler_settled" })).toEqual({
+    expect(subscriptionStep({ state: "closing", event: "abort" })).toEqual({
+      nextState: "closing",
+      action: "noop",
+      reason: "already_closing",
+    });
+    expect(subscriptionStep({ state: "closing", event: "handler_settled" })).toEqual({
       nextState: "closed",
-      action: "close_now",
-      reason: "closing_handler_settled",
+      action: "noop",
+      reason: "handler_settled",
     });
-    expect(subscriptionStepTs({ state: "closed", event: "push" })).toEqual({
+    expect(subscriptionStep({ state: "closed", event: "push" })).toEqual({
       nextState: "closed",
       action: "drop_closed",
-      reason: "closed_drop_push",
+      reason: "closed",
     });
+    expect(subscriptionStep({ state: "closed", event: "abort" })).toEqual({
+      nextState: "closed",
+      action: "noop",
+      reason: "already_closed",
+    });
+    expect(() => subscriptionStep({ state: "closed", event: "handler_settled" })).toThrow();
   });
 
   it("unifies all 7 trigger sources, wires AbortSignal to precheck, drops pre-outbox aborts, and preserves L6 dedup & L7 committed outbox", async () => {
@@ -200,7 +220,7 @@ describe("Unified Subscription + AbortSignal Pipeline & Dedup Invariance", () =>
       expect(lateAfterClose).toEqual({
         delivered: false,
         action: "drop_closed",
-        reason: "closed_drop_push",
+        reason: "closed",
       });
 
       const preCommittedOcc = db
@@ -228,6 +248,49 @@ describe("Unified Subscription + AbortSignal Pipeline & Dedup Invariance", () =>
         .get(preCommittedOcc.occurrence_id) as { state: string; attempts: number };
       expect(scheduleDeliveryRow.state).toBe("failed");
       expect(scheduleDeliveryRow.attempts).toBe(1);
+
+      expect(isRoutineActiveForOutboxDispatch(db, bot.botId, "rt-missing-999")).toBe(false);
+
+      const subDelete = subs.open({
+        subscriptionId: "sub-delete-check",
+        botId: bot.botId,
+        routineId: "rt-manual",
+        source: "manual",
+      });
+      const pipelineWithSubs = new TriggerPipeline({
+        now: () => nowMs,
+        store: dedupStore,
+        outbox,
+        subscriptions: subs,
+      });
+      pipelineWithSubs.registerRoutine({
+        routineId: "rt-manual",
+        botId: bot.botId,
+        instruction: "Manual",
+        authorityCeiling: 2,
+        state: "enabled",
+      });
+      expect(subDelete.getState()).toBe("open");
+      pipelineWithSubs.setRoutineState("rt-manual", "paused");
+      expect(["closing", "closed"]).toContain(subDelete.getState());
+      expect(subDelete.getSignal().aborted).toBe(true);
+
+      const subDelete2 = subs.open({
+        subscriptionId: "sub-delete-check-2",
+        botId: bot.botId,
+        routineId: "rt-manual-2",
+        source: "manual",
+      });
+      pipelineWithSubs.registerRoutine({
+        routineId: "rt-manual-2",
+        botId: bot.botId,
+        instruction: "Manual 2",
+        authorityCeiling: 2,
+        state: "enabled",
+      });
+      expect(pipelineWithSubs.deleteRoutine("rt-manual-2")).toBe(true);
+      expect(subDelete2.getSignal().aborted).toBe(true);
+      expect(isRoutineActiveForOutboxDispatch(db, bot.botId, "rt-manual-2")).toBe(false);
     } finally {
       opened.close();
     }

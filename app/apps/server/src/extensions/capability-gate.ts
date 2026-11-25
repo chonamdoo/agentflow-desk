@@ -41,9 +41,9 @@ const CAPABILITY_KEY_BY_URI: Readonly<Record<ExtensionCapability, "tasks" | "ski
     "io.modelcontextprotocol/files": "files",
   });
 
-function isExtensionNegotiatedValue(value: unknown): boolean {
+export function isExtensionNegotiatedValue(value: unknown): boolean {
   if (value === true) return true;
-  if (!value || typeof value !== "object") return false;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const obj = value as { enabled?: unknown; supported?: unknown };
   if (obj.enabled === false || obj.supported === false) return false;
   return true;
@@ -73,7 +73,7 @@ export function evaluateCapabilityGate(input: CapabilityGateInput): CapabilityGa
       capability: input.capability,
     });
   }
-  const classBAllowed = input.classBEnabled ?? true;
+  const classBAllowed = input.classBEnabled ?? process.env.AFDESK_B_OFF !== "1";
   if (classBAllowed) {
     const ext = input.extensions.get(input.capability);
     if (ext) {

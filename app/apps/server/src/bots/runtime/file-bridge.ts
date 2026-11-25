@@ -1,11 +1,23 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from "node:fs";
+import { request as httpsRequest } from "node:https";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { McpFileDownloadRefWire, McpFileUploadRequiredWire } from "@codeden/contracts";
 import * as providersPkg from "@codeden/providers";
 import {
   assertDestinationAllowed,
   createSafeEgressGuard,
+  type SafeEgressGuard,
   SsrfBlockedError,
   type SsrfPolicyOptions,
 } from "../../security/ssrf-policy";
@@ -13,9 +25,13 @@ import { CredentialBroker } from "../box/credential-broker";
 import type { PersistedEstopPort } from "../box/harness-gate";
 import { runInImmediateTx } from "../core/bot-validation";
 import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
+import type { NormalizedMcpToolResult, OutboundMcpClient } from "../mcp-client";
+import { type ArtifactVault, MemoryArtifactVault } from "../receipts/receipt-validators";
+import { storeDeliverableArtifact } from "./bot-run-shared";
 
 export const MAX_BOT_MCP_FILE_HOSTS = 50;
 export const DEFAULT_MAX_FILE_TRANSFER_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_FILE_TRANSFER_TIMEOUT_MS = 30_000;
 export const LARGE_UPLOAD_CREDENTIALS_THRESHOLD_BYTES = 1024 * 1024;
 
 const FORBIDDEN_MCP_FILE_HEADERS = new Set([
@@ -99,8 +115,15 @@ export function redactMcpTarget(input: RedactMcpTargetInput): RedactedMcpTargetL
           target_ref: typeof parsed.target_ref === "string" ? parsed.target_ref : null,
         };
       }
-    } catch (err) {
-      void err;
+    } catch {
+      return {
+        capability: String(input.capability),
+        event: String(input.event),
+        bytes: typeof input.bytes === "number" && Number.isFinite(input.bytes) ? input.bytes : null,
+        status_class: typeof input.statusClass === "string" ? input.statusClass : null,
+        code: typeof input.code === "string" ? input.code : null,
+        target_ref: computeTargetRef(typeof input.url === "string" ? input.url : undefined),
+      };
     }
   }
   return {
@@ -259,12 +282,21 @@ export type FileBridgeFetch = (
     readonly redirect: "manual";
     readonly credentials?: "omit" | "include";
     readonly signal?: AbortSignal;
+    readonly egressGuard?: SafeEgressGuard;
   },
 ) => Promise<Response>;
 
 export interface McpFileBridgeOptions {
   readonly db: DatabaseSync;
   readonly persistedEstop: PersistedEstopPort;
+  readonly vault?: ArtifactVault;
+  readonly mcpClient?: Pick<OutboundMcpClient, "callTool">;
+  readonly resolveConnectorOrigin?: (botId: string, serverId?: string) => string | undefined;
+  readonly allowedDownloadRoots?: readonly string[];
+  readonly resolveAllowedDownloadRoots?: (botId: string) => readonly string[];
+  readonly isPathDownloadAllowed?: (botId: string, canonicalPath: string) => boolean;
+  readonly defaultMaxBytes?: number;
+  readonly transferTimeoutMs?: number;
   readonly ssrfOptions?: SsrfPolicyOptions;
   readonly fetchFn?: FileBridgeFetch;
   readonly skipSchemaInit?: boolean;
@@ -272,45 +304,305 @@ export interface McpFileBridgeOptions {
 }
 
 export interface FileUploadExecutionResult {
-  readonly requestState: string;
   readonly uploaded: ReadonlyArray<{
     readonly field: string;
     readonly sha256: string;
     readonly bytes: number;
     readonly status: number;
   }>;
+  readonly resumed?: NormalizedMcpToolResult;
 }
 
 export interface FileDownloadExecutionResult {
   readonly uri: string;
-  readonly bytes: Buffer;
+  readonly vaultRef: string;
   readonly sha256: string;
   readonly size: number;
   readonly mimeType?: string;
 }
 
+function linkAbortSignal(parent: AbortSignal | undefined, child: AbortController): () => void {
+  if (!parent) return () => undefined;
+  if (parent.aborted) {
+    child.abort(parent.reason);
+    return () => undefined;
+  }
+  const onAbort = () => child.abort(parent.reason);
+  parent.addEventListener("abort", onAbort, { once: true });
+  return () => parent.removeEventListener("abort", onAbort);
+}
+
+function executePinnedHttpsTransfer(input: {
+  readonly url: URL;
+  readonly guard: SafeEgressGuard;
+  readonly method: string;
+  readonly headers: Record<string, string>;
+  readonly body?: Uint8Array;
+  readonly maxResponseBytes: number;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<{ readonly status: number; readonly body: Buffer }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const finishResolve = (val: { status: number; body: Buffer }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      cleanupAbort();
+      resolvePromise(val);
+    };
+    const finishReject = (code: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      cleanupAbort();
+      rejectPromise(new Error(code));
+    };
+
+    const req = httpsRequest(
+      input.url,
+      {
+        method: input.method,
+        headers: input.headers,
+        lookup: input.guard.lookup,
+        agent: false,
+        servername: input.url.hostname,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          finishReject("redirect_blocked");
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        res.on("data", (chunk: Buffer) => {
+          totalBytes += chunk.length;
+          if (totalBytes > input.maxResponseBytes) {
+            res.destroy();
+            req.destroy();
+            finishReject("size_limit_exceeded");
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", () => finishReject("upstream_error"));
+        res.on("end", () => {
+          finishResolve({ status, body: Buffer.concat(chunks) });
+        });
+      },
+    );
+
+    const deadlineTimer = setTimeout(() => {
+      req.destroy();
+      finishReject("transfer_timeout");
+    }, input.timeoutMs);
+    deadlineTimer.unref?.();
+
+    const onAbort = () => {
+      req.destroy();
+      finishReject("transfer_aborted");
+    };
+    let cleanupAbort: () => void = () => undefined;
+    if (input.signal) {
+      if (input.signal.aborted) {
+        req.destroy();
+        finishReject("transfer_aborted");
+        return;
+      }
+      input.signal.addEventListener("abort", onAbort, { once: true });
+      cleanupAbort = () => input.signal?.removeEventListener("abort", onAbort);
+    }
+
+    req.on("error", () => finishReject("upstream_error"));
+    if (input.body) {
+      req.write(input.body);
+    }
+    req.end();
+  });
+}
+
+async function readResponseBounded(
+  response: Response,
+  maxBytes: number,
+  url: string,
+  event: string,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  if (response.body) {
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new McpFileBridgeError("size_limit_exceeded", event, url, totalBytes);
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks);
+  }
+
+  const buf = Buffer.from(await response.arrayBuffer());
+  if (buf.length > maxBytes) {
+    throw new McpFileBridgeError("size_limit_exceeded", event, url, buf.length);
+  }
+  return buf;
+}
+
+function assertSafeVerifiedFileInRoots(rawPath: string, allowedRoots: readonly string[]): string {
+  if (!rawPath || /[\0\r\n]/.test(rawPath)) {
+    throw new McpFileBridgeError("invalid_path", "file_download_path");
+  }
+  if (providersPkg.isSecretPath(rawPath) || providersPkg.isProviderLoginFile(rawPath)) {
+    throw new McpFileBridgeError("forbidden_path", "file_download_path");
+  }
+  if (!isAbsolute(rawPath) || allowedRoots.length === 0) {
+    throw new McpFileBridgeError("path_download_denied", "file_download_path");
+  }
+
+  for (const rootCandidate of allowedRoots) {
+    let rootStat: ReturnType<typeof lstatSync>;
+    try {
+      rootStat = lstatSync(rootCandidate);
+    } catch {
+      continue;
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      continue;
+    }
+    const canonicalRoot = realpathSync(rootCandidate);
+    const unresolvedRoot = resolve(rootCandidate);
+    const unresolvedTarget = resolve(rawPath);
+    const unresolvedRel = relative(unresolvedRoot, unresolvedTarget);
+    const canonicalRel = relative(canonicalRoot, unresolvedTarget);
+    const rel =
+      unresolvedRel !== "" && !unresolvedRel.startsWith("..") && !isAbsolute(unresolvedRel)
+        ? unresolvedRel
+        : canonicalRel;
+    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+      continue;
+    }
+    const segments = rel.split(sep).filter((s) => s.length > 0);
+    if (segments.length === 0) continue;
+
+    let cursor = canonicalRoot;
+    let symlinkHit = false;
+    for (const seg of segments) {
+      if (seg === "." || seg === "..") {
+        symlinkHit = true;
+        break;
+      }
+      cursor = join(cursor, seg);
+      try {
+        const st = lstatSync(cursor);
+        if (st.isSymbolicLink()) {
+          symlinkHit = true;
+          break;
+        }
+      } catch {
+        symlinkHit = true;
+        break;
+      }
+    }
+    if (symlinkHit) {
+      throw new McpFileBridgeError("path_escape", "file_download_path");
+    }
+    const canonicalTarget = realpathSync(cursor);
+    if (!canonicalTarget.startsWith(`${canonicalRoot}${sep}`)) {
+      throw new McpFileBridgeError("path_escape", "file_download_path");
+    }
+    if (
+      providersPkg.isSecretPath(canonicalTarget) ||
+      providersPkg.isProviderLoginFile(canonicalTarget)
+    ) {
+      throw new McpFileBridgeError("forbidden_path", "file_download_path");
+    }
+    return canonicalTarget;
+  }
+
+  throw new McpFileBridgeError("path_download_denied", "file_download_path");
+}
+
+function readLocalFileBounded(filePath: string, maxBytes: number): Buffer {
+  const fd = openSync(filePath, fsConstants.O_RDONLY);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new McpFileBridgeError("path_download_denied", "file_download_path");
+    }
+    if (st.size > maxBytes) {
+      throw new McpFileBridgeError("size_limit_exceeded", "file_download_path", undefined, st.size);
+    }
+    const chunks: Buffer[] = [];
+    const buf = Buffer.allocUnsafe(65_536);
+    let total = 0;
+    let offset = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, offset);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new McpFileBridgeError("size_limit_exceeded", "file_download_path", undefined, total);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+      offset += n;
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export class McpFileBridge {
   private readonly db: DatabaseSync;
   private readonly broker: CredentialBroker;
+  private readonly vault: ArtifactVault;
+  private readonly mcpClient?: Pick<OutboundMcpClient, "callTool">;
+  private readonly resolveConnectorOrigin?: (
+    botId: string,
+    serverId?: string,
+  ) => string | undefined;
+  private readonly allowedDownloadRoots: readonly string[];
+  private readonly resolveAllowedDownloadRoots?: (botId: string) => readonly string[];
+  private readonly isPathDownloadAllowed?: (botId: string, canonicalPath: string) => boolean;
+  private readonly defaultMaxBytes: number;
+  private readonly transferTimeoutMs: number;
   private readonly ssrfOptions: SsrfPolicyOptions;
-  private readonly fetchFn: FileBridgeFetch;
+  private readonly customFetchFn?: FileBridgeFetch;
   private readonly onTrace?: (entry: RedactedMcpTargetLog) => void;
 
   constructor(opts: McpFileBridgeOptions) {
     this.db = opts.db;
     this.broker = new CredentialBroker({ persistedEstop: opts.persistedEstop });
+    this.vault = opts.vault ?? new MemoryArtifactVault();
+    this.mcpClient = opts.mcpClient;
+    this.resolveConnectorOrigin = opts.resolveConnectorOrigin;
+    this.allowedDownloadRoots = opts.allowedDownloadRoots ?? [];
+    this.resolveAllowedDownloadRoots = opts.resolveAllowedDownloadRoots;
+    this.isPathDownloadAllowed = opts.isPathDownloadAllowed;
+    this.defaultMaxBytes = Math.max(
+      1,
+      Math.min(
+        opts.defaultMaxBytes ?? DEFAULT_MAX_FILE_TRANSFER_BYTES,
+        DEFAULT_MAX_FILE_TRANSFER_BYTES,
+      ),
+    );
+    this.transferTimeoutMs = Math.max(
+      25,
+      opts.transferTimeoutMs ?? DEFAULT_FILE_TRANSFER_TIMEOUT_MS,
+    );
     this.ssrfOptions = opts.ssrfOptions ?? {};
-    this.fetchFn =
-      opts.fetchFn ??
-      ((url, init) =>
-        fetch(url, {
-          method: init.method,
-          headers: init.headers,
-          body: init.body ? new Uint8Array(init.body) : undefined,
-          redirect: init.redirect,
-          credentials: init.credentials,
-          signal: init.signal,
-        }));
+    this.customFetchFn = opts.fetchFn;
     this.onTrace = opts.onTrace;
     ensureBotMcpFileHostsSchema(opts.db, opts.skipSchemaInit === true);
   }
@@ -325,7 +617,11 @@ export class McpFileBridge {
     }
   }
 
-  private async validateTargetUrl(botId: string, rawUrl: string, event: string): Promise<URL> {
+  private async validateTargetUrl(
+    botId: string,
+    rawUrl: string,
+    event: string,
+  ): Promise<{ readonly url: URL; readonly guard: SafeEgressGuard }> {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
@@ -346,24 +642,105 @@ export class McpFileBridge {
     }
     try {
       const validated = await assertDestinationAllowed(rawUrl, this.ssrfOptions);
-      createSafeEgressGuard([validated], this.ssrfOptions);
-      return validated.url;
+      const guard = createSafeEgressGuard([validated], this.ssrfOptions);
+      return { url: validated.url, guard };
     } catch (err) {
       const code = err instanceof SsrfBlockedError ? err.code : "non_public_host";
       throw new McpFileBridgeError(code, event, rawUrl);
     }
   }
 
+  private async sendWithGuard(input: {
+    readonly validatedUrl: URL;
+    readonly guard: SafeEgressGuard;
+    readonly method: string;
+    readonly headers: Record<string, string>;
+    readonly body?: Uint8Array;
+    readonly credentials: "omit" | "include";
+    readonly maxResponseBytes: number;
+    readonly timeoutMs: number;
+    readonly event: string;
+    readonly signal?: AbortSignal;
+  }): Promise<{ readonly status: number; readonly body: Buffer }> {
+    if (!this.customFetchFn) {
+      return executePinnedHttpsTransfer({
+        url: input.validatedUrl,
+        guard: input.guard,
+        method: input.method,
+        headers: input.headers,
+        body: input.body,
+        maxResponseBytes: input.maxResponseBytes,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+      });
+    }
+
+    const controller = new AbortController();
+    const unlinkAbort = linkAbortSignal(input.signal, controller);
+    const deadlineTimer = setTimeout(() => {
+      controller.abort(new Error("transfer_timeout"));
+    }, input.timeoutMs);
+    deadlineTimer.unref?.();
+
+    try {
+      const response = await this.customFetchFn(input.validatedUrl.toString(), {
+        method: input.method,
+        headers: input.headers,
+        body: input.body,
+        redirect: "manual",
+        credentials: input.credentials,
+        signal: controller.signal,
+        egressGuard: input.guard,
+      });
+      if (response.status >= 300 && response.status < 400) {
+        throw new McpFileBridgeError(
+          "redirect_blocked",
+          input.event,
+          input.validatedUrl.toString(),
+        );
+      }
+      const body = await readResponseBounded(
+        response,
+        input.maxResponseBytes,
+        input.validatedUrl.toString(),
+        input.event,
+      );
+      return { status: response.status, body };
+    } finally {
+      clearTimeout(deadlineTimer);
+      unlinkAbort();
+    }
+  }
+
   async uploadRequiredFiles(input: {
     readonly botId: string;
+    readonly serverId?: string;
     readonly wire: McpFileUploadRequiredWire;
     readonly payloadsByField: Readonly<Record<string, Buffer>>;
     readonly connectorOrigin?: string;
+    readonly localMaxBytes?: number;
+    readonly timeoutMs?: number;
     readonly extraHeaders?: Readonly<Record<string, string>>;
+    readonly mcpClient?: Pick<OutboundMcpClient, "callTool">;
+    readonly originalCall?: {
+      readonly serverId: string;
+      readonly toolName: string;
+      readonly arguments: Readonly<Record<string, unknown>>;
+      readonly taskMeta?: Readonly<Record<string, unknown>>;
+    };
     readonly signal?: AbortSignal;
   }): Promise<FileUploadExecutionResult> {
     this.assertNotEstopped("file_upload");
     assertAllowedFileHeaders(input.extraHeaders);
+
+    const localMaxBytes = Math.max(
+      1,
+      Math.min(input.localMaxBytes ?? this.defaultMaxBytes, DEFAULT_MAX_FILE_TRANSFER_BYTES),
+    );
+    const timeoutMs = Math.max(25, input.timeoutMs ?? this.transferTimeoutMs);
+    const connectorOrigin =
+      input.connectorOrigin ??
+      this.resolveConnectorOrigin?.(input.botId, input.serverId ?? input.originalCall?.serverId);
 
     const uploaded: Array<{ field: string; sha256: string; bytes: number; status: number }> = [];
     const totalUploads = input.wire.uploads.length;
@@ -374,38 +751,57 @@ export class McpFileBridge {
       if (!data) {
         throw new McpFileBridgeError("missing_upload_payload", "file_upload", spec.url);
       }
-      const maxBytes = spec.maxBytes ?? DEFAULT_MAX_FILE_TRANSFER_BYTES;
-      if (data.length > maxBytes) {
+      const effectiveMaxBytes =
+        spec.maxBytes !== undefined ? Math.min(localMaxBytes, spec.maxBytes) : localMaxBytes;
+      if (data.length > effectiveMaxBytes) {
         throw new McpFileBridgeError("size_limit_exceeded", "file_upload", spec.url, data.length);
       }
 
-      const validatedUrl = await this.validateTargetUrl(input.botId, spec.url, "file_upload");
+      const { url: validatedUrl, guard } = await this.validateTargetUrl(
+        input.botId,
+        spec.url,
+        "file_upload",
+      );
       assertUploadCredentialsAllowed({
         credentials: spec.credentials,
         targetUrl: validatedUrl,
-        connectorOrigin: input.connectorOrigin,
+        connectorOrigin,
         byteLength: data.length,
         totalUploadsInBatch: totalUploads,
       });
 
       const sha256 = createHash("sha256").update(data).digest("hex");
-      let response: Response;
+      let transferRes: { readonly status: number; readonly body: Buffer };
       try {
-        response = await this.fetchFn(validatedUrl.toString(), {
+        transferRes = await this.sendWithGuard({
+          validatedUrl,
+          guard,
           method: spec.method,
           headers: { ...(input.extraHeaders ?? {}) },
           body: new Uint8Array(data),
-          redirect: "manual",
           credentials: spec.credentials,
+          maxResponseBytes: Math.min(1024 * 1024, localMaxBytes),
+          timeoutMs,
+          event: "file_upload",
           signal: input.signal,
         });
-      } catch {
-        const err = new McpFileBridgeError("upstream_error", "file_upload", spec.url, data.length);
-        this.emitTrace(err.redactedLog);
-        throw err;
+      } catch (err) {
+        if (err instanceof McpFileBridgeError) {
+          this.emitTrace(err.redactedLog);
+          throw err;
+        }
+        const errCode =
+          err instanceof Error && err.message === "redirect_blocked"
+            ? "redirect_blocked"
+            : err instanceof Error && err.message === "size_limit_exceeded"
+              ? "size_limit_exceeded"
+              : "upstream_error";
+        const bridgeErr = new McpFileBridgeError(errCode, "file_upload", spec.url, data.length);
+        this.emitTrace(bridgeErr.redactedLog);
+        throw bridgeErr;
       }
 
-      if (response.status >= 300 && response.status < 400) {
+      if (transferRes.status >= 300 && transferRes.status < 400) {
         const err = new McpFileBridgeError(
           "redirect_blocked",
           "file_upload",
@@ -415,7 +811,7 @@ export class McpFileBridge {
         this.emitTrace(err.redactedLog);
         throw err;
       }
-      if (!response.ok) {
+      if (transferRes.status < 200 || transferRes.status >= 300) {
         const err = new McpFileBridgeError(
           "upstream_http_error",
           "file_upload",
@@ -440,134 +836,148 @@ export class McpFileBridge {
         field: spec.field,
         sha256,
         bytes: data.length,
-        status: response.status,
+        status: transferRes.status,
       });
     }
 
-    return {
-      requestState: input.wire.requestState,
-      uploaded,
-    };
+    if (input.originalCall) {
+      const client = input.mcpClient ?? this.mcpClient;
+      if (!client) {
+        throw new McpFileBridgeError("mcp_client_unavailable", "file_upload_resume");
+      }
+      const resumed = await client.callTool({
+        serverId: input.originalCall.serverId,
+        toolName: input.originalCall.toolName,
+        arguments: input.originalCall.arguments,
+        requestState: input.wire.requestState,
+        taskMeta: input.originalCall.taskMeta,
+        signal: input.signal,
+      });
+      return { uploaded, resumed };
+    }
+
+    return { uploaded };
   }
 
   async downloadFile(input: {
     readonly botId: string;
     readonly ref: McpFileDownloadRefWire;
     readonly maxBytes?: number;
+    readonly timeoutMs?: number;
+    readonly allowedRoots?: readonly string[];
+    readonly isPathAllowed?: (botId: string, canonicalPath: string) => boolean;
     readonly extraHeaders?: Readonly<Record<string, string>>;
     readonly signal?: AbortSignal;
   }): Promise<FileDownloadExecutionResult> {
-    if (!input.ref.url) {
-      throw new McpFileBridgeError("download_url_missing", "file_download");
-    }
-    this.assertNotEstopped("file_download", input.ref.url);
-    assertAllowedFileHeaders(input.extraHeaders);
-
-    const validatedUrl = await this.validateTargetUrl(input.botId, input.ref.url, "file_download");
     const maxBytes = Math.max(
       1,
-      Math.min(input.maxBytes ?? DEFAULT_MAX_FILE_TRANSFER_BYTES, DEFAULT_MAX_FILE_TRANSFER_BYTES),
+      Math.min(input.maxBytes ?? this.defaultMaxBytes, DEFAULT_MAX_FILE_TRANSFER_BYTES),
     );
+    const timeoutMs = Math.max(25, input.timeoutMs ?? this.transferTimeoutMs);
+    this.assertNotEstopped("file_download", input.ref.url);
 
-    let response: Response;
-    try {
-      response = await this.fetchFn(validatedUrl.toString(), {
-        method: "GET",
-        headers: { ...(input.extraHeaders ?? {}) },
-        redirect: "manual",
-        credentials: "omit",
-        signal: input.signal,
-      });
-    } catch {
-      const err = new McpFileBridgeError("upstream_error", "file_download", input.ref.url);
-      this.emitTrace(err.redactedLog);
-      throw err;
-    }
+    let fullBytes: Buffer;
+    const eventName = input.ref.url ? "file_download" : "file_download_path";
 
-    if (response.status >= 300 && response.status < 400) {
-      const err = new McpFileBridgeError("redirect_blocked", "file_download", input.ref.url);
-      this.emitTrace(err.redactedLog);
-      throw err;
-    }
-    if (!response.ok) {
-      const err = new McpFileBridgeError("upstream_http_error", "file_download", input.ref.url);
-      this.emitTrace(err.redactedLog);
-      throw err;
-    }
+    if (input.ref.url) {
+      assertAllowedFileHeaders(input.extraHeaders);
+      const { url: validatedUrl, guard } = await this.validateTargetUrl(
+        input.botId,
+        input.ref.url,
+        "file_download",
+      );
 
-    const hasher = createHash("sha256");
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-
-    if (response.body) {
-      const reader = response.body.getReader();
+      let transferRes: { readonly status: number; readonly body: Buffer };
       try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value) continue;
-          totalBytes += value.byteLength;
-          if (totalBytes > maxBytes) {
-            await reader.cancel().catch((cancelErr) => {
-              void cancelErr;
-            });
-            const err = new McpFileBridgeError(
-              "size_limit_exceeded",
-              "file_download",
-              input.ref.url,
-              totalBytes,
-            );
-            this.emitTrace(err.redactedLog);
-            throw err;
-          }
-          const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-          hasher.update(buf);
-          chunks.push(buf);
+        transferRes = await this.sendWithGuard({
+          validatedUrl,
+          guard,
+          method: "GET",
+          headers: { ...(input.extraHeaders ?? {}) },
+          credentials: "omit",
+          maxResponseBytes: maxBytes,
+          timeoutMs,
+          event: "file_download",
+          signal: input.signal,
+        });
+      } catch (err) {
+        if (err instanceof McpFileBridgeError) {
+          this.emitTrace(err.redactedLog);
+          throw err;
         }
-      } finally {
-        reader.releaseLock();
+        const errCode =
+          err instanceof Error && err.message === "redirect_blocked"
+            ? "redirect_blocked"
+            : err instanceof Error && err.message === "size_limit_exceeded"
+              ? "size_limit_exceeded"
+              : "upstream_error";
+        const bridgeErr = new McpFileBridgeError(errCode, "file_download", input.ref.url);
+        this.emitTrace(bridgeErr.redactedLog);
+        throw bridgeErr;
       }
-    } else {
-      const buf = Buffer.from(await response.arrayBuffer());
-      totalBytes = buf.length;
-      if (totalBytes > maxBytes) {
-        const err = new McpFileBridgeError(
-          "size_limit_exceeded",
-          "file_download",
-          input.ref.url,
-          totalBytes,
-        );
+
+      if (transferRes.status >= 300 && transferRes.status < 400) {
+        const err = new McpFileBridgeError("redirect_blocked", "file_download", input.ref.url);
         this.emitTrace(err.redactedLog);
         throw err;
       }
-      hasher.update(buf);
-      chunks.push(buf);
+      if (transferRes.status < 200 || transferRes.status >= 300) {
+        const err = new McpFileBridgeError("upstream_http_error", "file_download", input.ref.url);
+        this.emitTrace(err.redactedLog);
+        throw err;
+      }
+      fullBytes = transferRes.body;
+    } else if (input.ref.path) {
+      const roots =
+        input.allowedRoots ??
+        this.resolveAllowedDownloadRoots?.(input.botId) ??
+        this.allowedDownloadRoots;
+      const canonicalPath = assertSafeVerifiedFileInRoots(input.ref.path, roots);
+      const gate = input.isPathAllowed ?? this.isPathDownloadAllowed;
+      if (gate && !gate(input.botId, canonicalPath)) {
+        throw new McpFileBridgeError("path_download_denied", "file_download_path");
+      }
+      fullBytes = readLocalFileBounded(canonicalPath, maxBytes);
+    } else {
+      throw new McpFileBridgeError("download_source_missing", "file_download");
     }
 
+    const totalBytes = fullBytes.length;
     if (input.ref.size !== undefined && totalBytes !== input.ref.size) {
-      const err = new McpFileBridgeError(
-        "size_mismatch",
-        "file_download",
-        input.ref.url,
-        totalBytes,
-      );
+      const err = new McpFileBridgeError("size_mismatch", eventName, input.ref.url, totalBytes);
       this.emitTrace(err.redactedLog);
       throw err;
     }
 
-    const digest = hasher.digest("hex");
+    const digest = createHash("sha256").update(fullBytes).digest("hex");
     if (input.ref.sha256 !== undefined && digest !== input.ref.sha256.toLowerCase()) {
-      const err = new McpFileBridgeError(
-        "sha256_mismatch",
-        "file_download",
-        input.ref.url,
-        totalBytes,
-      );
+      const err = new McpFileBridgeError("sha256_mismatch", eventName, input.ref.url, totalBytes);
       this.emitTrace(err.redactedLog);
       throw err;
     }
 
-    const fullBytes = Buffer.concat(chunks);
+    const stored = storeDeliverableArtifact(
+      this.vault,
+      `mcpfile:${input.botId}:${digest}`,
+      fullBytes.toString("base64"),
+    );
+    let finalVaultRef = stored.vaultRef;
+    let finalSha = digest;
+    const maybePut = this.vault as {
+      put?: (a: unknown, b?: unknown) => { readonly vaultRef: string; readonly sha256: string };
+    };
+    if (typeof maybePut.put === "function") {
+      if (maybePut.put.length <= 1) {
+        const putRes = maybePut.put(fullBytes);
+        finalVaultRef = putRes.vaultRef;
+        finalSha = putRes.sha256;
+      } else {
+        const putRes = maybePut.put(`vault://mcp-files/${input.botId}/${digest}`, fullBytes);
+        finalVaultRef = putRes.vaultRef;
+        finalSha = putRes.sha256;
+      }
+    }
+
     this.emitTrace(
       redactMcpTarget({
         capability: "io.modelcontextprotocol/files",
@@ -581,8 +991,8 @@ export class McpFileBridge {
 
     return {
       uri: input.ref.uri,
-      bytes: fullBytes,
-      sha256: digest,
+      vaultRef: finalVaultRef,
+      sha256: finalSha,
       size: totalBytes,
       ...(input.ref.mimeType ? { mimeType: input.ref.mimeType } : {}),
     };

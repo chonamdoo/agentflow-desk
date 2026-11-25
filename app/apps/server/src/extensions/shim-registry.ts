@@ -9,6 +9,7 @@ import {
   type ShimReportOutput,
   ShimReportOutputSchema,
 } from "@codeden/contracts";
+import { computeShimReport as canonicalComputeShimReport } from "@codeden/providers";
 
 export const BUILTIN_SHIM_ENTRIES: readonly ShimRegistryEntry[] = Object.freeze([
   {
@@ -56,84 +57,33 @@ export function formatUtcBucketDay(timestampMs: number): string {
   return new Date(timestampMs).toISOString().slice(0, 10);
 }
 
-function addDaysUtc(ymd: string, deltaDays: number): string {
+function startOfUtcDayMs(ymd: string): number {
   const [y, m, d] = ymd.split("-").map((n) => Number.parseInt(n, 10));
-  const ms = Date.UTC(y ?? 1970, (m ?? 1) - 1, (d ?? 1) + deltaDays);
-  return new Date(ms).toISOString().slice(0, 10);
+  return Date.UTC(y ?? 1970, (m ?? 1) - 1, d ?? 1, 0, 0, 0, 0);
 }
 
 export function computeShimReport(input: ShimReportInput): ShimReportOutput {
   const parsed = ShimReportInputSchema.parse(input);
-  const registryById = new Map<string, ShimRegistryEntry>();
-  for (const entry of parsed.registry) {
-    registryById.set(entry.shimId, entry);
-  }
-
-  const rowMap = new Map<string, ShimFiringRow>();
-  const unknownSet = new Set<string>();
-  for (const row of parsed.rows) {
-    if (!registryById.has(row.shimId)) {
-      unknownSet.add(row.shimId);
-      continue;
-    }
-    rowMap.set(`${row.shimId}\0${row.bucketDay}`, row);
-  }
-
-  const windowDays: string[] = [];
-  for (let offset = parsed.zeroDays; offset >= 1; offset -= 1) {
-    windowDays.push(addDaysUtc(parsed.today, -offset));
-  }
-
-  const candidates: string[] = [];
-  const insufficientExposure: string[] = [];
-
-  for (const shimId of [...registryById.keys()].sort()) {
-    let anyFiringInWindow = false;
-    let allDaysQualified = true;
-
-    for (const day of windowDays) {
-      const row = rowMap.get(`${shimId}\0${day}`);
-      if (!row) {
-        allDaysQualified = false;
-        continue;
-      }
-      if (row.firings > 0) {
-        anyFiringInWindow = true;
-        allDaysQualified = false;
-        continue;
-      }
-      if (!row.bucketComplete || row.evaluations < parsed.minEvaluations) {
-        allDaysQualified = false;
-      }
-    }
-
-    if (anyFiringInWindow) {
-      continue;
-    }
-    if (allDaysQualified) {
-      candidates.push(shimId);
-    } else {
-      insufficientExposure.push(shimId);
-    }
-  }
-
-  return ShimReportOutputSchema.parse({
-    ok: true,
-    windowDays: parsed.zeroDays,
-    candidates,
-    insufficientExposure,
-    unknownShims: [...unknownSet].sort(),
-  });
+  return ShimReportOutputSchema.parse(canonicalComputeShimReport(parsed));
 }
 
 export class ShimRegistry {
   private readonly entries = new Map<string, ShimRegistryEntry>();
   private readonly pending = new Map<string, PendingBucketDelta>();
+  private continuousObservedSinceMs: number;
 
-  constructor(initialEntries: readonly ShimRegistryEntry[] = BUILTIN_SHIM_ENTRIES) {
+  constructor(
+    initialEntries: readonly ShimRegistryEntry[] = BUILTIN_SHIM_ENTRIES,
+    opts: { readonly observedSinceMs?: number } = {},
+  ) {
     for (const entry of initialEntries) {
       this.register(entry);
     }
+    this.continuousObservedSinceMs = opts.observedSinceMs ?? Date.now();
+  }
+
+  setObservedSinceMs(timestampMs: number): void {
+    this.continuousObservedSinceMs = timestampMs;
   }
 
   register(entry: ShimRegistryEntry): void {
@@ -188,11 +138,15 @@ export class ShimRegistry {
     shimId: string,
     mode: "native" | "extension" | "unavailable",
     bucketDay: string,
+    timestampMs?: number,
   ): void {
     const delta = this.ensureDelta(shimId, bucketDay);
     delta.evaluations += 1;
     if (mode === "native") {
       delta.bypassed += 1;
+    }
+    if (timestampMs !== undefined && timestampMs < this.continuousObservedSinceMs) {
+      this.continuousObservedSinceMs = timestampMs;
     }
   }
 
@@ -201,6 +155,9 @@ export class ShimRegistry {
     delta.firings += 1;
     delta.lastFiredAt =
       delta.lastFiredAt === null ? firedAtMs : Math.max(delta.lastFiredAt, firedAtMs);
+    if (firedAtMs < this.continuousObservedSinceMs) {
+      this.continuousObservedSinceMs = firedAtMs;
+    }
   }
 
   pendingSnapshots(): readonly PendingBucketDelta[] {
@@ -257,16 +214,40 @@ export class ShimRegistry {
     }
   }
 
-  markCompletedBucketsBefore(db: DatabaseSync, currentBucketDay: string): number {
+  markCompletedBucketsBefore(db: DatabaseSync, currentBucketDay: string, nowMs?: number): number {
     if (!BUCKET_DAY_RE.test(currentBucketDay)) {
       throw new Error(`Invalid bucket_day format: ${currentBucketDay}`);
     }
-    const result = db
+    if (nowMs !== undefined && nowMs < this.continuousObservedSinceMs) {
+      this.continuousObservedSinceMs = nowMs;
+    }
+
+    const candidates = db
       .prepare(
-        "UPDATE shim_firings SET bucket_complete = 1 WHERE bucket_day < ? AND bucket_complete = 0",
+        "SELECT DISTINCT bucket_day FROM shim_firings WHERE bucket_day < ? AND bucket_complete = 0 ORDER BY bucket_day ASC",
       )
-      .run(currentBucketDay);
-    return Number(result.changes);
+      .all(currentBucketDay) as Array<{ readonly bucket_day: string }>;
+
+    let updated = 0;
+    const sealStmt = db.prepare(
+      "UPDATE shim_firings SET bucket_complete = 1 WHERE bucket_day = ? AND bucket_complete = 0",
+    );
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const row of candidates) {
+        if (!BUCKET_DAY_RE.test(row.bucket_day)) continue;
+        const dayStart = startOfUtcDayMs(row.bucket_day);
+        if (dayStart >= this.continuousObservedSinceMs) {
+          const res = sealStmt.run(row.bucket_day);
+          updated += Number(res.changes);
+        }
+      }
+      db.exec("COMMIT");
+      return updated;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   readRowsFromDb(db: DatabaseSync): ShimFiringRow[] {

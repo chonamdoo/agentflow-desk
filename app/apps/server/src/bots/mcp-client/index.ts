@@ -15,6 +15,7 @@ export {
 export {
   extractDownloadsFromMeta,
   type McpServerDiscoverCapabilities,
+  type McpTaskWireMethod,
   type NormalizedMcpResourceContent,
   type NormalizedMcpResourceReadResult,
   type NormalizedMcpSkillGetResult,

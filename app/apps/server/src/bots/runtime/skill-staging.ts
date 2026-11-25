@@ -11,6 +11,7 @@ import {
 } from "@codeden/contracts";
 import { P45_SKILL_LIMITS, type SkillManifestEntry } from "@codeden/contracts/bots";
 import * as providersPkg from "@codeden/providers";
+import { isNativeCapabilityNegotiated } from "../../extensions/capability-gate";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import { isEstopFlagActive } from "../core/bot-validation";
 import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
@@ -39,6 +40,15 @@ export interface StagedSkillFile {
   readonly contentBase64: string;
 }
 
+export interface StagedSkillFilesEnvelope {
+  readonly schema: 1;
+  readonly routeMode: "native" | "shim";
+  readonly shimId: string | null;
+  readonly runId: string | null;
+  readonly approvalId: string | null;
+  readonly files: readonly StagedSkillFile[];
+}
+
 export interface StagedSkillRecord {
   readonly stagingId: string;
   readonly botId: string;
@@ -47,6 +57,10 @@ export interface StagedSkillRecord {
   readonly manifestSha256: string;
   readonly treeSha256: string;
   readonly isDynamic: boolean;
+  readonly routeMode: "native" | "shim";
+  readonly shimId: string | null;
+  readonly runId: string | null;
+  readonly approvalId: string | null;
   readonly files: readonly StagedSkillFile[];
   readonly status: "staged" | "verified" | "rejected" | "promoted";
   readonly createdAt: number;
@@ -58,6 +72,10 @@ export interface StageMcpSkillInput {
   readonly serverId: string;
   readonly skillUri: string;
   readonly extraResourceUris?: readonly string[];
+  readonly routeMode?: "native" | "shim";
+  readonly shimId?: string | null;
+  readonly runId?: string | null;
+  readonly approvalId?: string | null;
 }
 
 export type StageAndVerifyResult =
@@ -83,6 +101,33 @@ export type PromoteStagedSkillResult =
       readonly ok: false;
       readonly code: string;
     };
+
+const GIT_COMMIT_40_RE = /^[0-9a-f]{40}$/;
+
+export function computeSkillPromotePayloadSha256(input: {
+  readonly botId: string;
+  readonly serverId: string;
+  readonly skillUri: string;
+  readonly manifestSha256: string;
+  readonly treeSha256: string;
+  readonly skillId: string;
+  readonly gitCommit: string;
+  readonly policyEpoch: number;
+}): string {
+  return sha256Hex(
+    canonicalJson([
+      "skill_stage_promote",
+      input.botId,
+      input.serverId,
+      input.skillUri,
+      input.manifestSha256,
+      input.treeSha256,
+      input.skillId,
+      input.gitCommit,
+      input.policyEpoch,
+    ]),
+  );
+}
 
 type ProvidersVerifySkillManifestFn = (
   rootDir: string,
@@ -131,12 +176,16 @@ function verifyManifestWithNativeOrTs(input: {
     readonly size: number;
   }>;
 }):
-  | { readonly ok: true; readonly output: VerifySkillManifestOutput }
+  | {
+      readonly ok: true;
+      readonly output: VerifySkillManifestOutput;
+      readonly verifier: "native" | "ts";
+    }
   | { readonly ok: false; readonly code: string } {
-  const providerFn = resolveProvidersVerifySkillManifest();
   const nativePath = providersPkg.resolveNativeProviderExec();
+  const providerFn = resolveProvidersVerifySkillManifest();
 
-  if (providerFn || nativePath) {
+  if (nativePath || providerFn) {
     const tempRoot = mkdtempSync(join(tmpdir(), "afdesk-skill-stage-"));
     try {
       chmodSync(tempRoot, 0o700);
@@ -166,32 +215,7 @@ function verifyManifestWithNativeOrTs(input: {
           size: entry.size,
         });
       }
-      if (providerFn) {
-        try {
-          const rawVerified = VerifySkillManifestOutputSchema.parse(
-            providerFn(tempRoot, {
-              resources: manifestResources,
-            }),
-          );
-          return {
-            ok: true,
-            output: {
-              ok: true,
-              verified: rawVerified.verified.map((v) => ({
-                uri: uriByRelPath.get(v.uri) ?? v.uri,
-                sha256: v.sha256,
-                size: v.size,
-              })),
-            },
-          };
-        } catch (err) {
-          const code =
-            err !== null && typeof err === "object" && "code" in err
-              ? String((err as { code?: unknown }).code)
-              : "invalid_manifest";
-          return { ok: false, code };
-        }
-      }
+
       if (nativePath) {
         try {
           const stdout = execFileSync(
@@ -210,6 +234,7 @@ function verifyManifestWithNativeOrTs(input: {
           const parsed = VerifySkillManifestOutputSchema.parse(JSON.parse(stdout));
           return {
             ok: true,
+            verifier: "native",
             output: {
               ok: true,
               verified: parsed.verified.map((v) => ({
@@ -232,10 +257,39 @@ function verifyManifestWithNativeOrTs(input: {
               if (typeof parsedErr.code === "string" && parsedErr.code.length > 0) {
                 return { ok: false, code: parsedErr.code };
               }
-            } catch (parseErr) {
-              void parseErr;
+            } catch {
+              return { ok: false, code: "invalid_manifest" };
             }
+            return { ok: false, code: "invalid_manifest" };
           }
+        }
+      }
+
+      if (providerFn) {
+        try {
+          const rawVerified = VerifySkillManifestOutputSchema.parse(
+            providerFn(tempRoot, {
+              resources: manifestResources,
+            }),
+          );
+          return {
+            ok: true,
+            verifier: "ts",
+            output: {
+              ok: true,
+              verified: rawVerified.verified.map((v) => ({
+                uri: uriByRelPath.get(v.uri) ?? v.uri,
+                sha256: v.sha256,
+                size: v.size,
+              })),
+            },
+          };
+        } catch (err) {
+          const code =
+            err !== null && typeof err === "object" && "code" in err
+              ? String((err as { code?: unknown }).code)
+              : "invalid_manifest";
+          return { ok: false, code };
         }
       }
     } finally {
@@ -276,7 +330,7 @@ function verifyManifestWithNativeOrTs(input: {
     verified.push({ uri: entry.uri, sha256: actualSha, size: rawBytes.length });
   }
 
-  return { ok: true, output: { ok: true, verified } };
+  return { ok: true, verifier: "ts", output: { ok: true, verified } };
 }
 
 export function ensureBotSkillStagingSchema(db: DatabaseSync, skipSchemaInit = false): void {
@@ -319,7 +373,37 @@ interface RawStagingRow {
   readonly updated_at: number;
 }
 
+export function parseStagedFilesEnvelope(filesJson: string): StagedSkillFilesEnvelope {
+  const parsed = JSON.parse(filesJson) as unknown;
+  if (Array.isArray(parsed)) {
+    return {
+      schema: 1,
+      routeMode: "native",
+      shimId: null,
+      runId: null,
+      approvalId: null,
+      files: parsed as StagedSkillFile[],
+    };
+  }
+  const obj = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  const routeMode = obj.routeMode === "shim" ? "shim" : "native";
+  const shimId = typeof obj.shimId === "string" && obj.shimId.length > 0 ? obj.shimId : null;
+  const runId = typeof obj.runId === "string" && obj.runId.length > 0 ? obj.runId : null;
+  const approvalId =
+    typeof obj.approvalId === "string" && obj.approvalId.length > 0 ? obj.approvalId : null;
+  const files = Array.isArray(obj.files) ? (obj.files as StagedSkillFile[]) : [];
+  return {
+    schema: 1,
+    routeMode,
+    shimId,
+    runId,
+    approvalId,
+    files,
+  };
+}
+
 function mapStagingRow(row: RawStagingRow): StagedSkillRecord {
+  const envelope = parseStagedFilesEnvelope(row.files_json);
   return {
     stagingId: row.staging_id,
     botId: row.bot_id,
@@ -328,7 +412,11 @@ function mapStagingRow(row: RawStagingRow): StagedSkillRecord {
     manifestSha256: row.manifest_sha256,
     treeSha256: row.tree_sha256,
     isDynamic: row.is_dynamic === 1,
-    files: JSON.parse(row.files_json) as StagedSkillFile[],
+    routeMode: envelope.routeMode,
+    shimId: envelope.shimId,
+    runId: envelope.runId,
+    approvalId: envelope.approvalId,
+    files: envelope.files,
     status: row.status,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -360,6 +448,31 @@ export class SkillStagingService {
       .prepare("SELECT * FROM bot_skill_staging WHERE staging_id = ?")
       .get(stagingId) as unknown as RawStagingRow | undefined;
     return row ? mapStagingRow(row) : null;
+  }
+
+  private resolveProvenance(input: StageMcpSkillInput): {
+    readonly routeMode: "native" | "shim";
+    readonly shimId: string | null;
+  } {
+    if (input.routeMode === "shim" || (input.shimId && input.shimId.length > 0)) {
+      return {
+        routeMode: "shim",
+        shimId: input.shimId ?? "mcp_skills_polyfill",
+      };
+    }
+    if (input.routeMode === "native") {
+      return { routeMode: "native", shimId: null };
+    }
+    const caps = this.mcpClient.getServerCapabilities?.(input.serverId);
+    if (caps) {
+      const native = isNativeCapabilityNegotiated("io.modelcontextprotocol/skills", {
+        capabilities: caps,
+      });
+      return native
+        ? { routeMode: "native", shimId: null }
+        : { routeMode: "shim", shimId: "mcp_skills_polyfill" };
+    }
+    return { routeMode: "native", shimId: null };
   }
 
   async stageAndVerifyFromMcp(input: StageMcpSkillInput): Promise<StageAndVerifyResult> {
@@ -427,8 +540,59 @@ export class SkillStagingService {
     );
     const nowMs = this.now();
     const stagingId = `stg_${randomUUID().replaceAll("-", "")}`;
+    const provenance = this.resolveProvenance(input);
+    const filesEnvelope: StagedSkillFilesEnvelope = {
+      schema: 1,
+      routeMode: provenance.routeMode,
+      shimId: provenance.shimId,
+      runId: input.runId ?? null,
+      approvalId: input.approvalId ?? null,
+      files: stagedFiles,
+    };
 
     const initial = runInSavepointTx(this.db, () => {
+      if (isDynamic) {
+        const priorRows = this.db
+          .prepare(
+            `SELECT staging_id, tree_sha256, files_json
+             FROM bot_skill_staging
+             WHERE bot_id = ? AND server_id = ? AND skill_uri = ?`,
+          )
+          .all(input.botId, input.serverId, skill.uri) as Array<{
+          readonly staging_id: string;
+          readonly tree_sha256: string;
+          readonly files_json: string;
+        }>;
+        const hasBotApprovals = Boolean(
+          this.db
+            .prepare(
+              "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bot_approvals'",
+            )
+            .get(),
+        );
+        for (const prior of priorRows) {
+          if (prior.tree_sha256 === treeSha256) continue;
+          const priorEnv = parseStagedFilesEnvelope(prior.files_json);
+          if (hasBotApprovals && priorEnv.approvalId) {
+            this.db
+              .prepare(
+                "UPDATE bot_approvals SET status = 'void' WHERE approval_id = ? AND status IN ('pending', 'approved')",
+              )
+              .run(priorEnv.approvalId);
+          }
+          if (hasBotApprovals && (priorEnv.runId || input.runId)) {
+            const targetRunId = priorEnv.runId ?? input.runId;
+            if (targetRunId) {
+              this.db
+                .prepare(
+                  "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ? AND run_id = ? AND action_class = 'write_scoped' AND status IN ('pending', 'approved')",
+                )
+                .run(input.botId, targetRunId);
+            }
+          }
+        }
+      }
+
       this.db
         .prepare(
           `INSERT INTO bot_skill_staging (
@@ -450,7 +614,7 @@ export class SkillStagingService {
           manifestSha256,
           treeSha256,
           isDynamic ? 1 : 0,
-          JSON.stringify(stagedFiles),
+          JSON.stringify(filesEnvelope),
           nowMs,
           nowMs,
         );
@@ -526,6 +690,13 @@ export class SkillStagingService {
     if (isEstopFlagActive(this.db)) {
       return { ok: false, code: "estop_active" };
     }
+    const cleanSkillId = input.skillId.trim();
+    if (!cleanSkillId) {
+      return { ok: false, code: "invalid_skill_id" };
+    }
+    if (!GIT_COMMIT_40_RE.test(input.gitCommit)) {
+      return { ok: false, code: "invalid_git_commit" };
+    }
 
     const nowMs = this.now();
     return runInSavepointTx(this.db, () => {
@@ -537,16 +708,37 @@ export class SkillStagingService {
         return { ok: false, code: "staging_not_verified" };
       }
 
-      const payloadSha256 = sha256Hex(
-        canonicalJson([
-          "skill_stage_promote",
-          staged.botId,
-          staged.serverId,
-          staged.skillUri,
-          staged.manifestSha256,
-          staged.treeSha256,
-        ]),
+      const skillMdFile = staged.files.find((f) => f.relPath === "SKILL.md");
+      if (!skillMdFile) {
+        return { ok: false, code: "missing_skill_md" };
+      }
+
+      let parsedMd: ReturnType<typeof parseSkillMarkdown>;
+      try {
+        parsedMd = parseSkillMarkdown(Buffer.from(skillMdFile.contentBase64, "base64"));
+      } catch {
+        return { ok: false, code: "invalid_skill_markdown" };
+      }
+      if (!this.secretScanner.scan(parsedMd.instructionsMd).clean) {
+        return { ok: false, code: "secret_detected" };
+      }
+      const metaCheck = this.secretScanner.scan(
+        `${parsedMd.metadata.name}\n${parsedMd.metadata.description}\n${parsedMd.metadata.triggers.join(" ")}`,
       );
+      if (!metaCheck.clean) {
+        return { ok: false, code: "secret_detected" };
+      }
+
+      const payloadSha256 = computeSkillPromotePayloadSha256({
+        botId: staged.botId,
+        serverId: staged.serverId,
+        skillUri: staged.skillUri,
+        manifestSha256: staged.manifestSha256,
+        treeSha256: staged.treeSha256,
+        skillId: cleanSkillId,
+        gitCommit: input.gitCommit,
+        policyEpoch: input.policyEpoch,
+      });
 
       const consumed = consumeApprovalRecord(this.db, {
         approvalId: input.approvalId,
@@ -561,16 +753,11 @@ export class SkillStagingService {
         return { ok: false, code: consumed.reason };
       }
 
-      const skillMdFile = staged.files.find((f) => f.relPath === "SKILL.md");
-      if (!skillMdFile) {
-        return { ok: false, code: "missing_skill_md" };
-      }
-      const parsedMd = parseSkillMarkdown(Buffer.from(skillMdFile.contentBase64, "base64"));
-
       const catalogStore = new SkillCatalogStore(this.db, { skipSchemaInit: true });
+      const existingCatalog = catalogStore.getSkill(staged.botId, cleanSkillId);
       catalogStore.pinSkillMetadata({
         botId: staged.botId,
-        skillId: input.skillId,
+        skillId: cleanSkillId,
         gitCommit: input.gitCommit,
         treeSha256: staged.treeSha256,
         name: parsedMd.metadata.name,
@@ -589,21 +776,32 @@ export class SkillStagingService {
         pinnedAt: nowMs,
       });
 
-      if (staged.isDynamic) {
+      if (
+        staged.isDynamic ||
+        (existingCatalog && existingCatalog.treeSha256 !== staged.treeSha256)
+      ) {
         this.db
           .prepare("DELETE FROM bot_skill_script_approvals WHERE bot_id = ? AND skill_id = ?")
-          .run(staged.botId, input.skillId);
+          .run(staged.botId, cleanSkillId);
       }
 
+      const updatedEnvelope: StagedSkillFilesEnvelope = {
+        schema: 1,
+        routeMode: staged.routeMode,
+        shimId: staged.shimId,
+        runId: input.runId,
+        approvalId: input.approvalId,
+        files: staged.files,
+      };
       this.db
         .prepare(
-          "UPDATE bot_skill_staging SET status = 'promoted', updated_at = ? WHERE staging_id = ?",
+          "UPDATE bot_skill_staging SET status = 'promoted', files_json = ?, updated_at = ? WHERE staging_id = ?",
         )
-        .run(nowMs, staged.stagingId);
+        .run(JSON.stringify(updatedEnvelope), nowMs, staged.stagingId);
 
       return {
         ok: true,
-        skillId: input.skillId,
+        skillId: cleanSkillId,
         treeSha256: staged.treeSha256,
         isDynamic: staged.isDynamic,
       };
@@ -617,6 +815,13 @@ export class SkillStagingService {
     readonly treeSha256: string;
     readonly scriptSha256: string;
   }): boolean {
+    const catalogRow = this.db
+      .prepare("SELECT tree_sha256 FROM bot_skill_catalog WHERE bot_id = ? AND skill_id = ?")
+      .get(input.botId, input.skillId) as { tree_sha256?: string } | undefined;
+    if (!catalogRow || catalogRow.tree_sha256 !== input.treeSha256) {
+      return false;
+    }
+
     const row = this.db
       .prepare(
         `SELECT tree_sha256, script_sha256, approved_by

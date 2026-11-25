@@ -1,21 +1,46 @@
 import { CODEDEN_VERSION, type McpTokenClaims } from "@codeden/contracts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  SUPPORTED_PROTOCOL_VERSIONS,
+} from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import type { ExtensionHost } from "../extensions/host";
-import { redactMcpError } from "../extensions/redact";
+import { isMcpRedactionDisabledForTest, redactMcpError } from "../extensions/redact";
 import type { ToolCaller, ToolCallResult, ToolRegistry } from "./registry";
 import type { McpTokenStore } from "./tokens";
+
+export type McpExtensionMethodDispatch = (
+  method: string,
+  params: Readonly<Record<string, unknown>>,
+  caller: ExtendedToolCaller,
+) => Promise<Record<string, unknown>>;
 
 export interface McpEndpointDeps {
   tokens: McpTokenStore;
   registry: ToolRegistry;
   extensionHost?: ExtensionHost;
+  extensionMethods?: McpExtensionMethodDispatch;
   log?: (message: string) => void;
 }
 
 const DUAL_MCP_2026 = "2026-07-28";
 const SDK_LATEST_MCP = "2025-11-25";
+const ALLOWED_MCP_VERSIONS = new Set<string>([...SUPPORTED_PROTOCOL_VERSIONS, DUAL_MCP_2026]);
+
+const EXTENSION_METHODS = [
+  "server/discover",
+  "tasks/get",
+  "tasks/result",
+  "tasks/update",
+  "tasks/cancel",
+  "skills/list",
+  "skills/get",
+  "resources/read",
+  "resources/directory/read",
+] as const;
 
 type ExtendedToolCallResult = ToolCallResult & {
   _meta?: Record<string, unknown>;
@@ -23,12 +48,13 @@ type ExtendedToolCallResult = ToolCallResult & {
   content?: Array<Record<string, unknown>>;
 };
 
-type ExtendedToolCaller = ToolCaller & {
+export type ExtendedToolCaller = ToolCaller & {
   mcpMethod?: string;
   mcpName?: string;
   mcpSessionId?: string;
   mcpProtocolVersion?: string;
   requestMeta?: Record<string, unknown>;
+  requestState?: string;
   extensionHost?: ExtensionHost;
 };
 
@@ -44,26 +70,33 @@ function bearerOf(request: Request): string | undefined {
   return /^Bearer\s+/i.test(auth) ? auth.replace(/^Bearer\s+/i, "").trim() : undefined;
 }
 
-function detectInitProtocolVersion(rawBody: string | undefined): string | undefined {
-  if (!rawBody) return undefined;
+function parseBodyMeta(rawBody: string | undefined): {
+  readonly initProtocolVersion?: string;
+  readonly requestState?: string;
+} {
+  if (!rawBody) return {};
   try {
     const parsed = JSON.parse(rawBody) as unknown;
     const messages = Array.isArray(parsed) ? parsed : [parsed];
+    let initProtocolVersion: string | undefined;
+    let requestState: string | undefined;
     for (const msg of messages) {
-      if (
-        msg &&
-        typeof msg === "object" &&
-        (msg as { method?: unknown }).method === "initialize" &&
-        typeof (msg as { params?: { protocolVersion?: unknown } }).params?.protocolVersion ===
-          "string"
-      ) {
-        return (msg as { params: { protocolVersion: string } }).params.protocolVersion;
+      if (!msg || typeof msg !== "object") continue;
+      const obj = msg as {
+        method?: unknown;
+        params?: { protocolVersion?: unknown; requestState?: unknown };
+      };
+      if (obj.method === "initialize" && typeof obj.params?.protocolVersion === "string") {
+        initProtocolVersion = obj.params.protocolVersion;
+      }
+      if (typeof obj.params?.requestState === "string") {
+        requestState = obj.params.requestState;
       }
     }
+    return { initProtocolVersion, requestState };
   } catch {
-    return undefined;
+    return {};
   }
-  return undefined;
 }
 
 function rewriteInitializeProtocolJson(payload: string, targetVersion: string): string {
@@ -134,24 +167,11 @@ function adaptSseProtocolVersion(
 }
 
 export interface McpRequestOptions {
-  /**
-   * Whether this caller may use a live token's claims. A refused token is answered exactly as
-   * an invalid one, so the caller learns nothing about it (a runner using a token of a session
-   * that isn't routed to it, `docs/remote-runners.md` §11).
-   */
   accept?: (claims: McpTokenClaims) => boolean;
 }
 
-/** Answers one MCP HTTP request: `/mcp`, or one that came over a runner link. */
 export type McpHandler = (request: Request, opts?: McpRequestOptions) => Promise<Response>;
 
-/**
- * The internal MCP endpoint (`/mcp`, §4.4, §8.3): Streamable HTTP in stateless mode, one MCP
- * server and transport per request. Every request needs a live per-session bearer token,
- * whose role decides which tools are listed and callable. Responses stream as SSE, so a
- * long-running tool (`ask_user`) keeps the connection alive while it waits. Requests from a
- * remote runner's proxy arrive over its link and are answered here too (`runner/mcp-link.ts`).
- */
 export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
   return async (request, opts = {}) => {
     const verified = deps.tokens.verify(bearerOf(request));
@@ -167,7 +187,11 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
 
     const rawBody = await request.text();
     const headerProtocol = request.headers.get("mcp-protocol-version") ?? undefined;
-    const initProtocol = detectInitProtocolVersion(rawBody);
+    if (headerProtocol && !ALLOWED_MCP_VERSIONS.has(headerProtocol)) {
+      return jsonRpcError(400, "Unsupported protocol version");
+    }
+    const bodyMeta = parseBodyMeta(rawBody);
+    const initProtocol = bodyMeta.initProtocolVersion;
     const negotiatedProtocol =
       headerProtocol === DUAL_MCP_2026 || initProtocol === DUAL_MCP_2026
         ? DUAL_MCP_2026
@@ -190,31 +214,54 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
     const server = new Server(
       { name: "codeden", version: CODEDEN_VERSION },
       {
-        capabilities: { tools: { listChanged: false } },
+        capabilities: {
+          tools: { listChanged: false },
+          resources: {},
+          tasks: {
+            list: {},
+            cancel: {},
+            requests: {
+              tools: { call: {} },
+            },
+          },
+        },
         instructions:
           "CodeDen tools: report progress, ask the user, share images, drive the session browser, generate images, suggest follow-ups and finish.",
       },
     );
+
+    const buildCaller = (
+      signal: AbortSignal,
+      methodOverride?: string,
+      requestMeta?: Record<string, unknown>,
+    ): ExtendedToolCaller => ({
+      role: claims.role,
+      sessionId: claims.sessionId,
+      projectId: claims.projectId,
+      caller: "mcp",
+      signal,
+      ...(mcpMethod || methodOverride ? { mcpMethod: mcpMethod ?? methodOverride } : {}),
+      ...(mcpName ? { mcpName } : {}),
+      ...(mcpSessionId ? { mcpSessionId } : {}),
+      ...(negotiatedProtocol ? { mcpProtocolVersion: negotiatedProtocol } : {}),
+      ...(requestMeta ? { requestMeta } : {}),
+      ...(bodyMeta.requestState ? { requestState: bodyMeta.requestState } : {}),
+      ...(deps.extensionHost ? { extensionHost: deps.extensionHost } : {}),
+    });
+
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: await deps.registry.listNow(claims.role, {
         projectId: claims.projectId,
         sessionId: claims.sessionId,
       }),
     }));
+
     server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
-      const caller: ExtendedToolCaller = {
-        role: claims.role,
-        sessionId: claims.sessionId,
-        projectId: claims.projectId,
-        caller: "mcp",
-        signal: extra.signal,
-        ...(mcpMethod ? { mcpMethod } : {}),
-        ...(mcpName ? { mcpName } : {}),
-        ...(mcpSessionId ? { mcpSessionId } : {}),
-        ...(negotiatedProtocol ? { mcpProtocolVersion: negotiatedProtocol } : {}),
-        ...(req.params._meta ? { requestMeta: req.params._meta as Record<string, unknown> } : {}),
-        ...(deps.extensionHost ? { extensionHost: deps.extensionHost } : {}),
-      };
+      const caller = buildCaller(
+        extra.signal,
+        "tools/call",
+        req.params._meta as Record<string, unknown> | undefined,
+      );
       let result: ExtendedToolCallResult;
       try {
         result = (await deps.registry.call(
@@ -223,6 +270,11 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
           caller,
         )) as ExtendedToolCallResult;
       } catch (error) {
+        if (isMcpRedactionDisabledForTest()) {
+          const msg = error instanceof Error ? error.message : String(error);
+          deps.log?.(`mcp: ${msg}`);
+          return { content: [{ type: "text" as const, text: msg }], isError: true };
+        }
         const redacted = redactMcpError(error, {
           event: "mcp_tool_call_error",
           status: 500,
@@ -251,6 +303,66 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
         ...(result._meta !== undefined ? { _meta: result._meta } : {}),
       };
     });
+
+    for (const extMethod of EXTENSION_METHODS) {
+      const reqSchema = z.object({
+        method: z.literal(extMethod),
+        params: z.record(z.string(), z.unknown()).optional(),
+      });
+      server.setRequestHandler(reqSchema, async (req, extra) => {
+        const params = (req.params ?? {}) as Readonly<Record<string, unknown>>;
+        const caller = buildCaller(
+          extra.signal,
+          extMethod,
+          params._meta as Record<string, unknown> | undefined,
+        );
+        try {
+          if (deps.extensionMethods) {
+            return await deps.extensionMethods(extMethod, params, caller);
+          }
+          if (typeof deps.registry.dispatchExtensionMethod === "function") {
+            const dispatched = await deps.registry.dispatchExtensionMethod(
+              extMethod,
+              params,
+              caller,
+            );
+            if (dispatched !== undefined) {
+              return dispatched;
+            }
+          }
+          if (extMethod === "server/discover") {
+            const loadedCaps: Record<string, unknown> = {};
+            if (deps.extensionHost) {
+              for (const ext of deps.extensionHost.listLoaded()) {
+                loadedCaps[ext.manifest.capability] = { supported: true };
+              }
+            }
+            return {
+              protocolVersion: negotiatedProtocol ?? DUAL_MCP_2026,
+              resources: {},
+              tools: { listChanged: false },
+              tasks: { list: {}, cancel: {} },
+              extensions: loadedCaps,
+            };
+          }
+          return { ok: false, code: "capability_unavailable" };
+        } catch (error) {
+          if (isMcpRedactionDisabledForTest()) {
+            const msg = error instanceof Error ? error.message : String(error);
+            deps.log?.(`mcp: ${msg}`);
+            throw error;
+          }
+          const redacted = redactMcpError(error, {
+            event: "mcp_extension_method_error",
+            capability: extMethod,
+            status: 500,
+            fallbackCode: "internal_error",
+          });
+          deps.log?.(`mcp: ${JSON.stringify(redacted)}`);
+          return { ok: false, code: redacted.code ?? "internal_error" };
+        }
+      });
+    }
 
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -290,6 +402,11 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
         headers: responseHeaders,
       });
     } catch (error) {
+      if (isMcpRedactionDisabledForTest()) {
+        const msg = error instanceof Error ? error.message : String(error);
+        deps.log?.(`mcp: ${msg}`);
+        return jsonRpcError(500, msg);
+      }
       const redacted = redactMcpError(error, {
         event: "mcp_endpoint_error",
         status: 500,

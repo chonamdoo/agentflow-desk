@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { CapabilityGateResult, ExtensionCapability } from "@codeden/contracts";
+import type { OutboundMcpClient } from "../bots/mcp-client";
 import type { BotRunRuntime } from "../bots/runtime/run-fsm";
 import {
   type DiscoveredServerCapabilities,
@@ -11,7 +12,7 @@ import {
   isClassBExtensionsDisabled,
   loadBuiltinExtensions,
 } from "./loader";
-import type { McpLogRedactedRecord } from "./redact";
+import { type McpLogRedactedRecord, normalizeStructuredErrorCode } from "./redact";
 import { formatUtcBucketDay, ShimRegistry } from "./shim-registry";
 import { reconcileUnshippedExtensions, type UnshipReconcileResult } from "./unship-guard";
 
@@ -20,6 +21,12 @@ export interface ExtensionHostOptions {
   readonly classBEnabled?: boolean;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly ports?: ExtensionScopedPorts;
+  readonly mcpClient?: OutboundMcpClient;
+  readonly nativeInvoke?: (
+    capability: ExtensionCapability,
+    request: Record<string, unknown>,
+    discovered: DiscoveredServerCapabilities,
+  ) => Promise<Record<string, unknown>>;
   readonly registry?: ShimRegistry;
   readonly now?: () => number;
   readonly onLog?: (record: McpLogRedactedRecord) => void;
@@ -30,6 +37,84 @@ const DEFAULT_SHIM_BY_CAPABILITY: Readonly<Record<ExtensionCapability, string>> 
   "io.modelcontextprotocol/skills": "mcp_skills_polyfill",
   "io.modelcontextprotocol/files": "mcp_files_polyfill",
 });
+
+async function dispatchNativeViaMcpClient(
+  mcpClient: OutboundMcpClient,
+  capability: ExtensionCapability,
+  request: Record<string, unknown>,
+): Promise<Record<string, unknown> | null> {
+  const serverId = typeof request.serverId === "string" ? request.serverId : "";
+  const op = typeof request.operation === "string" ? request.operation : "";
+  if (!serverId || !op) return null;
+
+  if (capability === "io.modelcontextprotocol/tasks") {
+    if (op === "tasks/get" && typeof request.taskId === "string") {
+      const task = await mcpClient.tasksGet({ serverId, taskId: request.taskId });
+      return { ok: true, mode: "native", capability, task };
+    }
+    if (op === "tasks/cancel" && typeof request.taskId === "string") {
+      const task = await mcpClient.tasksCancel({ serverId, taskId: request.taskId });
+      return { ok: true, mode: "native", capability, task };
+    }
+    if (op === "tasks/result" && typeof request.taskId === "string") {
+      const task = await mcpClient.tasksResult({ serverId, taskId: request.taskId });
+      return { ok: true, mode: "native", capability, task };
+    }
+    if (
+      op === "tasks/update" &&
+      typeof request.taskId === "string" &&
+      request.inputResponses &&
+      typeof request.inputResponses === "object"
+    ) {
+      const task = await mcpClient.tasksUpdate({
+        serverId,
+        taskId: request.taskId,
+        inputResponses: request.inputResponses as Record<string, unknown>,
+      });
+      return { ok: true, mode: "native", capability, task };
+    }
+    return null;
+  }
+
+  if (capability === "io.modelcontextprotocol/skills") {
+    if (op === "skills/list") {
+      const skills = await mcpClient.skillsList(serverId);
+      return { ok: true, mode: "native", capability, skills };
+    }
+    if (op === "skills/get") {
+      const res = await mcpClient.skillsGet({
+        serverId,
+        uri: typeof request.skillUri === "string" ? request.skillUri : undefined,
+        name: typeof request.name === "string" ? request.name : undefined,
+      });
+      return { ok: true, mode: "native", capability, skill: res.skill, isDynamic: res.isDynamic };
+    }
+    if (op === "resources/read" && typeof request.uri === "string") {
+      const res = await mcpClient.resourcesRead({ serverId, uri: request.uri });
+      return { ok: true, mode: "native", capability, contents: res.contents };
+    }
+    return null;
+  }
+
+  if (capability === "io.modelcontextprotocol/files") {
+    if (
+      op === "tools/call" &&
+      typeof request.toolName === "string" &&
+      request.arguments &&
+      typeof request.arguments === "object"
+    ) {
+      const res = await mcpClient.callTool({
+        serverId,
+        toolName: request.toolName,
+        arguments: request.arguments as Record<string, unknown>,
+      });
+      return { ok: true, mode: "native", capability, result: res };
+    }
+    return null;
+  }
+
+  return null;
+}
 
 export class ExtensionHost {
   readonly registry: ShimRegistry;
@@ -98,7 +183,8 @@ export class ExtensionHost {
         .get(),
     );
     if (!hasTable) return 0;
-    this.registry.markCompletedBucketsBefore(db, formatUtcBucketDay(this.now()));
+    const nowMs = this.now();
+    this.registry.markCompletedBucketsBefore(db, formatUtcBucketDay(nowMs), nowMs);
     return this.registry.flushToDb(db);
   }
 
@@ -127,7 +213,37 @@ export class ExtensionHost {
   ): Promise<Record<string, unknown>> {
     const decision = this.evaluateCapability(capability, discovered);
     if (decision.mode === "native") {
-      return { ok: true, mode: "native", capability };
+      if (this.opts.nativeInvoke) {
+        try {
+          const nativeRes = await this.opts.nativeInvoke(capability, request, discovered);
+          return { ok: true, mode: "native", capability, ...nativeRes };
+        } catch (err) {
+          return {
+            ok: false,
+            mode: "native",
+            capability,
+            code: normalizeStructuredErrorCode(err, "upstream_error"),
+          };
+        }
+      }
+      if (this.opts.mcpClient) {
+        try {
+          const clientRes = await dispatchNativeViaMcpClient(
+            this.opts.mcpClient,
+            capability,
+            request,
+          );
+          if (clientRes) return clientRes;
+        } catch (err) {
+          return {
+            ok: false,
+            mode: "native",
+            capability,
+            code: normalizeStructuredErrorCode(err, "upstream_error"),
+          };
+        }
+      }
+      return { ok: false, mode: "unavailable", capability, code: "capability_unavailable" };
     }
     if (decision.mode === "unavailable") {
       return { ok: false, mode: "unavailable", capability, code: "capability_unavailable" };

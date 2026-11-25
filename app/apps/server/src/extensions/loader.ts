@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -23,7 +23,12 @@ export interface ExtensionScopedPorts {
   readonly taskLedger?: {
     createTask(input: Record<string, unknown>): Promise<unknown>;
     getTask(serverId: unknown, taskId: unknown): Promise<unknown>;
-    updateTask(serverId: unknown, taskId: unknown, inputResponses: unknown): Promise<unknown>;
+    updateTask(
+      serverId: unknown,
+      taskId: unknown,
+      inputResponses: unknown,
+      request?: Record<string, unknown>,
+    ): Promise<unknown>;
     cancelTask(serverId: unknown, taskId: unknown): Promise<unknown>;
   };
   readonly skillGate?: {
@@ -68,20 +73,53 @@ function hasAnyBuiltinExtension(dir: string): boolean {
   return ALLOWED_BUILTIN_EXTENSION_IDS.some((id) => existsSync(join(dir, id, "extension.json")));
 }
 
-export function resolveBuiltinExtensionsDir(explicit?: string): string | null {
+function isPackagedRuntime(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (env.AFDESK_PACKAGED === "1") return true;
+  if (env.VITEST === "true") return false;
+  return typeof (process as { resourcesPath?: unknown }).resourcesPath === "string";
+}
+
+function isValidRealDirectory(candidate: string): boolean {
+  try {
+    const st = lstatSync(candidate);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveBuiltinExtensionsDir(
+  explicit?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string | null {
   if (explicit !== undefined) {
-    return existsSync(explicit) ? explicit : null;
+    return isValidRealDirectory(explicit) ? realpathSync(explicit) : null;
   }
   const here = import.meta.dirname;
+  if (isPackagedRuntime(env)) {
+    const resourcesPath = (process as { resourcesPath?: unknown }).resourcesPath;
+    const pinnedRoot =
+      typeof resourcesPath === "string" &&
+      isValidRealDirectory(resolve(resourcesPath, "extensions"))
+        ? resolve(resourcesPath, "extensions")
+        : resolve(here, "extensions");
+    return isValidRealDirectory(pinnedRoot) && hasAnyBuiltinExtension(pinnedRoot)
+      ? realpathSync(pinnedRoot)
+      : null;
+  }
   const candidates = [
     resolve(here, "extensions"),
     resolve(here, "../extensions"),
     resolve(here, "../../extensions"),
     resolve(here, "../../../../../extensions"),
   ];
-  return (
-    candidates.find((candidate) => candidate !== here && hasAnyBuiltinExtension(candidate)) ?? null
+  const matched = candidates.find(
+    (candidate) =>
+      candidate !== here && isValidRealDirectory(candidate) && hasAnyBuiltinExtension(candidate),
   );
+  return matched ? realpathSync(matched) : null;
 }
 
 export function isClassBExtensionsDisabled(
@@ -104,7 +142,12 @@ export function validateExtensionEnvelope(manifest: ExtensionManifest): {
   if (manifest.schema !== 1 || !ALLOWED_EXTENSION_ID_SET.has(manifest.id)) {
     throw new ExtensionLoadError("invalid_envelope", `Invalid extension id: ${manifest.id}`);
   }
-  if (isAbsolute(manifest.entry) || manifest.entry.includes("..")) {
+  if (
+    isAbsolute(manifest.entry) ||
+    manifest.entry.includes("..") ||
+    manifest.entry.includes("\\") ||
+    /[\0\r\n]/.test(manifest.entry)
+  ) {
     throw new ExtensionLoadError(
       "invalid_envelope",
       `Extension entry must remain relative within extension root: ${manifest.entry}`,
@@ -113,19 +156,84 @@ export function validateExtensionEnvelope(manifest: ExtensionManifest): {
   return { taint: 0, authorityCeiling: 1 };
 }
 
-function resolveContainedEntry(extDir: string, entry: string): string {
-  const rootReal = realpathSync(extDir);
-  const candidate = resolve(rootReal, entry);
-  if (!existsSync(candidate)) {
-    throw new ExtensionLoadError("missing_entry", `Extension entry missing: ${entry}`);
+function assertNoSymlinkDir(dirPath: string, parentReal: string): string {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(dirPath);
+  } catch {
+    throw new ExtensionLoadError("missing_extension_dir", "Extension directory missing");
   }
-  const entryReal = realpathSync(candidate);
-  if (entryReal !== rootReal && !entryReal.startsWith(`${rootReal}${sep}`)) {
-    throw new ExtensionLoadError("path_escape", `Extension entry escaped root: ${entry}`);
+  if (st.isSymbolicLink()) {
+    throw new ExtensionLoadError("symlink_forbidden", "Extension directory symlink forbidden");
   }
-  const st = statSync(entryReal);
+  if (!st.isDirectory()) {
+    throw new ExtensionLoadError("invalid_extension_dir", "Extension path is not a directory");
+  }
+  const dirReal = realpathSync(dirPath);
+  if (!dirReal.startsWith(`${parentReal}${sep}`)) {
+    throw new ExtensionLoadError("path_escape", "Extension directory escaped extensions root");
+  }
+  return dirReal;
+}
+
+function assertNoSymlinkFile(filePath: string, extRootReal: string): string {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(filePath);
+  } catch {
+    throw new ExtensionLoadError("missing_manifest", "Extension manifest missing");
+  }
+  if (st.isSymbolicLink()) {
+    throw new ExtensionLoadError("symlink_forbidden", "Extension file symlink forbidden");
+  }
   if (!st.isFile()) {
-    throw new ExtensionLoadError("invalid_entry", `Extension entry is not a file: ${entry}`);
+    throw new ExtensionLoadError("invalid_manifest", "Extension manifest is not a regular file");
+  }
+  const fileReal = realpathSync(filePath);
+  if (!fileReal.startsWith(`${extRootReal}${sep}`)) {
+    throw new ExtensionLoadError("path_escape", "Extension manifest escaped extension root");
+  }
+  return fileReal;
+}
+
+function resolveContainedEntry(extRootReal: string, entry: string): string {
+  const normalizedEntry = entry.replace(/^(?:\.\/)+/, "");
+  const segments = normalizedEntry.split("/").filter((s) => s.length > 0);
+  if (segments.length === 0) {
+    throw new ExtensionLoadError("invalid_envelope", "Extension entry path is empty");
+  }
+  let cursor = extRootReal;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!seg || seg === "." || seg === "..") {
+      throw new ExtensionLoadError("path_escape", `Unsafe entry segment: ${entry}`);
+    }
+    cursor = join(cursor, seg);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cursor);
+    } catch {
+      throw new ExtensionLoadError("missing_entry", `Extension entry missing: ${entry}`);
+    }
+    if (st.isSymbolicLink()) {
+      throw new ExtensionLoadError(
+        "symlink_forbidden",
+        `Extension entry symlink forbidden: ${entry}`,
+      );
+    }
+    if (i < segments.length - 1 && !st.isDirectory()) {
+      throw new ExtensionLoadError(
+        "invalid_entry",
+        `Extension entry parent is not a directory: ${entry}`,
+      );
+    }
+    if (i === segments.length - 1 && !st.isFile()) {
+      throw new ExtensionLoadError("invalid_entry", `Extension entry is not a file: ${entry}`);
+    }
+  }
+  const entryReal = realpathSync(cursor);
+  if (!entryReal.startsWith(`${extRootReal}${sep}`)) {
+    throw new ExtensionLoadError("path_escape", `Extension entry escaped root: ${entry}`);
   }
   return entryReal;
 }
@@ -158,7 +266,7 @@ export async function loadBuiltinExtensions(
     return { extensions, extensionsDir: null, bOff: true, errors };
   }
 
-  const extensionsDir = resolveBuiltinExtensionsDir(opts.extensionsDir);
+  const extensionsDir = resolveBuiltinExtensionsDir(opts.extensionsDir, env);
   if (!extensionsDir) {
     return { extensions, extensionsDir: null, bOff: false, errors };
   }
@@ -166,13 +274,24 @@ export async function loadBuiltinExtensions(
   for (const dirId of ALLOWED_BUILTIN_EXTENSION_IDS) {
     const extRoot = join(extensionsDir, dirId);
     const manifestPath = join(extRoot, "extension.json");
-    if (!existsSync(extRoot) || !existsSync(manifestPath)) {
+    if (!existsSync(extRoot) && !existsSync(manifestPath)) {
+      continue;
+    }
+
+    let extRootReal: string;
+    let manifestReal: string;
+    try {
+      extRootReal = assertNoSymlinkDir(extRoot, extensionsDir);
+      manifestReal = assertNoSymlinkFile(manifestPath, extRootReal);
+    } catch (error) {
+      const code = error instanceof ExtensionLoadError ? error.code : "extension_load_failed";
+      errors.push({ extensionId: dirId, code });
       continue;
     }
 
     let rawManifest: unknown;
     try {
-      rawManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      rawManifest = JSON.parse(readFileSync(manifestReal, "utf8"));
     } catch {
       errors.push({ extensionId: dirId, code: "invalid_manifest" });
       continue;
@@ -187,7 +306,7 @@ export async function loadBuiltinExtensions(
     try {
       const manifest = parsed.data;
       validateExtensionEnvelope(manifest);
-      const entryReal = resolveContainedEntry(extRoot, manifest.entry);
+      const entryReal = resolveContainedEntry(extRootReal, manifest.entry);
       const primaryShimId = manifest.shims[0];
       if (!primaryShimId) {
         errors.push({ extensionId: dirId, code: "invalid_manifest" });
@@ -228,7 +347,7 @@ export async function loadBuiltinExtensions(
 
       extensions.set(manifest.capability, {
         manifest,
-        rootDir: extRoot,
+        rootDir: extRootReal,
         entryPath: entryReal,
         shimId: primaryShimId,
         metadata: opaqueMetadata,

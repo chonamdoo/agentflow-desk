@@ -1,6 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { McpTaskRecord, McpTaskStatus } from "@codeden/contracts";
+import type { BotApproval } from "@codeden/contracts/bots";
 import { consumeApprovalRecord, createApprovalRequestRecord } from "../core/bot-approvals-store";
 import { isEstopFlagActive } from "../core/bot-validation";
 import type { NormalizedMcpTask, OutboundMcpClient } from "../mcp-client";
@@ -11,12 +12,14 @@ import {
   computeEffectivePollIntervalMs,
   isTerminalTaskStatus,
   McpTasksStore,
+  taskCompositeKey,
 } from "./store";
 
 export interface McpTasksRuntimeOptions {
   readonly db: DatabaseSync;
   readonly mcpClient: OutboundMcpClient;
   readonly localPollIntervalMs?: number;
+  readonly pollRequestTimeoutMs?: number;
   readonly skipSchemaInit?: boolean;
   readonly isShimAvailable?: (shimId: string) => boolean;
   readonly now?: () => number;
@@ -43,14 +46,27 @@ export interface PollDueMcpTasksResult {
   readonly reconciled: number;
 }
 
+export interface CreateTaskInputApprovalInput {
+  readonly serverId: string;
+  readonly taskId: string;
+  readonly inputResponses: Readonly<Record<string, unknown>>;
+  readonly action?: string;
+  readonly actionClass?: "write_external" | "bot_contact";
+  readonly ttlSec?: number;
+  readonly approvalId?: string;
+}
+
 export interface SubmitTaskApprovalInput {
   readonly serverId: string;
   readonly taskId: string;
   readonly approvalId: string;
-  readonly botId: string;
-  readonly runId: string;
+  readonly botId?: string;
+  readonly runId?: string;
+  readonly stepId?: string;
+  readonly needsYouCardId?: string;
   readonly policyEpoch: number;
   readonly inputResponses: Readonly<Record<string, unknown>>;
+  readonly action?: string;
   readonly actionClass?: "write_external" | "bot_contact";
   readonly simulateCrashBeforeAck?: boolean;
   readonly simulateCrashBeforeSend?: boolean;
@@ -82,7 +98,9 @@ export interface ReconcileRestoreMcpTasksResult {
 }
 
 const DEFAULT_ESTOP_CANCEL_TIMEOUT_MS = 2_000;
+const DEFAULT_POLL_REQUEST_TIMEOUT_MS = 5_000;
 const APPROVAL_CARD_TTL_SEC = 300;
+const DEFAULT_TASK_UPDATE_ACTION = "tasks/update";
 
 function hasTable(db: DatabaseSync, tableName: string): boolean {
   return Boolean(
@@ -97,6 +115,97 @@ function getRunState(db: DatabaseSync, runId: string): string | null {
     | { state?: string }
     | undefined;
   return typeof row?.state === "string" ? row.state : null;
+}
+
+export function formatMcpTaskApprovalActionId(input: {
+  readonly serverId: string;
+  readonly taskId: string;
+  readonly stepId: string;
+  readonly needsYouCardId: string;
+}): string {
+  return `mcp_task:${input.serverId}:${input.taskId}:${input.stepId}:${input.needsYouCardId}`;
+}
+
+export function computeMcpTaskApprovalPayloadSha256(input: {
+  readonly serverId: string;
+  readonly taskId: string;
+  readonly botId: string;
+  readonly runId: string;
+  readonly stepId: string;
+  readonly needsYouCardId: string;
+  readonly action: string;
+  readonly policyEpoch: number;
+  readonly inputResponses: Readonly<Record<string, unknown>>;
+}): string {
+  const sortedKeys = Object.keys(input.inputResponses).sort();
+  const answerTextHashes: Record<string, string> = {};
+  for (const key of sortedKeys) {
+    const val = input.inputResponses[key];
+    const answerText = typeof val === "string" ? val : JSON.stringify(val ?? null);
+    answerTextHashes[key] = createHash("sha256").update(answerText, "utf8").digest("hex");
+  }
+  return canonicalJsonSha256({
+    kind: "mcp_task_input_approval",
+    serverId: input.serverId,
+    taskId: input.taskId,
+    botId: input.botId,
+    runId: input.runId,
+    stepId: input.stepId,
+    needsYouCardId: input.needsYouCardId,
+    action: input.action,
+    policyEpoch: input.policyEpoch,
+    inputKeys: sortedKeys,
+    answerTextHashes,
+  });
+}
+
+function extractRequestedInputKeys(inputRequestsJson: string | null): ReadonlySet<string> | null {
+  if (!inputRequestsJson) return null;
+  try {
+    const parsed = JSON.parse(inputRequestsJson) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const keys = new Set<string>();
+    for (const item of parsed) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const key =
+          (item as { key?: unknown; name?: unknown }).key ?? (item as { name?: unknown }).name;
+        if (typeof key === "string" && key.trim().length > 0) {
+          keys.add(key);
+        }
+      }
+    }
+    return keys.size > 0 ? keys : null;
+  } catch {
+    return null;
+  }
+}
+
+function validateTaskInputResponses(
+  inputRequestsJson: string | null,
+  inputResponses: Readonly<Record<string, unknown>>,
+): boolean {
+  if (!inputResponses || typeof inputResponses !== "object" || Array.isArray(inputResponses)) {
+    return false;
+  }
+  const responseKeys = Object.keys(inputResponses);
+  if (responseKeys.length === 0) {
+    return false;
+  }
+  const expectedKeys = extractRequestedInputKeys(inputRequestsJson);
+  if (!expectedKeys) {
+    return true;
+  }
+  for (const key of responseKeys) {
+    if (!expectedKeys.has(key)) {
+      return false;
+    }
+  }
+  for (const reqKey of expectedKeys) {
+    if (!Object.hasOwn(inputResponses, reqKey)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function createBotRunRuntime(db: DatabaseSync, nowFn: () => number): BotRunRuntime {
@@ -165,24 +274,27 @@ function createInputRequiredCardInTx(opts: {
   readonly db: DatabaseSync;
   readonly botId: string;
   readonly runId: string;
+  readonly stepId: string;
   readonly serverId: string;
   readonly taskId: string;
   readonly inputRequests: readonly Readonly<Record<string, unknown>>[] | undefined;
   readonly nowMs: number;
 }): string {
-  const approvalId = `apr_${randomUUID().replaceAll("-", "")}`;
+  const cardId = `ny_mcp_${randomUUID().replaceAll("-", "")}`;
   const payloadSha256 = canonicalJsonSha256({
+    kind: "mcp_task_input_prompt",
     serverId: opts.serverId,
     taskId: opts.taskId,
+    stepId: opts.stepId,
     inputRequests: opts.inputRequests ?? [],
   });
   createApprovalRequestRecord(
     opts.db,
     {
-      approvalId,
+      approvalId: cardId,
       botId: opts.botId,
       runId: opts.runId,
-      actionId: `mcp_task:${opts.serverId}:${opts.taskId}`,
+      actionId: `mcp_task_prompt:${opts.serverId}:${opts.taskId}:${opts.stepId}`,
       actionClass: "write_external",
       reversible: false,
       tainted: true,
@@ -191,7 +303,7 @@ function createInputRequiredCardInTx(opts: {
     },
     opts.nowMs,
   );
-  return approvalId;
+  return cardId;
 }
 
 async function runWithBoundedTimeout<T>(
@@ -223,16 +335,64 @@ export class McpTasksRuntime {
   private readonly db: DatabaseSync;
   private readonly mcpClient: OutboundMcpClient;
   private readonly localPollIntervalMs: number;
+  private readonly pollRequestTimeoutMs: number;
   private readonly isShimAvailable?: (shimId: string) => boolean;
   private readonly now: () => number;
+  private readonly startupCheckKeys: Set<string>;
 
   constructor(opts: McpTasksRuntimeOptions) {
     this.db = opts.db;
     this.mcpClient = opts.mcpClient;
     this.localPollIntervalMs = Math.max(250, opts.localPollIntervalMs ?? 250);
+    this.pollRequestTimeoutMs = Math.max(
+      25,
+      opts.pollRequestTimeoutMs ?? DEFAULT_POLL_REQUEST_TIMEOUT_MS,
+    );
     this.isShimAvailable = opts.isShimAvailable;
     this.now = opts.now ?? Date.now;
     this.store = new McpTasksStore(opts.db, { skipSchemaInit: opts.skipSchemaInit });
+    const startup = this.store.reconcileUncertainOnStartup(this.now());
+    this.startupCheckKeys = new Set(startup.startupCheckKeys);
+  }
+
+  private async fetchRemoteTaskBounded(
+    serverId: string,
+    taskId: string,
+    timeoutMs: number,
+  ): Promise<NormalizedMcpTask> {
+    const controller = new AbortController();
+    const getRace = await runWithBoundedTimeout(
+      this.mcpClient.tasksGet({
+        serverId,
+        taskId,
+        mcpName: taskId,
+        signal: controller.signal,
+      }),
+      timeoutMs,
+      () => controller.abort(),
+    );
+    if (getRace.timedOut) {
+      throw new Error("mcp_poll_timeout");
+    }
+    let remote = getRace.value;
+    if (remote.protocolVersion === "2025-11-25" && remote.status === "completed") {
+      const resController = new AbortController();
+      const resRace = await runWithBoundedTimeout(
+        this.mcpClient.tasksResult({
+          serverId,
+          taskId,
+          mcpName: taskId,
+          signal: resController.signal,
+        }),
+        timeoutMs,
+        () => resController.abort(),
+      );
+      if (resRace.timedOut) {
+        throw new Error("mcp_poll_timeout");
+      }
+      remote = resRace.value;
+    }
+    return remote;
   }
 
   async startTaskFromToolResult(input: StartMcpTaskInput): Promise<McpTaskRecord> {
@@ -245,7 +405,8 @@ export class McpTasksRuntime {
     const inputRequestsJson =
       input.task.inputRequests !== undefined ? JSON.stringify(input.task.inputRequests) : null;
     const estoppedAtArrival =
-      isEstopFlagActive(this.db) || getRunState(this.db, input.runId) === "ESTOPPED";
+      (hasTable(this.db, "desk_flags") && isEstopFlagActive(this.db)) ||
+      getRunState(this.db, input.runId) === "ESTOPPED";
 
     const committed = runInSavepointTx(this.db, () => {
       let needsYouCardId: string | null = null;
@@ -255,6 +416,7 @@ export class McpTasksRuntime {
           db: this.db,
           botId: input.botId,
           runId: input.runId,
+          stepId: input.stepId,
           serverId: input.serverId,
           taskId: input.task.taskId,
           inputRequests: input.task.inputRequests,
@@ -317,6 +479,65 @@ export class McpTasksRuntime {
     return committed;
   }
 
+  createTaskInputApproval(input: CreateTaskInputApprovalInput): BotApproval {
+    const nowMs = this.now();
+    const actionClass = input.actionClass ?? "write_external";
+    const action = input.action ?? DEFAULT_TASK_UPDATE_ACTION;
+    const task = this.store.getTask(input.serverId, input.taskId);
+    if (!task) {
+      throw new Error("task_not_found");
+    }
+    if (task.terminalAt !== null) {
+      throw new Error("task_already_terminal");
+    }
+    if (task.status !== "input_required") {
+      throw new Error("task_not_input_required");
+    }
+    if (!task.needsYouCardId) {
+      throw new Error("missing_needs_you_card");
+    }
+    if (!validateTaskInputResponses(task.inputRequestsJson, input.inputResponses)) {
+      throw new Error("invalid_input_keys");
+    }
+    const botRow = this.db
+      .prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?")
+      .get(task.botId) as { readonly policy_epoch?: number } | undefined;
+    if (typeof botRow?.policy_epoch !== "number") {
+      throw new Error("bot_not_found");
+    }
+    const payloadSha256 = computeMcpTaskApprovalPayloadSha256({
+      serverId: task.serverId,
+      taskId: task.taskId,
+      botId: task.botId,
+      runId: task.runId,
+      stepId: task.stepId,
+      needsYouCardId: task.needsYouCardId,
+      action,
+      policyEpoch: botRow.policy_epoch,
+      inputResponses: input.inputResponses,
+    });
+    return createApprovalRequestRecord(
+      this.db,
+      {
+        approvalId: input.approvalId,
+        botId: task.botId,
+        runId: task.runId,
+        actionId: formatMcpTaskApprovalActionId({
+          serverId: task.serverId,
+          taskId: task.taskId,
+          stepId: task.stepId,
+          needsYouCardId: task.needsYouCardId,
+        }),
+        actionClass,
+        reversible: false,
+        tainted: true,
+        payloadSha256,
+        ttlSec: input.ttlSec ?? APPROVAL_CARD_TTL_SEC,
+      },
+      nowMs,
+    );
+  }
+
   async pollDueTasks(
     opts: {
       readonly maxBatch?: number;
@@ -337,7 +558,11 @@ export class McpTasksRuntime {
 
     const nowMs = this.now();
     const shimCheck = opts.isShimAvailable ?? this.isShimAvailable;
-    const due = this.store.listDueTasks(nowMs, Math.min(25, opts.maxBatch ?? 25));
+    const due = this.store.listDueTasks(
+      nowMs,
+      Math.min(25, opts.maxBatch ?? 25),
+      this.startupCheckKeys,
+    );
 
     let polled = 0;
     let completed = 0;
@@ -351,6 +576,8 @@ export class McpTasksRuntime {
       if (hasTable(this.db, "desk_flags") && isEstopFlagActive(this.db)) {
         break;
       }
+
+      this.startupCheckKeys.delete(taskCompositeKey(task.serverId, task.taskId));
 
       if (task.routeMode === "shim" && task.shimId && shimCheck && !shimCheck(task.shimId)) {
         const closed = runInSavepointTx(this.db, () => {
@@ -387,26 +614,25 @@ export class McpTasksRuntime {
 
       const runStateBeforePoll = getRunState(this.db, task.runId);
       if (runStateBeforePoll === "ESTOPPED" || task.stopRequestedAt !== null) {
-        await this.cancelSingleTaskBounded(task, DEFAULT_ESTOP_CANCEL_TIMEOUT_MS);
-        stopped += 1;
+        polled += 1;
+        const confirmed = await this.confirmOrCancelStopRequestedTask(
+          task,
+          this.pollRequestTimeoutMs,
+        );
+        if (confirmed) {
+          stopped += 1;
+        }
         continue;
       }
 
       polled += 1;
       let remote: NormalizedMcpTask;
       try {
-        remote = await this.mcpClient.tasksGet({
-          serverId: task.serverId,
-          taskId: task.taskId,
-          mcpName: task.toolName,
-        });
-        if (remote.protocolVersion === "2025-11-25" && remote.status === "completed") {
-          remote = await this.mcpClient.tasksResult({
-            serverId: task.serverId,
-            taskId: task.taskId,
-            mcpName: task.toolName,
-          });
-        }
+        remote = await this.fetchRemoteTaskBounded(
+          task.serverId,
+          task.taskId,
+          this.pollRequestTimeoutMs,
+        );
       } catch (err) {
         const currentNow = this.now();
         if (task.expiresAt !== null && task.expiresAt <= currentNow) {
@@ -460,8 +686,9 @@ export class McpTasksRuntime {
           latest.stopRequestedAt !== null ||
           (hasTable(this.db, "desk_flags") && isEstopFlagActive(this.db))
         ) {
-          this.store.markStoppedIfNonTerminal(latest.serverId, latest.taskId, applyNow);
-          return "stopped" as const;
+          this.store.markStopRequestedIfUnset(latest.serverId, latest.taskId, applyNow);
+          transitionRunEstoppedInTx(this.db, latest.runId, "E_ESTOP", this.now);
+          return "stop_pending" as const;
         }
 
         let nextSendIntentState = latest.sendIntentState;
@@ -487,6 +714,7 @@ export class McpTasksRuntime {
               db: this.db,
               botId: latest.botId,
               runId: latest.runId,
+              stepId: latest.stepId,
               serverId: latest.serverId,
               taskId: latest.taskId,
               inputRequests: remote.inputRequests,
@@ -531,7 +759,7 @@ export class McpTasksRuntime {
             remote.status === "failed"
               ? JSON.stringify({
                   code: "remote_task_failed",
-                  message: remote.statusMessage ?? "failed",
+                  statusClass: "remote",
                 })
               : latest.errorJson,
           nowMs: applyNow,
@@ -570,11 +798,8 @@ export class McpTasksRuntime {
 
     const nowMs = this.now();
     const sendIntentId = `intent_${randomUUID().replaceAll("-", "")}`;
-    const payloadSha256 = canonicalJsonSha256({
-      serverId: input.serverId,
-      taskId: input.taskId,
-      inputResponses: input.inputResponses,
-    });
+    const actionClass = input.actionClass ?? "write_external";
+    const action = input.action ?? DEFAULT_TASK_UPDATE_ACTION;
 
     const txStep = runInSavepointTx(this.db, () => {
       const task = this.store.getTask(input.serverId, input.taskId);
@@ -590,23 +815,63 @@ export class McpTasksRuntime {
       if (task.status !== "input_required") {
         return { ok: false as const, code: "task_not_input_required" };
       }
+      if (!task.needsYouCardId) {
+        return { ok: false as const, code: "missing_needs_you_card" };
+      }
+      if (input.needsYouCardId !== undefined && input.needsYouCardId !== task.needsYouCardId) {
+        return { ok: false as const, code: "needs_you_card_mismatch" };
+      }
+      if (
+        (input.botId !== undefined && input.botId !== task.botId) ||
+        (input.runId !== undefined && input.runId !== task.runId) ||
+        (input.stepId !== undefined && input.stepId !== task.stepId)
+      ) {
+        return { ok: false as const, code: "task_owner_mismatch" };
+      }
       if (task.sendIntentState === "pending" || task.sendIntentState === "sent") {
         return { ok: false as const, code: "send_intent_in_flight" };
       }
+      if (task.sendIntentState === "reconcile_required") {
+        return { ok: false as const, code: "reconcile_required" };
+      }
+      if (!validateTaskInputResponses(task.inputRequestsJson, input.inputResponses)) {
+        return { ok: false as const, code: "invalid_input_keys" };
+      }
 
-      const approvalPayloadRow = this.db
-        .prepare("SELECT payload_sha256, action_class FROM bot_approvals WHERE approval_id = ?")
-        .get(input.approvalId) as { payload_sha256?: string; action_class?: string } | undefined;
-      if (!approvalPayloadRow?.payload_sha256) {
+      const expectedActionId = formatMcpTaskApprovalActionId({
+        serverId: task.serverId,
+        taskId: task.taskId,
+        stepId: task.stepId,
+        needsYouCardId: task.needsYouCardId,
+      });
+      const approvalActionRow = this.db
+        .prepare("SELECT action_id FROM bot_approvals WHERE approval_id = ?")
+        .get(input.approvalId) as { action_id?: string } | undefined;
+      if (!approvalActionRow?.action_id) {
         return { ok: false as const, code: "not_consumable" };
       }
+      if (approvalActionRow.action_id !== expectedActionId) {
+        return { ok: false as const, code: "needs_you_card_mismatch" };
+      }
+
+      const expectedPayloadSha256 = computeMcpTaskApprovalPayloadSha256({
+        serverId: task.serverId,
+        taskId: task.taskId,
+        botId: task.botId,
+        runId: task.runId,
+        stepId: task.stepId,
+        needsYouCardId: task.needsYouCardId,
+        action,
+        policyEpoch: input.policyEpoch,
+        inputResponses: input.inputResponses,
+      });
 
       const consumed = consumeApprovalRecord(this.db, {
         approvalId: input.approvalId,
-        botId: input.botId,
-        runId: input.runId,
-        actionClass: input.actionClass ?? approvalPayloadRow.action_class ?? "write_external",
-        payloadSha256: approvalPayloadRow.payload_sha256,
+        botId: task.botId,
+        runId: task.runId,
+        actionClass,
+        payloadSha256: expectedPayloadSha256,
         policyEpoch: input.policyEpoch,
         nowMs,
       });
@@ -623,11 +888,25 @@ export class McpTasksRuntime {
                updated_at = ?
            WHERE server_id = ?
              AND task_id = ?
+             AND bot_id = ?
+             AND run_id = ?
+             AND step_id = ?
+             AND needs_you_card_id = ?
              AND terminal_at IS NULL
              AND status = 'input_required'
-             AND (send_intent_state IS NULL OR send_intent_state = 'reconcile_required')`,
+             AND send_intent_state IS NULL`,
         )
-        .run(sendIntentId, payloadSha256, nowMs, input.serverId, input.taskId);
+        .run(
+          sendIntentId,
+          expectedPayloadSha256,
+          nowMs,
+          task.serverId,
+          task.taskId,
+          task.botId,
+          task.runId,
+          task.stepId,
+          task.needsYouCardId,
+        );
 
       if (Number(upd.changes) !== 1) {
         throw new Error("task_send_intent_cas_failed");
@@ -662,22 +941,21 @@ export class McpTasksRuntime {
     });
 
     try {
-      if (input.simulateCrashBeforeAck) {
-        await this.mcpClient.tasksUpdate({
+      const controller = new AbortController();
+      const updateRace = await runWithBoundedTimeout(
+        this.mcpClient.tasksUpdate({
           serverId: input.serverId,
           taskId: input.taskId,
           inputResponses: input.inputResponses,
-          mcpName: txStep.task.toolName,
-        });
-        throw new Error("simulated_crash_before_ack");
+          mcpName: input.taskId,
+          signal: controller.signal,
+        }),
+        this.pollRequestTimeoutMs,
+        () => controller.abort(),
+      );
+      if (updateRace.timedOut || input.simulateCrashBeforeAck) {
+        throw new Error(updateRace.timedOut ? "mcp_update_timeout" : "simulated_crash_before_ack");
       }
-
-      await this.mcpClient.tasksUpdate({
-        serverId: input.serverId,
-        taskId: input.taskId,
-        inputResponses: input.inputResponses,
-        mcpName: txStep.task.toolName,
-      });
     } catch {
       this.store.transitionSendIntentState({
         serverId: input.serverId,
@@ -701,11 +979,11 @@ export class McpTasksRuntime {
     });
 
     try {
-      const remote = await this.mcpClient.tasksGet({
-        serverId: input.serverId,
-        taskId: input.taskId,
-        mcpName: txStep.task.toolName,
-      });
+      const remote = await this.fetchRemoteTaskBounded(
+        input.serverId,
+        input.taskId,
+        this.pollRequestTimeoutMs,
+      );
       const reconcileNow = this.now();
       runInSavepointTx(this.db, () => {
         const latest = this.store.getTask(input.serverId, input.taskId);
@@ -715,7 +993,8 @@ export class McpTasksRuntime {
           getRunState(this.db, latest.runId) === "ESTOPPED" ||
           (hasTable(this.db, "desk_flags") && isEstopFlagActive(this.db))
         ) {
-          this.store.markStoppedIfNonTerminal(latest.serverId, latest.taskId, reconcileNow);
+          this.store.markStopRequestedIfUnset(latest.serverId, latest.taskId, reconcileNow);
+          transitionRunEstoppedInTx(this.db, latest.runId, "E_ESTOP", this.now);
           return;
         }
         const effectivePollIntervalMs = computeEffectivePollIntervalMs(
@@ -748,7 +1027,7 @@ export class McpTasksRuntime {
             remote.status === "failed"
               ? JSON.stringify({
                   code: "remote_task_failed",
-                  message: remote.statusMessage ?? "failed",
+                  statusClass: "remote",
                 })
               : latest.errorJson,
           nowMs: reconcileNow,
@@ -765,33 +1044,123 @@ export class McpTasksRuntime {
     return { ok: true, sendIntentId, task: updated };
   }
 
+  async updateTaskGated(input: {
+    readonly serverId: string;
+    readonly taskId: string;
+    readonly inputResponses: Readonly<Record<string, unknown>>;
+    readonly approvalId?: string;
+    readonly botId?: string;
+    readonly runId?: string;
+    readonly stepId?: string;
+    readonly needsYouCardId?: string;
+    readonly policyEpoch?: number;
+    readonly action?: string;
+    readonly actionClass?: "write_external" | "bot_contact";
+  }): Promise<SubmitTaskApprovalResult> {
+    if (!input.approvalId || typeof input.policyEpoch !== "number") {
+      return { ok: false, code: "approval_required" };
+    }
+    return this.submitTaskApprovalResponse({
+      serverId: input.serverId,
+      taskId: input.taskId,
+      approvalId: input.approvalId,
+      botId: input.botId,
+      runId: input.runId,
+      stepId: input.stepId,
+      needsYouCardId: input.needsYouCardId,
+      policyEpoch: input.policyEpoch,
+      inputResponses: input.inputResponses,
+      action: input.action,
+      actionClass: input.actionClass,
+    });
+  }
+
   private async cancelSingleTaskBounded(
     task: McpTaskRecord,
     perTaskTimeoutMs: number,
   ): Promise<boolean> {
     const controller = new AbortController();
-    let succeeded = false;
+    let confirmedTerminalStatus: "stopped" | "completed" | "failed" | null = null;
+    let remoteResultSha256: string | null = null;
+    let remoteIsError = false;
     try {
       const race = await runWithBoundedTimeout(
         this.mcpClient.tasksCancel({
           serverId: task.serverId,
           taskId: task.taskId,
-          mcpName: task.toolName,
+          mcpName: task.taskId,
           signal: controller.signal,
         }),
         perTaskTimeoutMs,
         () => controller.abort(),
       );
-      succeeded = !race.timedOut;
+      if (!race.timedOut && isTerminalTaskStatus(race.value.status)) {
+        confirmedTerminalStatus = race.value.status as "stopped" | "completed" | "failed";
+        remoteIsError = race.value.isError === true;
+        if (race.value.content !== undefined) {
+          remoteResultSha256 = canonicalJsonSha256(race.value.content);
+        }
+      }
     } catch {
-      succeeded = false;
+      confirmedTerminalStatus = null;
     }
     const stopNow = this.now();
     runInSavepointTx(this.db, () => {
-      this.store.markStoppedIfNonTerminal(task.serverId, task.taskId, stopNow);
       transitionRunEstoppedInTx(this.db, task.runId, "E_ESTOP", this.now);
+      if (confirmedTerminalStatus !== null) {
+        this.store.markTerminalConfirmed(
+          task.serverId,
+          task.taskId,
+          confirmedTerminalStatus,
+          stopNow,
+          {
+            preserveStopRequestedAt: true,
+            resultSha256: remoteResultSha256,
+            resultIsError: remoteIsError,
+          },
+        );
+      } else {
+        this.store.markStopRequestedIfUnset(task.serverId, task.taskId, stopNow);
+        this.store.bumpNextPollIfNonTerminal(
+          task.serverId,
+          task.taskId,
+          stopNow + task.effectivePollIntervalMs,
+          stopNow,
+        );
+      }
     });
-    return succeeded;
+    return confirmedTerminalStatus !== null;
+  }
+
+  private async confirmOrCancelStopRequestedTask(
+    task: McpTaskRecord,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    try {
+      const remote = await this.fetchRemoteTaskBounded(task.serverId, task.taskId, timeoutMs);
+      if (isTerminalTaskStatus(remote.status)) {
+        const confirmNow = this.now();
+        runInSavepointTx(this.db, () => {
+          transitionRunEstoppedInTx(this.db, task.runId, "E_ESTOP", this.now);
+          this.store.markTerminalConfirmed(
+            task.serverId,
+            task.taskId,
+            remote.status as "stopped" | "completed" | "failed",
+            confirmNow,
+            {
+              preserveStopRequestedAt: true,
+              resultSha256:
+                remote.content !== undefined ? canonicalJsonSha256(remote.content) : null,
+              resultIsError: remote.isError === true,
+            },
+          );
+        });
+        return true;
+      }
+    } catch {
+      return this.cancelSingleTaskBounded(task, timeoutMs);
+    }
+    return this.cancelSingleTaskBounded(task, timeoutMs);
   }
 
   async handleEstop(
@@ -805,7 +1174,7 @@ export class McpTasksRuntime {
       const claimed: McpTaskRecord[] = [];
       for (const task of candidates) {
         if (this.store.markStopRequestedIfUnset(task.serverId, task.taskId, nowMs)) {
-          claimed.push(task);
+          claimed.push({ ...task, stopRequestedAt: nowMs });
         }
         transitionRunEstoppedInTx(this.db, task.runId, "E_ESTOP", this.now);
       }
@@ -815,17 +1184,16 @@ export class McpTasksRuntime {
     let cancelSucceeded = 0;
     let stoppedTasks = 0;
     for (const task of toCancel) {
-      const ok = await this.cancelSingleTaskBounded(task, perTaskTimeoutMs);
-      if (ok) cancelSucceeded += 1;
-      stoppedTasks += 1;
+      const confirmed = await this.cancelSingleTaskBounded(task, perTaskTimeoutMs);
+      if (confirmed) {
+        cancelSucceeded += 1;
+        stoppedTasks += 1;
+      }
     }
 
     const residualStopRequested = this.store.listStopRequestedNonTerminal();
     for (const task of residualStopRequested) {
       runInSavepointTx(this.db, () => {
-        if (this.store.markStoppedIfNonTerminal(task.serverId, task.taskId, this.now())) {
-          stoppedTasks += 1;
-        }
         transitionRunEstoppedInTx(this.db, task.runId, "E_ESTOP", this.now);
       });
     }
@@ -849,10 +1217,11 @@ export class McpTasksRuntime {
         .prepare(
           `UPDATE bot_mcp_tasks
            SET send_intent_state = 'reconcile_required',
+               next_poll_at = MIN(next_poll_at, ?),
                updated_at = ?
            WHERE terminal_at IS NULL`,
         )
-        .run(nowMs);
+        .run(nowMs, nowMs);
 
       let voidedApprovals = 0;
       if (hasTable(this.db, "bot_approvals")) {
@@ -867,6 +1236,7 @@ export class McpTasksRuntime {
       let needsYouRuns = 0;
       const seenRunIds = new Set<string>();
       for (const row of nonTerminal) {
+        this.startupCheckKeys.add(taskCompositeKey(row.server_id, row.task_id));
         if (seenRunIds.has(row.run_id)) continue;
         seenRunIds.add(row.run_id);
         if (

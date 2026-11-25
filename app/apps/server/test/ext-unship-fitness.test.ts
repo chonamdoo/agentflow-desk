@@ -1,10 +1,24 @@
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ExtensionManifestSchema } from "@codeden/contracts";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  approveRequestRecord,
+  createApprovalRequestRecord,
+} from "../src/bots/core/bot-approvals-store";
+import { OutboundMcpClient } from "../src/bots/mcp-client";
 import { openDatabase } from "../src/db/client";
 import {
   assertUntrustedImportBlocked,
@@ -12,12 +26,16 @@ import {
   ExtensionHost,
   evaluateCapabilityGate,
   type LoadedExtensionDescriptor,
+  loadBuiltinExtensions,
+  resolveBuiltinExtensionsDir,
   ShimRegistry,
   UnregisteredShimError,
 } from "../src/extensions";
 import { createMcpHandler } from "../src/mcp/endpoint";
 import type { ToolRegistry } from "../src/mcp/registry";
 import { McpTokenStore } from "../src/mcp/tokens";
+import { startServer } from "../src/server";
+import type { RunningServer } from "../src/server-types";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
 const REPO_EXTENSIONS_DIR = join(REPO_ROOT, "extensions");
@@ -40,12 +58,14 @@ function sha256(text: string): string {
 
 function seedBotAndRun(
   db: ReturnType<typeof openDatabase>["client"],
-  opts: { botId: string; runId: string; nowMs: number },
+  opts: { botId: string; runId: string; nowMs: number; skipBotInsert?: boolean },
 ) {
-  db.prepare(
-    `INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, policy_epoch, state, created_at, updated_at)
-     VALUES (?, ?, ?, 'specialist', 'ops', ?, 1, 1, 1, 'active', ?, ?)`,
-  ).run(opts.botId, `slug-${opts.botId}`, opts.botId, sha256(opts.botId), opts.nowMs, opts.nowMs);
+  if (!opts.skipBotInsert) {
+    db.prepare(
+      `INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, policy_epoch, state, created_at, updated_at)
+       VALUES (?, ?, ?, 'specialist', 'ops', ?, 1, 1, 1, 'active', ?, ?)`,
+    ).run(opts.botId, `slug-${opts.botId}`, opts.botId, sha256(opts.botId), opts.nowMs, opts.nowMs);
+  }
 
   db.prepare(
     `INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at)
@@ -83,19 +103,36 @@ function insertNonTerminalShimTask(
 
 function insertStagedSkill(
   db: ReturnType<typeof openDatabase>["client"],
-  opts: { stagingId: string; botId: string; serverId: string; shimId: string; nowMs: number },
+  opts: {
+    stagingId: string;
+    botId: string;
+    serverId: string;
+    routeMode?: "native" | "shim";
+    shimId?: string | null;
+    runId?: string | null;
+    approvalId?: string | null;
+    nowMs: number;
+  },
 ) {
   db.prepare(
     `INSERT INTO bot_skill_staging (
        staging_id, bot_id, server_id, skill_uri, manifest_sha256, tree_sha256, is_dynamic, files_json, status, created_at, updated_at
-     ) VALUES (?, ?, ?, 'skill://remote/test/SKILL.md', ?, ?, 0, ?, 'staged', ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'staged', ?, ?)`,
   ).run(
     opts.stagingId,
     opts.botId,
     opts.serverId,
-    sha256("manifest"),
-    sha256("tree"),
-    JSON.stringify({ routeMode: "shim", shimId: opts.shimId, files: ["SKILL.md"] }),
+    `skill://remote/${opts.stagingId}/SKILL.md`,
+    sha256(`manifest-${opts.stagingId}`),
+    sha256(`tree-${opts.stagingId}`),
+    JSON.stringify({
+      schema: 1,
+      routeMode: opts.routeMode ?? "shim",
+      shimId: opts.shimId ?? null,
+      runId: opts.runId ?? null,
+      approvalId: opts.approvalId ?? null,
+      files: [{ relPath: "SKILL.md" }],
+    }),
     opts.nowMs,
     opts.nowMs,
   );
@@ -103,9 +140,15 @@ function insertStagedSkill(
 
 describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP & 4-way unship fitness", () => {
   const tempDirs: string[] = [];
+  const openServers: RunningServer[] = [];
 
-  afterEach(() => {
+  afterEach(async () => {
     delete process.env.AFDESK_B_OFF;
+    delete process.env.AFDESK_PACKAGED;
+    while (openServers.length > 0) {
+      const srv = openServers.pop();
+      if (srv) await srv.close({ stopRunner: false });
+    }
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
       if (dir) rmSync(dir, { recursive: true, force: true });
@@ -118,7 +161,7 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
     return dir;
   }
 
-  it("validates built-in manifests, enforces L14 capability gate, fails closed on unknown shim, and passes opaque metadata", async () => {
+  it("validates built-in manifests, enforces L14 capability gate, fails closed on unwired native & unknown shim, and checks M03 symlink/root hardening", async () => {
     for (const id of ["ext-mcp-tasks", "ext-mcp-skills", "ext-mcp-files"] as const) {
       const raw = JSON.parse(readFileSync(join(REPO_EXTENSIONS_DIR, id, "extension.json"), "utf8"));
       const parsed = ExtensionManifestSchema.parse(raw);
@@ -129,8 +172,49 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
     const dbConn = openDatabase(join(tempHome, "agentflow.db"));
     const nowMs = Date.UTC(2026, 10, 25, 12, 0, 0);
 
+    const unwiredNativeHost = new ExtensionHost({
+      extensionsDir: REPO_EXTENSIONS_DIR,
+      now: () => nowMs,
+    });
+    await unwiredNativeHost.init();
+    const failClosedNative = await unwiredNativeHost.invokeExtension(
+      "io.modelcontextprotocol/tasks",
+      {
+        protocolVersion: "2026-07-28",
+        capabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
+      },
+      { operation: "tasks/get", serverId: "srv-1", taskId: "t-native" },
+    );
+    expect(failClosedNative).toEqual({
+      ok: false,
+      mode: "unavailable",
+      capability: "io.modelcontextprotocol/tasks",
+      code: "capability_unavailable",
+    });
+
+    const nativeClient = new OutboundMcpClient(
+      {
+        async send(req) {
+          if (req.method === "tasks/get") {
+            return {
+              resultType: "task",
+              taskId: String(req.params.taskId ?? "t-native"),
+              status: "working",
+              ttlMs: 30_000,
+            };
+          }
+          if (req.method === "skills/list") {
+            return { skills: [] };
+          }
+          throw new Error(`unexpected ${req.method}`);
+        },
+      },
+      [{ serverId: "srv-1", protocolVersion: "2026-07-28" }],
+    );
+
     const host = new ExtensionHost({
       extensionsDir: REPO_EXTENSIONS_DIR,
+      mcpClient: nativeClient,
       now: () => nowMs,
       ports: {
         taskLedger: {
@@ -179,9 +263,13 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
         protocolVersion: "2026-07-28",
         capabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
       },
-      { operation: "tasks/get" },
+      { operation: "tasks/get", serverId: "srv-1", taskId: "t-native" },
     );
-    expect(nativeRes).toMatchObject({ ok: true, mode: "native" });
+    expect(nativeRes).toMatchObject({
+      ok: true,
+      mode: "native",
+      task: { taskId: "t-native", status: "working" },
+    });
 
     const tasksShimRes = await host.invokeExtension(
       "io.modelcontextprotocol/tasks",
@@ -252,6 +340,22 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
       bypassed: 0,
       firings: 1,
     });
+
+    const symlinkWorkDir = makeTempDir("afdesk-ext-symlink-");
+    const symTargetFile = join(symlinkWorkDir, "evil.mjs");
+    writeFileSync(symTargetFile, 'throw new Error("symlink_imported");\n', "utf8");
+    const extRootWithSym = join(symlinkWorkDir, "extensions");
+    cpSync(REPO_EXTENSIONS_DIR, extRootWithSym, { recursive: true });
+    rmSync(join(extRootWithSym, "ext-mcp-tasks", "index.mjs"), { force: true });
+    symlinkSync(symTargetFile, join(extRootWithSym, "ext-mcp-tasks", "index.mjs"));
+    const symLoaded = await loadBuiltinExtensions({ extensionsDir: extRootWithSym });
+    expect(symLoaded.errors).toContainEqual({
+      extensionId: "ext-mcp-tasks",
+      code: "symlink_forbidden",
+    });
+    expect(symLoaded.extensions.has("io.modelcontextprotocol/tasks")).toBe(false);
+
+    expect(resolveBuiltinExtensionsDir(undefined, { AFDESK_PACKAGED: "1" })).toBeNull();
 
     process.env.AFDESK_B_OFF = "1";
     const bOffHost = new ExtensionHost({ extensionsDir: REPO_EXTENSIONS_DIR });
@@ -336,10 +440,47 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
     expect(report.insufficientExposure).toEqual(["mcp_files_polyfill", "mcp_skills_polyfill"]);
     expect(report.unknownShims).toEqual(["ghost_shim"]);
 
+    const bucketDbConn = openDatabase(join(makeTempDir("afdesk-m02-"), "m02.db"));
+    try {
+      const midDayStartMs = Date.UTC(2026, 10, 24, 10, 0, 0);
+      const regGapFree = new ShimRegistry(undefined, {
+        observedSinceMs: Date.UTC(2026, 10, 23, 0, 0, 0),
+      });
+      regGapFree.recordEvaluation("mcp_tasks_polyfill", "native", "2026-11-23");
+      regGapFree.recordEvaluation("mcp_tasks_polyfill", "native", "2026-11-24");
+      regGapFree.flushToDb(bucketDbConn.client);
+      regGapFree.markCompletedBucketsBefore(bucketDbConn.client, "2026-11-25");
+      const sealedRows = regGapFree.readRowsFromDb(bucketDbConn.client);
+      expect(sealedRows.every((r) => r.bucketComplete === true)).toBe(true);
+
+      const partialDbConn = openDatabase(join(makeTempDir("afdesk-m02-gap-"), "m02gap.db"));
+      try {
+        const regWithGap = new ShimRegistry(undefined, { observedSinceMs: midDayStartMs });
+        regWithGap.recordEvaluation("mcp_skills_polyfill", "native", "2026-11-24");
+        regWithGap.flushToDb(partialDbConn.client);
+        regWithGap.markCompletedBucketsBefore(partialDbConn.client, "2026-11-25");
+        const partialRows = regWithGap.readRowsFromDb(partialDbConn.client);
+        expect(partialRows[0]?.bucketComplete).toBe(false);
+        const gapReport = computeShimReport({
+          today: "2026-11-25",
+          zeroDays: 1,
+          minEvaluations: 1,
+          registry: [...regWithGap.list()],
+          rows: partialRows,
+        });
+        expect(gapReport.insufficientExposure).toContain("mcp_skills_polyfill");
+        expect(gapReport.candidates).not.toContain("mcp_skills_polyfill");
+      } finally {
+        partialDbConn.close();
+      }
+    } finally {
+      bucketDbConn.close();
+    }
+
     dbConn.close();
   });
 
-  it("handles 4-way rm -rf unship cleanly without orphans or silent fallback, preserving remaining shims and native", async () => {
+  it("handles 4-way rm -rf unship with real server start/call/restart without orphans or silent fallback, preserving native, remaining shims, and unrelated runs", async () => {
     const deletionSets: ReadonlyArray<ReadonlyArray<string>> = [
       ["ext-mcp-tasks"],
       ["ext-mcp-skills"],
@@ -349,6 +490,8 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
 
     for (const deleted of deletionSets) {
       const workDir = makeTempDir("afdesk-unship-4way-");
+      const dataDir = join(workDir, "data");
+      mkdirSync(dataDir, { recursive: true });
       const extCopy = join(workDir, "extensions");
       cpSync(REPO_EXTENSIONS_DIR, extCopy, { recursive: true });
       for (const name of deleted) {
@@ -356,10 +499,19 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
         expect(existsSync(join(extCopy, name))).toBe(false);
       }
 
-      const dbConn = openDatabase(join(workDir, "agentflow.db"));
+      const dbPath = join(dataDir, "agentflow.db");
+      const dbConn = openDatabase(dbPath);
       const nowMs = Date.UTC(2026, 10, 25, 13, 0, 0);
       seedBotAndRun(dbConn.client, { botId: "bot-tasks", runId: "run-tasks", nowMs });
+      seedBotAndRun(dbConn.client, {
+        botId: "bot-tasks",
+        runId: "run-unrelated",
+        nowMs,
+        skipBotInsert: true,
+      });
       seedBotAndRun(dbConn.client, { botId: "bot-skills", runId: "run-skills", nowMs });
+      seedBotAndRun(dbConn.client, { botId: "bot-native", runId: "run-native", nowMs });
+
       insertNonTerminalShimTask(dbConn.client, {
         serverId: "srv-1",
         taskId: "task-live-1",
@@ -368,17 +520,197 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
         shimId: "mcp_tasks_polyfill",
         nowMs,
       });
+
+      const aprShim = createApprovalRequestRecord(
+        dbConn.client,
+        {
+          botId: "bot-skills",
+          runId: "run-skills",
+          actionId: "promote-shim-skill",
+          actionClass: "write_scoped",
+          payloadSha256: sha256("apr-shim"),
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+      approveRequestRecord(dbConn.client, aprShim.approvalId, {
+        approvedBy: "owner",
+        channel: "desktop",
+        paired: true,
+        biometricVerified: true,
+        nowMs,
+      });
       insertStagedSkill(dbConn.client, {
         stagingId: "stg-live-1",
         botId: "bot-skills",
         serverId: "srv-1",
+        routeMode: "shim",
         shimId: "mcp_skills_polyfill",
+        runId: "run-skills",
+        approvalId: aprShim.approvalId,
         nowMs,
       });
 
-      const host = new ExtensionHost({
+      const aprNative = createApprovalRequestRecord(
+        dbConn.client,
+        {
+          botId: "bot-native",
+          runId: "run-native",
+          actionId: "promote-native-skill",
+          actionClass: "write_scoped",
+          payloadSha256: sha256("apr-native"),
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+      approveRequestRecord(dbConn.client, aprNative.approvalId, {
+        approvedBy: "owner",
+        channel: "desktop",
+        paired: true,
+        biometricVerified: true,
+        nowMs,
+      });
+      insertStagedSkill(dbConn.client, {
+        stagingId: "stg-native-1",
+        botId: "bot-native",
+        serverId: "srv-native",
+        routeMode: "native",
+        shimId: null,
+        runId: "run-native",
+        approvalId: aprNative.approvalId,
+        nowMs,
+      });
+
+      const unshipHost = new ExtensionHost({
         extensionsDir: extCopy,
         now: () => nowMs + 1000,
+      });
+      await unshipHost.init();
+      const preBootReconcile = unshipHost.reconcileUnshipped(dbConn.client);
+
+      if (deleted.includes("ext-mcp-tasks")) {
+        expect(preBootReconcile.closedTaskIds).toContain("task-live-1");
+        expect(preBootReconcile.transitionedRunIds).toContain("run-tasks");
+        const taskRow = dbConn.client
+          .prepare(
+            "SELECT status, terminal_at, error_json FROM bot_mcp_tasks WHERE task_id = 'task-live-1'",
+          )
+          .get() as { status: string; terminal_at: number | null; error_json: string };
+        expect(taskRow.status).toBe("failed");
+        expect(taskRow.terminal_at).not.toBeNull();
+        expect(JSON.parse(taskRow.error_json)).toMatchObject({ code: "capability_unavailable" });
+        const runRow = dbConn.client
+          .prepare("SELECT state FROM bot_runs WHERE run_id = 'run-tasks'")
+          .get() as { state: string };
+        expect(runRow.state).toBe("NEEDS_YOU");
+      } else {
+        expect(preBootReconcile.closedTaskIds).not.toContain("task-live-1");
+        const runRow = dbConn.client
+          .prepare("SELECT state FROM bot_runs WHERE run_id = 'run-tasks'")
+          .get() as { state: string };
+        expect(runRow.state).toBe("RUNNING");
+      }
+
+      const unrelatedPreBoot = dbConn.client
+        .prepare("SELECT state FROM bot_runs WHERE run_id = 'run-unrelated'")
+        .get() as { state: string };
+      expect(unrelatedPreBoot.state).toBe("RUNNING");
+
+      const nativeStgPre = dbConn.client
+        .prepare("SELECT status FROM bot_skill_staging WHERE staging_id = 'stg-native-1'")
+        .get() as { status: string };
+      expect(nativeStgPre.status).toBe("staged");
+      const nativeRunPre = dbConn.client
+        .prepare("SELECT state FROM bot_runs WHERE run_id = 'run-native'")
+        .get() as { state: string };
+      expect(nativeRunPre.state).toBe("RUNNING");
+      const nativeAprPre = dbConn.client
+        .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+        .get(aprNative.approvalId) as { status: string };
+      expect(nativeAprPre.status).toBe("approved");
+
+      if (deleted.includes("ext-mcp-skills")) {
+        expect(preBootReconcile.rejectedStagingIds).toContain("stg-live-1");
+        expect(preBootReconcile.transitionedRunIds).toContain("run-skills");
+        const shimStgRow = dbConn.client
+          .prepare("SELECT status FROM bot_skill_staging WHERE staging_id = 'stg-live-1'")
+          .get() as { status: string };
+        expect(shimStgRow.status).toBe("rejected");
+        const runRow = dbConn.client
+          .prepare("SELECT state FROM bot_runs WHERE run_id = 'run-skills'")
+          .get() as { state: string };
+        expect(runRow.state).toBe("NEEDS_YOU");
+        const shimAprRow = dbConn.client
+          .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+          .get(aprShim.approvalId) as { status: string };
+        expect(shimAprRow.status).toBe("void");
+      } else {
+        const shimAprRow = dbConn.client
+          .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+          .get(aprShim.approvalId) as { status: string };
+        expect(shimAprRow.status).toBe("approved");
+      }
+
+      dbConn.close();
+
+      const srv1 = await startServer({
+        port: 0,
+        dataDir,
+        token: "unship-4way-token",
+        runner: false,
+        secrets: "memory",
+        checkSetupOnStart: false,
+        extensionsDir: extCopy,
+      });
+      openServers.push(srv1);
+
+      const statusRes = await fetch(`${srv1.url}/api/bots/status`, {
+        headers: { authorization: "Bearer unship-4way-token" },
+      });
+      expect(statusRes.status).toBe(200);
+      const statusJson = (await statusRes.json()) as { loadedExtensions: string[] };
+      for (const delId of deleted) {
+        expect(statusJson.loadedExtensions).not.toContain(delId);
+      }
+
+      const host = srv1.extensionHost;
+      expect(host).toBeDefined();
+      if (!host) return;
+
+      const capByExt = new Map<
+        string,
+        | "io.modelcontextprotocol/tasks"
+        | "io.modelcontextprotocol/skills"
+        | "io.modelcontextprotocol/files"
+      >([
+        ["ext-mcp-tasks", "io.modelcontextprotocol/tasks"],
+        ["ext-mcp-skills", "io.modelcontextprotocol/skills"],
+        ["ext-mcp-files", "io.modelcontextprotocol/files"],
+      ]);
+
+      const rpcNativeClient = new OutboundMcpClient(
+        {
+          async send(req) {
+            if (req.method === "tasks/get") {
+              return {
+                resultType: "task",
+                taskId: String(req.params.taskId ?? "t-native"),
+                status: "working",
+                ttlMs: 30_000,
+              };
+            }
+            if (req.method === "skills/list") {
+              return { skills: [] };
+            }
+            throw new Error(`unexpected ${req.method}`);
+          },
+        },
+        [{ serverId: "srv-1", protocolVersion: "2026-07-28" }],
+      );
+      const nativeCheckHost = new ExtensionHost({
+        extensionsDir: extCopy,
+        mcpClient: rpcNativeClient,
+        nativeInvoke: async (cap) => ({ ok: true, mode: "native", capability: cap }),
         ports: {
           taskLedger: {
             createTask: async (input) => ({ taskId: input.taskId, status: "working" }),
@@ -397,26 +729,17 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
           },
         },
       });
-      await host.init();
-
-      const reconcile = host.reconcileUnshipped(dbConn.client);
-
-      const capByExt = new Map<
-        string,
-        | "io.modelcontextprotocol/tasks"
-        | "io.modelcontextprotocol/skills"
-        | "io.modelcontextprotocol/files"
-      >([
-        ["ext-mcp-tasks", "io.modelcontextprotocol/tasks"],
-        ["ext-mcp-skills", "io.modelcontextprotocol/skills"],
-        ["ext-mcp-files", "io.modelcontextprotocol/files"],
-      ]);
+      await nativeCheckHost.init();
 
       for (const [extId, cap] of capByExt) {
-        const nativeCall = await host.invokeExtension(
+        const nativeCall = await nativeCheckHost.invokeExtension(
           cap,
           { protocolVersion: "2026-07-28", capabilities: { extensions: { [cap]: {} } } },
-          { operation: "noop" },
+          {
+            operation: cap === "io.modelcontextprotocol/tasks" ? "tasks/get" : "noop",
+            serverId: "srv-1",
+            taskId: "t-native",
+          },
         );
         expect(nativeCall).toMatchObject({ ok: true, mode: "native" });
 
@@ -435,18 +758,28 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
                     uploads: [{ field: "f", url: "https://example.com/u", method: "PUT" }],
                   },
                 };
-        const shimCall = await host.invokeExtension(cap, { capabilities: {} }, req);
+        const shimCall = await nativeCheckHost.invokeExtension(cap, { capabilities: {} }, req);
+        let srvShimCall: Record<string, unknown>;
+        try {
+          srvShimCall = await host.invokeExtension(cap, { capabilities: {} }, req);
+        } catch (err) {
+          srvShimCall = {
+            ok: false,
+            code: err instanceof Error ? err.message : "upstream_error",
+          };
+        }
         if (deleted.includes(extId)) {
           expect(shimCall).toMatchObject({ ok: false, code: "capability_unavailable" });
+          expect(srvShimCall).toMatchObject({ ok: false, code: "capability_unavailable" });
         } else {
           expect(shimCall).toMatchObject({ ok: true });
+          expect(srvShimCall.code).not.toBe("capability_unavailable");
         }
       }
 
+      const verifyDb1 = openDatabase(dbPath);
       if (deleted.includes("ext-mcp-tasks")) {
-        expect(reconcile.closedTaskIds).toContain("task-live-1");
-        expect(reconcile.transitionedRunIds).toContain("run-tasks");
-        const taskRow = dbConn.client
+        const taskRow = verifyDb1.client
           .prepare(
             "SELECT status, terminal_at, error_json FROM bot_mcp_tasks WHERE task_id = 'task-live-1'",
           )
@@ -454,28 +787,94 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
         expect(taskRow.status).toBe("failed");
         expect(taskRow.terminal_at).not.toBeNull();
         expect(JSON.parse(taskRow.error_json)).toMatchObject({ code: "capability_unavailable" });
-        const runRow = dbConn.client
+        const runRow = verifyDb1.client
           .prepare("SELECT state FROM bot_runs WHERE run_id = 'run-tasks'")
           .get() as { state: string };
         expect(runRow.state).toBe("NEEDS_YOU");
-      } else {
-        expect(reconcile.closedTaskIds).not.toContain("task-live-1");
-        const runRow = dbConn.client
-          .prepare("SELECT state FROM bot_runs WHERE run_id = 'run-tasks'")
-          .get() as { state: string };
-        expect(runRow.state).toBe("RUNNING");
       }
 
+      const nativeStgRow = verifyDb1.client
+        .prepare("SELECT status FROM bot_skill_staging WHERE staging_id = 'stg-native-1'")
+        .get() as { status: string };
+      expect(nativeStgRow.status).toBe("staged");
+      const nativeAprRow = verifyDb1.client
+        .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+        .get(aprNative.approvalId) as { status: string };
+      expect(nativeAprRow.status).toBe("approved");
+
       if (deleted.includes("ext-mcp-skills")) {
-        expect(reconcile.rejectedStagingIds).toContain("stg-live-1");
-        expect(reconcile.transitionedRunIds).toContain("run-skills");
-        const runRow = dbConn.client
+        const shimStgRow = verifyDb1.client
+          .prepare("SELECT status FROM bot_skill_staging WHERE staging_id = 'stg-live-1'")
+          .get() as { status: string };
+        expect(shimStgRow.status).toBe("rejected");
+        const runRow = verifyDb1.client
           .prepare("SELECT state FROM bot_runs WHERE run_id = 'run-skills'")
           .get() as { state: string };
         expect(runRow.state).toBe("NEEDS_YOU");
+        const shimAprRow = verifyDb1.client
+          .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+          .get(aprShim.approvalId) as { status: string };
+        expect(shimAprRow.status).toBe("void");
+      } else {
+        const shimAprRow = verifyDb1.client
+          .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+          .get(aprShim.approvalId) as { status: string };
+        expect(shimAprRow.status).toBe("approved");
+      }
+      verifyDb1.close();
+
+      await srv1.close({ stopRunner: false });
+      openServers.pop();
+
+      const srv2 = await startServer({
+        port: 0,
+        dataDir,
+        token: "unship-4way-token",
+        runner: false,
+        secrets: "memory",
+        checkSetupOnStart: false,
+        extensionsDir: extCopy,
+      });
+      openServers.push(srv2);
+
+      const restartedHost = srv2.extensionHost;
+      expect(restartedHost).toBeDefined();
+      if (!restartedHost) return;
+
+      for (const [extId, cap] of capByExt) {
+        const req =
+          cap === "io.modelcontextprotocol/tasks"
+            ? { operation: "tasks/get", serverId: "srv-1", taskId: "t-restart" }
+            : cap === "io.modelcontextprotocol/skills"
+              ? { operation: "skills/list", serverId: "srv-1" }
+              : {
+                  operation: "files/upload",
+                  botId: "bot-1",
+                  runId: "run-1",
+                  uploadRequired: {
+                    resultType: "upload_required",
+                    requestState: "s",
+                    uploads: [{ field: "f", url: "https://example.com/u", method: "PUT" }],
+                  },
+                };
+        let restartedCall: Record<string, unknown>;
+        try {
+          restartedCall = await restartedHost.invokeExtension(cap, { capabilities: {} }, req);
+        } catch (err) {
+          restartedCall = {
+            ok: false,
+            code: err instanceof Error ? err.message : "upstream_error",
+          };
+        }
+        if (deleted.includes(extId)) {
+          expect(restartedCall).toMatchObject({ ok: false, code: "capability_unavailable" });
+        } else {
+          expect(restartedCall.code).not.toBe("capability_unavailable");
+        }
       }
 
-      dbConn.close();
+      await srv2.close({ stopRunner: false });
+      openServers.pop();
     }
   });
 

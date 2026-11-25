@@ -1,5 +1,6 @@
 import type { McpTokenClaims } from "@codeden/contracts";
 import { z } from "zod";
+import { isMcpRedactionDisabledForTest, redactMcpError } from "../extensions/redact";
 import type { AppServices } from "../services/container";
 import { errorMessage, ServiceError } from "../services/errors";
 import {
@@ -10,7 +11,6 @@ import {
   ToolOutput,
 } from "./define";
 
-/** A tool as listed over MCP (`tools/list`). */
 export interface ListedTool {
   name: string;
   description: string;
@@ -18,24 +18,43 @@ export interface ListedTool {
   _meta?: Record<string, unknown>;
 }
 
-/** Result of one tool call, ready to become an MCP `CallToolResult`. */
 export interface ToolCallResult {
   text: string;
   isError: boolean;
-  /** Images to return as MCP `image` content after the text. */
   images?: ToolImage[];
+  _meta?: Record<string, unknown>;
+  structuredContent?: Record<string, unknown>;
+  content?: Array<Record<string, unknown>>;
 }
 
-/** Who is calling: an agent (claims from its MCP token) or an API handler. */
 export interface ToolCaller extends Omit<McpTokenClaims, "jti"> {
   caller: "mcp" | "ui";
   signal: AbortSignal;
+  mcpMethod?: string;
+  mcpName?: string;
+  mcpSessionId?: string;
+  mcpProtocolVersion?: string;
+  requestMeta?: Record<string, unknown>;
+  requestState?: string;
+  extensionHost?: unknown;
 }
 
-/**
- * The tool registry (§8.3). Tools are filtered by the caller's role: a tool outside the role
- * is neither listed nor callable. Inputs are validated with the tool's zod schema.
- */
+export type McpExtensionMethodHandler = (
+  method: string,
+  params: Readonly<Record<string, unknown>>,
+  caller: ToolCaller,
+) => Promise<Record<string, unknown> | undefined>;
+
+function sanitizePlainObjectOutput(obj: Record<string, unknown>): Record<string, unknown> {
+  if (!("requestState" in obj)) return obj;
+  const copy: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "requestState") continue;
+    copy[k] = v;
+  }
+  return copy;
+}
+
 export class ToolRegistry {
   private readonly byName = new Map<string, AnyServerTool>();
 
@@ -43,6 +62,7 @@ export class ToolRegistry {
     tools: AnyServerTool[],
     private readonly services: AppServices,
     private readonly log?: (message: string) => void,
+    private readonly extensionDispatcher?: McpExtensionMethodHandler,
   ) {
     for (const tool of tools) {
       if (this.byName.has(tool.name)) throw new Error(`Duplicate tool ${tool.name}`);
@@ -50,22 +70,16 @@ export class ToolRegistry {
     }
   }
 
-  /** Tools visible to a role (and caller, when known), in registration order. */
   forRole(role: McpTokenClaims["role"], caller?: ToolAvailabilityContext): AnyServerTool[] {
     return [...this.byName.values()].filter(
       (t) => t.roles.includes(role) && (t.isAvailable?.(this.services, caller, role) ?? true),
     );
   }
 
-  /** A role's tools as listed, with their static schemas (see `listNow` for MCP clients). */
   list(role: McpTokenClaims["role"], caller?: ToolAvailabilityContext): ListedTool[] {
     return this.forRole(role, caller).map((tool) => describeTool(tool));
   }
 
-  /**
-   * MCP `tools/list` entries for a role (and caller, when known): `list`, plus the parameter
-   * descriptions that depend on the server's state now (`ServerTool.describeInput`).
-   */
   listNow(role: McpTokenClaims["role"], caller?: ToolAvailabilityContext): Promise<ListedTool[]> {
     return Promise.all(
       this.forRole(role, caller).map(async (tool) => {
@@ -74,12 +88,29 @@ export class ToolRegistry {
         try {
           return withParamDescriptions(listed, await tool.describeInput(this.services, caller));
         } catch (error) {
-          // The tool is still listed, with its static schema.
-          this.log?.(`tool ${tool.name}: describing its input failed: ${errorMessage(error)}`);
+          if (isMcpRedactionDisabledForTest()) {
+            this.log?.(`tool ${tool.name}: describing its input failed: ${errorMessage(error)}`);
+          } else {
+            const redacted = redactMcpError(error, {
+              event: "mcp_tool_describe_error",
+              capability: tool.name,
+              fallbackCode: "internal_error",
+            });
+            this.log?.(`tool: ${JSON.stringify(redacted)}`);
+          }
           return listed;
         }
       }),
     );
+  }
+
+  async dispatchExtensionMethod(
+    method: string,
+    params: Readonly<Record<string, unknown>>,
+    caller: ToolCaller,
+  ): Promise<Record<string, unknown> | undefined> {
+    if (!this.extensionDispatcher) return undefined;
+    return this.extensionDispatcher(method, params, caller);
   }
 
   async call(name: string, args: unknown, caller: ToolCaller): Promise<ToolCallResult> {
@@ -103,24 +134,72 @@ export class ToolRegistry {
         sessionId: caller.sessionId,
         projectId: caller.projectId,
         services: this.services,
+        ...(caller.mcpMethod ? { mcpMethod: caller.mcpMethod } : {}),
+        ...(caller.mcpName ? { mcpName: caller.mcpName } : {}),
+        ...(caller.mcpSessionId ? { mcpSessionId: caller.mcpSessionId } : {}),
+        ...(caller.mcpProtocolVersion ? { mcpProtocolVersion: caller.mcpProtocolVersion } : {}),
+        ...(caller.requestMeta ? { requestMeta: caller.requestMeta } : {}),
+        ...(caller.requestState ? { requestState: caller.requestState } : {}),
+        ...(caller.extensionHost ? { extensionHost: caller.extensionHost } : {}),
       } as never);
       if (output instanceof ToolOutput) {
-        return { text: output.text, isError: false, images: output.images };
+        return {
+          text: output.text,
+          isError: false,
+          images: output.images,
+          ...(output._meta !== undefined ? { _meta: output._meta } : {}),
+          ...(output.structuredContent !== undefined
+            ? { structuredContent: output.structuredContent }
+            : {}),
+        };
+      }
+      if (output !== null && typeof output === "object" && !Array.isArray(output)) {
+        const rec = output as Record<string, unknown>;
+        const meta =
+          rec._meta !== null && typeof rec._meta === "object" && !Array.isArray(rec._meta)
+            ? (rec._meta as Record<string, unknown>)
+            : undefined;
+        const structuredContent =
+          rec.structuredContent !== null &&
+          typeof rec.structuredContent === "object" &&
+          !Array.isArray(rec.structuredContent)
+            ? (rec.structuredContent as Record<string, unknown>)
+            : undefined;
+        const content = Array.isArray(rec.content)
+          ? (rec.content as Array<Record<string, unknown>>)
+          : undefined;
+        const text =
+          typeof rec.text === "string" ? rec.text : JSON.stringify(sanitizePlainObjectOutput(rec));
+        return {
+          text,
+          isError: rec.isError === true,
+          ...(content !== undefined ? { content } : {}),
+          ...(structuredContent !== undefined ? { structuredContent } : {}),
+          ...(meta !== undefined ? { _meta: meta } : {}),
+        };
       }
       return { text: typeof output === "string" ? output : JSON.stringify(output), isError: false };
     } catch (error) {
       if (error instanceof ToolError || error instanceof ServiceError) {
         return { text: error.message, isError: true };
       }
-      this.log?.(
-        `tool ${name} failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
-      );
-      return { text: `${name} failed: ${errorMessage(error)}`, isError: true };
+      if (isMcpRedactionDisabledForTest()) {
+        this.log?.(
+          `tool ${name} failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+        );
+        return { text: `${name} failed: ${errorMessage(error)}`, isError: true };
+      }
+      const redacted = redactMcpError(error, {
+        event: "mcp_tool_call_error",
+        capability: name,
+        fallbackCode: "internal_error",
+      });
+      this.log?.(`tool: ${JSON.stringify(redacted)}`);
+      return { text: redacted.code ?? "internal_error", isError: true };
     }
   }
 }
 
-/** `a.b[0].c` for an issue path; `input` for the arguments as a whole. */
 function pathLabel(path: readonly PropertyKey[]): string {
   const label = path.reduce<string>((acc, key) => {
     if (typeof key === "number") return `${acc}[${key}]`;
@@ -140,11 +219,6 @@ function valueAt(args: unknown, path: readonly PropertyKey[]): unknown {
 
 const count = (n: number) => n.toLocaleString("en-US");
 
-/**
- * What a model needs to fix a rejected call: each problem with the field it is in (an over-long
- * string with its length and the limit), and that it may call again. Agents told to call a
- * tool once must not read a validation error as the end of it.
- */
 export function invalidInputMessage(name: string, error: z.ZodError, args: unknown): string {
   const problems = error.issues.map((issue) => {
     const at = pathLabel(issue.path);
@@ -161,7 +235,6 @@ export function invalidInputMessage(name: string, error: z.ZodError, args: unkno
   ].join("\n");
 }
 
-/** A listed tool with the descriptions of the named top-level parameters replaced. */
 function withParamDescriptions(tool: ListedTool, descriptions: Record<string, string>): ListedTool {
   const properties = { ...(tool.inputSchema.properties as Record<string, object> | undefined) };
   for (const [name, description] of Object.entries(descriptions)) {
@@ -170,7 +243,6 @@ function withParamDescriptions(tool: ListedTool, descriptions: Record<string, st
   return { ...tool, inputSchema: { ...tool.inputSchema, properties } };
 }
 
-/** JSON Schema and metadata of a tool for MCP clients. */
 export function describeTool(tool: AnyServerTool): ListedTool {
   const { $schema: _ignored, ...schema } = z.toJSONSchema(tool.input, { io: "input" }) as Record<
     string,
@@ -180,7 +252,6 @@ export function describeTool(tool: AnyServerTool): ListedTool {
     name: tool.name,
     description: tool.description,
     inputSchema: { ...schema, type: "object" },
-    // Claude Code keeps tools marked this way out of tool-search deferral.
     ...(tool.alwaysLoad ? { _meta: { "anthropic/alwaysLoad": true } } : {}),
   };
 }

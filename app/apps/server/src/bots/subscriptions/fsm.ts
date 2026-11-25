@@ -7,71 +7,71 @@ import {
   type SubscriptionStepOutput,
   SubscriptionStepOutputSchema,
 } from "@codeden/contracts";
-import * as providersPkg from "@codeden/providers";
+import {
+  resolveNativeProviderExec,
+  SubscriptionFsmError,
+  stepSubscription,
+} from "@codeden/providers";
+import { z } from "zod";
 
 export interface SubscriptionStepInput {
   readonly state: SubscriptionState;
   readonly event: SubscriptionEvent;
 }
 
-type ProvidersSubscriptionStepFn = (input: SubscriptionStepInput) => SubscriptionStepOutput;
+const RustSubscriptionStepWireSchema = z.strictObject({
+  next_state: SubscriptionStateSchema,
+  action: z.enum(["deliver", "drop_closed", "drop_aborted", "close_now", "noop"]),
+  reason: z.string().min(1),
+});
 
-function resolveProvidersSubscriptionStep(): ProvidersSubscriptionStepFn | null {
-  const rec = providersPkg as unknown as Record<string, unknown>;
-  return typeof rec.subscriptionStep === "function"
-    ? (rec.subscriptionStep as ProvidersSubscriptionStepFn)
-    : null;
-}
-
-export function subscriptionStepTs(input: SubscriptionStepInput): SubscriptionStepOutput {
-  const state = SubscriptionStateSchema.parse(input.state);
-  const event = SubscriptionEventSchema.parse(input.event);
-
-  if (state === "open") {
-    if (event === "push") {
-      return { nextState: "open", action: "deliver", reason: "open_deliver" };
-    }
-    if (event === "abort") {
-      return { nextState: "closing", action: "noop", reason: "abort_closing" };
-    }
-    return { nextState: "open", action: "noop", reason: "open_handler_settled" };
-  }
-
-  if (state === "closing") {
-    if (event === "push") {
-      return { nextState: "closing", action: "drop_aborted", reason: "closing_drop_push" };
-    }
-    if (event === "handler_settled") {
-      return { nextState: "closed", action: "close_now", reason: "closing_handler_settled" };
-    }
-    return { nextState: "closing", action: "noop", reason: "already_closing" };
-  }
-
-  if (event === "push") {
-    return { nextState: "closed", action: "drop_closed", reason: "closed_drop_push" };
-  }
-  return { nextState: "closed", action: "noop", reason: "already_closed" };
-}
+const RustSubscriptionStepErrorSchema = z.strictObject({
+  error: z.string().optional(),
+  code: z.enum(["invalid_transition", "invalid_envelope"]),
+  message: z.string().min(1),
+});
 
 export function subscriptionStep(input: SubscriptionStepInput): SubscriptionStepOutput {
-  const providerFn = resolveProvidersSubscriptionStep();
-  if (providerFn) {
-    return SubscriptionStepOutputSchema.parse(providerFn(input));
-  }
-  const nativePath = providersPkg.resolveNativeProviderExec();
+  const state = SubscriptionStateSchema.parse(input.state);
+  const event = SubscriptionEventSchema.parse(input.event);
+  const nativePath = resolveNativeProviderExec();
+
   if (nativePath) {
+    let stdout: string;
     try {
-      const stdout = execFileSync(nativePath, ["subscription-step", "--stdin"], {
-        input: JSON.stringify(input),
+      stdout = execFileSync(nativePath, ["subscription-step", "--stdin"], {
+        input: JSON.stringify({ state, event }),
         encoding: "utf8",
         timeout: 2_000,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });
-      return SubscriptionStepOutputSchema.parse(JSON.parse(stdout));
     } catch (err) {
-      void err;
+      const execErr = err as {
+        code?: string;
+        stdout?: string | Buffer;
+        stderr?: string | Buffer;
+      };
+      if (execErr.code === "ENOENT" || execErr.code === "EACCES") {
+        return SubscriptionStepOutputSchema.parse(stepSubscription({ state, event }));
+      }
+      const rawErr = String(execErr.stdout ?? "") || String(execErr.stderr ?? "");
+      if (rawErr.trim().length > 0) {
+        const parsedErr = RustSubscriptionStepErrorSchema.safeParse(JSON.parse(rawErr));
+        if (parsedErr.success) {
+          throw new SubscriptionFsmError(parsedErr.data.code, parsedErr.data.message);
+        }
+      }
+      throw err;
     }
+
+    const wire = RustSubscriptionStepWireSchema.parse(JSON.parse(stdout));
+    return SubscriptionStepOutputSchema.parse({
+      nextState: wire.next_state,
+      action: wire.action,
+      reason: wire.reason,
+    });
   }
-  return subscriptionStepTs(input);
+
+  return SubscriptionStepOutputSchema.parse(stepSubscription({ state, event }));
 }

@@ -743,12 +743,17 @@ export function isRoutineActiveForOutboxDispatch(
     }
   }
 
+  let foundRoutineRecord = false;
+
   if (hasTable("trigger_routine_state")) {
     const triggerRow = db
       .prepare("SELECT state FROM trigger_routine_state WHERE routine_id = ?")
       .get(routineId) as { state?: string } | undefined;
-    if (triggerRow && triggerRow.state !== "enabled") {
-      return false;
+    if (triggerRow) {
+      foundRoutineRecord = true;
+      if (triggerRow.state !== "enabled") {
+        return false;
+      }
     }
   }
 
@@ -758,8 +763,11 @@ export function isRoutineActiveForOutboxDispatch(
         "SELECT watch_disabled FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ? LIMIT 1",
       )
       .get(botId, routineId) as { watch_disabled?: number } | undefined;
-    if (watchRow && watchRow.watch_disabled === 1) {
-      return false;
+    if (watchRow) {
+      foundRoutineRecord = true;
+      if (watchRow.watch_disabled === 1) {
+        return false;
+      }
     }
   }
 
@@ -769,10 +777,13 @@ export function isRoutineActiveForOutboxDispatch(
         "SELECT state, watch_disabled FROM bot_routines WHERE bot_id = ? AND routine_id = ? LIMIT 1",
       )
       .get(botId, routineId) as { state?: string; watch_disabled?: number } | undefined;
-    if (routineRow && (routineRow.state === "paused" || routineRow.watch_disabled === 1)) {
-      return false;
+    if (routineRow) {
+      foundRoutineRecord = true;
+      if (routineRow.state !== "active" || routineRow.watch_disabled === 1) {
+        return false;
+      }
     }
   }
 
-  return true;
+  return foundRoutineRecord;
 }

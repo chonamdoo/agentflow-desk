@@ -165,6 +165,7 @@ export interface TriggerDedupStorePort {
   pruneExpiredDedup(now: number): void;
   getRoutineState(routineId: string): PersistedRoutineRuntimeState | undefined;
   saveRoutineState(state: PersistedRoutineRuntimeState): void;
+  deleteRoutineState?(routineId: string): void;
   commitOutcome(input: {
     dedupKeys: readonly string[];
     expiresAt: number;
@@ -268,6 +269,10 @@ export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
       );
   }
 
+  deleteRoutineState(routineId: string): void {
+    this.db.prepare("DELETE FROM trigger_routine_state WHERE routine_id = ?").run(routineId);
+  }
+
   commitOutcome(input: {
     dedupKeys: readonly string[];
     expiresAt: number;
@@ -361,6 +366,9 @@ export interface TriggerPipelineOptions {
   precheck?: PrecheckExecutor;
   store?: TriggerDedupStorePort;
   outbox?: TriggerOutboxBridgePort;
+  subscriptions?: {
+    abortRoutine(routineId: string, reason?: string): number;
+  };
   onRunQueued?: (
     runId: string,
     envelope: TriggerEnvelope,
@@ -492,7 +500,20 @@ export class TriggerPipeline {
       consecutivePrecheckFailures: st.consecutivePrecheckFailures,
       state,
     });
+    if (state !== "enabled") {
+      this.opts.subscriptions?.abortRoutine(
+        routineId,
+        state === "paused" ? "routine_paused" : "routine_needs_you",
+      );
+    }
     return true;
+  }
+
+  deleteRoutine(routineId: string): boolean {
+    const existed = this.routines.delete(routineId);
+    this.store?.deleteRoutineState?.(routineId);
+    this.opts.subscriptions?.abortRoutine(routineId, "routine_deleted");
+    return existed;
   }
 
   getRoutine(routineId: string): RoutineConfig | undefined {
