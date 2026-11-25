@@ -29,7 +29,7 @@ export function FirstRunAfBanner({ className }: { className?: string }) {
         role="status"
         data-testid="first-run-af-banner"
         className={cn(
-          "relative flex flex-col gap-1.5 rounded-lg border bg-card px-3 py-2 text-xs shadow-xs",
+          "relative flex flex-col gap-1.5 rounded-[var(--r-lg,12px)] border bg-[var(--s1,var(--card))] px-3.5 py-2.5 text-xs shadow-[var(--lift-1,0_1px_2px_oklch(0_0_0/22%)),inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]",
           notice.toolsResolveError && "border-status-failed/40",
         )}
       >

@@ -1,13 +1,49 @@
 import { cn } from "@/lib/utils";
 
-const MARK_PATH =
-  "M13.6 6.2L18.4 6.2L27.6 25.8L22.6 25.8L16.0 11.2L9.4 25.8L4.4 25.8ZM14.0 20.6H18.0V25.8H14.0Z";
+const MONOGRAM_A =
+  "M478 190h68a44 44 0 0 1 41 28l196 520a40 40 0 0 1-37 54h-40a44 44 0 0 1-41-28L512 400 359 764a44 44 0 0 1-41 28h-40a40 40 0 0 1-37-54l196-520a44 44 0 0 1 41-28Z";
 
-export function Logo({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 32 32" className={cn("shrink-0", className)} aria-hidden="true">
-      <rect width="32" height="32" rx="8" className="fill-foreground/[0.06]" />
-      <path d={MARK_PATH} fillRule="evenodd" className="fill-primary" />
+export function Logo({
+  className,
+  small = false,
+  tile = false,
+}: {
+  className?: string;
+  small?: boolean;
+  tile?: boolean;
+}) {
+  const mark = (
+    <svg
+      viewBox="0 0 1024 1024"
+      className={cn(tile ? "size-[68%]" : "shrink-0", !tile && className)}
+      style={{ color: "var(--ember, var(--primary))" }}
+      aria-hidden="true"
+    >
+      {small ? (
+        <g fill="currentColor" stroke="currentColor" strokeLinejoin="round">
+          <path d={MONOGRAM_A} strokeWidth={36} />
+          <rect x="358" y="574" width="308" height="118" rx="59" stroke="none" />
+        </g>
+      ) : (
+        <g fill="currentColor">
+          <path d={MONOGRAM_A} />
+          <rect x="372" y="588" width="280" height="90" rx="45" />
+        </g>
+      )}
     </svg>
+  );
+
+  if (!tile) return mark;
+
+  return (
+    <span
+      className={cn(
+        "inline-grid shrink-0 place-items-center rounded-[22%] bg-[#0b0d12] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,oklch(1_0_0/11%))]",
+        className,
+      )}
+      aria-hidden="true"
+    >
+      {mark}
+    </span>
   );
 }

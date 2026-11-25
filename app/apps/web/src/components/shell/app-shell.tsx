@@ -13,6 +13,7 @@ import { hasRightPanel } from "@/lib/session-workspace";
 import { useViewport } from "@/lib/viewport";
 import { DRAWER, RIGHT, SIDEBAR, useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
+import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
 import { FirstRunAfBanner } from "./first-run-af-banner";
 import { LiveEffects } from "./live-effects";
@@ -86,6 +87,7 @@ export function AppShell() {
       )}
 
       <main className="relative flex min-w-0 flex-1 flex-col">
+        <AmbientTopBar />
         <FirstRunAfBanner />
         <UpdateBanner />
         <AfHoldBanner globalOnly />
@@ -93,6 +95,7 @@ export function AppShell() {
         <div className="flex min-h-0 flex-1 flex-col">
           <Outlet />
         </div>
+        <AmbientStatusFooter />
         {layout.drawerOpen && !viewport.phone && (
           <>
             <ResizeHandle

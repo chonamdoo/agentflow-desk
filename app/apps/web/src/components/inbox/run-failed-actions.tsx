@@ -73,6 +73,7 @@ export function RunFailedActions({
     <>
       <Button
         size="sm"
+        className="bg-foreground text-background hover:bg-foreground/90"
         onClick={() => retry.mutate()}
         disabled={busy || retry.isPending || blocked !== null}
         title={blocked?.text}
@@ -86,11 +87,13 @@ export function RunFailedActions({
       )}
       {dismissButton}
       {attempts > 1 && (
-        <span className="text-2xs text-muted-foreground">Failed {attempts} times</span>
+        <span className="font-mono text-2xs text-muted-foreground tabular-nums">
+          Failed {attempts} times
+        </span>
       )}
       {blocked && (
         <p
-          className="w-full text-2xs text-status-failed"
+          className="w-full rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_30%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_8%,transparent)] px-3 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
           data-testid="retry-blocked"
           title={blocked.detail ?? undefined}
         >
@@ -98,7 +101,11 @@ export function RunFailedActions({
           {blocked.command && (
             <>
               {" "}
-              Fix it with <code className="font-mono">{blocked.command}</code>.
+              Fix it with{" "}
+              <code className="rounded bg-[var(--sunk,var(--muted))] px-1.5 py-0.5 font-mono text-foreground">
+                {blocked.command}
+              </code>
+              .
             </>
           )}
         </p>

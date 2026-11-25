@@ -68,23 +68,60 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         workKey={draft.workKey}
         onWorkKey={(key) => setWorkKey(projectId, key)}
       />
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-        <EmptyState icon={<MessageSquareDashed />} title="New session" className="flex-1">
-          {resolved.workspace === "repo_root"
-            ? "Describe the task. The agent works in the project folder itself: it isn't a git repository, so there is no worktree."
-            : "Describe the task. The agent works in its own worktree and branch."}{" "}
-          Nothing is created until you send.
-        </EmptyState>
+      <div className="flex min-h-0 flex-1 flex-col justify-end overflow-y-auto px-4 pb-6 sm:px-6">
+        <div className="mx-auto flex w-full max-w-2xl flex-col items-center py-8 text-center">
+          <div className="mb-4 flex size-12 items-center justify-center rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))] text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border)),var(--lift-1,0_1px_2px_oklch(0_0_0/22%))]">
+            <MessageSquareDashed className="size-5" />
+          </div>
+          <h2 className="text-[27px] leading-[34px] font-bold tracking-[-0.024em] text-foreground">
+            New session
+          </h2>
+          <p className="mt-2.5 max-w-md text-[14px] leading-[22px] text-muted-foreground">
+            {resolved.workspace === "repo_root"
+              ? "Describe the task. The agent works in the project folder itself: it isn't a git repository, so there is no worktree."
+              : "Describe the task. The agent works in its own worktree and branch."}{" "}
+            Nothing is created until you send.
+          </p>
+          <div
+            data-testid="new-session-preflight"
+            className="mt-5 flex flex-wrap items-center justify-center gap-1.5"
+          >
+            <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-3xs text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]">
+              {resolved.workspace === "repo_root" ? "Project folder" : "New worktree"}
+            </span>
+            {resolved.provider && (
+              <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-3xs text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]">
+                {resolved.model ?? resolved.provider.displayName}
+                {resolved.effort ? ` · ${resolved.effort}` : ""}
+              </span>
+            )}
+            <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-3xs text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]">
+              {resolved.autonomy}
+            </span>
+            {resolved.planMode && (
+              <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-3xs text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border))]">
+                Plan first
+              </span>
+            )}
+            {resolved.untilChecksPass && (
+              <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-3xs text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border))]">
+                Checks ×{resolved.checkRounds}
+              </span>
+            )}
+          </div>
+        </div>
       </div>
       {start.conflict && (
         <div className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6">
-          <ConflictCard
-            conflict={start.conflict}
-            decideWith={start.decide}
-            onResolved={start.onConflictResolved}
-            startBlocked={start.startBlocked}
-            replace
-          />
+          <div className="rounded-[var(--r-xl,16px)] shadow-[0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)]">
+            <ConflictCard
+              conflict={start.conflict}
+              decideWith={start.decide}
+              onResolved={start.onConflictResolved}
+              startBlocked={start.startBlocked}
+              replace
+            />
+          </div>
         </div>
       )}
       <Composer
