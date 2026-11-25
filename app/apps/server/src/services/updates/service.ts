@@ -116,7 +116,7 @@ export class UpdateService {
     if (last && !last.ok) {
       this.state = "failed";
       this.target = last.to;
-      this.installError = last.error ?? `AgentFlow Desk ${last.to} did not start`;
+      this.installError = last.error ?? `AgentFlow ${last.to} did not start`;
     }
   }
 
@@ -214,7 +214,7 @@ export class UpdateService {
     }
     if (this.host.source !== "packaged") {
       throw conflict(
-        "You're running AgentFlow Desk from source: pull and rebuild to update.",
+        "You're running AgentFlow from source: pull and rebuild to update.",
         "running_from_source",
       );
     }

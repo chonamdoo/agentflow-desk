@@ -329,7 +329,7 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
 
   it("path with spaces: handles spaces and Korean characters across bundle and first run", async () => {
     const root = createTempDir("c24-unicode-");
-    const spacedBase = join(root, "AgentFlow Desk 한글 경로", "앱 설치 폴더");
+    const spacedBase = join(root, "AgentFlow 한글 경로", "앱 설치 폴더");
     const homeDir = join(spacedBase, "홈 디렉터리");
     const stateRoot = join(spacedBase, "상태 루트 with spaces");
     const bundled = join(spacedBase, "번들 리소스", "bin", "af");
@@ -399,7 +399,7 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
       { platform: "linux", arch: "x64", content: "linux-af" },
     ]);
     const outDir = join(root, "out");
-    const resources = join(outDir, "AgentFlow Desk.app", "Contents", "Resources");
+    const resources = join(outDir, "AgentFlow.app", "Contents", "Resources");
     mkdirSync(resources, { recursive: true });
     const cfgPath = "../electron-builder.config.mjs";
     const { stageAfAfterPack } = (await import(cfgPath)) as {
@@ -412,7 +412,7 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
         electronPlatformName: "darwin",
         arch: 3,
         appOutDir: outDir,
-        packager: { appInfo: { productFilename: "AgentFlow Desk" } },
+        packager: { appInfo: { productFilename: "AgentFlow" } },
       });
     } finally {
       if (prev === undefined) delete process.env.AFDESK_VENDOR_AF_DIR;

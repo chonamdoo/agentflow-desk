@@ -43,7 +43,7 @@ export const MODES: {
     summary:
       "Issues filed on GitHub by you or trusted people are classified as a bug, feature or docs change and built by a pool of agents. Each ends in a PR with test results and screenshots.",
     finds: "You and trusted authors, on GitHub",
-    merges: "You (or AgentFlow Desk, with auto-merge)",
+    merges: "You (or AgentFlow, with auto-merge)",
     experimental: true,
   },
   {
@@ -52,7 +52,7 @@ export const MODES: {
     summary:
       "The software factory, plus a scheduled scout that reviews the app against the vision and files the issues itself. You can step away.",
     finds: "The scout, you and trusted authors",
-    merges: "You (or AgentFlow Desk, with auto-merge)",
+    merges: "You (or AgentFlow, with auto-merge)",
     experimental: true,
   },
 ];
@@ -243,7 +243,7 @@ export function stepHelp(step: PipelineStep, type: WorkType | null, autoMerge: b
         : "A separate reviewer agent checks the pull request while the merge checks run. Approved with every check green, it moves on to Merge; otherwise it goes back to the builder to revise.";
     case "merge":
       return autoMerge
-        ? "With every check green, AgentFlow Desk merges the pull request itself and watches CI on main; a regression opens a revert and pauses the factory. Work let in from an untrusted author always waits for you."
+        ? "With every check green, AgentFlow merges the pull request itself and watches CI on main; a regression opens a revert and pauses the factory. Work let in from an untrusted author always waits for you."
         : "With every check green, the pull request is ready for you: review it and merge it on GitHub.";
     case "ignored":
       return "Opened by someone who isn't a trusted author, so the factory leaves it alone until you let it in.";

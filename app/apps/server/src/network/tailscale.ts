@@ -139,7 +139,7 @@ export class TailscaleServeCollisionError extends TailscaleCliError {
 
 export class TailscaleProbeMismatchError extends TailscaleCliError {
   constructor(
-    message = "Tailscale Serve self-probe did not reach this AgentFlow Desk instance.",
+    message = "Tailscale Serve self-probe did not reach this AgentFlow instance.",
     cleanupIncomplete = false,
   ) {
     super("tailscale_probe_mismatch", message, "unknown", cleanupIncomplete);

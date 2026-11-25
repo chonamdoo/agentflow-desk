@@ -14,7 +14,7 @@ import type { LaunchInfo } from "./launcher";
 import { findRunningServer } from "./running";
 
 const FROM_SOURCE =
-  "You're running AgentFlow Desk from source: update with `git pull`, `pnpm install` and `pnpm build`.";
+  "You're running AgentFlow from source: update with `git pull`, `pnpm install` and `pnpm build`.";
 
 /**
  * `codeden update [--rollback]` (§16). With a server running it asks that server to update or
@@ -44,7 +44,7 @@ export async function updateCommand(
       return 1;
     }
     console.log(
-      `Rolled back. AgentFlow Desk ${result.next} starts next time (${opts.launch.restartCommand}).`,
+      `Rolled back. AgentFlow ${result.next} starts next time (${opts.launch.restartCommand}).`,
     );
     return 0;
   }
@@ -58,10 +58,10 @@ export async function updateCommand(
     return 1;
   }
   if (!isNewerVersion(latest, CODEDEN_VERSION)) {
-    console.log(`AgentFlow Desk ${CODEDEN_VERSION} is the latest version.`);
+    console.log(`AgentFlow ${CODEDEN_VERSION} is the latest version.`);
     return 0;
   }
-  console.log(`Installing AgentFlow Desk ${latest} ...`);
+  console.log(`Installing AgentFlow ${latest} ...`);
   try {
     await installAppVersion({
       home,
@@ -75,7 +75,7 @@ export async function updateCommand(
   }
   writePointer(home, latest, CODEDEN_VERSION);
   pruneInstalled(home, [CODEDEN_VERSION]);
-  console.log(`Updated to ${latest}. Start AgentFlow Desk with \`${opts.launch.restartCommand}\`.`);
+  console.log(`Updated to ${latest}. Start AgentFlow with \`${opts.launch.restartCommand}\`.`);
   return 0;
 }
 
@@ -103,9 +103,7 @@ async function viaServer(port: number, token: string, rollback: boolean): Promis
     return 1;
   }
   console.log(
-    rollback
-      ? "Rolling back the running AgentFlow Desk ..."
-      : "Updating the running AgentFlow Desk ...",
+    rollback ? "Rolling back the running AgentFlow ..." : "Updating the running AgentFlow ...",
   );
   let last = "";
   for (let i = 0; i < 1200; i++) {

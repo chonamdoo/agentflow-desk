@@ -126,10 +126,10 @@ export async function runCommand(args: string[], parsed: ParsedCli): Promise<num
     throw error;
   }
 
-  console.log(`AgentFlow Desk ${CODEDEN_VERSION} is running at ${server.url}`);
+  console.log(`AgentFlow ${CODEDEN_VERSION} is running at ${server.url}`);
   console.log(`Open: ${server.launchUrl}`);
   if (server.network.enabled) {
-    console.log("Network access is on. Open AgentFlow Desk on your phone or tablet at:");
+    console.log("Network access is on. Open AgentFlow on your phone or tablet at:");
     for (const a of server.network.addresses()) console.log(`  ${a.label.padEnd(16)} ${a.url}`);
   }
   console.log("Press Ctrl+C to stop the server (agents keep running in the runner).");

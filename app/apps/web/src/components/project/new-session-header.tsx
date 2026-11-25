@@ -86,7 +86,7 @@ export function NewSessionHeader({
             </div>
             <p className="text-2xs text-muted-foreground">
               Sessions with the same key are flagged as duplicates before anything starts. Without
-              one, AgentFlow Desk derives it from the task.
+              one, AgentFlow derives it from the task.
             </p>
           </PopoverContent>
         </Popover>

@@ -49,7 +49,7 @@ afterEach(async () => {
 describe("A5 backend identity verification (t3code#41401)", () => {
   it("matches exact identity including paths with spaces and rejects prefix collisions or mismatches", () => {
     const home = "/Users/tester/My Desk Home";
-    const entry = "/Applications/AgentFlow Desk.app/Contents/Resources/app/dist/server.js";
+    const entry = "/Applications/AgentFlow.app/Contents/Resources/app/dist/server.js";
     const commandLine = `/usr/bin/node ${entry} --home ${home} --port 4317`;
     const record: DesktopBackendRecord = {
       pid: 424242,

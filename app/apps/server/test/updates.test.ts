@@ -169,7 +169,7 @@ describe("one-click self-update (§16)", () => {
       enabled: true,
       registry: REGISTRY,
     });
-    expect(() => dev.install({ version: "0.2.0" })).toThrow(/running AgentFlow Desk from source/);
+    expect(() => dev.install({ version: "0.2.0" })).toThrow(/running AgentFlow from source/);
   });
 
   it("auto mode installs in the background for the next launch", async () => {

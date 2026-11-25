@@ -45,7 +45,7 @@ export interface PlatformBridge {
   firstRunAfNotice(): Promise<DesktopFirstRunAfNotice | null>;
 }
 
-const baseTitle = typeof document !== "undefined" ? document.title : "AgentFlow Desk";
+const baseTitle = typeof document !== "undefined" ? document.title : "AgentFlow";
 
 type BadgeNavigator = Navigator & {
   setAppBadge?: (n: number) => Promise<void>;

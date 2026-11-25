@@ -1,4 +1,4 @@
-// Renders the AgentFlow Desk mark (public/favicon.svg) into the web app manifest icons:
+// Renders the AgentFlow mark (public/favicon.svg) into the web app manifest icons:
 //   public/icons/icon-192.png, icon-512.png          rounded tile ("any")
 //   public/icons/maskable-192.png, maskable-512.png  full-bleed, mark inside the safe zone
 //   public/apple-touch-icon.png                      180px, full-bleed (iOS rounds it)

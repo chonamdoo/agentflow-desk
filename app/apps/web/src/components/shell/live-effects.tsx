@@ -52,7 +52,7 @@ export function LiveEffects() {
       if (isBlockingKind(item)) {
         // The sticky toast comes from useAttention; this is its desktop notification.
         if (background) {
-          platform.notify(blockingVerb[item.kind] ?? "AgentFlow Desk", {
+          platform.notify(blockingVerb[item.kind] ?? "AgentFlow", {
             body: item.title,
             tag: item.id,
             onClick: () => void navigate(attentionTarget(item)),

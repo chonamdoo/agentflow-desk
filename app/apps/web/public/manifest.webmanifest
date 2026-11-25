@@ -1,6 +1,6 @@
 {
-  "name": "AgentFlow Desk",
-  "short_name": "AgentFlow Desk",
+  "name": "AgentFlow",
+  "short_name": "AgentFlow",
   "description": "A local-first harness for coding agents.",
   "id": "/",
   "start_url": "/",

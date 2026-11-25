@@ -208,7 +208,7 @@ export function ConfigFileEditor({
             <AlertDialogDescription>
               {file.kind === "skill" ? "The whole skill folder is removed" : "The file is removed"}{" "}
               from <code className="font-mono text-2xs">{file.absolutePath}</code>. A backup copy is
-              kept in AgentFlow Desk's backups folder.
+              kept in AgentFlow's backups folder.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

@@ -85,7 +85,7 @@ export function ProjectSourcePicker({
               "clone",
               GitBranch,
               "Clone from GitHub",
-              "Paste a repository URL and AgentFlow Desk clones it.",
+              "Paste a repository URL and AgentFlow clones it.",
             ],
           ] as const
         ).map(([id, Icon, title, desc]) => (

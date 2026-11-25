@@ -151,8 +151,7 @@ export function NetworkSettings() {
     return (
       <SettingsSection title="Network access">
         <p className="p-4 text-[13px] text-muted-foreground">
-          This AgentFlow Desk server doesn't offer network access yet. Update AgentFlow Desk to use
-          it.
+          This AgentFlow server doesn't offer network access yet. Update AgentFlow to use it.
         </p>
       </SettingsSection>
     );
@@ -165,17 +164,17 @@ export function NetworkSettings() {
     <div data-testid="network-settings">
       <SettingsSection
         title="Network access"
-        description="Open AgentFlow Desk from your phone or tablet on the same Wi-Fi, or from anywhere over your own VPN such as Tailscale. Off by default."
+        description="Open AgentFlow from your phone or tablet on the same Wi-Fi, or from anywhere over your own VPN such as Tailscale. Off by default."
       >
         <SettingRow
           label="Allow network access"
           help={
             remote
-              ? "Change this on the computer running AgentFlow Desk."
+              ? "Change this on the computer running AgentFlow."
               : status.enabled
-                ? "Devices on your network can open AgentFlow Desk after signing in with the password."
+                ? "Devices on your network can open AgentFlow after signing in with the password."
                 : status.passwordSet
-                  ? "AgentFlow Desk only answers on this computer (127.0.0.1)."
+                  ? "AgentFlow only answers on this computer (127.0.0.1)."
                   : "Set a password below first."
           }
         >
@@ -194,7 +193,7 @@ export function NetworkSettings() {
             help={
               status.passwordSetAt
                 ? `Set ${ago(status.passwordSetAt)}. Phones and tablets sign in with it once.`
-                : "Phones and tablets sign in with it once. AgentFlow Desk stores only a scrambled copy."
+                : "Phones and tablets sign in with it once. AgentFlow stores only a scrambled copy."
             }
           >
             <NetworkPassword passwordSet={status.passwordSet} />
@@ -207,7 +206,7 @@ export function NetworkSettings() {
         description={
           status.enabled
             ? "Scan a code with your phone's camera, or type the address into its browser."
-            : "Where AgentFlow Desk will answer once network access is on."
+            : "Where AgentFlow will answer once network access is on."
         }
       >
         {addresses.map((a) => (
@@ -221,7 +220,7 @@ export function NetworkSettings() {
         <p className="px-4 py-3 text-2xs leading-relaxed text-muted-foreground">
           Away from home, use your own VPN (Tailscale, WireGuard): its address shows up here and
           needs nothing else. These are plain http addresses, so phones won't allow notifications or
-          the microphone on them. Tip: open AgentFlow Desk on your phone and use Add to Home Screen.
+          the microphone on them. Tip: open AgentFlow on your phone and use Add to Home Screen.
         </p>
       </SettingsSection>
 

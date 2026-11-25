@@ -85,7 +85,7 @@ describe("messages from a PM, the orchestrator, the factory, an automation or Co
     const senders = [
       ["factory", "Message from the factory", "Factory"],
       ["automation", "Message from an automation", "Automation"],
-      ["codeden", "Message from AgentFlow Desk", "AgentFlow Desk"],
+      ["codeden", "Message from AgentFlow", "AgentFlow"],
     ] as const;
     for (const [from, name, label] of senders) {
       const { unmount } = render({ text: body, attachments: [], from });

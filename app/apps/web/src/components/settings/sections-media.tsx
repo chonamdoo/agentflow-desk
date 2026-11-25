@@ -39,7 +39,7 @@ export function NotificationSettings() {
   return (
     <SettingsSection
       title="Notifications"
-      description="How AgentFlow Desk tells you something is waiting."
+      description="How AgentFlow tells you something is waiting."
     >
       <SettingRow
         label="Toasts"
@@ -108,8 +108,8 @@ export function NotificationSettings() {
           permission === "denied"
             ? "Blocked in your browser settings."
             : platform.capabilities.osIntegration
-              ? "Shown when the AgentFlow Desk window isn't focused."
-              : "Shown when the AgentFlow Desk tab isn't focused."
+              ? "Shown when the AgentFlow window isn't focused."
+              : "Shown when the AgentFlow tab isn't focused."
         }
       >
         <div className="flex items-center gap-2">

@@ -59,7 +59,7 @@ export class NativeBrowsers {
   async attach(sessionId: string): Promise<BrowserRelayEndpoint> {
     if (this.closed) throw new Error("The app is quitting");
     const win = this.opts.window();
-    if (!win || win.isDestroyed()) throw new Error("The AgentFlow Desk window is closed");
+    if (!win || win.isDestroyed()) throw new Error("The AgentFlow window is closed");
     const port = await this.server.port();
     let browser = this.sessions.get(sessionId);
     if (!browser) {

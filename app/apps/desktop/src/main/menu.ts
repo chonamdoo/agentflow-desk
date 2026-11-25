@@ -58,14 +58,14 @@ export function appMenuTemplate(
     click: actions.checkForUpdates,
   };
   const quit: MenuItemConstructorOptions = {
-    label: mac ? "Quit AgentFlow Desk" : "Quit",
+    label: mac ? "Quit AgentFlow" : "Quit",
     accelerator: mac ? "Cmd+Q" : "Ctrl+Q",
     click: actions.quit,
   };
   const template: MenuItemConstructorOptions[] = [];
   if (mac) {
     template.push({
-      label: "AgentFlow Desk",
+      label: "AgentFlow",
       submenu: [
         { role: "about" },
         updates,
@@ -107,10 +107,10 @@ export function appMenuTemplate(
   template.push({
     role: "help",
     submenu: [
-      { label: "AgentFlow Desk Documentation", click: actions.openDocs },
+      { label: "AgentFlow Documentation", click: actions.openDocs },
       { label: "Show Logs", click: actions.openLogs },
       { label: "Export Diagnostics", click: actions.exportDiagnostics },
-      { label: "Retry Loading AgentFlow Desk", click: actions.retryLoading },
+      { label: "Retry Loading AgentFlow", click: actions.retryLoading },
       ...(mac ? [] : [{ type: "separator" } as const, updates]),
     ],
   });

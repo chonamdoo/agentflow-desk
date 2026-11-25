@@ -106,7 +106,7 @@ export class DesktopApp {
   }
 
   async start(): Promise<void> {
-    this.log(`app: AgentFlow Desk ${app.getVersion()} starting (home ${this.args.home})`);
+    this.log(`app: AgentFlow ${app.getVersion()} starting (home ${this.args.home})`);
     const unsupported = DEFAULT_AFDESK_FLAGS.selfUpdate
       ? updateSupport({
           packaged: app.isPackaged,
@@ -235,8 +235,8 @@ export class DesktopApp {
       this.log(`app: no server: ${String(error)}`);
       await dialog.showMessageBox({
         type: "error",
-        title: "AgentFlow Desk could not start",
-        message: "AgentFlow Desk could not start its server.",
+        title: "AgentFlow could not start",
+        message: "AgentFlow could not start its server.",
         detail: `${error instanceof Error ? error.message : String(error)}\n\nSee ${homeFiles(this.args.home).logs}.`,
       });
       await this.window.showRecovery();
@@ -540,7 +540,7 @@ export class DesktopApp {
         if (quitNotice) {
           this.log(`app: ${quitNotice}`);
           if (Notification.isSupported()) {
-            new Notification({ title: "AgentFlow Desk", body: quitNotice }).show();
+            new Notification({ title: "AgentFlow", body: quitNotice }).show();
           }
         }
         this.connectAbort?.abort();
@@ -611,8 +611,8 @@ export class DesktopApp {
     }
     const { response } = await dialog.showMessageBox({
       type: "error",
-      title: "AgentFlow Desk",
-      message: "The AgentFlow Desk server stopped unexpectedly.",
+      title: "AgentFlow",
+      message: "The AgentFlow server stopped unexpectedly.",
       detail: `Agents keep running in the runner. See ${homeFiles(this.args.home).logs}.`,
       buttons: ["Restart", "Quit"],
       defaultId: 0,
@@ -673,10 +673,10 @@ export class DesktopApp {
     if (this.notifiedUpdate === key) return;
     this.notifiedUpdate = key;
     new Notification({
-      title: `AgentFlow Desk ${state.latest} is ${state.phase === "downloaded" ? "ready" : "available"}`,
+      title: `AgentFlow ${state.latest} is ${state.phase === "downloaded" ? "ready" : "available"}`,
       body:
         state.phase === "downloaded"
-          ? "It installs when you quit AgentFlow Desk, or choose Restart to update in the tray menu."
+          ? "It installs when you quit AgentFlow, or choose Restart to update in the tray menu."
           : "Download it from the tray menu.",
     }).show();
   }

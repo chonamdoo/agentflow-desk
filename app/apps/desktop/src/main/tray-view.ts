@@ -30,7 +30,7 @@ export function trayView(input: TrayInput): TrayView {
   const { activity, update } = input;
   const lines: string[] = [];
   if (!input.connected || !activity) {
-    lines.push(input.connected ? "Starting..." : "Not connected to the AgentFlow Desk server");
+    lines.push(input.connected ? "Starting..." : "Not connected to the AgentFlow server");
   } else {
     lines.push(
       activity.running > 0
@@ -50,7 +50,7 @@ export function trayView(input: TrayInput): TrayView {
           .join(", ") || "idle"
       : "not connected";
   return {
-    tooltip: `AgentFlow Desk (${summary})`,
+    tooltip: `AgentFlow (${summary})`,
     lines,
     badge: activity && input.connected ? Math.max(activity.inbox, activity.waiting) : 0,
     update: updateItem(update, input.autoUpdate),
@@ -61,12 +61,10 @@ function updateItem(update: DesktopUpdateState, auto: boolean): TrayView["update
   if (update.unsupported || !update.latest) return null;
   switch (update.phase) {
     case "available":
-      return auto
-        ? null
-        : { label: `Download AgentFlow Desk ${update.latest}`, command: "download" };
+      return auto ? null : { label: `Download AgentFlow ${update.latest}`, command: "download" };
     case "downloading":
       return {
-        label: `Downloading AgentFlow Desk ${update.latest}${update.percent === null ? "" : ` (${Math.floor(update.percent)}%)`}`,
+        label: `Downloading AgentFlow ${update.latest}${update.percent === null ? "" : ` (${Math.floor(update.percent)}%)`}`,
         command: null,
       };
     case "downloaded":

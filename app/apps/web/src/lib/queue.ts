@@ -35,7 +35,7 @@ const SENDERS: Record<QueueSender, string | null> = {
   pm: "From the PM",
   factory: "From the factory",
   automation: "From an automation",
-  codeden: "From AgentFlow Desk",
+  codeden: "From AgentFlow",
 };
 
 /** Who queued a message, for its label; `null` for the user's own messages. */

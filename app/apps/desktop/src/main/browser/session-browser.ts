@@ -166,7 +166,7 @@ export class SessionBrowser implements RelayHost {
   }): Promise<NativeTab> {
     const win = this.host.window();
     if (!win || win.isDestroyed() || this.disposed)
-      throw new Error("The AgentFlow Desk window is closed");
+      throw new Error("The AgentFlow window is closed");
     const view = opts.popup ?? this.newView();
     view.setBackgroundColor("#ffffff");
     view.setVisible(false);

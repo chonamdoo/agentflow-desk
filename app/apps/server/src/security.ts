@@ -362,10 +362,7 @@ async function tailscaleGate(
   const bearer = extractBearerToken(c);
   const session = ts.verifyBearerSession(bearer, host);
   if (!session) {
-    return c.json(
-      { error: { code: "sign_in_required", message: "Sign in to AgentFlow Desk" } },
-      401,
-    );
+    return c.json({ error: { code: "sign_in_required", message: "Sign in to AgentFlow" } }, 401);
   }
   if (
     session.scope === "mobile:readonly" &&
@@ -410,10 +407,10 @@ async function remoteGate(
     await next();
     return;
   }
-  return c.json({ error: { code: "sign_in_required", message: "Sign in to AgentFlow Desk" } }, 401);
+  return c.json({ error: { code: "sign_in_required", message: "Sign in to AgentFlow" } }, 401);
 }
 
-const UNAUTHORIZED_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>AgentFlow Desk</title>
+const UNAUTHORIZED_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>AgentFlow</title>
 <style>body{font-family:system-ui,sans-serif;background:#0b0d10;color:#e6e8eb;display:grid;place-items:center;height:100vh;margin:0}
 main{max-width:28rem;text-align:center}code{background:#1b1f24;padding:.15rem .4rem;border-radius:.3rem}</style></head>
-<body><main><h1>AgentFlow Desk is locked</h1><p>Open AgentFlow Desk with <code>npx codeden</code> to get an authenticated link.</p></main></body></html>`;
+<body><main><h1>AgentFlow is locked</h1><p>Open AgentFlow with <code>npx codeden</code> to get an authenticated link.</p></main></body></html>`;
