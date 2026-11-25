@@ -238,7 +238,7 @@ export function ImportDialog({ projectId }: { projectId: string }) {
       }}
     >
       <DialogTrigger asChild>
-        <Button size="sm" variant="outline">
+        <Button size="sm" variant="outline" className="btn sm">
           <Import /> Import
         </Button>
       </DialogTrigger>
@@ -334,7 +334,7 @@ export function ImportDialog({ projectId }: { projectId: string }) {
         ) : (
           <div className="space-y-3">
             <div
-              className="max-h-[50vh] overflow-y-auto rounded-xl border border-border scroll-thin"
+              className="lst max-h-[50vh] overflow-y-auto scroll-thin"
               data-testid="import-preview"
             >
               {items.map((item) => (
@@ -377,10 +377,12 @@ export function ImportDialog({ projectId }: { projectId: string }) {
         <DialogFooter>
           {items ? (
             <>
-              <Button variant="ghost" onClick={reset}>
+              <Button variant="ghost" className="btn ghost sm" onClick={reset}>
                 Back
               </Button>
               <Button
+                variant="action"
+                className="btn action sm"
                 onClick={() => commit.mutate()}
                 disabled={selected.size === 0 || commit.isPending}
               >
@@ -389,6 +391,8 @@ export function ImportDialog({ projectId }: { projectId: string }) {
             </>
           ) : mode === "paste" ? (
             <Button
+              variant="action"
+              className="btn action sm"
               onClick={() => preview.mutate({ text })}
               disabled={!text.trim() || preview.isPending}
             >
@@ -398,6 +402,8 @@ export function ImportDialog({ projectId }: { projectId: string }) {
             mode === "link" && (
               <Button
                 type="submit"
+                variant="action"
+                className="btn action sm"
                 form={linkForm}
                 disabled={!link.trim() || linkPreview.isPending}
               >

@@ -2,8 +2,7 @@ import type { AutomationGuards, OverlapPolicy } from "@codeden/contracts";
 import { useId } from "react";
 import { NumberField } from "@/components/common/number-field";
 import { Input } from "@/components/ui/input";
-import { Switch } from "@/components/ui/switch";
-import { Field, Segmented } from "./form-bits";
+import { Field, Segmented, ToggleSwitch } from "./form-bits";
 import { OVERLAP_HELP, OVERLAP_LABEL } from "./meta";
 
 const POLICIES: OverlapPolicy[] = ["skip-if-running", "queue", "run-anyway"];
@@ -73,7 +72,7 @@ export function GuardsEditor({
         help={`No scheduled or event runs inside this window (runs are recorded as skipped). Times in ${quiet?.timezone ?? projectTimezone}.`}
       >
         <div className="flex flex-wrap items-center gap-2">
-          <Switch
+          <ToggleSwitch
             checked={quiet !== null}
             disabled={disabled}
             aria-label="Quiet hours"
@@ -109,7 +108,7 @@ export function GuardsEditor({
         </div>
       </Field>
       <div className="flex items-start gap-2.5 text-xs">
-        <Switch
+        <ToggleSwitch
           checked={guards.catchUpMissed}
           aria-label="Catch up a missed run"
           disabled={disabled}

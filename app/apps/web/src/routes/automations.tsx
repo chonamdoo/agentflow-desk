@@ -22,7 +22,6 @@ const TABS: { id: AutomationsTab; label: string }[] = [
   { id: "templates", label: "Templates" },
 ];
 
-/** A project's automations (§10): the list with switches, runs history and templates. */
 export function AutomationsPage({ projectId, tab }: { projectId: string; tab: AutomationsTab }) {
   const project = useProject(projectId);
   const navigate = useNavigate();
@@ -43,8 +42,8 @@ export function AutomationsPage({ projectId, tab }: { projectId: string; tab: Au
         icon={<ProjectTile project={project} className="size-5 text-2xs" />}
         title={
           <span className="flex items-center gap-1.5">
-            {project.name} <span className="text-muted-foreground">/</span>
-            <Workflow className="size-3.5 text-muted-foreground" /> Automations
+            {project.name} <span className="ink4">/</span>
+            <Workflow className="size-3.5 ink3" /> Automations
           </span>
         }
         meta={`${on} of ${data?.automations.length ?? 0} on`}
@@ -52,7 +51,7 @@ export function AutomationsPage({ projectId, tab }: { projectId: string; tab: Au
           <>
             <ExportAllButton projectId={projectId} />
             <ImportDialog projectId={projectId} />
-            <Button size="sm" asChild>
+            <Button size="sm" variant="action" className="btn action sm" asChild>
               <Link to="/projects/$projectId/automations/new" params={{ projectId }}>
                 <Plus /> New automation
               </Link>
@@ -61,7 +60,7 @@ export function AutomationsPage({ projectId, tab }: { projectId: string; tab: Au
         }
       />
       <div
-        className="flex shrink-0 items-end gap-1 overflow-x-auto border-b border-border px-4 sm:px-6"
+        className="flex shrink-0 items-end gap-0.5 overflow-x-auto px-4 shadow-[inset_0_-1px_0_var(--line)] sm:px-6"
         role="tablist"
       >
         {TABS.map((t) => (
@@ -72,8 +71,8 @@ export function AutomationsPage({ projectId, tab }: { projectId: string; tab: Au
             aria-selected={tab === t.id}
             onClick={() => go(t.id)}
             className={cn(
-              "-mb-px border-b-2 border-transparent px-3.5 py-2.5 text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground",
-              tab === t.id && "border-[var(--ember,var(--primary))] font-semibold text-foreground",
+              "px-3.5 py-2.5 t-ui text-fg3 transition-colors hover:text-fg",
+              tab === t.id && "font-semibold text-fg shadow-[inset_0_-2px_0_var(--ember)]",
             )}
           >
             {t.label}
@@ -90,7 +89,7 @@ export function AutomationsPage({ projectId, tab }: { projectId: string; tab: Au
             <div className="grid grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
               <AutomationsPanel projectId={projectId} />
               <aside>
-                <SectionLabel className="mb-3 text-[15.5px] font-semibold tracking-[-0.009em] text-foreground normal-case">
+                <SectionLabel className="mb-3 t-title font-semibold text-fg normal-case">
                   Next
                 </SectionLabel>
                 <NextRuns projectId={projectId} />

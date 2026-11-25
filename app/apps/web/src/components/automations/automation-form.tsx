@@ -176,18 +176,15 @@ export function AutomationForm({
         />
       )}
 
-      <details
-        className="group rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]"
-        data-testid="advanced"
-      >
-        <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-[13.5px] font-semibold tracking-[-0.006em] [&::-webkit-details-marker]:hidden">
-          <ChevronRight className="size-3.5 text-muted-foreground transition-transform group-open:rotate-90" />
+      <details className="card group" data-testid="advanced">
+        <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 t-ui font-semibold text-fg [&::-webkit-details-marker]:hidden">
+          <ChevronRight className="size-3.5 ink3 transition-transform group-open:rotate-90" />
           Advanced options
-          <span className="text-3xs font-normal text-muted-foreground">
+          <span className="t-3xs font-normal ink3">
             Session title, work key, overlap, limits, quiet hours, missed runs
           </span>
         </summary>
-        <div className="space-y-4 border-t border-border p-4">
+        <div className="space-y-4 border-t border-line p-4">
           <div className="grid gap-4 sm:grid-cols-2">
             {action.type === "start_session" && (
               <Field label="Session title" htmlFor={`${id}-title`}>

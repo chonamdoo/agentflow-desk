@@ -2,7 +2,7 @@ import type { AutonomyLevel } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ChevronLeft, Save, Workflow } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { AutomationForm } from "@/components/automations/automation-form";
 import { DetailActions, OriginBadges } from "@/components/automations/detail-actions";
@@ -54,10 +54,14 @@ export function AutomationPage({
   const actions = useAutomationActions(projectId);
   const [draft, setDraft] = useState<AutomationDraft | null>(null);
   const savedAt = item?.automation.updatedAt;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset the draft when the saved version changes.
+  const loadedVersionRef = useRef<string | null>(null);
   useEffect(() => {
-    if (item) setDraft(draftFromAutomation(item.automation));
-  }, [savedAt, automationId]);
+    if (!item) return;
+    const versionKey = `${automationId}:${item.automation.updatedAt}`;
+    if (loadedVersionRef.current === versionKey) return;
+    loadedVersionRef.current = versionKey;
+    setDraft(draftFromAutomation(item.automation));
+  }, [item, automationId]);
 
   const save = useMutation({
     mutationFn: (d: AutomationDraft) =>
@@ -120,6 +124,7 @@ export function AutomationPage({
                   <Button
                     size="sm"
                     variant="ghost"
+                    className="btn ghost sm"
                     onClick={() => setDraft(draftFromAutomation(a))}
                   >
                     Revert
@@ -127,6 +132,8 @@ export function AutomationPage({
                 )}
                 <Button
                   size="sm"
+                  variant="action"
+                  className="btn action sm"
                   disabled={!dirty || problems.length > 0 || save.isPending}
                   title={problems.join(" ")}
                   onClick={() => save.mutate(draft)}
@@ -142,15 +149,15 @@ export function AutomationPage({
         <div className="mx-auto grid w-full max-w-[1120px] gap-6 px-6 py-6 lg:grid-cols-[minmax(0,1fr)_320px]">
           <div className="min-w-0 space-y-3">
             {readOnly && (
-              <p className="rounded-[var(--r-lg,12px)] border border-border bg-card px-3.5 py-2.5 text-2xs text-muted-foreground shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
+              <p className="card rounded-[var(--r-lg)] px-3.5 py-2.5 t-2xs ink3">
                 This automation comes from{" "}
-                <code className="font-mono">{item.path ?? "a built-in template"}</code>. Edit the
-                file, or use <span className="font-medium text-foreground">Duplicate to edit</span>{" "}
+                <code className="font-mono text-fg">{item.path ?? "a built-in template"}</code>.
+                Edit the file, or use <span className="font-medium text-fg">Duplicate to edit</span>{" "}
                 for a copy you can change here.
               </p>
             )}
             {a.createdBy === "pm" && (
-              <p className="rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--ember,var(--primary))_28%,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_6%,var(--s1,var(--card)))] px-3.5 py-2.5 text-2xs text-muted-foreground">
+              <p className="card rounded-[var(--r-lg)] border-[color-mix(in_oklch,var(--ember)_28%,var(--line))] bg-[color-mix(in_oklch,var(--ember)_6%,var(--s1))] px-3.5 py-2.5 t-2xs ink3">
                 Created by the PM. It stays off until you switch it on; check the prompt and
                 permissions first.
               </p>

@@ -274,29 +274,30 @@ export function SchedulePicker({
       </Field>
       <div
         className={cn(
-          "flex items-start gap-2.5 rounded-lg border px-3 py-2 text-2xs",
-          preview.error ? "border-status-failed/30 bg-status-failed/5" : "border-border bg-surface",
+          "well flex items-start gap-2.5 px-3 py-2 t-2xs",
+          preview.error &&
+            "shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_38%,transparent)]",
         )}
         data-testid="cron-preview"
       >
         <CalendarClock
           className={cn(
             "mt-px size-3.5 shrink-0",
-            preview.error ? "text-status-failed" : "text-primary",
+            preview.error ? "text-[var(--failed)]" : "text-[var(--ember)]",
           )}
         />
         {preview.error ? (
-          <span className="text-status-failed">{preview.error}</span>
+          <span className="text-[var(--failed)]">{preview.error}</span>
         ) : (
           <span className="min-w-0">
-            <span className="font-medium text-foreground" data-testid="schedule-summary">
+            <span className="font-medium text-fg" data-testid="schedule-summary">
               {preview.summary}
             </span>
-            <span className="text-muted-foreground"> · {tz}</span>
+            <span className="ink3"> · {tz}</span>
             {choice.kind === "custom" && (
-              <code className="ml-1.5 font-mono text-muted-foreground">{trigger.expression}</code>
+              <code className="ml-1.5 font-mono ink3">{trigger.expression}</code>
             )}
-            <span className="mt-1 block text-muted-foreground">
+            <span className="mt-1 block ink3">
               Next: {preview.next.map((d) => formatAt(d, tz)).join("  ·  ")}
             </span>
           </span>
