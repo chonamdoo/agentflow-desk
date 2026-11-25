@@ -2,13 +2,14 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { RunnerCommandName, RunnerCommandOf } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { McpTokenStore } from "../src/mcp/tokens";
+import { markLoginShellPathApplied, resetLoginShellPathApplied } from "../src/af/tools";
+import { McpTokenStore } from "../src/mcp/tokens";
 import { RunnerCommandError } from "../src/runner/client";
 import type { ProjectService } from "../src/services/projects/project-service";
 import type { RunnerPort } from "../src/services/runner-port";
 import { planRetry } from "../src/services/sessions/auto-retry";
 import { ChecksLoop } from "../src/services/sessions/checks-loop";
-import { SessionLauncher } from "../src/services/sessions/launcher";
+import { isAfScopeSupportedProvider, SessionLauncher } from "../src/services/sessions/launcher";
 import { createGithubEnv, type GithubEnv } from "./support/github-env";
 
 describe("SessionLauncher afScope and auxiliary process controls", () => {
@@ -175,6 +176,7 @@ describe("SessionLauncher afScope and auxiliary process controls", () => {
   it("no aux process after exit: an af session's workspace prepare carries no setup scripts", async () => {
     const af = env.addSession({
       status: "starting",
+      provider: "claude",
       projectId: env.githubProject.id,
       afScope: { run: "r-prep", task: "t1", attempt: 1, statusFile: join(env.dir, "s.json") },
     });
@@ -322,5 +324,170 @@ describe("SessionLauncher afScope and auxiliary process controls", () => {
       turnId: "u1",
     });
     expect(checkCalled).toBe(true);
+  });
+
+  it("M8: rejects fake afScope unless allowFakeAfScope is explicitly injected", async () => {
+    expect(isAfScopeSupportedProvider("fake")).toBe(false);
+    expect(isAfScopeSupportedProvider("fake", { allowFakeAfScope: true })).toBe(true);
+    expect(isAfScopeSupportedProvider("claude")).toBe(true);
+    expect(isAfScopeSupportedProvider("codex")).toBe(true);
+
+    const fakeSession = env.addSession({
+      status: "starting",
+      provider: "fake",
+      afScope: {
+        run: "r-fake-blocked",
+        task: "t1",
+        attempt: 1,
+        statusFile: join(env.dir, "f.json"),
+      },
+    });
+    await launcher.launch(fakeSession.id, { workspace: { mode: "worktree" } });
+    expect(calls).toHaveLength(0);
+    expect(env.repo.get(fakeSession.id).status).toBe("stopped");
+
+    const allowedLauncher = new SessionLauncher({
+      repo: env.repo,
+      projects: {
+        get: (id: string) => (id === env.githubProject.id ? env.githubProject : env.localProject),
+      } as unknown as ProjectService,
+      runner: {
+        isConnected: () => true,
+        runnerId: () => "r1",
+        providers: () => [
+          { id: "fake", displayName: "Fake", capabilities: { vendorHistory: false } },
+        ],
+        mcpProxyUrl: () => null,
+        waitForConnection: async () => true,
+        request: (async (command: RunnerCommandOf<RunnerCommandName>) => {
+          calls.push(command);
+          if (command.name === "workspace.prepare") {
+            return { cwd: join(env.dir, "wt", "fake"), branch: null, created: true, setup: [] };
+          }
+          return { resumeToken: null };
+        }) as RunnerPort["request"],
+      } as unknown as RunnerPort,
+      inbox: env.inbox,
+      home: env.dir,
+      worktreesDir: join(env.dir, "wt"),
+      orchestratorDir: join(env.dir, "orchestrator"),
+      tokens: new McpTokenStore(env.db.db),
+      allowFakeAfScope: true,
+    });
+    const allowedFake = env.addSession({
+      status: "starting",
+      provider: "fake",
+      afScope: {
+        run: "r-fake-allowed",
+        task: "t1",
+        attempt: 1,
+        statusFile: join(env.dir, "fa.json"),
+      },
+    });
+    await allowedLauncher.launch(allowedFake.id, { workspace: { mode: "worktree" } });
+    expect(
+      calls.some((c) => c.name === "workspace.prepare" && c.sessionId === allowedFake.id),
+    ).toBe(true);
+  });
+
+  it("M9: raises run_failed inbox item when a role session fails with unsupported afScope provider", async () => {
+    const pmSession = env.addSession({
+      role: "pm",
+      status: "starting",
+      provider: "gemini",
+      afScope: { role: "pm", project: env.githubProject.id, statusFile: join(env.dir, "pm.json") },
+    });
+
+    await launcher.launch(pmSession.id, { workspace: { mode: "repo_root" } });
+    expect(env.repo.get(pmSession.id).status).toBe("failed");
+    const items = env.inbox
+      .list({ sessionId: pmSession.id })
+      .filter((i) => i.kind === "run_failed");
+    expect(items).toHaveLength(1);
+    expect(items[0]?.body).toContain("gemini");
+
+    const orchSession = env.addSession({
+      role: "orchestrator",
+      projectId: null,
+      status: "idle",
+      provider: "cursor",
+      afScope: { role: "orchestrator", project: "global", statusFile: join(env.dir, "orch.json") },
+    });
+    await expect(launcher.resume(orchSession)).rejects.toMatchObject({
+      status: 400,
+      code: "unsupported",
+    });
+    expect(env.repo.get(orchSession.id).status).toBe("failed");
+    expect(
+      env.inbox.list({ sessionId: orchSession.id }).filter((i) => i.kind === "run_failed"),
+    ).toHaveLength(1);
+  });
+
+  it("M11: revokes minted MCP token when open() fails before session.start (including second lock read)", async () => {
+    const tokens = new McpTokenStore(env.db.db);
+    const minted: string[] = [];
+    const origMint = tokens.mint.bind(tokens);
+    const trackedTokens = {
+      ...tokens,
+      mint: (claims: Parameters<McpTokenStore["mint"]>[0]) => {
+        const tok = origMint(claims);
+        minted.push(tok);
+        return tok;
+      },
+      revoke: tokens.revoke.bind(tokens),
+      revokeSession: tokens.revokeSession.bind(tokens),
+      verify: tokens.verify.bind(tokens),
+    } as unknown as McpTokenStore;
+
+    const lockDir = join(env.dir, "af-state-m11");
+    const { chmodSync, mkdirSync } = await import("node:fs");
+    mkdirSync(lockDir, { recursive: true });
+    const fakeAf = join(env.dir, "af-m11");
+    writeFileSync(fakeAf, "#!/bin/sh\nexit 0\n");
+    chmodSync(fakeAf, 0o755);
+    writeFileSync(
+      join(lockDir, "tools.lock.json"),
+      JSON.stringify({ schema: 1, af: { path: fakeAf, version: "1.0.0" } }),
+    );
+
+    const launcherWithProxy = new SessionLauncher({
+      repo: env.repo,
+      projects: {
+        get: (id: string) => (id === env.githubProject.id ? env.githubProject : env.localProject),
+      } as unknown as ProjectService,
+      runner: {
+        isConnected: () => true,
+        runnerId: () => "r1",
+        providers: () => {
+          writeFileSync(join(lockDir, "tools.lock.json"), "{broken-json");
+          return [{ id: "claude", displayName: "Claude", capabilities: { vendorHistory: false } }];
+        },
+        mcpProxyUrl: () => "http://127.0.0.1:4321/mcp",
+        waitForConnection: async () => true,
+        request: (async () => ({ resumeToken: null })) as RunnerPort["request"],
+      } as unknown as RunnerPort,
+      inbox: env.inbox,
+      home: env.dir,
+      worktreesDir: join(env.dir, "wt"),
+      orchestratorDir: join(env.dir, "orchestrator"),
+      tokens: trackedTokens,
+      resolveAfStateRoot: async () => lockDir,
+    });
+
+    const roleSession = env.addSession({
+      role: "pm",
+      status: "idle",
+      provider: "claude",
+      afScope: { role: "pm", project: env.githubProject.id, statusFile: join(env.dir, "m11.json") },
+    });
+
+    markLoginShellPathApplied();
+    try {
+      await expect(launcherWithProxy.resume(roleSession)).rejects.toThrow();
+      expect(minted).toHaveLength(1);
+      expect(tokens.verify(minted[0])).toBeUndefined();
+    } finally {
+      resetLoginShellPathApplied();
+    }
   });
 });

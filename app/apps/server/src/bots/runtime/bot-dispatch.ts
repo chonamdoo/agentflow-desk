@@ -1,26 +1,46 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { BotRecord } from "@codeden/contracts/bots";
-import { isLocalEndpointHarness, resolveProviderIdForHarness } from "@codeden/providers";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
-import type { RunnerPort } from "../../services/runner-port";
-import { runnerOneShot } from "../../services/utility";
-import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import { loadBotCapabilities } from "../core/bot-snapshot";
 import { BotStore } from "../core/bot-store";
 import { isEstopFlagActive } from "../core/bot-validation";
 import { type ArtifactVault, MemoryArtifactVault } from "../receipts/receipt-validators";
-import { BOT_RUN_DOMAINS, type BotRunDomain, BotRunRuntime, runInSavepointTx } from "./run-fsm";
+import {
+  buildPromptPreview,
+  createBotRunRuntime,
+  type ExecuteBotRunOptions,
+  type ExecuteBotRunResult,
+  executeL0NeedsYouGate,
+  hasSqliteTable,
+  sha256Hex,
+  startBotRunWithStep,
+  storeDeliverableArtifact,
+  validateRunnableBot,
+} from "./bot-run-shared";
+import { runInSavepointTx } from "./run-fsm";
 
-export interface BotRunSummary {
-  readonly runId: string;
-  readonly botId: string;
-  readonly state: string;
-  readonly prompt: string;
-  readonly summary: string | null;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
+export {
+  abortActiveBotRuns,
+  type BotModelBindingInfo,
+  BotModelExecutionError,
+  type BotModelExecutionRequest,
+  type BotModelExecutor,
+  type BotModelUtilityConfig,
+  type CreateRunnerBotModelExecutorOptions,
+  createRunnerBotModelExecutor,
+  type ExecuteBotRunLiveOptions,
+  type ExecuteBotRunLiveResult,
+  executeBotRunLive,
+} from "./bot-live-run";
+export type {
+  ArtifactPutVault,
+  BotRunSummary,
+  ExecuteBotRunError,
+  ExecuteBotRunOptions,
+  ExecuteBotRunResult,
+} from "./bot-run-shared";
+export { hasSqliteTable } from "./bot-run-shared";
 
 export interface BotRoutineSummary {
   readonly routineId: string;
@@ -44,43 +64,6 @@ export interface LoadedBotInfo {
   readonly capabilities: readonly string[];
   readonly routines: readonly BotRoutineSummary[];
 }
-
-export interface ArtifactPutVault extends ArtifactVault {
-  put(content: Buffer | string): { readonly vaultRef: string; readonly sha256: string };
-}
-
-export interface BotModelBindingInfo {
-  readonly harness: string;
-  readonly model: string;
-  readonly authMode: string;
-  readonly endpoint: string | null;
-}
-
-export interface BotModelExecutionRequest {
-  readonly bot: BotRecord;
-  readonly binding: BotModelBindingInfo | null;
-  readonly prompt: string;
-  readonly projectId?: string;
-}
-
-export interface BotModelExecutor {
-  execute(req: BotModelExecutionRequest): Promise<string>;
-}
-
-export class BotModelExecutionError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = "BotModelExecutionError";
-    this.code = code;
-  }
-}
-
-const VALID_RUN_DOMAINS = new Set<string>(BOT_RUN_DOMAINS);
-const PROMPT_CHUNK_CHARS = 3500;
-const LIVE_BOT_ONESHOT_TIMEOUT_MS = 60_000;
-const ACP_PROVIDER_CANDIDATES = ["opencode", "acp", "generic-acp"] as const;
 
 const ROLE_KEYWORD_GROUPS: ReadonlyArray<{
   readonly roles: readonly string[];
@@ -253,32 +236,6 @@ const ROLE_KEYWORD_GROUPS: ReadonlyArray<{
     ],
   },
 ];
-
-export function hasSqliteTable(db: DatabaseSync, tableName: string): boolean {
-  return Boolean(
-    db
-      .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?")
-      .get(tableName),
-  );
-}
-
-function sha256Hex(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-function mapRoleToRunDomain(role: string): BotRunDomain {
-  const normalized = role.trim().toLowerCase();
-  if (VALID_RUN_DOMAINS.has(normalized)) return normalized as BotRunDomain;
-  if (normalized.includes("research")) return "research";
-  if (normalized.includes("content") || normalized.includes("studio")) return "studio";
-  if (normalized.includes("inbox") || normalized.includes("mail")) return "inbox";
-  if (normalized.includes("calendar")) return "calendar";
-  if (normalized.includes("data") || normalized.includes("finance")) return "finance";
-  if (normalized.includes("browser")) return "browser_ops";
-  if (normalized.includes("crm")) return "crm";
-  if (normalized.includes("hardware")) return "hardware";
-  return "custom";
-}
 
 function loadPackRoutineKinds(db: DatabaseSync, botId: string): Map<string, string> {
   const kinds = new Map<string, string>();
@@ -460,15 +417,19 @@ export function listLoadedBots(db: DatabaseSync): LoadedBotInfo[] {
   }));
 }
 
-function splitPromptChunks(prompt: string): string[] {
-  const chunks: string[] = [];
-  for (let i = 0; i < prompt.length; i += PROMPT_CHUNK_CHARS) {
-    chunks.push(prompt.slice(i, i + PROMPT_CHUNK_CHARS));
-  }
-  return chunks.length > 0 ? chunks : [""];
-}
-
-export function listBotRuns(db: DatabaseSync, botId: string, limit = 50): BotRunSummary[] {
+export function listBotRuns(
+  db: DatabaseSync,
+  botId: string,
+  limit = 50,
+): Array<{
+  readonly runId: string;
+  readonly botId: string;
+  readonly state: string;
+  readonly prompt: string;
+  readonly summary: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}> {
   if (!hasSqliteTable(db, "bot_runs")) return [];
   const capped = Math.max(1, Math.min(limit, 50));
   const rows = db
@@ -695,308 +656,6 @@ export function resolveTargetBot(
   return { ok: true, bot: best.bot, matchedBy: "auto" };
 }
 
-function storeDeliverableArtifact(
-  vault: ArtifactVault,
-  deliverableId: string,
-  content: string,
-): { readonly vaultRef: string; readonly sha256: string } {
-  const maybePut = vault as Partial<ArtifactPutVault>;
-  if (typeof maybePut.put === "function" && maybePut.put.length <= 1) {
-    const stored = maybePut.put(content);
-    return { vaultRef: stored.vaultRef, sha256: stored.sha256 };
-  }
-  if (vault instanceof MemoryArtifactVault) {
-    const stored = vault.put(`mem:${deliverableId}`, content);
-    return { vaultRef: stored.vaultRef, sha256: stored.sha256 };
-  }
-  throw new Error("Unsupported vault implementation");
-}
-
-function buildPromptPreview(prompt: string, max = 140): string {
-  const singleLine = prompt.replace(/\s+/g, " ").trim();
-  return singleLine.length > max ? `${singleLine.slice(0, max - 3)}...` : singleLine;
-}
-
-function isTestOnlyProviderId(providerId: string): boolean {
-  return providerId === "fake" || providerId === "replay" || providerId.startsWith("replay-");
-}
-
-function resolveLiveProviderId(
-  binding: BotModelBindingInfo | null,
-  available: readonly string[],
-): string {
-  if (!binding) {
-    const firstEligible = available.find((id) => id !== "agy");
-    if (firstEligible) return firstEligible;
-    if (available.includes("agy")) {
-      throw new BotModelExecutionError(
-        "external_only_policy",
-        "external_only_policy: agy is external-only and cannot execute bot runs",
-      );
-    }
-    throw new BotModelExecutionError(
-      "no_provider_available",
-      "No live provider is available on the runner for bot execution",
-    );
-  }
-
-  const harness = binding.harness.trim().toLowerCase();
-  if (isLocalEndpointHarness(harness)) {
-    throw new BotModelExecutionError(
-      "unsupported_local_endpoint",
-      `Local endpoint harness '${harness}' is not supported without a configured local endpoint handler`,
-    );
-  }
-  const mapped = resolveProviderIdForHarness(harness);
-  if (!mapped) {
-    throw new BotModelExecutionError(
-      "unsupported_harness",
-      `Unsupported bot harness '${binding.harness}'`,
-    );
-  }
-  if (mapped === "agy") {
-    throw new BotModelExecutionError(
-      "external_only_policy",
-      "external_only_policy: agy harness is external-only and cannot be invoked directly",
-    );
-  }
-  if (mapped === "generic-acp") {
-    for (const candidate of ACP_PROVIDER_CANDIDATES) {
-      if (available.includes(candidate)) return candidate;
-    }
-    throw new BotModelExecutionError(
-      "provider_unavailable",
-      `No ACP provider (opencode/acp) is available on runner for harness '${harness}'`,
-    );
-  }
-  if (!available.includes(mapped)) {
-    throw new BotModelExecutionError(
-      "provider_unavailable",
-      `Provider '${mapped}' for harness '${harness}' is not available on runner`,
-    );
-  }
-  return mapped;
-}
-
-export function createRunnerBotModelExecutor(
-  runner: RunnerPort | undefined,
-): BotModelExecutor | undefined {
-  if (!runner) return undefined;
-  const oneShot = runnerOneShot(runner);
-  const initialAvailable = oneShot.available().filter((id) => !isTestOnlyProviderId(id));
-  if (initialAvailable.length === 0) return undefined;
-
-  return {
-    async execute(req: BotModelExecutionRequest): Promise<string> {
-      const available = oneShot.available().filter((id) => !isTestOnlyProviderId(id));
-      const providerId = resolveLiveProviderId(req.binding, available);
-      const model = req.binding?.model?.trim() || undefined;
-      const response = await oneShot.oneShot(providerId, {
-        prompt: req.prompt,
-        system: req.bot.role,
-        ...(model ? { model } : {}),
-        timeoutMs: LIVE_BOT_ONESHOT_TIMEOUT_MS,
-      });
-      const trimmed = response.trim();
-      if (trimmed.length === 0) {
-        throw new BotModelExecutionError(
-          "empty_model_response",
-          `Provider '${providerId}' returned an empty response`,
-        );
-      }
-      return trimmed;
-    },
-  };
-}
-
-export interface ExecuteBotRunOptions {
-  readonly db: DatabaseSync;
-  readonly botId: string;
-  readonly prompt: string;
-  readonly projectId?: string;
-  readonly actorId: string;
-  readonly vault?: ArtifactVault;
-  readonly broadcaster?: BotRealtimeBroadcaster;
-  readonly now?: () => number;
-}
-
-export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
-  readonly modelExecutor?: BotModelExecutor;
-}
-
-export type ExecuteBotRunError = {
-  readonly ok: false;
-  readonly status: 404 | 409;
-  readonly code: string;
-  readonly message: string;
-};
-
-export type ExecuteBotRunResult =
-  | { readonly ok: true; readonly run: BotRunSummary; readonly bot: BotRecord }
-  | ExecuteBotRunError;
-
-export type ExecuteBotRunLiveResult =
-  | { readonly ok: true; readonly run: BotRunSummary; readonly bot: BotRecord }
-  | {
-      readonly ok: false;
-      readonly status: 404 | 409 | 502;
-      readonly code: string;
-      readonly message: string;
-    };
-
-function validateRunnableBot(
-  db: DatabaseSync,
-  botId: string,
-  nowMs: number,
-):
-  | { readonly ok: true; readonly bot: BotRecord; readonly botStore: BotStore }
-  | ExecuteBotRunError {
-  if (isEstopFlagActive(db)) {
-    return {
-      ok: false,
-      status: 409,
-      code: "E_ESTOP",
-      message: "Bot execution blocked while E-Stop is active",
-    };
-  }
-
-  const botStore = new BotStore(db, { skipSchemaInit: true, now: () => nowMs });
-  const bot = botStore.getBot(botId);
-  if (!bot) {
-    return { ok: false, status: 404, code: "bot_not_found", message: "Bot not found" };
-  }
-  if (bot.state === "archived") {
-    return {
-      ok: false,
-      status: 409,
-      code: "bot_archived",
-      message: "Archived bots cannot execute runs",
-    };
-  }
-  if (bot.state === "paused") {
-    return {
-      ok: false,
-      status: 409,
-      code: "bot_paused",
-      message: "Paused bots cannot execute runs",
-    };
-  }
-  if (bot.state === "estopped") {
-    return {
-      ok: false,
-      status: 409,
-      code: "E_ESTOP",
-      message: "Bot execution blocked while bot is estopped",
-    };
-  }
-  return { ok: true, bot, botStore };
-}
-
-function createBotRunRuntime(
-  db: DatabaseSync,
-  vault: ArtifactVault,
-  now: () => number,
-): BotRunRuntime {
-  const skipSchemaInit = hasSqliteTable(db, "bot_runs");
-  return new BotRunRuntime(db, {
-    vault,
-    now,
-    skipSchemaInit,
-    approvalConsumer: {
-      consume(req) {
-        const res = consumeApprovalRecord(db, {
-          approvalId: req.approvalId,
-          botId: req.botId,
-          runId: req.runId,
-          actionClass: req.actionClass,
-          payloadSha256: req.payloadSha256,
-          policyEpoch: req.policyEpoch,
-          nowMs: req.nowMs,
-        });
-        return res.consumed ? { consumed: true } : { consumed: false, reason: res.reason };
-      },
-    },
-  });
-}
-
-function appendPromptChunks(
-  runtime: BotRunRuntime,
-  runId: string,
-  prompt: string,
-  projectId?: string,
-): void {
-  const chunks = splitPromptChunks(prompt);
-  for (let i = 0; i < chunks.length; i += 1) {
-    runtime.appendEvent(runId, i === 0 ? "run.prompt" : "run.prompt_chunk", {
-      prompt: chunks[i],
-      chunkIndex: i,
-      totalChunks: chunks.length,
-      ...(i === 0 && projectId ? { projectId } : {}),
-    });
-  }
-}
-
-function executeL0NeedsYouGate(opts: {
-  readonly db: DatabaseSync;
-  readonly runtime: BotRunRuntime;
-  readonly bot: BotRecord;
-  readonly runId: string;
-  readonly chainId: string;
-  readonly actorId: string;
-  readonly prompt: string;
-  readonly preview: string;
-  readonly projectId?: string;
-  readonly broadcaster?: BotRealtimeBroadcaster;
-}): { readonly ok: true; readonly run: BotRunSummary; readonly bot: BotRecord } {
-  const { db, runtime, bot, runId, chainId, actorId, prompt, preview, projectId } = opts;
-  const outcome = runInSavepointTx(db, () => {
-    runtime.createRun({
-      runId,
-      botId: bot.botId,
-      domain: mapRoleToRunDomain(bot.role),
-      chainId,
-      rootPrincipal: actorId,
-      taint: false,
-      authorityCeiling: bot.autonomyLevel,
-      policyEpoch: bot.policyEpoch,
-    });
-    appendPromptChunks(runtime, runId, prompt, projectId);
-    const summary = `Owner confirmation required (L0): "${preview}"${projectId ? ` [project: ${projectId}]` : ""}`;
-    const pausedRun = runtime.transitionRun(runId, "NEEDS_YOU", {
-      reasonCode: "l0_owner_confirmation_required",
-      metadata: { projectId: projectId ?? null, summary },
-    });
-    runtime.appendEvent(runId, "run.outcome", {
-      state: pausedRun.state,
-      summary,
-      projectId: projectId ?? null,
-    });
-    return { run: pausedRun, summary };
-  });
-
-  opts.broadcaster?.emitBotStatusChanged({
-    botId: bot.botId,
-    runId: outcome.run.runId,
-    previousState: bot.state,
-    state: outcome.run.state,
-    reason: "l0_owner_confirmation_required",
-  });
-
-  return {
-    ok: true,
-    bot,
-    run: {
-      runId: outcome.run.runId,
-      botId: outcome.run.botId,
-      state: outcome.run.state,
-      prompt,
-      summary: outcome.summary,
-      createdAt: outcome.run.createdAt,
-      updatedAt: outcome.run.updatedAt,
-    },
-  };
-}
-
 export function executeBotRun(opts: ExecuteBotRunOptions): ExecuteBotRunResult {
   const { db, botId, actorId } = opts;
   const prompt = opts.prompt.trim();
@@ -1029,31 +688,21 @@ export function executeBotRun(opts: ExecuteBotRunOptions): ExecuteBotRunResult {
     });
   }
 
+  const stepId = `step_${randomUUID().replaceAll("-", "")}`;
   const outcome = runInSavepointTx(db, () => {
-    runtime.createRun({
+    startBotRunWithStep({
+      db,
+      runtime,
+      bot,
       runId,
-      botId: bot.botId,
-      domain: mapRoleToRunDomain(bot.role),
       chainId,
-      rootPrincipal: actorId,
-      taint: false,
-      authorityCeiling: bot.autonomyLevel,
-      policyEpoch: bot.policyEpoch,
-    });
-
-    appendPromptChunks(runtime, runId, prompt, projectId);
-
-    runtime.transitionRun(runId, "RUNNING", { reasonCode: "direct_run_started" });
-    const stepId = `step_${randomUUID().replaceAll("-", "")}`;
-    runtime.planStep({
       stepId,
-      runId,
-      kind: "tool",
-      actionClass: "read_local",
-      sideEffect: false,
-      inputSha256: sha256Hex(prompt),
+      stepKind: "tool",
+      actorId,
+      prompt,
+      projectId,
+      reasonCode: "direct_run_started",
     });
-    runtime.startStep(stepId);
 
     const summary = `Completed (${bot.displayName}, L${bot.autonomyLevel}): ${preview}${projectId ? ` [project: ${projectId}]` : ""}`;
     const sourceText = prompt;
@@ -1103,276 +752,6 @@ export function executeBotRun(opts: ExecuteBotRunOptions): ExecuteBotRunResult {
     previousState: bot.state,
     state: outcome.run.state,
     reason: "direct_run_completed",
-  });
-
-  return {
-    ok: true,
-    bot,
-    run: {
-      runId: outcome.run.runId,
-      botId: outcome.run.botId,
-      state: outcome.run.state,
-      prompt,
-      summary: outcome.summary,
-      createdAt: outcome.run.createdAt,
-      updatedAt: outcome.run.updatedAt,
-    },
-  };
-}
-
-export async function executeBotRunLive(
-  opts: ExecuteBotRunLiveOptions,
-): Promise<ExecuteBotRunLiveResult> {
-  if (!opts.modelExecutor) {
-    return executeBotRun(opts);
-  }
-
-  const { db, botId, actorId, modelExecutor } = opts;
-  const prompt = opts.prompt.trim();
-  const projectId = opts.projectId?.trim() || undefined;
-  const nowFn = opts.now ?? Date.now;
-
-  const validated = validateRunnableBot(db, botId, nowFn());
-  if (!validated.ok) return validated;
-  const { bot, botStore } = validated;
-
-  const vault: ArtifactVault = opts.vault ?? new MemoryArtifactVault();
-  const runtime = createBotRunRuntime(db, vault, nowFn);
-
-  const runId = `run_${randomUUID().replaceAll("-", "")}`;
-  const chainId = `chain_${randomUUID().replaceAll("-", "")}`;
-  const preview = buildPromptPreview(prompt);
-
-  if (bot.autonomyLevel === 0) {
-    return executeL0NeedsYouGate({
-      db,
-      runtime,
-      bot,
-      runId,
-      chainId,
-      actorId,
-      prompt,
-      preview,
-      projectId,
-      broadcaster: opts.broadcaster,
-    });
-  }
-
-  const stepId = `step_${randomUUID().replaceAll("-", "")}`;
-  runInSavepointTx(db, () => {
-    runtime.createRun({
-      runId,
-      botId: bot.botId,
-      domain: mapRoleToRunDomain(bot.role),
-      chainId,
-      rootPrincipal: actorId,
-      taint: false,
-      authorityCeiling: bot.autonomyLevel,
-      policyEpoch: bot.policyEpoch,
-    });
-    appendPromptChunks(runtime, runId, prompt, projectId);
-    runtime.transitionRun(runId, "RUNNING", { reasonCode: "live_run_started" });
-    runtime.planStep({
-      stepId,
-      runId,
-      kind: "llm_turn",
-      actionClass: "read_local",
-      sideEffect: false,
-      inputSha256: sha256Hex(prompt),
-    });
-    runtime.startStep(stepId);
-  });
-
-  opts.broadcaster?.emitBotStatusChanged({
-    botId: bot.botId,
-    runId,
-    previousState: bot.state,
-    state: "RUNNING",
-    reason: "live_run_started",
-  });
-
-  let modelOutput: string;
-  try {
-    const bindingRecord = bot.bindingId ? botStore.getProviderBinding(bot.bindingId) : null;
-    const binding: BotModelBindingInfo | null = bindingRecord
-      ? {
-          harness: bindingRecord.harness,
-          model: bindingRecord.model,
-          authMode: bindingRecord.authMode,
-          endpoint: bindingRecord.endpoint,
-        }
-      : null;
-    const rawOutput = await modelExecutor.execute({
-      bot,
-      binding,
-      prompt,
-      projectId,
-    });
-    modelOutput = rawOutput.trim();
-    if (modelOutput.length === 0) {
-      throw new BotModelExecutionError(
-        "empty_model_response",
-        "Model executor returned an empty response",
-      );
-    }
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const errorCode = err instanceof BotModelExecutionError ? err.code : "bot_execution_failed";
-    const failureSummary = `Execution failed (${errorCode}): ${message}`;
-    const failedRun = runInSavepointTx(db, () => {
-      runtime.failStep(stepId, "llm_turn", message);
-      const current = runtime.requireRun(runId);
-      const terminal =
-        current.state === "FAILED"
-          ? current
-          : runtime.transitionRun(runId, "FAILED", {
-              reasonCode: errorCode,
-              metadata: { projectId: projectId ?? null, summary: failureSummary },
-            });
-      runtime.appendEvent(runId, "run.outcome", {
-        state: terminal.state,
-        summary: failureSummary,
-        projectId: projectId ?? null,
-        errorCode,
-      });
-      return terminal;
-    });
-    opts.broadcaster?.emitBotStatusChanged({
-      botId: bot.botId,
-      runId: failedRun.runId,
-      previousState: "RUNNING",
-      state: failedRun.state,
-      reason: errorCode,
-    });
-    return {
-      ok: false,
-      status: 502,
-      code: "bot_execution_failed",
-      message,
-    };
-  }
-
-  if (isEstopFlagActive(db)) {
-    const estopMessage = "Bot execution halted while E-Stop is active";
-    const estoppedRun = runInSavepointTx(db, () => {
-      runtime.failStep(stepId, "estop", estopMessage);
-      const terminal = runtime.transitionRun(runId, "ESTOPPED", {
-        reasonCode: "E_ESTOP",
-        metadata: { projectId: projectId ?? null, summary: estopMessage },
-      });
-      runtime.appendEvent(runId, "run.outcome", {
-        state: terminal.state,
-        summary: estopMessage,
-        projectId: projectId ?? null,
-      });
-      return terminal;
-    });
-    opts.broadcaster?.emitBotStatusChanged({
-      botId: bot.botId,
-      runId: estoppedRun.runId,
-      previousState: "RUNNING",
-      state: estoppedRun.state,
-      reason: "E_ESTOP",
-    });
-    return {
-      ok: false,
-      status: 409,
-      code: "E_ESTOP",
-      message: estopMessage,
-    };
-  }
-
-  const outputSha256 = sha256Hex(modelOutput);
-  const quote = modelOutput.slice(0, Math.min(modelOutput.length, 160));
-  const reportPayload = JSON.stringify({
-    title: `Run report for ${bot.displayName}`,
-    summary: modelOutput,
-    citations: [{ sourceSha256: outputSha256, quote }],
-  });
-  const deliverableId = `deliv_${randomUUID().replaceAll("-", "")}`;
-  const stored = storeDeliverableArtifact(vault, deliverableId, reportPayload);
-
-  const outcome = runInSavepointTx(db, () => {
-    runtime.completeStep(stepId, {
-      outputSha256: stored.sha256,
-      outputRef: stored.vaultRef,
-    });
-    runtime.registerDeliverableDraft({
-      deliverableId,
-      runId,
-      stepId,
-      type: "research_report",
-      vaultRef: stored.vaultRef,
-      artifactSha256: stored.sha256,
-      required: true,
-      signoffRequired: false,
-    });
-    const validation = runtime.validateDeliverable(deliverableId, {
-      minSources: 1,
-      sourceLedger: { [outputSha256]: modelOutput },
-    });
-    if (!validation.result.pass) {
-      const failMessage = `Deliverable validation failed: ${validation.result.findings.map((f) => f.code).join(", ")}`;
-      const failedRun = runtime.transitionRun(runId, "FAILED", {
-        reasonCode: "deliverable_validation_failed",
-        metadata: { projectId: projectId ?? null, summary: failMessage },
-      });
-      runtime.appendEvent(runId, "run.outcome", {
-        state: failedRun.state,
-        summary: failMessage,
-        projectId: projectId ?? null,
-      });
-      return { ok: false as const, run: failedRun, message: failMessage };
-    }
-    const sealed = runtime.sealDeliverable(deliverableId);
-    runtime.transitionRun(runId, "VERIFYING", { reasonCode: "live_run_verifying" });
-    const doneRun = runtime.transitionRun(runId, "DONE", {
-      reasonCode: "live_run_completed",
-      metadata: { projectId: projectId ?? null, summary: modelOutput },
-    });
-    runtime.appendEvent(runId, "run.outcome", {
-      state: doneRun.state,
-      summary: modelOutput,
-      projectId: projectId ?? null,
-    });
-    return { ok: true as const, run: doneRun, sealed, summary: modelOutput };
-  });
-
-  if (!outcome.ok) {
-    opts.broadcaster?.emitBotStatusChanged({
-      botId: bot.botId,
-      runId: outcome.run.runId,
-      previousState: "RUNNING",
-      state: outcome.run.state,
-      reason: "deliverable_validation_failed",
-    });
-    return {
-      ok: false,
-      status: 502,
-      code: "bot_execution_failed",
-      message: outcome.message,
-    };
-  }
-
-  if (outcome.sealed.sealedSha256 && outcome.sealed.sealedAt !== null) {
-    opts.broadcaster?.emitDeliverableSealed({
-      deliverableId: outcome.sealed.deliverableId,
-      botId: bot.botId,
-      runId: outcome.run.runId,
-      stepId,
-      type: "research_report",
-      artifactSha256: outcome.sealed.artifactSha256,
-      sealedSha256: outcome.sealed.sealedSha256,
-      sealedAt: new Date(outcome.sealed.sealedAt).toISOString(),
-    });
-  }
-
-  opts.broadcaster?.emitBotStatusChanged({
-    botId: bot.botId,
-    runId: outcome.run.runId,
-    previousState: "RUNNING",
-    state: outcome.run.state,
-    reason: "live_run_completed",
   });
 
   return {

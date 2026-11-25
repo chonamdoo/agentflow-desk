@@ -74,6 +74,7 @@ export interface LauncherDeps extends RunnerDeps {
   sandboxes?: Pick<SandboxService, "wants" | "place" | "release">;
   /** The token saver settings (`Settings.tokenSaver`, #602); absent means off. */
   tokenSaver?: () => TokenSaverSettings;
+  allowFakeAfScope?: boolean;
 }
 
 /**
@@ -137,7 +138,7 @@ export class SessionLauncher {
    */
   private async start(sessionId: string, opts: LaunchOptions): Promise<void> {
     const session = this.deps.repo.get(sessionId);
-    assertAfScopeSupportedProvider(session);
+    assertAfScopeSupportedProvider(session, { allowFakeAfScope: this.deps.allowFakeAfScope });
     this.keepWorkspaceStart(sessionId, opts);
     const project = session.projectId ? this.deps.projects.get(session.projectId) : null;
     const sandboxes = this.deps.sandboxes;
@@ -212,7 +213,14 @@ export class SessionLauncher {
    * now, ahead of `input`.
    */
   async resume(session: Session, input?: UserInput): Promise<void> {
-    assertAfScopeSupportedProvider(session);
+    try {
+      assertAfScopeSupportedProvider(session, { allowFakeAfScope: this.deps.allowFakeAfScope });
+    } catch (error) {
+      if (isRoleSession(session.role) && runnerErrorCode(error) === "unsupported") {
+        this.fail(session.id, "resume", error);
+      }
+      throw error;
+    }
     const unprepared = this.pendingForkStart(session) ?? this.pendingWorkspaceStart(session);
     if (unprepared) {
       await this.start(session.id, { ...unprepared, ...(input ? { input } : {}) });
@@ -293,7 +301,11 @@ export class SessionLauncher {
    */
   fail(sessionId: string, key: string, error: unknown): void {
     const found = this.deps.repo.find(sessionId);
-    if (found && (found.session.af_run || found.session.afScope)) {
+    const isRoleUnsupported =
+      found !== undefined &&
+      isRoleSession(found.session.role) &&
+      runnerErrorCode(error) === "unsupported";
+    if (found && !isRoleUnsupported && (found.session.af_run || found.session.afScope)) {
       this.handleScopeRefused(sessionId, error);
       return;
     }
@@ -379,13 +391,16 @@ export class SessionLauncher {
       : null;
     this.markVendorHistory(runner, effectiveSession);
     const turnsBefore = this.deps.repo.turnCount(effectiveSession.id);
+    let requestDispatched = false;
     try {
+      const options = this.sessionOptions(effectiveSession, token, afStateRoot, proxyUrl);
+      requestDispatched = true;
       const result = await runner.request(
         {
           name: "session.start",
           sessionId: effectiveSession.id,
           providerId: effectiveSession.provider,
-          options: this.sessionOptions(effectiveSession, token, afStateRoot, proxyUrl),
+          options,
           input,
           ...(isEverydaySession(effectiveSession) ? { checkpoints: false } : {}),
         },
@@ -396,8 +411,14 @@ export class SessionLauncher {
       return result;
     } catch (error) {
       const code = runnerErrorCode(error);
-      if (token && code === "session_exists") this.deps.tokens.revoke(token);
-      if (token && NOTHING_RUNS.has(code ?? "")) this.deps.tokens.revokeSession(session.id);
+      if (token && NOTHING_RUNS.has(code ?? "")) {
+        this.deps.tokens.revokeSession(session.id);
+      } else if (
+        token &&
+        (!requestDispatched || code === "session_exists" || !unansweredCode(error))
+      ) {
+        this.deps.tokens.revoke(token);
+      }
       if (unansweredCode(error) && this.deps.repo.turnCount(session.id) > turnsBefore) {
         this.deps.log?.(`session ${session.id}: ${errorMessage(error)}, but its turn started`);
         setUnanswered(this.deps.repo, session.id, null);
@@ -668,9 +689,16 @@ export function usesLockedAfProvider(provider: string): boolean {
   return provider === "claude" || provider === "codex";
 }
 
-export function isAfScopeSupportedProvider(provider: string): boolean {
+export interface AfScopeSupportOptions {
+  readonly allowFakeAfScope?: boolean;
+}
+
+export function isAfScopeSupportedProvider(
+  provider: string,
+  options?: AfScopeSupportOptions,
+): boolean {
   if (usesLockedAfProvider(provider)) return true;
-  return process.env.VITEST === "true" && provider === "fake";
+  return options?.allowFakeAfScope === true && provider === "fake";
 }
 
 export function unsupportedAfScopeMessage(provider: string): string {
@@ -679,9 +707,10 @@ export function unsupportedAfScopeMessage(provider: string): string {
 
 export function assertAfScopeSupportedProvider(
   session: Pick<Session, "provider" | "afScope">,
+  options?: AfScopeSupportOptions,
 ): void {
   if (!session.afScope) return;
-  if (isAfScopeSupportedProvider(session.provider)) return;
+  if (isAfScopeSupportedProvider(session.provider, options)) return;
   throw new ServiceError(400, "unsupported", unsupportedAfScopeMessage(session.provider));
 }
 

@@ -13,11 +13,14 @@ import type {
 import { BotRealtimeEvent } from "@codeden/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotStore } from "../src/bots/core/bot-store";
+import { createBotPlatformWiring, engageBotPlatformEstop } from "../src/bots/p45-wiring/adapters";
 import { MemoryArtifactVault } from "../src/bots/receipts/receipt-validators";
 import {
+  abortActiveBotRuns,
   BotModelExecutionError,
   type BotModelExecutor,
   createRunnerBotModelExecutor,
+  executeBotRun,
   executeBotRunLive,
   resolveTargetBot,
 } from "../src/bots/runtime/bot-dispatch";
@@ -27,8 +30,9 @@ import { EventStore } from "../src/events/store";
 import { dispatchBot } from "../src/mcp/tools/orchestrator/bots";
 import { createBotRealtimeBroadcaster } from "../src/realtime/bot-events";
 import { createBotsRoutes } from "../src/routes/bots";
+import { RunnerCommandError } from "../src/runner/client";
 import type { AppServices } from "../src/services/container";
-import type { RunnerPort } from "../src/services/runner-port";
+import { type RunnerPort, runnerPort, singleRunner } from "../src/services/runner-port";
 
 const tempDirs: string[] = [];
 
@@ -300,7 +304,7 @@ describe("live bot model execution", () => {
       expect(emptyRes.ok).toBe(false);
       if (!emptyRes.ok) {
         expect(emptyRes.status).toBe(502);
-        expect(emptyRes.code).toBe("bot_execution_failed");
+        expect(emptyRes.code).toBe("empty_model_response");
       }
     } finally {
       env.close();
@@ -359,7 +363,7 @@ describe("live bot model execution", () => {
       expect(agyRun.ok).toBe(false);
       if (!agyRun.ok) {
         expect(agyRun.status).toBe(502);
-        expect(agyRun.code).toBe("bot_execution_failed");
+        expect(agyRun.code).toBe("external_only_policy");
         expect(agyRun.message).toContain("external_only_policy");
       }
       expect(agyOnlyCalls).toHaveLength(0);
@@ -480,7 +484,7 @@ describe("live bot model execution", () => {
     }
   });
 
-  it("enforces L0 NEEDS_YOU gate without invoking modelExecutor and supports offline fallback when no live providers exist", async () => {
+  it("enforces L0 NEEDS_YOU gate without invoking modelExecutor and fails closed with 503 no_provider_available when no live providers exist", async () => {
     const env = createTestEnv();
     try {
       const l0Bot = env.botStore.createBot({
@@ -520,9 +524,9 @@ describe("live bot model execution", () => {
       ).toBeUndefined();
 
       const l2Bot = env.botStore.createBot({
-        botId: "bot-offline-fallback",
-        slug: "offline-fallback",
-        displayName: "Offline Fallback Bot",
+        botId: "bot-offline-fail-closed",
+        slug: "offline-fail-closed",
+        displayName: "Offline Fail Closed Bot",
         kind: "specialist",
         role: "research",
         soulSha256: sha256Hex("soul-offline"),
@@ -530,18 +534,45 @@ describe("live bot model execution", () => {
         execTier: 1,
       }).bot;
 
-      const offlineRes = await executeBotRunLive({
+      const liveFailRes = await executeBotRunLive({
         db: env.db,
         botId: l2Bot.botId,
-        prompt: "Offline unit run",
+        prompt: "Live run without provider",
         actorId: "local-human",
         vault: env.vault,
+        broadcaster: env.broadcaster,
         modelExecutor: undefined,
       });
-      expect(offlineRes.ok).toBe(true);
-      if (offlineRes.ok) {
-        expect(offlineRes.run.state).toBe("DONE");
-        expect(offlineRes.run.summary).toContain("Completed");
+      expect(liveFailRes.ok).toBe(false);
+      if (!liveFailRes.ok) {
+        expect(liveFailRes.status).toBe(503);
+        expect(liveFailRes.code).toBe("no_provider_available");
+      }
+      const failedRow = env.db
+        .prepare(
+          "SELECT run_id, state FROM bot_runs WHERE bot_id = ? ORDER BY created_at DESC LIMIT 1",
+        )
+        .get(l2Bot.botId) as { run_id: string; state: string };
+      expect(failedRow.state).toBe("FAILED");
+      const runtime = new BotRunRuntime(env.db, {
+        vault: env.vault,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      expect(runtime.verifyRunEventChain(failedRow.run_id).valid).toBe(true);
+      expect(runtime.listDeliverables(failedRow.run_id)).toHaveLength(0);
+
+      const syncOfflineRes = executeBotRun({
+        db: env.db,
+        botId: l2Bot.botId,
+        prompt: "Offline synchronous unit run",
+        actorId: "local-human",
+        vault: env.vault,
+      });
+      expect(syncOfflineRes.ok).toBe(true);
+      if (syncOfflineRes.ok) {
+        expect(syncOfflineRes.run.state).toBe("DONE");
+        expect(syncOfflineRes.run.summary).toContain("Completed");
       }
     } finally {
       env.close();
@@ -711,6 +742,407 @@ describe("live bot model execution", () => {
       expect(exactPaused.ok).toBe(true);
       if (exactPaused.ok) {
         expect(exactPaused.bot.botId).toBe(pausedBot.botId);
+      }
+    } finally {
+      env.close();
+    }
+  });
+
+  it("handles real engageBotPlatformEstop mid-flight (both resolve and throw) with 409 E_ESTOP instead of 500", async () => {
+    const env = createTestEnv();
+    const homeDir = mkdtempSync(join(tmpdir(), "codeden-bot-estop-"));
+    tempDirs.push(homeDir);
+    try {
+      const botPlatform = createBotPlatformWiring({
+        db: env.db,
+        homeDir,
+        afInvoker: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+        resolveRepoPath: () => homeDir,
+        runners: singleRunner(runnerPort(() => undefined)),
+      });
+      const bot = env.botStore.createBot({
+        botId: "bot-real-estop",
+        slug: "real-estop",
+        displayName: "Real Estop Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-real-estop"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+
+      const resolveExecutor: BotModelExecutor = {
+        execute: async () => {
+          engageBotPlatformEstop({ db: env.db, botPlatform });
+          return "Late reply after real estop";
+        },
+      };
+      const resResolve = await executeBotRunLive({
+        db: env.db,
+        botId: bot.botId,
+        prompt: "Run then real estop resolve",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: resolveExecutor,
+      });
+      expect(resResolve.ok).toBe(false);
+      if (!resResolve.ok) {
+        expect(resResolve.status).toBe(409);
+        expect(resResolve.code).toBe("E_ESTOP");
+      }
+
+      env.botStore.clearEstop({ clearedBy: "owner", channel: "desktop" });
+
+      const throwExecutor: BotModelExecutor = {
+        execute: async () => {
+          engageBotPlatformEstop({ db: env.db, botPlatform });
+          throw new Error("downstream cancelled");
+        },
+      };
+      const resThrow = await executeBotRunLive({
+        db: env.db,
+        botId: bot.botId,
+        prompt: "Run then real estop throw",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: throwExecutor,
+      });
+      expect(resThrow.ok).toBe(false);
+      if (!resThrow.ok) {
+        expect(resThrow.status).toBe(409);
+        expect(resThrow.code).toBe("E_ESTOP");
+      }
+
+      const rows = env.db
+        .prepare("SELECT state FROM bot_runs WHERE bot_id = ?")
+        .all(bot.botId) as Array<{ state: string }>;
+      expect(rows.map((r) => r.state)).toEqual(["ESTOPPED", "ESTOPPED"]);
+    } finally {
+      env.close();
+    }
+  });
+
+  it("rejects deleted explicit bindingId with binding_not_found without falling back to another provider", async () => {
+    const env = createTestEnv();
+    try {
+      env.botStore.upsertProviderBinding({
+        bindingId: "bind-ephemeral",
+        harness: "claude-code",
+        model: "claude-sonnet-4-5",
+        authMode: "host_cli_login",
+        vaultRef: null,
+        endpoint: null,
+      });
+      const bot = env.botStore.createBot({
+        botId: "bot-deleted-binding",
+        slug: "deleted-binding",
+        displayName: "Deleted Binding Bot",
+        kind: "specialist",
+        role: "research",
+        soulSha256: sha256Hex("soul-del-bind"),
+        autonomyLevel: 2,
+        execTier: 1,
+        bindingId: "bind-ephemeral",
+      }).bot;
+      env.db.exec("PRAGMA foreign_keys = OFF;");
+      env.db.prepare("DELETE FROM provider_bindings WHERE binding_id = ?").run("bind-ephemeral");
+      env.db.exec("PRAGMA foreign_keys = ON;");
+
+      const { runner, calls } = createFakeRunner({ providerIds: ["codex"] });
+      const res = await executeBotRunLive({
+        db: env.db,
+        botId: bot.botId,
+        prompt: "Must not fall back to codex",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: createRunnerBotModelExecutor(runner),
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.status).toBe(404);
+        expect(res.code).toBe("binding_not_found");
+      }
+      expect(calls).toHaveLength(0);
+    } finally {
+      env.close();
+    }
+  });
+
+  it("respects providers.disabled and utilityModel preferences in createRunnerBotModelExecutor", async () => {
+    const env = createTestEnv();
+    try {
+      const bot = env.botStore.createBot({
+        botId: "bot-prefs",
+        slug: "prefs-bot",
+        displayName: "Prefs Bot",
+        kind: "specialist",
+        role: "research",
+        soulSha256: sha256Hex("soul-prefs"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+
+      const { runner: allDisabledRunner } = createFakeRunner({ providerIds: ["claude", "codex"] });
+      expect(
+        createRunnerBotModelExecutor(allDisabledRunner, {
+          disabledProviders: ["claude", "codex"],
+        }),
+      ).toBeUndefined();
+
+      const { runner, calls } = createFakeRunner({
+        providerIds: ["claude", "codex", "opencode"],
+        onOneShot: async (req) => `used:${req.providerId}:${req.model ?? "default"}`,
+      });
+      const executor = createRunnerBotModelExecutor(runner, {
+        disabledProviders: ["claude"],
+        utilityModel: { provider: "opencode", model: "opencode-fast" },
+      });
+      expect(executor).toBeDefined();
+
+      const output = await executor?.execute({
+        bot,
+        binding: null,
+        prompt: "Pick utility provider",
+      });
+      expect(output).toBe("used:opencode:opencode-fast");
+      expect(calls[0]).toMatchObject({ providerId: "opencode", model: "opencode-fast" });
+
+      await expect(
+        executor?.execute({
+          bot,
+          binding: {
+            harness: "claude-code",
+            model: "claude-sonnet-4-5",
+            authMode: "host_cli_login",
+            endpoint: null,
+          },
+          prompt: "Disabled binding",
+        }),
+      ).rejects.toMatchObject({ code: "provider_disabled" });
+    } finally {
+      env.close();
+    }
+  });
+
+  it("enforces per-bot lock (409 bot_busy), concurrency cap (429), and aborts hanging one-shot via AbortController on E-Stop", async () => {
+    const env = createTestEnv();
+    try {
+      const bot1 = env.botStore.createBot({
+        botId: "bot-lock-1",
+        slug: "lock-1",
+        displayName: "Lock 1",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-lock-1"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+      const bot2 = env.botStore.createBot({
+        botId: "bot-lock-2",
+        slug: "lock-2",
+        displayName: "Lock 2",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-lock-2"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+
+      const gate = Promise.withResolvers<string>();
+      const inFlight = Promise.withResolvers<void>();
+      let observedAborted = false;
+      const blockingExecutor: BotModelExecutor = {
+        execute: ({ signal }) => {
+          inFlight.resolve();
+          return new Promise<string>((resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                observedAborted = true;
+                reject(new BotModelExecutionError("E_ESTOP", "aborted"));
+              },
+              { once: true },
+            );
+            void gate.promise.then(resolve, reject);
+          });
+        },
+      };
+
+      const firstRun = executeBotRunLive({
+        db: env.db,
+        botId: bot1.botId,
+        prompt: "Long running task",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: blockingExecutor,
+        maxConcurrentRuns: 1,
+      });
+      await inFlight.promise;
+
+      const busyRes = await executeBotRunLive({
+        db: env.db,
+        botId: bot1.botId,
+        prompt: "Concurrent same bot",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: blockingExecutor,
+      });
+      expect(busyRes).toMatchObject({ ok: false, status: 409, code: "bot_busy" });
+
+      const capRes = await executeBotRunLive({
+        db: env.db,
+        botId: bot2.botId,
+        prompt: "Exceeds concurrency cap",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: blockingExecutor,
+        maxConcurrentRuns: 1,
+      });
+      expect(capRes).toMatchObject({ ok: false, status: 429, code: "bot_concurrency_limit" });
+
+      env.botStore.triggerEstop();
+      expect(abortActiveBotRuns(env.db)).toBe(1);
+      const abortedRes = await firstRun;
+      expect(observedAborted).toBe(true);
+      expect(abortedRes).toMatchObject({ ok: false, status: 409, code: "E_ESTOP" });
+    } finally {
+      env.close();
+    }
+  });
+
+  it("refuses sealing DONE if bot is paused or policyEpoch changed mid-run", async () => {
+    const env = createTestEnv();
+    try {
+      const botPaused = env.botStore.createBot({
+        botId: "bot-mid-pause",
+        slug: "mid-pause",
+        displayName: "Mid Pause Bot",
+        kind: "specialist",
+        role: "research",
+        soulSha256: sha256Hex("soul-mid-pause"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+
+      const pauseRes = await executeBotRunLive({
+        db: env.db,
+        botId: botPaused.botId,
+        prompt: "Pause mid-run",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: {
+          execute: async () => {
+            env.db
+              .prepare("UPDATE bots SET state = 'paused' WHERE bot_id = ?")
+              .run(botPaused.botId);
+            return "Should not seal when paused";
+          },
+        },
+      });
+      expect(pauseRes).toMatchObject({ ok: false, status: 409, code: "bot_paused" });
+      const pausedRunRow = env.db
+        .prepare("SELECT state FROM bot_runs WHERE bot_id = ?")
+        .get(botPaused.botId) as { state: string };
+      expect(pausedRunRow.state).toBe("FAILED");
+
+      const botEpoch = env.botStore.createBot({
+        botId: "bot-mid-epoch",
+        slug: "mid-epoch",
+        displayName: "Mid Epoch Bot",
+        kind: "specialist",
+        role: "research",
+        soulSha256: sha256Hex("soul-mid-epoch"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+
+      const epochRes = await executeBotRunLive({
+        db: env.db,
+        botId: botEpoch.botId,
+        prompt: "Epoch bump mid-run",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: {
+          execute: async () => {
+            env.db
+              .prepare("UPDATE bots SET policy_epoch = policy_epoch + 1 WHERE bot_id = ?")
+              .run(botEpoch.botId);
+            return "Should not seal after epoch bump";
+          },
+        },
+      });
+      expect(epochRes).toMatchObject({ ok: false, status: 409, code: "policy_epoch_changed" });
+    } finally {
+      env.close();
+    }
+  });
+
+  it("blocks secret leaks in deliverable output, bounds huge output/stderr, and preserves runner error codes", async () => {
+    const env = createTestEnv();
+    try {
+      const bot = env.botStore.createBot({
+        botId: "bot-verify-bounds",
+        slug: "verify-bounds",
+        displayName: "Verify Bounds Bot",
+        kind: "specialist",
+        role: "research",
+        soulSha256: sha256Hex("soul-vb"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+
+      const leakToken = "ghp_1234567890abcdef1234567890abcdef1234";
+      const leakRes = await executeBotRunLive({
+        db: env.db,
+        botId: bot.botId,
+        prompt: "Check token safety",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: { execute: async () => `Here is the key: ${leakToken}` },
+      });
+      expect(leakRes).toMatchObject({
+        ok: false,
+        status: 502,
+        code: "deliverable_validation_failed",
+      });
+      const leakEvents = env.db.prepare("SELECT payload_json FROM bot_run_events").all() as Array<{
+        payload_json: string;
+      }>;
+      expect(leakEvents.some((e) => e.payload_json.includes(leakToken))).toBe(false);
+
+      const hugeOutput = "x".repeat(10_000);
+      const boundedOk = await executeBotRunLive({
+        db: env.db,
+        botId: bot.botId,
+        prompt: "Produce large output",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: { execute: async () => hugeOutput },
+      });
+      expect(boundedOk.ok).toBe(true);
+      if (boundedOk.ok) {
+        expect(boundedOk.run.summary?.length).toBeLessThanOrEqual(4_000);
+        expect(boundedOk.run.summary).toContain("...[truncated]");
+      }
+
+      const hugeStderr = "stderr-boom-".repeat(1_000);
+      const runnerErrRes = await executeBotRunLive({
+        db: env.db,
+        botId: bot.botId,
+        prompt: "Trigger runner code",
+        actorId: "local-human",
+        vault: env.vault,
+        modelExecutor: {
+          execute: async () => {
+            throw new RunnerCommandError("provider_timeout", hugeStderr);
+          },
+        },
+      });
+      expect(runnerErrRes.ok).toBe(false);
+      if (!runnerErrRes.ok) {
+        expect(runnerErrRes.status).toBe(502);
+        expect(runnerErrRes.code).toBe("provider_timeout");
+        expect(runnerErrRes.message.length).toBeLessThanOrEqual(512);
       }
     } finally {
       env.close();

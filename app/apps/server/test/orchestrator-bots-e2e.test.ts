@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import type {
+  ProviderCapabilities,
+  ProviderInfo,
+  RunnerCommandName,
+  RunnerCommandOf,
+  RunnerCommandResult,
+} from "@codeden/contracts";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotStore } from "../src/bots/core/bot-store";
 import { BotRunRuntime } from "../src/bots/runtime/run-fsm";
 import { getBuiltinScenarioPack } from "../src/bots/scenarios/builtin-packs";
@@ -8,6 +15,7 @@ import { type Harness, startHarness, waitUntil } from "./support/harness";
 const harnesses: Harness[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (harnesses.length > 0) {
     await harnesses.pop()?.close();
   }
@@ -15,6 +23,47 @@ afterEach(async () => {
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function stubLiveProviderOnHarness(h: Harness): void {
+  const runner = h.server.services.runner;
+  const origProviders = runner.providers.bind(runner);
+  const origRequest = runner.request.bind(runner);
+  const liveCaps: ProviderCapabilities = {
+    resume: true,
+    steer: false,
+    interrupt: true,
+    approvals: true,
+    userQuestions: false,
+    subagents: false,
+    rollback: false,
+    fork: false,
+    images: false,
+    planMode: false,
+    reasoningEffort: false,
+    mcp: true,
+    skills: false,
+  };
+  const liveClaude: ProviderInfo = {
+    id: "claude",
+    displayName: "Claude",
+    capabilities: liveCaps,
+    models: [{ id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", efforts: [], isDefault: true }],
+  };
+  vi.spyOn(runner, "providers").mockImplementation(() => [...origProviders(), liveClaude]);
+  vi.spyOn(runner, "request").mockImplementation((async <N extends RunnerCommandName>(
+    command: RunnerCommandOf<N>,
+    timeoutMs?: number,
+  ): Promise<RunnerCommandResult<N>> => {
+    if (command.name === "provider.oneShot") {
+      const cmd = command as RunnerCommandOf<"provider.oneShot">;
+      return {
+        text: `Completed live (${cmd.providerId}): ${cmd.prompt}`,
+        model: cmd.model ?? "claude-sonnet-4-5",
+      } as RunnerCommandResult<N>;
+    }
+    return origRequest(command, timeoutMs);
+  }) as typeof runner.request);
 }
 
 describe("Bot direct execution, routine toggle, and orchestrator auto-awareness/routing", () => {
@@ -67,6 +116,17 @@ describe("Bot direct execution, routine toggle, and orchestrator auto-awareness/
     expect(l0Body.run.prompt).toBe("Check public release feeds for updates");
     expect(l0Body.run.summary).toContain("L0");
 
+    const noProviderRes = await h.api("POST", `/bots/${botL2.botId}/runs`, {
+      prompt: "Fail closed before live provider exists",
+      projectId: h.projectId,
+    });
+    expect(noProviderRes.status).toBe(503);
+    expect((noProviderRes.body as { error: { code: string } }).error.code).toBe(
+      "no_provider_available",
+    );
+
+    stubLiveProviderOnHarness(h);
+
     const l2Res = await h.api("POST", `/bots/${botL2.botId}/runs`, {
       prompt: "Correlate latency spike alert logs",
       projectId: h.projectId,
@@ -84,7 +144,7 @@ describe("Bot direct execution, routine toggle, and orchestrator auto-awareness/
     expect(l2Body.run.botId).toBe(botL2.botId);
     expect(l2Body.run.state).toBe("DONE");
     expect(l2Body.run.prompt).toBe("Correlate latency spike alert logs");
-    expect(l2Body.run.summary).toContain("Completed");
+    expect(l2Body.run.summary).toContain("Completed live");
 
     const runtime = new BotRunRuntime(db, {
       vault: h.server.botPlatform?.ports.vault ?? { get: () => null },
@@ -99,9 +159,10 @@ describe("Bot direct execution, routine toggle, and orchestrator auto-awareness/
     const listedRuns = (
       listRunsRes.body as { runs: Array<{ runId: string; state: string; prompt: string }> }
     ).runs;
-    expect(listedRuns.map((r) => r.runId)).toEqual([l2Body.run.runId]);
+    expect(listedRuns[0]?.runId).toBe(l2Body.run.runId);
     expect(listedRuns[0]?.state).toBe("DONE");
     expect(listedRuns[0]?.prompt).toBe("Correlate latency spike alert logs");
+    expect(listedRuns[1]?.state).toBe("FAILED");
 
     const missingBotRunRes = await h.api("POST", "/bots/nonexistent-bot/runs", { prompt: "hello" });
     expect(missingBotRunRes.status).toBe(404);
@@ -309,6 +370,8 @@ describe("Bot direct execution, routine toggle, and orchestrator auto-awareness/
     expect(listed.bots.find((b) => b.botId === researchBot.botId)?.capabilities).toEqual([
       "net.fetch.public_https",
     ]);
+
+    stubLiveProviderOnHarness(h);
 
     const explicitDispatch = await h.server.services.tools.call(
       "dispatch_bot",

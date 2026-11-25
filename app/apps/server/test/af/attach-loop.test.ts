@@ -1951,4 +1951,141 @@ describe("AfAttachLoop", () => {
 
     await runtime.stop();
   });
+
+  it("applies exponential backoff and bounded retries when sessionOptions fails without creating stopped rows or leaking tokens", async () => {
+    const worktreePath = join(env.dir, "int-run-sessopts-fail");
+    mkdirSync(worktreePath, { recursive: true });
+
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-opt-fail",
+            origin: "card:c-opt-fail",
+            title: "Task OptFail",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-opt-fail",
+            run: "run-opt-fail-1",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-opt-fail-1",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-opt-fail",
+            request_id: "req-opt-fail",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+
+    const mintedTokens: string[] = [];
+    const origMint = tokens.mint.bind(tokens);
+    vi.spyOn(tokens, "mint").mockImplementation((claims) => {
+      const tok = origMint(claims);
+      mintedTokens.push(tok);
+      return tok;
+    });
+
+    let failSessionOptions = true;
+    const origSessionOptions = launcher.sessionOptions.bind(launcher);
+    const sessionOptionsSpy = vi
+      .spyOn(launcher, "sessionOptions")
+      .mockImplementation((session, token, afStateRoot, proxyUrl) => {
+        if (failSessionOptions) {
+          throw new Error("tools_lock_invalid");
+        }
+        return origSessionOptions(session, token, afStateRoot, proxyUrl);
+      });
+
+    const loop = createLoop(
+      {},
+      {
+        sessionOptionsBackoffBaseMs: 1_000,
+        sessionOptionsBackoffMaxMs: 4_000,
+        sessionOptionsMaxRetries: 3,
+      },
+    );
+
+    const compositeKey = `${env.githubProject.id}:card:c-opt-fail`;
+
+    const t1 = await loop.tick();
+    expect(t1.skippedCardKeys).toEqual([compositeKey]);
+    expect(sessionOptionsSpy).toHaveBeenCalledTimes(1);
+    expect(env.repo.list()).toHaveLength(0);
+    expect(tokens.verify(mintedTokens[0])).toBeUndefined();
+
+    const immediate = await loop.tick();
+    expect(immediate.backedOffCardKeys).toEqual([compositeKey]);
+    expect(sessionOptionsSpy).toHaveBeenCalledTimes(1);
+
+    simulatedTime += 1_000;
+    await loop.tick();
+    expect(sessionOptionsSpy).toHaveBeenCalledTimes(2);
+    expect(tokens.verify(mintedTokens[1])).toBeUndefined();
+
+    simulatedTime += 1_500;
+    expect((await loop.tick()).backedOffCardKeys).toEqual([compositeKey]);
+    expect(sessionOptionsSpy).toHaveBeenCalledTimes(2);
+
+    simulatedTime += 500;
+    await loop.tick();
+    expect(sessionOptionsSpy).toHaveBeenCalledTimes(3);
+    expect(loop.getSessionOptionsFailureStates()[0]?.permanent).toBe(true);
+
+    simulatedTime += 600_000;
+    const bounded = await loop.tick();
+    expect(bounded.backedOffCardKeys).toEqual([compositeKey]);
+    expect(sessionOptionsSpy).toHaveBeenCalledTimes(3);
+    expect(env.repo.list()).toHaveLength(0);
+
+    failSessionOptions = false;
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-opt-fail",
+            origin: "card:c-opt-fail",
+            title: "Task OptFail",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-opt-fail",
+            run: "run-opt-fail-2",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-opt-fail-2",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-opt-fail",
+            request_id: "req-opt-fail",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+    const recovered = await loop.tick();
+    expect(recovered.attachedCardKeys).toEqual([compositeKey]);
+    expect(loop.getSessionOptionsFailureStates()).toEqual([]);
+
+    await loop.stop();
+  });
 });
