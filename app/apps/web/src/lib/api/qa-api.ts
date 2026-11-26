@@ -1,0 +1,209 @@
+import {
+  type ApproveQaRequestBody,
+  type CreateQaRequestBody,
+  type QaPlatform,
+  QaRequest,
+  QaRequestListResponse,
+} from "@codeden/contracts";
+import type { Fetcher } from "./http";
+
+export interface QaArtifactContent {
+  readonly contentType: string;
+  readonly sha256: string | null;
+  readonly blob: Blob;
+  readonly text: string | null;
+}
+
+export interface QaApi {
+  listRequests(query?: { projectId?: string; afRun?: string }): Promise<QaRequestListResponse>;
+  getRequest(requestId: string): Promise<QaRequest>;
+  createRequest(body: CreateQaRequestBody): Promise<QaRequest>;
+  approveRequest(requestId: string, body: ApproveQaRequestBody): Promise<QaRequest>;
+  cancelAttempt(requestId: string, platform: QaPlatform, attempt: number): Promise<QaRequest>;
+  rerunPlatform(requestId: string, platform: QaPlatform): Promise<QaRequest>;
+  artifactUrl(requestId: string, platform: QaPlatform, attempt: number, artifactId: string): string;
+  fetchArtifact(
+    requestId: string,
+    platform: QaPlatform,
+    attempt: number,
+    artifactId: string,
+  ): Promise<QaArtifactContent>;
+}
+
+const enc = encodeURIComponent;
+
+function artifactApiPath(
+  requestId: string,
+  platform: QaPlatform,
+  attempt: number,
+  artifactId: string,
+): string {
+  return `/qa/requests/${enc(requestId)}/jobs/${enc(platform)}/${attempt}/artifacts/${enc(artifactId)}`;
+}
+
+function isTextualContentType(contentType: string): boolean {
+  const lower = contentType.toLowerCase();
+  return (
+    lower.startsWith("text/") ||
+    lower.includes("application/json") ||
+    lower.includes("application/xml")
+  );
+}
+
+export function httpQaApi(http: Fetcher, origin: string): QaApi {
+  return {
+    listRequests(query = {}) {
+      const params = new URLSearchParams();
+      if (query.projectId) params.set("projectId", query.projectId);
+      if (query.afRun) params.set("afRun", query.afRun);
+      const qs = params.size ? `?${params.toString()}` : "";
+      return http.get(`/qa/requests${qs}`, QaRequestListResponse.parse);
+    },
+    getRequest: (requestId) => http.get(`/qa/requests/${enc(requestId)}`, QaRequest.parse),
+    createRequest: (body) => http.post("/qa/requests", body, QaRequest.parse),
+    approveRequest: (requestId, body) =>
+      http.post(`/qa/requests/${enc(requestId)}/approve`, body, QaRequest.parse),
+    cancelAttempt: (requestId, platform, attempt) =>
+      http.post(
+        `/qa/requests/${enc(requestId)}/jobs/${enc(platform)}/${attempt}/cancel`,
+        {},
+        QaRequest.parse,
+      ),
+    rerunPlatform: (requestId, platform) =>
+      http.post(`/qa/requests/${enc(requestId)}/jobs/${enc(platform)}/rerun`, {}, QaRequest.parse),
+    artifactUrl: (requestId, platform, attempt, artifactId) =>
+      `${origin}/api${artifactApiPath(requestId, platform, attempt, artifactId)}`,
+    async fetchArtifact(requestId, platform, attempt, artifactId) {
+      const res = await http.raw("GET", artifactApiPath(requestId, platform, attempt, artifactId));
+      const contentType = res.headers.get("content-type") ?? "application/octet-stream";
+      const sha256 = res.headers.get("x-content-sha256");
+      const blob = await res.blob();
+      const text = isTextualContentType(contentType) ? await blob.text() : null;
+      return { contentType, sha256, blob, text };
+    },
+  };
+}
+
+export function mockQaApi(): QaApi {
+  const requests = new Map<string, QaRequest>();
+  return {
+    listRequests: async (query = {}) => {
+      const list = Array.from(requests.values()).filter((req) => {
+        if (query.projectId && req.projectId !== query.projectId) return false;
+        if (query.afRun && req.afRun !== query.afRun) return false;
+        return true;
+      });
+      return { requests: structuredClone(list) };
+    },
+    getRequest: async (requestId) => {
+      const found = requests.get(requestId);
+      if (!found) throw new Error(`QA request not found: ${requestId}`);
+      return structuredClone(found);
+    },
+    createRequest: async (body) => {
+      const existing = requests.get(body.requestId);
+      if (existing) return structuredClone(existing);
+      const created: QaRequest = {
+        requestId: body.requestId,
+        projectId: body.projectId,
+        afRun: body.afRun,
+        cardKey: `run:${body.afRun}`,
+        afRequestId: null,
+        commitSha: "0".repeat(40),
+        suiteId: body.suiteId,
+        suiteVersion: "v1",
+        requiredPlatforms: [...body.requiredPlatforms],
+        payloadSha256: "0".repeat(64),
+        state: "draft",
+        approvedBy: null,
+        approvedAt: null,
+        attempts: [],
+        isAfRunDone: false,
+      };
+      requests.set(created.requestId, created);
+      return structuredClone(created);
+    },
+    approveRequest: async (requestId) => {
+      const found = requests.get(requestId);
+      if (!found) throw new Error(`QA request not found: ${requestId}`);
+      const next: QaRequest = {
+        ...found,
+        state: "approved",
+        approvedBy: "local-human",
+        approvedAt: new Date().toISOString(),
+        attempts:
+          found.attempts.length > 0
+            ? found.attempts
+            : found.requiredPlatforms.map((platform) => ({
+                requestId: found.requestId,
+                platform,
+                attempt: 1,
+                state: "queued" as const,
+                cause: "initial" as const,
+                cancelRequestedAt: null,
+                result: null,
+                artifacts: [],
+                isAfRunDone: false as const,
+              })),
+      };
+      requests.set(requestId, next);
+      return structuredClone(next);
+    },
+    cancelAttempt: async (requestId, platform, attempt) => {
+      const found = requests.get(requestId);
+      if (!found) throw new Error(`QA request not found: ${requestId}`);
+      const next: QaRequest = {
+        ...found,
+        attempts: found.attempts.map((item) =>
+          item.platform === platform && item.attempt === attempt
+            ? {
+                ...item,
+                state:
+                  item.state === "queued" || item.state === "leased" ? "cancelled" : item.state,
+                cancelRequestedAt: item.cancelRequestedAt ?? new Date().toISOString(),
+              }
+            : item,
+        ),
+      };
+      requests.set(requestId, next);
+      return structuredClone(next);
+    },
+    rerunPlatform: async (requestId, platform) => {
+      const found = requests.get(requestId);
+      if (!found) throw new Error(`QA request not found: ${requestId}`);
+      const maxAttempt = found.attempts
+        .filter((item) => item.platform === platform)
+        .reduce((acc, item) => Math.max(acc, item.attempt), 0);
+      const next: QaRequest = {
+        ...found,
+        attempts: [
+          ...found.attempts,
+          {
+            requestId,
+            platform,
+            attempt: maxAttempt + 1,
+            state: "queued",
+            cause: "human_rerun",
+            cancelRequestedAt: null,
+            result: null,
+            artifacts: [],
+            isAfRunDone: false,
+          },
+        ],
+      };
+      requests.set(requestId, next);
+      return structuredClone(next);
+    },
+    artifactUrl: (requestId, platform, attempt, artifactId) =>
+      `/api${artifactApiPath(requestId, platform, attempt, artifactId)}`,
+    fetchArtifact: async (_requestId, _platform, _attempt, artifactId) => {
+      const text = JSON.stringify({ artifactId, mock: true }, null, 2);
+      return {
+        contentType: "application/json; charset=utf-8",
+        sha256: null,
+        blob: new Blob([text], { type: "application/json" }),
+        text,
+      };
+    },
+  };
+}
