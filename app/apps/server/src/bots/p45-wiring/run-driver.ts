@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type HandoffKind,
+  MEDIA_JOB_DEADLINE_MS,
   PROGRESSIVE_SKILL_META_TOOLS,
   stableStringify,
   type WorkflowDefinition,
@@ -12,6 +13,13 @@ import {
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import { cronError, nextOccurrence } from "../../services/automations/cron";
 import type { AfDelegationManager } from "../af-delegation/af-delegation";
+import type {
+  MediaJobPollerPort,
+  MediaJobPollReadyResult,
+  MediaJobPollResult,
+  MediaSlotEffectRow,
+} from "../content/media-recovery";
+import type { MediaSlotLedger } from "../content/media-slot-ledger";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import { BotStore } from "../core/bot-store";
 import type { OutboundMcpClient } from "../mcp-client";
@@ -20,14 +28,15 @@ import {
   McpTasksRuntime,
   type ReconcileRestoreMcpTasksResult,
 } from "../mcp-tasks";
-import type { ArtifactVault } from "../receipts/receipt-validators";
+import { type ArtifactVault, MediaProbePayloadSchema } from "../receipts/receipt-validators";
 import { frameExternalData, type TriggerPipeline } from "../routines/trigger-pipeline";
 import {
   type BotModelExecutor,
   executeBotRunLive,
   finalizeCodingDelegationOutcome,
 } from "../runtime/bot-live-run";
-import { BotRunRuntime, runInSavepointTx } from "../runtime/run-fsm";
+import { storeDeliverableArtifact } from "../runtime/bot-run-shared";
+import { BotRunRuntime, runInSavepointTx, TERMINAL_BOT_RUN_STATES } from "../runtime/run-fsm";
 import { ProgressiveSkillLoader } from "../scenarios/progressive-skill-loader";
 import type {
   ApprovalsPort,
@@ -54,7 +63,19 @@ import {
 import { HandoffDispatch } from "../workflows/handoff-dispatch";
 import type { WorkflowExecutionOutcome, WorkflowRunner } from "../workflows/workflow-runner";
 
+export type { MediaJobPollerPort, MediaJobPollReadyResult, MediaJobPollResult, MediaSlotEffectRow };
+
 export type OccurrenceDispatchOutcome = "completed" | "retry" | "failed";
+
+export interface ReconcileUncertainMediaRunsResult {
+  readonly inspectedRuns: number;
+  readonly transitionedRunIds: readonly string[];
+}
+
+const MEDIA_JOB_POLL_TIMEOUT_MS = 5_000;
+const MEDIA_JOB_ESTOP_CANCEL_TIMEOUT_MS = 2_000;
+const MEDIA_JOB_BACKOFF_BASE_MS = 2_000;
+const MEDIA_JOB_BACKOFF_MAX_MS = 30_000;
 
 export interface WorkflowHandoffDispatchEvent {
   readonly handoffId: string;
@@ -137,6 +158,9 @@ export interface P45RunDriverOptions {
   readonly modelExecutor?: BotModelExecutor | ((botId?: string) => BotModelExecutor | undefined);
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly delegationManager?: AfDelegationManager;
+  readonly mediaSlotLedger?: MediaSlotLedger;
+  readonly mediaJobPoller?: MediaJobPollerPort;
+  readonly mediaJobDeadlineMs?: number;
   readonly flushShimTelemetry?: () => number | undefined;
   readonly shimFlushIntervalMs?: number;
   readonly consumerOwnerId?: string;
@@ -301,6 +325,14 @@ export class P45RunDriver {
   private readonly hasModelExecutorConfig: boolean;
   private readonly broadcaster?: BotRealtimeBroadcaster;
   private readonly delegationManager?: AfDelegationManager;
+  private readonly mediaSlotLedger?: MediaSlotLedger;
+  private readonly mediaJobPoller?: MediaJobPollerPort;
+  private readonly mediaJobDeadlineMs: number;
+  private readonly mediaJobBackoff = new Map<
+    string,
+    { readonly nextPollAtMs: number; readonly attempts: number }
+  >();
+  private mediaPollAbortController = new AbortController();
   private readonly flushShimTelemetry?: () => number | undefined;
   private readonly shimFlushIntervalMs: number;
   private lastShimFlushAtMs = 0;
@@ -323,6 +355,9 @@ export class P45RunDriver {
     this.hasModelExecutorConfig = opts.modelExecutor !== undefined;
     this.broadcaster = opts.broadcaster;
     this.delegationManager = opts.delegationManager;
+    this.mediaSlotLedger = opts.mediaSlotLedger;
+    this.mediaJobPoller = opts.mediaJobPoller;
+    this.mediaJobDeadlineMs = Math.max(1, opts.mediaJobDeadlineMs ?? MEDIA_JOB_DEADLINE_MS);
     this.flushShimTelemetry = opts.flushShimTelemetry;
     this.shimFlushIntervalMs = Math.max(0, opts.shimFlushIntervalMs ?? 5_000);
     this.estop = opts.estop ?? {
@@ -488,8 +523,83 @@ export class P45RunDriver {
     return this.subscriptions;
   }
 
+  private abortActiveMediaPolls(reason: string): void {
+    if (!this.mediaPollAbortController.signal.aborted) {
+      this.mediaPollAbortController.abort(new Error(reason));
+    }
+    this.mediaPollAbortController = new AbortController();
+    this.mediaJobBackoff.clear();
+  }
+
+  private async cancelSingleMediaEffectBounded(
+    effect: MediaSlotEffectRow,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    const cancelEffect = this.mediaJobPoller?.cancelEffect;
+    if (!cancelEffect) {
+      return false;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const result = await Promise.race([
+        cancelEffect(effect, { timeoutMs }).catch(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      return Boolean(result);
+    } catch {
+      return false;
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   async handleEstop(): Promise<HandleMcpTasksEstopResult | null> {
+    this.abortActiveMediaPolls("E_ESTOP");
     this.subscriptions?.abortAll("estop");
+
+    if (this.mediaSlotLedger && hasDriverTable(this.db, "bot_external_effects")) {
+      const activeEffects = this.mediaSlotLedger.listActiveSubmittedEffects();
+      for (const effect of activeEffects) {
+        await this.cancelSingleMediaEffectBounded(effect, MEDIA_JOB_ESTOP_CANCEL_TIMEOUT_MS);
+        const nowMs = this.clock.nowMs();
+        const transitioned = runInSavepointTx(this.db, () => {
+          const current = this.mediaSlotLedger?.getEffect(effect.effectId);
+          if (current && (current.state === "submitted" || current.state === "reserved")) {
+            this.mediaSlotLedger?.markUncertain(effect.effectId, { nowMs });
+          }
+          if (!hasDriverTable(this.db, "bot_runs")) {
+            return null;
+          }
+          const run = this.runRuntime.getRun(effect.runId);
+          if (!run || TERMINAL_BOT_RUN_STATES.has(run.state)) {
+            return null;
+          }
+          const updated = this.runRuntime.transitionRun(effect.runId, "ESTOPPED", {
+            reasonCode: "E_ESTOP",
+            metadata: {
+              effectId: effect.effectId,
+              remoteJobId: effect.remoteJobId,
+            },
+          });
+          return { previousState: run.state, run: updated };
+        });
+        if (transitioned) {
+          this.broadcaster?.emitBotStatusChanged({
+            botId: transitioned.run.botId,
+            runId: transitioned.run.runId,
+            previousState: transitioned.previousState,
+            state: transitioned.run.state,
+            reason: "E_ESTOP",
+          });
+        }
+      }
+    }
+
     if (!this.mcpTasksRuntime) {
       return null;
     }
@@ -501,6 +611,93 @@ export class P45RunDriver {
       return null;
     }
     return this.mcpTasksRuntime.reconcileOnRestore();
+  }
+
+  reconcileUncertainMediaRuns(): ReconcileUncertainMediaRunsResult {
+    if (!hasDriverTable(this.db, "bot_runs") || !hasDriverTable(this.db, "bot_external_effects")) {
+      return { inspectedRuns: 0, transitionedRunIds: [] };
+    }
+
+    const candidates = this.db
+      .prepare(
+        `SELECT r.run_id, r.bot_id, r.state
+           FROM bot_runs r
+          WHERE r.state IN ('RUNNING', 'WAITING_DELEGATION')
+            AND EXISTS (
+              SELECT 1
+                FROM bot_external_effects e
+               WHERE e.run_id = r.run_id
+                 AND e.state = 'uncertain'
+            )
+            AND NOT EXISTS (
+              SELECT 1
+                FROM bot_external_effects e
+               WHERE e.run_id = r.run_id
+                 AND e.state IN ('reserved', 'submitted')
+            )
+          ORDER BY r.updated_at ASC, r.run_id ASC`,
+      )
+      .all() as unknown as Array<{
+      readonly run_id: string;
+      readonly bot_id: string;
+      readonly state: string;
+    }>;
+
+    const transitionedRuns: Array<{
+      readonly botId: string;
+      readonly runId: string;
+      readonly previousState: string;
+    }> = [];
+
+    runInSavepointTx(this.db, () => {
+      for (const candidate of candidates) {
+        const current = this.runRuntime.getRun(candidate.run_id);
+        if (!current || (current.state !== "RUNNING" && current.state !== "WAITING_DELEGATION")) {
+          continue;
+        }
+        const uncertainRows = this.mediaSlotLedger
+          ? this.mediaSlotLedger.listUncertainEffectsForRun(candidate.run_id)
+          : (
+              this.db
+                .prepare(
+                  `SELECT effect_id
+                     FROM bot_external_effects
+                    WHERE run_id = ? AND state = 'uncertain'
+                    ORDER BY slot_index ASC, effect_id ASC`,
+                )
+                .all(candidate.run_id) as unknown as Array<{ readonly effect_id: string }>
+            ).map((row) => ({ effectId: row.effect_id }));
+        if (uncertainRows.length === 0) {
+          continue;
+        }
+        this.runRuntime.transitionRun(candidate.run_id, "NEEDS_YOU", {
+          reasonCode: "uncertain_media_effects_reconcile",
+          metadata: {
+            uncertainEffectIds: uncertainRows.map((row) => row.effectId),
+          },
+        });
+        transitionedRuns.push({
+          botId: current.botId,
+          runId: current.runId,
+          previousState: current.state,
+        });
+      }
+    });
+
+    for (const moved of transitionedRuns) {
+      this.broadcaster?.emitBotStatusChanged({
+        botId: moved.botId,
+        runId: moved.runId,
+        previousState: moved.previousState,
+        state: "NEEDS_YOU",
+        reason: "uncertain_media_effects_reconcile",
+      });
+    }
+
+    return {
+      inspectedRuns: candidates.length,
+      transitionedRunIds: transitionedRuns.map((entry) => entry.runId),
+    };
   }
 
   getSkillLoader(): ProgressiveSkillLoader {
@@ -546,6 +743,7 @@ export class P45RunDriver {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.abortActiveMediaPolls("driver_stopped");
     this.runPrefixes.clear();
   }
 
@@ -695,8 +893,397 @@ export class P45RunDriver {
     return "completed";
   }
 
+  private scheduleMediaJobBackoff(effectId: string, nowMs: number): void {
+    const previous = this.mediaJobBackoff.get(effectId);
+    const attempts = (previous?.attempts ?? 0) + 1;
+    const delayMs = Math.min(
+      MEDIA_JOB_BACKOFF_MAX_MS,
+      MEDIA_JOB_BACKOFF_BASE_MS * 2 ** (attempts - 1),
+    );
+    this.mediaJobBackoff.set(effectId, {
+      nextPollAtMs: nowMs + delayMs,
+      attempts,
+    });
+  }
+
+  private async pollSingleMediaEffect(
+    effect: MediaSlotEffectRow,
+    timeoutMs: number,
+  ): Promise<MediaJobPollResult> {
+    if (!this.mediaJobPoller) {
+      throw new Error("media_job_poller_unconfigured");
+    }
+    const callAbort = new AbortController();
+    const parentSignal = this.mediaPollAbortController.signal;
+    const onParentAbort = () => {
+      callAbort.abort(parentSignal.reason ?? new Error("media_poll_aborted"));
+    };
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      callAbort.abort(new Error("media_poll_timeout"));
+    }, timeoutMs);
+    timer.unref?.();
+    try {
+      return await this.mediaJobPoller.pollEffect(effect, {
+        timeoutMs,
+        signal: callAbort.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  private isValidMediaProbeBlob(bytes: Buffer): boolean {
+    try {
+      const parsedJson = JSON.parse(bytes.toString("utf8")) as unknown;
+      return MediaProbePayloadSchema.safeParse(parsedJson).success;
+    } catch {
+      return false;
+    }
+  }
+
+  private prepareMediaDeliverableArtifact(
+    ready: MediaJobPollReadyResult,
+    deliverableId: string,
+  ): { readonly vaultRef: string; readonly artifactSha256: string } {
+    if (!this.vault) {
+      return { vaultRef: ready.vaultRef, artifactSha256: ready.artifactSha256 };
+    }
+    const existingBlob = this.vault.get(ready.vaultRef);
+    if (existingBlob && this.isValidMediaProbeBlob(existingBlob.bytes)) {
+      return { vaultRef: ready.vaultRef, artifactSha256: ready.artifactSha256 };
+    }
+    const probeCandidate = MediaProbePayloadSchema.safeParse({
+      mediaVaultRef: ready.vaultRef,
+      mediaSha256: ready.artifactSha256,
+      ...ready.payload,
+    });
+    if (probeCandidate.success) {
+      const stored = storeDeliverableArtifact(
+        this.vault,
+        deliverableId,
+        JSON.stringify(probeCandidate.data),
+      );
+      return { vaultRef: stored.vaultRef, artifactSha256: stored.sha256 };
+    }
+    return { vaultRef: ready.vaultRef, artifactSha256: ready.artifactSha256 };
+  }
+
+  private markMediaEffectUncertainAndPauseRun(
+    effect: MediaSlotEffectRow,
+    opts: {
+      readonly nowMs: number;
+      readonly reasonCode: string;
+      readonly eventType: string;
+      readonly eventPayload: Record<string, unknown>;
+    },
+  ): void {
+    const ledger = this.mediaSlotLedger;
+    if (!ledger) return;
+    const transitioned = runInSavepointTx(this.db, () => {
+      const currentEffect = ledger.getEffect(effect.effectId);
+      if (
+        !currentEffect ||
+        (currentEffect.state !== "submitted" && currentEffect.state !== "reserved")
+      ) {
+        return null;
+      }
+      ledger.markUncertain(effect.effectId, { nowMs: opts.nowMs });
+      if (!hasDriverTable(this.db, "bot_runs")) {
+        return null;
+      }
+      const run = this.runRuntime.getRun(effect.runId);
+      if (!run || TERMINAL_BOT_RUN_STATES.has(run.state)) {
+        return null;
+      }
+      const previousState = run.state;
+      const updated =
+        run.state === "NEEDS_YOU"
+          ? run
+          : this.runRuntime.transitionRun(effect.runId, "NEEDS_YOU", {
+              reasonCode: opts.reasonCode,
+              metadata: opts.eventPayload,
+            });
+      this.runRuntime.appendEvent(effect.runId, opts.eventType, opts.eventPayload);
+      return { previousState, run: updated };
+    });
+    this.mediaJobBackoff.delete(effect.effectId);
+    if (transitioned && transitioned.previousState !== transitioned.run.state) {
+      this.broadcaster?.emitBotStatusChanged({
+        botId: transitioned.run.botId,
+        runId: transitioned.run.runId,
+        previousState: transitioned.previousState,
+        state: transitioned.run.state,
+        reason: opts.reasonCode,
+      });
+    }
+  }
+
+  private async completeReadyMediaJob(
+    effect: MediaSlotEffectRow,
+    ready: MediaJobPollReadyResult,
+    nowMs: number,
+  ): Promise<void> {
+    const ledger = this.mediaSlotLedger;
+    if (!ledger || this.estop.isEstopped()) {
+      return;
+    }
+    const deliverableId = `deliv_media_${effect.effectId.slice(0, 24)}`;
+    let artifact: { readonly vaultRef: string; readonly artifactSha256: string };
+    try {
+      artifact = this.prepareMediaDeliverableArtifact(ready, deliverableId);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.markMediaEffectUncertainAndPauseRun(effect, {
+        nowMs,
+        reasonCode: "media_deliverable_preparation_failed",
+        eventType: "media.deliverable_failed",
+        eventPayload: {
+          effectId: effect.effectId,
+          remoteJobId: effect.remoteJobId,
+          error: message.slice(0, 256),
+          autoRetryAllowed: false,
+        },
+      });
+      return;
+    }
+
+    let committedOutcome: {
+      readonly previousState: string;
+      readonly runState: string;
+      readonly botId: string;
+      readonly reason: string;
+    } | null = null;
+    try {
+      committedOutcome = runInSavepointTx(this.db, () => {
+        const currentEffect = ledger.getEffect(effect.effectId);
+        if (currentEffect?.state !== "submitted") {
+          return null;
+        }
+        ledger.markCommitted(effect.effectId, {
+          remoteReceiptId: ready.receiptId,
+          confirmedCostMicros: ready.confirmedCostMicros,
+          remoteJobId: effect.remoteJobId,
+          nowMs,
+        });
+        if (!hasDriverTable(this.db, "bot_runs")) {
+          return null;
+        }
+        const run = this.runRuntime.getRun(effect.runId);
+        if (!run || TERMINAL_BOT_RUN_STATES.has(run.state)) {
+          return null;
+        }
+        const previousState = run.state;
+        if (run.state === "WAITING_DELEGATION") {
+          this.runRuntime.transitionRun(effect.runId, "RUNNING", {
+            reasonCode: "media_job_ready",
+            metadata: {
+              effectId: effect.effectId,
+              receiptId: ready.receiptId,
+            },
+          });
+        }
+        const existingDeliverable = this.runRuntime.getDeliverable(deliverableId);
+        const draft =
+          existingDeliverable ??
+          this.runRuntime.registerDeliverableDraft({
+            deliverableId,
+            runId: effect.runId,
+            type: "media",
+            vaultRef: artifact.vaultRef,
+            artifactSha256: artifact.artifactSha256,
+            required: true,
+            signoffRequired: true,
+          });
+        const runningNow = this.runRuntime.requireRun(effect.runId);
+        if (runningNow.state === "RUNNING") {
+          this.runRuntime.transitionRun(effect.runId, "VERIFYING", {
+            reasonCode: "media_deliverable_verifying",
+            metadata: {
+              effectId: effect.effectId,
+              deliverableId: draft.deliverableId,
+            },
+          });
+        }
+        const validation =
+          draft.receiptState === "DRAFT"
+            ? this.runRuntime.validateDeliverable(draft.deliverableId, {
+                requireAudioTrack: ready.requireAudioTrack,
+                trustedProbeSha256: artifact.artifactSha256,
+              })
+            : null;
+        if (!validation || validation.result.pass) {
+          const awaiting = this.runRuntime.transitionRun(effect.runId, "AWAITING_SIGNOFF", {
+            reasonCode: "media_deliverable_ready_for_signoff",
+            metadata: {
+              effectId: effect.effectId,
+              deliverableId: draft.deliverableId,
+              receiptId: ready.receiptId,
+              bytes: ready.bytes,
+            },
+          });
+          return {
+            previousState,
+            runState: awaiting.state,
+            botId: awaiting.botId,
+            reason: "media_deliverable_ready_for_signoff",
+          };
+        }
+        const afterValidation = this.runRuntime.requireRun(effect.runId);
+        const paused =
+          afterValidation.state === "NEEDS_YOU" ||
+          TERMINAL_BOT_RUN_STATES.has(afterValidation.state)
+            ? afterValidation
+            : this.runRuntime.transitionRun(effect.runId, "NEEDS_YOU", {
+                reasonCode: "media_deliverable_validation_failed",
+                metadata: {
+                  effectId: effect.effectId,
+                  deliverableId: draft.deliverableId,
+                  findings: validation.result.findings.map((finding) => finding.code),
+                },
+              });
+        return {
+          previousState,
+          runState: paused.state,
+          botId: paused.botId,
+          reason: "media_deliverable_validation_failed",
+        };
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.markMediaEffectUncertainAndPauseRun(effect, {
+        nowMs: this.clock.nowMs(),
+        reasonCode: "media_deliverable_registration_failed",
+        eventType: "media.deliverable_failed",
+        eventPayload: {
+          effectId: effect.effectId,
+          remoteJobId: effect.remoteJobId,
+          error: message.slice(0, 256),
+          autoRetryAllowed: false,
+        },
+      });
+      return;
+    }
+
+    this.mediaJobBackoff.delete(effect.effectId);
+    if (committedOutcome && committedOutcome.previousState !== committedOutcome.runState) {
+      this.broadcaster?.emitBotStatusChanged({
+        botId: committedOutcome.botId,
+        runId: effect.runId,
+        previousState: committedOutcome.previousState,
+        state: committedOutcome.runState,
+        reason: committedOutcome.reason,
+      });
+    }
+
+    if (ready.completeCleanup) {
+      try {
+        await ready.completeCleanup();
+      } catch (cleanupErr) {
+        const message = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+        if (hasDriverTable(this.db, "bot_runs") && this.runRuntime.getRun(effect.runId)) {
+          this.runRuntime.appendEvent(effect.runId, "media.cleanup_failed", {
+            effectId: effect.effectId,
+            remoteJobId: effect.remoteJobId,
+            error: message.slice(0, 256),
+          });
+        }
+      }
+    }
+  }
+
+  private async pollActiveMediaJobs(limit: number): Promise<number> {
+    if (!this.mediaSlotLedger || !this.mediaJobPoller || this.estop.isEstopped()) {
+      return 0;
+    }
+    if (!hasDriverTable(this.db, "bot_external_effects")) {
+      return 0;
+    }
+    const activeEffects = this.mediaSlotLedger.listActiveSubmittedEffects();
+    const activeIds = new Set(activeEffects.map((item) => item.effectId));
+    for (const trackedId of this.mediaJobBackoff.keys()) {
+      if (!activeIds.has(trackedId)) {
+        this.mediaJobBackoff.delete(trackedId);
+      }
+    }
+
+    let polled = 0;
+    for (const effect of activeEffects.slice(0, limit)) {
+      if (this.estop.isEstopped()) {
+        break;
+      }
+      const nowMs = this.clock.nowMs();
+      const elapsedMs = nowMs - effect.updatedAt;
+      if (elapsedMs >= this.mediaJobDeadlineMs) {
+        this.markMediaEffectUncertainAndPauseRun(effect, {
+          nowMs,
+          reasonCode: "media_job_deadline_exceeded",
+          eventType: "media.job_deadline_exceeded",
+          eventPayload: {
+            effectId: effect.effectId,
+            remoteJobId: effect.remoteJobId,
+            deadlineMs: this.mediaJobDeadlineMs,
+            elapsedMs,
+            autoRetryAllowed: false,
+          },
+        });
+        polled += 1;
+        continue;
+      }
+
+      const backoff = this.mediaJobBackoff.get(effect.effectId);
+      if (backoff && nowMs < backoff.nextPollAtMs) {
+        continue;
+      }
+
+      let result: MediaJobPollResult;
+      try {
+        result = await this.pollSingleMediaEffect(effect, MEDIA_JOB_POLL_TIMEOUT_MS);
+      } catch {
+        if (this.estop.isEstopped()) {
+          break;
+        }
+        this.scheduleMediaJobBackoff(effect.effectId, this.clock.nowMs());
+        polled += 1;
+        continue;
+      }
+
+      if (this.estop.isEstopped()) {
+        break;
+      }
+      polled += 1;
+
+      if (result.status === "pending") {
+        this.scheduleMediaJobBackoff(effect.effectId, this.clock.nowMs());
+        continue;
+      }
+      if (result.status === "ready") {
+        await this.completeReadyMediaJob(effect, result, this.clock.nowMs());
+        continue;
+      }
+      this.markMediaEffectUncertainAndPauseRun(effect, {
+        nowMs: this.clock.nowMs(),
+        reasonCode: "media_job_poll_failed",
+        eventType: "media.job_failed",
+        eventPayload: {
+          effectId: effect.effectId,
+          remoteJobId: effect.remoteJobId,
+          code: result.code,
+          effectState: "uncertain",
+          autoRetryAllowed: false,
+        },
+      });
+    }
+    return polled;
+  }
+
   private async pollActiveCodingDelegations(limit: number): Promise<number> {
-    if (!this.delegationManager) return 0;
+    if (!this.delegationManager || !hasDriverTable(this.db, "af_delegations")) return 0;
     const rows = this.db
       .prepare(
         `SELECT r.run_id, r.bot_id, d.delegation_id, d.step_id
@@ -939,6 +1526,7 @@ export class P45RunDriver {
     readonly advancedQueuedRuns: number;
     readonly progressedWorkflows: number;
     readonly polledMcpTasks: number;
+    readonly polledMediaJobs: number;
   }> {
     if (this.draining || this.estop.isEstopped()) {
       return {
@@ -949,6 +1537,7 @@ export class P45RunDriver {
         advancedQueuedRuns: 0,
         progressedWorkflows: 0,
         polledMcpTasks: 0,
+        polledMediaJobs: 0,
       };
     }
     this.draining = true;
@@ -1040,6 +1629,11 @@ export class P45RunDriver {
         await this.pollActiveCodingDelegations(25);
       }
 
+      let polledMediaJobs = 0;
+      if (this.mediaSlotLedger && this.mediaJobPoller && !this.estop.isEstopped()) {
+        polledMediaJobs = await this.pollActiveMediaJobs(25);
+      }
+
       if (this.flushShimTelemetry && nowMs - this.lastShimFlushAtMs >= this.shimFlushIntervalMs) {
         this.lastShimFlushAtMs = nowMs;
         this.flushShimTelemetry();
@@ -1053,6 +1647,7 @@ export class P45RunDriver {
         advancedQueuedRuns,
         progressedWorkflows,
         polledMcpTasks,
+        polledMediaJobs,
       };
     } finally {
       this.draining = false;

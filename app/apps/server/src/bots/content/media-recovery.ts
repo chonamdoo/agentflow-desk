@@ -1,6 +1,33 @@
 import type { ExternalEffectRecord, P45ExternalEffectKind } from "@codeden/contracts/bots";
 import type { MediaSlotLedger } from "./media-slot-ledger";
 
+export type MediaSlotEffectRow = ExternalEffectRecord;
+
+export type MediaJobPollReadyResult = {
+  readonly status: "ready";
+  readonly artifactSha256: string;
+  readonly bytes: number;
+  readonly vaultRef: string;
+  readonly receiptId: string;
+  readonly payload: Record<string, unknown>;
+  readonly requireAudioTrack: boolean;
+  readonly confirmedCostMicros?: number;
+  readonly completeCleanup?: () => Promise<void>;
+};
+
+export type MediaJobPollResult =
+  | { readonly status: "pending" }
+  | MediaJobPollReadyResult
+  | { readonly status: "failed"; readonly code: string };
+
+export interface MediaJobPollerPort {
+  pollEffect(
+    effect: MediaSlotEffectRow,
+    opts: { readonly timeoutMs: number; readonly signal: AbortSignal },
+  ): Promise<MediaJobPollResult>;
+  cancelEffect?(effect: MediaSlotEffectRow, opts: { readonly timeoutMs: number }): Promise<boolean>;
+}
+
 export type ProviderEffectReadbackVerdict =
   | {
       readonly status: "committed";
@@ -18,7 +45,77 @@ export interface ProviderEffectReadbackPort {
     readonly kind: P45ExternalEffectKind;
     readonly accountId: string;
     readonly targetChannelOrRecipient: string;
+    readonly record?: ExternalEffectRecord;
   }): Promise<ProviderEffectReadbackVerdict>;
+}
+
+const DEFAULT_READBACK_POLL_TIMEOUT_MS = 5_000;
+const FALLBACK_ZERO_SHA256 = "0".repeat(64);
+
+export function createPollerBackedEffectReadbackPort(
+  poller: MediaJobPollerPort,
+  options?: {
+    readonly ledger?: MediaSlotLedger;
+    readonly timeoutMs?: number;
+  },
+): ProviderEffectReadbackPort {
+  const timeoutMs = Math.max(50, options?.timeoutMs ?? DEFAULT_READBACK_POLL_TIMEOUT_MS);
+
+  return {
+    async queryEffectStatus(query): Promise<ProviderEffectReadbackVerdict> {
+      const record = query.record ?? options?.ledger?.getEffect(query.effectId) ?? null;
+      if (record?.state === "reserved" || !query.remoteJobId) {
+        return { status: "unknown" };
+      }
+
+      const effectRow: MediaSlotEffectRow = record ?? {
+        effectId: query.effectId,
+        botId: "unknown",
+        runId: "unknown",
+        slotIndex: 0,
+        kind: query.kind,
+        state: "submitted",
+        accountId: query.accountId,
+        targetChannelOrRecipient: query.targetChannelOrRecipient,
+        approvedIntentSha256: FALLBACK_ZERO_SHA256,
+        artifactSha256: FALLBACK_ZERO_SHA256,
+        estimatedCostMicros: 0,
+        pendingCostMicros: 0,
+        confirmedCostMicros: 0,
+        remoteJobId: query.remoteJobId,
+        remoteReceiptId: null,
+        updatedAt: 0,
+      };
+
+      const abortController = new AbortController();
+      const timer = setTimeout(() => {
+        abortController.abort(new Error("media_readback_poll_timeout"));
+      }, timeoutMs);
+      timer.unref?.();
+
+      try {
+        const result = await poller.pollEffect(effectRow, {
+          timeoutMs,
+          signal: abortController.signal,
+        });
+        if (result.status === "ready") {
+          return {
+            status: "committed",
+            remoteReceiptId: result.receiptId,
+            ...(result.confirmedCostMicros !== undefined
+              ? { confirmedCostMicros: result.confirmedCostMicros }
+              : {}),
+          };
+        }
+        if (result.status === "pending") {
+          return { status: "pending" };
+        }
+        return { status: "unknown" };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
 }
 
 export interface UncertainEffectReconciliationCard {
@@ -44,6 +141,7 @@ export interface MediaRecoveryItemError {
 export interface MediaRecoveryReport {
   readonly inspectedCount: number;
   readonly resolvedCommittedIds: readonly string[];
+  readonly resumedPendingIds: readonly string[];
   readonly heldUncertainIds: readonly string[];
   readonly autoRepostedCount: 0;
   readonly needsYouCards: readonly UncertainEffectReconciliationCard[];
@@ -87,6 +185,7 @@ export class MediaRecovery {
       options?.botId,
     );
     const resolvedCommittedIds: string[] = [];
+    const resumedPendingIds: string[] = [];
     const heldUncertainIds: string[] = [];
     const needsYouCards: UncertainEffectReconciliationCard[] = [];
     const errors: MediaRecoveryItemError[] = [];
@@ -113,6 +212,7 @@ export class MediaRecovery {
             kind: record.kind,
             accountId: record.accountId,
             targetChannelOrRecipient: record.targetChannelOrRecipient,
+            record,
           });
         } catch {
           const held = this.ledger.markUncertain(record.effectId, { nowMs: options.nowMs });
@@ -152,6 +252,11 @@ export class MediaRecovery {
           }
         }
 
+        if (verdict.status === "pending" && record.state === "submitted") {
+          resumedPendingIds.push(record.effectId);
+          continue;
+        }
+
         const held = this.ledger.markUncertain(record.effectId, { nowMs: options.nowMs });
         heldUncertainIds.push(held.effectId);
         const reason =
@@ -172,6 +277,7 @@ export class MediaRecovery {
     return Object.freeze({
       inspectedCount: inFlight.length,
       resolvedCommittedIds: Object.freeze(resolvedCommittedIds),
+      resumedPendingIds: Object.freeze(resumedPendingIds),
       heldUncertainIds: Object.freeze(heldUncertainIds),
       autoRepostedCount: 0 as const,
       needsYouCards: Object.freeze(needsYouCards),
@@ -214,6 +320,7 @@ export class MediaRecovery {
     return Object.freeze({
       inspectedCount: inFlight.length,
       resolvedCommittedIds: Object.freeze([]),
+      resumedPendingIds: Object.freeze([]),
       heldUncertainIds: Object.freeze(heldUncertainIds),
       autoRepostedCount: 0 as const,
       needsYouCards: Object.freeze(needsYouCards),
