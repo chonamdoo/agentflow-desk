@@ -638,12 +638,16 @@ describe("D1 Server: Builtin Skill Auto-Pin & Korean UI Locale Instructions", ()
     const koApplied = applyUiLocaleInstructions(base, "ko");
     expect(koApplied.localeBlockSha256).toBe(sha256Hex(KO_UI_LOCALE_INSTRUCTIONS_BLOCK));
     expect(koApplied.instructionsMd).toBe(`${base}\n\n${KO_UI_LOCALE_INSTRUCTIONS_BLOCK}`);
-    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).toContain("verifiedScope");
-    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).toContain("unverifiedScope");
-    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).toContain("af");
-    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).toContain("run.done");
+    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).not.toContain("verifiedScope");
+    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).not.toContain("unverifiedScope");
+    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).not.toContain("`af`");
+    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).not.toContain("run.done");
+    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).not.toContain("epoch");
+    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).not.toContain("guard");
     expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).toContain("PR");
     expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).toContain("CI");
+    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).toContain("Diff");
+    expect(KO_UI_LOCALE_INSTRUCTIONS_BLOCK).toContain("머지");
 
     const koIdempotent = applyUiLocaleInstructions(koApplied.instructionsMd, "ko");
     expect(koIdempotent).toEqual(koApplied);

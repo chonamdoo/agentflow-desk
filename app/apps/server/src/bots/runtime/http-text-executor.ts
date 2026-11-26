@@ -498,9 +498,18 @@ export function createHttpTextBotModelExecutor(
 
     const systemContent = (req.instructionsMd ?? req.bot.role).trim();
     const userContent = composeTurnPrompt(req.prompt, req.ownerMessages);
-    const messages: Array<{ readonly role: "system" | "user"; readonly content: string }> = [];
+    const messages: Array<{
+      readonly role: "system" | "user" | "assistant";
+      readonly content: string;
+    }> = [];
     if (systemContent.length > 0) {
       messages.push({ role: "system", content: systemContent });
+    }
+    if (req.history && req.history.length > 0) {
+      for (const prior of req.history) {
+        if (prior.content.trim().length === 0) continue;
+        messages.push({ role: prior.role, content: prior.content });
+      }
     }
     messages.push({ role: "user", content: userContent });
 
@@ -538,6 +547,9 @@ export function createHttpTextBotModelExecutor(
 
       const parsed = parseChatCompletionResponse(response.body, model);
       assertNoEchoedApiKey(response.body, parsed.output, apiKey);
+      if (req.onDelta && parsed.output.length > 0) {
+        req.onDelta(parsed.output);
+      }
       return parsed;
     } catch (err) {
       if (err instanceof HttpTextExecutionError || err instanceof ProviderSecretError) {

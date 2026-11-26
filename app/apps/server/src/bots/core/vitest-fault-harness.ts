@@ -19,6 +19,8 @@ export interface BotVitestFaults {
   readonly disableRetentionUnsealedDeliverableGuard?: boolean;
   readonly disableRetentionEstopGuard?: boolean;
   readonly disableRetentionArchiveVerifyBeforeDelete?: boolean;
+  readonly disableActionPolicyGate?: boolean;
+  readonly disableProjectReadPermissionCheck?: boolean;
   readonly onBeforeRetentionArchiveVerify?: (paths: {
     readonly archivePath: string;
     readonly manifestPath: string;
@@ -46,6 +48,20 @@ export function withBotTestFaults<T>(faults: BotVitestFaults, fn: () => T): T {
   activeVitestFaults = Object.freeze({ ...faults });
   try {
     return fn();
+  } finally {
+    activeVitestFaults = prev;
+  }
+}
+
+export async function withBotTestFaultsAsync<T>(
+  faults: BotVitestFaults,
+  fn: () => Promise<T>,
+): Promise<T> {
+  assertVitestEnvironment();
+  const prev = activeVitestFaults;
+  activeVitestFaults = Object.freeze({ ...faults });
+  try {
+    return await fn();
   } finally {
     activeVitestFaults = prev;
   }

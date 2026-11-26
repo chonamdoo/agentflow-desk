@@ -50,6 +50,7 @@ import { isRemoteRequest } from "../security";
 import type { AppServices } from "../services/container";
 import { badRequest, ServiceError } from "../services/errors";
 import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
+import { createProjectCatalogPort } from "../services/projects/project-catalog-adapter";
 import type { RunnerPort } from "../services/runner-port";
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
 import { sessionSnapshot } from "../services/sessions/snapshot";
@@ -416,6 +417,12 @@ export function createApi(ctx: ApiContext) {
           secrets: s.secrets,
           settings: s.settings,
           projectionDb: getProjectionDb,
+          projectCatalog: createProjectCatalogPort({
+            projects: s.projects,
+            db: s.db,
+            store: s.store,
+            getProjectionDb,
+          }),
           getDoctorScope: ctx.getDoctorScope,
           resolveActor: resolveBotRouteActor,
         }),

@@ -16,6 +16,11 @@ import { BotStore } from "../src/bots/core/bot-store";
 import { createBotPlatformWiring, engageBotPlatformEstop } from "../src/bots/p45-wiring/adapters";
 import { MemoryArtifactVault } from "../src/bots/receipts/receipt-validators";
 import {
+  consumeAndExecutePendingAction,
+  evaluateAndGateBotToolCall,
+} from "../src/bots/runtime/action-policy-gate";
+import { executeBotChatTurn } from "../src/bots/runtime/bot-chat-runtime";
+import {
   abortActiveBotRuns,
   BotModelExecutionError,
   type BotModelExecutor,
@@ -494,7 +499,7 @@ describe("live bot model execution", () => {
     }
   });
 
-  it("enforces L0 NEEDS_YOU gate without invoking modelExecutor and fails closed with 503 no_provider_available when no live providers exist", async () => {
+  it("DC2 paired test: L0 allows plain chat with 0 approvals/0 runs/0 side-effects, blocks side-effecting action until 1-use CAS approval, and fails closed with 503 no_provider_available when no live providers exist", async () => {
     const env = createTestEnv();
     try {
       const l0Bot = env.botStore.createBot({
@@ -508,22 +513,71 @@ describe("live bot model execution", () => {
         execTier: 1,
       }).bot;
 
-      const spyExecute = vi.fn(async () => "should not be called");
+      const spyExecute = vi.fn(async () => "안녕하세요! 무엇을 도와드릴까요?");
       const spyExecutor: BotModelExecutor = { execute: spyExecute };
 
-      const l0Res = await executeBotRunLive({
+      const plainChatRes = await executeBotChatTurn({
         db: env.db,
         botId: l0Bot.botId,
-        prompt: "Check feeds",
+        prompt: "안녕하세요",
         actorId: "local-human",
         vault: env.vault,
+        broadcaster: env.broadcaster,
         modelExecutor: spyExecutor,
       });
-      expect(l0Res.ok).toBe(true);
-      if (l0Res.ok) {
-        expect(l0Res.run.state).toBe("NEEDS_YOU");
+      expect(plainChatRes.ok).toBe(true);
+      if (plainChatRes.ok) {
+        expect(plainChatRes.assistantMessage.content).toBe("안녕하세요! 무엇을 도와드릴까요?");
+        expect(plainChatRes.statusCode).toBe("completed");
       }
-      expect(spyExecute).not.toHaveBeenCalled();
+      expect(spyExecute).toHaveBeenCalledTimes(1);
+      const runsAfterPlainChat = env.db
+        .prepare("SELECT COUNT(*) AS cnt FROM bot_runs WHERE bot_id = ?")
+        .get(l0Bot.botId) as { cnt: number };
+      const approvalsAfterPlainChat = env.db
+        .prepare("SELECT COUNT(*) AS cnt FROM bot_approvals WHERE bot_id = ?")
+        .get(l0Bot.botId) as { cnt: number };
+      expect(runsAfterPlainChat.cnt).toBe(0);
+      expect(approvalsAfterPlainChat.cnt).toBe(0);
+
+      let sideEffectCount = 0;
+      const gatedRes = await evaluateAndGateBotToolCall({
+        db: env.db,
+        bot: l0Bot,
+        actorId: "local-human",
+        prompt: "외부 메시지 전송",
+        proposed: {
+          tool: "external.post_message",
+          actionClass: "write_external",
+          reversible: false,
+          target: { kind: "connector", value: "slack:general" },
+          args: { text: "hello team" },
+        },
+        actionExecutor: async () => {
+          sideEffectCount += 1;
+          return { ok: true, summary: "sent", externalEffectRef: "ext-1" };
+        },
+        broadcaster: env.broadcaster,
+        vault: env.vault,
+      });
+      expect(gatedRes.kind).toBe("awaiting_approval");
+      expect(sideEffectCount).toBe(0);
+      if (gatedRes.kind === "awaiting_approval") {
+        const execAfterApproval = await consumeAndExecutePendingAction({
+          db: env.db,
+          approvalId: gatedRes.approvalId,
+          actorId: "local-human",
+          channel: "desktop",
+          actionExecutor: async () => {
+            sideEffectCount += 1;
+            return { ok: true, summary: "sent", externalEffectRef: "ext-1" };
+          },
+          broadcaster: env.broadcaster,
+          vault: env.vault,
+        });
+        expect(execAfterApproval.ok).toBe(true);
+        expect(sideEffectCount).toBe(1);
+      }
 
       expect(createRunnerBotModelExecutor(undefined)).toBeUndefined();
       expect(

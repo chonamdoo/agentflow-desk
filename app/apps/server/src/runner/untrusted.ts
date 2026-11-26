@@ -16,12 +16,16 @@ import { sessions } from "../db/schema";
  */
 export class UntrustedRunnerGuard {
   private readonly ptys = new Set<string>();
+  private readonly oneShots = new Set<string>();
 
   constructor(private readonly db: Db) {}
 
   /** Note a command the server is about to send this runner. */
   sending(command: RunnerCommand): void {
     if (command.name === "pty.open" || command.name === "pty.attach") this.ptys.add(command.ptyId);
+    if (command.name === "provider.oneShot" && command.oneShotRequestId) {
+      this.oneShots.add(command.oneShotRequestId);
+    }
   }
 
   ownsPty(ptyId: string): boolean {
@@ -36,6 +40,7 @@ export class UntrustedRunnerGuard {
   /** Whether a stream from this runner (journal id `runnerId`) may reach the UI. */
   allowsStream(stream: RunnerStream, runnerId: string | undefined): boolean {
     if (stream.kind === "pty.output") return this.ptys.has(stream.ptyId);
+    if (stream.kind === "oneShot.delta") return this.oneShots.has(stream.oneShotRequestId);
     return this.servesSession(stream.sessionId, runnerId);
   }
 

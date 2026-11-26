@@ -14,6 +14,8 @@ export interface BotRunSummary {
   readonly state: string;
   readonly prompt: string;
   readonly summary: string | null;
+  readonly statusCode?: string;
+  readonly reasonCode?: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -195,67 +197,6 @@ export function appendPromptChunks(
       ...(i === 0 && projectId ? { projectId } : {}),
     });
   }
-}
-
-export function executeL0NeedsYouGate(opts: {
-  readonly db: DatabaseSync;
-  readonly runtime: BotRunRuntime;
-  readonly bot: BotRecord;
-  readonly runId: string;
-  readonly chainId: string;
-  readonly actorId: string;
-  readonly prompt: string;
-  readonly preview: string;
-  readonly projectId?: string;
-  readonly broadcaster?: BotRealtimeBroadcaster;
-}): { readonly ok: true; readonly run: BotRunSummary; readonly bot: BotRecord } {
-  const { db, runtime, bot, runId, chainId, actorId, prompt, preview, projectId } = opts;
-  const outcome = runInSavepointTx(db, () => {
-    runtime.createRun({
-      runId,
-      botId: bot.botId,
-      domain: mapRoleToRunDomain(bot.role),
-      chainId,
-      rootPrincipal: actorId,
-      taint: false,
-      authorityCeiling: bot.autonomyLevel,
-      policyEpoch: bot.policyEpoch,
-    });
-    appendPromptChunks(runtime, runId, prompt, projectId);
-    const summary = `Owner confirmation required (L0): "${preview}"${projectId ? ` [project: ${projectId}]` : ""}`;
-    const pausedRun = runtime.transitionRun(runId, "NEEDS_YOU", {
-      reasonCode: "l0_owner_confirmation_required",
-      metadata: { projectId: projectId ?? null, summary },
-    });
-    runtime.appendEvent(runId, "run.outcome", {
-      state: pausedRun.state,
-      summary,
-      projectId: projectId ?? null,
-    });
-    return { run: pausedRun, summary };
-  });
-
-  opts.broadcaster?.emitBotStatusChanged({
-    botId: bot.botId,
-    runId: outcome.run.runId,
-    previousState: bot.state,
-    state: outcome.run.state,
-    reason: "l0_owner_confirmation_required",
-  });
-
-  return {
-    ok: true,
-    bot,
-    run: {
-      runId: outcome.run.runId,
-      botId: outcome.run.botId,
-      state: outcome.run.state,
-      prompt,
-      summary: outcome.summary,
-      createdAt: outcome.run.createdAt,
-      updatedAt: outcome.run.updatedAt,
-    },
-  };
 }
 
 export function startBotRunWithStep(opts: {

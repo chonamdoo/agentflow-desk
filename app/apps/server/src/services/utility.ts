@@ -86,12 +86,19 @@ export function plainSpeech(text: string): string {
 }
 
 /** Utility-model calls through the runner (`provider.oneShot`), so the server spawns nothing. */
+export interface OneShotHistoryMessage {
+  readonly role: "user" | "assistant" | "system";
+  readonly content: string;
+}
+
 export interface OneShotPort {
   oneShot(
     providerId: string,
     req: {
       prompt: string;
       system?: string;
+      messages?: readonly OneShotHistoryMessage[];
+      stream?: boolean;
       model?: string;
       timeoutMs?: number;
       sessionId?: string;
@@ -108,11 +115,14 @@ export interface OneShotPort {
 export function runnerOneShot(runner: RunnerPort): OneShotPort {
   return {
     oneShot: async (providerId, req) => {
-      const { allowedMcpTools, mcpToken, ...rest } = req;
+      const { allowedMcpTools, mcpToken, messages, ...rest } = req;
       const command = {
         name: "provider.oneShot" as const,
         providerId,
         ...rest,
+        ...(messages && messages.length > 0
+          ? { messages: messages.map((m) => ({ role: m.role, content: m.content })) }
+          : {}),
         ...(allowedMcpTools !== undefined ? { allowedMcpTools: [...allowedMcpTools] } : {}),
         ...(mcpToken ? { mcpToken } : {}),
       } as RunnerCommandOf<"provider.oneShot">;

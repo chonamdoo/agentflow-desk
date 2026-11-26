@@ -290,6 +290,7 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       checks: new CheckRunner(supervisor),
       startedAt,
       emit,
+      stream,
       log,
       isDraining: () => draining || shuttingDown,
       isShuttingDown: () => shuttingDown,

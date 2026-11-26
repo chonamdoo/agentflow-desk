@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { BotOneShotTimeoutMs, RoutineSafeDryRunResultSchema } from "@codeden/contracts";
 import {
+  ActionClassSchema,
   ActionTicketSchema,
   AutonomyLevelSchema,
   BotKindSchema,
@@ -54,6 +55,11 @@ import {
   consumeApprovalRecord,
   createApprovalRequestRecord,
 } from "../bots/core/bot-approvals-store";
+import {
+  ensureBotConversation,
+  getBotPendingActionByApprovalId,
+  listBotChatMessages,
+} from "../bots/core/bot-chat-store";
 import { loadBotCapabilities, loadBotConnections, loadBotGuards } from "../bots/core/bot-snapshot";
 import { BotStore } from "../bots/core/bot-store";
 import {
@@ -71,6 +77,11 @@ import { type BotPlatformWiring, engageBotPlatformEstop } from "../bots/p45-wiri
 import { type P45RunDriver, pollDueScheduledBotRoutines } from "../bots/p45-wiring/run-driver";
 import { MemoryArtifactVault } from "../bots/receipts/receipt-validators";
 import {
+  type BotActionExecutor,
+  consumeAndExecutePendingAction,
+} from "../bots/runtime/action-policy-gate";
+import { executeBotChatTurn } from "../bots/runtime/bot-chat-runtime";
+import {
   type BotMediaExecutionOptions,
   BotModelExecutionError,
   type BotModelExecutor,
@@ -83,6 +94,7 @@ import {
 } from "../bots/runtime/bot-dispatch";
 import {
   finalizeCodingDelegationOutcome,
+  reconstructPersistedPrompt,
   resolveBotInstructionsMd,
 } from "../bots/runtime/bot-live-run";
 import {
@@ -94,6 +106,7 @@ import {
 } from "../bots/runtime/bot-run-shared";
 import { createHttpTextBotModelExecutor } from "../bots/runtime/http-text-executor";
 import { applyUiLocaleInstructions } from "../bots/runtime/locale-instructions";
+import type { ProjectCatalogPort } from "../bots/runtime/project-discovery";
 import { recordReworkInstruction } from "../bots/runtime/rework-instruction";
 import {
   BotRunRuntime,
@@ -109,10 +122,13 @@ import {
   readVerifiedBuiltinSkillMd,
 } from "../bots/scenarios/builtin-skill-autopin";
 import {
+  BUILTIN_SKILL_EXPECTED_TREES,
   BUILTIN_SKILL_GIT_COMMIT,
+  type BuiltinSkillId,
   CONNECTOR_REQUIRED_CAPABILITIES,
   getBuiltinTemplate,
   getFirstChatOnboardingProposal,
+  loadPinnedBuiltinSkill,
 } from "../bots/scenarios/builtin-template-catalog";
 import { ProgressiveSkillLoader } from "../bots/scenarios/progressive-skill-loader";
 import {
@@ -181,6 +197,8 @@ export interface BotsRoutesDeps {
   readonly onRoutineScheduleUpdated?: (entry: RoutineScheduleEntry) => void;
   readonly settings?: Pick<SettingsStore, "get">;
   readonly projectionDb?: ProjectionDb | null | (() => ProjectionDb | null | undefined);
+  readonly projectCatalog?: ProjectCatalogPort;
+  readonly actionExecutor?: BotActionExecutor;
   readonly homeDir?: string;
   readonly getDoctorScope?: () =>
     | {
@@ -1164,10 +1182,10 @@ function resolveBotReviewReceipt(
             result: d.signoffRequired && !d.signoffApprovalId ? "sealed_pending_signoff" : "sealed",
           });
         }
-      } else {
+      } else if (d.type === "af_run") {
         unverifiedScope.push({
           check: `deliverable:${d.deliverableId}`,
-          reason: "no_git_sha",
+          reason: "변경 검증 대기",
           ...(validArtifactSha256 ? { artifactSha256: validArtifactSha256 } : {}),
         });
       }
@@ -1448,7 +1466,42 @@ const RunBotBodySchema = z.object({
   dryRun: z.boolean().optional(),
   timeoutMs: BotOneShotTimeoutMs.optional(),
   codingDelegation: RunBotCodingDelegationSchema.optional(),
+  mode: z.enum(["chat", "run"]).optional(),
+  conversationId: z.string().trim().min(1).max(128).optional(),
+  clientMessageId: z.string().trim().min(1).max(128).optional(),
 });
+
+const BotChatProposedActionSchema = z.object({
+  tool: z.string().trim().min(1).max(128),
+  actionClass: ActionClassSchema,
+  reversible: z.boolean().nullable(),
+  target: z.object({
+    kind: z.enum(["path", "origin", "connector", "recipient", "bot", "repo"]),
+    value: z.string().min(1).max(1024),
+  }),
+  args: z.record(z.string(), z.unknown()).default({}),
+  tainted: z.boolean().optional(),
+  connectorId: z.string().trim().min(1).max(128).optional(),
+  toolManifestSha256: Sha256HexSchema.optional(),
+  guardKey: GuardKeySchema.optional(),
+});
+
+const BotChatMessageBodySchema = z.object({
+  prompt: z.string().trim().min(1).max(10_000),
+  conversationId: z.string().trim().min(1).max(128).optional(),
+  clientMessageId: z.string().trim().min(1).max(128).optional(),
+  projectId: z.string().trim().min(1).max(128).optional(),
+  skillName: z.string().trim().min(1).max(128).optional(),
+  timeoutMs: BotOneShotTimeoutMs.optional(),
+  proposedAction: BotChatProposedActionSchema.optional(),
+});
+
+const ExecutePendingApprovalBodySchema = z
+  .object({
+    expectedPayloadSha256: Sha256HexSchema.optional(),
+    expectedPolicyEpoch: z.number().int().min(1).optional(),
+  })
+  .default({});
 
 const PatchRoutineBodySchema = z
   .object({
@@ -1482,6 +1535,62 @@ interface ResolvedPinnedSkillRun {
   readonly instructionsBytes: number;
 }
 
+function normalizeSkillLookupKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-");
+}
+
+function tryResolveBuiltinSkillFallback(query: string): ResolvedPinnedSkillRun | null {
+  const normalized = normalizeSkillLookupKey(query);
+  const builtinIds = Object.keys(BUILTIN_SKILL_EXPECTED_TREES) as BuiltinSkillId[];
+  const matchedId = builtinIds.find(
+    (id) => id === query || normalizeSkillLookupKey(id) === normalized,
+  );
+  if (!matchedId) return null;
+  let pin: ReturnType<typeof loadPinnedBuiltinSkill>;
+  try {
+    pin = loadPinnedBuiltinSkill(matchedId);
+  } catch {
+    return null;
+  }
+  const skillMdEntry = pin.files.find((e) => e.relPath === "SKILL.md" && e.role === "skill_md");
+  if (!skillMdEntry || !pin.treeSha256) return null;
+  const builtinRead = readVerifiedBuiltinSkillMd({
+    skillId: matchedId,
+    expectedTreeSha256: pin.treeSha256,
+    expectedSkillMdSha256: skillMdEntry.sha256,
+  });
+  if (!builtinRead.ok) return null;
+  let parsed: ReturnType<typeof parseSkillMarkdown>;
+  try {
+    parsed = parseSkillMarkdown(builtinRead.bytes.toString("utf8"));
+  } catch {
+    return null;
+  }
+  return {
+    catalog: {
+      botId: "builtin",
+      skillId: matchedId,
+      gitCommit: pin.gitCommit,
+      treeSha256: pin.treeSha256,
+      version: parsed.metadata.version ?? "1.0.0",
+      name: pin.name,
+      description: pin.description,
+      triggers: pin.triggers,
+      allowedTools: [],
+      manifest: pin.files,
+      instructionsBytes: pin.instructionsBytes,
+      origin: "owner",
+      pinnedBy: "owner",
+      pinnedAt: 0,
+    },
+    instructionsMd: parsed.instructionsMd,
+    instructionsBytes: parsed.instructionsBytes,
+  };
+}
+
 function resolvePinnedBotSkillForRun(opts: {
   readonly db: DatabaseSync;
   readonly botId: string;
@@ -1497,7 +1606,7 @@ function resolvePinnedBotSkillForRun(opts: {
       readonly message: string;
     } {
   const query = opts.skillQuery.trim();
-  if (!query || !hasTable(opts.db, "bot_skill_catalog")) {
+  if (!query) {
     return {
       ok: false,
       status: 404,
@@ -1505,12 +1614,19 @@ function resolvePinnedBotSkillForRun(opts: {
       message: `Skill '${opts.skillQuery}' is not pinned for bot '${opts.botId}'`,
     };
   }
-  const catalogStore = new SkillCatalogStore(opts.db, { skipSchemaInit: true });
-  const allSkills = catalogStore.listSkillsForBot(opts.botId);
+  const allSkills = hasTable(opts.db, "bot_skill_catalog")
+    ? new SkillCatalogStore(opts.db, { skipSchemaInit: true }).listSkillsForBot(opts.botId)
+    : [];
+  const normalizedQuery = normalizeSkillLookupKey(query);
   const exactIdMatch = allSkills.find((s) => s.skillId === query);
   let catalog: BotSkillCatalogRecord | undefined = exactIdMatch;
   if (!catalog) {
-    const nameMatches = allSkills.filter((s) => s.name.toLowerCase() === query.toLowerCase());
+    const nameMatches = allSkills.filter(
+      (s) =>
+        s.name.toLowerCase() === query.toLowerCase() ||
+        normalizeSkillLookupKey(s.skillId) === normalizedQuery ||
+        normalizeSkillLookupKey(s.name) === normalizedQuery,
+    );
     if (nameMatches.length > 1) {
       return {
         ok: false,
@@ -1522,6 +1638,10 @@ function resolvePinnedBotSkillForRun(opts: {
     catalog = nameMatches[0];
   }
   if (!catalog) {
+    const builtinSkill = tryResolveBuiltinSkillFallback(query);
+    if (builtinSkill) {
+      return { ok: true, skill: builtinSkill };
+    }
     return {
       ok: false,
       status: 404,
@@ -3310,6 +3430,190 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const botId = c.req.param("botId");
       return c.json({ runs: listBotRuns(deps.db, botId, 50) });
     })
+    .get("/:botId/messages", (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const botId = c.req.param("botId");
+      const botStore = new BotStore(deps.db, { skipSchemaInit: true });
+      const bot = botStore.getBot(botId);
+      if (!bot) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+      const conversationId = c.req.query("conversationId")?.trim() || undefined;
+      const afterSeqRaw = Number(c.req.query("afterSeq") ?? "0");
+      const limitRaw = Number(c.req.query("limit") ?? "200");
+      const conversation = ensureBotConversation(deps.db, {
+        botId,
+        conversationId,
+        title: bot.displayName,
+      });
+      const messages = listBotChatMessages(deps.db, conversation.conversationId, {
+        afterSeq: Number.isFinite(afterSeqRaw) && afterSeqRaw >= 0 ? Math.floor(afterSeqRaw) : 0,
+        limit: Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 200,
+      });
+      return c.json({
+        conversationId: conversation.conversationId,
+        botId,
+        messages,
+      });
+    })
+    .post("/:botId/messages", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = BotChatMessageBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_bot_message",
+              message: parsed.error.issues[0]?.message ?? "Invalid bot message payload",
+            },
+          },
+          400,
+        );
+      }
+      const botId = c.req.param("botId");
+      let workingPrompt = parsed.data.prompt.trim();
+      let requestedSkillName = parsed.data.skillName?.trim() || undefined;
+      const skillSlashMatch = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
+      if (skillSlashMatch) {
+        const slashSkill = skillSlashMatch[1]?.trim() ?? "";
+        requestedSkillName = slashSkill;
+        workingPrompt = (skillSlashMatch[2] ?? "").trim() || `Execute skill '${slashSkill}'`;
+      }
+      let resolvedSkill: ResolvedPinnedSkillRun | undefined;
+      if (requestedSkillName) {
+        const skillRes = resolvePinnedBotSkillForRun({
+          db: deps.db,
+          botId,
+          skillQuery: requestedSkillName,
+          homeDir: deps.homeDir,
+          skillTreeFs: deps.botPlatform?.ports.skillTreeFs,
+        });
+        if (!skillRes.ok) {
+          return c.json(
+            { error: { code: skillRes.code, message: skillRes.message } },
+            skillRes.status,
+          );
+        }
+        resolvedSkill = skillRes.skill;
+      }
+      const hostResolution = resolveBotExecRunner(deps.db, botId, deps);
+      if (!hostResolution.ok) {
+        return c.json(
+          { error: { code: hostResolution.code, message: hostResolution.message } },
+          hostResolution.status,
+        );
+      }
+      const modelExecutor =
+        deps.ownerInputExecutor ?? buildCompositeModelExecutor(deps.db, hostResolution.runner);
+      const baseInstructionsMd = resolveSavedBotInstructionsMd(deps.db, botId);
+      const skillInstructionsBlock = resolvedSkill
+        ? `## Skill: ${resolvedSkill.catalog.name} (${resolvedSkill.catalog.skillId})\n${resolvedSkill.instructionsMd}`
+        : undefined;
+      const combinedInstructionsMd =
+        baseInstructionsMd && skillInstructionsBlock
+          ? `${baseInstructionsMd}\n\n${skillInstructionsBlock}`
+          : (skillInstructionsBlock ?? baseInstructionsMd);
+      const allowedMcpTools =
+        resolvedSkill && resolvedSkill.catalog.allowedTools.length > 0
+          ? resolvedSkill.catalog.allowedTools.includes("*")
+            ? undefined
+            : resolvedSkill.catalog.allowedTools
+          : undefined;
+      const chatResult = await executeBotChatTurn({
+        db: deps.db,
+        botId,
+        prompt: workingPrompt,
+        actorId: actor.id,
+        conversationId: parsed.data.conversationId,
+        clientMessageId: parsed.data.clientMessageId,
+        projectId: parsed.data.projectId,
+        ...(combinedInstructionsMd !== undefined ? { instructionsMd: combinedInstructionsMd } : {}),
+        ...(allowedMcpTools !== undefined ? { allowedMcpTools } : {}),
+        language: deps.settings?.get().appearance?.language,
+        modelExecutor,
+        projectCatalog: deps.projectCatalog,
+        actionExecutor: deps.actionExecutor,
+        proposedAction: parsed.data.proposedAction,
+        broadcaster: deps.broadcaster,
+        vault: deps.botPlatform?.ports.vault,
+        ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
+      });
+      if (!chatResult.ok) {
+        return c.json(
+          {
+            error: {
+              code: chatResult.code,
+              statusCode: chatResult.statusCode,
+              reasonCode: chatResult.reasonCode,
+              message: chatResult.message,
+            },
+            ...(chatResult.conversationId ? { conversationId: chatResult.conversationId } : {}),
+            ...(chatResult.userMessage ? { userMessage: chatResult.userMessage } : {}),
+          },
+          chatResult.status,
+        );
+      }
+      return c.json(
+        {
+          conversationId: chatResult.conversationId,
+          duplicate: chatResult.duplicate,
+          userMessage: chatResult.userMessage,
+          assistantMessage: chatResult.assistantMessage,
+          statusCode: chatResult.statusCode,
+          reasonCode: chatResult.reasonCode,
+          ...(chatResult.pendingApproval ? { pendingApproval: chatResult.pendingApproval } : {}),
+        },
+        chatResult.duplicate ? 200 : 201,
+      );
+    })
+    .post("/:botId/approvals/:approvalId/execute", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const approvalId = c.req.param("approvalId");
+      const rawBody = (await c.req.json().catch(() => ({}))) as unknown;
+      const parsed = ExecutePendingApprovalBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_approval_execute",
+              message: parsed.error.issues[0]?.message ?? "Invalid approval execution payload",
+            },
+          },
+          400,
+        );
+      }
+      const res = await consumeAndExecutePendingAction({
+        db: deps.db,
+        approvalId,
+        actorId: actor.id,
+        channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
+        paired: true,
+        biometricVerified: false,
+        expectedPayloadSha256: parsed.data.expectedPayloadSha256,
+        expectedPolicyEpoch: parsed.data.expectedPolicyEpoch,
+        projectCatalog: deps.projectCatalog,
+        actionExecutor: deps.actionExecutor,
+        broadcaster: deps.broadcaster,
+        vault: deps.botPlatform?.ports.vault,
+      });
+      if (!res.ok) {
+        return c.json({ error: { code: res.code, message: res.message } }, res.status);
+      }
+      return c.json(res, 200);
+    })
     .post("/:botId/runs", async (c) => {
       const actor = requireDesktopOwner(c);
       if (actor instanceof Response) return actor;
@@ -3458,11 +3762,58 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         : workingPrompt;
       const allowedMcpTools = isDryRun
         ? []
-        : resolvedSkill
+        : resolvedSkill && resolvedSkill.catalog.allowedTools.length > 0
           ? resolvedSkill.catalog.allowedTools.includes("*")
             ? undefined
             : resolvedSkill.catalog.allowedTools
           : undefined;
+      if (parsed.data.mode === "chat" && !isDryRun && !parsed.data.codingDelegation) {
+        const chatResult = await executeBotChatTurn({
+          db: deps.db,
+          botId,
+          prompt: workingPrompt,
+          actorId: actor.id,
+          conversationId: parsed.data.conversationId,
+          clientMessageId: parsed.data.clientMessageId,
+          projectId: parsed.data.projectId,
+          ...(combinedInstructionsMd !== undefined
+            ? { instructionsMd: combinedInstructionsMd }
+            : {}),
+          ...(allowedMcpTools !== undefined ? { allowedMcpTools } : {}),
+          language: deps.settings?.get().appearance?.language,
+          modelExecutor,
+          projectCatalog: deps.projectCatalog,
+          actionExecutor: deps.actionExecutor,
+          broadcaster: deps.broadcaster,
+          vault: deps.botPlatform?.ports.vault,
+          ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
+        });
+        if (!chatResult.ok) {
+          return c.json(
+            {
+              error: {
+                code: chatResult.code,
+                statusCode: chatResult.statusCode,
+                reasonCode: chatResult.reasonCode,
+                message: chatResult.message,
+              },
+            },
+            chatResult.status,
+          );
+        }
+        return c.json(
+          {
+            conversationId: chatResult.conversationId,
+            duplicate: chatResult.duplicate,
+            userMessage: chatResult.userMessage,
+            assistantMessage: chatResult.assistantMessage,
+            statusCode: chatResult.statusCode,
+            reasonCode: chatResult.reasonCode,
+            ...(chatResult.pendingApproval ? { pendingApproval: chatResult.pendingApproval } : {}),
+          },
+          chatResult.duplicate ? 200 : 201,
+        );
+      }
       const mediaOptions = buildMediaExecutionOptions();
       const delegationPayload = parsed.data.codingDelegation;
       if (delegationPayload && !deps.botPlatform?.delegationManager) {
@@ -5683,13 +6034,52 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             state: outcome.nextState,
             reason: outcome.wantsCancel ? "owner_answered_cancel" : "owner_answered",
           });
+          let resumedRunSummary: ReturnType<typeof listBotRuns>[number] | undefined;
+          let finalState: string = outcome.nextState;
+          if (!outcome.wantsCancel && outcome.nextState === "RUNNING") {
+            const host = resolveBotExecRunner(db, answer.botId, deps);
+            const resumeExecutor = host.ok
+              ? (deps.ownerInputExecutor ?? buildCompositeModelExecutor(db, host.runner))
+              : deps.ownerInputExecutor;
+            if (resumeExecutor) {
+              const resumeRuntime = createBotRunRuntime(
+                db,
+                deps.botPlatform?.ports.vault ?? new MemoryArtifactVault(),
+                () => Date.now(),
+              );
+              const persistedPrompt = reconstructPersistedPrompt(resumeRuntime, answer.runId);
+              if (persistedPrompt.length > 0) {
+                const resumeInstructions = resolveSavedBotInstructionsMd(db, answer.botId);
+                const { instructionsMd: localizedResume } = applyUiLocaleInstructions(
+                  resumeInstructions,
+                  deps.settings?.get().appearance?.language,
+                );
+                const resumed = await executeBotRunLive({
+                  db,
+                  botId: answer.botId,
+                  resumeRunId: answer.runId,
+                  prompt: persistedPrompt,
+                  actorId: actor.id,
+                  vault: deps.botPlatform?.ports.vault,
+                  broadcaster: deps.broadcaster,
+                  modelExecutor: resumeExecutor,
+                  ...(localizedResume !== undefined ? { instructionsMd: localizedResume } : {}),
+                });
+                if (resumed.ok) {
+                  finalState = resumed.run.state;
+                  resumedRunSummary = resumed.run;
+                }
+              }
+            }
+          }
           return c.json({
             dispatched: true as const,
             kind: "answer" as const,
             cardId: answer.cardId,
             runId: answer.runId,
             selectedOption: answer.selectedOption,
-            nextState: outcome.nextState,
+            nextState: finalState,
+            ...(resumedRunSummary ? { run: resumedRunSummary } : {}),
           });
         } catch (err) {
           if (err instanceof TicketDispatchRollbackError) {
@@ -6203,6 +6593,26 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             });
           }
         }
+      }
+      if (
+        domainEffect === "approval_approved" &&
+        deps.db &&
+        mediaApprovedRun === null &&
+        delegationApprovedRun === null &&
+        getBotPendingActionByApprovalId(deps.db, targetApprovalId) !== null
+      ) {
+        await consumeAndExecutePendingAction({
+          db: deps.db,
+          approvalId: targetApprovalId,
+          actorId: actor.id,
+          channel,
+          paired: true,
+          biometricVerified: biometricAttested,
+          projectCatalog: deps.projectCatalog,
+          actionExecutor: deps.actionExecutor,
+          broadcaster: deps.broadcaster,
+          vault: deps.botPlatform?.ports.vault,
+        });
       }
       if (mediaApprovedRun !== null && deps.db) {
         const host = resolveBotExecRunner(deps.db, mediaApprovedRun.botId, deps);

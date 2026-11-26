@@ -68,6 +68,11 @@ export type RunnerEventKind = RunnerEvent["kind"];
 export const RunnerStream = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("pty.output"), ptyId: PtyId, data: z.string() }),
   z.object({
+    kind: z.literal("oneShot.delta"),
+    oneShotRequestId: z.string().min(1),
+    text: z.string(),
+  }),
+  z.object({
     kind: z.literal("browser.frame"),
     sessionId: Id,
     mediaType: z.enum(["image/jpeg", "image/png"]),

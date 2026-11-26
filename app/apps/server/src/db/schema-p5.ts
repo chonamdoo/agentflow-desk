@@ -7,6 +7,7 @@ import {
   sqliteTable,
   text,
   unique,
+  uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 import { botDeliverables, botRuns, bots, providerBindings } from "./schema-p4";
 import { p45InstallIntents } from "./schema-p45";
@@ -270,5 +271,102 @@ export const botRouteSteps = sqliteTable(
     ),
     check("bot_route_steps_required_caps_json_chk", sql`json_valid(${t.requiredCapsJson})`),
     check("bot_route_steps_params_json_chk", sql`json_valid(${t.paramsJson})`),
+  ],
+);
+
+export const botConversations = sqliteTable(
+  "bot_conversations",
+  {
+    conversationId: text("conversation_id").primaryKey(),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    title: text("title"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    index("idx_bot_conversations_bot").on(t.botId, t.updatedAt),
+    check("bot_conversations_id_chk", sql`length(trim(${t.conversationId})) > 0`),
+  ],
+);
+
+export const botChatMessages = sqliteTable(
+  "bot_chat_messages",
+  {
+    messageId: text("message_id").primaryKey(),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => botConversations.conversationId),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    seq: integer("seq").notNull(),
+    role: text("role").notNull(),
+    content: text("content").notNull(),
+    clientMessageId: text("client_message_id"),
+    linkedRunId: text("linked_run_id"),
+    linkedApprovalId: text("linked_approval_id"),
+    linkedProjectId: text("linked_project_id"),
+    statusCode: text("status_code"),
+    reasonCode: text("reason_code"),
+    toolEventsJson: text("tool_events_json"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    unique("bot_chat_messages_conv_seq_uniq").on(t.conversationId, t.seq),
+    uniqueIndex("bot_chat_messages_client_id_uniq")
+      .on(t.conversationId, t.clientMessageId)
+      .where(sql`${t.clientMessageId} IS NOT NULL`),
+    index("idx_bot_chat_messages_bot_created").on(t.botId, t.createdAt),
+    check("bot_chat_messages_seq_chk", sql`${t.seq} >= 1`),
+    check("bot_chat_messages_role_chk", sql`${t.role} IN ('user','assistant','system','tool')`),
+    check(
+      "bot_chat_messages_tool_events_json_chk",
+      sql`${t.toolEventsJson} IS NULL OR json_valid(${t.toolEventsJson})`,
+    ),
+  ],
+);
+
+export const botPendingActions = sqliteTable(
+  "bot_pending_actions",
+  {
+    actionId: text("action_id").primaryKey(),
+    approvalId: text("approval_id").notNull().unique(),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    runId: text("run_id")
+      .notNull()
+      .references(() => botRuns.runId),
+    conversationId: text("conversation_id"),
+    toolName: text("tool_name").notNull(),
+    actionClass: text("action_class").notNull(),
+    targetKind: text("target_kind").notNull(),
+    targetValue: text("target_value").notNull(),
+    argsJson: text("args_json").notNull(),
+    payloadSha256: text("payload_sha256").notNull(),
+    policyEpoch: integer("policy_epoch").notNull(),
+    status: text("status").notNull(),
+    resultJson: text("result_json"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    index("idx_bot_pending_actions_bot_status").on(t.botId, t.status),
+    index("idx_bot_pending_actions_run").on(t.runId),
+    check("bot_pending_actions_args_json_chk", sql`json_valid(${t.argsJson})`),
+    check(
+      "bot_pending_actions_result_json_chk",
+      sql`${t.resultJson} IS NULL OR json_valid(${t.resultJson})`,
+    ),
+    check(
+      "bot_pending_actions_payload_sha_chk",
+      sql`length(${t.payloadSha256}) = 64 AND ${t.payloadSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check(
+      "bot_pending_actions_status_chk",
+      sql`${t.status} IN ('waiting','executed','denied','expired','failed','uncertain')`,
+    ),
   ],
 );
