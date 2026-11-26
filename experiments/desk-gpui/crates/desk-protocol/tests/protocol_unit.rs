@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 
 use desk_protocol::{
-    AppliedEvent, DeskConfig, DiffChange, DiffFile, DiffLineKind, DiffResult, DiffScope, Project,
-    PtyBinding, PtyBindingStore, PtyControlFrame, ParsedPtyFrame, RawEventEnvelope,
-    RunnerConnectionStatus, RunnerState, ScrollbackTracker, Session, SessionStatus, Snapshot,
-    VirtualDiffRow, WsServerMessage, apply_domain_event, flatten_diff, parse_pty_text_frame,
-    parse_unified_patch,
+    AppliedEvent, DeskConfig, DiffChange, DiffFile, DiffLineKind, DiffResult, DiffScope, Item,
+    ItemStatus, Project, PtyBinding, PtyBindingStore, PtyControlFrame, ParsedPtyFrame,
+    RawEventEnvelope, RunnerConnectionStatus, RunnerState, ScrollbackTracker, Session,
+    SessionSnapshot, SessionStatus, Snapshot, ToolKind, TurnStatus, VirtualDiffRow,
+    WsServerMessage, apply_domain_event, flatten_diff, parse_pty_text_frame, parse_unified_patch,
+    resolve_desk_home_with,
 };
 use serde_json::json;
 
@@ -361,4 +362,188 @@ index 1111111..2222222 100644
         .count();
     assert_eq!(line_rows, 20 * 500);
     assert!(rows.iter().any(|row| matches!(row, VirtualDiffRow::BinaryNotice { path, .. } if path == "logo.png")));
+}
+
+#[test]
+fn resolve_desk_home_follows_precedence_and_legacy_fallback() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("desk-home-resolve-{unique}"));
+    let user_home = root.join("home");
+    let legacy = user_home.join(".codeden");
+    let preferred = user_home.join(".agentflow-desk");
+    std::fs::create_dir_all(&legacy).unwrap();
+
+    let explicit = root.join("explicit");
+    let af_env = root.join("af-env");
+    let cd_env = root.join("cd-env");
+
+    assert_eq!(
+        resolve_desk_home_with(
+            Some(&explicit),
+            Some(&af_env),
+            Some(&cd_env),
+            Some(&user_home)
+        )
+        .unwrap(),
+        explicit
+    );
+    assert_eq!(
+        resolve_desk_home_with(None, Some(&af_env), Some(&cd_env), Some(&user_home)).unwrap(),
+        af_env
+    );
+    assert_eq!(
+        resolve_desk_home_with(None, None, Some(&cd_env), Some(&user_home)).unwrap(),
+        cd_env
+    );
+    assert_eq!(
+        resolve_desk_home_with(None, None, None, Some(&user_home)).unwrap(),
+        legacy
+    );
+
+    std::fs::create_dir_all(&preferred).unwrap();
+    assert_eq!(
+        resolve_desk_home_with(None, None, None, Some(&user_home)).unwrap(),
+        preferred
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn session_snapshot_parses_known_items_and_unknown_fallback() {
+    let raw = json!({
+        "seq": 15,
+        "session": {
+            "id": "sess-1",
+            "projectId": "proj-1",
+            "role": "agent",
+            "purpose": "P2 transcript",
+            "status": "idle",
+            "cwd": "/repo",
+            "provider": "fake",
+            "createdAt": "2026-11-26T00:00:00.000Z",
+            "updatedAt": "2026-11-26T00:00:00.000Z"
+        },
+        "threads": [{
+            "id": "th-root",
+            "sessionId": "sess-1",
+            "parentThreadId": null,
+            "parentItemId": null,
+            "title": null,
+            "agentType": null,
+            "createdAt": "2026-11-26T00:00:00.000Z"
+        }],
+        "turns": [{
+            "id": "turn-1",
+            "threadId": "th-root",
+            "sessionId": "sess-1",
+            "status": "completed",
+            "startedAt": "2026-11-26T00:00:00.000Z",
+            "completedAt": "2026-11-26T00:00:01.000Z",
+            "error": null
+        }],
+        "items": [
+            {
+                "sessionId": "sess-1",
+                "threadId": "th-root",
+                "turnId": "turn-1",
+                "position": 0,
+                "item": {
+                    "id": "i-1",
+                    "status": "completed",
+                    "kind": "user_message",
+                    "input": { "text": "hello", "attachments": [] }
+                }
+            },
+            {
+                "sessionId": "sess-1",
+                "threadId": "th-root",
+                "turnId": "turn-1",
+                "position": 1,
+                "item": {
+                    "id": "i-2",
+                    "status": "completed",
+                    "kind": "reasoning",
+                    "text": "thinking..."
+                }
+            },
+            {
+                "sessionId": "sess-1",
+                "threadId": "th-root",
+                "turnId": "turn-1",
+                "position": 2,
+                "item": {
+                    "id": "i-3",
+                    "status": "completed",
+                    "kind": "tool_call",
+                    "toolKind": "command",
+                    "toolName": "Bash",
+                    "command": "cargo test",
+                    "exitCode": 0,
+                    "output": { "text": "ok", "truncated": false }
+                }
+            },
+            {
+                "sessionId": "sess-1",
+                "threadId": "th-root",
+                "turnId": "turn-1",
+                "position": 3,
+                "item": {
+                    "id": "i-4",
+                    "status": "completed",
+                    "kind": "assistant_message",
+                    "text": "Done!"
+                }
+            },
+            {
+                "sessionId": "sess-1",
+                "threadId": "th-root",
+                "turnId": "turn-1",
+                "position": 4,
+                "item": {
+                    "id": "i-5",
+                    "status": "failed",
+                    "kind": "error",
+                    "error": { "code": "boom", "message": "failed" }
+                }
+            },
+            {
+                "sessionId": "sess-1",
+                "threadId": "th-root",
+                "turnId": "turn-1",
+                "position": 5,
+                "item": {
+                    "id": "i-6",
+                    "status": "completed",
+                    "kind": "future_item_kind",
+                    "custom": [1, 2, 3]
+                }
+            }
+        ],
+        "earlierTurns": 0,
+        "hasMoreTurns": false
+    });
+
+    let snap: SessionSnapshot = serde_json::from_value(raw).unwrap();
+    assert_eq!(snap.seq, 15);
+    assert_eq!(snap.turns.len(), 1);
+    assert_eq!(snap.turns[0].status, TurnStatus::Completed);
+    assert_eq!(snap.items.len(), 6);
+    assert!(matches!(&snap.items[0].item, Item::UserMessage(u) if u.input.text == "hello"));
+    assert!(matches!(&snap.items[1].item, Item::Reasoning(r) if r.text == "thinking..."));
+    assert!(matches!(
+        &snap.items[2].item,
+        Item::ToolCall(tc) if tc.tool_kind == ToolKind::Command && tc.command.as_deref() == Some("cargo test")
+    ));
+    assert!(matches!(&snap.items[3].item, Item::AssistantMessage(a) if a.text == "Done!"));
+    assert!(matches!(&snap.items[4].item, Item::Error(e) if e.error.message == "failed"));
+    assert!(matches!(
+        &snap.items[5].item,
+        Item::Other(v) if v.get("kind").and_then(|k| k.as_str()) == Some("future_item_kind")
+    ));
+    assert_eq!(snap.items[5].item.status(), Some(ItemStatus::Completed));
+    assert_eq!(snap.items[5].item.kind_name(), "future_item_kind");
 }

@@ -14,10 +14,12 @@ pub mod bindings;
 pub mod client;
 pub mod config;
 pub mod diff;
+pub mod discovery;
 pub mod error;
 pub mod pty;
 pub mod realtime;
 pub mod state;
+pub mod transcript;
 pub mod types;
 
 pub use bindings::{PtyBinding, PtyBindingStore};
@@ -27,6 +29,7 @@ pub use diff::{
     DiffHunk, DiffLine, DiffLineKind, ParsedFilePatch, VirtualDiffRow, flatten_diff,
     parse_diff_file, parse_diff_result, parse_unified_patch,
 };
+pub use discovery::{DiscoveredDesk, discover_local_desk, resolve_desk_home, resolve_desk_home_with};
 pub use error::DeskError;
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,
@@ -34,6 +37,12 @@ pub use pty::{
 };
 pub use realtime::{RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions};
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
+pub use transcript::{
+    ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields, ReasoningItemFields,
+    SendMessageResponse, SendMessageStatus, SessionSnapshot, TextItemFields, Thread,
+    ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
+    UserMessageFields, WhenBusy,
+};
 pub use types::{
     AfAttempt, AfCard, AfHoldState, AfProjectState, AfRun, AfRunLock, AfRunWaiting, AfState,
     DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn, GitHubRepo, HealthResponse,

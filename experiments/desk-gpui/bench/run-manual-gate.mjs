@@ -37,47 +37,43 @@ async function main() {
   const server = await startIsolatedServer(fixture.homeDir);
   const pty = await openFixedBenchPty(fixture.homeDir, fixture.worktreeDir);
 
-  const tokenFile = join(fixture.homeDir, "install-token");
-  const stateFile = join(fixture.baseDir, "manual-gate-state.json");
+  // Seed default_state_file (`<home>/gpui-pty-bindings.json`) so zero-flag `AFDESK_HOME=... desk-gpui`
+  // auto-discovers the server, selects the primary session, loads thread + 20-file diff, and reattaches PTY.
+  const bindingsFile = join(fixture.homeDir, "gpui-pty-bindings.json");
+  writeFileSync(
+    bindingsFile,
+    `${JSON.stringify(
+      {
+        version: 1,
+        slots: {
+          default: {
+            ptyId: pty.ptyId,
+            sessionId: fixture.primarySessionId,
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    { mode: 0o600 },
+  );
+
   const reattachScript = join(fixture.baseDir, "reattach.sh");
-
-  const reattachCmd = [
-    shellQuote(GPUI_BIN),
-    "--url",
-    shellQuote(server.lock.url),
-    "--token-file",
-    shellQuote(tokenFile),
-    "--session-id",
-    shellQuote(fixture.primarySessionId),
-    "--state-file",
-    shellQuote(stateFile),
-    "--diff-scope",
-    "session",
-  ].join(" ");
-
   writeFileSync(
     reattachScript,
-    `#!/bin/sh\nset -eu\nexec ${reattachCmd} "$@"\n`,
+    `#!/bin/sh\nset -eu\nexport AFDESK_HOME=${shellQuote(fixture.homeDir)}\nexec ${shellQuote(GPUI_BIN)} "$@"\n`,
     { mode: 0o755 },
   );
 
-  const gpuiArgs = [
-    "--url",
-    server.lock.url,
-    "--token-file",
-    tokenFile,
-    "--session-id",
-    fixture.primarySessionId,
-    "--pty-id",
-    pty.ptyId,
-    "--state-file",
-    stateFile,
-    "--diff-scope",
-    "session",
-  ];
+  const zeroFlagEnv = {
+    ...process.env,
+    AFDESK_HOME: fixture.homeDir,
+  };
 
-  const gpuiChild = spawn(GPUI_BIN, gpuiArgs, {
+  // Launch desk-gpui with ZERO CLI flags via AFDESK_HOME auto-discovery.
+  const gpuiChild = spawn(GPUI_BIN, [], {
     cwd: REPO_ROOT,
+    env: zeroFlagEnv,
     stdio: ["ignore", "pipe", "pipe"],
   });
 
@@ -90,12 +86,15 @@ async function main() {
   gpuiChild.on("exit", (code, signal) => {
     if (cleaningUp) return;
     console.log(
-      `[manual-gate] desk-gpui exited (code=${code ?? "null"}, signal=${signal ?? "null"}); server & PTY ${pty.ptyId} (pid ${pty.pid}) still alive. Run ${reattachScript} to verify reattach.`,
+      `[manual-gate] desk-gpui exited (code=${code ?? "null"}, signal=${signal ?? "null"}); server & PTY ${pty.ptyId} (pid ${pty.pid}) still alive. Run ${reattachScript} (or AFDESK_HOME=${shellQuote(fixture.homeDir)} ${GPUI_BIN}) to verify zero-flag reattach.`,
     );
   });
 
   const summary = {
     status: "ready",
+    launchMode: "zero_flag_afdesk_home_auto_discovery",
+    afdeskHome: fixture.homeDir,
+    bindingsFile,
     url: server.lock.url,
     sessionId: fixture.primarySessionId,
     ptyId: pty.ptyId,
@@ -105,6 +104,7 @@ async function main() {
     diffFiles: fixture.expectedFileCount,
     diffAddedLines: fixture.expectedAddedLines,
     baseSha: fixture.baseSha,
+    zeroFlagLaunchCommand: `AFDESK_HOME=${shellQuote(fixture.homeDir)} ${shellQuote(GPUI_BIN)}`,
     reattachScript,
   };
   console.log("MANUAL_GATE_READY:" + JSON.stringify(summary, null, 2));

@@ -9,16 +9,19 @@ pub enum CliDiffScope {
 }
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "desk-gpui", about = "AgentFlow Desk GPUI thin client")]
+#[command(name = "desk-gpui", about = "AgentFlow Desk GPUI workbench")]
 pub struct Args {
-    #[arg(long, default_value = "http://127.0.0.1:4317")]
-    pub url: String,
+    #[arg(long)]
+    pub url: Option<String>,
 
     #[arg(long, env = "DESK_TOKEN")]
     pub token: Option<String>,
 
     #[arg(long)]
     pub token_file: Option<PathBuf>,
+
+    #[arg(long)]
+    pub home: Option<PathBuf>,
 
     #[arg(long)]
     pub session_id: Option<String>,
@@ -43,11 +46,11 @@ pub struct Args {
 }
 
 impl Args {
-    pub fn resolve_token(&self) -> Result<String> {
+    pub fn resolve_explicit_token(&self) -> Result<Option<String>> {
         if let Some(token) = &self.token {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
+                return Ok(Some(trimmed.to_string()));
             }
         }
         if let Some(path) = &self.token_file {
@@ -57,8 +60,8 @@ impl Args {
             if trimmed.is_empty() {
                 bail!("token file {} is empty", path.display());
             }
-            return Ok(trimmed.to_string());
+            return Ok(Some(trimmed.to_string()));
         }
-        bail!("missing auth token: pass --token, --token-file, or DESK_TOKEN")
+        Ok(None)
     }
 }

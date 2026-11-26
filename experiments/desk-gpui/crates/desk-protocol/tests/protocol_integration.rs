@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use desk_protocol::{
-    ConnectionState, DeskClient, DeskConfig, DeskError, DiffScope, OutputOrigin, PtyBinding,
+    ConnectionState, DeskClient, DeskConfig, DeskError, DiffScope, Item, OutputOrigin, PtyBinding,
     PtyBindingStore, PtyClient, PtyEvent, RealtimeClient, RealtimeNotice, RealtimeOptions,
-    ResyncReason, SessionStatus,
+    ResyncReason, SendMessageStatus, SessionStatus, WhenBusy, discover_local_desk,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -33,6 +33,10 @@ struct MockServerState {
     pty_close_count: usize,
     pty_scrollback: String,
     diff_requests: Vec<(String, Value)>,
+    session_snapshot_requests: Vec<String>,
+    session_message_requests: Vec<(String, Value)>,
+    session_interrupts: Vec<String>,
+    ws_emit_agent_item_on_seq10: bool,
 }
 
 impl Default for MockServerState {
@@ -51,6 +55,10 @@ impl Default for MockServerState {
             pty_close_count: 0,
             pty_scrollback: "PRE_CLOSE_MARKER\r\n".to_string(),
             diff_requests: Vec::new(),
+            session_snapshot_requests: Vec::new(),
+            session_message_requests: Vec::new(),
+            session_interrupts: Vec::new(),
+            ws_emit_agent_item_on_seq10: false,
         }
     }
 }
@@ -138,6 +146,21 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
 
     let expected_auth = format!("Bearer {TEST_TOKEN}");
     let mut stream = reader.into_inner();
+    if method == "GET" && path == "/api/health" {
+        let _ = write_http_response(
+            &mut stream,
+            200,
+            &json!({
+                "ok": true,
+                "name": "codeden",
+                "version": "0.7.7-test",
+                "uptimeSec": 12.5
+            }),
+        )
+        .await;
+        return;
+    }
+
     if headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str()) {
         let _ = write_http_response(&mut stream, 401, &json!({ "error": "unauthorized" })).await;
         return;
@@ -225,6 +248,91 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
         return;
     }
 
+    if method == "GET" && path.starts_with("/api/sessions/") && path.contains("/snapshot") {
+        state
+            .lock()
+            .await
+            .session_snapshot_requests
+            .push(path.to_string());
+        let snap = json!({
+            "seq": 10,
+            "session": {
+                "id": "sess-1",
+                "projectId": "proj-1",
+                "role": "agent",
+                "purpose": "Initial task",
+                "status": "idle",
+                "cwd": "/repo",
+                "provider": "fake",
+                "createdAt": "2026-11-26T00:00:00.000Z",
+                "updatedAt": "2026-11-26T00:00:00.000Z"
+            },
+            "threads": [{
+                "id": "th-1",
+                "sessionId": "sess-1",
+                "createdAt": "2026-11-26T00:00:00.000Z"
+            }],
+            "turns": [{
+                "id": "turn-1",
+                "threadId": "th-1",
+                "sessionId": "sess-1",
+                "status": "completed",
+                "startedAt": "2026-11-26T00:00:00.000Z"
+            }],
+            "items": [
+                {
+                    "sessionId": "sess-1",
+                    "threadId": "th-1",
+                    "turnId": "turn-1",
+                    "position": 0,
+                    "item": {
+                        "id": "item-1",
+                        "status": "completed",
+                        "kind": "user_message",
+                        "input": { "text": "Inspect repo", "attachments": [] }
+                    }
+                },
+                {
+                    "sessionId": "sess-1",
+                    "threadId": "th-1",
+                    "turnId": "turn-1",
+                    "position": 1,
+                    "item": {
+                        "id": "item-2",
+                        "status": "completed",
+                        "kind": "assistant_message",
+                        "text": "Inspected."
+                    }
+                }
+            ],
+            "earlierTurns": 0,
+            "hasMoreTurns": false
+        });
+        let _ = write_http_response(&mut stream, 200, &snap).await;
+        return;
+    }
+
+    if method == "POST" && path == "/api/sessions/sess-1/messages" {
+        let parsed_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        state
+            .lock()
+            .await
+            .session_message_requests
+            .push(("sess-1".to_string(), parsed_body));
+        let _ = write_http_response(&mut stream, 200, &json!({ "status": "sent" })).await;
+        return;
+    }
+
+    if method == "POST" && path == "/api/sessions/sess-1/interrupt" {
+        state
+            .lock()
+            .await
+            .session_interrupts
+            .push("sess-1".to_string());
+        let _ = write_http_response(&mut stream, 200, &json!({ "ok": true })).await;
+        return;
+    }
+
     let _ = write_http_response(&mut stream, 404, &json!({ "error": "not_found" })).await;
 }
 
@@ -307,7 +415,7 @@ async fn handle_realtime_ws(
             continue;
         }
         let from_seq = msg.get("fromSeq").and_then(Value::as_u64).unwrap_or(0);
-        let (drop_first, trigger_resync) = {
+        let (drop_first, trigger_resync, emit_agent_item) = {
             let mut g = state.lock().await;
             g.ws_subscribes.push(from_seq);
             let d = g.ws_drop_on_first_subscribe && conn_num == 1;
@@ -316,42 +424,58 @@ async fn handle_realtime_ws(
                 g.ws_trigger_resync_once = false;
                 g.snapshot_seq = 20;
             }
-            (d, r)
+            (d, r, g.ws_emit_agent_item_on_seq10)
         };
         notify.notify_waiters();
 
         if from_seq == 10 {
+            let mut events = vec![
+                json!({
+                    "seq": 11,
+                    "sessionId": "sess-1",
+                    "type": "session.updated",
+                    "payload": {
+                        "session": {
+                            "id": "sess-1",
+                            "projectId": "proj-1",
+                            "role": "agent",
+                            "purpose": "Updated purpose",
+                            "status": "idle",
+                            "cwd": "/repo",
+                            "provider": "claude",
+                            "af_run": "run-1",
+                            "createdAt": "2026-11-26T00:00:00.000Z",
+                            "updatedAt": "2026-11-26T09:01:00.000Z"
+                        }
+                    },
+                    "ts": "2026-11-26T09:01:00.000Z"
+                }),
+                json!({
+                    "seq": 12,
+                    "sessionId": null,
+                    "type": "future.unknown_event",
+                    "payload": { "x": 1 },
+                    "ts": "2026-11-26T09:01:01.000Z"
+                }),
+            ];
+            if emit_agent_item {
+                events.push(json!({
+                    "seq": 13,
+                    "sessionId": "sess-live-agent",
+                    "type": "agent.item.delta",
+                    "payload": {
+                        "type": "item.delta",
+                        "threadId": "th-1",
+                        "turnId": "turn-1",
+                        "itemId": "item-1",
+                        "delta": { "type": "text", "text": "hello" }
+                    },
+                    "ts": "2026-11-26T09:01:02.000Z"
+                }));
+            }
             let batch = json!({
                 "type": "events",
-                "events": [
-                    {
-                        "seq": 11,
-                        "sessionId": "sess-1",
-                        "type": "session.updated",
-                        "payload": {
-                            "session": {
-                                "id": "sess-1",
-                                "projectId": "proj-1",
-                                "role": "agent",
-                                "purpose": "Updated purpose",
-                                "status": "idle",
-                                "cwd": "/repo",
-                                "provider": "claude",
-                                "af_run": "run-1",
-                                "createdAt": "2026-11-26T00:00:00.000Z",
-                                "updatedAt": "2026-11-26T09:01:00.000Z"
-                            }
-                        },
-                        "ts": "2026-11-26T09:01:00.000Z"
-                    },
-                    {
-                        "seq": 12,
-                        "sessionId": null,
-                        "type": "future.unknown_event",
-                        "payload": { "x": 1 },
-                        "ts": "2026-11-26T09:01:01.000Z"
-                    }
-                ]
+                "events": events
             });
             let _ = write.send(Message::Text(batch.to_string().into())).await;
 
@@ -420,8 +544,23 @@ async fn handle_pty_ws(
     notify.notify_waiters();
 
     let Some(pty_id) = pty_id else {
-        let err = "\u{0000}{\"type\":\"error\",\"message\":\"missing ptyId\"}";
-        let _ = write.send(Message::Text(err.to_string().into())).await;
+        let opened = "\u{0000}{\"type\":\"opened\",\"ptyId\":\"pty-new-1\",\"pid\":5151,\"attached\":false}";
+        let _ = write.send(Message::Text(opened.to_string().into())).await;
+        let _ = write.send(Message::Text("NEW_PTY_LIVE_LINE\r\n".into())).await;
+        while let Some(msg) = read.next().await {
+            match msg {
+                Ok(Message::Text(text)) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
+                        state.lock().await.pty_received_commands.push(val);
+                        notify.notify_waiters();
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+        state.lock().await.pty_close_count += 1;
+        notify.notify_waiters();
         return;
     };
 
@@ -847,4 +986,181 @@ async fn unauthorized_requests_fail_explicitly() {
         .await
         .unwrap_err();
     assert!(matches!(pty_err, DeskError::PtyAttachFailed { .. }));
+}
+
+#[tokio::test]
+async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
+    let state = Arc::new(Mutex::new(MockServerState::default()));
+    let (url, _) = spawn_mock_server(state).await;
+    let parsed = url::Url::parse(&url).unwrap();
+    let live_port = parsed.port().unwrap();
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!("desk-discovery-{unique}"));
+    std::fs::create_dir_all(&home).unwrap();
+
+    let missing_err = discover_local_desk(Some(&home)).await.unwrap_err();
+    assert!(matches!(missing_err, DeskError::Transport(_)));
+
+    std::fs::write(
+        home.join("server.json"),
+        json!({
+            "pid": 12345,
+            "port": live_port,
+            "version": "0.7.7",
+            "startedAt": "2026-11-26T09:00:00.000Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let no_token_err = discover_local_desk(Some(&home)).await.unwrap_err();
+    assert!(matches!(no_token_err, DeskError::Io(_)));
+
+    std::fs::write(home.join("install-token"), format!("{TEST_TOKEN}\n")).unwrap();
+    let discovered = discover_local_desk(Some(&home)).await.unwrap();
+    assert_eq!(discovered.server_pid, 12345);
+    assert_eq!(discovered.server_version, "0.7.7-test");
+    assert_eq!(
+        discovered.default_state_file,
+        home.join("gpui-pty-bindings.json")
+    );
+    assert!(!format!("{discovered:?}").contains(TEST_TOKEN));
+
+    let client = DeskClient::new(discovered.config).unwrap();
+    let snap = client.get_snapshot().await.unwrap();
+    assert_eq!(snap.seq, 10);
+
+    // Stale closed port must fail discovery without leaking token.
+    let stale_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stale_port = stale_listener.local_addr().unwrap().port();
+    drop(stale_listener);
+    std::fs::write(
+        home.join("server.json"),
+        json!({
+            "pid": 99999,
+            "port": stale_port,
+            "version": "0.7.7",
+            "startedAt": "2026-11-26T09:00:00.000Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let stale_err = discover_local_desk(Some(&home)).await.unwrap_err();
+    assert!(matches!(stale_err, DeskError::Transport(_)));
+    assert!(!stale_err.to_string().contains(TEST_TOKEN));
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn transcript_snapshot_send_interrupt_and_ws_notice_work() {
+    let state = Arc::new(Mutex::new(MockServerState {
+        ws_emit_agent_item_on_seq10: true,
+        ..Default::default()
+    }));
+    let (url, _) = spawn_mock_server(state.clone()).await;
+    let cfg = DeskConfig::new(&url, TEST_TOKEN).unwrap();
+    let client = DeskClient::new(cfg).unwrap();
+
+    let snap = client.get_session_snapshot("sess-1", Some(25)).await.unwrap();
+    assert_eq!(snap.items.len(), 2);
+    assert!(matches!(
+        &snap.items[0].item,
+        Item::UserMessage(u) if u.input.text == "Inspect repo"
+    ));
+
+    let sent = client
+        .send_session_message("sess-1", "Run tests", WhenBusy::Queue)
+        .await
+        .unwrap();
+    assert_eq!(sent.status, SendMessageStatus::Sent);
+
+    client.interrupt_session("sess-1").await.unwrap();
+
+    let realtime = RealtimeClient::new(client);
+    let handle = realtime.start().await.unwrap();
+    let mut notices = handle.subscribe_notices();
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(RealtimeNotice::SessionTranscriptChanged { session_id }) =
+            tokio::time::timeout(Duration::from_millis(50), notices.recv()).await.unwrap_or(Err(tokio::sync::broadcast::error::RecvError::Closed))
+        {
+            seen.push(session_id);
+            if seen.iter().any(|s| s == "sess-1") && seen.iter().any(|s| s == "sess-live-agent") {
+                break;
+            }
+        }
+    }
+    assert!(seen.iter().any(|s| s == "sess-1"));
+    assert!(seen.iter().any(|s| s == "sess-live-agent"));
+    handle.shutdown().await;
+
+    let g = state.lock().await;
+    assert_eq!(
+        g.session_snapshot_requests,
+        vec!["/api/sessions/sess-1/snapshot?turns=25"]
+    );
+    assert_eq!(g.session_interrupts, vec!["sess-1"]);
+    assert_eq!(g.session_message_requests.len(), 1);
+    assert_eq!(
+        g.session_message_requests[0].1,
+        json!({
+            "input": { "text": "Run tests", "attachments": [] },
+            "whenBusy": "queue"
+        })
+    );
+}
+
+#[tokio::test]
+async fn pty_open_new_starts_live_without_affecting_strict_attach() {
+    let state = Arc::new(Mutex::new(MockServerState::default()));
+    let (url, notify) = spawn_mock_server(state.clone()).await;
+    let cfg = DeskConfig::new(&url, TEST_TOKEN).unwrap();
+    let client = DeskClient::new(cfg).unwrap();
+
+    let (pty, mut rx) = PtyClient::open_new(&client, Some("sess-1"), 100, 30)
+        .await
+        .unwrap();
+    assert_eq!(pty.info().pty_id, "pty-new-1");
+    assert_eq!(pty.info().pid, 5151);
+    assert!(!pty.info().attached);
+
+    let opened = rx.recv().await.unwrap();
+    assert!(matches!(
+        opened,
+        PtyEvent::Opened {
+            pty_id,
+            pid: 5151,
+            attached: false
+        } if pty_id == "pty-new-1"
+    ));
+    let output = rx.recv().await.unwrap();
+    assert_eq!(
+        output,
+        PtyEvent::Output {
+            data: "NEW_PTY_LIVE_LINE\r\n".to_string(),
+            origin: OutputOrigin::Live
+        }
+    );
+
+    pty.send_input("pwd\r").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state.lock().await.pty_received_commands.is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::select! {
+            _ = notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    pty.detach().await;
+
+    let g = state.lock().await;
+    assert_eq!(g.pty_requests_without_id, 1);
+    assert!(g.pty_requests[0].contains("sessionId=sess-1"));
+    assert_eq!(g.pty_kill_count, 0);
 }

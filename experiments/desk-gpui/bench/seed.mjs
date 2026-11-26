@@ -491,9 +491,9 @@ echo '{"ok":true}'
   const insertSession = db.prepare(
     `INSERT OR REPLACE INTO sessions (
       id, project_id, role, started_by, purpose, work_key, scope, title, provider,
-      autonomy, plan_mode, status, cwd, worktree_path, branch, base_branch, root_thread_id,
-      af_run, af_task, af_attempt, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      model, autonomy, plan_mode, status, cwd, worktree_path, branch, base_branch,
+      resume_token, root_thread_id, af_run, af_task, af_attempt, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const insertThread = db.prepare(
     "INSERT OR REPLACE INTO threads (session_id, id, title, created_at) VALUES (?, ?, ?, ?)",
@@ -521,13 +521,15 @@ echo '{"ok":true}'
       JSON.stringify({ projectId, area: "bench" }),
       isPrimary ? "Bench Task 01 (Large Diff + PTY)" : `Bench Task ${String(i).padStart(2, "0")}`,
       "fake",
+      "fake-1",
       "supervised",
       0,
-      i <= 2 ? "running" : "completed",
+      isPrimary ? "idle" : i === 2 ? "running" : "completed",
       isPrimary ? gitInfo.worktreeDir : gitInfo.repoDir,
       isPrimary ? gitInfo.worktreeDir : null,
       isPrimary ? "bench/task-01" : "main",
       "main",
+      `fake-${sid}`,
       tid,
       isAfTask ? "bench-run-01" : null,
       isAfTask ? "T-139-1" : null,

@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -8,7 +10,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::client::DeskClient;
 use crate::error::DeskError;
 use crate::state::{ConnectionState, DeskState, apply_domain_event};
-use crate::types::{ResyncReason, WsClientMessage, WsServerMessage};
+use crate::types::{RawEventEnvelope, ResyncReason, WsClientMessage, WsServerMessage};
 
 /// Tuning options for the `/ws` realtime loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,7 @@ impl Default for RealtimeOptions {
 pub enum RealtimeNotice {
     SnapshotLoaded { seq: u64 },
     EventsApplied { last_seq: u64, count: usize },
+    SessionTranscriptChanged { session_id: String },
     Resynced { reason: ResyncReason, seq: u64 },
     RunnerUpdated,
     ConnectionChanged(ConnectionState),
@@ -261,9 +264,13 @@ impl RealtimeLoop {
             WsServerMessage::Events { events } => {
                 let count = events.len();
                 let mut next_last_seq = self.state_tx.borrow().last_seq;
+                let mut changed_sessions = BTreeSet::new();
                 self.state_tx.send_modify(|state| {
                     for raw in &events {
                         state.last_seq = state.last_seq.max(raw.seq);
+                        if let Some(session_id) = transcript_session_id(raw) {
+                            changed_sessions.insert(session_id.to_string());
+                        }
                         if let Some(snapshot) = state.snapshot.as_mut() {
                             apply_domain_event(snapshot, raw);
                         }
@@ -274,6 +281,11 @@ impl RealtimeLoop {
                     last_seq: next_last_seq,
                     count,
                 });
+                for session_id in changed_sessions {
+                    let _ = self
+                        .notice_tx
+                        .send(RealtimeNotice::SessionTranscriptChanged { session_id });
+                }
             }
             WsServerMessage::Resync { reason, .. } => {
                 let snap = self.client.get_snapshot().await?;
@@ -375,4 +387,23 @@ impl RealtimeLoop {
             state.last_error = Some(message);
         });
     }
+}
+
+fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
+    let ty = raw.event_type.as_str();
+    let is_transcript_event = ty.starts_with("agent.turn.")
+        || ty.starts_with("agent.item.")
+        || ty.starts_with("agent.thread.")
+        || ty.starts_with("agent.session.")
+        || ty == "session.updated"
+        || ty == "session.created";
+    if !is_transcript_event {
+        return None;
+    }
+    raw.session_id.as_deref().or_else(|| {
+        raw.payload
+            .get("session")
+            .and_then(|s| s.get("id"))
+            .and_then(Value::as_str)
+    })
 }

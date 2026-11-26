@@ -1,10 +1,10 @@
 # Issue #139 Benchmark Report: Electron Desk (P0) vs Rust + GPUI Thin Client (P1)
 
-**Generated:** 2026-11-26T09:38:44.568Z
+**Generated:** 2026-11-26T10:36:11.157Z
 **Host:** macOS 27.2.1 (26B131) · Apple M5 Pro (18 cores, 48 GB RAM)
 **Clients Compared:**
 - **P0 (Baseline):** Real `@codeden/desktop` (Electron 45.2.3) loading real built `@codeden/web` UI (`app/apps/desktop/dist`)
-- **P1 (Prototype):** `experiments/desk-gpui/target/release/desk-gpui` (6.99 MB release binary)
+- **P1 (Prototype):** `experiments/desk-gpui/target/release/desk-gpui` (7.41 MB release binary)
 - **Feature Subset:** Task/session list + Terminal PTY + Read-only Large Diff (embedded native browser / CDP excluded from both clients)
 
 ---
@@ -150,3 +150,25 @@ The following checks require an interactive human desktop session on macOS and w
   - Enable VoiceOver (`Cmd+F5`) and navigate Task List, Terminal, and Diff panes; document current GPUI accessibility element/role exposure gaps before any P2 promotion.
 - [ ] **30-Minute Electron Hide/Background Idle Recycle Protocol:**
   - Launch real `@codeden/desktop`, load a seeded workspace with large diff + terminal, close/hide window to tray, record `footprint` at `t = 0`, `t = 5m`, `t = 15m`, and `t = 31m` (after `DEFAULT_IDLE_RECYCLE_MS = 1,800,000 ms` fires `BrowserWindow.destroy()`), then click the tray icon to wake and verify route/session restoration and post-recycle `phys_footprint`.
+
+---
+
+## 8. P2 Daily-Driver Non-Regression Comparison (P0 Electron vs P1 GPUI vs P2 GPUI, n = 10 runs)
+
+P2 adds zero-flag `AFDESK_HOME` auto-discovery, live `ThreadPane` transcript + `POST /api/sessions/:id/messages` composer + interrupt, and multi-tab PTY terminal bar (`+ New Terminal` / detach-only tab close). Binary size: **7.41 MB**.
+
+| Metric | P0 Electron (Median) | P1 GPUI (Median) | P2 GPUI (Median) | P2 vs P1 | P2 vs P0 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warm startup → window open | 268.81 ms | 81.74 ms | 91.51 ms | +12% | -66% |
+| Warm startup → task-list interactive | 446.3 ms | 134.31 ms | 142.51 ms | +6.1% | -68.1% |
+| Large diff open (20 files, 5,400+ lines) | 1538.22 ms | 303.36 ms | 331.21 ms | +9.2% | -78.5% |
+| Terminal first output | 911.67 ms | 135.43 ms | 150.36 ms | +11% | -83.5% |
+| Terminal input echo | 58.52 ms | 17.7 ms | 17.02 ms | -3.8% | -70.9% |
+| Active Desktop Client RSS (`ps`) | 1245.61 MB | 106.71 MB | 107.64 MB | +0.9% | -91.4% |
+| Active Desktop Client `phys_footprint` | 1246.74 MB | 192.92 MB | 196.58 MB | +1.9% | -84.2% |
+
+### P2 Automated Daily-Driver E2E Checks (`bench-p2-e2e.mjs`)
+- **Overall Status:** **PASS**
+- **Zero-flag `AFDESK_HOME` Auto-Discovery:** `passed=true`, `auto_discovered=true`, `task_list_ready_ms=173.72`, `thread_item_count=2`, `diff_file_count=20`.
+- **Thread Message Send & Reload:** `passed=true` (`beforeItems=2` → `afterItems=7`, `turns=1` → `2`, GPUI reload `thread_item_count=7`).
+- **Zero-flag Window-Close & Relaunch PTY Reattach:** `passed=true` (PID 59193 killed → PID 59218 zero-flag relaunched via `gpui-pty-bindings.json` to `ptyId=bench-pty-fixed-01`, `runnerPtyPid=59189`, pre/post markers `1`/`1`, negative invalid-`ptyId` check `passed=true`).

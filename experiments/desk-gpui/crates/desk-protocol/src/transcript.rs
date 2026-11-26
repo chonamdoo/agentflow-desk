@@ -1,0 +1,355 @@
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use crate::types::{ServerErrorInfo, Session};
+
+/// Conversation thread inside a session (`GET /api/sessions/:id/snapshot`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Thread {
+    pub id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub parent_item_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub agent_type: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// Lifecycle status of a turn (`TurnStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Running,
+    Completed,
+    Failed,
+    Interrupted,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Turn projection inside a session snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Turn {
+    pub id: String,
+    pub thread_id: String,
+    pub session_id: String,
+    pub status: TurnStatus,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub row_id: Option<u64>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<ServerErrorInfo>,
+    #[serde(default)]
+    pub fork_point: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+/// Lifecycle status of a transcript item (`ItemStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    InProgress,
+    Completed,
+    Failed,
+    Declined,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+/// User message input payload inside `UserMessageItem`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptUserInput {
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<Value>,
+    #[serde(default)]
+    pub from: Option<String>,
+}
+
+/// Bounded preview of a tool call's output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOutput {
+    pub text: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+}
+
+/// Tool call variant category (`ToolKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    Command,
+    FileEdit,
+    FileRead,
+    Search,
+    Web,
+    Mcp,
+    Browser,
+    Other,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserMessageFields {
+    pub id: String,
+    pub status: ItemStatus,
+    pub input: TranscriptUserInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextItemFields {
+    pub id: String,
+    pub status: ItemStatus,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningItemFields {
+    pub id: String,
+    pub status: ItemStatus,
+    pub text: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub redacted: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallItemFields {
+    pub id: String,
+    pub status: ItemStatus,
+    pub tool_name: String,
+    pub tool_kind: ToolKind,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub input: Option<Value>,
+    #[serde(default)]
+    pub output: Option<ToolOutput>,
+    #[serde(default)]
+    pub error: Option<ServerErrorInfo>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub changes: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorItemFields {
+    pub id: String,
+    pub status: ItemStatus,
+    pub error: ServerErrorInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoticeItemFields {
+    pub id: String,
+    pub status: ItemStatus,
+    pub level: String,
+    #[serde(default)]
+    pub code: Option<String>,
+    pub message: String,
+}
+
+/// Resilient transcript item representation with `Other(Value)` fallback for unknown item kinds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum Item {
+    UserMessage(UserMessageFields),
+    AssistantMessage(TextItemFields),
+    Reasoning(ReasoningItemFields),
+    ToolCall(Box<ToolCallItemFields>),
+    Plan(TextItemFields),
+    Error(ErrorItemFields),
+    Notice(NoticeItemFields),
+    Other(Value),
+}
+
+impl Item {
+    /// Returns the item id if present.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::UserMessage(v) => Some(&v.id),
+            Self::AssistantMessage(v) | Self::Plan(v) => Some(&v.id),
+            Self::Reasoning(v) => Some(&v.id),
+            Self::ToolCall(v) => Some(&v.id),
+            Self::Error(v) => Some(&v.id),
+            Self::Notice(v) => Some(&v.id),
+            Self::Other(val) => val.get("id").and_then(Value::as_str),
+        }
+    }
+
+    /// Returns the item lifecycle status if known.
+    pub fn status(&self) -> Option<ItemStatus> {
+        match self {
+            Self::UserMessage(v) => Some(v.status),
+            Self::AssistantMessage(v) | Self::Plan(v) => Some(v.status),
+            Self::Reasoning(v) => Some(v.status),
+            Self::ToolCall(v) => Some(v.status),
+            Self::Error(v) => Some(v.status),
+            Self::Notice(v) => Some(v.status),
+            Self::Other(val) => val
+                .get("status")
+                .cloned()
+                .and_then(|s| serde_json::from_value(s).ok()),
+        }
+    }
+
+    /// Returns the raw `kind` tag string for display badges.
+    pub fn kind_name(&self) -> &str {
+        match self {
+            Self::UserMessage(_) => "user_message",
+            Self::AssistantMessage(_) => "assistant_message",
+            Self::Reasoning(_) => "reasoning",
+            Self::ToolCall(_) => "tool_call",
+            Self::Plan(_) => "plan",
+            Self::Error(_) => "error",
+            Self::Notice(_) => "notice",
+            Self::Other(val) => val
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Item {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+        let parsed = match kind {
+            "user_message" => serde_json::from_value::<UserMessageFields>(value.clone())
+                .ok()
+                .map(Self::UserMessage),
+            "assistant_message" => serde_json::from_value::<TextItemFields>(value.clone())
+                .ok()
+                .map(Self::AssistantMessage),
+            "reasoning" => serde_json::from_value::<ReasoningItemFields>(value.clone())
+                .ok()
+                .map(Self::Reasoning),
+            "tool_call" => serde_json::from_value::<ToolCallItemFields>(value.clone())
+                .ok()
+                .map(|fields| Self::ToolCall(Box::new(fields))),
+            "plan" => serde_json::from_value::<TextItemFields>(value.clone())
+                .ok()
+                .map(Self::Plan),
+            "error" => serde_json::from_value::<ErrorItemFields>(value.clone())
+                .ok()
+                .map(Self::Error),
+            "notice" => serde_json::from_value::<NoticeItemFields>(value.clone())
+                .ok()
+                .map(Self::Notice),
+            _ => None,
+        };
+        Ok(parsed.unwrap_or(Self::Other(value)))
+    }
+}
+
+/// Ordered item record inside a session snapshot (`ItemRecord`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemRecord {
+    pub session_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub position: u64,
+    pub item: Item,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Response payload from `GET /api/sessions/:id/snapshot`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSnapshot {
+    pub seq: u64,
+    pub session: Session,
+    #[serde(default)]
+    pub threads: Vec<Thread>,
+    #[serde(default)]
+    pub turns: Vec<Turn>,
+    #[serde(default)]
+    pub items: Vec<ItemRecord>,
+    #[serde(default)]
+    pub earlier_turns: u64,
+    #[serde(default)]
+    pub has_more_turns: Option<bool>,
+    #[serde(default)]
+    pub focused: Option<Value>,
+}
+
+/// How `POST /api/sessions/:id/messages` handles an active turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenBusy {
+    Queue,
+    Steer,
+    Reject,
+}
+
+/// Delivery outcome returned by `POST /api/sessions/:id/messages`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendMessageStatus {
+    Sent,
+    Queued,
+    Steered,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Response from `POST /api/sessions/:id/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessageResponse {
+    pub status: SendMessageStatus,
+    #[serde(default)]
+    pub queued_message_id: Option<String>,
+}

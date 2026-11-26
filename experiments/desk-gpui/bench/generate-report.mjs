@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,8 +43,12 @@ function macOsVersion() {
 function main() {
   const p0Path = join(BENCH_DIR, "p0-electron-samples.json");
   const p1Path = join(BENCH_DIR, "p1-gpui-samples.json");
+  const p2Path = join(BENCH_DIR, "p2-gpui-samples.json");
+  const p2E2ePath = join(BENCH_DIR, "p2-e2e-results.json");
   const p0 = JSON.parse(readFileSync(p0Path, "utf8"));
   const p1 = JSON.parse(readFileSync(p1Path, "utf8"));
+  const p2 = existsSync(p2Path) ? JSON.parse(readFileSync(p2Path, "utf8")) : null;
+  const p2E2e = existsSync(p2E2ePath) ? JSON.parse(readFileSync(p2E2ePath, "utf8")) : null;
 
   const gpuiSizeMb = roundNum(statSync(p1.gpuiBinary).size / (1024 * 1024), 2);
   const electronVer = (() => {
@@ -170,6 +174,88 @@ function main() {
     gpuiDiffPane: p1.diffParity?.gpuiObserved ?? null,
   };
 
+  const p2NonRegression = p2
+    ? {
+        gpuiBinarySizeMb: roundNum(statSync(p2.gpuiBinary).size / (1024 * 1024), 2),
+        runs: p2.runs,
+        comparisons: {
+          windowOpenMs: {
+            p0: p0s.warmFirstWindowMs.median,
+            p1: p1s.windowOpenMs.median,
+            p2: p2.summary.windowOpenMs.median,
+            p2VsP1DeltaPct: pctDelta(p1s.windowOpenMs.median, p2.summary.windowOpenMs.median),
+            p2VsP0DeltaPct: pctDelta(p0s.warmFirstWindowMs.median, p2.summary.windowOpenMs.median),
+          },
+          taskListReadyMs: {
+            p0: p0s.warmInteractiveMs.median,
+            p1: p1s.taskListReadyMs.median,
+            p2: p2.summary.taskListReadyMs.median,
+            p2VsP1DeltaPct: pctDelta(p1s.taskListReadyMs.median, p2.summary.taskListReadyMs.median),
+            p2VsP0DeltaPct: pctDelta(p0s.warmInteractiveMs.median, p2.summary.taskListReadyMs.median),
+          },
+          largeDiffOpenMs: {
+            p0: p0s.largeDiffOpenMs.median,
+            p1: p1s.largeDiffOpenMs.median,
+            p2: p2.summary.largeDiffOpenMs.median,
+            p2VsP1DeltaPct: pctDelta(p1s.largeDiffOpenMs.median, p2.summary.largeDiffOpenMs.median),
+            p2VsP0DeltaPct: pctDelta(p0s.largeDiffOpenMs.median, p2.summary.largeDiffOpenMs.median),
+          },
+          terminalFirstOutputMs: {
+            p0: p0s.terminalFirstOutputMs.median,
+            p1: p1s.terminalFirstOutputMs.median,
+            p2: p2.summary.terminalFirstOutputMs.median,
+            p2VsP1DeltaPct: pctDelta(
+              p1s.terminalFirstOutputMs.median,
+              p2.summary.terminalFirstOutputMs.median,
+            ),
+            p2VsP0DeltaPct: pctDelta(
+              p0s.terminalFirstOutputMs.median,
+              p2.summary.terminalFirstOutputMs.median,
+            ),
+          },
+          terminalInputEchoMs: {
+            p0: p0s.terminalInputEchoMs.median,
+            p1: p1s.terminalInputEchoMs.median,
+            p2: p2.summary.terminalInputEchoMs.median,
+            p2VsP1DeltaPct: pctDelta(
+              p1s.terminalInputEchoMs.median,
+              p2.summary.terminalInputEchoMs.median,
+            ),
+            p2VsP0DeltaPct: pctDelta(
+              p0s.terminalInputEchoMs.median,
+              p2.summary.terminalInputEchoMs.median,
+            ),
+          },
+          desktopClientRssMb: {
+            p0: p0s.activeWorkspaceMemory.desktopTotalRssMb.median,
+            p1: p1s.activeWorkspaceMemory.desktopTotalRssMb.median,
+            p2: p2.summary.activeWorkspaceMemory.desktopTotalRssMb.median,
+            p2VsP1DeltaPct: pctDelta(
+              p1s.activeWorkspaceMemory.desktopTotalRssMb.median,
+              p2.summary.activeWorkspaceMemory.desktopTotalRssMb.median,
+            ),
+            p2VsP0DeltaPct: pctDelta(
+              p0s.activeWorkspaceMemory.desktopTotalRssMb.median,
+              p2.summary.activeWorkspaceMemory.desktopTotalRssMb.median,
+            ),
+          },
+          desktopClientPhysFootprintMb: {
+            p0: p0s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            p1: p1s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            p2: p2.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            p2VsP1DeltaPct: pctDelta(
+              p1s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+              p2.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            ),
+            p2VsP0DeltaPct: pctDelta(
+              p0s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+              p2.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            ),
+          },
+        },
+      }
+    : null;
+
   const rawSamples = {
     schemaVersion: "desk-gpui-bench-raw/1",
     generatedAt: new Date().toISOString(),
@@ -178,6 +264,8 @@ function main() {
     diffParityCrossClient,
     p0Electron: p0,
     p1Gpui: p1,
+    ...(p2 ? { p2Gpui: p2, p2NonRegression } : {}),
+    ...(p2E2e ? { p2E2e } : {}),
   };
 
   writeFileSync(join(BENCH_DIR, "raw-samples.json"), `${JSON.stringify(rawSamples, null, 2)}\n`);
@@ -335,7 +423,37 @@ The following checks require an interactive human desktop session on macOS and w
   - Enable VoiceOver (\`Cmd+F5\`) and navigate Task List, Terminal, and Diff panes; document current GPUI accessibility element/role exposure gaps before any P2 promotion.
 - [ ] **30-Minute Electron Hide/Background Idle Recycle Protocol:**
   - Launch real \`@codeden/desktop\`, load a seeded workspace with large diff + terminal, close/hide window to tray, record \`footprint\` at \`t = 0\`, \`t = 5m\`, \`t = 15m\`, and \`t = 31m\` (after \`DEFAULT_IDLE_RECYCLE_MS = 1,800,000 ms\` fires \`BrowserWindow.destroy()\`), then click the tray icon to wake and verify route/session restoration and post-recycle \`phys_footprint\`.
-`;
+${
+  p2 && p2NonRegression
+    ? `
+---
+
+## 8. P2 Daily-Driver Non-Regression Comparison (P0 Electron vs P1 GPUI vs P2 GPUI, n = ${p2.runs} runs)
+
+P2 adds zero-flag \`AFDESK_HOME\` auto-discovery, live \`ThreadPane\` transcript + \`POST /api/sessions/:id/messages\` composer + interrupt, and multi-tab PTY terminal bar (\`+ New Terminal\` / detach-only tab close). Binary size: **${p2NonRegression.gpuiBinarySizeMb} MB**.
+
+| Metric | P0 Electron (Median) | P1 GPUI (Median) | P2 GPUI (Median) | P2 vs P1 | P2 vs P0 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warm startup → window open | ${p2NonRegression.comparisons.windowOpenMs.p0} ms | ${p2NonRegression.comparisons.windowOpenMs.p1} ms | ${p2NonRegression.comparisons.windowOpenMs.p2} ms | ${p2NonRegression.comparisons.windowOpenMs.p2VsP1DeltaPct} | ${p2NonRegression.comparisons.windowOpenMs.p2VsP0DeltaPct} |
+| Warm startup → task-list interactive | ${p2NonRegression.comparisons.taskListReadyMs.p0} ms | ${p2NonRegression.comparisons.taskListReadyMs.p1} ms | ${p2NonRegression.comparisons.taskListReadyMs.p2} ms | ${p2NonRegression.comparisons.taskListReadyMs.p2VsP1DeltaPct} | ${p2NonRegression.comparisons.taskListReadyMs.p2VsP0DeltaPct} |
+| Large diff open (20 files, 5,400+ lines) | ${p2NonRegression.comparisons.largeDiffOpenMs.p0} ms | ${p2NonRegression.comparisons.largeDiffOpenMs.p1} ms | ${p2NonRegression.comparisons.largeDiffOpenMs.p2} ms | ${p2NonRegression.comparisons.largeDiffOpenMs.p2VsP1DeltaPct} | ${p2NonRegression.comparisons.largeDiffOpenMs.p2VsP0DeltaPct} |
+| Terminal first output | ${p2NonRegression.comparisons.terminalFirstOutputMs.p0} ms | ${p2NonRegression.comparisons.terminalFirstOutputMs.p1} ms | ${p2NonRegression.comparisons.terminalFirstOutputMs.p2} ms | ${p2NonRegression.comparisons.terminalFirstOutputMs.p2VsP1DeltaPct} | ${p2NonRegression.comparisons.terminalFirstOutputMs.p2VsP0DeltaPct} |
+| Terminal input echo | ${p2NonRegression.comparisons.terminalInputEchoMs.p0} ms | ${p2NonRegression.comparisons.terminalInputEchoMs.p1} ms | ${p2NonRegression.comparisons.terminalInputEchoMs.p2} ms | ${p2NonRegression.comparisons.terminalInputEchoMs.p2VsP1DeltaPct} | ${p2NonRegression.comparisons.terminalInputEchoMs.p2VsP0DeltaPct} |
+| Active Desktop Client RSS (\`ps\`) | ${p2NonRegression.comparisons.desktopClientRssMb.p0} MB | ${p2NonRegression.comparisons.desktopClientRssMb.p1} MB | ${p2NonRegression.comparisons.desktopClientRssMb.p2} MB | ${p2NonRegression.comparisons.desktopClientRssMb.p2VsP1DeltaPct} | ${p2NonRegression.comparisons.desktopClientRssMb.p2VsP0DeltaPct} |
+| Active Desktop Client \`phys_footprint\` | ${p2NonRegression.comparisons.desktopClientPhysFootprintMb.p0} MB | ${p2NonRegression.comparisons.desktopClientPhysFootprintMb.p1} MB | ${p2NonRegression.comparisons.desktopClientPhysFootprintMb.p2} MB | ${p2NonRegression.comparisons.desktopClientPhysFootprintMb.p2VsP1DeltaPct} | ${p2NonRegression.comparisons.desktopClientPhysFootprintMb.p2VsP0DeltaPct} |
+
+${
+  p2E2e
+    ? `### P2 Automated Daily-Driver E2E Checks (\`bench-p2-e2e.mjs\`)
+- **Overall Status:** **${p2E2e.passed ? "PASS" : "FAIL"}**
+- **Zero-flag \`AFDESK_HOME\` Auto-Discovery:** \`passed=${p2E2e.zeroFlagAutoDiscovery.passed}\`, \`auto_discovered=${p2E2e.zeroFlagAutoDiscovery.report.auto_discovered}\`, \`task_list_ready_ms=${roundNum(p2E2e.zeroFlagAutoDiscovery.report.task_list_ready_ms)}\`, \`thread_item_count=${p2E2e.zeroFlagAutoDiscovery.report.thread_item_count}\`, \`diff_file_count=${p2E2e.zeroFlagAutoDiscovery.report.diff_file_count}\`.
+- **Thread Message Send & Reload:** \`passed=${p2E2e.threadSendAndReload.passed}\` (\`beforeItems=${p2E2e.threadSendAndReload.beforeItemCount}\` → \`afterItems=${p2E2e.threadSendAndReload.afterItemCount}\`, \`turns=${p2E2e.threadSendAndReload.beforeTurnCount}\` → \`${p2E2e.threadSendAndReload.afterTurnCount}\`, GPUI reload \`thread_item_count=${p2E2e.threadSendAndReload.gpuiReloadReport.thread_item_count}\`).
+- **Zero-flag Window-Close & Relaunch PTY Reattach:** \`passed=${p2E2e.autoDiscoveryPtyReattach.passed}\` (PID ${p2E2e.autoDiscoveryPtyReattach.pid1} killed → PID ${p2E2e.autoDiscoveryPtyReattach.pid2} zero-flag relaunched via \`gpui-pty-bindings.json\` to \`ptyId=${p2E2e.autoDiscoveryPtyReattach.ptyId}\`, \`runnerPtyPid=${p2E2e.autoDiscoveryPtyReattach.runnerPtyPid}\`, pre/post markers \`1\`/\`1\`, negative invalid-\`ptyId\` check \`passed=${p2E2e.autoDiscoveryPtyReattach.negativeInvalidPtyCheck.passed}\`).`
+    : ""
+}
+`
+    : ""
+}`;
 
   writeFileSync(join(BENCH_DIR, "REPORT.md"), md);
   process.stdout.write("Generated raw-samples.json and REPORT.md cleanly.\n");

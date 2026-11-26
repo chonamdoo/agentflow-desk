@@ -173,6 +173,11 @@ pub struct PtyClient {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
+enum OpenMode<'a> {
+    AttachExisting(&'a str),
+    OpenNew { session_id: Option<&'a str> },
+}
+
 impl PtyClient {
     /// Attaches strictly to an existing runner PTY (`ptyId` is required and never omitted).
     ///
@@ -184,19 +189,57 @@ impl PtyClient {
         cols: u16,
         rows: u16,
     ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>), DeskError> {
-        validate_pty_id(pty_id)?;
+        Self::connect(client, OpenMode::AttachExisting(pty_id), cols, rows).await
+    }
+
+    /// Explicitly opens a brand-new runner PTY (ONLY for user-initiated "+ New Terminal").
+    pub async fn open_new(
+        client: &DeskClient,
+        session_id: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>), DeskError> {
+        Self::connect(client, OpenMode::OpenNew { session_id }, cols, rows).await
+    }
+
+    async fn connect(
+        client: &DeskClient,
+        mode: OpenMode<'_>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>), DeskError> {
         validate_dimensions(cols, rows)?;
 
-        let query = form_urlencoded::Serializer::new(String::new())
-            .append_pair("ptyId", pty_id)
-            .append_pair("cols", &cols.to_string())
-            .append_pair("rows", &rows.to_string())
-            .finish();
+        let (expected_pty_id, query) = {
+            let mut serializer = form_urlencoded::Serializer::new(String::new());
+            let expected = match mode {
+                OpenMode::AttachExisting(pty_id) => {
+                    validate_pty_id(pty_id)?;
+                    serializer.append_pair("ptyId", pty_id);
+                    Some(pty_id)
+                }
+                OpenMode::OpenNew { session_id } => {
+                    if let Some(sid) = session_id {
+                        if sid.trim().is_empty() {
+                            return Err(DeskError::InvalidConfig(
+                                "session_id must not be empty".to_string(),
+                            ));
+                        }
+                        serializer.append_pair("sessionId", sid);
+                    }
+                    None
+                }
+            };
+            serializer.append_pair("cols", &cols.to_string());
+            serializer.append_pair("rows", &rows.to_string());
+            (expected, serializer.finish())
+        };
         let path = format!("/ws/pty?{query}");
 
+        let err_id = expected_pty_id.unwrap_or("new");
         let request = client.build_ws_request(&path).map_err(|err| {
             DeskError::PtyAttachFailed {
-                pty_id: pty_id.to_string(),
+                pty_id: err_id.to_string(),
                 message: err.to_string(),
             }
         })?;
@@ -204,12 +247,12 @@ impl PtyClient {
         let (ws_stream, _) = connect_async(request)
             .await
             .map_err(|err| DeskError::PtyAttachFailed {
-                pty_id: pty_id.to_string(),
+                pty_id: err_id.to_string(),
                 message: err.to_string(),
             })?;
 
         let (mut write, mut read) = ws_stream.split();
-        let info = read_attach_opened(pty_id, &mut read).await?;
+        let info = read_opened(expected_pty_id, &mut read).await?;
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let _ = event_tx.send(PtyEvent::Opened {
@@ -372,16 +415,17 @@ impl Drop for PtyClient {
     }
 }
 
-async fn read_attach_opened<R>(
-    expected_pty_id: &str,
+async fn read_opened<R>(
+    expected_pty_id: Option<&str>,
     read: &mut R,
 ) -> Result<AttachedPtyInfo, DeskError>
 where
     R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
+    let err_pty_id = expected_pty_id.unwrap_or("new");
     while let Some(item) = read.next().await {
         let msg = item.map_err(|err| DeskError::PtyAttachFailed {
-            pty_id: expected_pty_id.to_string(),
+            pty_id: err_pty_id.to_string(),
             message: err.to_string(),
         })?;
         match msg {
@@ -391,18 +435,26 @@ where
                     pid,
                     attached,
                 }) => {
-                    if pty_id != expected_pty_id {
+                    if let Some(expected) = expected_pty_id {
+                        if pty_id != expected {
+                            return Err(DeskError::PtyAttachFailed {
+                                pty_id: expected.to_string(),
+                                message: format!(
+                                    "server returned unexpected ptyId '{pty_id}' during attach"
+                                ),
+                            });
+                        }
+                        if !attached {
+                            return Err(DeskError::PtyAttachFailed {
+                                pty_id: expected.to_string(),
+                                message: "server spawned a new PTY instead of attaching"
+                                    .to_string(),
+                            });
+                        }
+                    } else if pty_id.trim().is_empty() {
                         return Err(DeskError::PtyAttachFailed {
-                            pty_id: expected_pty_id.to_string(),
-                            message: format!(
-                                "server returned unexpected ptyId '{pty_id}' during attach"
-                            ),
-                        });
-                    }
-                    if !attached {
-                        return Err(DeskError::PtyAttachFailed {
-                            pty_id: expected_pty_id.to_string(),
-                            message: "server spawned a new PTY instead of attaching".to_string(),
+                            pty_id: err_pty_id.to_string(),
+                            message: "server returned empty ptyId".to_string(),
                         });
                     }
                     return Ok(AttachedPtyInfo {
@@ -413,19 +465,19 @@ where
                 }
                 ParsedPtyFrame::Control(PtyControlFrame::Error { message }) => {
                     return Err(DeskError::PtyAttachFailed {
-                        pty_id: expected_pty_id.to_string(),
+                        pty_id: err_pty_id.to_string(),
                         message,
                     });
                 }
                 ParsedPtyFrame::Control(PtyControlFrame::Exited { exit_code, .. }) => {
                     return Err(DeskError::PtyAttachFailed {
-                        pty_id: expected_pty_id.to_string(),
-                        message: format!("pty exited before attach completed ({exit_code:?})"),
+                        pty_id: err_pty_id.to_string(),
+                        message: format!("pty exited before opened ({exit_code:?})"),
                     });
                 }
                 ParsedPtyFrame::Output(_) => {
                     return Err(DeskError::PtyAttachFailed {
-                        pty_id: expected_pty_id.to_string(),
+                        pty_id: err_pty_id.to_string(),
                         message: "received terminal output before opened control frame".to_string(),
                     });
                 }
@@ -436,14 +488,14 @@ where
                     .filter(|r| !r.is_empty())
                     .unwrap_or_else(|| "socket closed before opened frame".to_string());
                 return Err(DeskError::PtyAttachFailed {
-                    pty_id: expected_pty_id.to_string(),
+                    pty_id: err_pty_id.to_string(),
                     message: reason,
                 });
             }
             Message::Ping(_) | Message::Pong(_) => continue,
             _ => {
                 return Err(DeskError::PtyAttachFailed {
-                    pty_id: expected_pty_id.to_string(),
+                    pty_id: err_pty_id.to_string(),
                     message: "unexpected non-text frame before opened control frame".to_string(),
                 });
             }
@@ -451,7 +503,7 @@ where
     }
 
     Err(DeskError::PtyAttachFailed {
-        pty_id: expected_pty_id.to_string(),
+        pty_id: err_pty_id.to_string(),
         message: "connection closed before opened control frame".to_string(),
     })
 }

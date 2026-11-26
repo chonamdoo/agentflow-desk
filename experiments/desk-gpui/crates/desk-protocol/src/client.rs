@@ -2,12 +2,27 @@ use std::time::Duration;
 
 use http::header::{AUTHORIZATION, HOST};
 use reqwest::Client;
+use serde::Serialize;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Request;
 
 use crate::config::DeskConfig;
 use crate::error::DeskError;
+use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
 use crate::types::{DiffResult, DiffScope, HealthResponse, Snapshot};
+
+#[derive(Serialize)]
+struct SendMessageInput<'a> {
+    text: &'a str,
+    attachments: [(); 0],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SendMessageBody<'a> {
+    input: SendMessageInput<'a>,
+    when_busy: WhenBusy,
+}
 
 /// Authenticated loopback HTTP and WebSocket request builder for AgentFlow Desk.
 #[derive(Debug, Clone)]
@@ -72,6 +87,87 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
 
         decode_json_response(response).await
+    }
+
+    /// Calls `GET /api/sessions/:id/snapshot` with optional `?turns=N`.
+    pub async fn get_session_snapshot(
+        &self,
+        session_id: &str,
+        turns: Option<u32>,
+    ) -> Result<SessionSnapshot, DeskError> {
+        let mut url = self.session_url(session_id, "snapshot")?;
+        if let Some(count) = turns {
+            url.query_pairs_mut()
+                .append_pair("turns", &count.to_string());
+        }
+        let response = self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, self.config.bearer_header_value())
+            .header(HOST, self.config.host_header_value()?)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    /// Calls `POST /api/sessions/:id/messages` to send, queue, or steer a user message.
+    pub async fn send_session_message(
+        &self,
+        session_id: &str,
+        text: &str,
+        when_busy: WhenBusy,
+    ) -> Result<SendMessageResponse, DeskError> {
+        let url = self.session_url(session_id, "messages")?;
+        let body = SendMessageBody {
+            input: SendMessageInput {
+                text,
+                attachments: [],
+            },
+            when_busy,
+        };
+        let response = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, self.config.bearer_header_value())
+            .header(HOST, self.config.host_header_value()?)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    /// Calls `POST /api/sessions/:id/interrupt` to interrupt an active turn.
+    pub async fn interrupt_session(&self, session_id: &str) -> Result<(), DeskError> {
+        let url = self.session_url(session_id, "interrupt")?;
+        let response = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, self.config.bearer_header_value())
+            .header(HOST, self.config.host_header_value()?)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let _: serde_json::Value = decode_json_response(response).await?;
+        Ok(())
+    }
+
+    fn session_url(&self, session_id: &str, suffix: &str) -> Result<url::Url, DeskError> {
+        if session_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "session_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/sessions")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(session_id)
+            .push(suffix);
+        Ok(url)
     }
 
     /// Builds an authenticated WebSocket upgrade request for a relative path and query.
