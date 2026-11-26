@@ -83,6 +83,7 @@ import {
   storeDeliverableArtifact,
 } from "../bots/runtime/bot-run-shared";
 import { createHttpTextBotModelExecutor } from "../bots/runtime/http-text-executor";
+import { applyUiLocaleInstructions } from "../bots/runtime/locale-instructions";
 import { recordReworkInstruction } from "../bots/runtime/rework-instruction";
 import {
   BotRunRuntime,
@@ -92,6 +93,11 @@ import {
 } from "../bots/runtime/run-fsm";
 import { resumeRunWithOwnerInput } from "../bots/runtime/run-resume";
 import { BUILTIN_SCENARIO_PACKS } from "../bots/scenarios/builtin-packs";
+import {
+  autoPinBuiltinPackSkills,
+  BuiltinSkillAutoPinError,
+  readVerifiedBuiltinSkillMd,
+} from "../bots/scenarios/builtin-skill-autopin";
 import {
   CONNECTOR_REQUIRED_CAPABILITIES,
   getFirstChatOnboardingProposal,
@@ -1412,6 +1418,17 @@ function resolvePinnedBotSkillForRun(opts: {
   }
 
   if (!skillMdBytes) {
+    const builtinRead = readVerifiedBuiltinSkillMd({
+      skillId: catalog.skillId,
+      expectedTreeSha256: catalog.treeSha256,
+      expectedSkillMdSha256: skillMdEntry.sha256,
+    });
+    if (builtinRead.ok) {
+      skillMdBytes = builtinRead.bytes;
+    }
+  }
+
+  if (!skillMdBytes) {
     return {
       ok: false,
       status: 409,
@@ -1720,6 +1737,13 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             execTier: packRec.pack.execTier,
             bindingId: null,
           });
+          const nowMs = Date.now();
+          autoPinBuiltinPackSkills({
+            db,
+            botId: created.bot.botId,
+            skills: packRec.pack.skills,
+            nowMs,
+          });
           if (hasTableColumn(db, "bots", "origin_template_id")) {
             db.prepare("UPDATE bots SET origin_template_id = ? WHERE bot_id = ?").run(
               packRec.pack.packId,
@@ -1731,7 +1755,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             `bot_soul:${created.bot.botId}`,
             packRec.pack.instructionsMd || packRec.pack.summary,
           );
-          const nowMs = Date.now();
           const routineStateHasBotId = hasTableColumn(db, "trigger_routine_state", "bot_id");
           for (const routine of packRec.pack.routines) {
             const scopedRoutineId = `${created.bot.botId}:${routine.routineId}`;
@@ -3145,10 +3168,14 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const skillInstructionsBlock = resolvedSkill
         ? `## Pinned Skill: ${resolvedSkill.catalog.name} (${resolvedSkill.catalog.skillId})\n${resolvedSkill.instructionsMd}`
         : undefined;
-      const instructionsMd =
+      const combinedInstructionsMd =
         baseInstructionsMd && skillInstructionsBlock
           ? `${baseInstructionsMd}\n\n${skillInstructionsBlock}`
           : (skillInstructionsBlock ?? baseInstructionsMd);
+      const { instructionsMd } = applyUiLocaleInstructions(
+        combinedInstructionsMd,
+        deps.settings?.get().appearance?.language,
+      );
       const effectivePrompt = isDryRun
         ? `[READ-ONLY DRY-RUN] Never perform external writes; propose writes if required.\n\n${workingPrompt}`
         : workingPrompt;
@@ -4624,7 +4651,15 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         );
       }
       const importer = buildImporter(deps.db, null);
-      const result = importer.commitInstall(parsed.data);
+      let result: ReturnType<ScenarioImporter["commitInstall"]>;
+      try {
+        result = importer.commitInstall(parsed.data);
+      } catch (err) {
+        if (err instanceof BuiltinSkillAutoPinError) {
+          return c.json({ error: { code: err.code, message: err.message } }, 409);
+        }
+        throw err;
+      }
       if (result.status === "rejected") {
         const status = result.code === "E_INTENT_NOT_FOUND" ? 404 : 409;
         return c.json(

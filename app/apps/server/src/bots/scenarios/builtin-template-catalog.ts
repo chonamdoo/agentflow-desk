@@ -17,9 +17,9 @@ import {
 import { parseSkillMarkdown } from "./skill-frontmatter";
 import { scanSkillTreeOnDisk } from "./skill-tree-verify";
 
-const BUILTIN_SKILL_GIT_COMMIT = "6b0e1c70d64676c879d9b002313f567250259d45" as const;
+export const BUILTIN_SKILL_GIT_COMMIT = "6b0e1c70d64676c879d9b002313f567250259d45" as const;
 
-const BUILTIN_SKILL_EXPECTED_TREES: Readonly<
+export const BUILTIN_SKILL_EXPECTED_TREES: Readonly<
   Record<
     "status-brief" | "pr-review-checklist",
     { readonly treeSha256: string; readonly nameKo: string }
@@ -37,15 +37,18 @@ const BUILTIN_SKILL_EXPECTED_TREES: Readonly<
 
 export type BuiltinSkillId = keyof typeof BUILTIN_SKILL_EXPECTED_TREES;
 
-function resolveBuiltinSkillsRoot(): string {
+export function resolveBuiltinSkillsRoot(): string {
   const here = fileURLToPath(new URL(".", import.meta.url));
   const candidates = [resolve(here, "builtin-skills"), resolve(here, "../builtin-skills")];
   return candidates.find((candidate) => existsSync(candidate)) ?? resolve(here, "builtin-skills");
 }
 
-function loadPinnedBuiltinSkill(skillId: BuiltinSkillId): ScenarioSkillPin {
+export function loadPinnedBuiltinSkill(
+  skillId: BuiltinSkillId,
+  skillsRoot = resolveBuiltinSkillsRoot(),
+): ScenarioSkillPin {
   const expected = BUILTIN_SKILL_EXPECTED_TREES[skillId];
-  const skillDir = resolve(resolveBuiltinSkillsRoot(), skillId);
+  const skillDir = resolve(skillsRoot, skillId);
   if (!existsSync(skillDir)) {
     throw new Error(`Missing builtin skill directory: ${skillDir}`);
   }
@@ -78,10 +81,12 @@ function loadPinnedBuiltinSkill(skillId: BuiltinSkillId): ScenarioSkillPin {
   );
 }
 
-const BUILTIN_SKILL_PINS: Readonly<Record<BuiltinSkillId, ScenarioSkillPin>> = Object.freeze({
-  "status-brief": loadPinnedBuiltinSkill("status-brief"),
-  "pr-review-checklist": loadPinnedBuiltinSkill("pr-review-checklist"),
-});
+export const BUILTIN_SKILL_PINS: Readonly<Record<BuiltinSkillId, ScenarioSkillPin>> = Object.freeze(
+  {
+    "status-brief": loadPinnedBuiltinSkill("status-brief"),
+    "pr-review-checklist": loadPinnedBuiltinSkill("pr-review-checklist"),
+  },
+);
 
 export interface BuiltinTemplateEntry {
   readonly listing: BotTemplateListingV1;
