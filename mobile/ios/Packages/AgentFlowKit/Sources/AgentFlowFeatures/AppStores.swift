@@ -18,6 +18,8 @@ public typealias NotificationsStore = MviStore<NotificationsState, Notifications
 public typealias UsageStore = MviStore<UsageState, UsageIntent, UsageEffect>
 public typealias IncidentsStore = MviStore<IncidentsState, IncidentsIntent, IncidentsEffect>
 public typealias EvidenceStore = MviStore<EvidenceState, EvidenceIntent, EvidenceEffect>
+public typealias HostModeStore = MviStore<HostModeState, HostModeIntent, HostModeEffect>
+public typealias QaStore = MviStore<QaState, QaIntent, QaEffect>
 
 @MainActor
 public final class AppStores {
@@ -32,13 +34,18 @@ public final class AppStores {
     public let usage: UsageStore
     public let incidents: IncidentsStore
     public let evidence: EvidenceStore
+    public let hostMode: HostModeStore
+    public let qa: QaStore
+
+    public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
 
     private let biometrics: any BiometricAuthenticator
     private let signer: any BiometricSigner
     private let evidenceRepo: any EvidenceRepository
     private let pushRepo: any PushRegistrationRepository
+    private let qaRepo: any QaRepository
     #if canImport(UserNotifications)
-    private let alertDelegate = ForegroundAlertDelegate()
+    private var alertDelegate: ForegroundAlertDelegate?
     #endif
 
     public init() {
@@ -56,16 +63,17 @@ public final class AppStores {
         let deviceRepo = container.deviceRepository()
         let biometrics = container.biometricAuthenticator()
         let pushRepo = container.pushRegistrationRepository()
+        let hostModeRepo = container.hostModeRepository()
+        let qaRepo = container.qaRepository()
         let signer = container.biometricSigner()
         self.biometrics = biometrics
         self.signer = signer
         self.evidenceRepo = evidenceRepo
         self.pushRepo = pushRepo
+        self.qaRepo = qaRepo
         let readStore = ReadNotificationStore()
+        let qaAnchorStore = QaResumeAnchorStore()
         let approvalAlerts = ApprovalAlertService()
-        #if canImport(UserNotifications)
-        UNUserNotificationCenter.current().delegate = alertDelegate
-        #endif
 
         let loadApprovals = LoadPendingApprovalsUseCase(repository: inboxRepo)
         let resolveApproval = ResolveApprovalUseCase(repository: inboxRepo, biometrics: biometrics)
@@ -367,6 +375,102 @@ public final class AppStores {
             }
         }
 
+        let extractRefusal: @Sendable (Error) -> (code: String?, message: String) = { error in
+            if case DomainError.serverRefused(let code, let message) = error {
+                return (code, message)
+            }
+            return (nil, error.localizedDescription)
+        }
+
+        let hostMode = HostModeStore(initialState: HostModeState(), reducer: HostModeReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchHostStatus:
+                    do {
+                        dispatch(.statusLoaded(try await hostModeRepo.fetchHostStatus()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.loadFailed(code: code, message: message))
+                    }
+                case .resumeHost:
+                    do {
+                        dispatch(.resumeSucceeded(try await hostModeRepo.resumeHost()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.resumeFailed(code: code, message: message))
+                    }
+                }
+            }
+        }
+        self.hostMode = hostMode
+
+        let qa = QaStore(initialState: QaState(), reducer: QaReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .restoreResumeAnchor:
+                    dispatch(.resumeAnchorRestored(qaAnchorStore.load()))
+                case .persistResumeAnchor(let anchor):
+                    qaAnchorStore.save(anchor)
+                case .fetchQaRequests(let projectId, let afRun):
+                    do {
+                        dispatch(.requestsLoaded(try await qaRepo.fetchQaRequests(projectId: projectId, afRun: afRun)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.loadFailed(code: code, message: message))
+                    }
+                case .fetchQaRequest(let requestId):
+                    do {
+                        dispatch(.requestLoaded(try await qaRepo.fetchQaRequest(requestId: requestId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.loadFailed(code: code, message: message))
+                    }
+                case .approveQaRequest(let requestId, let expectedPayloadSha256):
+                    do {
+                        dispatch(.requestLoaded(try await qaRepo.approveQaRequest(requestId: requestId, expectedPayloadSha256: expectedPayloadSha256)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.mutationFailed(code: code, message: message))
+                    }
+                case .cancelQaAttempt(let requestId, let platform, let attempt):
+                    do {
+                        dispatch(.attemptUpdated(try await qaRepo.cancelQaAttempt(requestId: requestId, platform: platform, attempt: attempt)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.mutationFailed(code: code, message: message))
+                    }
+                case .rerunQaPlatform(let requestId, let platform):
+                    do {
+                        dispatch(.attemptUpdated(try await qaRepo.rerunQaPlatform(requestId: requestId, platform: platform)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.mutationFailed(code: code, message: message))
+                    }
+                }
+            }
+        }
+        self.qa = qa
+
+        #if canImport(UserNotifications)
+        let delegate = ForegroundAlertDelegate { [weak self] payload in
+            Task { @MainActor in
+                self?.qa.send(.handlePushPayload(payload))
+                self?.onQaPushNavigation?(payload)
+            }
+        }
+        self.alertDelegate = delegate
+        UNUserNotificationCenter.current().delegate = delegate
+        #endif
+
+        qa.send(.restoreResumeAnchor)
+
         PushTokenCenter.shared.observe { [weak self] result in
             Task { @MainActor in self?.pushTokenArrived(result) }
         }
@@ -383,15 +487,24 @@ public final class AppStores {
         #endif
     }
 
+    public func syncSessionScope() {
+        let scope = connection.state.activeProfile?.scope
+        hostMode.send(.updateScope(scope))
+        qa.send(.updateScope(scope))
+    }
+
     public func refreshAll() {
         if let token = PushTokenCenter.shared.currentToken { registerPush(token: token) }
         connection.send(.load)
+        syncSessionScope()
         board.send(.load)
         inbox.send(.load)
         bots.send(.load)
         projects.send(.load)
         notifications.send(.load)
         halt.send(.refresh)
+        hostMode.send(.load)
+        qa.send(.load(projectId: nil, afRun: nil))
     }
 
     public var isHardwareSecureEnclaveAvailable: Bool {
@@ -434,6 +547,16 @@ public final class AppStores {
     /// Image bytes for a visual evidence artifact, loaded through the authenticated route.
     public func loadEvidenceImage(_ item: VisualEvidenceItem) async throws -> Data {
         try await evidenceRepo.fetchEvidenceImage(item)
+    }
+
+    /// Authenticated artifact bytes for a specific `(requestId, platform, attempt)` QA artifact.
+    public func loadQaArtifact(
+        requestId: String,
+        platform: QaPlatform,
+        attempt: Int,
+        artifact: QaArtifact
+    ) async throws -> Data {
+        try await qaRepo.fetchQaArtifactData(requestId: requestId, platform: platform, attempt: attempt, artifact: artifact)
     }
 
     private func pushTokenArrived(_ result: Result<String, DomainError>) {
@@ -481,11 +604,14 @@ extension AppStores {
 
     public func refreshData() {
         guard !connection.state.requiresRepair else { return }
+        syncSessionScope()
         board.send(.load)
         inbox.send(.load)
         bots.send(.load)
         projects.send(.load)
         notifications.send(.load)
         halt.send(.refresh)
+        hostMode.send(.load)
+        qa.send(.resumeFromBackgroundOrReconnect)
     }
 }

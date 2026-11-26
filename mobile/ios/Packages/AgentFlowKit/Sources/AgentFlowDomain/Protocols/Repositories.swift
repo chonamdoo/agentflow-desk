@@ -122,6 +122,21 @@ public protocol PushRegistrationRepository: Sendable {
     func registerApnsToken(_ token: String) async throws
 }
 
+public protocol HostModeRepository: Sendable {
+    func fetchHostStatus() async throws -> HostStatus
+    func resumeHost() async throws -> HostResumeResponse
+}
+
+public protocol QaRepository: Sendable {
+    func fetchQaRequests(projectId: String?, afRun: String?) async throws -> [QaRequest]
+    func fetchQaRequest(requestId: String) async throws -> QaRequest
+    func approveQaRequest(requestId: String, expectedPayloadSha256: String) async throws -> QaRequest
+    func cancelQaAttempt(requestId: String, platform: QaPlatform, attempt: Int) async throws -> QaAttempt
+    func rerunQaPlatform(requestId: String, platform: QaPlatform) async throws -> QaAttempt
+    /// Authenticated artifact bytes verified against both `X-Content-SHA256` and `artifact.sha256`.
+    func fetchQaArtifactData(requestId: String, platform: QaPlatform, attempt: Int, artifact: QaArtifact) async throws -> Data
+}
+
 public protocol ConnectionRepository: Sendable {
     func loadProfiles() async -> [RemoteHostProfile]
     func activeProfile() async -> RemoteHostProfile?

@@ -26,6 +26,10 @@ public enum MobileScope: String, CaseIterable, Codable, Sendable, Equatable, Has
     case standard = "mobile:standard"
     case readonly = "mobile:readonly"
 
+    public var canMutateQaAndHost: Bool {
+        self == .standard
+    }
+
     public var localizedLabelKo: String {
         switch self {
         case .standard: return "승인·검토"
@@ -440,12 +444,23 @@ public struct ServerHealth: Codable, Sendable, Equatable {
     public let name: String
     public let version: String
     public let uptimeSec: Double
+    public let instanceId: String?
+    public let hostMode: HostMode?
 
-    public init(ok: Bool, name: String, version: String, uptimeSec: Double) {
+    public init(
+        ok: Bool,
+        name: String,
+        version: String,
+        uptimeSec: Double,
+        instanceId: String? = nil,
+        hostMode: HostMode? = nil
+    ) {
         self.ok = ok
         self.name = name
         self.version = version
         self.uptimeSec = uptimeSec
+        self.instanceId = instanceId
+        self.hostMode = hostMode
     }
 }
 
