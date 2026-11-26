@@ -204,6 +204,7 @@ export interface BridgeHost {
   };
   ambient?: AmbientBridgeHost;
   opaqueFill?: OpaqueFillBridgeHost;
+  isRemote?: () => boolean;
 }
 
 const AmbientCardIdSchema = z.string().regex(/^[a-zA-Z0-9._-]{1,96}$/);
@@ -234,7 +235,7 @@ export function registerBridge(host: BridgeHost): void {
   ipcMain.handle(CHANNELS.info, (event) => (trusted(event) ? host.info() : null));
 
   ipcMain.handle(CHANNELS.pickFolder, async (event, raw) => {
-    if (!trusted(event)) return null;
+    if (!trusted(event) || host.isRemote?.()) return null;
     const opts = PickFolder.parse(raw ?? {});
     const win = BrowserWindow.fromWebContents(event.sender) ?? host.window();
     const options = {
@@ -338,6 +339,14 @@ export function registerBridge(host: BridgeHost): void {
         fieldId: "",
         redactedBoxes: [],
         errorCode: "E_INVALID_REQUEST",
+      } satisfies OpaqueFillIpcResponse;
+    }
+    if (host.isRemote?.()) {
+      return {
+        ok: false,
+        fieldId: parsed.data.fieldId,
+        redactedBoxes: [],
+        errorCode: "E_ESTOPPED",
       } satisfies OpaqueFillIpcResponse;
     }
     try {
