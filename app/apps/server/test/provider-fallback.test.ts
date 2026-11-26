@@ -27,8 +27,8 @@ const NOT_INSTALLED: Partial<ProviderStatus> = {
   issues: [
     {
       code: "not_installed",
-      message: "Gemini CLI is not installed",
-      fix: { kind: "install", command: "npm install -g @google/gemini-cli" },
+      message: "Antigravity (agy) is not installed",
+      fix: { kind: "install", command: "curl -fsSL https://antigravity.google/install.sh | sh" },
     },
   ],
 };
@@ -63,7 +63,7 @@ async function startWithoutProvider(extra: Record<string, unknown> = {}) {
 
 describe("start_session without a provider", () => {
   it("skips a project default that isn't ready for the Settings default", async () => {
-    env = createFactoryEnv({ providers: ["codex", "gemini", "fake"] });
+    env = createFactoryEnv({ providers: ["codex", "agy", "fake"] });
     env.detected.codex = SIGNED_OUT;
     env.updateProject({ defaultProvider: "codex" });
     env.settings.update({ providers: { agent: { provider: "fake" } } });
@@ -80,29 +80,29 @@ describe("start_session without a provider", () => {
   });
 
   it("with the Settings default on auto, takes the first ready provider, in auto's order", async () => {
-    env = createFactoryEnv({ providers: ["fake", "gemini", "codex"] });
+    env = createFactoryEnv({ providers: ["fake", "agy", "codex"] });
     env.detected.codex = SIGNED_OUT;
-    // Codex comes before Gemini in auto's order, but it is signed out.
-    expect(await startWithoutProvider()).toBe("gemini");
+    // Codex comes before agy in auto's order, but it is signed out.
+    expect(await startWithoutProvider()).toBe("agy");
   });
 
   it("is refused, naming the loaded providers, when no default is ready", async () => {
-    env = createFactoryEnv({ providers: ["codex", "gemini", "fake"] });
+    env = createFactoryEnv({ providers: ["codex", "agy", "fake"] });
     env.detected.codex = SIGNED_OUT;
-    env.detected.gemini = NOT_INSTALLED;
+    env.detected.agy = NOT_INSTALLED;
     env.updateProject({ defaultProvider: "codex" });
-    env.settings.update({ providers: { agent: { provider: "gemini" } } });
+    env.settings.update({ providers: { agent: { provider: "agy" } } });
 
     await expect(startWithoutProvider()).rejects.toThrow(
-      "No provider is ready for this session: the project's default provider, `codex`, is not signed in, fix: `codex login`; the default provider for agents in Settings, `gemini`, is not installed, fix: `npm install -g @google/gemini-cli`. Name a ready one in provider. Loaded providers: `codex`: not signed in, fix: `codex login`; `gemini`: not installed, fix: `npm install -g @google/gemini-cli`; `fake`: ready.",
+      "No provider is ready for this session: the project's default provider, `codex`, is not signed in, fix: `codex login`; the default provider for agents in Settings, `agy`, is not installed, fix: `curl -fsSL https://antigravity.google/install.sh | sh`. Name a ready one in provider. Loaded providers: `codex`: not signed in, fix: `codex login`; `agy`: not installed, fix: `curl -fsSL https://antigravity.google/install.sh | sh`; `fake`: ready.",
     );
     expect(env.starts).toEqual([]);
   });
 
   it("is refused when the Settings default is auto and nothing loaded is ready", async () => {
-    env = createFactoryEnv({ providers: ["codex", "gemini"] });
+    env = createFactoryEnv({ providers: ["codex", "agy"] });
     env.detected.codex = SIGNED_OUT;
-    env.detected.gemini = NOT_INSTALLED;
+    env.detected.agy = NOT_INSTALLED;
 
     await expect(startWithoutProvider()).rejects.toThrow(
       "No provider is ready for this session: the default for agents in Settings is auto and no loaded provider is ready.",
@@ -113,10 +113,10 @@ describe("start_session without a provider", () => {
   it("says a default the runner didn't load isn't loaded", async () => {
     env = createFactoryEnv({ providers: ["codex"] });
     env.detected.codex = SIGNED_OUT;
-    env.updateProject({ defaultProvider: "antigravity" });
+    env.updateProject({ defaultProvider: "unknown-cli" });
 
     await expect(startWithoutProvider()).rejects.toThrow(
-      "the project's default provider, `antigravity`, isn't loaded;",
+      "the project's default provider, `unknown-cli`, isn't loaded;",
     );
   });
 
@@ -131,24 +131,24 @@ describe("start_session without a provider", () => {
 
 describe("the orchestrator's defaultProvider", () => {
   it("refuses an id the runner hasn't loaded, naming the loaded providers", async () => {
-    env = createFactoryEnv({ providers: ["fake", "gemini"] });
-    env.detected.gemini = NOT_INSTALLED;
+    env = createFactoryEnv({ providers: ["fake", "agy"] });
+    env.detected.agy = NOT_INSTALLED;
     const call = (defaultProvider: string | null) =>
       updateProject.handler({ projectId: env.project.id, defaultProvider }, ctx("orchestrator"));
 
-    await expect(call("antigravity")).rejects.toThrow(
-      "Provider antigravity is not available. Loaded providers: `fake`: ready; `gemini`: not installed, fix: `npm install -g @google/gemini-cli`.",
+    await expect(call("unknown-cli")).rejects.toThrow(
+      "Provider unknown-cli is not available. Loaded providers: `fake`: ready; `agy`: not installed, fix: `curl -fsSL https://antigravity.google/install.sh | sh`.",
     );
     expect(env.factory.ctx.projects.get(env.project.id).defaultProvider).toBeNull();
 
     // A loaded one is stored, ready or not, and null clears it.
-    await call("gemini");
-    expect(env.factory.ctx.projects.get(env.project.id).defaultProvider).toBe("gemini");
+    await call("agy");
+    expect(env.factory.ctx.projects.get(env.project.id).defaultProvider).toBe("agy");
     await call(null);
     expect(env.factory.ctx.projects.get(env.project.id).defaultProvider).toBeNull();
 
     await expect(
-      createProject.handler({ path: env.dir, defaultProvider: "antigravity" }, ctx("orchestrator")),
-    ).rejects.toThrow("Provider antigravity is not available.");
+      createProject.handler({ path: env.dir, defaultProvider: "unknown-cli" }, ctx("orchestrator")),
+    ).rejects.toThrow("Provider unknown-cli is not available.");
   });
 });

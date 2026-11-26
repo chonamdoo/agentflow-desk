@@ -46,7 +46,7 @@ const PENDING: { id: string; label: string }[] = [
 
 const PRIMARY_CHECK_IDS = new Set(["claude", "codex", "agy", "gh", "git", "browser", "node"]);
 
-const OPTIONAL_PROVIDER_IDS = new Set(["opencode", "cursor", "gemini"]);
+const OPTIONAL_PROVIDER_IDS = new Set(["opencode", "cursor"]);
 
 const fixLabel: Record<NonNullable<SetupCheck["fix"]>["kind"], string> = {
   install: "Install",
@@ -239,7 +239,7 @@ export function SetupChecklist() {
               aria-hidden="true"
             />
             <span className="t-ui font-medium text-foreground">
-              Optional providers (OpenCode, Cursor, Gemini CLI)
+              Optional providers (OpenCode, Cursor)
             </span>
             <span
               className="chip t-3xs py-px px-2 tabular-nums"

@@ -476,7 +476,7 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
     expect(body.scriptsInert).toBe(true);
   });
 
-  it("N-TPL-3: excludes external-tier harnesses from create-options and rejects external harness or unavailable host on POST /api/bots", async () => {
+  it("N-TPL-3: exposes agy as unscoped in create-options, excludes external/retired harnesses, and rejects unavailable host on POST /api/bots", async () => {
     const db = createTestBotDb();
     const routes = buildRoutes(db);
 
@@ -484,36 +484,14 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
     expect(optsRes.status).toBe(200);
     const opts = (await optsRes.json()) as {
       hosts: Array<{ hostId: string; selectable: boolean; state: string }>;
-      agents: Array<{ harness: string }>;
+      agents: Array<{ harness: string; tier: string }>;
     };
     for (const agent of opts.agents) {
       expect(SCOPE_TIER_BY_PROVIDER[agent.harness]).not.toBe("external");
     }
+    expect(opts.agents.some((a) => a.harness === "agy" && a.tier === "unscoped")).toBe(true);
+    expect(opts.agents.some((a) => a.harness === "gemini")).toBe(false);
     expect(opts.hosts.some((h) => h.hostId === "local" && h.selectable)).toBe(true);
-
-    const extHarness = Object.entries(SCOPE_TIER_BY_PROVIDER).find(
-      ([, tier]) => tier === "external",
-    )?.[0];
-    expect(extHarness).toBeTruthy();
-
-    const rejectedExternal = await routes.request(
-      "/",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          slug: "blocked-ext",
-          displayName: "차단된 봇",
-          role: "외부 에이전트 차단 검증",
-          agentHarness: extHarness,
-        }),
-      },
-      LOOPBACK,
-    );
-    expect(rejectedExternal.status).toBe(403);
-    expect(((await rejectedExternal.json()) as { error: { code: string } }).error.code).toBe(
-      "external_only_policy",
-    );
 
     const remoteHost = registerRemoteExecHost(db, {
       kind: "remote_agentflow",

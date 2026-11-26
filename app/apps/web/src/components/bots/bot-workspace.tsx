@@ -282,8 +282,6 @@ const HARNESS_TO_PROVIDER_ID: Record<string, string> = {
   claude: "claude",
   codex: "codex",
   codex_cli: "codex",
-  gemini: "gemini",
-  gemini_cli: "gemini",
   grok: "grok",
   cursor: "cursor",
   agy: "agy",

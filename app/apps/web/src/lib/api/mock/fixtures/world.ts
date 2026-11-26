@@ -476,13 +476,13 @@ export const providers: ProviderInfo[] = [
     ],
   },
   {
-    id: "gemini",
-    displayName: "Gemini CLI",
+    id: "agy",
+    displayName: "Antigravity (agy)",
     capabilities: {
       ...caps,
       compact: false,
       steer: false,
-      userQuestions: false,
+      userQuestions: true,
       subagents: false,
       rollback: false,
       fork: false,
@@ -490,23 +490,16 @@ export const providers: ProviderInfo[] = [
       skills: false,
       liveAutonomy: true,
     },
-    // What a Gemini CLI session lists; before one has, Default and Gemini CLI's aliases.
     models: [
       {
         id: "default",
         label: "Default",
-        description: "The model selected in Gemini CLI (its own setting)",
+        description: "The model selected in Antigravity (agy)",
         efforts: [],
         isDefault: true,
       },
-      {
-        id: "auto",
-        label: "Auto",
-        description: "Gemini CLI picks a Pro or Flash model",
-        efforts: [],
-      },
-      { id: "gemini-3-pro-preview", label: "Gemini 3 Pro Preview", efforts: [] },
-      { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", efforts: [] },
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", efforts: [] },
+      { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)", efforts: [] },
     ],
   },
 ];

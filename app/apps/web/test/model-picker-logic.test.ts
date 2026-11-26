@@ -205,22 +205,22 @@ describe("availability", () => {
 
   it("says a CLI that needs an update to run is too old (#269)", () => {
     const old = check({
-      id: "gemini",
+      id: "cursor",
       state: "missing",
       installed: true,
-      version: "0.36.0",
+      version: "2026.01.01",
       loggedIn: null,
-      message: "Gemini CLI 0.36.0 is too old (needs 0.68.0+)",
-      fix: { kind: "upgrade", command: "npm install -g @google/gemini-cli@latest" },
+      message: "Cursor 2026.01.01 is too old (needs 2026.02.01+)",
+      fix: { kind: "upgrade", command: "agent update" },
     });
-    const availability = providerAvailability("gemini", [old]);
+    const availability = providerAvailability("cursor", [old]);
     expect(availability).toEqual({
       ready: false,
       reason: "Too old",
-      detail: "Gemini CLI 0.36.0 is too old (needs 0.68.0+)",
-      command: "npm install -g @google/gemini-cli@latest",
+      detail: "Cursor 2026.01.01 is too old (needs 2026.02.01+)",
+      command: "agent update",
     });
-    expect(providerOptionLabel("Gemini CLI", availability)).toBe("Gemini CLI (too old)");
+    expect(providerOptionLabel("Cursor", availability)).toBe("Cursor (too old)");
   });
 
   it("treats providers without a check (or before detection) as ready", () => {
@@ -341,7 +341,7 @@ describe("favourites", () => {
       "codex",
       "opencode",
       "cursor",
-      "gemini",
+      "agy",
     ]);
     expect(adjacentTab(tabs, "claude", -1)?.id).toBe(FAVORITES_TAB);
     expect(tabRows(tabs[0], providers, favorites).map((r) => r.model.id)).toEqual([

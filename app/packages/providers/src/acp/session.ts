@@ -267,6 +267,7 @@ export class AcpSession implements ProviderSession {
         sessionId: this.opts.sessionId,
         args: spec.args,
         label: spec.label,
+        ...(spec.clientInfo ? { clientInfo: spec.clientInfo } : {}),
         ...(spec.authMethod ? { authMethod: spec.authMethod } : {}),
         ...(spec.authGuard
           ? {

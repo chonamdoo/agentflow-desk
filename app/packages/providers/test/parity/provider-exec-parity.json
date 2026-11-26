@@ -19,6 +19,7 @@
         "AF_SCOPE_LEAF": "leaf-1",
         "CODEX_HOME": "/home/dev/.codex",
         "CLAUDE_CONFIG_DIR": "/home/dev/.claude",
+        "AGY_HOME": "/home/dev/.gemini/antigravity-cli",
         "GEMINI_CLI_HOME": "/home/dev",
         "CURSOR_CONFIG_DIR": "/home/dev/.cursor",
         "GH_CONFIG_DIR": "/home/dev/.config/gh",
@@ -73,6 +74,7 @@
         "AF_SCOPE_LEAF": "leaf-1",
         "CODEX_HOME": "/home/dev/.codex",
         "CLAUDE_CONFIG_DIR": "/home/dev/.claude",
+        "AGY_HOME": "/home/dev/.gemini/antigravity-cli",
         "GEMINI_CLI_HOME": "/home/dev",
         "CURSOR_CONFIG_DIR": "/home/dev/.cursor",
         "GH_CONFIG_DIR": "/home/dev/.config/gh",
@@ -342,8 +344,8 @@
     { "provider": "claude", "scoped": false, "allowed": true, "tier": "scoped" },
     { "provider": "codex", "scoped": true, "allowed": true, "tier": "scoped" },
     { "provider": "codex", "scoped": false, "allowed": true, "tier": "scoped" },
-    { "provider": "gemini", "scoped": true, "allowed": false, "tier": "unscoped" },
-    { "provider": "gemini", "scoped": false, "allowed": true, "tier": "unscoped" },
+    { "provider": "agy", "scoped": true, "allowed": false, "tier": "unscoped" },
+    { "provider": "agy", "scoped": false, "allowed": true, "tier": "unscoped" },
     { "provider": "cursor", "scoped": true, "allowed": false, "tier": "unscoped" },
     { "provider": "cursor", "scoped": false, "allowed": true, "tier": "unscoped" },
     { "provider": "grok", "scoped": true, "allowed": false, "tier": "unscoped" },
@@ -351,9 +353,7 @@
     { "provider": "opencode", "scoped": true, "allowed": false, "tier": "unscoped" },
     { "provider": "opencode", "scoped": false, "allowed": true, "tier": "unscoped" },
     { "provider": "generic-acp", "scoped": true, "allowed": false, "tier": "unscoped" },
-    { "provider": "generic-acp", "scoped": false, "allowed": true, "tier": "unscoped" },
-    { "provider": "agy", "scoped": true, "allowed": false, "tier": "external" },
-    { "provider": "agy", "scoped": false, "allowed": false, "tier": "external" }
+    { "provider": "generic-acp", "scoped": false, "allowed": true, "tier": "unscoped" }
   ],
   "harnessCases": [
     {
@@ -367,13 +367,6 @@
       "input": "codex",
       "harness": "codex",
       "providerId": "codex",
-      "kind": "provider",
-      "spawnable": true
-    },
-    {
-      "input": "gemini",
-      "harness": "gemini",
-      "providerId": "gemini",
       "kind": "provider",
       "spawnable": true
     },
@@ -402,8 +395,8 @@
       "input": "agy",
       "harness": "agy",
       "providerId": "agy",
-      "kind": "external",
-      "spawnable": false
+      "kind": "provider",
+      "spawnable": true
     },
     {
       "input": "acp",

@@ -24,15 +24,13 @@ pub fn tier_for_provider(provider: &str) -> Option<ProviderTier> {
     let trimmed = provider.trim();
     if trimmed.eq_ignore_ascii_case("claude") || trimmed.eq_ignore_ascii_case("codex") {
         Some(ProviderTier::Scoped)
-    } else if trimmed.eq_ignore_ascii_case("gemini")
+    } else if trimmed.eq_ignore_ascii_case("agy")
         || trimmed.eq_ignore_ascii_case("cursor")
         || trimmed.eq_ignore_ascii_case("grok")
         || trimmed.eq_ignore_ascii_case("opencode")
         || trimmed.eq_ignore_ascii_case("generic-acp")
     {
         Some(ProviderTier::Unscoped)
-    } else if trimmed.eq_ignore_ascii_case("agy") {
-        Some(ProviderTier::External)
     } else {
         None
     }
@@ -96,7 +94,7 @@ mod tests {
 
     #[test]
     fn rejects_scoped_for_tier2_unscoped_providers() {
-        for provider in ["gemini", "cursor", "grok", "opencode", "generic-acp"] {
+        for provider in ["agy", "cursor", "grok", "opencode", "generic-acp"] {
             assert!(check_scope(provider, false).is_ok());
             let err = check_scope(provider, true).expect_err("scoped must fail");
             assert_eq!(err.code, "unsupported");
@@ -105,16 +103,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_external_agy_in_all_modes() {
-        let unscoped_err = check_scope("agy", false).expect_err("agy must be unsupported");
-        assert_eq!(unscoped_err.code, "unsupported");
-        let scoped_err = check_scope("agy", true).expect_err("agy scoped must be unsupported");
-        assert_eq!(scoped_err.code, "unsupported");
-    }
-
-    #[test]
-    fn rejects_unknown_provider() {
-        let err = check_scope("nonexistent", false).expect_err("unknown must fail");
-        assert_eq!(err.code, "unknown_provider");
+    fn rejects_retired_gemini_and_unknown_provider() {
+        for provider in ["gemini", "nonexistent"] {
+            let err = check_scope(provider, false).expect_err("unknown must fail");
+            assert_eq!(err.code, "unknown_provider");
+        }
     }
 }

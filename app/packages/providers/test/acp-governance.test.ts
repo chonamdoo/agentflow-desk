@@ -10,10 +10,9 @@ import { AcpRpc, AcpRpcError, MAX_ACP_STDERR_BYTES, METHOD_NOT_FOUND } from "../
 import { AcpSession } from "../src/acp/session";
 import { setModel } from "../src/acp/setup";
 import type { ProviderSession } from "../src/adapter";
+import { AgyAdapter } from "../src/agy/adapter";
 import { CursorAdapter } from "../src/cursor/adapter";
 import { parseCursorStatus, readCursorLogin } from "../src/cursor/detect";
-import { GeminiAdapter } from "../src/gemini/adapter";
-import { parseGeminiAuth, readGeminiAuth } from "../src/gemini/auth";
 import { type ResolvedCommand, spawnResolved } from "../src/util/exec";
 import { assertScopeSupported } from "../src/util/execution-envelope";
 
@@ -233,16 +232,16 @@ describe("P0 afScope fail-closed governance", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
-  it("rejects afScope in GeminiAdapter and CursorAdapter without spawning", async () => {
+  it("rejects afScope in AgyAdapter and CursorAdapter without spawning", async () => {
     const marker = join(dir, "adapter-spawned.marker");
-    const gemini = new GeminiAdapter({ executable: harness });
+    const agy = new AgyAdapter({ executable: harness });
     const cursor = new CursorAdapter({ executable: harness });
 
-    expect(gemini).toBeInstanceOf(AcpFlavorAdapter);
+    expect(agy).toBeInstanceOf(AcpFlavorAdapter);
     expect(cursor).toBeInstanceOf(AcpFlavorAdapter);
 
     await expect(
-      gemini.openSession(
+      agy.openSession(
         baseSessionOptions({
           afScope: SAMPLE_AF_SCOPE,
           env: { HARNESS_SPAWN_MARKER: marker },
@@ -511,24 +510,6 @@ describe("ACP memory safety and env consistency", () => {
     expect(sanitized).not.toHaveProperty("ELECTRON_RUN_AS_NODE");
     expect(sanitized).not.toHaveProperty("STRIPPED_EXTRA");
     expect(sanitized).not.toHaveProperty("LANG");
-
-    expect(
-      parseGeminiAuth({ selectedType: "gemini-api-key", env: { GEMINI_API_KEY: "k" } }).loggedIn,
-    ).toBeNull();
-    expect(parseGeminiAuth({ env: { GEMINI_API_KEY: "k" } }).loggedIn).toBe(false);
-    expect(
-      parseGeminiAuth({
-        selectedType: "gemini-api-key",
-        env: { GEMINI_API_KEY: "k" },
-        envAllowKeys: ["GEMINI_API_KEY"],
-      }),
-    ).toEqual({ loggedIn: true, authMethod: "gemini-api-key", account: null });
-
-    expect(readGeminiAuth({ home: dir, env: { GEMINI_API_KEY: "k" } }).loggedIn).toBe(false);
-    expect(
-      readGeminiAuth({ home: dir, env: { GEMINI_API_KEY: "k" }, envAllowKeys: ["GEMINI_API_KEY"] })
-        .loggedIn,
-    ).toBe(true);
 
     expect(parseCursorStatus("Not logged in", 1, { CURSOR_API_KEY: "k" }).loggedIn).toBe(false);
     expect(

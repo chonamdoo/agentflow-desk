@@ -82,7 +82,7 @@ const RegisterHostBodySchema = z
 const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   claude: "Claude",
   codex: "Codex",
-  gemini: "Gemini",
+  agy: "Antigravity (agy)",
   cursor: "Cursor",
   grok: "Grok",
   opencode: "OpenCode",

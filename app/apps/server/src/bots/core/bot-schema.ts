@@ -19,7 +19,7 @@ const HTTPS_SCHEME_SQL = `'https:' || char(47) || char(47) || '%'`;
 export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS provider_bindings (
     binding_id TEXT PRIMARY KEY,
-    harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','gemini','grok','ollama','lmstudio','acp')),
+    harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','agy','gemini','grok','ollama','lmstudio','acp')),
     model TEXT NOT NULL,
     auth_mode TEXT NOT NULL CHECK (auth_mode IN ('host_cli_login','vault_ref','none')),
     vault_ref TEXT,

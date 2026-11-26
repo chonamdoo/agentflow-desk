@@ -126,10 +126,16 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
     };
 
     const agy = new AgyAdapter();
-    expect(agy.capabilities().oneShot).toBe(false);
-    expect(() => new ProviderRegistry([agy])).toThrow(/external-only/);
+    expect(agy.capabilities().oneShot).toBe(true);
+    expect(() => new ProviderRegistry([agy])).not.toThrow();
 
-    const registry = new ProviderRegistry([grokLikeAdapter]);
+    const noOneShotAdapter: ProviderAdapter = {
+      ...grokLikeAdapter,
+      id: "no-oneshot",
+      capabilities: () => ({ ...grokLikeAdapter.capabilities(), oneShot: false }),
+    };
+
+    const registry = new ProviderRegistry([grokLikeAdapter, noOneShotAdapter]);
     const host = new SessionHost(registry, () => {});
     const core = { host, registry } as unknown as RunnerCore;
 
@@ -146,17 +152,13 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
     expect(capturedOpts?.systemPrompt).toBe("ops_role");
     expect(closed).toBe(true);
 
-    const agyCore = {
-      host,
-      registry: { get: (id: string) => (id === "agy" ? agy : undefined) },
-    } as unknown as RunnerCore;
     await expect(
-      executeCommand(agyCore, {
+      executeCommand(core, {
         name: "provider.oneShot",
-        providerId: "agy",
+        providerId: "no-oneshot",
         prompt: "Should be refused",
       }),
-    ).rejects.toThrow(/external_only_policy/);
+    ).rejects.toThrow(/does not support one-shot execution/);
   });
 
   it("cancels an in-flight ephemeral session one-shot when provider.oneShot.abort arrives", async () => {

@@ -311,10 +311,10 @@ export async function runAdapterOneShot(
   if (!adapter) {
     throw new CommandError("unsupported", `Provider ${command.providerId} is not available`);
   }
-  if (adapter.id === "agy" || adapter.capabilities().oneShot === false) {
+  if (adapter.capabilities().oneShot === false) {
     throw new CommandError(
       "unsupported",
-      `external_only_policy: Provider ${command.providerId} does not support one-shot execution`,
+      `Provider ${command.providerId} does not support one-shot execution`,
     );
   }
 

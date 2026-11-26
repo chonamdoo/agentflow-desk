@@ -35,8 +35,7 @@ const TEST_OR_FIXTURE_RE =
 const STATIC_EXT_IMPORT_RE =
   /(?:import\s+(?:[\s\S]*?\s+from\s+)?|require\s*\(\s*|export\s+[\s\S]*?\s+from\s+)["'][^"']*extensions\/ext-mcp-[a-z0-9-]+[^"']*["']|\bmod\s+ext_mcp_[a-z0-9_]+\b/g;
 
-const INSPIRATION_NAMES_RE =
-  /\b(?:orca|rakazo|hermes|openclaw|nanoclaw|goose|antigravity|paseo)\b/gi;
+const INSPIRATION_NAMES_RE = /\b(?:orca|rakazo|hermes|openclaw|nanoclaw|goose|paseo)\b/gi;
 
 const PRIMARY_UI_FORBIDDEN_RE =
   /\b(?:L0|L1|L2|L3|Class\s+B|(?:Input)?Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/g;

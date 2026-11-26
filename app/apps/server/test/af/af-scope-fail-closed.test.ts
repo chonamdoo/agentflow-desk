@@ -475,7 +475,7 @@ describe("Decision 2: afScope fail-closed guard and role afPath refresh", () => 
       expect(opts.afScope?.run).toBe("run-fake-default-denied");
     });
 
-    it.each(["gemini", "cursor", "grok", "opencode"] as const)(
+    it.each(["agy", "cursor", "grok", "opencode"] as const)(
       "allows unscoped sessions (without afScope) for %s",
       (provider) => {
         const session = env.addSession({
