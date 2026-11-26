@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SecretsStatus } from "@codeden/contracts";
@@ -364,5 +364,78 @@ describe("dynamic provider secrets", () => {
 
     const mobileNonEgressRes = await api.request(mobileNonEgressReq);
     expect(mobileNonEgressRes.status).toBe(200);
+  });
+
+  it("does not poison the in-memory provider key registry when disk persistence fails on PUT or DELETE", async () => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-secrets-registry-retry-"));
+    tempHomes.push(home);
+    const dataDir = join(home, "data");
+    const registryPath = join(dataDir, "provider-secret-keys.json");
+    mkdirSync(registryPath, { recursive: true });
+
+    const secrets = new MemorySecretStore();
+    const stubServices = {
+      secrets,
+      paths: { home: dataDir },
+      images: { invalidate: () => undefined },
+    } as unknown as AppServices;
+
+    const buildApp = () =>
+      new Hono()
+        .onError((err, c) => errorResponse(err, c))
+        .route("/api/secrets", secretRoutes(stubServices));
+
+    const app = buildApp();
+    const secretValue = "sk-retry-persist-secret-77777";
+
+    const firstPutRes = await app.request("/api/secrets/provider.retry.apiKey", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ value: secretValue }),
+    });
+    expect(firstPutRes.status).toBe(500);
+
+    rmSync(registryPath, { recursive: true, force: true });
+
+    const retryPutRes = await app.request("/api/secrets/provider.retry.apiKey", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ value: secretValue }),
+    });
+    expect(retryPutRes.status).toBe(200);
+    expect(existsSync(registryPath)).toBe(true);
+
+    const reloadedAfterPut = buildApp();
+    const getAfterReload = await reloadedAfterPut.request("/api/secrets");
+    expect(getAfterReload.status).toBe(200);
+    const afterPutBody = await getAfterReload.text();
+    expect(afterPutBody).not.toContain(secretValue);
+    expect(SecretsStatus.parse(JSON.parse(afterPutBody)).providerKeys).toEqual([
+      { key: "provider.retry.apiKey", set: true },
+    ]);
+
+    rmSync(registryPath, { force: true });
+    mkdirSync(registryPath, { recursive: true });
+
+    const firstDeleteRes = await reloadedAfterPut.request("/api/secrets/provider.retry.apiKey", {
+      method: "DELETE",
+    });
+    expect(firstDeleteRes.status).toBe(500);
+
+    rmSync(registryPath, { recursive: true, force: true });
+    writeFileSync(
+      registryPath,
+      `${JSON.stringify({ keys: ["provider.retry.apiKey"] }, null, 2)}\n`,
+    );
+
+    const retryDeleteRes = await reloadedAfterPut.request("/api/secrets/provider.retry.apiKey", {
+      method: "DELETE",
+    });
+    expect(retryDeleteRes.status).toBe(200);
+
+    const reloadedAfterDelete = buildApp();
+    const getAfterDeleteReload = await reloadedAfterDelete.request("/api/secrets");
+    expect(getAfterDeleteReload.status).toBe(200);
+    expect(SecretsStatus.parse(await getAfterDeleteReload.json()).providerKeys).toEqual([]);
   });
 });

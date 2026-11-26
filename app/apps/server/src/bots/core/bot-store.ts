@@ -227,18 +227,13 @@ function normalizeStepParamsJson(
   return { paramsJson: JSON.stringify(parsed), mediaParams: null };
 }
 
-function assertRouteStepBindingAllowed(
-  step: {
-    readonly seq: number;
-    readonly slot: BotRouteStepSlot;
-    readonly requiredCaps: readonly string[];
-    readonly mediaParams: BotMediaStepParams | null;
-  },
+function assertRouteStepHarnessCompatible(
+  slot: string,
   harness: string,
-  maxSeq: number,
+  requiredCaps: readonly string[],
 ): void {
-  const requiresMcp = step.requiredCaps.some((cap) => cap.toLowerCase() === "mcp");
-  if (step.slot === "bot_media") {
+  const requiresMcp = requiredCaps.some((cap) => cap.toLowerCase() === "mcp");
+  if (slot === "bot_media") {
     if (harness !== "http-media") {
       throw new BotStoreError(
         "invalid_route_step_harness",
@@ -251,24 +246,37 @@ function assertRouteStepBindingAllowed(
         "Route step slot 'bot_media' cannot require 'mcp' capability",
       );
     }
-    if (step.mediaParams?.kind === "video" && step.seq !== maxSeq) {
-      throw new BotStoreError(
-        "queued_media_must_be_last_step",
-        "Queued video bot_media step must be the last step in the pipeline",
-      );
-    }
     return;
   }
   if (harness === "http-media") {
     throw new BotStoreError(
       "invalid_route_step_harness",
-      `Route step slot '${step.slot}' cannot use 'http-media' harness`,
+      `Route step slot '${slot}' cannot use 'http-media' harness`,
     );
   }
   if (HTTP_TEXT_NO_MCP_HARNESSES.has(harness) && requiresMcp) {
     throw new BotStoreError(
       "mcp_unsupported_for_harness",
-      `Harness '${harness}' on slot '${step.slot}' does not support 'mcp' capability`,
+      `Harness '${harness}' on slot '${slot}' does not support 'mcp' capability`,
+    );
+  }
+}
+
+function assertRouteStepBindingAllowed(
+  step: {
+    readonly seq: number;
+    readonly slot: BotRouteStepSlot;
+    readonly requiredCaps: readonly string[];
+    readonly mediaParams: BotMediaStepParams | null;
+  },
+  harness: string,
+  maxSeq: number,
+): void {
+  assertRouteStepHarnessCompatible(step.slot, harness, step.requiredCaps);
+  if (step.slot === "bot_media" && step.mediaParams?.kind === "video" && step.seq !== maxSeq) {
+    throw new BotStoreError(
+      "queued_media_must_be_last_step",
+      "Queued video bot_media step must be the last step in the pipeline",
     );
   }
 }
@@ -359,6 +367,30 @@ export class BotStore {
       const existed = this.db
         .prepare("SELECT binding_id FROM provider_bindings WHERE binding_id = ?")
         .get(parsed.bindingId);
+      const hasRouteSteps = Boolean(
+        this.db
+          .prepare(
+            "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bot_route_steps'",
+          )
+          .get(),
+      );
+      if (existed && hasRouteSteps) {
+        const referencingSteps = this.db
+          .prepare(
+            "SELECT DISTINCT slot, required_caps_json FROM bot_route_steps WHERE binding_id = ?",
+          )
+          .all(parsed.bindingId) as Array<{
+          readonly slot: string;
+          readonly required_caps_json: unknown;
+        }>;
+        for (const step of referencingSteps) {
+          assertRouteStepHarnessCompatible(
+            String(step.slot),
+            parsed.harness,
+            parseRequiredCapsJson(step.required_caps_json),
+          );
+        }
+      }
       this.db
         .prepare(
           `INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter)
@@ -388,13 +420,6 @@ export class BotStore {
         for (const row of affected) {
           affectedBotIds.add(row.bot_id);
         }
-        const hasRouteSteps = Boolean(
-          this.db
-            .prepare(
-              "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bot_route_steps'",
-            )
-            .get(),
-        );
         if (hasRouteSteps) {
           const stepAffected = this.db
             .prepare(

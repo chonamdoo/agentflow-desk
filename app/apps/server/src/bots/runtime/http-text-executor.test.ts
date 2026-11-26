@@ -13,7 +13,7 @@ import type {
   PinnedTransportRequest,
 } from "../../security/pinned-https-stream";
 import type { DnsResolveAll } from "../../security/ssrf-policy";
-import { MemorySecretStore } from "../../services/secrets";
+import { MemorySecretStore, type SecretStore } from "../../services/secrets";
 import { ProviderSecretError } from "../media/provider-secret";
 import { createHttpTextBotModelExecutor, HttpTextExecutionError } from "./http-text-executor";
 
@@ -665,6 +665,214 @@ describe("http-text-executor", () => {
         expect(err.message).not.toContain("Normal looking answer");
       }
     } finally {
+      await fixture.close();
+    }
+  });
+
+  it("refuses echoed short 1-7 char API keys in completion content and JSON metadata", async () => {
+    const shortKey = "k123";
+    let mode: "content" | "metadata" = "content";
+
+    const fixture = await startLoopbackServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (mode === "content") {
+        res.end(
+          JSON.stringify({
+            model: "llama-3.3-70b",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: `Echoed short key: ${shortKey}`,
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          model: "llama-3.3-70b",
+          meta: { token: shortKey },
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "Clean reply",
+              },
+            },
+          ],
+        }),
+      );
+    });
+
+    try {
+      const secrets = new MemorySecretStore();
+      await secrets.set("provider.venice.apiKey", shortKey);
+
+      const executor = createHttpTextBotModelExecutor({
+        secrets,
+        settings: () => ({ providers: { httpEndpointHosts: [] } }),
+      });
+
+      for (const nextMode of ["content", "metadata"] as const) {
+        mode = nextMode;
+        let caught: unknown;
+        try {
+          await executor.execute({
+            bot: TEST_BOT,
+            binding: {
+              harness: "openai-compat",
+              model: "llama-3.3-70b",
+              authMode: "vault_ref",
+              endpoint: `${fixture.baseUrl}/v1`,
+              vaultRef: "vault:provider.venice.apiKey",
+            },
+            prompt: "Return text",
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(HttpTextExecutionError);
+        const err = caught as HttpTextExecutionError;
+        expect(err.code).toBe("provider_secret_echoed_in_response");
+        expect(err.message).not.toContain(shortKey);
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("bounds slow SecretStore.get by AbortSignal and single request timeoutMs deadline", async () => {
+    const timers: NodeJS.Timeout[] = [];
+    let requestsReceived = 0;
+
+    const fixture = await startLoopbackServer((_req, res) => {
+      requestsReceived += 1;
+      const timer = setTimeout(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              model: "slow-model",
+              choices: [{ message: { role: "assistant", content: "too late" } }],
+            }),
+          );
+        }
+      }, 5_000);
+      timer.unref();
+      timers.push(timer);
+    });
+
+    const createSlowSecrets = (delayMs: number, value: string): SecretStore => ({
+      backend: "keyring",
+      async get() {
+        return await new Promise<string | null>((resolve) => {
+          const timer = setTimeout(() => resolve(value), delayMs);
+          timer.unref();
+          timers.push(timer);
+        });
+      },
+      async set() {
+        return;
+      },
+      async delete() {
+        return;
+      },
+    });
+
+    try {
+      const stalledExecutor = createHttpTextBotModelExecutor({
+        secrets: createSlowSecrets(5_000, "sk-slow-keychain-secret-1234"),
+        settings: () => ({ providers: { httpEndpointHosts: [] } }),
+      });
+
+      const controller = new AbortController();
+      const abortTimer = setTimeout(() => controller.abort(), 30);
+      timers.push(abortTimer);
+      const abortStartedAt = Date.now();
+
+      let abortErr: unknown;
+      try {
+        await stalledExecutor.execute({
+          bot: TEST_BOT,
+          binding: {
+            harness: "openai-compat",
+            model: "slow-model",
+            authMode: "vault_ref",
+            endpoint: `${fixture.baseUrl}/v1`,
+            vaultRef: "vault:provider.venice.apiKey",
+          },
+          prompt: "Abort during keychain lookup",
+          timeoutMs: 5_000,
+          signal: controller.signal,
+        });
+      } catch (err) {
+        abortErr = err;
+      }
+
+      const abortElapsedMs = Date.now() - abortStartedAt;
+      expect(abortErr).toBeInstanceOf(HttpTextExecutionError);
+      expect((abortErr as HttpTextExecutionError).code).toBe("transfer_aborted");
+      expect(abortElapsedMs).toBeLessThan(1_000);
+      expect(requestsReceived).toBe(0);
+
+      const timeoutStartedAt = Date.now();
+      let timeoutErr: unknown;
+      try {
+        await stalledExecutor.execute({
+          bot: TEST_BOT,
+          binding: {
+            harness: "openai-compat",
+            model: "slow-model",
+            authMode: "vault_ref",
+            endpoint: `${fixture.baseUrl}/v1`,
+            vaultRef: "vault:provider.venice.apiKey",
+          },
+          prompt: "Timeout during keychain lookup",
+          timeoutMs: 60,
+        });
+      } catch (err) {
+        timeoutErr = err;
+      }
+
+      const timeoutElapsedMs = Date.now() - timeoutStartedAt;
+      expect(timeoutErr).toBeInstanceOf(HttpTextExecutionError);
+      expect((timeoutErr as HttpTextExecutionError).code).toBe("transfer_timeout");
+      expect(timeoutElapsedMs).toBeLessThan(1_000);
+      expect(requestsReceived).toBe(0);
+
+      const partialSlowExecutor = createHttpTextBotModelExecutor({
+        secrets: createSlowSecrets(60, "sk-partial-slow-secret-1234"),
+        settings: () => ({ providers: { httpEndpointHosts: [] } }),
+      });
+      const sharedDeadlineStart = Date.now();
+      let sharedDeadlineErr: unknown;
+      try {
+        await partialSlowExecutor.execute({
+          bot: TEST_BOT,
+          binding: {
+            harness: "openai-compat",
+            model: "slow-model",
+            authMode: "vault_ref",
+            endpoint: `${fixture.baseUrl}/v1`,
+            vaultRef: "vault:provider.venice.apiKey",
+          },
+          prompt: "Keychain consumes part of budget before stalled HTTP call",
+          timeoutMs: 120,
+        });
+      } catch (err) {
+        sharedDeadlineErr = err;
+      }
+
+      const sharedDeadlineElapsedMs = Date.now() - sharedDeadlineStart;
+      expect(sharedDeadlineErr).toBeInstanceOf(HttpTextExecutionError);
+      expect((sharedDeadlineErr as HttpTextExecutionError).code).toBe("transfer_timeout");
+      expect(sharedDeadlineElapsedMs).toBeLessThan(1_000);
+      expect(requestsReceived).toBe(1);
+    } finally {
+      for (const t of timers) clearTimeout(t);
       await fixture.close();
     }
   });

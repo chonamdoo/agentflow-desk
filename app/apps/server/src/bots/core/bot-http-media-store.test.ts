@@ -572,4 +572,107 @@ describe("provider_bindings adapter, bot_route_steps bot_media/paramsJson & coex
       opened.close();
     }
   });
+
+  it("rejects updating a provider binding harness when referenced by incompatible bot_route_steps", () => {
+    const opened = openDatabase(":memory:");
+    const store = new BotStore(opened.client, {
+      skipSchemaInit: true,
+      allowedEndpointHosts: ["api.venice.ai"],
+    });
+    try {
+      seedBindings(store);
+      const bot = seedBot(store);
+
+      store.setBotRouteSteps(bot.botId, [
+        {
+          seq: 1,
+          stepKey: "research",
+          slot: "bot_turn",
+          bindingId: "bind_cli",
+          requiredCaps: ["mcp"],
+        },
+        {
+          seq: 2,
+          stepKey: "draft",
+          slot: "bot_draft",
+          bindingId: "bind_compat",
+        },
+        {
+          seq: 3,
+          stepKey: "hero-image",
+          slot: "bot_media",
+          bindingId: "bind_media",
+          paramsJson: JSON.stringify({ kind: "image" }),
+        },
+      ]);
+
+      const epochBefore = store.getBot(bot.botId)?.policyEpoch;
+      const mediaBefore = store.getProviderBinding("bind_media");
+      const compatBefore = store.getProviderBinding("bind_compat");
+      const cliBefore = store.getProviderBinding("bind_cli");
+
+      assertBotStoreError(
+        () =>
+          store.upsertProviderBinding({
+            bindingId: "bind_media",
+            harness: "openai-compat",
+            model: "llama-3.3-70b",
+            authMode: "vault_ref",
+            vaultRef: "vault:provider.venice.apiKey",
+            endpoint: REMOTE_VENICE_ENDPOINT,
+            adapter: null,
+          }),
+        "invalid_route_step_harness",
+      );
+      expect(store.getProviderBinding("bind_media")).toEqual(mediaBefore);
+      expect(store.getBot(bot.botId)?.policyEpoch).toBe(epochBefore);
+
+      assertBotStoreError(
+        () =>
+          store.upsertProviderBinding({
+            bindingId: "bind_compat",
+            harness: "http-media",
+            model: "wan-2.5",
+            authMode: "vault_ref",
+            vaultRef: "vault:provider.venice.apiKey",
+            endpoint: REMOTE_VENICE_ENDPOINT,
+            adapter: "venice",
+          }),
+        "invalid_route_step_harness",
+      );
+      expect(store.getProviderBinding("bind_compat")).toEqual(compatBefore);
+      expect(store.getBot(bot.botId)?.policyEpoch).toBe(epochBefore);
+
+      assertBotStoreError(
+        () =>
+          store.upsertProviderBinding({
+            bindingId: "bind_cli",
+            harness: "openai-compat",
+            model: "llama-3.3-70b",
+            authMode: "vault_ref",
+            vaultRef: "vault:provider.venice.apiKey",
+            endpoint: REMOTE_VENICE_ENDPOINT,
+            adapter: null,
+          }),
+        "mcp_unsupported_for_harness",
+      );
+      expect(store.getProviderBinding("bind_cli")).toEqual(cliBefore);
+      expect(store.getBot(bot.botId)?.policyEpoch).toBe(epochBefore);
+
+      const updatedMedia = store.upsertProviderBinding({
+        bindingId: "bind_media",
+        harness: "http-media",
+        model: "wan-2.6",
+        authMode: "vault_ref",
+        vaultRef: "vault:provider.venice.apiKey",
+        endpoint: REMOTE_VENICE_ENDPOINT,
+        adapter: "venice-v2",
+      });
+      expect(updatedMedia.model).toBe("wan-2.6");
+      expect(store.getProviderBinding("bind_media")).toEqual(updatedMedia);
+      expect(store.getBot(bot.botId)?.policyEpoch).toBe((epochBefore ?? 0) + 1);
+    } finally {
+      opened.close();
+    }
+  });
 });
