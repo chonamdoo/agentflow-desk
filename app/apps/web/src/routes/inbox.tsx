@@ -28,6 +28,7 @@ import type { KeyValueItem } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
   groupInbox,
   type InboxFilter,
@@ -43,11 +44,11 @@ const NO_ITEMS: InboxItem[] = [];
 
 const conflictFilters: ReadonlySet<InboxFilter> = new Set(["all", "asks"]);
 
-const FILTERS: { id: InboxFilter; label: string; icon?: ReactNode }[] = [
-  { id: "all", label: "All" },
-  { id: "asks", label: "Needs an answer", icon: <User className="size-3.5" /> },
-  { id: "reviews", label: "Reviews", icon: <CheckCircle2 className="size-3.5" /> },
-  { id: "problems", label: "Problems", icon: <AlertCircle className="size-3.5" /> },
+const FILTERS: { id: InboxFilter; labelKey: MessageKey; icon?: ReactNode }[] = [
+  { id: "all", labelKey: "inbox.filterAll" },
+  { id: "asks", labelKey: "inbox.filterAsks", icon: <User className="size-3.5" /> },
+  { id: "reviews", labelKey: "inbox.filterReviews", icon: <CheckCircle2 className="size-3.5" /> },
+  { id: "problems", labelKey: "inbox.filterProblems", icon: <AlertCircle className="size-3.5" /> },
 ];
 
 const CANONICAL_INBOX_KINDS: readonly InboxItemKind[] = [
@@ -65,6 +66,7 @@ const CANONICAL_INBOX_KINDS: readonly InboxItemKind[] = [
 const failedRuns = (n: number) => `${n} failed run${n === 1 ? "" : "s"}`;
 
 function DismissFailedRuns({ items }: { items: InboxItem[] }) {
+  const { t } = useI18n();
   const dismiss = useBulkDismiss(failedRuns);
   const notices = splitForDismiss(items).dismiss;
   if (notices.length < 2) return null;
@@ -76,14 +78,15 @@ function DismissFailedRuns({ items }: { items: InboxItem[] }) {
       onClick={() => dismiss.mutate(notices)}
       disabled={dismiss.isPending}
     >
-      Dismiss all
+      {t("inbox.dismissAll")}
     </Button>
   );
 }
 
 function InboxLoading() {
+  const { t } = useI18n();
   return (
-    <div role="status" aria-label="Loading the inbox" aria-busy className="space-y-5">
+    <div role="status" aria-label={t("inbox.loadingAria")} aria-busy className="space-y-5">
       <Skeleton className="h-3 w-28" />
       <Skeleton className="h-24 w-full rounded-xl" />
       <Skeleton className="h-24 w-full rounded-xl" />
@@ -102,6 +105,7 @@ function InboxInspector({
   onSelectNext: () => void;
 }) {
   const project = useProject(item?.projectId);
+  const { t } = useI18n();
   const kindCounts = new Map<InboxItemKind, number>();
   for (const entry of openItems) {
     kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1);
@@ -117,29 +121,49 @@ function InboxInspector({
   const kvItems: KeyValueItem[] =
     item && spec
       ? [
-          { key: "kind", label: "Kind", value: <span className="mono">{spec.label}</span> },
+          {
+            key: "kind",
+            label: t("inbox.kvKind"),
+            value: <span className="mono">{spec.label}</span>,
+          },
           {
             key: "source",
-            label: "Source",
-            value: isAf ? "af ledger · computed" : "agent notice",
+            label: t("inbox.kvSource"),
+            value: isAf ? t("inbox.sourceAf") : t("inbox.sourceAgent"),
           },
-          { key: "project", label: "Project", value: project?.name ?? "Global" },
-          { key: "status", label: "Status", value: item.status },
-          { key: "priority", label: "Priority", value: item.priority },
-          { key: "created", label: "Opened", value: ago(item.createdAt) },
-          { key: "opens", label: "Opens on", value: spec.opensOn },
-          { key: "resolves", label: "Resolves via", value: spec.resolvesVia },
+          {
+            key: "project",
+            label: t("inbox.kvProject"),
+            value: project?.name ?? t("inbox.global"),
+          },
+          { key: "status", label: t("inbox.kvStatus"), value: item.status },
+          { key: "priority", label: t("inbox.kvPriority"), value: item.priority },
+          { key: "created", label: t("inbox.kvOpened"), value: ago(item.createdAt) },
+          { key: "opens", label: t("inbox.kvOpensOn"), value: spec.opensOn },
+          { key: "resolves", label: t("inbox.kvResolvesVia"), value: spec.resolvesVia },
           ...(op
-            ? [{ key: "op", label: "Ledger op", value: <span className="mono">af {op}</span> }]
+            ? [
+                {
+                  key: "op",
+                  label: t("inbox.kvLedgerOp"),
+                  value: <span className="mono">af {op}</span>,
+                },
+              ]
             : []),
           ...(item.pr
-            ? [{ key: "pr", label: "PR", value: <span className="mono">#{item.pr.number}</span> }]
+            ? [
+                {
+                  key: "pr",
+                  label: t("inbox.kvPr"),
+                  value: <span className="mono">#{item.pr.number}</span>,
+                },
+              ]
             : []),
           ...(item.issue
             ? [
                 {
                   key: "issue",
-                  label: "Issue",
+                  label: t("inbox.kvIssue"),
                   value: <span className="mono">#{item.issue.number}</span>,
                 },
               ]
@@ -150,11 +174,11 @@ function InboxInspector({
   return (
     <aside
       data-testid="inbox-inspector"
-      aria-label="Decision inspector"
+      aria-label={t("inbox.inspectorTitle")}
       className="space-y-4 rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1)] xl:sticky xl:top-5"
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="t-kicker text-[var(--fg3)]">Decision inspector</span>
+        <span className="t-kicker text-[var(--fg3)]">{t("inbox.inspectorTitle")}</span>
         <span
           data-testid="inbox-inspector-af-badge"
           className="badge plain"
@@ -176,19 +200,16 @@ function InboxInspector({
                 className="badge plain"
                 style={{ "--tone": "var(--idle)" } as React.CSSProperties}
               >
-                {isAf ? "af · computed" : "notice"}
+                {isAf ? t("inbox.badgeAf") : t("inbox.badgeNotice")}
               </span>
             </div>
           </div>
 
-          <AuthoritySummary heading="Verified summary · ledger metadata" items={kvItems} />
+          <AuthoritySummary heading={t("inbox.verifiedSummary")} items={kvItems} />
 
           <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
-            <span className="bh">Authority boundary</span>
-            <p className="m-0">
-              Bot text in the queue is untrusted context. Decisions rely on the verified summary
-              fields above.
-            </p>
+            <span className="bh">{t("inbox.authorityBoundary")}</span>
+            <p className="m-0">{t("inbox.authorityBody")}</p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -202,26 +223,24 @@ function InboxInspector({
               }
             >
               <ArrowDown className="size-3" />
-              Focus in queue
+              {t("inbox.focusInQueue")}
             </Button>
             {openItems.length > 1 && (
               <Button size="xs" variant="ghost" onClick={onSelectNext}>
-                Next waiting
+                {t("inbox.nextWaiting")}
               </Button>
             )}
           </div>
         </div>
       ) : (
-        <p className="text-xs leading-relaxed text-[var(--fg3)]">
-          Select an inbox item to inspect its verified ledger metadata and resolution rule.
-        </p>
+        <p className="text-xs leading-relaxed text-[var(--fg3)]">{t("inbox.inspectorEmpty")}</p>
       )}
 
       <div
         className="border-t border-[var(--line,var(--border))] pt-3"
         data-testid="inbox-kind-breakdown"
       >
-        <div className="mb-2 t-kicker text-[var(--fg4)]">9 inbox item kinds</div>
+        <div className="mb-2 t-kicker text-[var(--fg4)]">{t("inbox.kindsHeading")}</div>
         <div className="flex flex-wrap gap-1.5">
           {CANONICAL_INBOX_KINDS.map((kind) => {
             const count = kindCounts.get(kind) ?? 0;
@@ -251,6 +270,7 @@ function InboxInspector({
 export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const client = useClient();
   const { data: snapshot } = useSnapshot();
+  const { t } = useI18n();
   const loaded = snapshot !== undefined;
   const items = snapshot?.inbox ?? NO_ITEMS;
   const [filter, setFilter] = useState<InboxFilter>("all");
@@ -322,8 +342,10 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     <>
       <PageHeader
         icon={<Inbox />}
-        title="Inbox"
-        meta={countKnown("all") ? `${counts.all} waiting on you` : "Loading…"}
+        title={t("inbox.title")}
+        meta={
+          countKnown("all") ? t("inbox.waitingMeta", { count: counts.all }) : t("inbox.loading")
+        }
         actions={<DismissView items={viewItems} alsoStaying={viewConflicts} />}
       />
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
@@ -347,7 +369,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                       )}
                     >
                       {f.icon}
-                      <span>{f.label}</span>
+                      <span>{t(f.labelKey)}</span>
                       {countKnown(f.id) && (
                         <span
                           className={cn(
@@ -364,9 +386,9 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               </div>
               {body === "list" && (
                 <p className="mb-5 text-2xs text-muted-foreground">
-                  Waiting causes stay separated by filter. Computed{" "}
-                  <code className="font-mono text-3xs">af</code> items resolve only through{" "}
-                  <code className="font-mono text-3xs">af</code> actions and cannot be dismissed.
+                  {t("inbox.ruleBefore")} <code className="font-mono text-3xs">af</code>{" "}
+                  {t("inbox.ruleMid")} <code className="font-mono text-3xs">af</code>{" "}
+                  {t("inbox.ruleAfter")}
                 </p>
               )}
 
@@ -375,7 +397,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               ) : body === "conflicts-error" ? (
                 <EmptyState
                   icon={<AlertTriangle />}
-                  title="Couldn't check for merge conflicts"
+                  title={t("inbox.conflictsError")}
                   className="py-24"
                   action={
                     <Button
@@ -384,22 +406,26 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                       onClick={() => void conflicts.refetch()}
                       disabled={conflicts.isFetching}
                     >
-                      Try again
+                      {t("inbox.tryAgain")}
                     </Button>
                   }
                 >
                   {conflicts.error?.message}
                 </EmptyState>
               ) : body === "empty" ? (
-                <EmptyState icon={<CheckCheck />} title="You're all caught up" className="py-24">
-                  Questions, approvals, PRs ready for review and failed runs show up here.
+                <EmptyState
+                  icon={<CheckCheck />}
+                  title={t("inbox.caughtUpTitle")}
+                  className="py-24"
+                >
+                  {t("inbox.caughtUpBody")}
                 </EmptyState>
               ) : (
                 <div className="space-y-9">
                   {showConflicts && (
                     <section>
                       <SectionLabel className="mb-3">
-                        Conflicts · {conflictList.length}
+                        {t("inbox.conflictsSection", { count: conflictList.length })}
                       </SectionLabel>
                       <div className="space-y-4">
                         {conflictList.map((c) => (
@@ -419,7 +445,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                     <section key={g.id}>
                       <div className="mb-3 flex items-center gap-2">
                         <SectionLabel>
-                          {g.title} · {g.items.length}
+                          {t(`inbox.group.${g.id}`)} · {g.items.length}
                         </SectionLabel>
                         {g.id === "run_failed" && <DismissFailedRuns items={g.items} />}
                       </div>
@@ -441,7 +467,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
 
               {resolved.length > 0 && (
                 <section className="mt-12">
-                  <SectionLabel className="mb-3">Recently resolved</SectionLabel>
+                  <SectionLabel className="mb-3">{t("inbox.recentlyResolved")}</SectionLabel>
                   <div className="space-y-3">
                     {resolved.map((item) => (
                       <InboxEntry

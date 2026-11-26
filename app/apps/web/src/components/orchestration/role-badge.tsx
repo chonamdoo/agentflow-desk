@@ -1,11 +1,12 @@
 import type { Role } from "@codeden/contracts";
 import { Bot, Lock } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
-const roleText: Record<Exclude<Role, "agent">, { label: string; short: string }> = {
-  orchestrator: { label: "Orchestrator", short: "Orchestrator" },
-  pm: { label: "Project manager", short: "PM" },
+const roleTextKey: Record<Exclude<Role, "agent">, { label: MessageKey; short: MessageKey }> = {
+  orchestrator: { label: "role.orchestrator", short: "role.orchestrator" },
+  pm: { label: "role.pm", short: "role.pmShort" },
 };
 
 /** The pill a role badge is drawn in (also used for the other message senders). */
@@ -21,8 +22,9 @@ export function RoleBadge({
   short?: boolean;
   className?: string;
 }) {
+  const { t } = useI18n();
   if (role === "agent") return null;
-  const text = roleText[role];
+  const text = roleTextKey[role];
   const pmTone =
     role === "pm"
       ? "border-[color-mix(in_oklch,var(--sealed,oklch(0.720_0.170_278))_34%,transparent)] bg-[color-mix(in_oklch,var(--sealed,oklch(0.720_0.170_278))_12%,transparent)] text-[var(--sealed,oklch(0.720_0.170_278))]"
@@ -30,12 +32,13 @@ export function RoleBadge({
   return (
     <span className={cn(badgePill, pmTone, className)} data-role={role}>
       <Bot className="size-3" />
-      {short ? text.short : text.label}
+      {t(short ? text.short : text.label)}
     </span>
   );
 }
 
 export function ReadOnlyBadge({ className }: { className?: string }) {
+  const { t } = useI18n();
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -46,12 +49,10 @@ export function ReadOnlyBadge({ className }: { className?: string }) {
           )}
           data-testid="read-only-badge"
         >
-          <Lock className="size-3" /> Read-only
+          <Lock className="size-3" /> {t("role.readonly")}
         </span>
       </TooltipTrigger>
-      <TooltipContent className="max-w-64">
-        Reads the repo and runs read-only commands. Changes happen in agent sessions it starts.
-      </TooltipContent>
+      <TooltipContent className="max-w-64">{t("role.readonlyTip")}</TooltipContent>
     </Tooltip>
   );
 }

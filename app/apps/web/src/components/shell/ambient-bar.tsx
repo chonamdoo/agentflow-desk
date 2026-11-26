@@ -29,6 +29,7 @@ import { usageKeys, useUsageApi } from "@/components/usage/api";
 import { PROVIDER_NAMES } from "@/components/usage/format";
 import { isMockMode, serverOrigin, useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -54,6 +55,7 @@ export function AmbientTopBar({
   enableLiveEstopStatus?: boolean;
 }) {
   const { data: snapshot } = useSnapshot();
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const [estopDialogOpen, setEstopDialogOpen] = useState(false);
@@ -95,7 +97,7 @@ export function AmbientTopBar({
         nextActive ? "shell_ambient_estop_engage" : "shell_ambient_estop_release",
       );
       if (!result.ok) {
-        toast.error(nextActive ? "Could not engage E-Stop" : "Could not release E-Stop", {
+        toast.error(nextActive ? t("ambient.estopEngageError") : t("ambient.estopReleaseError"), {
           description: result.error,
         });
         return;
@@ -105,7 +107,7 @@ export function AmbientTopBar({
       setEstopDialogOpen(false);
       setReleaseConfirmed(false);
       toast[result.estop ? "warning" : "success"](
-        result.estop ? "Global E-Stop engaged" : "Global E-Stop released",
+        result.estop ? t("ambient.estopEngagedToast") : t("ambient.estopReleasedToast"),
       );
     } finally {
       setEstopBusy(false);
@@ -131,7 +133,7 @@ export function AmbientTopBar({
               className="inline-flex items-center gap-1.5 rounded-full bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] px-2.5 py-0.5 text-2xs font-semibold text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_36%,transparent)]"
             >
               <AlertTriangle className="size-3 shrink-0" />
-              <span>E-Stop latched</span>
+              <span>{t("ambient.estopLatched")}</span>
             </span>
           ) : (
             <span className="inline-flex items-center gap-1.5 text-2xs text-muted-foreground tabular-nums">
@@ -144,7 +146,11 @@ export function AmbientTopBar({
                       : "var(--done, var(--status-done))",
                 }}
               />
-              <span>{runningCount > 0 ? `${runningCount} working` : "Ready"}</span>
+              <span>
+                {runningCount > 0
+                  ? t("ambient.workingCount", { count: runningCount })
+                  : t("ambient.ready")}
+              </span>
             </span>
           )}
 
@@ -162,7 +168,7 @@ export function AmbientTopBar({
               }}
             >
               <AlertCircle className="size-3 shrink-0" />
-              <span>Needs you · {openInbox.length}</span>
+              <span>{t("ambient.needsYou", { count: openInbox.length })}</span>
             </Link>
           )}
 
@@ -178,7 +184,7 @@ export function AmbientTopBar({
                   "inset 0 0 0 1px color-mix(in oklch, var(--needs, var(--status-waiting)) 28%, transparent)",
               }}
             >
-              Hold · {afHold.mode}
+              {t("ambient.hold", { mode: afHold.mode })}
             </span>
           )}
 
@@ -196,7 +202,7 @@ export function AmbientTopBar({
               }}
             >
               <Shield className="size-3 shrink-0" />
-              <span>Grade {limitedGrade}</span>
+              <span>{t("ambient.grade", { grade: limitedGrade })}</span>
             </span>
           )}
         </div>
@@ -225,7 +231,7 @@ export function AmbientTopBar({
             )}
           >
             <Square className="size-2.5 fill-current" />
-            <span>{estopActive ? "Release E-Stop" : "E-Stop"}</span>
+            <span>{estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}</span>
           </button>
         </div>
       </div>
@@ -235,21 +241,18 @@ export function AmbientTopBar({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-[var(--failed,var(--status-failed))]">
               <AlertTriangle className="size-4 shrink-0" />
-              {estopActive ? "Global E-Stop active (latched)" : "Engage Global E-Stop"}
+              {estopActive ? t("ambient.estopActiveTitle") : t("ambient.estopEngageTitle")}
             </DialogTitle>
             <DialogDescription>
-              {estopActive
-                ? "Pending approvals, channel tickets, and broker tokens are voided. Releasing requires two explicit steps."
-                : "Immediately halts all bot turns, broker tokens, and routine dispatches. Fail-closed across restarts."}
+              {estopActive ? t("ambient.estopActiveDesc") : t("ambient.estopEngageDesc")}
             </DialogDescription>
           </DialogHeader>
 
           <div className="rounded-lg border border-border bg-[var(--sunk,var(--muted))] p-3 text-xs text-muted-foreground">
-            <div className="font-medium text-foreground">Safety boundary</div>
+            <div className="font-medium text-foreground">{t("ambient.safetyBoundary")}</div>
             <p className="mt-1 leading-relaxed">
-              Global E-Stop never mutates the <code className="font-mono">af</code> ledger directly.
-              Coding run cancellation is performed strictly via{" "}
-              <code className="font-mono">af abort</code>.
+              {t("ambient.safetyBoundaryBeforeAf")} <code className="font-mono">af</code>{" "}
+              {t("ambient.safetyBoundaryMid")} <code className="font-mono">af abort</code>.
             </p>
           </div>
 
@@ -262,9 +265,7 @@ export function AmbientTopBar({
                 data-testid="ambient-estop-step1"
                 onClick={() => setReleaseConfirmed((v) => !v)}
               >
-                {releaseConfirmed
-                  ? "Step 1 confirmed — intent verified"
-                  : "Step 1 — Confirm intent to release E-Stop"}
+                {releaseConfirmed ? t("ambient.estopStep1Confirmed") : t("ambient.estopStep1")}
               </Button>
               <Button
                 type="button"
@@ -275,7 +276,7 @@ export function AmbientTopBar({
                 onClick={() => void handleToggleEstop(false)}
               >
                 <Lock className="size-3.5" />
-                Step 2 — Release E-Stop
+                {t("ambient.estopStep2")}
               </Button>
             </div>
           ) : (
@@ -286,7 +287,7 @@ export function AmbientTopBar({
                 disabled={estopBusy}
                 onClick={() => setEstopDialogOpen(false)}
               >
-                Cancel
+                {t("ambient.cancel")}
               </Button>
               <Button
                 type="button"
@@ -296,7 +297,7 @@ export function AmbientTopBar({
                 onClick={() => void handleToggleEstop(true)}
               >
                 <Square className="size-3 fill-current" />
-                Engage E-Stop
+                {t("ambient.engageEstop")}
               </Button>
             </DialogFooter>
           )}
@@ -351,17 +352,11 @@ function summarizeProviderQuotas(windows: readonly RateLimitWindow[]): QuotaSumm
   });
 }
 
-function footerHint(pathname: string): string {
-  if (pathname === "/") {
-    return "Orchestrator is read-only · code changes happen in worker sessions";
-  }
-  if (pathname.startsWith("/search")) {
-    return "Search is read-only · includes archived sessions";
-  }
-  if (pathname.endsWith("/new")) {
-    return "Draft session · nothing is created until you send";
-  }
-  return "Single-core ledger verified · UI never invents state";
+function footerHintKey(pathname: string) {
+  if (pathname === "/") return "ambient.hintHome" as const;
+  if (pathname.startsWith("/search")) return "ambient.hintSearch" as const;
+  if (pathname.endsWith("/new")) return "ambient.hintNew" as const;
+  return "ambient.hintDefault" as const;
 }
 
 export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boolean } = {}) {
@@ -370,6 +365,7 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const client = useClient();
   const usageApi = useUsageApi();
   const { data: snapshot } = useSnapshot();
+  const { t } = useI18n();
   const [showUsed, setShowUsed] = useState(false);
 
   const shouldFetchQuota =
@@ -408,7 +404,11 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const dotColor =
     socket === "open" ? "var(--done)" : socket === "connecting" ? "var(--needs)" : "var(--failed)";
   const connectionLabel =
-    socket === "open" ? "Ready" : socket === "connecting" ? "Connecting" : "Offline";
+    socket === "open"
+      ? t("ambient.ready")
+      : socket === "connecting"
+        ? t("ambient.connecting")
+        : t("ambient.offline");
 
   return (
     <footer
@@ -421,13 +421,9 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
       </span>
 
       {limitedGrade && (
-        <span
-          className="sb"
-          data-testid="statusbar-grade"
-          title="Containment grade for active scopes"
-        >
+        <span className="sb" data-testid="statusbar-grade" title={t("ambient.gradeTitle")}>
           <Shield className="size-3 text-fg3" />
-          <span>Grade {limitedGrade}</span>
+          <span>{t("ambient.grade", { grade: limitedGrade })}</span>
         </span>
       )}
 
@@ -437,14 +433,10 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
             type="button"
             data-testid="statusbar-quota-mode"
             onClick={() => setShowUsed((prev) => !prev)}
-            title={
-              showUsed
-                ? "Showing used quota — click to switch to remaining %"
-                : "Showing remaining quota — click to switch to used %"
-            }
+            title={showUsed ? t("ambient.quotaUsedTitle") : t("ambient.quotaRemainingTitle")}
             className="sb cursor-pointer border-0 bg-transparent p-0 text-fg4 transition-colors hover:text-fg2"
           >
-            <span>{showUsed ? "Used" : "Remaining"}</span>
+            <span>{showUsed ? t("ambient.used") : t("ambient.remaining")}</span>
             <ArrowUpDown className="size-2.5" />
           </button>
 
@@ -456,11 +448,23 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
                 (quota.remainingPercent !== null &&
                   quota.remainingPercent <= REMAINING_WARN_THRESHOLD));
             const displayPct = showUsed ? quota.usedPercent : quota.remainingPercent;
-            const resetNote = quota.resetsAt ? ` · resets ${until(quota.resetsAt)}` : "";
+            const resetNote = quota.resetsAt
+              ? t("ambient.resets", { time: until(quota.resetsAt) })
+              : "";
             const titleText =
               quota.remainingPercent !== null
-                ? `${quota.label} (${quota.windowLabel}): ${quota.remainingPercent}% remaining${resetNote}`
-                : `${quota.label} (${quota.windowLabel}): ${quota.status}${resetNote}`;
+                ? t("ambient.quotaRemainingTip", {
+                    label: quota.label,
+                    window: quota.windowLabel,
+                    pct: quota.remainingPercent,
+                    resetNote,
+                  })
+                : t("ambient.quotaStatusTip", {
+                    label: quota.label,
+                    window: quota.windowLabel,
+                    status: quota.status,
+                    resetNote,
+                  });
 
             return (
               <Link
@@ -490,7 +494,7 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
       )}
 
       <span className="hidden min-w-0 flex-1 truncate text-center text-fg4/80 xl:inline">
-        {footerHint(pathname)}
+        {t(footerHintKey(pathname))}
       </span>
       <span className="flex-1 xl:hidden" />
 
@@ -502,7 +506,9 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
           style={{ color: "var(--needs)" }}
         >
           <AlertCircle className="size-3 shrink-0" />
-          <span className="tabular-nums">Needs you {openInboxCount}</span>
+          <span className="tabular-nums">
+            {t("ambient.needsYouCompact", { count: openInboxCount })}
+          </span>
         </Link>
       )}
 
@@ -511,7 +517,7 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
         className={cn("sb tabular-nums", activeRuns > 0 ? "text-fg2" : "text-fg4")}
       >
         <Activity className="size-3 shrink-0" />
-        <span>Working {activeRuns}</span>
+        <span>{t("ambient.workingCompact", { count: activeRuns })}</span>
       </span>
 
       <AfGlobalHoldButton variant="statusbar" activeRuns={activeRuns} limitedGrade={limitedGrade} />

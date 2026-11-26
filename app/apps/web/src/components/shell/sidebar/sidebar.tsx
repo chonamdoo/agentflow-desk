@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { statusTone } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -80,12 +81,13 @@ function WaitingOnYou({
   sessions: Session[];
   projectName: (id: string | null) => string;
 }) {
+  const { t } = useI18n();
   if (sessions.length === 0) return null;
   return (
     <div className="mx-3 mt-2 rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_28%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_7%,var(--s1,var(--card)))] p-1 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
       <div className="flex items-center gap-2 px-2 pt-1 pb-0.5">
         <span className="text-3xs font-semibold tracking-[0.085em] text-[var(--needs,var(--status-waiting))] uppercase">
-          Waiting on you
+          {t("nav.waitingOnYou")}
         </span>
         <span className="ml-auto font-mono text-3xs font-semibold text-[var(--needs,var(--status-waiting))] tabular-nums">
           {sessions.length}
@@ -113,6 +115,7 @@ function WaitingOnYou({
 
 export function Sidebar({ width, onClose }: { width: number | string; onClose?: () => void }) {
   const { data } = useSnapshot();
+  const { t } = useI18n();
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
@@ -151,7 +154,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
             size="icon-sm"
             className="ml-auto shrink-0 text-muted-foreground"
             onClick={onClose}
-            aria-label="Close menu"
+            aria-label={t("nav.closeMenu")}
           >
             <X />
           </Button>
@@ -163,12 +166,12 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
                 size="icon-sm"
                 className="ml-auto shrink-0 text-muted-foreground"
                 onClick={toggleSidebar}
-                aria-label="Collapse sidebar"
+                aria-label={t("nav.collapseSidebar")}
               >
                 <PanelLeftClose />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>Collapse sidebar · Ctrl B</TooltipContent>
+            <TooltipContent>{t("nav.collapseSidebarTip")}</TooltipContent>
           </Tooltip>
         )}
       </div>
@@ -180,7 +183,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
           className="flex h-8 w-full min-w-0 items-center gap-2 rounded-[var(--r-md,9px)] bg-[var(--s1,var(--background))] px-2.5 text-[12.5px] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line-2,var(--sidebar-border))] transition-colors hover:bg-[var(--s2,var(--sidebar-accent))] hover:text-foreground pointer-coarse:h-10"
         >
           <Search className="size-3.5 shrink-0" />
-          <span className="min-w-0 truncate">Search or run…</span>
+          <span className="min-w-0 truncate">{t("nav.searchOrRun")}</span>
           <Hotkey keys="Ctrl K" className="ml-auto shrink-0" />
         </button>
       </div>
@@ -201,7 +204,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
               )}
             />
             <Bot className="size-3 shrink-0" />
-            <span>Orchestrator</span>
+            <span>{t("nav.orchestrator")}</span>
           </button>
           {branches.orchestrator && (
             <>
@@ -216,12 +219,12 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
                     showPip
                   />
                 </span>
-                <span className="min-w-0 flex-1 truncate font-medium">Orchestrator</span>
+                <span className="min-w-0 flex-1 truncate font-medium">{t("nav.orchestrator")}</span>
                 {orchestrator && <StatusDot status={orchestrator.status} />}
               </NavRow>
               <NavRow href="/think" link={{ to: "/think" }}>
                 <Lightbulb className="size-4 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate">Think / Ideas</span>
+                <span className="min-w-0 flex-1 truncate">{t("nav.think")}</span>
               </NavRow>
             </>
           )}
@@ -242,7 +245,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
               )}
             />
             <Cpu className="size-3 shrink-0" />
-            <span>Bots</span>
+            <span>{t("nav.bots")}</span>
           </button>
           {branches.bots && (
             <NavRow href="/bots" link={{ to: "/bots" }}>
@@ -256,7 +259,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
                   showPip
                 />
               </span>
-              <span className="min-w-0 flex-1 truncate font-medium">Bots</span>
+              <span className="min-w-0 flex-1 truncate font-medium">{t("nav.bots")}</span>
             </NavRow>
           )}
         </div>
@@ -266,7 +269,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         <div className="flex flex-col gap-0.5">
           <NavRow href="/inbox" link={{ to: "/inbox" }}>
             <Inbox className="size-4 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate">Inbox</span>
+            <span className="min-w-0 flex-1 truncate">{t("nav.inbox")}</span>
             {inbox.length > 0 && (
               <span
                 data-testid="sidebar-inbox-total-badge"
@@ -286,15 +289,15 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
               className="size-4 shrink-0 text-muted-foreground"
               data-testid="sidebar-channels"
             />
-            <span className="min-w-0 flex-1 truncate">Channels</span>
+            <span className="min-w-0 flex-1 truncate">{t("nav.channels")}</span>
           </NavRow>
           <NavRow href="/reports" link={{ to: "/reports" }}>
             <ChartColumnBig className="size-4 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate">Usage</span>
+            <span className="min-w-0 flex-1 truncate">{t("nav.usage")}</span>
           </NavRow>
           <NavRow href="/incidents" link={{ to: "/incidents" }}>
             <ShieldAlert className="size-4 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate">Incidents</span>
+            <span className="min-w-0 flex-1 truncate">{t("nav.incidents")}</span>
           </NavRow>
         </div>
       </nav>
@@ -307,40 +310,40 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
       >
         <div className="flex min-w-0 flex-col gap-1 px-3 pb-3">
           {pinned.length > 0 && (
-            <section aria-label="Pinned projects" className="flex flex-col gap-1">
+            <section aria-label={t("nav.pinnedProjects")} className="flex flex-col gap-1">
               <div className="flex h-7 items-center gap-1.5 pt-1 pl-2">
                 <Pin className="size-3 text-muted-foreground/70" />
-                <SectionLabel>Pinned</SectionLabel>
+                <SectionLabel>{t("nav.pinned")}</SectionLabel>
               </div>
               <SortableProjectGroup
                 projects={pinned}
                 sessions={data?.sessions ?? []}
-                label="Pinned"
+                label={t("nav.pinned")}
               />
             </section>
           )}
-          <section aria-label="Projects" className="flex flex-col gap-1">
+          <section aria-label={t("nav.projects")} className="flex flex-col gap-1">
             <div className={cn("flex h-7 items-center pl-2", pinned.length > 0 && "mt-2")}>
-              <SectionLabel>Projects</SectionLabel>
+              <SectionLabel>{t("nav.projects")}</SectionLabel>
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
                     variant="ghost"
                     size="icon-xs"
                     className="ml-auto text-muted-foreground"
-                    aria-label="Add project"
+                    aria-label={t("nav.addProject")}
                     onClick={() => openAddProject(true)}
                   >
                     <Plus />
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>Add a project</TooltipContent>
+                <TooltipContent>{t("nav.addAProject")}</TooltipContent>
               </Tooltip>
             </div>
             <SortableProjectGroup
               projects={others}
               sessions={data?.sessions ?? []}
-              label="Projects"
+              label={t("nav.projects")}
               fixedOrder={fixedOrder}
             />
           </section>
@@ -350,7 +353,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
               onClick={() => openAddProject(true)}
               className={cn(rowBase, "text-muted-foreground")}
             >
-              <FolderPlus className="size-4" /> Add your first project
+              <FolderPlus className="size-4" /> {t("nav.addFirstProject")}
             </button>
           )}
           {data && (
@@ -358,7 +361,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
               to="/setup"
               className="mt-2 px-2 text-3xs text-muted-foreground/60 hover:text-muted-foreground"
             >
-              Run first-time setup again
+              {t("nav.runSetupAgain")}
             </Link>
           )}
         </div>

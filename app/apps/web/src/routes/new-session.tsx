@@ -7,6 +7,7 @@ import { DraftOptions } from "@/components/composer/draft-options";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import { useStartDraft } from "@/components/project/use-start-draft";
+import { useI18n } from "@/lib/i18n";
 import { resolveDraftChoice } from "@/lib/new-session";
 import {
   useEnabledProviders,
@@ -27,6 +28,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const loaded = useSnapshot().data !== undefined;
   const project = useProject(projectId);
   const providers = useEnabledProviders();
+  const { t } = useI18n();
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
     "auto",
@@ -55,8 +57,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   if (!loaded) return null;
   if (!project) {
     return (
-      <EmptyState icon={<FolderX />} title="Project not found" className="flex-1">
-        It may have been archived.
+      <EmptyState icon={<FolderX />} title={t("newSession.notFoundTitle")} className="flex-1">
+        {t("newSession.notFoundBody")}
       </EmptyState>
     );
   }
@@ -73,24 +75,25 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           <div className="card mb-4 flex size-12 items-center justify-center text-[var(--fg3)]">
             <MessageSquareDashed className="size-5" />
           </div>
-          <h2 className="t-display text-[var(--fg)]">New session</h2>
+          <h2 className="t-display text-[var(--fg)]">{t("newSession.title")}</h2>
           <p className="t-body ink2 mt-2.5 max-w-[52ch]">
             {resolved.workspace === "repo_root"
-              ? "Describe the task. The agent works in the project folder itself: it isn't a git repository, so there is no worktree."
-              : "Describe the task. The agent works in its own worktree and branch."}{" "}
-            Nothing is created until you send.
+              ? t("newSession.descRepoRoot")
+              : t("newSession.descWorktree")}
           </p>
           <div
             data-testid="new-session-preflight"
             className="mt-5 flex flex-wrap items-center justify-center gap-2"
           >
             <span className="chip t-3xs font-mono" data-preflight="location">
-              {resolved.workspace === "repo_root" ? "Project folder" : "New worktree"}
+              {resolved.workspace === "repo_root"
+                ? t("newSession.projectFolder")
+                : t("newSession.newWorktree")}
             </span>
             <span className="chip t-3xs font-mono" data-preflight="model">
               {resolved.provider
                 ? `${resolved.model ?? resolved.provider.displayName}${resolved.effort ? ` · ${resolved.effort}` : ""}`
-                : "No provider"}
+                : t("newSession.noProvider")}
             </span>
             <span className="chip t-3xs font-mono" data-preflight="permission">
               {resolved.autonomy}
@@ -104,7 +107,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
               data-preflight="plan"
               data-active={resolved.planMode || undefined}
             >
-              {resolved.planMode ? "Plan first" : "Plan: off"}
+              {resolved.planMode ? t("newSession.planFirst") : t("newSession.planOff")}
             </span>
             <span
               className={
@@ -115,7 +118,9 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
               data-preflight="checks"
               data-active={resolved.untilChecksPass || undefined}
             >
-              {resolved.untilChecksPass ? `Checks ×${resolved.checkRounds}` : "Checks: off"}
+              {resolved.untilChecksPass
+                ? t("newSession.checksCount", { rounds: resolved.checkRounds })
+                : t("newSession.checksOff")}
             </span>
           </div>
         </div>
@@ -134,7 +139,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       <Composer
         draftKey={newSessionDraftKey(projectId)}
         source={{ kind: "project", projectId, provider: resolved.provider?.id ?? null }}
-        placeholder="Describe the task — @ to mention files, / for commands and skills"
+        placeholder={t("newSession.placeholder")}
         options={
           <DraftOptions
             providers={providers}

@@ -1,0 +1,201 @@
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { GeneralSettings } from "@/components/settings/sections-core";
+import { AmbientTopBar } from "@/components/shell/ambient-bar";
+import { CommandPalette } from "@/components/shell/command-palette";
+import { LiveEffects } from "@/components/shell/live-effects";
+import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { createMockClient } from "@/lib/api/mock";
+import { MESSAGES, type MessageKey, t, translate } from "@/lib/i18n";
+import { HomePage } from "@/routes/home";
+import { InboxPage } from "@/routes/inbox";
+import { SettingsPage } from "@/routes/settings";
+import { useLocaleStore } from "@/stores/locale";
+import { useUiStore } from "@/stores/ui";
+import { renderWithClient } from "./utils";
+
+function extractPlaceholders(value: string): string[] {
+  return [...value.matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((m) => m[1] ?? "").sort();
+}
+
+describe("EN/KO i18n catalog and helpers", () => {
+  it("defaults to English and keeps complete EN/KO key and placeholder parity", () => {
+    expect(useLocaleStore.getState().language).toBe("en");
+    const enKeys = Object.keys(MESSAGES.en).sort() as MessageKey[];
+    const koKeys = Object.keys(MESSAGES.ko).sort() as MessageKey[];
+    expect(koKeys).toEqual(enKeys);
+
+    for (const key of enKeys) {
+      expect(MESSAGES.en[key].trim().length).toBeGreaterThan(0);
+      expect(MESSAGES.ko[key].trim().length).toBeGreaterThan(0);
+      expect(extractPlaceholders(MESSAGES.ko[key])).toEqual(extractPlaceholders(MESSAGES.en[key]));
+    }
+  });
+
+  it("interpolates named parameters in both English and Korean", () => {
+    expect(translate("en", "ambient.workingCount", { count: 3 })).toBe("3 working");
+    expect(translate("ko", "ambient.workingCount", { count: 3 })).toBe("3개 작업 중");
+    expect(translate("en", "settings.images.projectCapHelp", { cap: 20, used: 4 })).toBe(
+      "Effective cap: 20 · 4 today",
+    );
+    expect(translate("ko", "settings.images.projectCapHelp", { cap: 20, used: 4 })).toBe(
+      "적용 한도: 20 · 오늘 4장",
+    );
+
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+    expect(t("nav.inbox")).toBe("받은함");
+    expect(document.documentElement.lang).toBe("ko");
+  });
+});
+
+describe("Settings language selector and persistence", () => {
+  it("switches between English and Korean, updates <html lang>, localStorage, and PATCH /api/settings", async () => {
+    const base = createMockClient();
+    const updateSettings = vi.fn(base.updateSettings.bind(base));
+    const client = { ...base, updateSettings };
+
+    renderWithClient(<GeneralSettings />, client, { withRouter: true });
+
+    const selector = await screen.findByTestId("language-selector");
+    const enBtn = within(selector).getByRole("button", { name: "English" });
+    const koBtn = within(selector).getByRole("button", { name: "한국어" });
+
+    expect(enBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(koBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByText("Appearance")).toBeTruthy();
+
+    fireEvent.click(koBtn);
+
+    await waitFor(() => {
+      expect(useLocaleStore.getState().language).toBe("ko");
+      expect(document.documentElement.lang).toBe("ko");
+      expect(screen.getByText("화면 표시")).toBeTruthy();
+      expect(screen.getByText("언어")).toBeTruthy();
+    });
+
+    expect(updateSettings).toHaveBeenCalledWith({ appearance: { language: "ko" } });
+    const stored = JSON.parse(window.localStorage.getItem("agentflow.locale") ?? "{}") as {
+      state?: { language?: string };
+    };
+    expect(stored.state?.language).toBe("ko");
+
+    fireEvent.click(enBtn);
+
+    await waitFor(() => {
+      expect(useLocaleStore.getState().language).toBe("en");
+      expect(document.documentElement.lang).toBe("en");
+      expect(screen.getByText("Appearance")).toBeTruthy();
+    });
+    expect(updateSettings).toHaveBeenCalledWith({ appearance: { language: "en" } });
+  });
+
+  it("translates SettingsPage navigation and section header when set to Korean", async () => {
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+    renderWithClient(<SettingsPage section="general" />, createMockClient(), { withRouter: true });
+
+    expect(await screen.findByRole("heading", { name: "설정" })).toBeTruthy();
+    const rail = screen.getByTestId("settings-rail");
+    expect(within(rail).getByText("일반")).toBeTruthy();
+    expect(within(rail).getByText("알림")).toBeTruthy();
+    expect(within(rail).getByText("네트워크 접근")).toBeTruthy();
+  });
+});
+
+describe("Shell and page controls", () => {
+  it("toggles language from SidebarFooter and translates Sidebar navigation", async () => {
+    const base = createMockClient();
+    const updateSettings = vi.fn(base.updateSettings.bind(base));
+    const client = { ...base, updateSettings };
+
+    renderWithClient(<Sidebar width={260} />, client, { withRouter: true });
+
+    expect(await screen.findByText("Inbox")).toBeTruthy();
+    expect(screen.getByText("Channels")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("sidebar-language-toggle"));
+
+    await waitFor(() => {
+      expect(screen.getByText("받은함")).toBeTruthy();
+      expect(screen.getByText("채널")).toBeTruthy();
+      expect(screen.getByText("사용량")).toBeTruthy();
+      expect(document.documentElement.lang).toBe("ko");
+    });
+    expect(updateSettings).toHaveBeenCalledWith({ appearance: { language: "ko" } });
+  });
+
+  it("switches language from CommandPalette action", async () => {
+    act(() => useUiStore.setState({ paletteOpen: true }));
+    renderWithClient(<CommandPalette />, createMockClient(), { withRouter: true });
+
+    const action = await screen.findByTestId("palette-switch-language");
+    expect(action.textContent).toContain("Switch language (English / 한국어)");
+
+    fireEvent.click(action);
+
+    await waitFor(() => {
+      expect(useLocaleStore.getState().language).toBe("ko");
+      expect(document.documentElement.lang).toBe("ko");
+    });
+    act(() => useUiStore.setState({ paletteOpen: false }));
+  });
+
+  it("syncs server settings.appearance.language in LiveEffects without looping", async () => {
+    const base = createMockClient();
+    const client = {
+      ...base,
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          settings: {
+            ...snap.settings,
+            appearance: { ...snap.settings.appearance, language: "ko" as const },
+          },
+        };
+      },
+    };
+
+    renderWithClient(<LiveEffects />, client, { withRouter: true });
+
+    await waitFor(() => {
+      expect(useLocaleStore.getState().language).toBe("ko");
+      expect(document.documentElement.lang).toBe("ko");
+    });
+  });
+
+  it("renders Korean copy on HomePage, AmbientTopBar, and InboxPage when locale is ko", async () => {
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+
+    const base = createMockClient();
+    const emptyHomeClient = {
+      ...base,
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          sessions: snap.sessions.filter((s) => s.role !== "orchestrator"),
+          roleSessions: { orchestrator: null, pms: snap.roleSessions?.pms ?? {} },
+        };
+      },
+    };
+
+    const home = renderWithClient(<HomePage />, emptyHomeClient, { withRouter: true });
+    expect(await screen.findByText("무엇을 만들어 볼까요?")).toBeTruthy();
+    expect(screen.getByText("읽기 전용 오케스트레이터")).toBeTruthy();
+    home.unmount();
+
+    const bar = renderWithClient(
+      <AmbientTopBar enableLiveEstopStatus={false} />,
+      createMockClient(),
+      {
+        withRouter: true,
+      },
+    );
+    expect(await screen.findByText("비상 정지")).toBeTruthy();
+    bar.unmount();
+
+    renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });
+    expect(await screen.findByRole("heading", { name: "받은함" })).toBeTruthy();
+    expect(screen.getByText("응답 필요")).toBeTruthy();
+  });
+});

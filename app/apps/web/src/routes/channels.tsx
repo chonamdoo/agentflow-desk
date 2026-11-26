@@ -25,16 +25,17 @@ import { ConnectorCards } from "@/components/channels/connector-cards";
 import { InboundInspectorPanel } from "@/components/channels/inbound-inspector-panel";
 import { PairingsPanel } from "@/components/channels/pairings-panel";
 import { Button } from "@/components/ui/button";
+import { type MessageKey, t as translateGlobal, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "@/routes/page-header";
 
 export type ChannelsTab = "connectors" | "pairings" | "tickets" | "inbound";
 
-const CHANNEL_TABS: readonly { readonly id: ChannelsTab; readonly label: string }[] = [
-  { id: "connectors", label: "Providers" },
-  { id: "pairings", label: "Pairings" },
-  { id: "tickets", label: "ActionTickets" },
-  { id: "inbound", label: "Webhooks & Test" },
+const CHANNEL_TABS: readonly { readonly id: ChannelsTab; readonly labelKey: MessageKey }[] = [
+  { id: "connectors", labelKey: "channels.tab.connectors" },
+  { id: "pairings", labelKey: "channels.tab.pairings" },
+  { id: "tickets", labelKey: "channels.tab.tickets" },
+  { id: "inbound", labelKey: "channels.tab.inbound" },
 ];
 
 export interface ChannelsPageProps {
@@ -42,6 +43,7 @@ export interface ChannelsPageProps {
 }
 
 export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = {}) {
+  const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<ChannelsTab>(initialTab);
   const [connectors, setConnectors] = useState<MessengerAdapterStatus[]>([]);
   const [recentEvents, setRecentEvents] = useState<ChannelConnectorEvent[]>([]);
@@ -67,7 +69,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
       setTickets(ticketData.tickets);
     } catch (error) {
       if (signal?.aborted) return;
-      setLoadError(error instanceof Error ? error.message : "Failed to load channel state");
+      setLoadError(error instanceof Error ? error.message : translateGlobal("channels.loadError"));
     } finally {
       if (!signal?.aborted) {
         setLoading(false);
@@ -89,8 +91,12 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
     <div className="flex h-full flex-col overflow-hidden" data-testid="channels-page">
       <PageHeader
         icon={<MessageSquare />}
-        title="Channels"
-        meta={`${configuredCount}/4 connected · ${activePairingCount} paired · ${pendingTicketCount} pending tickets`}
+        title={t("channels.title")}
+        meta={t("channels.meta", {
+          connected: configuredCount,
+          paired: activePairingCount,
+          tickets: pendingTicketCount,
+        })}
         actions={
           <Button
             type="button"
@@ -101,7 +107,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
             disabled={loading}
           >
             <RefreshCw className={cn("mr-1.5 size-3.5", loading && "animate-spin")} />
-            Refresh
+            {t("channels.refresh")}
           </Button>
         }
       />
@@ -122,7 +128,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
                 active ? "font-semibold text-fg" : "font-normal text-fg3",
               )}
             >
-              {tab.label}
+              {t(tab.labelKey)}
             </button>
           );
         })}

@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Switch } from "@/components/ui/switch";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
@@ -9,6 +10,7 @@ import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
  */
 export function DesktopSettings() {
   const { settings, update } = useSettings();
+  const { t } = useI18n();
   const { data: loginSupported = false } = useQuery({
     queryKey: ["platform", "launch-at-login"],
     queryFn: () => platform.launchAtLoginSupported(),
@@ -16,13 +18,13 @@ export function DesktopSettings() {
   });
   const desktop = settings.desktop;
   return (
-    <SettingsSection title="App" description="How AgentFlow behaves as an app on this computer.">
+    <SettingsSection title={t("settings.desktop.title")} description={t("settings.desktop.desc")}>
       <SettingRow
-        label="Open at login"
+        label={t("settings.desktop.openAtLogin")}
         help={
           loginSupported
-            ? "Start AgentFlow in the tray when you log in, so agents and automations are ready."
-            : "Not available for this kind of install."
+            ? t("settings.desktop.openAtLoginHelp")
+            : t("settings.desktop.openAtLoginUnsupported")
         }
       >
         <Switch
@@ -33,8 +35,8 @@ export function DesktopSettings() {
         />
       </SettingRow>
       <SettingRow
-        label="Keep running in the tray"
-        help="Closing the window leaves AgentFlow in the tray (menu bar on macOS). Quit from its menu."
+        label={t("settings.desktop.keepInTray")}
+        help={t("settings.desktop.keepInTrayHelp")}
       >
         <Switch
           checked={desktop.closeToTray}
@@ -42,8 +44,8 @@ export function DesktopSettings() {
         />
       </SettingRow>
       <SettingRow
-        label="Keep the computer awake"
-        help="Prevent sleep while an agent is running. The display can still turn off."
+        label={t("settings.desktop.keepAwake")}
+        help={t("settings.desktop.keepAwakeHelp")}
       >
         <Switch
           checked={desktop.keepAwake}
@@ -52,8 +54,8 @@ export function DesktopSettings() {
       </SettingRow>
       {platform.capabilities.nativeBrowser && (
         <SettingRow
-          label="Native browser"
-          help="Show session browsers as real browser views in the panel: native scrolling, text selection and DevTools. Off uses the streamed view. Applies to browsers opened from now on."
+          label={t("settings.desktop.nativeBrowser")}
+          help={t("settings.desktop.nativeBrowserHelp")}
         >
           <Switch
             data-testid="native-browser"

@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { Bot, Cpu, Inbox, MessageSquare, PanelLeftOpen, Search } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { SIDEBAR, useLayoutStore } from "@/stores/layout";
@@ -41,6 +42,7 @@ function RailItem({
 /** Collapsed sidebar: a 56px icon rail with the same destinations. */
 export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
   const { data } = useSnapshot();
+  const { t } = useI18n();
   const toggleLayout = useLayoutStore((s) => s.toggleSidebar);
   // On touch tablets the rail stays, and expanding opens the drawer over the page.
   const toggleSidebar = onExpand ?? toggleLayout;
@@ -60,23 +62,23 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
         <Logo className="size-[22px]" small />
       </div>
       <div className="flex flex-col items-center gap-1">
-        <RailItem label="Expand sidebar · Ctrl B">
-          <button type="button" onClick={toggleSidebar} aria-label="Expand sidebar">
+        <RailItem label={t("nav.expandSidebarTip")}>
+          <button type="button" onClick={toggleSidebar} aria-label={t("nav.expandSidebar")}>
             <PanelLeftOpen className="size-4" />
           </button>
         </RailItem>
-        <RailItem label="Search · Ctrl K">
-          <button type="button" onClick={() => openPalette(true)} aria-label="Search">
+        <RailItem label={t("nav.searchTip")}>
+          <button type="button" onClick={() => openPalette(true)} aria-label={t("nav.search")}>
             <Search className="size-4" />
           </button>
         </RailItem>
-        <RailItem label="Orchestrator" active={orchestratorActive}>
-          <Link to="/" aria-label="Orchestrator">
+        <RailItem label={t("nav.orchestrator")} active={orchestratorActive}>
+          <Link to="/" aria-label={t("nav.orchestrator")}>
             <Bot className="size-4 text-primary" />
           </Link>
         </RailItem>
-        <RailItem label={`Inbox · ${inboxCount}`} active={inboxActive}>
-          <Link to="/inbox" aria-label="Inbox">
+        <RailItem label={t("nav.railInbox", { count: inboxCount })} active={inboxActive}>
+          <Link to="/inbox" aria-label={t("nav.inbox")}>
             <Inbox className="size-4" />
             {inboxCount > 0 && (
               <span className="absolute top-1 right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-status-waiting px-1 text-[9px] font-bold text-black/80">
@@ -85,13 +87,13 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
             )}
           </Link>
         </RailItem>
-        <RailItem label="Bots" active={botsActive}>
-          <Link to="/bots" aria-label="Bots">
+        <RailItem label={t("nav.bots")} active={botsActive}>
+          <Link to="/bots" aria-label={t("nav.bots")}>
             <Cpu className="size-4" />
           </Link>
         </RailItem>
-        <RailItem label="Channels" active={channelsActive}>
-          <Link to="/channels" aria-label="Channels">
+        <RailItem label={t("nav.channels")} active={channelsActive}>
+          <Link to="/channels" aria-label={t("nav.channels")}>
             <MessageSquare className="size-4" />
           </Link>
         </RailItem>
@@ -104,7 +106,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
           const endsPinned = p.pinned && data.projects[i + 1]?.pinned === false;
           return (
             <Fragment key={p.id}>
-              <RailItem label={p.pinned ? `${p.name} · pinned` : p.name}>
+              <RailItem label={p.pinned ? t("nav.railPinned", { name: p.name }) : p.name}>
                 <Link to="/projects/$projectId" params={{ projectId: p.id }} aria-label={p.name}>
                   <ProjectTile project={p} className="size-6 rounded-md text-xs" />
                   {waiting && (

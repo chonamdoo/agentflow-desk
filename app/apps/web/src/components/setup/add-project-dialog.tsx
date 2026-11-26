@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { useUiStore } from "@/stores/ui";
@@ -24,12 +25,14 @@ import { NativeFolderField } from "./native-folder-field";
 /** Pick a local folder (server-side picker) or clone a GitHub repo. Shared by setup and the sidebar. */
 export function ProjectSourcePicker({
   onCreated,
-  submitLabel = "Add project",
+  submitLabel,
 }: {
   onCreated: (projectId: string) => void;
   submitLabel?: string;
 }) {
   const client = useClient();
+  const { t } = useI18n();
+  const resolvedSubmitLabel = submitLabel ?? t("addProject.submit");
   const [source, setSource] = useState<"folder" | "clone">("folder");
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
@@ -58,11 +61,11 @@ export function ProjectSourcePicker({
     },
     onSuccess: ({ project, kit }) => {
       const name = project.path.split(/[/\\]/).filter(Boolean).at(-1) ?? project.id;
-      toast.success(`Added ${name}`);
+      toast.success(t("addProject.addedToast", { name }));
       toast.info(`Kit: ${kit.action}`);
       setPendingProjectId(project.id);
     },
-    onError: (e) => toast.error("Couldn't add the project", { description: e.message }),
+    onError: (e) => toast.error(t("addProject.addError"), { description: e.message }),
   });
   useEffect(() => {
     if (!projectedProjectId) return;
@@ -79,13 +82,8 @@ export function ProjectSourcePicker({
       <div className="grid grid-cols-2 gap-3.5">
         {(
           [
-            ["folder", FolderOpen, "Local folder", "Choose a repository on this machine."],
-            [
-              "clone",
-              GitBranch,
-              "Clone from GitHub",
-              "Paste a repository URL and AgentFlow clones it.",
-            ],
+            ["folder", FolderOpen, t("addProject.folderTitle"), t("addProject.folderDesc")],
+            ["clone", GitBranch, t("addProject.cloneTitle"), t("addProject.cloneDesc")],
           ] as const
         ).map(([id, Icon, title, desc]) => (
           <button
@@ -119,16 +117,13 @@ export function ProjectSourcePicker({
       {valid && (
         <div className="card flex items-start gap-2.5 p-3.5">
           <Info className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-          <p className="t-2xs ink3 leading-relaxed">
-            Adding a project does not start a run. It only registers the repository; work starts
-            when you send your first message.
-          </p>
+          <p className="t-2xs ink3 leading-relaxed">{t("addProject.info")}</p>
         </div>
       )}
       <div className="flex items-center justify-end gap-3">
         {pendingProjectId ? (
           <p role="status" className="text-sm text-muted-foreground">
-            Waiting for the project list to refresh…
+            {t("addProject.waitingRefresh")}
           </p>
         ) : null}
         <Button
@@ -142,7 +137,11 @@ export function ProjectSourcePicker({
             )
           }
         >
-          {create.isPending ? (source === "clone" ? "Cloning…" : "Adding…") : submitLabel}
+          {create.isPending
+            ? source === "clone"
+              ? t("addProject.cloning")
+              : t("addProject.adding")
+            : resolvedSubmitLabel}
         </Button>
       </div>
     </div>
@@ -153,14 +152,13 @@ export function AddProjectDialog() {
   const open = useUiStore((s) => s.addProjectOpen);
   const setOpen = useUiStore((s) => s.setAddProjectOpen);
   const navigate = useNavigate();
+  const { t } = useI18n();
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className="sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>Add a project</DialogTitle>
-          <DialogDescription>
-            GitHub repos get issues, PRs and evidence. Local folders work too.
-          </DialogDescription>
+          <DialogTitle>{t("addProject.title")}</DialogTitle>
+          <DialogDescription>{t("addProject.description")}</DialogDescription>
         </DialogHeader>
         {open ? (
           <ProjectSourcePicker

@@ -1,7 +1,7 @@
-import type { InboxItem, Snapshot } from "@codeden/contracts";
+import type { InboxItem, Snapshot, UiLanguage } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { useClient } from "@/lib/api";
 import { attentionTarget, isBlockingKind } from "@/lib/attention/blocking";
@@ -15,6 +15,7 @@ import { platform } from "@/lib/platform";
 import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { startReadAloud } from "@/lib/voice/read-aloud";
+import { useLocaleStore } from "@/stores/locale";
 import { useAttention } from "./use-attention";
 
 const blockingVerb: Partial<Record<InboxItem["kind"], string>> = {
@@ -35,7 +36,17 @@ export function LiveEffects() {
   const navigate = useNavigate();
   const { data } = useSnapshot();
   const openCount = data?.inbox.filter((i) => i.status === "open").length ?? 0;
+  const serverLanguage = data?.settings.appearance.language;
+  const lastSyncedLanguageRef = useRef<UiLanguage | null>(null);
   const grouper = useMemo(() => createUpdateGrouper(), []);
+
+  useEffect(() => {
+    if (!serverLanguage || lastSyncedLanguageRef.current === serverLanguage) return;
+    lastSyncedLanguageRef.current = serverLanguage;
+    if (useLocaleStore.getState().language !== serverLanguage) {
+      useLocaleStore.getState().setLanguage(serverLanguage);
+    }
+  }, [serverLanguage]);
 
   useEffect(() => platform.setBadge(openCount), [openCount]);
   // After the badge, so a flashing title is redrawn on top of it.

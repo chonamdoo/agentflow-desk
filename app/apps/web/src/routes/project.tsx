@@ -27,6 +27,7 @@ import { ProjectSettings } from "@/components/project/project-settings";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
 import { ProjectSpendCard } from "@/components/usage/project-spend-card";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useProjectStatus } from "@/lib/orchestration";
 import { useSnapshot } from "@/lib/queries";
 import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
@@ -34,10 +35,10 @@ import { PageHeader } from "./page-header";
 
 export type ProjectTab = "overview" | "github" | "settings";
 
-const TAB_LABELS: Record<ProjectTab, string> = {
-  overview: "Overview",
-  github: "GitHub",
-  settings: "Settings",
+const TAB_LABEL_KEYS: Record<ProjectTab, MessageKey> = {
+  overview: "project.tab.overview",
+  github: "project.tab.github",
+  settings: "project.tab.settings",
 };
 
 type ProjectSearch = { tab?: ProjectTab; archived?: boolean };
@@ -55,6 +56,7 @@ export function ProjectPage({
 }) {
   const { data } = useSnapshot();
   const navigate = useNavigate();
+  const { t } = useI18n();
   const { work } = useProjectStatus(projectId);
   const sessionsRef = useRef<HTMLElement>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -109,8 +111,8 @@ export function ProjectPage({
                   <button
                     type="button"
                     onClick={() => go({ tab: "github" })}
-                    title="The folder no longer has this GitHub remote on origin"
-                    aria-label="GitHub remote missing"
+                    title={t("project.remoteMissingTitle")}
+                    aria-label={t("project.remoteMissingAria")}
                     className="text-status-waiting"
                   >
                     <AlertTriangle className="size-3" />
@@ -119,7 +121,7 @@ export function ProjectPage({
               </span>
             ) : (
               <span className="flex items-center gap-1">
-                <FolderGit2 className="size-3" /> Local folder
+                <FolderGit2 className="size-3" /> {t("project.localFolder")}
               </span>
             )}
             <AutonomyModeButton project={project} />
@@ -152,12 +154,12 @@ export function ProjectPage({
             {factory && <OpenFactoryViewButton projectId={projectId} />}
             <Button size="sm" variant="ghost" asChild>
               <Link to="/projects/$projectId/vision" params={{ projectId }}>
-                <FileText /> Vision
+                <FileText /> {t("project.vision")}
               </Link>
             </Button>
             <Button size="sm" variant="outline" asChild>
               <Link to="/projects/$projectId/pm" params={{ projectId }}>
-                <Bot /> Talk to the PM
+                <Bot /> {t("project.talkToPm")}
               </Link>
             </Button>
             <Button
@@ -166,28 +168,28 @@ export function ProjectPage({
               asChild
             >
               <Link to="/projects/$projectId/new" params={{ projectId }}>
-                <MessageSquarePlus /> New session
+                <MessageSquarePlus /> {t("project.newSession")}
               </Link>
             </Button>
           </>
         }
       />
       <div className="flex shrink-0 items-center border-b border-[var(--line)] bg-[var(--s1)]/60 px-6 py-2">
-        <div className="seg" role="tablist" aria-label="Project sections">
-          {(["overview", "github", "settings"] as const).map((t) => (
+        <div className="seg" role="tablist" aria-label={t("project.sectionsAria")}>
+          {(["overview", "github", "settings"] as const).map((tabId) => (
             <button
-              key={t}
+              key={tabId}
               type="button"
               role="tab"
-              aria-selected={tab === t}
+              aria-selected={tab === tabId}
               className={
-                tab === t
+                tab === tabId
                   ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
                   : undefined
               }
-              onClick={() => go(t === "overview" ? {} : { tab: t })}
+              onClick={() => go(tabId === "overview" ? {} : { tab: tabId })}
             >
-              {TAB_LABELS[t]}
+              {t(TAB_LABEL_KEYS[tabId])}
             </button>
           ))}
         </div>
@@ -221,10 +223,10 @@ export function ProjectPage({
               </section>
               {factory && <FactoryPanel project={project} />}
               <ProjectSpendCard projectId={projectId} />
-              <section ref={sessionsRef} className="scroll-mt-6" aria-label="Sessions">
+              <section ref={sessionsRef} className="scroll-mt-6" aria-label={t("project.sessions")}>
                 <div className="mb-3 flex flex-wrap items-center gap-3">
-                  <SectionLabel>Sessions</SectionLabel>
-                  <div className="seg" role="tablist" aria-label="Show">
+                  <SectionLabel>{t("project.sessions")}</SectionLabel>
+                  <div className="seg" role="tablist" aria-label={t("project.showAria")}>
                     {(["active", "archived"] as const).map((view) => (
                       <button
                         key={view}
@@ -241,7 +243,9 @@ export function ProjectPage({
                           go(view === "archived" ? { ...rest, archived: true } : rest);
                         }}
                       >
-                        {view === "active" ? "Active" : "Archived"} · {counts[view]}
+                        {view === "active"
+                          ? t("project.activeCount", { count: counts[view] })
+                          : t("project.archivedCount", { count: counts[view] })}
                       </button>
                     ))}
                   </div>
@@ -255,17 +259,14 @@ export function ProjectPage({
                     className="flex flex-col items-center gap-3 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-6 text-center text-xs text-[var(--fg3)]"
                     data-testid="sessions-empty"
                   >
-                    <p>
-                      No active sessions. A session is one agent working on one task, in its own
-                      worktree and branch.
-                    </p>
+                    <p>{t("project.noActiveSessions")}</p>
                     <Button
                       size="sm"
                       className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
                       asChild
                     >
                       <Link to="/projects/$projectId/new" params={{ projectId }}>
-                        <MessageSquarePlus /> Start a session
+                        <MessageSquarePlus /> {t("project.startSession")}
                       </Link>
                     </Button>
                   </div>
@@ -273,13 +274,13 @@ export function ProjectPage({
               </section>
               <section id="automations">
                 <div className="mb-2 flex items-center gap-2">
-                  <SectionLabel>Automations</SectionLabel>
+                  <SectionLabel>{t("project.automations")}</SectionLabel>
                   <Link
                     to="/projects/$projectId/automations"
                     params={{ projectId }}
                     className="ml-auto text-2xs text-[var(--ember)] hover:underline"
                   >
-                    Manage, runs and templates →
+                    {t("project.manageAutomations")}
                   </Link>
                 </div>
                 <AutomationsPanel projectId={projectId} compact />

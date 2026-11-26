@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { browserSttAvailability, resetBrowserSttAvailability, tts } from "@/lib/voice/engines";
 import { speak, speechQueue } from "@/lib/voice/speak";
@@ -39,6 +40,7 @@ function useBrowserVoices() {
 export function VoiceSettings() {
   const client = useClient();
   const { settings, update } = useSettings();
+  const { t } = useI18n();
   const v = settings.voice;
   const browserVoices = useBrowserVoices();
   const secrets = useSecrets();
@@ -64,7 +66,7 @@ export function VoiceSettings() {
             settings,
             "The checkout flake is fixed and verified with fifty green runs.",
           ).catch((e: Error) => {
-            toast.error("Couldn't play the voice", { description: e.message });
+            toast.error(t("settings.voice.playError"), { description: e.message });
           }),
       }),
   });
@@ -74,34 +76,38 @@ export function VoiceSettings() {
   return (
     <>
       <SettingsSection
-        title="Dictation"
-        description={`Speech to text in the composer. Toggle with ${formatCombo(shortcut("dictate").combo)}, or hold a push-to-talk shortcut.`}
+        title={t("settings.voice.dictationTitle")}
+        description={t("settings.voice.dictationDesc", {
+          shortcut: formatCombo(shortcut("dictate").combo),
+        })}
       >
         <SettingRow
-          label="Engine"
+          label={t("settings.voice.engine")}
           help={
             v.dictation.engine === "browser" ? (
               browserAvailable ? (
-                "The browser engine works in Chrome and Edge."
+                t("settings.voice.browserHelp")
               ) : (
                 <span data-testid="browser-stt-unavailable">
-                  Speech recognition isn't available here.{" "}
+                  {t("settings.voice.browserUnavailableBefore")}{" "}
                   <button
                     type="button"
                     className="text-foreground underline underline-offset-2"
                     onClick={() => update({ voice: { dictation: { engine: "local" } } })}
                   >
-                    Use Local (Whisper)
+                    {t("settings.voice.browserUnavailableAction")}
                   </button>
-                  , which runs on this machine, or a cloud engine.
+                  {t("settings.voice.browserUnavailableAfter")}
                 </span>
               )
             ) : v.dictation.engine === "local" ? (
-              "Runs Whisper on this machine through the AgentFlow server; audio never leaves it."
+              t("settings.voice.localHelp")
             ) : has(dictationKey) ? (
-              "Transcribes each phrase through the AgentFlow server as you pause, so text appears while you speak."
+              t("settings.voice.cloudHelp")
             ) : (
-              `Add the ${v.dictation.engine === "openai" ? "OpenAI" : "ElevenLabs"} key below to use this engine.`
+              t("settings.voice.addKeyHelp", {
+                provider: v.dictation.engine === "openai" ? "OpenAI" : "ElevenLabs",
+              })
             )
           }
         >
@@ -117,10 +123,10 @@ export function VoiceSettings() {
                 value: "browser",
                 label:
                   browserAvailable || v.dictation.engine === "browser"
-                    ? "Browser"
-                    : "Browser (unavailable)",
+                    ? t("settings.voice.browser")
+                    : t("settings.voice.browserUnavailable"),
               },
-              { value: "local", label: "Local (Whisper)" },
+              { value: "local", label: t("settings.voice.localWhisper") },
               { value: "elevenlabs", label: "ElevenLabs" },
               { value: "openai", label: "OpenAI" },
             ]}
@@ -128,11 +134,11 @@ export function VoiceSettings() {
         </SettingRow>
         {v.dictation.engine === "local" && <LocalWhisperRows />}
         <SettingRow
-          label="Language"
+          label={t("settings.voice.language")}
           help={
             v.dictation.engine === "browser"
-              ? "Leave on auto to follow the browser language."
-              : "Auto detects the spoken language. English-only Whisper models always use English."
+              ? t("settings.voice.languageBrowserHelp")
+              : t("settings.voice.languageAutoHelp")
           }
         >
           <Select
@@ -141,21 +147,28 @@ export function VoiceSettings() {
               update({ voice: { dictation: { language: language === "auto" ? null : language } } })
             }
           >
-            <SelectTrigger size="sm" className="w-40" aria-label="Dictation language">
+            <SelectTrigger
+              size="sm"
+              className="w-40"
+              aria-label={t("settings.voice.dictationLanguageAria")}
+            >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               {LANGUAGES.map((l) => (
                 <SelectItem key={l} value={l}>
-                  {l === "auto" ? "Auto" : l}
+                  {l === "auto" ? t("settings.voice.auto") : l}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
         </SettingRow>
         <SettingRow
-          label="Push-to-talk"
-          help={`Hold to dictate, release to stop. Click, then press a key with ${formatCombo("mod")} or ${formatCombo("alt")} (or an F key).`}
+          label={t("settings.voice.pushToTalk")}
+          help={t("settings.voice.pushToTalkHelp", {
+            mod: formatCombo("mod"),
+            alt: formatCombo("alt"),
+          })}
         >
           <ShortcutRecorder
             value={v.dictation.pushToTalkShortcut}
@@ -166,8 +179,8 @@ export function VoiceSettings() {
         </SettingRow>
         {v.dictation.engine === "openai" && (
           <SettingRow
-            label="OpenAI API key"
-            help="Shared with OpenAI Images. Stored in the OS keychain."
+            label={t("settings.voice.openaiKey")}
+            help={t("settings.voice.openaiKeyHelp")}
           >
             <SecretField secret="openai.apiKey" label="OpenAI key" />
           </SettingRow>
@@ -175,15 +188,15 @@ export function VoiceSettings() {
       </SettingsSection>
 
       <SettingsSection
-        title="Read aloud"
-        description="Speaks an agent's final message when any session finishes a turn, with code and markdown stripped."
+        title={t("settings.voice.readAloudTitle")}
+        description={t("settings.voice.readAloudDesc")}
       >
         <SettingRow
-          label="Read final messages aloud"
-          help="Messages play one after another; switching this off stops the current one. Mute single sessions from their Details tab."
+          label={t("settings.voice.readAloudEnable")}
+          help={t("settings.voice.readAloudEnableHelp")}
         >
           <Switch
-            aria-label="Read final messages aloud"
+            aria-label={t("settings.voice.readAloudEnable")}
             checked={v.readAloud.enabled}
             onCheckedChange={(enabled) => {
               // Switching it off also stops what's playing and drops the queue.
@@ -193,50 +206,52 @@ export function VoiceSettings() {
           />
         </SettingRow>
         <SettingRow
-          label="What to read"
+          label={t("settings.voice.whatToRead")}
           help={
             v.readAloud.content === "summary"
-              ? "A one or two sentence TL;DR from the utility model: what was done and whether it needs you."
-              : `The whole final message, up to ${READ_ALOUD_FULL_MAX_CHARS.toLocaleString("en-US")} characters (about five minutes).`
+              ? t("settings.voice.summaryHelp")
+              : t("settings.voice.fullHelp", {
+                  max: READ_ALOUD_FULL_MAX_CHARS.toLocaleString("en-US"),
+                })
           }
         >
           <Segmented
             value={v.readAloud.content}
             onChange={(content) => update({ voice: { readAloud: { content } } })}
             options={[
-              { value: "summary", label: "TL;DR" },
-              { value: "full", label: "Full message" },
+              { value: "summary", label: t("settings.voice.tldr") },
+              { value: "full", label: t("settings.voice.fullMessage") },
             ]}
           />
         </SettingRow>
         <SettingRow
-          label="Say who's speaking"
-          help="Starts each message with who it's from, such as the project manager or a session's title."
+          label={t("settings.voice.announceSpeaker")}
+          help={t("settings.voice.announceSpeakerHelp")}
         >
           <Switch
-            aria-label="Say who's speaking"
+            aria-label={t("settings.voice.announceSpeaker")}
             checked={v.readAloud.announceSpeaker}
             onCheckedChange={(announceSpeaker) =>
               update({ voice: { readAloud: { announceSpeaker } } })
             }
           />
         </SettingRow>
-        <SettingRow label="Engine">
+        <SettingRow label={t("settings.voice.engine")}>
           <Segmented
             value={v.readAloud.engine}
             // Voice ids differ per engine, so switching resets the voice.
             onChange={(engine) => update({ voice: { readAloud: { engine, voice: null } } })}
             options={[
-              { value: "browser", label: "Browser (free)" },
+              { value: "browser", label: t("settings.voice.browserFree") },
               { value: "elevenlabs", label: "ElevenLabs" },
             ]}
           />
         </SettingRow>
         <SettingRow
-          label="Voice"
+          label={t("settings.voice.voice")}
           help={
             cloudTts && !has("elevenlabs.apiKey")
-              ? "Add your ElevenLabs key below to load its voices."
+              ? t("settings.voice.addElevenKey")
               : voices.error
                 ? voices.error.message
                 : undefined
@@ -249,12 +264,12 @@ export function VoiceSettings() {
                 update({ voice: { readAloud: { voice: voice === "default" ? null : voice } } })
               }
             >
-              <SelectTrigger size="sm" className="w-56" aria-label="Read-aloud voice">
+              <SelectTrigger size="sm" className="w-56" aria-label={t("settings.voice.voiceAria")}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="default">
-                  {cloudTts ? "Default voice" : "System default"}
+                  {cloudTts ? t("settings.voice.defaultVoice") : t("settings.voice.systemDefault")}
                 </SelectItem>
                 {voiceOptions.slice(0, 60).map((vo) => (
                   <SelectItem key={vo.id} value={vo.id}>
@@ -271,13 +286,13 @@ export function VoiceSettings() {
               }
               onClick={() => testVoice.mutate()}
             >
-              <Volume2 /> Test
+              <Volume2 /> {t("settings.voice.test")}
             </Button>
           </div>
         </SettingRow>
-        <SettingRow label="Only when the tab isn't focused">
+        <SettingRow label={t("settings.voice.onlyUnfocused")}>
           <Switch
-            aria-label="Only when the tab isn't focused"
+            aria-label={t("settings.voice.onlyUnfocused")}
             checked={v.readAloud.onlyWhenUnfocused}
             onCheckedChange={(onlyWhenUnfocused) =>
               update({ voice: { readAloud: { onlyWhenUnfocused } } })
@@ -285,10 +300,7 @@ export function VoiceSettings() {
           />
         </SettingRow>
         <QuietHoursRow />
-        <SettingRow
-          label="ElevenLabs API key"
-          help="Optional, for ElevenLabs voices and dictation. Stored in the OS keychain."
-        >
+        <SettingRow label={t("settings.voice.elevenKey")} help={t("settings.voice.elevenKeyHelp")}>
           <SecretField secret="elevenlabs.apiKey" label="ElevenLabs key" />
         </SettingRow>
       </SettingsSection>
