@@ -1,0 +1,725 @@
+use std::time::Duration;
+
+use http::header::{AUTHORIZATION, HOST};
+use reqwest::{Client, Method};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use url::Url;
+
+use crate::client::DeskClient;
+use crate::error::DeskError;
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+/// Global Bot Workspace runtime status from `GET /api/bots/status` and `POST /api/bots/estop`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotsStatus {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub estop: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub estop_epoch: u64,
+    #[serde(default)]
+    pub policy_epoch: Option<u64>,
+    #[serde(default)]
+    pub guarantee_grade: Option<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub run_driver_running: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub class_b_enabled: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub class_b_disabled: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub loaded_extensions: Vec<String>,
+    #[serde(default)]
+    pub arbiter_owner: Option<String>,
+    #[serde(default)]
+    pub takeover_state: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub active_broker_grants: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub af_bridge_ready: bool,
+}
+
+/// Bot roster entry returned by `GET /api/bots`, `GET /api/bots/:id`, and `PATCH /api/bots/:id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSummary {
+    pub bot_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub slug: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub role: String,
+    #[serde(default)]
+    pub soul_sha256: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub autonomy_level: u8,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub exec_tier: u8,
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub policy_epoch: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub state: String,
+    #[serde(default)]
+    pub exec_host_id: Option<String>,
+    #[serde(default)]
+    pub origin_template_id: Option<String>,
+    #[serde(default)]
+    pub avatar_seed: Option<String>,
+    #[serde(default)]
+    pub parent_bot_id: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+}
+
+impl BotSummary {
+    /// Returns true when this bot is the primary workspace bot.
+    pub fn is_primary(&self) -> bool {
+        self.kind == "primary"
+    }
+}
+
+/// Provider binding summary attached to a [`BotDetail`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotProviderBinding {
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// Provider preference override attached to a [`BotDetail`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotProviderPreference {
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// Child ephemeral bot session linked to a parent bot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotEphemeralSession {
+    pub bot_id: String,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub display_name: String,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+/// Persisted bot memory note metadata returned in [`BotDetail`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotMemoryNote {
+    pub note_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub provenance: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub status: String,
+    #[serde(default)]
+    pub expires_at: Option<Value>,
+}
+
+/// Guard mode entry configured on a bot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotGuard {
+    pub guard: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub mode: String,
+}
+
+/// Granted capability entry configured on a bot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotCapability {
+    pub capability: String,
+}
+
+/// Routine summary returned in [`BotDetail`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRoutineSummary {
+    pub routine_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub trigger_kind: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub watch_disabled: bool,
+    #[serde(default)]
+    pub last_tick_result: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub prompt_md: Option<String>,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub schedule_mode: Option<String>,
+    #[serde(default)]
+    pub time_of_day: Option<String>,
+    #[serde(default)]
+    pub days_of_week: Option<Vec<String>>,
+}
+
+/// Deliverable artifact summary returned in [`BotDetail`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDeliverableSummary {
+    pub deliverable_id: String,
+    #[serde(default, rename = "type", deserialize_with = "null_as_default")]
+    pub deliverable_type: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub receipt_state: String,
+    #[serde(default)]
+    pub vault_ref: Option<String>,
+}
+
+/// Vault credential reference attached to a bot connection or provider binding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotVaultCredentialRef {
+    pub ref_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub connector_id: String,
+}
+
+/// 24-hour usage metrics returned in [`BotDetail`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotUsageSummary {
+    #[serde(default)]
+    pub window_hours: Option<u32>,
+    #[serde(default, rename = "tokens24h", deserialize_with = "null_as_default")]
+    pub tokens_24h: u64,
+    #[serde(default, rename = "runCount24h", deserialize_with = "null_as_default")]
+    pub run_count_24h: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub active_run_count: u64,
+    #[serde(
+        default,
+        rename = "failedRunCount24h",
+        deserialize_with = "null_as_default"
+    )]
+    pub failed_run_count_24h: u64,
+    #[serde(default, rename = "costUsd24h", deserialize_with = "null_as_default")]
+    pub cost_usd_24h: f64,
+    #[serde(default)]
+    pub detector_alert: Option<String>,
+}
+
+/// Full bot detail payload returned by `GET /api/bots/:id`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDetail {
+    pub bot: BotSummary,
+    #[serde(default)]
+    pub provider_binding: Option<BotProviderBinding>,
+    #[serde(default)]
+    pub provider_preference: Option<BotProviderPreference>,
+    #[serde(default)]
+    pub instructions_md: Option<String>,
+    #[serde(default)]
+    pub current_run_id: Option<String>,
+    #[serde(default)]
+    pub computer_state: Option<String>,
+    #[serde(default)]
+    pub guarantee_grade: Option<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub estop_active: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub estop_epoch: u64,
+    #[serde(default)]
+    pub active_stop_reason: Option<Value>,
+    #[serde(default)]
+    pub review_receipt: Option<Value>,
+    #[serde(default)]
+    pub first_chat_proposal: Option<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub ephemeral_sessions: Vec<BotEphemeralSession>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub memory_notes: Vec<BotMemoryNote>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub guards: Vec<BotGuard>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub capabilities: Vec<BotCapability>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub connections: Vec<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub routines: Vec<BotRoutineSummary>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub deliverables: Vec<BotDeliverableSummary>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub vault_credential_refs: Vec<BotVaultCredentialRef>,
+    #[serde(default)]
+    pub usage_summary: Option<BotUsageSummary>,
+}
+
+/// Bot run record returned by `GET /api/bots/:id/runs` and `POST /api/bots/:id/runs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRunSummary {
+    pub run_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bot_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub prompt: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub created_at: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub updated_at: i64,
+}
+
+/// Request payload for `POST /api/bots/:id/runs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRunRequest {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Partial update payload for `PATCH /api/bots/:id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotPatchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soul_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_tier: Option<u8>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub binding_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+impl BotPatchRequest {
+    /// Returns true when no update fields are set.
+    pub fn is_empty(&self) -> bool {
+        self.display_name.is_none()
+            && self.role.is_none()
+            && self.soul_sha256.is_none()
+            && self.autonomy_level.is_none()
+            && self.exec_tier.is_none()
+            && self.binding_id.is_none()
+            && self.state.is_none()
+    }
+}
+
+/// Structured action target descriptor inside a [`BotApprovalCard`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotApprovalDescriptor {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tool: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub action_class: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub target: String,
+    #[serde(default)]
+    pub amount_label: Option<String>,
+    #[serde(default)]
+    pub recipient_count: Option<u64>,
+    #[serde(default)]
+    pub artifact_filename: Option<String>,
+    #[serde(default)]
+    pub wall_kind: Option<String>,
+}
+
+/// Action button specification attached to a [`BotApprovalCard`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotApprovalAction {
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub action: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub label: String,
+    #[serde(default)]
+    pub variant: Option<String>,
+}
+
+/// Pending Needs-You card returned in `cards` by `GET /api/bots/approvals`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotApprovalCard {
+    pub card_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub approval_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bot_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bot_name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub run_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub descriptor: BotApprovalDescriptor,
+    #[serde(default)]
+    pub bot_explanation: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub payload_sha256: String,
+    #[serde(default)]
+    pub summary: Option<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub policy_epoch: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub expires_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub actions: Vec<BotApprovalAction>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub is_af_item: bool,
+    #[serde(default)]
+    pub af_workflow_href: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub question_options: Vec<String>,
+}
+
+/// Single node in a bot architecture [`WalkthroughGraph`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalkthroughNode {
+    pub node_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub layer: u8,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub file_paths: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub summary: String,
+}
+
+/// Directed edge between two [`WalkthroughNode`] entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalkthroughEdge {
+    pub from: String,
+    pub to: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub relation: String,
+}
+
+/// Architecture walkthrough graph for a bot or worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalkthroughGraph {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub nodes: Vec<WalkthroughNode>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub edges: Vec<WalkthroughEdge>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub total_node_count: usize,
+}
+
+/// Envelope returned by `GET /api/bots/:id/walkthrough`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalkthroughResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bot_id: String,
+    #[serde(default)]
+    pub worktree_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub graph: WalkthroughGraph,
+}
+
+#[derive(Deserialize)]
+struct BotsListEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    bots: Vec<BotSummary>,
+}
+
+#[derive(Deserialize)]
+struct BotRunsEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    runs: Vec<BotRunSummary>,
+}
+
+#[derive(Deserialize)]
+struct BotRunSingleEnvelope {
+    run: Option<BotRunSummary>,
+}
+
+#[derive(Deserialize)]
+struct BotSingleEnvelope {
+    bot: Option<BotSummary>,
+}
+
+#[derive(Deserialize)]
+struct BotApprovalsEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    cards: Vec<BotApprovalCard>,
+}
+
+#[derive(Serialize)]
+struct EstopToggleBody {
+    active: bool,
+}
+
+impl DeskClient {
+    /// Calls `GET /api/bots/status` to read E-Stop, run driver, and bridge status.
+    pub async fn get_bots_status(&self) -> Result<BotsStatus, DeskError> {
+        let url = self.config().http_url("api/bots/status")?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Calls `GET /api/bots` to list non-archived bots in the workspace.
+    pub async fn list_bots(&self) -> Result<Vec<BotSummary>, DeskError> {
+        let url = self.config().http_url("api/bots")?;
+        let envelope: BotsListEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope.bots)
+    }
+
+    /// Calls `GET /api/bots/:id` to load detailed bot metadata, guards, routines, and usage.
+    pub async fn get_bot_detail(&self, bot_id: &str) -> Result<BotDetail, DeskError> {
+        let url = self.bot_scoped_url(bot_id, None)?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Calls `GET /api/bots/:id/runs` to list recent runs for a bot.
+    pub async fn list_bot_runs(&self, bot_id: &str) -> Result<Vec<BotRunSummary>, DeskError> {
+        let url = self.bot_scoped_url(bot_id, Some("runs"))?;
+        let envelope: BotRunsEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope.runs)
+    }
+
+    /// Calls `POST /api/bots/:id/runs` to start a new bot run for the given prompt.
+    pub async fn create_bot_run(
+        &self,
+        bot_id: &str,
+        prompt: &str,
+        project_id: Option<&str>,
+    ) -> Result<BotRunSummary, DeskError> {
+        let trimmed_prompt = prompt.trim();
+        if trimmed_prompt.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "prompt must not be empty".to_string(),
+            ));
+        }
+        let url = self.bot_scoped_url(bot_id, Some("runs"))?;
+        let body = BotRunRequest {
+            prompt: trimmed_prompt.to_string(),
+            project_id: project_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            skill_name: None,
+            dry_run: None,
+            timeout_ms: None,
+        };
+        let envelope: BotRunSingleEnvelope =
+            self.bots_send_json(Method::POST, url, Some(&body)).await?;
+        envelope
+            .run
+            .ok_or_else(|| DeskError::Protocol("bot run record missing from response".to_string()))
+    }
+
+    /// Calls `PATCH /api/bots/:id` to update bot state, autonomy level, or metadata.
+    pub async fn patch_bot(
+        &self,
+        bot_id: &str,
+        patch: &BotPatchRequest,
+    ) -> Result<BotSummary, DeskError> {
+        if patch.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "bot patch must specify at least one field".to_string(),
+            ));
+        }
+        let url = self.bot_scoped_url(bot_id, None)?;
+        let envelope: BotSingleEnvelope =
+            self.bots_send_json(Method::PATCH, url, Some(patch)).await?;
+        envelope
+            .bot
+            .ok_or_else(|| DeskError::Protocol("bot record missing from response".to_string()))
+    }
+
+    /// Calls `POST /api/bots/estop` to engage or release the workspace E-Stop.
+    pub async fn set_bots_estop(&self, active: bool) -> Result<BotsStatus, DeskError> {
+        let url = self.config().http_url("api/bots/estop")?;
+        let body = EstopToggleBody { active };
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    /// Calls `GET /api/bots/approvals` to list pending Needs-You approval cards.
+    pub async fn list_bot_approvals(&self) -> Result<Vec<BotApprovalCard>, DeskError> {
+        let url = self.config().http_url("api/bots/approvals")?;
+        let envelope: BotApprovalsEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope.cards)
+    }
+
+    /// Calls `GET /api/bots/:id/walkthrough` to fetch the bot architecture walkthrough graph.
+    pub async fn get_bot_walkthrough(&self, bot_id: &str) -> Result<WalkthroughGraph, DeskError> {
+        let url = self.bot_scoped_url(bot_id, Some("walkthrough"))?;
+        let response: WalkthroughResponse = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(response.graph)
+    }
+
+    fn bot_scoped_url(&self, bot_id: &str, suffix: Option<&str>) -> Result<Url, DeskError> {
+        let trimmed = bot_id.trim();
+        if trimmed.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "bot_id must not be empty".to_string(),
+            ));
+        }
+        if bot_id == "." || bot_id == ".." || trimmed == "." || trimmed == ".." {
+            return Err(DeskError::InvalidConfig(
+                "bot_id must not be a relative path segment".to_string(),
+            ));
+        }
+        let encoded_id = percent_encode_path_segment(bot_id);
+        let relative_path = match suffix {
+            Some(tail) => format!("api/bots/{encoded_id}/{tail}"),
+            None => format!("api/bots/{encoded_id}"),
+        };
+        let url = self.config().http_url(&relative_path)?;
+        if !url.path().contains("/api/bots/") {
+            return Err(DeskError::InvalidConfig(
+                "resolved bot URL escaped /api/bots/ scope".to_string(),
+            ));
+        }
+        Ok(url)
+    }
+
+    async fn bots_send_json<B, T>(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&B>,
+    ) -> Result<T, DeskError>
+    where
+        B: Serialize + ?Sized,
+        T: DeserializeOwned,
+    {
+        let http = build_bots_http_client()?;
+        let mut request = http
+            .request(method, url)
+            .header(AUTHORIZATION, self.config().bearer_header_value())
+            .header(HOST, self.config().host_header_value()?);
+        if let Some(payload) = body {
+            request = request.json(payload);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_bots_json_response(response).await
+    }
+}
+
+fn percent_encode_path_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    encoded
+}
+
+fn build_bots_http_client() -> Result<Client, DeskError> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|err| DeskError::Transport(err.to_string()))
+}
+
+async fn decode_bots_json_response<T: DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, DeskError> {
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|err| DeskError::Transport(err.to_string()))?;
+    if !status.is_success() {
+        let message = String::from_utf8_lossy(&bytes).into_owned();
+        return Err(DeskError::HttpStatus {
+            status: status.as_u16(),
+            message,
+        });
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}

@@ -1,11 +1,13 @@
 mod backend;
 mod bench;
+mod bots_pane;
 mod cli;
 mod composer;
 mod diff_pane;
 mod ime;
 mod inbox_pane;
 mod new_session_modal;
+mod server_host;
 mod task_pane;
 mod terminal;
 mod theme;
@@ -18,7 +20,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use clap::Parser;
 use desk_protocol::{
-    ConnectionState, DeskState, DiffScope, InboxItemStatus, PtyEvent, StartSessionOutcome,
+    BotRunSummary, BotSummary, ConnectionState, DeskState, DiffScope, InboxItemStatus, PtyEvent,
+    StartSessionOutcome, WalkthroughGraph,
 };
 use gpui::{
     App, Application, Bounds, Context, Entity, FontWeight, KeyBinding, ParentElement, Styled,
@@ -26,9 +29,14 @@ use gpui::{
 };
 
 use crate::backend::{
-    BackendController, BackendMsg, PtyCommand, ResolvedConnection, resolve_connection_sync,
+    BackendController, BackendMsg, PtyCommand, ResolvedConnection, open_in_browser,
+    resolve_connection_sync,
 };
 use crate::bench::BenchTracker;
+use crate::bots_pane::{
+    BotListItemView, BotRunItemView, BotWalkthroughNodeView, BotWalkthroughView, BotsComposerPaste,
+    BotsPane, BotsPaneCallbacks,
+};
 use crate::cli::{Args, CliDiffScope};
 use crate::diff_pane::{DiffPane, DiffScopeChoice};
 use crate::inbox_pane::{InboxItemView, InboxPane};
@@ -48,8 +56,10 @@ actions!(
         FocusTerminal,
         FocusDiff,
         FocusInbox,
+        FocusBots,
         FocusSearch,
         ToggleTheme,
+        OpenWebUi,
         OpenNewSession,
         CloseWindow,
         QuitApp
@@ -61,6 +71,7 @@ enum CenterMode {
     Thread,
     Terminal,
     Inbox,
+    Bots,
 }
 
 struct TerminalTabEntry {
@@ -78,6 +89,7 @@ struct DeskApp {
     task_pane: Entity<TaskListPane>,
     thread_pane: Entity<ThreadPane>,
     inbox_pane: Entity<InboxPane>,
+    bots_pane: Entity<BotsPane>,
     diff_pane: Entity<DiffPane>,
     new_session_modal: Entity<NewSessionModal>,
     show_new_session_modal: bool,
@@ -100,6 +112,9 @@ struct DeskApp {
     diff_loaded_scheduled: bool,
     pending_diff_loaded: Option<(usize, usize)>,
     active_session_id: Option<String>,
+    active_bot_id: Option<String>,
+    bots_count: usize,
+    bots_estop: bool,
     initial_session_loaded: bool,
     pty_bootstrap_done: bool,
     server_error: Option<String>,
@@ -185,6 +200,49 @@ impl DeskApp {
             )
         });
 
+        let bot_select_tx = backend.ui_tx.clone();
+        let backend_for_bot_run = backend.clone();
+        let backend_for_bot_state = backend.clone();
+        let backend_for_bot_estop = backend.clone();
+        let backend_for_bot_refresh = backend.clone();
+        let backend_for_bot_web = backend.clone();
+        let bot_web_err_tx = backend.ui_tx.clone();
+        let bots_pane = cx.new(|cx| {
+            BotsPane::new(
+                cx,
+                BotsPaneCallbacks {
+                    on_select_bot: Arc::new(move |bot_id| {
+                        let _ = bot_select_tx.try_send(BackendMsg::SelectBot(bot_id));
+                    }),
+                    on_run_prompt: Arc::new(move |bot_id, prompt| {
+                        backend_for_bot_run.run_bot_prompt(bot_id, prompt);
+                    }),
+                    on_toggle_state: Arc::new(move |bot_id, next_state| {
+                        backend_for_bot_state.toggle_bot_state(bot_id, next_state);
+                    }),
+                    on_toggle_estop: Arc::new(move |active| {
+                        backend_for_bot_estop.toggle_bots_estop(active);
+                    }),
+                    on_refresh: Arc::new(move || {
+                        backend_for_bot_refresh.refresh_bots();
+                    }),
+                    on_open_web_bots: Arc::new(move || {
+                        let Some(base_url) = backend_for_bot_web.current_base_url() else {
+                            let _ = bot_web_err_tx.try_send(BackendMsg::BotsError(Some(
+                                "Not connected to Desk server".to_string(),
+                            )));
+                            return;
+                        };
+                        let url = format!("{base_url}/bots");
+                        if let Err(err) = open_in_browser(&url) {
+                            let _ = bot_web_err_tx
+                                .try_send(BackendMsg::BotsError(Some(err.to_string())));
+                        }
+                    }),
+                },
+            )
+        });
+
         let diff_backend = backend.clone();
         let sid_for_diff = session_slot.clone();
         let diff_gen = Arc::new(AtomicU64::new(0));
@@ -212,9 +270,8 @@ impl DeskApp {
                     backend_for_modal.start_session(submit);
                 }),
                 Arc::new(move || {
-                    let _ = modal_close_tx.try_send(BackendMsg::SessionStarted(Ok(
-                        StartSessionOutcome::Skipped,
-                    )));
+                    let _ = modal_close_tx
+                        .try_send(BackendMsg::SessionStarted(Ok(StartSessionOutcome::Skipped)));
                 }),
             )
         });
@@ -233,6 +290,7 @@ impl DeskApp {
             task_pane,
             thread_pane,
             inbox_pane,
+            bots_pane,
             diff_pane,
             new_session_modal,
             show_new_session_modal: false,
@@ -255,6 +313,9 @@ impl DeskApp {
             diff_loaded_scheduled: false,
             pending_diff_loaded: None,
             active_session_id: args.session_id.clone(),
+            active_bot_id: None,
+            bots_count: 0,
+            bots_estop: false,
             initial_session_loaded: args.session_id.is_some(),
             pty_bootstrap_done: false,
             server_error: initial_server_error.clone(),
@@ -265,6 +326,10 @@ impl DeskApp {
             && initial_server_error.is_none()
         {
             app.load_session_surfaces(&sid, cx);
+        }
+
+        if initial_server_error.is_none() {
+            app.backend.refresh_bots();
         }
 
         if initial_server_error.is_none()
@@ -283,6 +348,10 @@ impl DeskApp {
                 }
             }
             CenterMode::Inbox => app.inbox_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Bots => {
+                app.bots_pane
+                    .update(cx, |p, cx| p.focus_composer(window, cx));
+            }
         }
 
         cx.spawn(async move |this, cx| {
@@ -474,7 +543,9 @@ impl DeskApp {
                         attach_gen,
                         pty_id: binding.pty_id,
                         slot_key: Some(slot_key),
-                        session_id: binding.session_id.or_else(|| session_id.map(str::to_string)),
+                        session_id: binding
+                            .session_id
+                            .or_else(|| session_id.map(str::to_string)),
                         save_default,
                     });
                 }
@@ -508,7 +579,11 @@ impl DeskApp {
                 save_default: true,
             });
             self.center_mode = CenterMode::Terminal;
-            self.terminal_tabs[0].pane.read(cx).focus_handle.focus(window);
+            self.terminal_tabs[0]
+                .pane
+                .read(cx)
+                .focus_handle
+                .focus(window);
             cx.notify();
             return;
         }
@@ -517,7 +592,14 @@ impl DeskApp {
         let next_id = self.next_tab_id;
         let attach_gen = self.alloc_pty_gen();
         let slot_key = sid.as_deref().map(|s| format!("session:{s}:tab-{next_id}"));
-        let tab_id = self.alloc_tab(format!("PTY {next_id}"), slot_key.clone(), false, None, attach_gen, cx);
+        let tab_id = self.alloc_tab(
+            format!("PTY {next_id}"),
+            slot_key.clone(),
+            false,
+            None,
+            attach_gen,
+            cx,
+        );
         self.active_tab_id = Some(tab_id);
         self.center_mode = CenterMode::Terminal;
         let _ = self.backend.pty_cmd_tx.send(PtyCommand::OpenNew {
@@ -629,6 +711,7 @@ impl DeskApp {
                     .mark_auto_discovered(auto_discovered);
                 let sid_copy = self.active_session_id.clone();
                 self.bootstrap_terminal_tabs(sid_copy.as_deref(), cx);
+                self.backend.refresh_bots();
                 cx.notify();
             }
             BackendMsg::ServerDiscoveryFailed(err) => {
@@ -663,7 +746,7 @@ impl DeskApp {
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid, t_gen);
                 }
-                if self.center_mode == CenterMode::Inbox {
+                if matches!(self.center_mode, CenterMode::Inbox | CenterMode::Bots) {
                     self.center_mode = CenterMode::Thread;
                 }
                 cx.notify();
@@ -773,9 +856,13 @@ impl DeskApp {
                 }) => {
                     let first = existing.first();
                     let msg = format_conflict_feedback(
-                        first.map(|w| w.purpose.as_str()).unwrap_or("Overlapping work"),
+                        first
+                            .map(|w| w.purpose.as_str())
+                            .unwrap_or("Overlapping work"),
                         first.and_then(|w| w.session_id.as_deref()),
-                        conflict_id.as_deref().or_else(|| first.map(|w| w.kind.as_str())),
+                        conflict_id
+                            .as_deref()
+                            .or_else(|| first.map(|w| w.kind.as_str())),
                     );
                     self.new_session_modal.update(cx, |m, cx| {
                         m.state.submitting = false;
@@ -835,7 +922,11 @@ impl DeskApp {
                     });
                 }
             }
-            BackendMsg::PtyAttachFailed { tab_id, attach_gen, error } => {
+            BackendMsg::PtyAttachFailed {
+                tab_id,
+                attach_gen,
+                error,
+            } => {
                 if let Some(tab) = self
                     .terminal_tabs
                     .iter()
@@ -848,7 +939,11 @@ impl DeskApp {
                     });
                 }
             }
-            BackendMsg::PtyEvent { tab_id, attach_gen, event } => {
+            BackendMsg::PtyEvent {
+                tab_id,
+                attach_gen,
+                event,
+            } => {
                 self.handle_pty_event(tab_id, attach_gen, event, cx);
             }
             BackendMsg::PtyKillCompleted { tab_id, error } => {
@@ -907,6 +1002,65 @@ impl DeskApp {
                         });
                     }
                 }
+            }
+            BackendMsg::SelectBot(bot_id) => {
+                self.active_bot_id = Some(bot_id.clone());
+                self.backend.load_bot_scope(bot_id);
+                cx.notify();
+            }
+            BackendMsg::BotsLoaded { estop, bots } => {
+                self.bots_estop = estop;
+                self.bots_count = bots.len();
+                let next_selected = self
+                    .active_bot_id
+                    .as_ref()
+                    .filter(|id| bots.iter().any(|b| &b.bot_id == *id))
+                    .cloned()
+                    .or_else(|| {
+                        bots.iter()
+                            .find(|b| b.is_primary())
+                            .map(|b| b.bot_id.clone())
+                    })
+                    .or_else(|| bots.first().map(|b| b.bot_id.clone()));
+                self.active_bot_id = next_selected.clone();
+                let views: Vec<BotListItemView> =
+                    bots.into_iter().map(bot_summary_to_view).collect();
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_estop(estop, cx);
+                    pane.set_bots(views, next_selected, cx);
+                    pane.set_error(None, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::BotScopeLoaded {
+                bot_id,
+                runs,
+                walkthrough,
+            } => {
+                let run_views: Vec<BotRunItemView> =
+                    runs.into_iter().map(bot_run_to_view).collect();
+                let walkthrough_view = walkthrough.map(walkthrough_to_view);
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_runs(&bot_id, run_views, cx);
+                    pane.set_walkthrough(&bot_id, walkthrough_view, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::BotsBusy(busy) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_busy(busy, cx);
+                });
+            }
+            BackendMsg::BotsError(error) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_error(error, cx);
+                });
+            }
+            BackendMsg::BotsActionResult(result) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_busy(false, cx);
+                    pane.set_error(result.err(), cx);
+                });
             }
         }
     }
@@ -1049,7 +1203,13 @@ impl DeskApp {
         cx.notify();
     }
 
-    fn handle_pty_event(&mut self, tab_id: u64, attach_gen: u64, event: PtyEvent, cx: &mut Context<Self>) {
+    fn handle_pty_event(
+        &mut self,
+        tab_id: u64,
+        attach_gen: u64,
+        event: PtyEvent,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self
             .terminal_tabs
             .iter_mut()
@@ -1083,8 +1243,7 @@ impl DeskApp {
                     pane.state.feed_output(&data);
                     cx.notify();
                 });
-                if self.bench_enabled
-                    && (!self.first_pty_output_marked || !self.pty_marker_marked)
+                if self.bench_enabled && (!self.first_pty_output_marked || !self.pty_marker_marked)
                 {
                     let mut tracker = self.bench.lock().expect("bench");
                     let found = tracker.check_marker_in_text(&data);
@@ -1140,7 +1299,81 @@ fn to_proto_scope(choice: DiffScopeChoice, turn_id: Option<String>) -> DiffScope
     }
 }
 
+fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
+    let is_primary = bot.is_primary();
+    let name = if !bot.display_name.trim().is_empty() {
+        bot.display_name
+    } else if !bot.slug.trim().is_empty() {
+        bot.slug
+    } else {
+        bot.bot_id.clone()
+    };
+    BotListItemView {
+        bot_id: bot.bot_id,
+        name,
+        role: bot.role,
+        origin_template_id: bot.origin_template_id,
+        state: bot.state,
+        autonomy_level: bot.autonomy_level,
+        exec_tier: bot.exec_tier,
+        is_primary,
+    }
+}
+
+fn bot_run_to_view(run: BotRunSummary) -> BotRunItemView {
+    BotRunItemView {
+        run_id: run.run_id,
+        state: run.state,
+        prompt: run.prompt,
+        summary: run.summary,
+        created_at: run.created_at,
+    }
+}
+
+fn walkthrough_to_view(graph: WalkthroughGraph) -> BotWalkthroughView {
+    let total_node_count = graph.total_node_count.max(graph.nodes.len());
+    let nodes = graph
+        .nodes
+        .into_iter()
+        .map(|node| BotWalkthroughNodeView {
+            node_id: node.node_id,
+            label: node.label,
+            kind: node.kind,
+            summary: node.summary,
+            file_paths: node.file_paths,
+        })
+        .collect();
+    BotWalkthroughView {
+        total_node_count,
+        nodes,
+    }
+}
+
 impl DeskApp {
+    fn focus_bots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.center_mode = CenterMode::Bots;
+        self.bots_pane
+            .update(cx, |pane, cx| pane.focus_composer(window, cx));
+        self.backend.refresh_bots();
+        cx.notify();
+    }
+
+    fn open_web_ui(&mut self, path_suffix: Option<&str>, cx: &mut Context<Self>) {
+        let Some(base_url) = self.backend.current_base_url() else {
+            self.server_error = Some("Not connected to Desk server".to_string());
+            cx.notify();
+            return;
+        };
+        let target = match path_suffix {
+            Some(suffix) => format!("{base_url}{suffix}"),
+            None => format!("{base_url}/"),
+        };
+        if let Err(err) = open_in_browser(&target) {
+            self.server_error = Some(err.to_string());
+            cx.notify();
+        }
+    }
+
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_mode.toggle();
         let mode = self.theme_mode;
@@ -1155,6 +1388,9 @@ impl DeskApp {
         self.inbox_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
+        });
+        self.bots_pane.update(cx, |p, cx| {
+            p.set_theme(mode, cx);
         });
         self.diff_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
@@ -1200,6 +1436,14 @@ impl Render for DeskApp {
         let (action_bg, action_fg) = primary_action_style(palette, true);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
+        let bots_count = self.bots_count;
+        let bots_estop = self.bots_estop;
+        let bots_label = if bots_estop {
+            format!("⊘ E-STOP · Bots ({bots_count}) (Cmd+6)")
+        } else {
+            format!("Bots ({bots_count}) (Cmd+6)")
+        };
+
         let tab_bar_btn = |id: &'static str, label: String, active: bool, target: CenterMode| {
             div()
                 .id(id)
@@ -1223,11 +1467,48 @@ impl Render for DeskApp {
                             }
                         }
                         CenterMode::Inbox => this.inbox_pane.read(cx).focus_handle.focus(window),
+                        CenterMode::Bots => {
+                            this.focus_bots(window, cx);
+                            return;
+                        }
                     }
                     cx.notify();
                 }))
                 .child(label)
         };
+
+        let bots_tab_btn = div()
+            .id("mode-bots")
+            .px_2p5()
+            .py_1()
+            .rounded_full()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .bg(if bots_estop {
+                danger_bg
+            } else if center_mode == CenterMode::Bots {
+                action_bg
+            } else {
+                rgb(palette.s2)
+            })
+            .border_1()
+            .border_color(if bots_estop {
+                danger_border
+            } else {
+                rgba(palette.line)
+            })
+            .text_color(if bots_estop {
+                danger_fg
+            } else if center_mode == CenterMode::Bots {
+                action_fg
+            } else {
+                rgb(palette.fg2)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.focus_bots(window, cx);
+            }))
+            .child(bots_label);
 
         let mut center = div()
             .flex_1()
@@ -1267,7 +1548,8 @@ impl Render for DeskApp {
                                 format!("대기함 ({inbox_count}) · Cmd+5"),
                                 center_mode == CenterMode::Inbox,
                                 CenterMode::Inbox,
-                            )),
+                            ))
+                            .child(bots_tab_btn),
                     )
                     .child(
                         div()
@@ -1398,6 +1680,9 @@ impl Render for DeskApp {
             CenterMode::Inbox => {
                 center.child(div().flex_1().size_full().child(self.inbox_pane.clone()))
             }
+            CenterMode::Bots => {
+                center.child(div().flex_1().size_full().child(self.bots_pane.clone()))
+            }
         };
 
         let mut root = div()
@@ -1428,6 +1713,9 @@ impl Render for DeskApp {
                 this.inbox_pane.read(cx).focus_handle.focus(window);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &FocusBots, window, cx| {
+                this.focus_bots(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.task_pane.update(cx, |p, cx| {
                     p.focus_filter(window, cx);
@@ -1436,15 +1724,21 @@ impl Render for DeskApp {
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 this.toggle_theme(cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenWebUi, _, cx| {
+                this.open_web_ui(None, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenNewSession, window, cx| {
                 this.open_new_session_modal(window, cx);
             }))
             .on_action(|_: &CloseWindow, window, _| {
                 window.remove_window();
             })
-            .on_action(|_: &QuitApp, _, cx| {
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                this.bench.lock().expect("bench").flush();
+                this.backend.shutdown_managed_server();
+                this.backend.shutdown();
                 cx.quit();
-            })
+            }))
             .relative()
             .flex()
             .flex_col()
@@ -1556,6 +1850,22 @@ impl Render for DeskApp {
                             })
                             .child(
                                 div()
+                                    .id("topbar-open-web-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_color(rgb(palette.fg2))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_web_ui(None, cx);
+                                    }))
+                                    .child("↗ Open Web (⌘⇧W)"),
+                            )
+                            .child(
+                                div()
                                     .id("topbar-theme-btn")
                                     .px_2p5()
                                     .py_1()
@@ -1590,7 +1900,7 @@ impl Render for DeskApp {
                                 div()
                                     .font_family("Menlo")
                                     .text_color(rgb(palette.fg4))
-                                    .child("⌘1..5 · ⌘K · ⌘N"),
+                                    .child("⌘1..6 · ⌘K · ⌘N · ⌘⇧W"),
                             ),
                     ),
             );
@@ -1682,19 +1992,15 @@ fn main() -> Result<()> {
     let backend = Arc::new(BackendController::new(runtime, ui_tx));
 
     let (initial_server_error, initial_server_label) = match resolved {
-        ResolvedConnection::Connected {
-            client,
-            auto_discovered,
-            state_file,
-            home_label,
-        } => {
+        ResolvedConnection::Connected(conn) => {
             bench
                 .lock()
                 .expect("bench")
-                .mark_auto_discovered(auto_discovered);
-            backend.bind_store(state_file.as_deref())?;
-            backend.connect_client(client);
-            (None, home_label)
+                .mark_auto_discovered(conn.auto_discovered);
+            backend.set_managed_server(conn.managed_server);
+            backend.bind_store(conn.state_file.as_deref())?;
+            backend.connect_client(conn.client);
+            (None, conn.home_label)
         }
         ResolvedConnection::DiscoveryFailed { error } => {
             if args.bench_report.is_some() {
@@ -1715,13 +2021,16 @@ fn main() -> Result<()> {
             KeyBinding::new("cmd-3", FocusTerminal, None),
             KeyBinding::new("cmd-4", FocusDiff, None),
             KeyBinding::new("cmd-5", FocusInbox, None),
+            KeyBinding::new("cmd-6", FocusBots, None),
             KeyBinding::new("cmd-k", FocusSearch, None),
             KeyBinding::new("cmd-shift-t", ToggleTheme, None),
+            KeyBinding::new("cmd-shift-w", OpenWebUi, None),
             KeyBinding::new("cmd-n", OpenNewSession, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-v", PasteClipboard, Some("TerminalPane")),
             KeyBinding::new("cmd-v", ComposerPaste, Some("ThreadPane")),
+            KeyBinding::new("cmd-v", BotsComposerPaste, Some("BotsPane")),
             KeyBinding::new("cmd-v", NewSessionPaste, Some("NewSessionModal")),
             KeyBinding::new("cmd-v", TaskFilterPaste, Some("TaskListPane")),
         ]);

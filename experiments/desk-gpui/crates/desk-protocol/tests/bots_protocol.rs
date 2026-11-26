@@ -1,0 +1,928 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use desk_protocol::{
+    BotApprovalCard, BotDetail, BotPatchRequest, BotRunRequest, BotRunSummary, BotSummary,
+    BotsStatus, DeskClient, DeskConfig, DeskError, WalkthroughGraph, WalkthroughResponse,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+
+const TEST_TOKEN: &str = "install-token-bots-test";
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    target: String,
+    auth: Option<String>,
+    body: Option<Value>,
+}
+
+#[derive(Default)]
+struct MockBotsServerState {
+    estop: bool,
+    estop_epoch: u64,
+    requests: Vec<RecordedRequest>,
+    force_status: Option<(u16, Value)>,
+    return_missing_run_envelope: bool,
+    return_missing_bot_envelope: bool,
+}
+
+async fn spawn_mock_bots_server(state: Arc<Mutex<MockBotsServerState>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://127.0.0.1:{}", addr.port());
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = state.clone();
+            tokio::spawn(async move {
+                handle_http(stream, st).await;
+            });
+        }
+    });
+
+    url
+}
+
+async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockBotsServerState>>) {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0].to_string();
+    let target = parts[1].to_string();
+
+    let mut headers = HashMap::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body_bytes).await.is_err() {
+        return;
+    }
+    let parsed_body = if body_bytes.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&body_bytes).ok()
+    };
+
+    let auth = headers.get("authorization").cloned();
+    let mut stream = reader.into_inner();
+
+    let (forced, missing_run, missing_bot) = {
+        let mut guard = state.lock().await;
+        guard.requests.push(RecordedRequest {
+            method: method.clone(),
+            target: target.clone(),
+            auth: auth.clone(),
+            body: parsed_body.clone(),
+        });
+        (
+            guard.force_status.take(),
+            guard.return_missing_run_envelope,
+            guard.return_missing_bot_envelope,
+        )
+    };
+
+    let expected_auth = format!("Bearer {TEST_TOKEN}");
+    if auth.as_deref() != Some(expected_auth.as_str()) {
+        let _ = write_json(
+            &mut stream,
+            401,
+            &json!({ "error": { "code": "unauthorized", "message": "Authentication required" } }),
+        )
+        .await;
+        return;
+    }
+
+    if let Some((status, payload)) = forced {
+        let _ = write_json(&mut stream, status, &payload).await;
+        return;
+    }
+
+    match (method.as_str(), target.as_str()) {
+        ("GET", "/api/bots/status") => {
+            let guard = state.lock().await;
+            let _ = write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "estop": guard.estop,
+                    "estopEpoch": guard.estop_epoch,
+                    "policyEpoch": 3,
+                    "guaranteeGrade": { "grade": "B", "label": "Sandbox" },
+                    "runDriverRunning": true,
+                    "classBEnabled": true,
+                    "classBDisabled": false,
+                    "loadedExtensions": ["ext.browser"],
+                    "arbiterOwner": null,
+                    "takeoverState": "IDLE",
+                    "activeBrokerGrants": 2,
+                    "afBridgeReady": true
+                }),
+            )
+            .await;
+        }
+        ("POST", "/api/bots/estop") => {
+            let active = parsed_body
+                .as_ref()
+                .and_then(|v| v.get("active"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut guard = state.lock().await;
+            guard.estop = active;
+            if active {
+                guard.estop_epoch += 1;
+            }
+            let payload = if active {
+                json!({
+                    "estop": true,
+                    "estopEpoch": guard.estop_epoch,
+                    "bumpedBots": 2,
+                    "voidedApprovals": 1,
+                    "actorKind": "desktop_owner"
+                })
+            } else {
+                json!({
+                    "estop": false,
+                    "estopEpoch": guard.estop_epoch,
+                    "clearedBy": "desktop",
+                    "channel": "desktop",
+                    "pausedBots": 2,
+                    "actorKind": "desktop_owner"
+                })
+            };
+            let _ = write_json(&mut stream, 200, &payload).await;
+        }
+        ("GET", "/api/bots") => {
+            let _ = write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "bots": [
+                        {
+                            "botId": "bot-primary",
+                            "slug": "main-assistant",
+                            "displayName": "메인 비서",
+                            "kind": "primary",
+                            "role": "Research & triage assistant",
+                            "soulSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "autonomyLevel": 1,
+                            "execTier": 1,
+                            "bindingId": "bind-1",
+                            "policyEpoch": 2,
+                            "state": "active",
+                            "execHostId": "local",
+                            "originTemplateId": "research-brief",
+                            "avatarSeed": "main-assistant",
+                            "parentBotId": null,
+                            "expiresAt": null,
+                            "createdAt": 1730000000000i64,
+                            "updatedAt": 1730000100000i64
+                        },
+                        {
+                            "botId": "bot-legacy",
+                            "slug": "legacy-helper",
+                            "displayName": "레거시 봇",
+                            "kind": "specialist",
+                            "role": "Daily inbox summary",
+                            "autonomyLevel": 0,
+                            "execTier": 1,
+                            "bindingId": null,
+                            "policyEpoch": 1,
+                            "state": "paused",
+                            "originTemplateId": null
+                        }
+                    ]
+                }),
+            )
+            .await;
+        }
+        ("GET", "/api/bots/bot-primary") => {
+            let _ = write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "bot": {
+                        "botId": "bot-primary",
+                        "slug": "main-assistant",
+                        "displayName": "메인 비서",
+                        "kind": "primary",
+                        "role": "Research & triage assistant",
+                        "autonomyLevel": 2,
+                        "execTier": 1,
+                        "bindingId": "bind-1",
+                        "policyEpoch": 3,
+                        "state": "active",
+                        "execHostId": "local",
+                        "originTemplateId": null,
+                        "avatarSeed": "main-assistant"
+                    },
+                    "providerBinding": {
+                        "bindingId": "bind-1",
+                        "harness": "claude-code",
+                        "model": "claude-sonnet"
+                    },
+                    "providerPreference": {
+                        "harness": "claude-code",
+                        "model": null
+                    },
+                    "instructionsMd": "# Soul\nAlways verify facts.",
+                    "currentRunId": "run-active-1",
+                    "computerState": "idle",
+                    "guaranteeGrade": { "grade": "B" },
+                    "estopActive": false,
+                    "estopEpoch": 0,
+                    "activeStopReason": null,
+                    "reviewReceipt": null,
+                    "firstChatProposal": null,
+                    "ephemeralSessions": [
+                        { "botId": "eph-1", "slug": "eph-1", "displayName": "Quick check", "state": "active" }
+                    ],
+                    "memoryNotes": [
+                        {
+                            "noteId": "note-1",
+                            "title": "Team style",
+                            "provenance": "owner",
+                            "status": "active",
+                            "expiresAt": 1730999999000i64
+                        }
+                    ],
+                    "guards": [
+                        { "guard": "send", "mode": "ask" }
+                    ],
+                    "capabilities": [
+                        { "capability": "fs.read" }
+                    ],
+                    "connections": [],
+                    "routines": [
+                        {
+                            "routineId": "morning-brief",
+                            "triggerKind": "cron",
+                            "state": "active",
+                            "watchDisabled": false,
+                            "lastTickResult": "ok",
+                            "title": "아침 브리핑",
+                            "cron": "0 9 * * 1-5",
+                            "scheduleMode": "weekly",
+                            "timeOfDay": "09:00",
+                            "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"]
+                        }
+                    ],
+                    "deliverables": [
+                        {
+                            "deliverableId": "del-1",
+                            "type": "report",
+                            "receiptState": "sealed",
+                            "vaultRef": "vault:ref-1"
+                        }
+                    ],
+                    "vaultCredentialRefs": [
+                        { "refId": "vault:ref-1", "connectorId": "github" }
+                    ],
+                    "usageSummary": {
+                        "windowHours": 24,
+                        "tokens24h": 4200,
+                        "runCount24h": 5,
+                        "activeRunCount": 1,
+                        "failedRunCount24h": 0,
+                        "costUsd24h": 0.12,
+                        "detectorAlert": null
+                    }
+                }),
+            )
+            .await;
+        }
+        ("GET", "/api/bots/bot-primary/runs") => {
+            let _ = write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "runs": [
+                        {
+                            "runId": "run-1",
+                            "botId": "bot-primary",
+                            "state": "DONE",
+                            "prompt": "오늘 이슈 정리해줘",
+                            "summary": "핵심 3건을 정리했습니다.",
+                            "createdAt": 1730000100000i64,
+                            "updatedAt": 1730000150000i64
+                        },
+                        {
+                            "runId": "run-2",
+                            "botId": "bot-primary",
+                            "state": "RUNNING",
+                            "prompt": "PR 요약",
+                            "summary": null,
+                            "createdAt": 1730000200000i64,
+                            "updatedAt": 1730000210000i64
+                        }
+                    ]
+                }),
+            )
+            .await;
+        }
+        ("POST", "/api/bots/bot-primary/runs") => {
+            if missing_run {
+                let _ = write_json(&mut stream, 201, &json!({})).await;
+                return;
+            }
+            let prompt = parsed_body
+                .as_ref()
+                .and_then(|v| v.get("prompt"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let _ = write_json(
+                &mut stream,
+                201,
+                &json!({
+                    "run": {
+                        "runId": "run-created-99",
+                        "botId": "bot-primary",
+                        "state": "RUNNING",
+                        "prompt": prompt,
+                        "summary": null,
+                        "createdAt": 1730000300000i64,
+                        "updatedAt": 1730000300000i64
+                    }
+                }),
+            )
+            .await;
+        }
+        ("PATCH", "/api/bots/bot-primary") => {
+            if missing_bot {
+                let _ = write_json(&mut stream, 200, &json!({})).await;
+                return;
+            }
+            let next_state = parsed_body
+                .as_ref()
+                .and_then(|v| v.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("active");
+            let next_autonomy = parsed_body
+                .as_ref()
+                .and_then(|v| v.get("autonomyLevel"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let _ = write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "bot": {
+                        "botId": "bot-primary",
+                        "slug": "main-assistant",
+                        "displayName": "메인 비서",
+                        "kind": "primary",
+                        "role": "Research & triage assistant",
+                        "autonomyLevel": next_autonomy,
+                        "execTier": 1,
+                        "policyEpoch": 4,
+                        "state": next_state,
+                        "originTemplateId": null
+                    }
+                }),
+            )
+            .await;
+        }
+        ("GET", "/api/bots/approvals") => {
+            let _ = write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "estop": false,
+                    "approvals": [],
+                    "cards": [
+                        {
+                            "cardId": "apr:ap-1",
+                            "approvalId": "ap-1",
+                            "kind": "approval",
+                            "botId": "bot-primary",
+                            "botName": "메인 비서",
+                            "runId": "run-1",
+                            "descriptor": {
+                                "tool": "mail.send",
+                                "actionClass": "send",
+                                "target": "team@example.com"
+                            },
+                            "payloadSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "policyEpoch": 3,
+                            "expiresAt": "2026-11-27T00:00:00.000Z",
+                            "actions": [
+                                { "id": "approve", "action": "approve", "label": "Approve", "variant": "primary" },
+                                { "id": "deny", "action": "deny", "label": "Deny", "variant": "danger" }
+                            ],
+                            "source": "bot_approval"
+                        },
+                        {
+                            "cardId": "needs_you:run-2",
+                            "approvalId": "needs_you:run-2",
+                            "kind": "question",
+                            "botId": "bot-legacy",
+                            "botName": "레거시 봇",
+                            "runId": "run-2",
+                            "descriptor": {
+                                "tool": "research",
+                                "actionClass": "resume_run",
+                                "target": "run-2"
+                            },
+                            "payloadSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                            "policyEpoch": 1,
+                            "expiresAt": "2026-11-27T01:00:00.000Z",
+                            "actions": [
+                                { "id": "answer", "action": "answer", "label": "Answer & Resume", "variant": "primary" }
+                            ],
+                            "source": "needs_you_run",
+                            "questionOptions": ["Resume run", "Cancel run"]
+                        }
+                    ]
+                }),
+            )
+            .await;
+        }
+        ("GET", "/api/bots/bot-primary/walkthrough") => {
+            let _ = write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "botId": "bot-primary",
+                    "worktreeId": null,
+                    "graph": {
+                        "nodes": [
+                            {
+                                "nodeId": "bot_bot-primary",
+                                "label": "메인 비서",
+                                "layer": 0,
+                                "kind": "entry",
+                                "filePaths": ["bots/bot-primary/SOUL.md"],
+                                "summary": "Research & triage assistant (active)"
+                            },
+                            {
+                                "nodeId": "guard_send",
+                                "label": "send",
+                                "layer": 1,
+                                "kind": "guard",
+                                "filePaths": ["bots/bot-primary/guards/send"],
+                                "summary": "Guard mode: ask"
+                            }
+                        ],
+                        "edges": [
+                            { "from": "bot_bot-primary", "to": "guard_send", "relation": "enforces" }
+                        ],
+                        "totalNodeCount": 2
+                    }
+                }),
+            )
+            .await;
+        }
+        ("GET", "/api/bots/bot-fresh/walkthrough") => {
+            let _ = write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "botId": "bot-fresh",
+                    "worktreeId": null,
+                    "graph": {
+                        "nodes": [
+                            {
+                                "nodeId": "bot_bot-fresh",
+                                "label": "새 봇",
+                                "layer": 0,
+                                "kind": "entry",
+                                "filePaths": ["bots/bot-fresh/SOUL.md"],
+                                "summary": "Fresh bot (active)"
+                            }
+                        ],
+                        "edges": [],
+                        "totalNodeCount": 1
+                    }
+                }),
+            )
+            .await;
+        }
+        ("GET", "/api/bots/bot%2Fslash%3Fa%3D1%23frag%2520%EB%B4%87/walkthrough") => {
+            let _ = write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "botId": "bot/slash?a=1#frag%20봇",
+                    "worktreeId": null,
+                    "graph": {
+                        "nodes": [],
+                        "edges": [],
+                        "totalNodeCount": 0
+                    }
+                }),
+            )
+            .await;
+        }
+        ("GET", "/api/bots/..%2Festop/runs") => {
+            let _ = write_json(&mut stream, 200, &json!({ "runs": [] })).await;
+        }
+        _ => {
+            let _ = write_json(
+                &mut stream,
+                404,
+                &json!({ "error": { "code": "not_found", "message": format!("Unknown route {method} {target}") } }),
+            )
+            .await;
+        }
+    }
+}
+
+async fn write_json(stream: &mut TcpStream, status: u16, payload: &Value) -> std::io::Result<()> {
+    let body = serde_json::to_vec(payload).unwrap();
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await
+}
+
+fn make_client(base_url: &str, token: &str) -> DeskClient {
+    let config = DeskConfig::new(base_url, token).unwrap();
+    DeskClient::new(config).unwrap()
+}
+
+#[tokio::test]
+async fn bots_protocol_round_trip_all_nine_endpoints() {
+    let state = Arc::new(Mutex::new(MockBotsServerState::default()));
+    let base_url = spawn_mock_bots_server(state.clone()).await;
+    let client = make_client(&base_url, TEST_TOKEN);
+
+    let status = client.get_bots_status().await.unwrap();
+    assert!(!status.estop);
+    assert_eq!(status.estop_epoch, 0);
+    assert_eq!(status.policy_epoch, Some(3));
+    assert!(status.run_driver_running);
+    assert!(status.class_b_enabled);
+    assert!(!status.class_b_disabled);
+    assert_eq!(status.loaded_extensions, vec!["ext.browser"]);
+    assert_eq!(status.arbiter_owner, None);
+    assert_eq!(status.takeover_state.as_deref(), Some("IDLE"));
+    assert_eq!(status.active_broker_grants, 2);
+    assert!(status.af_bridge_ready);
+
+    let bots = client.list_bots().await.unwrap();
+    assert_eq!(bots.len(), 2);
+    assert_eq!(bots[0].bot_id, "bot-primary");
+    assert!(bots[0].is_primary());
+    assert_eq!(
+        bots[0].origin_template_id.as_deref(),
+        Some("research-brief")
+    );
+    assert_eq!(bots[1].bot_id, "bot-legacy");
+    assert!(!bots[1].is_primary());
+    assert_eq!(bots[1].origin_template_id, None);
+    assert_eq!(bots[1].exec_host_id, None);
+    assert_eq!(bots[1].soul_sha256, None);
+
+    let detail = client.get_bot_detail("bot-primary").await.unwrap();
+    assert_eq!(detail.bot.bot_id, "bot-primary");
+    assert_eq!(detail.bot.origin_template_id, None);
+    assert_eq!(
+        detail
+            .provider_binding
+            .as_ref()
+            .and_then(|b| b.model.as_deref()),
+        Some("claude-sonnet")
+    );
+    assert_eq!(detail.current_run_id.as_deref(), Some("run-active-1"));
+    assert_eq!(detail.guards.len(), 1);
+    assert_eq!(detail.capabilities.len(), 1);
+    assert_eq!(detail.routines.len(), 1);
+    assert_eq!(detail.deliverables.len(), 1);
+    assert_eq!(detail.deliverables[0].deliverable_type, "report");
+    assert_eq!(detail.vault_credential_refs.len(), 1);
+    let usage = detail.usage_summary.as_ref().unwrap();
+    assert_eq!(usage.tokens_24h, 4200);
+    assert_eq!(usage.run_count_24h, 5);
+    assert_eq!(usage.active_run_count, 1);
+
+    let runs = client.list_bot_runs("bot-primary").await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].run_id, "run-1");
+    assert_eq!(runs[0].summary.as_deref(), Some("핵심 3건을 정리했습니다."));
+    assert_eq!(runs[1].summary, None);
+
+    let created = client
+        .create_bot_run("bot-primary", "  새로운 브리핑 작성  ", Some("proj-1"))
+        .await
+        .unwrap();
+    assert_eq!(created.run_id, "run-created-99");
+    assert_eq!(created.prompt, "새로운 브리핑 작성");
+
+    let patched = client
+        .patch_bot(
+            "bot-primary",
+            &BotPatchRequest {
+                state: Some("paused".to_string()),
+                autonomy_level: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.state, "paused");
+    assert_eq!(patched.autonomy_level, 2);
+
+    let estop_on = client.set_bots_estop(true).await.unwrap();
+    assert!(estop_on.estop);
+    assert_eq!(estop_on.estop_epoch, 1);
+
+    let estop_off = client.set_bots_estop(false).await.unwrap();
+    assert!(!estop_off.estop);
+    assert_eq!(estop_off.estop_epoch, 1);
+
+    let approvals = client.list_bot_approvals().await.unwrap();
+    assert_eq!(approvals.len(), 2);
+    assert_eq!(approvals[0].card_id, "apr:ap-1");
+    assert_eq!(approvals[0].descriptor.tool, "mail.send");
+    assert_eq!(approvals[0].actions.len(), 2);
+    assert_eq!(approvals[1].kind, "question");
+    assert_eq!(
+        approvals[1].question_options,
+        vec!["Resume run", "Cancel run"]
+    );
+
+    let graph = client.get_bot_walkthrough("bot-primary").await.unwrap();
+    assert_eq!(graph.total_node_count, 2);
+    assert_eq!(graph.nodes.len(), 2);
+    assert_eq!(graph.edges.len(), 1);
+    assert_eq!(graph.edges[0].relation, "enforces");
+
+    let fresh_graph = client.get_bot_walkthrough("bot-fresh").await.unwrap();
+    assert_eq!(fresh_graph.total_node_count, 1);
+    assert_eq!(fresh_graph.nodes.len(), 1);
+    assert!(fresh_graph.edges.is_empty());
+
+    let recorded = state.lock().await.requests.clone();
+    assert_eq!(recorded.len(), 11);
+    let expected_auth = format!("Bearer {TEST_TOKEN}");
+    for req in &recorded {
+        assert_eq!(req.auth.as_deref(), Some(expected_auth.as_str()));
+    }
+
+    let create_req = recorded
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/api/bots/bot-primary/runs")
+        .unwrap();
+    assert_eq!(
+        create_req.body,
+        Some(json!({ "prompt": "새로운 브리핑 작성", "projectId": "proj-1" }))
+    );
+
+    let patch_req = recorded
+        .iter()
+        .find(|r| r.method == "PATCH" && r.target == "/api/bots/bot-primary")
+        .unwrap();
+    assert_eq!(
+        patch_req.body,
+        Some(json!({ "autonomyLevel": 2, "state": "paused" }))
+    );
+
+    let blank_project_run = client
+        .create_bot_run("bot-primary", "후속 작업", Some("   "))
+        .await
+        .unwrap();
+    assert_eq!(blank_project_run.run_id, "run-created-99");
+    let latest_req = state.lock().await.requests.last().unwrap().clone();
+    assert_eq!(latest_req.body, Some(json!({ "prompt": "후속 작업" })));
+}
+
+#[tokio::test]
+async fn bots_protocol_percent_encodes_segments_and_rejects_invalid_inputs() {
+    let state = Arc::new(Mutex::new(MockBotsServerState::default()));
+    let base_url = spawn_mock_bots_server(state.clone()).await;
+    let client = make_client(&base_url, TEST_TOKEN);
+
+    let empty_graph = client
+        .get_bot_walkthrough("bot/slash?a=1#frag%20봇")
+        .await
+        .unwrap();
+    assert_eq!(empty_graph.total_node_count, 0);
+    assert!(empty_graph.nodes.is_empty());
+
+    let traversal_runs = client.list_bot_runs("../estop").await.unwrap();
+    assert!(traversal_runs.is_empty());
+
+    let recorded = state.lock().await.requests.clone();
+    assert_eq!(
+        recorded[0].target,
+        "/api/bots/bot%2Fslash%3Fa%3D1%23frag%2520%EB%B4%87/walkthrough"
+    );
+    assert_eq!(recorded[1].target, "/api/bots/..%2Festop/runs");
+
+    assert!(matches!(
+        client.get_bot_detail("").await,
+        Err(DeskError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        client.get_bot_detail("   ").await,
+        Err(DeskError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        client.get_bot_detail(".").await,
+        Err(DeskError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        client.get_bot_detail("..").await,
+        Err(DeskError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        client.create_bot_run("bot-primary", "   ", None).await,
+        Err(DeskError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        client
+            .patch_bot("bot-primary", &BotPatchRequest::default())
+            .await,
+        Err(DeskError::InvalidConfig(_))
+    ));
+}
+
+#[tokio::test]
+async fn bots_protocol_maps_http_errors_and_missing_envelopes() {
+    let state = Arc::new(Mutex::new(MockBotsServerState::default()));
+    let base_url = spawn_mock_bots_server(state.clone()).await;
+
+    let bad_auth_client = make_client(&base_url, "wrong-token");
+    match bad_auth_client.get_bots_status().await {
+        Err(DeskError::HttpStatus { status, message }) => {
+            assert_eq!(status, 401);
+            assert!(message.contains("unauthorized"));
+        }
+        other => panic!("expected 401 HttpStatus, got {other:?}"),
+    }
+
+    let client = make_client(&base_url, TEST_TOKEN);
+
+    state.lock().await.force_status = Some((
+        409,
+        json!({ "error": { "code": "E_ESTOP", "message": "Cannot activate bot while E-Stop is active" } }),
+    ));
+    match client
+        .patch_bot(
+            "bot-primary",
+            &BotPatchRequest {
+                state: Some("active".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Err(DeskError::HttpStatus { status, message }) => {
+            assert_eq!(status, 409);
+            assert!(message.contains("E_ESTOP"));
+        }
+        other => panic!("expected 409 HttpStatus, got {other:?}"),
+    }
+
+    match client.get_bot_detail("missing-bot").await {
+        Err(DeskError::HttpStatus { status, .. }) => assert_eq!(status, 404),
+        other => panic!("expected 404 HttpStatus, got {other:?}"),
+    }
+
+    state.lock().await.force_status = Some((
+        503,
+        json!({ "error": { "code": "db_unavailable", "message": "Bot DB unavailable" } }),
+    ));
+    match client.set_bots_estop(true).await {
+        Err(DeskError::HttpStatus { status, message }) => {
+            assert_eq!(status, 503);
+            assert!(message.contains("db_unavailable"));
+        }
+        other => panic!("expected 503 HttpStatus, got {other:?}"),
+    }
+
+    state.lock().await.return_missing_run_envelope = true;
+    assert!(matches!(
+        client.create_bot_run("bot-primary", "hello", None).await,
+        Err(DeskError::Protocol(_))
+    ));
+
+    state.lock().await.return_missing_bot_envelope = true;
+    assert!(matches!(
+        client
+            .patch_bot(
+                "bot-primary",
+                &BotPatchRequest {
+                    state: Some("paused".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(DeskError::Protocol(_))
+    ));
+}
+
+#[test]
+fn bots_types_deserialize_defensively_with_missing_and_null_fields() {
+    let minimal_status: BotsStatus = serde_json::from_value(json!({ "estop": true })).unwrap();
+    assert!(minimal_status.estop);
+    assert_eq!(minimal_status.estop_epoch, 0);
+    assert!(!minimal_status.run_driver_running);
+    assert!(minimal_status.loaded_extensions.is_empty());
+
+    let legacy_bot: BotSummary = serde_json::from_value(json!({
+        "botId": "legacy-1",
+        "originTemplateId": null,
+        "state": "active"
+    }))
+    .unwrap();
+    assert_eq!(legacy_bot.bot_id, "legacy-1");
+    assert_eq!(legacy_bot.origin_template_id, None);
+    assert_eq!(legacy_bot.autonomy_level, 0);
+    assert_eq!(legacy_bot.exec_tier, 0);
+
+    let minimal_detail: BotDetail = serde_json::from_value(json!({
+        "bot": { "botId": "legacy-1" }
+    }))
+    .unwrap();
+    assert_eq!(minimal_detail.bot.bot_id, "legacy-1");
+    assert!(minimal_detail.guards.is_empty());
+    assert!(minimal_detail.routines.is_empty());
+    assert!(minimal_detail.usage_summary.is_none());
+
+    let minimal_run: BotRunSummary = serde_json::from_value(json!({
+        "runId": "r-1"
+    }))
+    .unwrap();
+    assert_eq!(minimal_run.run_id, "r-1");
+    assert_eq!(minimal_run.summary, None);
+
+    let minimal_card: BotApprovalCard = serde_json::from_value(json!({
+        "cardId": "card-1"
+    }))
+    .unwrap();
+    assert_eq!(minimal_card.card_id, "card-1");
+    assert!(minimal_card.actions.is_empty());
+    assert!(minimal_card.question_options.is_empty());
+
+    let empty_walkthrough: WalkthroughResponse = serde_json::from_value(json!({
+        "botId": "b-1",
+        "graph": { "nodes": [], "edges": [], "totalNodeCount": 0 }
+    }))
+    .unwrap();
+    assert_eq!(empty_walkthrough.graph, WalkthroughGraph::default());
+
+    let run_req_json = serde_json::to_value(&BotRunRequest {
+        prompt: "summarize".to_string(),
+        project_id: None,
+        skill_name: None,
+        dry_run: None,
+        timeout_ms: None,
+    })
+    .unwrap();
+    assert_eq!(run_req_json, json!({ "prompt": "summarize" }));
+
+    let clear_binding = BotPatchRequest {
+        binding_id: Some(None),
+        ..Default::default()
+    };
+    assert!(!clear_binding.is_empty());
+    let serialized = serde_json::to_value(&clear_binding).unwrap();
+    assert_eq!(serialized, json!({ "bindingId": null }));
+    let round_tripped: BotPatchRequest = serde_json::from_value(serialized).unwrap();
+    assert_eq!(round_tripped.binding_id, Some(None));
+}

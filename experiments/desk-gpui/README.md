@@ -12,19 +12,19 @@ cargo build --release --manifest-path experiments/desk-gpui/Cargo.toml
 
 ## Launch
 
-### Real Desk Launcher (Zero Flags)
+### Standalone Autostart & Real Desk Launcher (Zero Flags)
 
-With a local Desk server running (`AFDESK_HOME`, `CODEDEN_HOME`, `~/.agentflow-desk`, or `~/.codeden`):
+`desk-gpui` first checks for a running local Desk server (`AFDESK_HOME`, `CODEDEN_HOME`, `~/.agentflow-desk`, or `~/.codeden`). If none is running and `--no-autostart` is not passed, it automatically launches a managed standalone local Desk server (`../Resources/desk-server/cli.js` inside the `.app` bundle, or `app/apps/cli/dist/cli.js` in a dev checkout) and stops only the process it spawned when GPUI quits. Externally started servers are reused (`auto: <home>`) and left running on quit.
 
 ```bash
 sh experiments/desk-gpui/scripts/launch-real-desk.sh
 ```
 
-Auto-discovery reads `server.json` + `install-token`, verifies `GET /api/health`, and defaults `--state-file` to `<home>/gpui-pty-bindings.json`. If no running server is found on interactive launch, the window displays a **Retry** banner.
+Auto-discovery reads `server.json` + `install-token`, verifies `GET /api/health`, and defaults `--state-file` to `<home>/gpui-pty-bindings.json`. If server discovery or startup fails on interactive launch, the window displays a **Retry** banner.
 
 ### Unsigned Local macOS `.app` Bundle
 
-Build `experiments/desk-gpui/dist/AgentFlow Desk GPUI.app`:
+Build a standalone `experiments/desk-gpui/dist/AgentFlow Desk GPUI.app` (bundling `desk-gpui`, `Resources/desk-server/`, runtime `node_modules`, and `Resources/bin/af` when available):
 
 ```bash
 sh experiments/desk-gpui/scripts/bundle-macos-app.sh
@@ -44,7 +44,10 @@ open "experiments/desk-gpui/dist/AgentFlow Desk GPUI.app"
 ```
 
 Additional flags:
-- `--home <PATH>`: explicit Desk home directory for auto-discovery.
+- `--home <PATH>`: explicit Desk home directory for auto-discovery and standalone server startup.
+- `--no-autostart`: disable standalone local Desk server autostart (only connect to an already-running server).
+- `--server-entry <PATH>` or `AFDESK_SERVER_ENTRY` env: explicit path to the local Desk server `cli.js` (or `server.js`) entry.
+- `--node-bin <PATH>` or `AFDESK_NODE_BIN` env: explicit path to the Node.js binary used for standalone server autostart.
 - `--token <TOKEN>` or `DESK_TOKEN` env: bearer token override.
 - `--diff-scope <session|uncommitted>`: initial diff scope.
 - `--bench-report <JSON_PATH>`: write startup, thread, inbox, PTY, and diff timing JSON metrics.
@@ -58,7 +61,9 @@ Additional flags:
 - `Cmd+3`: Focus **Terminal** (multi-tab PTY + Korean IME + `Cmd+V` bracketed paste)
 - `Cmd+4`: Focus **Diff** (virtualized file list & unified diff lines)
 - `Cmd+5`: Focus **Inbox** (open approvals/notices, Approve/Deny/Dismiss, Jump to Session; `af:` items read-only)
+- `Cmd+6`: Focus **Bots** (native Bot Workspace: bot rail, starter auto-fill, Korean-IME-safe prompt composer, runs, 5-stage walkthrough, pause/resume & E-STOP)
+- `Cmd+Shift+W`: **Open Web UI** (opens the connected loopback Desk URL in the default browser)
 - `Cmd+K`: Focus sidebar quick filter (Korean-IME-safe; `Esc` clears/blurs)
 - `Cmd+Shift+T`: Toggle AgentFlow v2 **Dark / Light** theme across all panes and Terminal ANSI palette
 - `Cmd+N`: Open **New Session** modal (`Enter` start, `Shift+Enter` newline, `Esc` cancel)
-- `Cmd+W` / `Cmd+Q`: Close window / quit (detaches PTY sockets cleanly without killing runner PTYs)
+- `Cmd+W` / `Cmd+Q`: Close window / quit (detaches PTY sockets cleanly and shuts down any GPUI-spawned standalone Desk server without touching external servers)
