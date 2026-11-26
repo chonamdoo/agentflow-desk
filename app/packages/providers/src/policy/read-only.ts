@@ -2,6 +2,7 @@ import { gitDenial } from "./read-only-git";
 import { groupingDenial, optionSensitive, writingOptionDenial } from "./read-only-options";
 import { ghDenial, sedDenial } from "./read-only-tools";
 import { parseShellWords, redirectsToFile, unquoted } from "./shell-words";
+import { detaches } from "./wrappers";
 
 /**
  * Read-only sessions (the orchestrator and PMs, and agent sessions with the `read_only`
@@ -214,6 +215,9 @@ export function readOnlyCommandDenial(
     if (optionSensitive(name) && words.slice(1).some((w) => w.glob && /^[-*?[]/.test(w.text))) {
       return `${name} with an unquoted pattern is not allowed in a read-only session; quote it`;
     }
+    if (detaches(name)) {
+      return `${name} is not allowed in a read-only session`;
+    }
     if (options.allowChecks && isCheck(name, args)) continue;
     const reason = programDenial(name, tokens.slice(1));
     if (reason) return reason;
@@ -229,6 +233,7 @@ export function readOnlyCommandDenial(
  * doesn't only read in a folder outside the worktree (`./run-folder`, #614).
  */
 export function programDenial(name: string, args: string[]): string | undefined {
+  if (detaches(name)) return `${name} is not allowed in a read-only session`;
   if (name === "git") return gitDenial(args);
   if (name === "gh") return ghDenial(args.map((a) => a.toLowerCase()));
   if (name === "sed") return sedDenial(args);

@@ -157,8 +157,8 @@ export function locationsThrough<T extends PathContext & WithFunctions>(
 export function listOnlyReads(list: SimpleCommand[]): boolean {
   if (list.length === 0) return false;
   return list.every((cmd) => {
-    const { tokens, elevated } = unwrap(cmd.words);
-    if (elevated || cmd.nested.length > 0 || cmd.blocks?.length) return false;
+    const { tokens, elevated, detached } = unwrap(cmd.words);
+    if (elevated || detached || cmd.nested.length > 0 || cmd.blocks?.length) return false;
     if (cmd.writes.some((target) => !DISCARD.test(target))) return false;
     return programDenial(binName(tokens[0]), tokens.slice(1)) === undefined;
   });

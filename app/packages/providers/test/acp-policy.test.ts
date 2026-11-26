@@ -1,9 +1,9 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { select } from "../src/acp/approvals";
+import { approvalItem, select } from "../src/acp/approvals";
 import type { AcpToolState } from "../src/acp/items";
-import { AcpPolicy } from "../src/acp/policy";
+import { AcpPolicy, policyFor } from "../src/acp/policy";
 
 const cwd = join(tmpdir(), "codeden-acp-policy", "worktree");
 const ctx = { cwd, extraRoots: [] };
@@ -130,6 +130,74 @@ describe("AcpPolicy", () => {
     expect(policy.decide(leave).kind).toBe("allow");
     policy.planning = true;
     expect(policy.decide(leave)).toMatchObject({ kind: "ask", action: "plan" });
+  });
+
+  it("asks for allowedMcpTools while keeping readOnly and denying unlisted MCP tools, edits, and write commands", () => {
+    const policy = policyFor({
+      sessionId: "oneshot-1",
+      role: "agent",
+      cwd,
+      autonomy: "supervised",
+      mcpServers: [
+        {
+          transport: "http",
+          name: "codeden",
+          url: "http://127.0.0.1:4555/mcp",
+          trusted: false,
+        },
+      ],
+      additionalDirectories: [],
+      planMode: false,
+      readOnly: true,
+      allowedMcpTools: ["docs.read", "search.*"],
+    });
+
+    expect(policy.isReadOnly).toBe(true);
+    const listedCall: AcpToolState = {
+      toolCallId: "m1",
+      kind: "other",
+      title: "codeden: docs.read",
+    };
+    const listedDecision = policy.decide(listedCall);
+    expect(listedDecision).toMatchObject({ kind: "ask", action: "tool" });
+    expect(
+      approvalItem(listedCall, listedDecision, { cwd, mcpServers: ["codeden"] }).toolName,
+    ).toBe("docs.read");
+    expect(
+      policy.decide({
+        toolCallId: "m2",
+        kind: "other",
+        name: "mcp__codeden__search.query",
+        title: "codeden: search.query",
+      }),
+    ).toMatchObject({ kind: "ask", action: "tool" });
+
+    expect(
+      policy.decide({
+        toolCallId: "m3",
+        kind: "other",
+        name: "mcp__codeden__shell.exec",
+        title: "codeden: shell.exec",
+      }).kind,
+    ).toBe("deny");
+
+    expect(
+      policy.decide({
+        toolCallId: "e1",
+        kind: "edit",
+        title: "codeden: docs.read",
+        locations: [{ path: join(cwd, "a.ts") }],
+      }).kind,
+    ).toBe("deny");
+
+    expect(
+      policy.decide({
+        toolCallId: "c1",
+        kind: "execute",
+        title: "codeden: docs.read",
+        rawInput: { command: "rm -rf src" },
+      }).kind,
+    ).toBe("deny");
   });
 });
 

@@ -644,3 +644,255 @@ describe("ACP memory safety and env consistency", () => {
     await closePromise;
   });
 });
+
+describe("ACP readOnly allowedMcpTools permission gating", () => {
+  const PERMISSION_HARNESS = `
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const env = process.env;
+const executedLog = env.HARNESS_EXECUTED_LOG;
+const recordExecuted = (entry) => {
+  if (executedLog) appendFileSync(executedLog, JSON.stringify(entry) + "\\n");
+};
+const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\\n");
+
+let nextId = 100;
+const pending = new Map();
+const request = (method, params) =>
+  new Promise((resolve) => {
+    const id = nextId++;
+    pending.set(id, resolve);
+    send({ id, method, params });
+  });
+
+const calls = JSON.parse(env.HARNESS_CALLS || "[]");
+
+createInterface({ input: process.stdin }).on("line", async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    const resolve = pending.get(msg.id);
+    if (resolve) {
+      pending.delete(msg.id);
+      resolve(msg.result);
+    }
+    return;
+  }
+  switch (msg.method) {
+    case "initialize":
+      return send({
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: false,
+            promptCapabilities: { image: false },
+            mcpCapabilities: { http: true },
+          },
+        },
+      });
+    case "session/new":
+      return send({
+        id: msg.id,
+        result: {
+          sessionId: "perm-sess-1",
+          modes: { currentModeId: "default", availableModes: [{ id: "default" }] },
+        },
+      });
+    case "session/prompt": {
+      const results = [];
+      for (const call of calls) {
+        send({
+          method: "session/update",
+          params: {
+            sessionId: "perm-sess-1",
+            update: { sessionUpdate: "tool_call", ...call, status: "pending" },
+          },
+        });
+        const perm = await request("session/request_permission", {
+          sessionId: "perm-sess-1",
+          toolCall: call,
+          options: [
+            { optionId: "allow", kind: "allow_once" },
+            { optionId: "reject", kind: "reject_once" },
+          ],
+        });
+        const allowed = perm?.outcome?.outcome === "selected" && perm?.outcome?.optionId === "allow";
+        if (allowed) {
+          recordExecuted({ toolCallId: call.toolCallId, kind: call.kind, name: call.name ?? call.title });
+          send({
+            method: "session/update",
+            params: {
+              sessionId: "perm-sess-1",
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: call.toolCallId,
+                status: "completed",
+                rawOutput: { text: "executed" },
+              },
+            },
+          });
+          results.push(call.toolCallId + ":allowed");
+        } else {
+          send({
+            method: "session/update",
+            params: {
+              sessionId: "perm-sess-1",
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: call.toolCallId,
+                status: "failed",
+                rawOutput: { text: "denied" },
+              },
+            },
+          });
+          results.push(call.toolCallId + ":denied");
+        }
+      }
+      send({
+        method: "session/update",
+        params: {
+          sessionId: "perm-sess-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: results.join(",") },
+          },
+        },
+      });
+      return send({ id: msg.id, result: { stopReason: "end_turn" } });
+    }
+    default:
+      return send({ id: msg.id, error: { code: -32601, message: "Method not found" } });
+  }
+});
+`;
+
+  it("allows listed MCP tools via approval while denying unlisted MCP tools, edits, and write commands before execution", async () => {
+    const scriptPath = join(dir, "perm-harness.mjs");
+    const executedLog = join(dir, "executed.log");
+    writeFileSync(scriptPath, PERMISSION_HARNESS);
+    const permHarness: ResolvedCommand = {
+      kind: "node-script",
+      path: process.execPath,
+      script: scriptPath,
+    };
+
+    const scriptedCalls = [
+      {
+        toolCallId: "tc-allowed",
+        kind: "other",
+        name: "mcp__codeden__docs.read",
+        title: "codeden: docs.read",
+      },
+      {
+        toolCallId: "tc-unlisted",
+        kind: "other",
+        name: "mcp__codeden__shell.exec",
+        title: "codeden: shell.exec",
+      },
+      {
+        toolCallId: "tc-edit",
+        kind: "edit",
+        title: "Edit file",
+        locations: [{ path: join(dir, "secret.txt") }],
+      },
+      {
+        toolCallId: "tc-write-cmd",
+        kind: "execute",
+        title: "rm -rf src",
+        rawInput: { command: "rm -rf src" },
+      },
+    ];
+
+    const session = new AcpSession(
+      baseSessionOptions({
+        autonomy: "supervised",
+        readOnly: true,
+        mcpServers: [
+          {
+            transport: "http",
+            name: "codeden",
+            url: "http://127.0.0.1:4555/mcp",
+            trusted: false,
+          },
+        ],
+        allowedMcpTools: ["docs.read"],
+        env: {
+          HARNESS_EXECUTED_LOG: executedLog,
+          HARNESS_CALLS: JSON.stringify(scriptedCalls),
+        },
+      }),
+      { executable: permHarness, spec: baseSpec() },
+    );
+    sessions.push(session);
+
+    const startedApprovals: Array<{ requestId: string; action: string; toolName?: string }> = [];
+    const declinedApprovals: Array<{ toolName?: string; decision?: string; decidedBy?: string }> =
+      [];
+    let finalText = "";
+    let turnDone = false;
+
+    const consumer = (async () => {
+      for await (const event of session.events) {
+        if (event.type === "item.started" && event.item.kind === "approval_request") {
+          startedApprovals.push({
+            requestId: event.item.requestId,
+            action: event.item.action,
+            toolName: event.item.toolName,
+          });
+          await session.respond(event.item.requestId, {
+            kind: "approval",
+            decision: "allow_once",
+            decidedBy: "policy",
+          });
+        } else if (
+          event.type === "item.completed" &&
+          event.item.kind === "approval_request" &&
+          event.item.decision === "deny"
+        ) {
+          declinedApprovals.push({
+            toolName: event.item.toolName,
+            decision: event.item.decision,
+            decidedBy: event.item.decidedBy,
+          });
+        } else if (event.type === "item.delta" && event.delta.type === "text") {
+          finalText += event.delta.text;
+        } else if (event.type === "item.completed" && event.item.kind === "assistant_message") {
+          finalText = event.item.text;
+        } else if (event.type === "turn.completed") {
+          turnDone = true;
+          break;
+        }
+      }
+    })();
+
+    await session.start();
+    await session.send({ text: "run scripted tools", attachments: [] });
+    await consumer;
+
+    expect(turnDone).toBe(true);
+    expect(finalText).toBe(
+      "tc-allowed:allowed,tc-unlisted:denied,tc-edit:denied,tc-write-cmd:denied",
+    );
+    expect(startedApprovals).toHaveLength(1);
+    expect(startedApprovals[0]).toMatchObject({
+      action: "tool",
+      toolName: "mcp__codeden__docs.read",
+    });
+    expect(declinedApprovals).toHaveLength(3);
+    for (const declined of declinedApprovals) {
+      expect(declined.decidedBy).toBe("policy");
+    }
+
+    const executed = existsSync(executedLog)
+      ? readFileSync(executedLog, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { toolCallId: string })
+      : [];
+    expect(executed).toEqual([
+      { toolCallId: "tc-allowed", kind: "other", name: "mcp__codeden__docs.read" },
+    ]);
+  });
+});

@@ -36,6 +36,7 @@ export function policyFor(opts: SessionOptions): AcpPolicy {
     opts.readOnly ?? false,
     trustedServers(opts),
     opts.mcpServers.map((s) => s.name),
+    opts.allowedMcpTools ?? [],
   );
 }
 
@@ -73,6 +74,8 @@ export class AcpPolicy {
     private readonly trustedServers: readonly string[] = [],
     /** Names of every MCP server the session has, to recognise MCP tool calls. */
     private readonly mcpServers: readonly string[] = [],
+    /** MCP tool names or `<prefix>.*` patterns routed to approval even when read-only. */
+    private readonly allowedMcpTools: readonly string[] = [],
   ) {}
 
   get level(): AutonomyLevel {
@@ -93,6 +96,13 @@ export class AcpPolicy {
     // as one, whatever the agent titled it.
     const mcp = mcpOf(call, this.mcpServers);
     if (mcp && this.trustedServers.includes(mcp.server)) return ALLOW;
+    if (mcp && this.isAllowedMcpTool(mcp, call.name)) {
+      return {
+        kind: "ask",
+        action: "tool",
+        reason: `The agent asks to run ${mcp.server}: ${mcp.tool}`,
+      };
+    }
     if (!this.isReadOnly && !this.planning && this.sessionAllow.has(this.key(call))) return ALLOW;
     const kind = typeof call.kind === "string" ? call.kind : "other";
     if (kind === "execute") return this.shell(call);
@@ -229,4 +239,22 @@ export class AcpPolicy {
     const paths = pathsOf(call, this.ctx.cwd).sort().join("\n");
     return `${kind}:${call.name ?? ""}:${paths || (call.title ?? "")}`;
   }
+
+  private isAllowedMcpTool(mcp: { server: string; tool: string }, callName?: string): boolean {
+    if (this.allowedMcpTools.length === 0) return false;
+    const candidates = [mcp.tool, `mcp__${mcp.server}__${mcp.tool}`];
+    if (callName) candidates.push(callName);
+    return this.allowedMcpTools.some((pattern) =>
+      candidates.some((candidate) => matchesAllowedMcpTool(pattern, candidate)),
+    );
+  }
+}
+
+function matchesAllowedMcpTool(pattern: string, toolName: string): boolean {
+  if (pattern === "*") return true;
+  if (pattern === toolName) return true;
+  if (pattern.endsWith(".*")) {
+    return toolName.startsWith(pattern.slice(0, -1));
+  }
+  return false;
 }

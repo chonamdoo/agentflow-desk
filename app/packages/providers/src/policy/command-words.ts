@@ -1,4 +1,4 @@
-import { elevates, wrappedCommand } from "./wrappers";
+import { detaches, elevates, wrappedCommand } from "./wrappers";
 
 /** Helpers for reading the words of a parsed simple command (§11.2). */
 
@@ -29,6 +29,7 @@ export interface Unwrapped {
   /** The program and its arguments. */
   tokens: string[];
   elevated: boolean;
+  detached: boolean;
   /** The folders `env -C dir` or `sudo -D dir` (`--chdir`) moves into before running it, in order. */
   chdir: string[];
   /** The variable assignments before it (`GIT_DIR=x git …`, `env GIT_DIR=x git …`). */
@@ -45,6 +46,7 @@ export interface Unwrapped {
  */
 export function unwrap(words: string[]): Unwrapped {
   let elevated = false;
+  let detached = false;
   let rest = words;
   const chdir: string[] = [];
   const assigns: string[] = [];
@@ -54,6 +56,7 @@ export function unwrap(words: string[]): Unwrapped {
     const wrapped = head ? wrappedCommand(bin, rest.slice(1), chdir) : undefined;
     if (wrapped && (wrapped.length > 0 || elevates(bin))) {
       elevated ||= elevates(bin);
+      detached ||= detaches(bin);
       rest = wrapped;
     } else if (bin === "env") {
       // Also `/usr/bin/env node x.js` and `env.exe …`.
@@ -85,7 +88,7 @@ export function unwrap(words: string[]): Unwrapped {
       rest = [(rest[0] as string).slice(1), ...rest.slice(1)];
     } else break;
   }
-  return { tokens: rest, elevated, chdir, assigns };
+  return { tokens: rest, elevated, detached, chdir, assigns };
 }
 
 /**
