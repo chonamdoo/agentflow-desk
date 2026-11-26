@@ -148,6 +148,7 @@ desired(run):
 | 2 | 거부. **요청한 일은 하지 않았다.** 다만 그 전에 하게 돼 있는 복구(표지의 승격, 고아 잎 정리, sweep)는 했을 수 있다. 표준 오류 첫 줄이 `af: <§11의 코드>: …`다 |
 | 3 | 바쁨. 기한 안에 lock을 잡지 못했다. 요청한 일은 하지 않았다(2와 같은 단서) |
 | 4 | 접수됐다. 그러나 정리나 원장 기록이 남았다. 표준 출력에 남은 것과 이어받을 주체(§6.6)가 있다 |
+| 75 | (`af --remote`, #135) 원격에 닿지 못했거나 0·1·2·3·4·78 밖의 종료 상태(`ssh` 255, 인터럽트 130, 신호 종료 포함)로 끝났다. 표준 오류에 `{"error":"remote_unreachable","accepted":"unknown"}`. 실패가 아니라 **접수 여부 미확인**이다 |
 | 78 | 설정 오류(`scope.json` 없음, 등급 미달, kit가 옛 판). `af doctor`가 설명한다 |
 
 ### 3.2 `af scope init`, `af scope exec`, `af work`
@@ -291,6 +292,25 @@ af doctor [--all] [--project <id|경로>]
 - (M1) `state_root: {resolved, source: "env" | "xdg" | "home", pinned, mismatch: true|false}`(§25.1), `project: {id, registered}`, `kit: {version, digest, capabilities, differs_from_machine, upgradable}`(§25.4). `--all`이면 프로젝트마다 낸다.
 - 보증 밖인 것의 목록(`limits`): 범위 밖의 호출 없음, 틀 없이 시작한 run, 등급 C·D. (M0에서는 managed task도. M2에서 빠진다.)
 
+### 3.11 `af remote`와 `af --remote` (UD7, #135)
+
+원격 `af` 호출은 core(`af:af-cli`)가 소유하는 얇은 전달 경로 하나다. Desk나 서버 쪽에 별도의 원격 해석 층을 두지 않는다.
+
+```
+af remote add <별칭> --ssh <user@host> [--af <원격 af 의 절대 경로>]   # ~/.config/af/remotes.json (비밀 없음)
+af remote list
+af remote remove <별칭>
+af --remote <별칭> <동사> [인자…]
+```
+
+- **분기 시점.** 상태 뿌리 탐색·relay·sweep보다 **먼저** 갈라진다. 로컬 `af` 상태를 읽거나 쓰지 않는다(호출 뒤 로컬 상태 뿌리에 새 파일 0).
+- **실행과 `argv` 보존.** `ssh`를 **자식으로 띄우고 기다린다**(`exec`로 바꾸지 않는다). 각 인자를 POSIX 작은따옴표(`'` → `'\''`)로 감싸 `<원격 af 경로> <감싼 argv…>` 한 줄로 넘긴다. 자동 재시도는 없다.
+- **지원 동사 목록.** `status`, `doctor`, `replay`, `state-root`, `start`, `abort`, `pause`, `resume`, `hold`, `reconcile`, `publish`, `merge`, `project`, `host`, `gc`. 자식의 종료 코드를 그대로 돌려주는 `scope`·`work`(§3.2)와 `tools`는 로컬에서 종료 코드 `2`(`remote_verb_unsupported`)로 거절한다.
+- **종료 코드.** 원격 `af`가 `0`, `1`, `2`, `3`, `4`, `78`로 끝나면 그대로 낸다. **그 밖의 값은 전부 `75`로 옮긴다**(`ssh` 오류 255, 인터럽트 130, 신호 종료 포함). 이때 표준 오류에 `{"error":"remote_unreachable","accepted":"unknown"}`을 쓴다. `75`는 실패가 아니라 접수 여부 미확인이다.
+- **스트림과 대상 저장소.** 표준 출력과 표준 오류를 그대로 흘린다(pty가 없으면 섞지 않는다). `--project` 같은 인자를 덧붙이지 않는다(SSH 기본 작업 디렉터리가 저장소가 아니면 원격 `af`의 거절이 그대로 온다).
+- **로컬 주체 판정과 pty·환경 규칙.** §5.3의 (3)을 따른다.
+- **응답 유실 시 재시도(대상 고정).** `af --remote`는 스스로 `request_id`를 만들지 않는다. `start --request-id <uuid>`, `abort --run <run>`, `abort --request <uuid>`만 같은 대상으로 다시 낼 수 있다. `abort --origin <origin>`은 부를 때마다 가장 최근 요청을 찾으므로 응답 유실 뒤 다시 내지 않는다.
+
 ---
 
 ## 4. 실행 범위
@@ -304,6 +324,8 @@ af doctor [--all] [--project <id|경로>]
 | D | macOS | 프로세스 그룹 신호, cwd 검색 | 보장하지 않는다 | 없다(보유자 기록만) | M4 |
 
 "B"라는 등급은 없다. M0는 등급 A에서만 돈다. 아니면 `af scope init`이 무엇이 없는지 말하고 78로 끝나고, `af scope exec`도 78이다.
+
+- **헤드리스 호스트(상시 운영 VM)의 등급 A 배치 (#135, `M4.md` K16).** 일반 사용자 `afdesk`에 `loginctl enable-linger afdesk`를 켜 사용자 매니저(`user@<uid>.service`)가 부팅 시 로그인 없이 뜨고 로그아웃 뒤에도 유지되게 한다(root로 돌리지 않는다). `af scope init --delegate`가 사용자 매니저 안에서 `afdesk-root.service`를 설치하며, Desk 서버(`afdesk-server.service`)·별도 유닛인 러너(`afdesk-runner.service`)·상시 조정 타이머(`afdesk-reconcile-all.timer`)는 모두 `afdesk`의 **user 유닛**으로, 부팅 가드(`afdesk-bootguard.service`)만 **시스템 유닛**으로 둔다(§24). 등급은 **user 유닛 안**(`systemd-run --user`)과 **SSH 세션** 양쪽에서 모두 A여야 하며 같은 위임 뿌리(`…/user@<uid>.service/…/afdesk-root.service/afdesk`)를 공유해야 한다.
 
 ### 4.2 범위의 위치 — run에 고정한다
 
@@ -425,6 +447,17 @@ af doctor [--all] [--project <id|경로>]
 - 원장과 제어 원장의 `by`는 주체의 **종류**만 담는다(`human`, `ci`, `harness`, `worker`, `role:pm`, `role:orchestrator`). 터미널인지 앱인지, 어느 세션인지는 담지 않는다. 그 정보는 호출기의 `af-calls.jsonl`(§7.1)에만 남는다.
 - 범위 안에서는 이 표지가 듣지 않는다((1)이 먼저다).
 
+**(3) 원격 호출(`af --remote`)의 로컬 주체 판정 (#135).** `af --remote`는 SSH를 띄우기 전에 **로컬에서 (1)–(2)의 주체 판정을 먼저** 수행한다.
+
+| 로컬 판정 | `af --remote` 동작 | 원격 `af`가 보는 것 |
+|---|---|---|
+| 범위 안(`WorkerLeaf`·`ControlOrTaskLeaf`·`RoleScope`·`StartScope`·`Error`) | **거절.** 종료 코드 `2`(`remote_from_scope`) | — |
+| `Ci`(`CI` 환경 변수 존재, 또는 tty 없음) | `ssh -T` | tty 없음 → `Ci` |
+| `Human`이고 표준 입력·출력이 **둘 다** tty | `ssh -tt` | tty → `Human` |
+| `Human`이지만 tty가 아님(호스트 세션 표지·파이프) | `ssh -T` | `Ci`(권한 하향이라 안전. 사람 전용 동사는 원격에서 거절) |
+
+- 환경 변수를 넘기지 않는다(`ssh`에 `SendEnv`를 주지 않으며 VM의 sshd는 `AcceptEnv`를 비운다). 원장에 "원격으로 왔음" 표지를 남기지 않는다.
+
 ### 5.4 워커의 환경과 차단
 
 | 항목 | 값 |
@@ -533,6 +566,7 @@ af doctor [--all] [--project <id|경로>]
 | 다음 af 호출(sweep) | **범위 밖에서 불린**(§5.3) run lock이나 제어 원장 lock을 잡는 모든 동사는 자기 일을 하기 전에, 같은 저장소에서 정리가 남은 run과 **요청**(묘비가 있는데 시작 범위나 시작 journal이 남은 것, §3.5)을 2초 동안 조정한다. **2초 안에 수렴하지 못한 것마다 감시자를 뗀다**(유효한 감시자가 없으면). 그래서 후속 호출 **한 번**이면 된다: 멈춘 lock 보유자를 5초 기다려 끝내는 일은 감시자가 한다. (M3) 전체 보류의 의무가 남아 있으면 전체 보류의 감시자도 뗀다(§17) | 누군가 범위 밖에서 af를 부른다 |
 | OS 타이머 | 표지를 공개한 명령과, 미수렴으로 끝나는 감시자가 건다: `systemd-run --user --quiet --collect --on-active=15 --unit afdesk-reconcile-<run> --working-directory=<저장소의 절대 경로> --setenv=AGENT_FLOW_STATE_ROOT=<그 run 의 state_root> <af 절대 경로> reconcile --run <run> --rearm`. `--rearm`은 그 조정이 미수렴으로 끝나면 같은 타이머를 다시 건다(스무 번까지). 건 것을 `<run 디렉터리>/timer.unit`에 적는다. 실패하면(사용자 systemd 없음) 조용히 넘어간다. 재부팅을 넘기지 못한다(§0) | 사용자 systemd가 있다 |
 | 데스크톱 (M1) | 10초마다 `af reconcile --all --timeout 5` | 떠 있다 |
+| 헤드리스 호스트의 상시 OS 타이머 (#135) | `afdesk`의 user 유닛(`afdesk-reconcile-all.timer`). 10초마다 `af reconcile --all --timeout 5`, 정확도 1초(`AccuracySec=1s`). 재부팅을 넘는다(linger). 격리(`quarantine`·`adopting`)에서는 돌지 않는다 | 호스트 모드가 `normal` 또는 `boot-hold` |
 
 - **감시자의 유효성**(멈춘 감시자, 자리를 차지한 감시자). "살아 있는 감시자가 있으면 새로 띄우지 않는다"의 "살아 있다"는 pid가 아니라 다음으로 판정한다. 감시자를 떼려는 쪽(중단 명령의 1단계, sweep, 타이머의 조정)은:
   1. `guard.lock`을 기다리지 않고 잡아 본다. 잡히면 감시자가 없다. 놓고 새로 뗀다.
@@ -549,6 +583,8 @@ af doctor [--all] [--project <id|경로>]
 ## 7. 데스크톱과 af (M1)
 
 착수 전 설계 게이트는 6판에서 모두 닫았다. M1 이후의 레코드, 동사, 스키마는 §15–§25에 있다. §1–§6, §8, §11–§14는 M0의 계약이다. 7판에서 그 가운데 바뀐 곳은 `M0.md` §9의 변경 기록에 패키지별로 적었다.
+
+- **네이티브 데스크톱 클라이언트 목표 (#135).** 네이티브 데스크톱 클라이언트 목표는 **Rust + GPUI(`experiments/desk-gpui`)**다. Electron 포크(`app/apps/desktop`)든 Rust + GPUI 클라이언트든 헤드리스 호스트에 붙을 때 동일한 계약을 따른다: `ssh-attach` 원격 진입(§7.6), 모델 12 화면 표시 규칙 및 취소 대상 고정(§7.2·§8), 그리고 로컬 `af` 미호출(`zero-local-af`: 클라이언트는 로컬에서 `af`를 실행하지 않고 원격 Desk 서버의 단일 호출기만 경유한다).
 
 ### 7.1 호출기
 
@@ -569,10 +605,24 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - `onLine`: af가 끝나기 전에 낸 줄을 넘긴다. `start`는 `{"requested":…}` 줄에서 응답하고, 호출기는 그 프로세스를 끝까지 지켜본다(결과는 로그와 다음 스냅숏으로 드러난다).
 - 기한: 쓰기 60초(`start`는 600초, `hold --global`은 600초), 읽기 10초. 넘으면 SIGTERM, 2초 뒤 SIGKILL.
 - 호출마다 `<home>/af-calls.jsonl`에 `{"seq","kind","argv","exe","code","human"}` 한 줄.
+- **`publish` 전용 Git 자격 주입 (#135, K3).** 헤드리스 호스트에서 호출기는 `af publish` 호출에 한해 GitHub 쓰기 자격을 자식 환경(`GH_TOKEN` 및 인라인 git credential helper, `credential.helper=` 비움)에 싣는다. 토큰은 루트 볼륨(`/etc/afdesk/git-credential`, 소유자 `afdesk`, `0400`)에서 서버 기동 시 읽어 **서버 메모리에만** 보관하며 `process.env`, 러너(별도 유닛)·워커 환경, 로그, `af-calls.jsonl`, 원격 URL, `.git/config`, 데이터 볼륨에는 두지 않는다. 자격 파일 경로가 데이터 볼륨이나 저장소 아래면 서버는 뜨지 않는다.
 
 ### 7.2 변환표
 
 `apps/server/src/af/routes-table.ts`. 화면 조작 하나에 af 호출 하나다. 조작 목록은 `M1.md` §4. 응답은 af의 종료 코드와 표준 출력을 그대로 담는다. 데스크톱이 결과를 해석해 다른 af 호출을 잇지 않는다. 승인·결정·spec 조작의 인자는 화면이 만들지 않고 `af-board/1`의 `actions[].argv`를 그대로 쓴다(§19).
+
+- **화면의 표시 규칙과 취소 대상 고정 (모델 12, #135).**
+  1. **카드는 `card_state` 그대로 그린다.** 종료 코드 `0`으로 카드를 `CANCELLED`로 바꾸지 않는다(이미 완료된 run에도 `0` + `{"already":"done"}`이 온다).
+  2. **요청 띠 다섯 가지(+ 완료 시 띠 없음)**는 누른 요청 하나에 대해 응답·효력·내구 접수를 가른다:
+     - `요청 중`: 보낸 직후(기한 있음). 주장 없음.
+     - `접수됨`: 응답 `0`(단 `already: "done"` 제외), 응답 `4`이면서 표준 출력 `pending`에 `intent_durability`가 **없음**, 또는 board가 그 run을 `CANCELLED`(요청 대상이면 `requests[].state == "cancelled"`)로 보임. 전원이 나가도 남음을 주장한다.
+     - `취소 중 · 저장 확인 대기`: 응답 `4`에 `pending: intent_durability`가 있음, 또는 응답 없이 board가 `ABORTING`을 보임. 효력만 주장하고 내구 접수는 주장하지 않는다.
+     - `이번 요청 거절됨(코드)`: 응답 `1`, `3`, `2`, `78`. 이 호출이 접수되지 않았다는 것만 뜻한다.
+     - `접수 여부 미확인`: 연결 실패, 기한 만료, 종료 코드 없는 닫힘(`75` 포함).
+     - `(띠 없음)`: 응답 `0` + `{"already":"done"}` 또는 board가 완료로 보임.
+  3. **"미접수"를 확정하지 않는다.** board에 표지가 한 번 안 보여도 VM에서 명령이 진행 중일 수 있으므로 "접수 여부 미확인"을 유지하고 같은 대상으로 다시 누를 수 있게 한다.
+  4. **닿지 않게 되면** `취소 중 · 저장 확인 대기`를 `접수 여부 미확인`으로 내린다(전원 장애로 미내구화 표지가 사라졌을 수 있다).
+  5. **취소의 대상 고정.** 화면의 취소 버튼은 누른 순간 화면에 보이던 `run`(genesis 전이면 `request_id`)을 요청에 박는다. `card`/`--origin` 형태는 화면의 취소에서 쓰지 않는다(모델 12 R8). 다시 누르기는 같은 값으로만 한다.
 
 ### 7.3 붙이기 루프
 
@@ -600,6 +650,19 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 **섞어 쓰기의 판정.** 한 시나리오의 조작을 앱과 터미널에 나눠 실행한 결과가, 전부 터미널로 실행한 결과와 같아야 한다(원장 바이트, board, INBOX). 시나리오는 `M1.md` §7의 E-8–E-10이다. 터미널 쪽 호출은 pty에서 표지 없이 부른다(사람이 치는 것과 같게).
 
+### 7.6 헤드리스 호스트 원격 진입과 접근표 (G9 부분 개정, #135)
+
+`DESIGN.md` §9.2 G9의 `127.0.0.1` 바인딩 원칙과 `remoteAccess`(LAN `0.0.0.0` 비밀번호 방식) 비활성화는 유지한다. 헤드리스 호스트(`headlessHost` 플래그)에서는 사설 tailnet 안의 SSH 포워드(`ssh-attach`)와 Tailscale Serve(`tailscale-remote`)만 연다(Funnel·공인 인바운드 0).
+
+| 진입 | 바인딩 | 누가 | 인증 | 되는 것 | 안 되는 것 |
+|---|---|---|---|---|---|
+| `local` (주 리스너) | `127.0.0.1:4317` | VM 안의 프로세스(CLI, 러너의 MCP) | 설치 토큰 | 전부 | — |
+| `ssh-attach` (새로, `headlessHost` 전용) | `127.0.0.1:4327` | SSH 포워드로 들어온 데스크톱 클라이언트(Electron 또는 Rust + GPUI `experiments/desk-gpui`) | **기기 세션 쿠키**(범위 `desktop:attach`). 설치 토큰은 **거절** | 웹 UI, API, 이벤트 WebSocket, Tailscale 진입 켜기와 페어링 | `/mcp`(404), 러너, `/api/shutdown`, `/api/secrets`, LAN 접속 설정(`PUT /api/network`, 비밀번호), `/api/files`·`/api/directories` |
+| `tailscale-remote` + 모바일 세션 | `127.0.0.1:<임시포트>` ← `tailscale serve` | 폰 네이티브 앱 | bearer 세션(`Host == boundHost`) | 기존 모바일 기능 + QA 요청 조회·승인(§27.2) | 기존 거절 목록 + `/api/qa-node/*` |
+| `tailscale-remote` + `qa:node` 세션 (새로) | 같은 리스너 | Mac의 QA 노드 | bearer 세션(범위 `qa:node`) | `/api/qa-node/*`, `GET /api/health` | 그 밖 전부(WebSocket ticket 포함) |
+
+- **`ssh-attach` 기기 세션 교환.** 설치 토큰은 VM을 떠나지 않는다. 데스크톱 클라이언트는 포워드 전용 SSH 키(VM의 root 소유 `/etc/ssh/authorized_keys.d/afdesk`에서 `restrict,port-forwarding,permitopen="127.0.0.1:4327",command="codeden session issue --scope desktop:attach --json"`으로 제한)로 일회용 코드(120초, 1회)와 `{instanceId, version}`을 받고, `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:<lp>:127.0.0.1:4327` 뒤 포워드 너머 `GET /api/health`의 `instanceId`·`version`이 일치할 때만 `POST /api/auth/device/exchange`로 `HttpOnly`·`SameSite=Strict` 쿠키(12시간, 요청 `Origin` 결속, 메모리 전용 세션 파티션)를 받는다. 포워드 실패 시 로컬 서버를 대신 띄우지 않으며, SSH 프로세스가 죽으면 클라이언트가 해당 파티션의 요청을 즉시 차단한다. 데스크톱 클라이언트는 로컬에서 `af`를 실행하지 않는다(`zero-local-af`).
+- **Tailscale Serve의 수명.** 헤드리스 호스트는 "Serve를 원함"을 `<home>`에 기록해 두고, 서버 기동 시 모드(§26.4)에 따라 `normal`·`boot-hold`에서는 이전 잔여 매핑 정리 뒤 Serve를 복원하고, `quarantine`·`adopting`에서는 부팅 가드가 `tailscale serve reset`을 실행한다.
 
 ---
 
@@ -624,6 +687,8 @@ card_state(req, run):
 ```
 
 요청 없이 시작한 run(origin이 없다)은 1·2번을 건너뛰고 3번부터 본다(§19의 `cards[]`).
+
+- **화면 표시와 `ABORTING`의 뜻 (모델 12, #135).** 데스크톱·웹·모바일 화면은 `card_state`를 계산하지 않고 core가 낸 값을 그대로 그린다. `ABORTING`은 표지가 보여 효력이 있다는 뜻이지 디렉터리 `fsync`가 끝난 내구 접수를 뜻하지 않으므로, 내구 접수의 주장은 §7.2의 요청 띠 규칙으로 가른다.
 
 ---
 
@@ -662,6 +727,9 @@ card_state(req, run):
 | `kit_too_old` | relay 대상이 이 동사를 모른다(§14) | 78 | `af install` 안내 |
 | `forbidden_in_leaf` | 범위 안(`WorkerLeaf`·`ControlOrTaskLeaf`·`StartScope`·`Error`)의 pin 쓰기 동사(§5.3), (M2) 워커 잎 안의 `run-tasks`(§18.2) | 2 | 건너뜀 또는 도구 오류 |
 | `forbidden_role` | 역할 범위(`role-*`) 안의 pin 쓰기 동사(§5.3), (M2) 역할 잎 안의 제한 호출(§18.1) | 2 | 도구 오류로 돌려준다 |
+| `remote_verb_unsupported` | `af --remote`에 `scope`·`work`·`tools` 지정(§3.11, #135) | 2 | 로컬 거절 |
+| `remote_from_scope` | 범위 안에서 `af --remote` 호출(§5.3의 (3), #135) | 2 | 로컬 거절 |
+| `remote_unreachable` | `af --remote`가 원격에 닿지 못했거나 0·1·2·3·4·78 밖의 종료 상태로 끝남(§3.1, §3.11, #135) | 75 | "접수 여부 미확인"으로 다룬다(실패 단정 금지) |
 
 **어느 것도 실패가 아니다.** 호스트는 이 코드들로 세션을 실패로 만들거나 실패 항목을 만들지 않는다. **af 세션의 프로세스가 끝난 것(누가 끝냈든)도 실패가 아니다**(§7.5의 P3). M1 이후에 더하는 그 밖의 코드는 §16.8과 §25.5다(`forbidden_in_leaf`·`forbidden_role`의 기본 정의는 이 표에 있고 §16.8·§25.5가 이곳을 가리킨다).
 
@@ -1057,6 +1125,8 @@ gates:
 | `af scope keeper` | 위 서비스의 주 프로세스. 사람이 부르지 않는다 | M4 |
 | `af scope init --grade C` | 등급 C를 강제한다(시험과, cgroup을 쓸 수 없는 환경) | M4 |
 
+- **헤드리스 호스트의 systemd 배치 (#135, `M4.md` K16).** 일반 사용자 `afdesk`에 `loginctl enable-linger afdesk`를 켜고, `af scope init --delegate`가 `~/.config/systemd/user/afdesk-root.service`를 둔다. Desk 서버(`afdesk-server.service`), 별도 유닛인 러너(`afdesk-runner.service`), 상시 조정 타이머(`afdesk-reconcile-all.timer`·`.service`, `AccuracySec=1s`)는 `/etc/systemd/user/`의 **user 유닛**으로 두고 `ConditionUser=afdesk`, `After=/Wants=afdesk-root.service`, `ConditionPathExists=/run/afdesk/start-ok`를 건다. 부팅 가드(`afdesk-bootguard.service`)만 **시스템 유닛**(root, oneshot)으로 두고 `Before=user@<uid>.service` 및 `user@<uid>.service` drop-in(`Requires=`·`After=afdesk-bootguard.service`)을 건다. user 유닛 안과 SSH 세션 양쪽에서 `af doctor`가 모두 등급 A와 같은 위임 뿌리를 내야 한다.
+
 `AF_TEST_DISABLE`에 더하는 장치(§13의 목록에 이어서. 전부 `test-seams` 빌드에만): `req_owner_check`(일시정지 요청의 주인 확인), `recheck_empty`(동결 해제 전에 "비었음"을 다시 확인), `hold_drain`(전체 보류의 drain, §16.2의 3), `hold_obligation`(취소 보류의 이행과 `--clear`의 확인), `control_leaf`(§5.2의 자기 가입), `task_gate`(§18.2의 `attempt.cancelled` 확인), `role_gate_hold`(역할 게이트의 보류 확인). **7판에서 더한 것**: `start_common_checks`(끄면 `--request-id` 없는 시작이 보류·상한을 보지 않는다), `clear_needs_drain`(`--clear`의 `hold.drained` 확인), `obligation_paused`(취소 보류의 의무가 일시정지된 run에 미치는 것), `global_guard`(전체 보류의 감시자), `runtasks_outside`(워커 잎 안의 `run-tasks` 거부), `pause_cancels_tasks`(task 잎을 끝내기 전의 `attempt.cancelled`), `surface_neutral`(끄면 `AF_HUMAN_SURFACE`가 호스트 이름을 남긴다), `state_root_pin`(§25.1의 기억한 뿌리), `auto_register`, `kit_check`(§25.3, §25.4).
 
 장애점에 더하는 것: `pause.locked`, `pause.frozen`, `pause.recorded`, `hold.recorded`, `hold.first_pass`(§16.2의 2 직후), `hold.drained`, `resume.recorded`, `cancel_task.recorded`, `project.added`, `kit.checked`.
@@ -1177,6 +1247,15 @@ gates:
   3. 미결 `bot_approvals` 및 대기 action ticket을 전량 `void` 처리한다.
   4. 진행 중(`pending`/`claimed`) credential 사용 기록과 실행 중(`executing`) `side_effect = 1` 스텝을 `uncertain`으로 표기하고, 해당 비종결 `bot_runs`를 `NEEDS_YOU`로 전이한다.
   5. 모든 `routines`를 `paused`로 전환한다.
+- **재해 복구 사본과 Desk 백업의 구분, 헤드리스 호스트 결속·모드·`adopt` (#135).**
+  - **사본 두 가지의 구분.** (가) **재해 복구 사본**은 데이터 볼륨(`/data`: 저장소·원장·af 상태 뿌리·Desk home) 전체의 KMS 암호화 EBS 시점 스냅숏이며 `vault`·쿠키·WAL·설치 토큰이 모두 포함되므로 비밀이 든 사본으로 다룬다. (나) **Desk 백업**은 위 `<home>/agentflow.db`의 `VACUUM INTO` 스냅숏이며 기본값은 `vault`·쿠키·WAL을 제외한다.
+  - **결속과 부팅 가드 모드.** 헤드리스 호스트(`headlessHost` 플래그)는 루트 볼륨의 `/var/lib/afdesk/binding.json`에 `{machineId, dataVolumeSerial}`을 저장하고, 부팅 가드가 `/data`를 읽기 전용으로 먼저 올린 뒤 `/run/afdesk/mode`(tmpfs, 부팅마다 비어 시작)에 모드를 정한다:
+    - `boot-hold`: 결속 일치 시 부팅 직후 기본값(`/data` rw, 서버·러너·상시 타이머 기동, Serve 원함대로).
+    - `normal`: 결속 일치 + 이번 부팅에서 사람이 재개함(`afdesk-hostctl resume`이 `boot-hold`에서만 `normal`로 바꾸고 서버가 응답 뒤 스스로 종료해 `Restart=always`로 `normal` 기동 경로를 처음부터 탄다).
+    - `quarantine`: 결속 불일치·읽기 실패·`dataVolumeSerial` 비어 있음(`/data` **읽기 전용**, 서버·러너·타이머 미기동, `tailscale serve reset`). 모드 파일이 없거나 읽지 못하면 서버는 뜨지 않는다.
+    - `adopting`: `codeden host adopt` 진행 중 미완료(`/data` rw, 서버·러너·타이머 미기동, 재실행 멱등).
+  - **`boot-hold`의 기동 경로(기본은 "막음").** 조회와 사람의 조작에 필요한 경로(`extensionHost.init()`, `af.start()`, `createAfInboxBridge({observePr: false})`, 업데이트 방송 구독, `af.prepareHost()`/Serve 정리/`listen`, 서버 lock 쓰기, `startHomeRunner` 붙기)만 켠다. 대기 세션 시작(`lifecycle.start()`), `afRuntime.start()`, 봇 부팅 복구·미디어 복구·드라이버, `orchestration`, `github` 동기화, `redetector`, `usage`, `automations`, `factory`, `worktreeCleanup`, `unwatchedApprovals`, `generatedImages`, `prFeedback`, `autoRetry`, `checksLoop`, `inboxSettler`, `searchBackfill`, `setup.status`, `sandboxes.reattach`, **QA 배정**은 모두 막는다. 새 일을 시작하는 조작(세션 시작, 화면의 run 시작)은 `409`(`host_boot_hold`)로 거절하고, 조회·취소·보류·일시정지·QA 승인·재개는 허용한다.
+  - **`codeden host adopt` 정화.** 원본 인스턴스 종료와 원본 GitHub 자격·Tailscale 노드 폐기 확인(`--original-retired`) → `/data` rw + `adopting` → 사람이 `af hold --global --pause` 실행 → `codeden host adopt --commit`이 `af status --all --board`의 `global.hold == {mode: "pause", drained: true}`를 확인한 뒤 `<home>/desk.server.lock` 배타 잠금과 동일 파일시스템 스테이징 원자 교체로 위 5항목 정화에 더해 다음을 실행한다: **(6) 끝나지 않은 QA 작업 → `unknown`, 미결 QA 승인 `void`, QA 임대 회수, (7) 설치 토큰과 러너 lock 재발급 및 데스크톱·폰·QA 노드 세션 전부 삭제.** 완료 후 새 결속을 쓰고 모드를 `boot-hold`로 둔다(중간 실패·`ENOSPC` 시 `adopting` 유지, 운영 DB 무변경).
 
 ### 26.5 Opaque Fill 및 샌드박스 격리 경계 (`F-09`, `F-17`, `M-12`, `M-13`)
 
@@ -1198,7 +1277,79 @@ gates:
 
 ---
 
+## 27. 모바일 QA (#135)
+
+모바일 QA는 Desk 서버 DB(`<home>/agentflow.db`, Drizzle 스키마 `schema-qa.ts`)와 Mac 실행기(`app-qa` CLI, P1에서는 `codeden qa-node`)가 담당하는 별도 도메인이다. `af` 원장·중단 프로토콜의 일부가 아니며 모델 13(`design/model/qa_lease_model.py`)이 임대·결과·취소 불변식을 검증한다.
+
+### 27.1 단일 코어 비침범
+
+- **QA는 `af`의 입력이 아니다.** QA 결과(PASS 포함)는 `run.done`, 병합, 릴리스, 카드 완료를 승인하지 않는다(`isAfRunDone: false`).
+- **QA 코드는 `af`를 호출하지 않는다.** `apps/server/src/qa/**`와 `qa-evidence/**`는 호출기(`af/invoke`)나 control bridge를 import할 수 없다(lint 규칙 `no-af-import-from-qa`). 요청의 커밋 SHA는 서버가 가진 `af` 투영의 `prs[].sha`에서만 고르며, 연결 열쇠는 core의 `af_run` id다.
+- **서버가 Mac에 명령을 밀지 않는다.** Mac QA 노드가 당겨서(pull) 실행하며, 서버가 주는 것은 등록된 `suite_id`와 커밋 SHA뿐이다.
+
+### 27.2 요청, 승인, 인증
+
+- **요청 멱등성.** 같은 `request_id`와 같은 내용이면 기존 요청을 돌려주고, 내용이 다르면 `409`로 거절한다. PR이 없는 run에는 요청을 만들 수 없다. 봇·PM은 초안(`draft`)까지만 만든다.
+- **승인은 사람만.** 데스크톱 소유자와 `mobile:standard` 세션만 승인할 수 있다. `mobile:readonly` 세션은 `403`으로 거절한다. Slack·GitHub 메시지나 MCP 도구는 승인이 아니다. 승인 두 번은 상태 CAS로 한 번과 같다.
+- **노드 인증(P1).** 페어링으로 `qa:node` 범위의 bearer 세션을 발급하고, 서버가 `qa_nodes` 행과 `session_id`·허용 프로젝트를 묶는다. 노드 id는 요청 본문이 아니라 **세션에서만** 유도한다. 주체 판정은 허용 목록(`mobile:standard`만 소유자, `mobile:readonly`는 읽기, 그 밖은 거절)을 쓰고, `qa:node` 세션은 `/api/qa-node/*`와 `GET /api/health`만 허용한다(WebSocket ticket 차단; 모바일 세션은 `/api/qa-node/*` `403`).
+- **전용 실행 계정.** Mac QA 노드는 claim 전에 개인 SSH 키·`ssh-add` 키·키체인 코드 서명 신원·`gh` 로그인 0건을 확인하고 하나라도 있으면 claim하지 않고 종료한다(K4).
+
+### 27.3 결과와 빌드의 결속
+
+PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결과임이 다음 사슬로 묶일 때만 인정한다:
+
+1. **승인 결속:** `payload_sha256 = SHA-256(project_id, af_run, commit_sha, suite_id, suite_version, required_platforms)`.
+2. **전용 체크아웃 빌드:** `af` 워크트리가 아닌 QA 전용 체크아웃에서 `git rev-parse HEAD == commit_sha`이고 작업 트리가 깨끗할 때만 빌드한다.
+3. **산출물·설치본 해시:** 산출물 SHA-256(`artifact_sha256`)과 설치 후 기기에서 읽은 해시(`installed_sha256`)를 함께 기록한다.
+4. **실행 id 결속:** `app-qa`에 배타 `--run-id dq-<요청>-<플랫폼>-<attempt>`를 넘긴다(이미 있으면 기기를 건드리지 않고 종료 코드 `2`).
+5. **서버 검증:** `built_commit_sha == commit_sha`, `artifact_sha256 == installed_sha256`, `app_qa_run_id` 일치, 카탈로그의 전용 기기·`suite_version` 일치를 모두 만족할 때만 PASS를 받는다. 하나라도 어긋나면 `BLOCKED(binding_mismatch)`(카탈로그 불일치는 `BLOCKED(suite_mismatch)`)다.
+
+### 27.4 판정과 화면
+
+| 판정 | 조건 |
+|---|---|
+| **PASS** | 비어 있지 않고 카탈로그와 일치하는 필수 테스트 id **전부**가 PASS이고 §27.3의 결속 사슬이 맞을 때만 |
+| **FAIL** | 설치·실행했고 필수 테스트 하나 이상이 FAIL |
+| **BLOCKED** | 기기 없음·미준비, 빌드·설치 실패, 인프라 오류, 필수 테스트 0개·미실행, 리포트 없음, 결속 불일치, 실행 도중 중단(`code`에 사유) |
+| **미확인 (`unknown`)** | 임대 뒤 노드 소실, 실행 중 임대 만료, 복원 정화(끝 상태 아님) |
+
+- `app-qa`의 상태는 닫힌 쪽으로 옮긴다(`PASS → PASS`, `FAIL → FAIL`, `INCONCLUSIVE`·`BLOCKED`·`NOT_RUN`·`SKIPPED → BLOCKED`).
+- **전체 표시**는 필수 플랫폼의 현재 attempt가 **전부 PASS일 때만** 전체 PASS다(하나라도 FAIL이면 FAIL, 아니면 BLOCKED, 아니면 미확인, 아니면 대기).
+- 생체 인증·PIN·실제 푸시처럼 실기기가 필요한 항목은 필수 자동 테스트에 넣지 않고 "실기기 확인 필요(자동 판정 없음)"로 구분해 표시하며 Simulator 결과로 채우지 않는다.
+- 실패·BLOCKED·미확인 기록 시 `qa.result` 이벤트로 알림을 낸다(본문: `af_run`, QA 요청, 플랫폼, 실패 단계, 세션 필요 증거 링크).
+
+### 27.5 임대, 보고, 취소의 규칙 (모델 13, P1)
+
+실행 단위는 플랫폼 하나(`(request_id, platform, attempt)`)이며, 서버 DB 상태는 `queued`·`leased`(P1)·`running`·`unknown`·`reported`·`cancelled`다.
+
+- **만료 시계.** 서버 프로세스의 **단조 시계**로만 TTL 만료를 판정한다(벽시계·노드 시계 금지). 서버 재기동 시 모든 임대가 새 TTL을 받는다.
+- **claim 멱등성과 `started` ack 선행.** claim 응답이 유실돼 다시 claim하면 같은 임대를 돌려준다(세대 상한 없음). 시작 전 임대가 만료되면 `queued`로 돌아가고 옛 임대의 `started`는 거절한다. 노드는 **`started`의 ack를 받은 뒤에만** 저널에 시작 표지를 쓰고 기기를 건드린다(ack 유실 시 같은 임대로 재전송; 그 사이 만료돼 `unknown`이 됐고 저널에 시작 표지가 없으면 반납해 `queued`로 되돌린다).
+- **노드 저널의 배타 예약.** 기기를 건드리기 전에 `(request_id, platform, attempt)` 저널 항목을 배타(`O_EXCL`) 생성·`fsync`한다. 이미 있으면 기기를 다시 실행하지 않고 저널의 상태로 보고한다.
+- **실행 중 만료와 늦은 보고.** 실행 중 임대가 만료되면 `unknown`으로 내리며 **자동으로 `queued`에 되돌리지 않는다**(모델 13 Q3). 같은 임대의 늦은 보고는 `unknown`에서도 받아 `reported`로 기록한다(Q4).
+- **먼저 기록된 결과 우선.** 결과 보고의 `result_sha256`이 이미 기록된 값과 같으면 `200`(변화 없음), 다르면 `409`로 거절해 덮어쓰지 않는다(Q2).
+- **노드 사망과 재시작.** 노드 재시작 시 저널에 시작 표지만 있으면 남은 자식 프로세스 그룹을 끝내고 기기를 반납한 **뒤에** `BLOCKED(interrupted)`를 보고한다(Q3). 자동 재실행은 없으며 사람이 누를 때만 새 attempt를 만든다.
+- **"취소 완료(`cancelled`)"의 세 경로.** (1) `queued`면 즉시, (2) `leased`(시작 전 임대)면 임대를 회수해 즉시(`started`는 거절), (3) `running`·`unknown`이면 노드가 프로세스를 끝내고 기기를 반납한 뒤 확인했을 때만 `cancelled`로 바꾼다(그 전까지는 `취소 요청됨`).
+
+### 27.6 증거 저장
+
+- **원자적 업로드와 저장.** `PUT /api/qa-node/jobs/<request_id>/<platform>/<attempt>/artifacts/<artifact_id>`(P0-b는 로컬 파일 복사)는 바이트와 `sha256`·`bytes`를 받아 **같은 디렉터리의 임시 파일 쓰기 → `fsync` → 해시·크기 대조 → `rename` → 디렉터리 `fsync` → DB 행 기록** 순서로 저장한다. 동일 내용 재전송은 `200`, 다른 내용은 `409`다.
+- **용량 한도와 원장 공간 보호.** 파일당 20MB, 작업당 200MB, QA 증거 전체 5GB(설정값)를 넘거나 데이터 볼륨 빈 공간이 **2GB 아래**면 `507`로 거절해 QA 업로드가 원장·취소 표지 공간을 잠식하지 못하게 한다.
+- **재시작 정리와 보고 검증.** 서버 재시작 시 임시 파일과 DB 행이 없는 1시간 경과 파일을 지운다. 결과 보고 트랜잭션은 참조된 증거가 디스크에 있고 해시가 맞는지 다시 검증하며 없으면 `409`(`evidence_missing`)로 거절한다.
+- **상태별 증거 요건과 `ENOSPC`.** PASS와 FAIL은 `summary_json`과 리포트가 필수이고, BLOCKED는 사유 코드만으로 허용한다. 파일 쓰기·DB·노드 저널 어느 지점에서 `ENOSPC`가 나더라도 PASS 행은 생성되지 않는다.
+
+---
+
 ## 변경 기록
+
+### 2026-11-27, 설계 변경 #135 (클라우드 VM 헤드리스 호스트·원격 `af`·모바일 QA 분리, DS-0)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§3.1`·`§3.11`·`§5.3`의 (3)·`§11`에 `af remote add/list/remove`와 `af --remote`(자식 실행, POSIX argv 인용, 지원 동사 15종, 종료 코드 `75` `remote_unreachable`, 로컬 주체 판정 선행·범위 안 `remote_from_scope`, pty 규칙, 환경 비전달, 대상 고정 멱등성)를 추가했다 | UD7에 따라 원격 `af` 호출을 core의 얇은 전달 경로 하나로 고정하고 SSH 경유 권한 상승과 130/255 오판정을 막기 위함 | DS-0, CD-1, EV-1 |
+| 2 | `§4.1`·`§6.6`·`§24`와 `M4.md` K16에 헤드리스 호스트의 systemd 배치(linger 사용자 매니저, `afdesk-root.service`, user 유닛 `afdesk-server`·`afdesk-runner`·`afdesk-reconcile-all.timer`, 시스템 유닛 `afdesk-bootguard.service`, user 유닛·SSH 세션 양쪽 등급 A)와 상시 조정 타이머(`10초`, `AccuracySec=1s`, 격리 미실행)를 추가했다 | 서버·클라이언트 없이도 재부팅·프로세스 사망 뒤 취소가 수렴하도록 F2 진행 가정을 채우고(모델 12 `remote_no_vm_timer`), root 실행 없이 등급 A를 보장하기 위함 | DS-0, PF-0, CD-2, EV-1 |
+| 3 | `§7`·`§7.1`·`§7.2`·`§7.6`·`§8`과 `DESIGN.md` §0.5 UD2·§0.6 T9/T10·§0.8·§3.4·§9.2 G9에 G9 부분 개정(진입별 4종 접근표, `ssh-attach` 기기 세션, Serve 복원), `publish` 전용 Git 자격 주입(K3), 모델 12 화면 표시 규칙(띠 5종, "미접수" 미확정, `pending: intent_durability`, 취소 대상 고정), 네이티브 데스크톱 클라이언트 목표(Rust + GPUI `experiments/desk-gpui`, `ssh-attach`·모델 12·`zero-local-af` 계약 유지), UD2 재결정 및 "상시 운영 VM" 항목을 반영했다 | 네트워크 단절·전원 장애에서도 화면이 표지의 효력과 내구 접수를 정직하게 구분하고(모델 12: 4,588 상태, 반례 0, 변이 10/10), 설치 토큰·Git 자격·LAN 표면을 노출하지 않기 위함 | DS-0, CT-1, CD-4, CD-5, CD-6, CD-7, CD-8, EV-1 |
+| 4 | `§26.4`에 재해 복구 사본(EBS 스냅숏)과 Desk 백업(`VACUUM INTO`) 구분, 결속(`binding.json`)·부팅 가드 모드(`normal`·`boot-hold`·`quarantine`·`adopting`), `boot-hold` 기동 허용 목록, `codeden host adopt`와 QA·자격·세션 정화 항목을 추가했다 | 복원 VM과 원본 VM의 동시 기동·자동 재개를 마운트와 모드로 차단하고 복원 후 안전 정화를 원자적으로 보장하기 위함 | DS-0, CD-2, CD-3, CD-6, BK-1, EV-3 |
+| 5 | `§27` "모바일 QA"를 신설해 `qa_*` 단일 코어 비침범(`no-af-import-from-qa`), 사람 전용 승인·`qa:node` 인증, 빌드·설치본 해시 결속, 판정 정의, 임대·저널·취소 규칙(모델 13: 202 상태, 반례 0, 변이 9/9), 증거 저장·용량 하한 계약을 고정했다 | 모바일 QA를 `af` 원장·중단에서 분리하면서도 빌드 위변조·중복 실행·결과 덮어쓰기·디스크 고갈을 모델과 계약으로 봉쇄하기 위함 | DS-0, CT-1, LN-1, QA-0–QA-7, EV-2, EV-4 |
 
 ### 2026-11-27, 설계 변경 (`ADR-0005` `DC1`–`DC5`: 단일 제품 IA·지속 대화·L0 행동 단위 승인·다중 프로젝트 봇/스킬·홈 직접 전달·표시 언어 경계)
 
