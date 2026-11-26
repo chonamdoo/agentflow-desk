@@ -184,4 +184,68 @@ describe("mp4-probe", () => {
       code: "invalid_path",
     });
   });
+
+  it("rejects header-only MP4 without mdat or with empty mdat in both bytes and file paths", async () => {
+    const headerOnly = buildSyntheticMp4({ omitMdat: true });
+    expect(() => probeMp4Bytes(headerOnly)).toThrowError(Mp4ProbeError);
+    try {
+      probeMp4Bytes(headerOnly);
+    } catch (err) {
+      expect((err as Mp4ProbeError).code).toBe("missing_mdat");
+    }
+
+    const emptyMdat = buildSyntheticMp4({ mdatPayloadBytes: 0 });
+    try {
+      probeMp4Bytes(emptyMdat);
+      expect.unreachable("Expected missing_mdat for empty mdat");
+    } catch (err) {
+      expect((err as Mp4ProbeError).code).toBe("missing_mdat");
+    }
+
+    const dir = createTempDir();
+    const filePath = join(dir, "header-only.mp4");
+    writeFileSync(filePath, headerOnly);
+    await expect(probeMp4File(filePath)).rejects.toMatchObject({
+      name: "Mp4ProbeError",
+      code: "missing_mdat",
+    });
+  });
+
+  it("treats soun track with zero samples as hasAudioTrack=false and rejects out-of-bounds video chunk offsets", async () => {
+    const emptyAudioMp4 = buildSyntheticMp4({
+      hasAudioTrack: true,
+      audioSampleCount: 0,
+    });
+    const probed = probeMp4Bytes(emptyAudioMp4);
+    expect(probed.hasAudioTrack).toBe(false);
+    expect(probed.audioCodec).toBeUndefined();
+
+    const dir = createTempDir();
+    const filePath = join(dir, "empty-audio.mp4");
+    writeFileSync(filePath, emptyAudioMp4);
+    const probedFile = await probeMp4File(filePath);
+    expect(probedFile.hasAudioTrack).toBe(false);
+    expect(probedFile.audioCodec).toBeUndefined();
+
+    const badOffsetMp4 = buildSyntheticMp4({
+      videoChunkOffset: 999_999,
+    });
+    try {
+      probeMp4Bytes(badOffsetMp4);
+      expect.unreachable("Expected missing_media_samples for out-of-bounds chunk offset");
+    } catch (err) {
+      expect((err as Mp4ProbeError).code).toBe("missing_media_samples");
+    }
+
+    const zeroSampleSizeMp4 = buildSyntheticMp4({
+      videoSampleSize: 0,
+      videoSampleCount: 0,
+    });
+    try {
+      probeMp4Bytes(zeroSampleSizeMp4);
+      expect.unreachable("Expected missing_media_samples for empty video stsz");
+    } catch (err) {
+      expect((err as Mp4ProbeError).code).toBe("missing_media_samples");
+    }
+  });
 });

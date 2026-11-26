@@ -1,16 +1,20 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
+  closeSync,
   createReadStream,
   createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { chmod, lstat, rename } from "node:fs/promises";
@@ -154,6 +158,8 @@ import { syncParentWorkflowRunRow, type WorkflowHandoffDispatchEvent } from "./r
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const VAULT_STREAM_CHUNK_BYTES = 64 * 1024;
+const VAULT_HEADER_PREVIEW_BYTES = 64;
+const MAX_SYNC_VAULT_GET_FULL_BYTES = 32 * 1024 * 1024;
 
 export interface DiskArtifactVaultFileResult {
   readonly vaultRef: string;
@@ -162,10 +168,19 @@ export interface DiskArtifactVaultFileResult {
   readonly path: string;
 }
 
-async function computeFileSha256Stream(
+export interface DiskArtifactVaultVerifiedFile {
+  readonly vaultRef: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly headerBytes: Buffer;
+}
+
+async function computeFileSha256AndHeaderStream(
   filePath: string,
-): Promise<{ readonly sha256: string; readonly bytes: number }> {
+): Promise<{ readonly sha256: string; readonly bytes: number; readonly headerBytes: Buffer }> {
   const hash = createHash("sha256");
+  const headerChunks: Buffer[] = [];
+  let headerCollected = 0;
   let bytes = 0;
   for await (const rawChunk of createReadStream(filePath, {
     highWaterMark: VAULT_STREAM_CHUNK_BYTES,
@@ -173,8 +188,60 @@ async function computeFileSha256Stream(
     const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
     bytes += chunk.length;
     hash.update(chunk);
+    if (headerCollected < VAULT_HEADER_PREVIEW_BYTES) {
+      const remaining = VAULT_HEADER_PREVIEW_BYTES - headerCollected;
+      const slice = chunk.subarray(0, Math.min(chunk.length, remaining));
+      headerChunks.push(Buffer.from(slice));
+      headerCollected += slice.length;
+    }
   }
-  return { sha256: hash.digest("hex"), bytes };
+  return {
+    sha256: hash.digest("hex"),
+    bytes,
+    headerBytes:
+      headerChunks.length === 1 && headerChunks[0] ? headerChunks[0] : Buffer.concat(headerChunks),
+  };
+}
+
+function hashFileSyncBounded(filePath: string): {
+  readonly sha256: string;
+  readonly headerBytes: Buffer;
+} {
+  const fd = openSync(filePath, "r");
+  try {
+    const hash = createHash("sha256");
+    const chunk = Buffer.allocUnsafe(VAULT_STREAM_CHUNK_BYTES);
+    const headerChunks: Buffer[] = [];
+    let headerCollected = 0;
+    for (;;) {
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (n <= 0) break;
+      const slice = chunk.subarray(0, n);
+      hash.update(slice);
+      if (headerCollected < VAULT_HEADER_PREVIEW_BYTES) {
+        const remaining = VAULT_HEADER_PREVIEW_BYTES - headerCollected;
+        const headerSlice = slice.subarray(0, Math.min(slice.length, remaining));
+        headerChunks.push(Buffer.from(headerSlice));
+        headerCollected += headerSlice.length;
+      }
+    }
+    return {
+      sha256: hash.digest("hex"),
+      headerBytes:
+        headerChunks.length === 1 && headerChunks[0]
+          ? headerChunks[0]
+          : Buffer.concat(headerChunks),
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function computeFileSha256Stream(
+  filePath: string,
+): Promise<{ readonly sha256: string; readonly bytes: number }> {
+  const { sha256, bytes } = await computeFileSha256AndHeaderStream(filePath);
+  return { sha256, bytes };
 }
 
 async function copyFileStreamingWithHash(
@@ -203,6 +270,7 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
   P45ArtifactVault & {
     put(content: Buffer | string): ArtifactVaultBlob;
     putFile(tmpPath: string, expectedSha256?: string): Promise<DiskArtifactVaultFileResult>;
+    verifyFile(vaultRef: string): Promise<DiskArtifactVaultVerifiedFile | null>;
   } {
   const baseDir = resolve(homeDir, "deliverables", "sha256");
   mkdirSync(baseDir, { recursive: true });
@@ -279,8 +347,20 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
 
     const target = join(baseDir, sha256);
     if (existsSync(target)) {
-      removeTempSafe(tmpPath);
-      return { vaultRef: `sha256:${sha256}`, sha256, bytes, path: target };
+      let existingValid = false;
+      try {
+        const existingStat = await lstat(target);
+        if (!existingStat.isSymbolicLink() && existingStat.isFile()) {
+          const existingHash = await computeFileSha256Stream(target);
+          existingValid = existingHash.sha256 === sha256 && existingHash.bytes === bytes;
+        }
+      } catch {
+        existingValid = false;
+      }
+      if (existingValid) {
+        removeTempSafe(tmpPath);
+        return { vaultRef: `sha256:${sha256}`, sha256, bytes, path: target };
+      }
     }
 
     const stagedPath = join(baseDir, `.tmp-${sha256}-${randomUUID()}`);
@@ -322,18 +402,41 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
     return { vaultRef: `sha256:${sha256}`, sha256, bytes, path: target };
   };
 
+  const verifyFile = async (vaultRef: string): Promise<DiskArtifactVaultVerifiedFile | null> => {
+    const expectedSha = parseExpectedSha(vaultRef);
+    if (!expectedSha) return null;
+    const target = join(baseDir, expectedSha);
+    if (!existsSync(target)) return null;
+    try {
+      const st = await lstat(target);
+      if (st.isSymbolicLink() || !st.isFile()) return null;
+      const { sha256, bytes, headerBytes } = await computeFileSha256AndHeaderStream(target);
+      if (sha256 !== expectedSha) return null;
+      return { vaultRef, sha256, bytes, headerBytes };
+    } catch {
+      return null;
+    }
+  };
+
   const get = (vaultRef: string): (ArtifactVaultBlob & P45ArtifactVaultBlob) | null => {
     const expectedSha = parseExpectedSha(vaultRef);
     if (!expectedSha) return null;
     const target = join(baseDir, expectedSha);
     if (!existsSync(target)) return null;
+    const st = statSync(target);
+    if (!st.isFile()) return null;
+    if (st.size > MAX_SYNC_VAULT_GET_FULL_BYTES) {
+      const { sha256, headerBytes } = hashFileSyncBounded(target);
+      if (sha256 !== expectedSha) return null;
+      return { vaultRef, bytes: headerBytes, sha256 };
+    }
     const bytes = readFileSync(target);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     if (sha256 !== expectedSha) return null;
     return { vaultRef, bytes, sha256 };
   };
 
-  return { put, putFile, get };
+  return { put, putFile, verifyFile, get };
 }
 
 export function createRealVaultOpaqueFillAdapter(opts: {
@@ -1817,6 +1920,17 @@ export function engageBotPlatformEstop(opts: {
         )
         .run(nowMs, nowMs);
       estoppedRuns = Number(res.changes);
+    }
+
+    if (hasSqliteTable(db, "bot_external_effects")) {
+      db.prepare(
+        `UPDATE bot_external_effects
+            SET state = 'uncertain',
+                pending_cost_micros = estimated_cost_micros,
+                updated_at = ?
+          WHERE state IN ('reserved', 'submitted')
+            AND substr(target_channel, 1, 11) = 'http-media:'`,
+      ).run(nowMs);
     }
 
     if (opts.botPlatform.takeover.getState() !== "ESTOPPED") {

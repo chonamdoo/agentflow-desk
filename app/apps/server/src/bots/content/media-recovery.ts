@@ -1,5 +1,5 @@
 import type { ExternalEffectRecord, P45ExternalEffectKind } from "@codeden/contracts/bots";
-import type { MediaSlotLedger } from "./media-slot-ledger";
+import { isHttpMediaEffect, isHttpMediaTarget, type MediaSlotLedger } from "./media-slot-ledger";
 
 export type MediaSlotEffectRow = ExternalEffectRecord;
 
@@ -23,7 +23,11 @@ export type MediaJobPollResult =
 export interface MediaJobPollerPort {
   pollEffect(
     effect: MediaSlotEffectRow,
-    opts: { readonly timeoutMs: number; readonly signal: AbortSignal },
+    opts: {
+      readonly timeoutMs: number;
+      readonly downloadTimeoutMs?: number;
+      readonly signal: AbortSignal;
+    },
   ): Promise<MediaJobPollResult>;
   cancelEffect?(effect: MediaSlotEffectRow, opts: { readonly timeoutMs: number }): Promise<boolean>;
 }
@@ -49,9 +53,6 @@ export interface ProviderEffectReadbackPort {
   }): Promise<ProviderEffectReadbackVerdict>;
 }
 
-const DEFAULT_READBACK_POLL_TIMEOUT_MS = 5_000;
-const FALLBACK_ZERO_SHA256 = "0".repeat(64);
-
 export function createPollerBackedEffectReadbackPort(
   poller: MediaJobPollerPort,
   options?: {
@@ -59,61 +60,27 @@ export function createPollerBackedEffectReadbackPort(
     readonly timeoutMs?: number;
   },
 ): ProviderEffectReadbackPort {
-  const timeoutMs = Math.max(50, options?.timeoutMs ?? DEFAULT_READBACK_POLL_TIMEOUT_MS);
+  void poller;
 
   return {
     async queryEffectStatus(query): Promise<ProviderEffectReadbackVerdict> {
       const record = query.record ?? options?.ledger?.getEffect(query.effectId) ?? null;
-      if (record?.state === "reserved" || !query.remoteJobId) {
+      if (!isHttpMediaTarget(query.targetChannelOrRecipient)) {
         return { status: "unknown" };
       }
-
-      const effectRow: MediaSlotEffectRow = record ?? {
-        effectId: query.effectId,
-        botId: "unknown",
-        runId: "unknown",
-        slotIndex: 0,
-        kind: query.kind,
-        state: "submitted",
-        accountId: query.accountId,
-        targetChannelOrRecipient: query.targetChannelOrRecipient,
-        approvedIntentSha256: FALLBACK_ZERO_SHA256,
-        artifactSha256: FALLBACK_ZERO_SHA256,
-        estimatedCostMicros: 0,
-        pendingCostMicros: 0,
-        confirmedCostMicros: 0,
-        remoteJobId: query.remoteJobId,
-        remoteReceiptId: null,
-        updatedAt: 0,
-      };
-
-      const abortController = new AbortController();
-      const timer = setTimeout(() => {
-        abortController.abort(new Error("media_readback_poll_timeout"));
-      }, timeoutMs);
-      timer.unref?.();
-
-      try {
-        const result = await poller.pollEffect(effectRow, {
-          timeoutMs,
-          signal: abortController.signal,
-        });
-        if (result.status === "ready") {
-          return {
-            status: "committed",
-            remoteReceiptId: result.receiptId,
-            ...(result.confirmedCostMicros !== undefined
-              ? { confirmedCostMicros: result.confirmedCostMicros }
-              : {}),
-          };
-        }
-        if (result.status === "pending") {
-          return { status: "pending" };
-        }
+      if (record?.state === "uncertain") {
         return { status: "unknown" };
-      } finally {
-        clearTimeout(timer);
       }
+      if (
+        record?.state === "reserved" ||
+        !query.remoteJobId ||
+        query.remoteJobId.trim().length === 0
+      ) {
+        return { status: "unknown" };
+      }
+      // Keep submitted HTTP-media jobs in `submitted` without downloading or committing on boot
+      // so P45RunDriver handles download, deliverable validation, signoff, and /video/complete.
+      return { status: "pending" };
     },
   };
 }
@@ -177,13 +144,20 @@ export class MediaRecovery {
 
   async reconcileInFlightEffects(options?: {
     readonly botId?: string;
+    readonly targetChannelPrefix?: string;
+    readonly skipUncertainReadback?: boolean;
     readonly readbackPort?: ProviderEffectReadbackPort;
     readonly nowMs?: number;
   }): Promise<MediaRecoveryReport> {
-    const inFlight = this.ledger.listByStates(
+    const rawInFlight = this.ledger.listByStates(
       ["reserved", "submitted", "uncertain"],
       options?.botId,
     );
+    const prefix = options?.targetChannelPrefix;
+    const inFlight =
+      prefix !== undefined && prefix.length > 0
+        ? rawInFlight.filter((record) => record.targetChannelOrRecipient.startsWith(prefix))
+        : rawInFlight;
     const resolvedCommittedIds: string[] = [];
     const resumedPendingIds: string[] = [];
     const heldUncertainIds: string[] = [];
@@ -192,6 +166,20 @@ export class MediaRecovery {
 
     for (const record of inFlight) {
       try {
+        if (
+          record.state === "uncertain" &&
+          (isHttpMediaEffect(record) || options?.skipUncertainReadback === true)
+        ) {
+          heldUncertainIds.push(record.effectId);
+          needsYouCards.push(
+            buildReconciliationCard(
+              record,
+              "Holding previously uncertain effect with zero automatic retries or provider calls",
+            ),
+          );
+          continue;
+        }
+
         if (!options?.readbackPort) {
           const held = this.ledger.markUncertain(record.effectId, { nowMs: options?.nowMs });
           heldUncertainIds.push(held.effectId);

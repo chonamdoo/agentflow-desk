@@ -5,15 +5,25 @@ import {
   BotMediaStepParamsSchema,
   stableStringify,
 } from "@codeden/contracts/bots";
-import { HttpEndpointGateError } from "../../security/http-endpoint-gate";
-import type { MediaSlotLedger } from "../content/media-slot-ledger";
-import type {
-  MediaAdapter,
-  MediaAdapterContext,
-  MediaAdapterRequest,
-  MediaArtifactSink,
-  StoredMediaArtifact,
+import { HttpEndpointGateError, isLoopbackEndpointHost } from "../../security/http-endpoint-gate";
+import {
+  formatHttpMediaTarget,
+  HTTP_MEDIA_TARGET_PREFIX,
+  isHttpMediaEffect,
+  isHttpMediaTarget,
+  type MediaSlotLedger,
+} from "../content/media-slot-ledger";
+import {
+  assertMetadataFreeOfSecrets,
+  type MediaAdapter,
+  type MediaAdapterContext,
+  type MediaAdapterRequest,
+  type MediaArtifactSink,
+  MediaSecretEchoError,
+  type StoredMediaArtifact,
 } from "./media-adapter";
+
+export { HTTP_MEDIA_TARGET_PREFIX, isHttpMediaEffect, isHttpMediaTarget };
 
 export interface ExecuteBotMediaStepOptions {
   readonly db: DatabaseSync;
@@ -49,6 +59,7 @@ export type BotMediaStepResult =
       readonly kind: "queued";
       readonly effectId: string;
       readonly remoteJobId: string;
+      readonly downloadUrl?: string;
     }
   | {
       readonly kind: "rejected";
@@ -61,6 +72,7 @@ export type BotMediaStepResult =
       readonly code:
         | "active_mcp_task_in_run"
         | "unsupported_media_kind"
+        | "media_cost_estimate_required"
         | "budget_ceiling_exceeded"
         | "slot_cap_exceeded"
         | "slot_conflict"
@@ -108,6 +120,9 @@ function hasActiveMcpTasksForRun(db: DatabaseSync, runId: string): boolean {
 }
 
 function classifyUncertainErrorCode(err: unknown): string {
+  if (err instanceof MediaSecretEchoError) {
+    return err.code;
+  }
   if (err instanceof HttpEndpointGateError) {
     return err.code;
   }
@@ -181,12 +196,14 @@ export async function executeBotMediaStep(
   };
 
   let estimatedCostMicros = parsedParams.estimatedCostMicros ?? 0;
+  let quotedCostMicros = 0;
   if (opts.adapter.quote) {
     try {
       const quoted = await opts.adapter.quote(adapterRequest, opts.ctx);
       if (!Number.isSafeInteger(quoted.costMicros) || quoted.costMicros < 0) {
         throw new RangeError("Media adapter quote returned invalid costMicros");
       }
+      quotedCostMicros = quoted.costMicros;
       if (parsedParams.kind === "video" || quoted.costMicros > 0) {
         estimatedCostMicros = quoted.costMicros;
       }
@@ -204,7 +221,25 @@ export async function executeBotMediaStep(
     }
   }
 
-  const budgetCeilingMicros = parsedParams.budgetCeilingMicros ?? opts.budgetCeilingMicros;
+  const isLoopback = isLoopbackEndpointHost(new URL(endpoint).hostname);
+  if (
+    parsedParams.kind === "image" &&
+    !isLoopback &&
+    quotedCostMicros <= 0 &&
+    (parsedParams.estimatedCostMicros === undefined || parsedParams.estimatedCostMicros <= 0)
+  ) {
+    return {
+      kind: "refused",
+      code: "media_cost_estimate_required",
+      message:
+        "Remote image media steps require a positive estimatedCostMicros when the adapter does not return a positive quote",
+    };
+  }
+
+  const budgetCeilingMicros =
+    parsedParams.budgetCeilingMicros !== undefined
+      ? Math.min(parsedParams.budgetCeilingMicros, opts.budgetCeilingMicros)
+      : opts.budgetCeilingMicros;
   const artifactSha256 = computeMediaStepArtifactSha256({
     runId: opts.runId,
     seq: opts.seq,
@@ -220,7 +255,7 @@ export async function executeBotMediaStep(
     slotIndex: opts.slotIndex ?? opts.seq,
     kind: parsedParams.kind,
     accountId: opts.accountId,
-    targetChannelOrRecipient: `${opts.adapter.id}:${model}`,
+    targetChannelOrRecipient: formatHttpMediaTarget(opts.adapter.id, model),
     approvedIntentSha256: opts.approvedIntentSha256,
     artifactSha256,
     estimatedCostMicros,
@@ -288,6 +323,7 @@ export async function executeBotMediaStep(
   try {
     const outcome = await opts.adapter.submit(adapterRequest, opts.ctx, opts.sink);
     if (outcome.kind === "sync") {
+      assertMetadataFreeOfSecrets(outcome.receiptId, opts.ctx.knownSecrets, "receiptId");
       opts.ledger.markSubmitted(effectId, { nowMs: opts.nowMs });
       opts.ledger.markCommitted(effectId, {
         remoteReceiptId: outcome.receiptId,
@@ -303,6 +339,10 @@ export async function executeBotMediaStep(
       };
     }
     if (outcome.kind === "queued") {
+      assertMetadataFreeOfSecrets(outcome.remoteJobId, opts.ctx.knownSecrets, "remoteJobId");
+      if (outcome.downloadUrl) {
+        assertMetadataFreeOfSecrets(outcome.downloadUrl, opts.ctx.knownSecrets, "downloadUrl");
+      }
       opts.ledger.markSubmitted(effectId, {
         remoteJobId: outcome.remoteJobId,
         nowMs: opts.nowMs,
@@ -311,6 +351,7 @@ export async function executeBotMediaStep(
         kind: "queued",
         effectId,
         remoteJobId: outcome.remoteJobId,
+        ...(outcome.downloadUrl ? { downloadUrl: outcome.downloadUrl } : {}),
       };
     }
 

@@ -205,7 +205,7 @@ describe("HTTP text + media end-to-end wiring", () => {
     let retrievePollCount = 0;
     let completeCount = 0;
     let queueSubmitCount = 0;
-    const readyAfterPolls = 2;
+    const readyAfterPolls = 1;
 
     const mockServer = await startLoopbackServer((req, res, bodyText) => {
       const urlPath = req.url ?? "";
@@ -521,11 +521,14 @@ describe("HTTP text + media end-to-end wiring", () => {
     const recovery = new MediaRecovery(ledger);
     const readbackPort = createPollerBackedEffectReadbackPort(poller, { ledger });
     const recoveryReport = await recovery.reconcileInFlightEffects({
+      targetChannelPrefix: "http-media:",
+      skipUncertainReadback: true,
       readbackPort,
       nowMs,
     });
     expect(recoveryReport.autoRepostedCount).toBe(0);
     expect(recoveryReport.resumedPendingIds).toEqual([activeEffects[0]?.effectId]);
+    expect(retrievePollCount).toBe(0);
     expect(queueSubmitCount).toBe(1);
 
     const driver = new P45RunDriver({
@@ -554,13 +557,22 @@ describe("HTTP text + media end-to-end wiring", () => {
     expect(runtime.getRun(runId)?.state).toBe("AWAITING_SIGNOFF");
 
     const deliverablesBeforeSignoff = runtime.listDeliverables(runId);
-    expect(deliverablesBeforeSignoff).toHaveLength(1);
-    expect(deliverablesBeforeSignoff[0]).toMatchObject({
+    const mediaBeforeSignoff = deliverablesBeforeSignoff.find((d) => d.type === "media");
+    const extReceiptBeforeSignoff = deliverablesBeforeSignoff.find(
+      (d) => d.type === "external_effect",
+    );
+    expect(mediaBeforeSignoff).toMatchObject({
       type: "media",
       required: true,
       signoffRequired: true,
       receiptState: "VALIDATED",
       sealedSha256: null,
+    });
+    expect(extReceiptBeforeSignoff).toMatchObject({
+      type: "external_effect",
+      issuer: "desk",
+      required: true,
+      receiptState: "SEALED",
     });
 
     const approvalsRes = await app.request(
@@ -613,10 +625,18 @@ describe("HTTP text + media end-to-end wiring", () => {
 
     expect(runtime.getRun(runId)?.state).toBe("DONE");
     const deliverablesAfterSignoff = runtime.listDeliverables(runId);
-    expect(deliverablesAfterSignoff[0]?.receiptState).toBe("SEALED");
-    expect(deliverablesAfterSignoff[0]?.sealedSha256).toMatch(/^[0-9a-f]{64}$/);
+    const mediaAfterSignoff = deliverablesAfterSignoff.find((d) => d.type === "media");
+    expect(mediaAfterSignoff?.receiptState).toBe("SEALED");
+    expect(mediaAfterSignoff?.sealedSha256).toMatch(/^[0-9a-f]{64}$/);
     const runEvents = runtime.listRunEvents(runId);
-    expect(runEvents.filter((e) => e.type === "deliverable.sealed")).toHaveLength(1);
+    expect(
+      runEvents.filter(
+        (e) =>
+          e.type === "deliverable.sealed" &&
+          (JSON.parse(e.payloadJson) as { deliverableId?: string }).deliverableId ===
+            mediaAfterSignoff?.deliverableId,
+      ),
+    ).toHaveLength(1);
     const transitions = runEvents
       .filter((e) => e.type === "run.state_changed")
       .map((e) => {
@@ -632,7 +652,7 @@ describe("HTTP text + media end-to-end wiring", () => {
       "AWAITING_SIGNOFF->DONE",
     ]);
     expect(runtime.verifyRunEventChain(runId).valid).toBe(true);
-    expect(readyAfterPolls).toBe(2);
+    expect(readyAfterPolls).toBe(1);
   });
 
   it("handles E-Stop mid-queued-video with ESTOPPED + uncertain, 0 downloads, 0 seals, and 0 af calls", async () => {
@@ -1142,7 +1162,11 @@ describe("HTTP text + media end-to-end wiring", () => {
         stepKey: "gen_img",
         slot: "bot_media",
         bindingId: "bind-venice-img",
-        paramsJson: JSON.stringify({ kind: "image", aspectRatio: "4:3" }),
+        paramsJson: JSON.stringify({
+          kind: "image",
+          aspectRatio: "4:3",
+          estimatedCostMicros: 50_000,
+        }),
       },
     ]);
 
@@ -1182,12 +1206,19 @@ describe("HTTP text + media end-to-end wiring", () => {
       approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
     });
     const delivs = runtime.listDeliverables(run.runId);
-    expect(delivs).toHaveLength(1);
-    expect(delivs[0]).toMatchObject({
+    const imgSetBeforeSignoff = delivs.find((d) => d.type === "image_set");
+    const imgExtReceipt = delivs.find((d) => d.type === "external_effect");
+    expect(imgSetBeforeSignoff).toMatchObject({
       type: "image_set",
       signoffRequired: true,
       receiptState: "VALIDATED",
       sealedSha256: null,
+    });
+    expect(imgExtReceipt).toMatchObject({
+      type: "external_effect",
+      issuer: "desk",
+      required: true,
+      receiptState: "SEALED",
     });
 
     const approvalsBody = (await (
@@ -1232,6 +1263,413 @@ describe("HTTP text + media end-to-end wiring", () => {
     );
     expect(dispatchRes.status).toBe(200);
     expect(runtime.getRun(run.runId)?.state).toBe("DONE");
-    expect(runtime.listDeliverables(run.runId)[0]?.receiptState).toBe("SEALED");
+    expect(
+      runtime.listDeliverables(run.runId).find((d) => d.type === "image_set")?.receiptState,
+    ).toBe("SEALED");
+    expect(botPlatform.mediaSlotLedger.getBudgetUsage(bot.botId).confirmedCostMicros).toBe(50_000);
+  });
+
+  it("refuses read-only dry-run with bot_media steps (0 HTTP requests, 0 ledger effects)", async () => {
+    const homeDir = createTempDir("af-http-media-e2e-dryrun-");
+    const opened = openDatabase(":memory:");
+    activeClosers.push(() => opened.close());
+    const db = opened.client;
+
+    let httpHits = 0;
+    const mockServer = await startLoopbackServer((_req, res) => {
+      httpHits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ quote: 0.25, queue_id: "should-never-submit" }));
+    });
+
+    const recorded: PinnedTransportRequest[] = [];
+    const transport = createLoopbackHostRouterTransport(
+      { [MOCK_VENICE_HOST]: mockServer.port },
+      recorded,
+    );
+    const ssrfOptions = { resolveAll: PUBLIC_DNS };
+    const secrets = new MemorySecretStore();
+    await secrets.set("provider.venice.apiKey", "venice-dryrun-key");
+    const settingsObj = makeMinimalSettings([MOCK_VENICE_HOST]);
+    const botPlatform = createBotPlatformWiring({
+      db,
+      homeDir,
+      runners: createEmptyRunnerRouter(),
+      settings: () => settingsObj,
+      secrets,
+      mediaSsrfOptions: ssrfOptions,
+      mediaTransport: transport,
+    });
+    const botStore = new BotStore(db, {
+      skipSchemaInit: true,
+      allowedEndpointHosts: [MOCK_VENICE_HOST],
+    });
+    botStore.upsertProviderBinding({
+      bindingId: "bind-venice-dry",
+      harness: "http-media",
+      model: "wan-2.1-t2v",
+      authMode: "vault_ref",
+      vaultRef: "vault:provider.venice.apiKey",
+      endpoint: MOCK_VENICE_ENDPOINT,
+      adapter: "venice",
+    });
+    const bot = botStore.createBot({
+      botId: "bot-media-dry",
+      slug: "media-dry-bot",
+      displayName: "Media Dry Bot",
+      kind: "specialist",
+      role: "studio",
+      soulSha256: sha256Hex("soul-dry"),
+      autonomyLevel: 2,
+      execTier: 1,
+    }).bot;
+    botStore.setBotRouteSteps(bot.botId, [
+      {
+        seq: 1,
+        stepKey: "render_video",
+        slot: "bot_media",
+        bindingId: "bind-venice-dry",
+        paramsJson: JSON.stringify({ kind: "video", duration: "5s" }),
+      },
+    ]);
+
+    const directRes = await executeBotRunLive({
+      db,
+      botId: bot.botId,
+      prompt: "Dry-run test",
+      actorId: "local-human",
+      dryRun: true,
+      vault: botPlatform.ports.vault,
+      media: {
+        secrets,
+        settings: () => settingsObj,
+        ledger: botPlatform.mediaSlotLedger,
+        ssrfOptions,
+        transport,
+      },
+    });
+    expect(directRes).toMatchObject({
+      ok: false,
+      status: 400,
+      code: "dry_run_media_step_forbidden",
+    });
+
+    const app = new Hono();
+    app.route(
+      "/api/bots",
+      createBotsRoutes({
+        db,
+        botPlatform,
+        secrets,
+        settings: { get: () => settingsObj },
+        ssrfOptions,
+        transport,
+        resolveActor: () => ({ kind: "desktop_owner", id: "local-human" }),
+      }),
+    );
+    const routeRes = await app.request(
+      `/api/bots/${bot.botId}/runs`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "Dry-run via API", dryRun: true }),
+      },
+      LOOPBACK_ENV,
+    );
+    expect(routeRes.status).toBe(400);
+    expect(await routeRes.json()).toMatchObject({
+      error: { code: "dry_run_media_step_forbidden" },
+    });
+    expect(httpHits).toBe(0);
+    expect(
+      botPlatform.mediaSlotLedger.listByStates(["reserved", "submitted", "committed", "uncertain"]),
+    ).toEqual([]);
+  });
+
+  it("pins submission binding & requireAudioTrack per routine, rejects mid-flight binding mutation with 0 network calls, marks bot_media steps sideEffect=true, and quarantines effects atomically on POST /estop", async () => {
+    let nowMs = 1_766_000_000_000;
+    const homeDir = createTempDir("af-http-media-e2e-pinning-");
+    const opened = openDatabase(":memory:");
+    activeClosers.push(() => opened.close());
+    const db = opened.client;
+
+    const silentMp4 = buildSyntheticMp4({
+      width: 1280,
+      height: 720,
+      durationSec: 5,
+      fps: 24,
+      videoCodec: "avc1",
+      hasAudioTrack: false,
+    });
+    let retrieveCalls = 0;
+    let queueCounter = 0;
+
+    const mockServer = await startLoopbackServer((req, res) => {
+      if (req.url === "/api/v1/video/quote") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ quote: 0.2 }));
+        return;
+      }
+      if (req.url === "/api/v1/video/queue") {
+        queueCounter += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ queue_id: `q-pin-${queueCounter}` }));
+        return;
+      }
+      if (req.url === "/api/v1/video/retrieve") {
+        retrieveCalls += 1;
+        res.writeHead(200, { "Content-Type": "video/mp4" });
+        res.end(silentMp4);
+        return;
+      }
+      if (req.url === "/api/v1/video/complete") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const recorded: PinnedTransportRequest[] = [];
+    const transport = createLoopbackHostRouterTransport(
+      { [MOCK_VENICE_HOST]: mockServer.port },
+      recorded,
+    );
+    const ssrfOptions = { resolveAll: PUBLIC_DNS };
+    const secrets = new MemorySecretStore();
+    await secrets.set("provider.venice.apiKey", "venice-pin-key");
+    const settingsObj = makeMinimalSettings([MOCK_VENICE_HOST]);
+    const botPlatform = createBotPlatformWiring({
+      db,
+      homeDir,
+      runners: createEmptyRunnerRouter(),
+      settings: () => settingsObj,
+      secrets,
+      mediaSsrfOptions: ssrfOptions,
+      mediaTransport: transport,
+    });
+    const botStore = new BotStore(db, {
+      skipSchemaInit: true,
+      allowedEndpointHosts: [MOCK_VENICE_HOST],
+      now: () => nowMs,
+    });
+    botStore.upsertProviderBinding({
+      bindingId: "bind-shared-vid",
+      harness: "http-media",
+      model: "wan-2.1-t2v",
+      authMode: "vault_ref",
+      vaultRef: "vault:provider.venice.apiKey",
+      endpoint: MOCK_VENICE_ENDPOINT,
+      adapter: "venice",
+    });
+    const bot = botStore.createBot({
+      botId: "bot-pinning",
+      slug: "pinning-bot",
+      displayName: "Pinning Bot",
+      kind: "specialist",
+      role: "studio",
+      soulSha256: sha256Hex("soul-pinning"),
+      autonomyLevel: 2,
+      execTier: 1,
+    }).bot;
+
+    // Two routines sharing the SAME binding: routine-audio requires audio=true, routine-silent has audio=false
+    botStore.setBotRouteSteps(
+      bot.botId,
+      [
+        {
+          seq: 1,
+          stepKey: "render_with_audio",
+          slot: "bot_media",
+          bindingId: "bind-shared-vid",
+          paramsJson: JSON.stringify({ kind: "video", duration: "5s", audio: true }),
+        },
+      ],
+      "routine-audio",
+    );
+    botStore.setBotRouteSteps(
+      bot.botId,
+      [
+        {
+          seq: 1,
+          stepKey: "render_silent",
+          slot: "bot_media",
+          bindingId: "bind-shared-vid",
+          paramsJson: JSON.stringify({ kind: "video", duration: "5s", audio: false }),
+        },
+      ],
+      "routine-silent",
+    );
+
+    const runAudio = await executeBotRunLive({
+      db,
+      botId: bot.botId,
+      routineKey: "routine-audio",
+      prompt: "Audio video",
+      actorId: "local-human",
+      vault: botPlatform.ports.vault,
+      media: {
+        secrets,
+        settings: () => settingsObj,
+        ledger: botPlatform.mediaSlotLedger,
+        ssrfOptions,
+        transport,
+      },
+      now: () => nowMs,
+    });
+    expect(runAudio.ok).toBe(true);
+    if (!runAudio.ok) return;
+
+    // Verify bot_media step persisted with write_external & side_effect=1
+    const stepRow = db
+      .prepare("SELECT action_class, side_effect FROM bot_run_steps WHERE run_id = ? LIMIT 1")
+      .get(runAudio.run.runId) as { action_class: string; side_effect: number };
+    expect(stepRow).toEqual({ action_class: "write_external", side_effect: 1 });
+
+    nowMs += 100;
+    const runSilent = await executeBotRunLive({
+      db,
+      botId: bot.botId,
+      routineKey: "routine-silent",
+      prompt: "Silent video",
+      actorId: "local-human",
+      vault: botPlatform.ports.vault,
+      media: {
+        secrets,
+        settings: () => settingsObj,
+        ledger: botPlatform.mediaSlotLedger,
+        ssrfOptions,
+        transport,
+      },
+      now: () => nowMs,
+    });
+    expect(runSilent.ok).toBe(true);
+    if (!runSilent.ok) return;
+
+    const poller = createMediaJobPoller({
+      db,
+      secrets,
+      vault: botPlatform.ports.vault,
+      settings: () => settingsObj,
+      ssrfOptions,
+      transport,
+    });
+    const driver = new P45RunDriver({
+      db,
+      vault: botPlatform.ports.vault,
+      clock: { nowMs: () => nowMs },
+      mediaSlotLedger: botPlatform.mediaSlotLedger,
+      mediaJobPoller: poller,
+    });
+
+    await driver.drainOnce();
+
+    const runtime = new BotRunRuntime(db, {
+      vault: botPlatform.ports.vault,
+      skipSchemaInit: true,
+      approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+    });
+    // Silent MP4 fails audio=true routine -> NEEDS_YOU, passes audio=false routine -> AWAITING_SIGNOFF!
+    expect(runtime.getRun(runAudio.run.runId)?.state).toBe("NEEDS_YOU");
+    expect(runtime.getRun(runSilent.run.runId)?.state).toBe("AWAITING_SIGNOFF");
+
+    // Now test mid-flight binding mutation: submit a 3rd job, mutate model, poll -> 0 network calls & uncertain!
+    nowMs += 100;
+    const runMutate = await executeBotRunLive({
+      db,
+      botId: bot.botId,
+      routineKey: "routine-silent",
+      prompt: "Mutated binding video",
+      actorId: "local-human",
+      vault: botPlatform.ports.vault,
+      media: {
+        secrets,
+        settings: () => settingsObj,
+        ledger: botPlatform.mediaSlotLedger,
+        ssrfOptions,
+        transport,
+      },
+      now: () => nowMs,
+    });
+    expect(runMutate.ok).toBe(true);
+    if (!runMutate.ok) return;
+
+    const mutateEffect = botPlatform.mediaSlotLedger.listActiveSubmittedEffects({
+      runId: runMutate.run.runId,
+    })[0];
+    expect(mutateEffect).toBeDefined();
+
+    // Mutate binding model mid-flight
+    botStore.upsertProviderBinding({
+      bindingId: "bind-shared-vid",
+      harness: "http-media",
+      model: "mutated-model-v2",
+      authMode: "vault_ref",
+      vaultRef: "vault:provider.venice.apiKey",
+      endpoint: MOCK_VENICE_ENDPOINT,
+      adapter: "venice",
+    });
+
+    const retrieveCallsBeforeMutation = retrieveCalls;
+    await driver.drainOnce();
+    expect(retrieveCalls).toBe(retrieveCallsBeforeMutation);
+    expect(botPlatform.mediaSlotLedger.getEffect(mutateEffect?.effectId ?? "")?.state).toBe(
+      "uncertain",
+    );
+    expect(runtime.getRun(runMutate.run.runId)?.state).toBe("NEEDS_YOU");
+
+    // Now test atomic E-Stop quarantine via POST /api/bots/estop even without runDriver
+    nowMs += 100;
+    const runEstop = await executeBotRunLive({
+      db,
+      botId: bot.botId,
+      routineKey: "routine-silent",
+      prompt: "Atomic E-Stop video",
+      actorId: "local-human",
+      vault: botPlatform.ports.vault,
+      media: {
+        secrets,
+        settings: () => settingsObj,
+        ledger: botPlatform.mediaSlotLedger,
+        ssrfOptions,
+        transport,
+      },
+      now: () => nowMs,
+    });
+    expect(runEstop.ok).toBe(true);
+    if (!runEstop.ok) return;
+    const estopEffect = botPlatform.mediaSlotLedger.listActiveSubmittedEffects({
+      runId: runEstop.run.runId,
+    })[0];
+    expect(estopEffect?.state).toBe("submitted");
+
+    const app = new Hono();
+    app.route(
+      "/api/bots",
+      createBotsRoutes({
+        db,
+        botPlatform,
+        secrets,
+        settings: { get: () => settingsObj },
+        ssrfOptions,
+        transport,
+        resolveActor: () => ({ kind: "desktop_owner", id: "local-human" }),
+      }),
+    );
+    const estopRes = await app.request(
+      "/api/bots/estop",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ active: true, reason: "atomic_quarantine_test" }),
+      },
+      LOOPBACK_ENV,
+    );
+    expect(estopRes.status).toBe(200);
+    // Effect MUST already be uncertain atomically inside the E-Stop transaction (even with no runDriver!)
+    expect(botPlatform.mediaSlotLedger.getEffect(estopEffect?.effectId ?? "")?.state).toBe(
+      "uncertain",
+    );
   });
 });

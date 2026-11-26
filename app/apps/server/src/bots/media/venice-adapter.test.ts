@@ -487,4 +487,192 @@ describe("venice-adapter and media-adapter registry", () => {
       await fixture.close();
     }
   });
+
+  it("preserves VPS queue download_url and handles COMPLETED with execution_duration without misclassifying as pending", async () => {
+    let pollStep = 0;
+    const fixture = await startLoopbackServer((req, res) => {
+      if (req.url === "/api/v1/video/queue") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            queue_id: "q-vps-101",
+            download_url: "https://cdn.venice-vps.test/out/q-vps-101.mp4",
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/v1/video/retrieve") {
+        pollStep += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (pollStep === 1) {
+          res.end(
+            JSON.stringify({
+              status: "COMPLETED",
+              execution_duration: 14_200,
+              average_execution_time: 12_000,
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            status: "COMPLETED",
+            execution_duration: 14_200,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const homeDir = createTempDir();
+      const tmpDir = createTempDir();
+      const vault = createDiskArtifactVault(homeDir);
+      const sink = createMediaArtifactSink({ vault, tmpDir });
+      const ctx = createMediaAdapterContext({
+        endpoint: `${fixture.baseUrl}/api/v1`,
+        allowLoopback: true,
+        tmpDir,
+      });
+      const venice = createVeniceMediaAdapter();
+
+      const submitted = await venice.submit(
+        {
+          kind: "video",
+          endpoint: `${fixture.baseUrl}/api/v1`,
+          model: "vps-video-model",
+          prompt: "vps clip",
+        },
+        ctx,
+        sink,
+      );
+      expect(submitted).toEqual({
+        kind: "queued",
+        remoteJobId: "q-vps-101",
+        downloadUrl: "https://cdn.venice-vps.test/out/q-vps-101.mp4",
+      });
+
+      const pollWithPinnedUrl = await venice.poll(
+        {
+          kind: "video",
+          endpoint: `${fixture.baseUrl}/api/v1`,
+          model: "vps-video-model",
+          remoteJobId: "q-vps-101",
+          downloadUrl: submitted.kind === "queued" ? submitted.downloadUrl : undefined,
+        },
+        ctx,
+        sink,
+      );
+      expect(pollWithPinnedUrl).toEqual({
+        status: "ready_url",
+        downloadUrl: "https://cdn.venice-vps.test/out/q-vps-101.mp4",
+      });
+
+      const pollWithoutUrl = await venice.poll(
+        {
+          kind: "video",
+          endpoint: `${fixture.baseUrl}/api/v1`,
+          model: "vps-video-model",
+          remoteJobId: "q-vps-101",
+        },
+        ctx,
+        sink,
+      );
+      expect(pollWithoutUrl).toEqual({
+        status: "failed",
+        code: "venice_completed_without_media",
+      });
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("rejects provider metadata (queue_id, receiptId, download_url) that echoes API secret", async () => {
+    const secret = "sk-venice-echo-guard-987654321";
+    let call = 0;
+    const fixture = await startLoopbackServer((req, res) => {
+      call += 1;
+      if (req.url === "/api/v1/video/queue") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (call === 1) {
+          res.end(JSON.stringify({ queue_id: `echo-${secret}` }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            queue_id: "safe-queue-id",
+            download_url: `https://cdn.test/video.mp4?key=${secret}`,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/v1/image/generate") {
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "X-Venice-Request-Id": `req-${secret}`,
+        });
+        res.end(buildSyntheticPng(16, 16));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const homeDir = createTempDir();
+      const tmpDir = createTempDir();
+      const vault = createDiskArtifactVault(homeDir);
+      const sink = createMediaArtifactSink({ vault, tmpDir });
+      const ctx = createMediaAdapterContext({
+        endpoint: `${fixture.baseUrl}/api/v1`,
+        authorization: `Bearer ${secret}`,
+        allowLoopback: true,
+        tmpDir,
+      });
+      const venice = createVeniceMediaAdapter();
+
+      await expect(
+        venice.submit(
+          {
+            kind: "video",
+            endpoint: `${fixture.baseUrl}/api/v1`,
+            model: "m1",
+            prompt: "echo queue id",
+          },
+          ctx,
+          sink,
+        ),
+      ).rejects.toMatchObject({ code: "secret_echoed_in_response" });
+
+      await expect(
+        venice.submit(
+          {
+            kind: "video",
+            endpoint: `${fixture.baseUrl}/api/v1`,
+            model: "m1",
+            prompt: "echo download url",
+          },
+          ctx,
+          sink,
+        ),
+      ).rejects.toMatchObject({ code: "secret_echoed_in_response" });
+
+      await expect(
+        venice.submit(
+          {
+            kind: "image",
+            endpoint: `${fixture.baseUrl}/api/v1`,
+            model: "m1",
+            prompt: "echo receipt id",
+          },
+          ctx,
+          sink,
+        ),
+      ).rejects.toMatchObject({ code: "secret_echoed_in_response" });
+    } finally {
+      await fixture.close();
+    }
+  });
 });

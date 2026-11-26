@@ -2803,17 +2803,25 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       if (deps.botPlatform) {
         stopSchedulePoller();
         const botPlatform = deps.botPlatform;
-        const engaged = runInSavepointTx(db, () => {
+        const engagedOutcome = runInSavepointTx(db, () => {
+          const preQuarantinedMediaEffects = hasTable(db, "bot_external_effects")
+            ? botPlatform.mediaSlotLedger
+                .listByStates(["reserved", "submitted"])
+                .filter((effect) => effect.targetChannelOrRecipient.startsWith("http-media:"))
+            : [];
           const result = engageBotPlatformEstop({ db, botPlatform, nowMs });
           if (hasTable(db, "bots")) {
             db.prepare(
               "UPDATE bots SET state = 'estopped', updated_at = ? WHERE state != 'archived'",
             ).run(nowMs);
           }
-          return result;
+          return { result, preQuarantinedMediaEffects };
         });
+        const engaged = engagedOutcome.result;
         const mcpTaskEstop = deps.runDriver
-          ? await deps.runDriver.handleEstop()
+          ? await deps.runDriver.handleEstop({
+              preQuarantinedMediaEffects: engagedOutcome.preQuarantinedMediaEffects,
+            })
           : await botPlatform.mcpTasksRuntime.handleEstop();
         void botPlatform.credentialBroker.isEstopped;
         deps.broadcaster?.emitEstopChanged({
@@ -2881,6 +2889,17 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             )
             .run(nowMs, nowMs);
           estoppedRuns = Number(res.changes);
+        }
+
+        if (hasTable(db, "bot_external_effects")) {
+          db.prepare(
+            `UPDATE bot_external_effects
+                SET state = 'uncertain',
+                    pending_cost_micros = estimated_cost_micros,
+                    updated_at = ?
+              WHERE state IN ('reserved', 'submitted')
+                AND substr(target_channel, 1, 11) = 'http-media:'`,
+          ).run(nowMs);
         }
 
         return {
@@ -3088,6 +3107,21 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         resolvedSkill = skillRes.skill;
       }
 
+      if (isDryRun) {
+        const routeCheckStore = new BotStore(deps.db, { skipSchemaInit: true });
+        if (routeCheckStore.resolveBotRouteSteps(botId).some((step) => step.slot === "bot_media")) {
+          return c.json(
+            {
+              error: {
+                code: "dry_run_media_step_forbidden",
+                message: "Read-only dry-run cannot execute paid bot_media route steps",
+              },
+            },
+            400,
+          );
+        }
+      }
+
       const hostResolution = resolveBotExecRunner(deps.db, botId, deps);
       if (!hostResolution.ok) {
         return c.json(
@@ -3135,6 +3169,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         vault: deps.botPlatform?.ports.vault,
         broadcaster: deps.broadcaster,
         modelExecutor,
+        ...(isDryRun ? { dryRun: true } : {}),
         ...(mediaOptions ? { media: mediaOptions } : {}),
         ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
         ...(instructionsMd !== undefined ? { instructionsMd } : {}),

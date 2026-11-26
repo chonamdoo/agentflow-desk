@@ -76,6 +76,31 @@ export interface MediaAdapterHttpClient {
   stream(url: string, opts?: MediaAdapterHttpRequestOptions): Promise<MediaAdapterHttpStreamResult>;
 }
 
+export class MediaSecretEchoError extends Error {
+  readonly code = "secret_echoed_in_response" as const;
+
+  constructor(fieldName: string) {
+    super(`Provider echoed sensitive credential material in ${fieldName}`);
+    this.name = "MediaSecretEchoError";
+  }
+}
+
+export function assertMetadataFreeOfSecrets(
+  value: string,
+  knownSecrets: readonly (string | Buffer)[] | undefined,
+  fieldName = "metadata",
+): void {
+  if (!knownSecrets || knownSecrets.length === 0 || value.length === 0) {
+    return;
+  }
+  for (const rawSecret of knownSecrets) {
+    const secret = Buffer.isBuffer(rawSecret) ? rawSecret.toString("utf8") : rawSecret;
+    if (secret.length >= 8 && value.includes(secret)) {
+      throw new MediaSecretEchoError(fieldName);
+    }
+  }
+}
+
 export interface MediaAdapterContext {
   readonly http: MediaAdapterHttpClient;
   readonly downloadExternal: (
@@ -92,6 +117,7 @@ export interface MediaAdapterContext {
   readonly signal?: AbortSignal;
   readonly tmpDir: string;
   readonly maxBytes: number;
+  readonly knownSecrets?: readonly (string | Buffer)[];
   readonly resolveReferenceImageBase64?: (sha256: string) => Promise<string | null>;
 }
 
@@ -114,6 +140,7 @@ export interface MediaAdapterJob {
   readonly endpoint: string;
   readonly model: string;
   readonly remoteJobId: string;
+  readonly downloadUrl?: string;
 }
 
 export type MediaSubmitResult =
@@ -125,6 +152,7 @@ export type MediaSubmitResult =
   | {
       readonly kind: "queued";
       readonly remoteJobId: string;
+      readonly downloadUrl?: string;
     }
   | {
       readonly kind: "rejected";
@@ -364,6 +392,7 @@ export interface CreateMediaAdapterContextOptions {
   readonly allowLoopback?: boolean;
   readonly downloadAllowLoopback?: boolean;
   readonly timeoutMs?: number;
+  readonly downloadTimeoutMs?: number;
   readonly maxJsonBytes?: number;
   readonly maxBytes?: number;
   readonly signal?: AbortSignal;
@@ -419,6 +448,21 @@ export function createMediaAdapterContext(
   const maxBytes = Math.max(1, opts.maxBytes ?? MEDIA_DOWNLOAD_MAX_BYTES);
   const defaultMaxJsonBytes = Math.max(1, opts.maxJsonBytes ?? DEFAULT_JSON_MAX_BYTES);
   const defaultTimeoutMs = Math.max(25, opts.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS);
+  const defaultDownloadTimeoutMs = Math.max(
+    25,
+    opts.downloadTimeoutMs ?? opts.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS,
+  );
+  const resolvedKnownSecrets: (string | Buffer)[] = [...(opts.knownSecrets ?? [])];
+  if (opts.authorization) {
+    const trimmedAuth = opts.authorization.trim();
+    if (trimmedAuth.length > 0) {
+      const spaceIdx = trimmedAuth.indexOf(" ");
+      const authToken = spaceIdx > 0 ? trimmedAuth.slice(spaceIdx + 1).trim() : trimmedAuth;
+      if (authToken.length >= 8) {
+        resolvedKnownSecrets.push(authToken);
+      }
+    }
+  }
 
   const http: MediaAdapterHttpClient = {
     async json(url, reqOpts) {
@@ -440,7 +484,7 @@ export function createMediaAdapterContext(
         timeoutMs: reqOpts?.timeoutMs ?? defaultTimeoutMs,
         signal: reqOpts?.signal ?? opts.signal,
         tmpDir,
-        knownSecrets: opts.knownSecrets,
+        knownSecrets: resolvedKnownSecrets,
         ssrfOptions: opts.ssrfOptions,
         transport: opts.transport,
       });
@@ -469,10 +513,10 @@ export function createMediaAdapterContext(
         body,
         maxJsonBytes: reqOpts?.maxJsonBytes ?? defaultMaxJsonBytes,
         maxBytes: reqOpts?.maxBytes ?? maxBytes,
-        timeoutMs: reqOpts?.timeoutMs ?? defaultTimeoutMs,
+        timeoutMs: reqOpts?.timeoutMs ?? defaultDownloadTimeoutMs,
         signal: reqOpts?.signal ?? opts.signal,
         tmpDir,
-        knownSecrets: opts.knownSecrets,
+        knownSecrets: resolvedKnownSecrets,
         ssrfOptions: opts.ssrfOptions,
         transport: opts.transport,
       });
@@ -487,10 +531,10 @@ export function createMediaAdapterContext(
       authorization: opts.authorization,
       maxJsonBytes: defaultMaxJsonBytes,
       maxBytes: dlOpts?.maxBytes ?? maxBytes,
-      timeoutMs: dlOpts?.timeoutMs ?? defaultTimeoutMs,
+      timeoutMs: dlOpts?.timeoutMs ?? defaultDownloadTimeoutMs,
       signal: dlOpts?.signal ?? opts.signal,
       tmpDir,
-      knownSecrets: opts.knownSecrets,
+      knownSecrets: resolvedKnownSecrets,
       ssrfOptions: opts.ssrfOptions,
       transport: opts.transport,
     });
@@ -514,6 +558,7 @@ export function createMediaAdapterContext(
     signal: opts.signal,
     tmpDir,
     maxBytes,
+    knownSecrets: resolvedKnownSecrets,
     resolveReferenceImageBase64: opts.resolveReferenceImageBase64,
   };
 }

@@ -21,6 +21,7 @@ import {
 } from "./bots/backup/backup-path-guards";
 import { readSafetyStateFromDb } from "./bots/backup/backup-sqlite-helpers";
 import { createPollerBackedEffectReadbackPort, MediaRecovery } from "./bots/content/media-recovery";
+import { HTTP_MEDIA_TARGET_PREFIX, isHttpMediaEffect } from "./bots/content/media-slot-ledger";
 import { BotStore } from "./bots/core/bot-store";
 import { createBotPlatformWiring, recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
 import { P45RunDriver } from "./bots/p45-wiring/run-driver";
@@ -388,16 +389,28 @@ async function startServerWithLock(
       botRunDriver.advanceQueuedRunToPrecheck(runId);
     },
   });
-  if (
-    !bootRecovery.estopActive &&
-    !bootRecovery.mediaRestoreReconcile &&
-    botPlatform.mediaJobPoller
-  ) {
+  if (bootRecovery.estopActive) {
+    if (botPlatform.mediaSlotLedger) {
+      try {
+        const nowMs = Date.now();
+        const activeHttpMedia = botPlatform.mediaSlotLedger
+          .listByStates(["reserved", "submitted"])
+          .filter(isHttpMediaEffect);
+        for (const effect of activeHttpMedia) {
+          botPlatform.mediaSlotLedger.markUncertain(effect.effectId, { nowMs });
+        }
+      } catch (err) {
+        log(`media boot estop quarantine failed: ${err instanceof Error ? err.name : "error"}`);
+      }
+    }
+  } else if (!bootRecovery.mediaRestoreReconcile && botPlatform.mediaJobPoller) {
     try {
       const readbackPort = createPollerBackedEffectReadbackPort(botPlatform.mediaJobPoller, {
         ledger: botPlatform.mediaSlotLedger,
       });
       await new MediaRecovery(botPlatform.mediaSlotLedger).reconcileInFlightEffects({
+        targetChannelPrefix: HTTP_MEDIA_TARGET_PREFIX,
+        skipUncertainReadback: true,
         readbackPort,
       });
     } catch (err) {

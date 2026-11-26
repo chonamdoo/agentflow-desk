@@ -72,6 +72,14 @@ export interface SyntheticMp4Options {
   readonly useV1Boxes?: boolean;
   readonly sttsSampleCount?: number;
   readonly sttsSampleDelta?: number;
+  readonly omitMdat?: boolean;
+  readonly mdatPayloadBytes?: number;
+  readonly videoSampleSize?: number;
+  readonly videoSampleCount?: number;
+  readonly videoChunkOffset?: number;
+  readonly audioSampleSize?: number;
+  readonly audioSampleCount?: number;
+  readonly audioChunkOffset?: number;
 }
 
 function buildMvhd(timescale: number, durationTicks: number, v1: boolean): Buffer {
@@ -153,6 +161,22 @@ function buildStts(sampleCount: number, sampleDelta: number): Buffer {
   return mp4FullBox("stts", 0, 0, body);
 }
 
+function buildStsz(sampleSize: number, sampleCount: number): Buffer {
+  const body = Buffer.alloc(8);
+  body.writeUInt32BE(sampleSize, 0);
+  body.writeUInt32BE(sampleCount, 4);
+  return mp4FullBox("stsz", 0, 0, body);
+}
+
+function buildStco(chunkOffsets: readonly number[]): Buffer {
+  const body = Buffer.alloc(4 + chunkOffsets.length * 4);
+  body.writeUInt32BE(chunkOffsets.length, 0);
+  for (let i = 0; i < chunkOffsets.length; i += 1) {
+    body.writeUInt32BE((chunkOffsets[i] ?? 0) >>> 0, 4 + i * 4);
+  }
+  return mp4FullBox("stco", 0, 0, body);
+}
+
 export function buildSyntheticMp4(opts: SyntheticMp4Options = {}): Buffer {
   const width = opts.width ?? 1280;
   const height = opts.height ?? 720;
@@ -169,6 +193,11 @@ export function buildSyntheticMp4(opts: SyntheticMp4Options = {}): Buffer {
   const trackDuration = Math.round(durationSec * timescale);
   const sampleCount = opts.sttsSampleCount ?? Math.max(1, Math.round(durationSec * fps));
   const sampleDelta = opts.sttsSampleDelta ?? Math.max(1, Math.round(timescale / fps));
+  const videoSampleSize = opts.videoSampleSize ?? 16;
+  const videoSampleCount = opts.videoSampleCount ?? sampleCount;
+  const audioSampleSize = opts.audioSampleSize ?? 16;
+  const audioSampleCount = opts.audioSampleCount ?? Math.max(1, Math.round(durationSec * 47));
+  const mdatPayloadBytes = opts.mdatPayloadBytes ?? 256;
 
   const ftypPayload = Buffer.alloc(16);
   ftypPayload.write("isom", 0, 4, "ascii");
@@ -177,49 +206,73 @@ export function buildSyntheticMp4(opts: SyntheticMp4Options = {}): Buffer {
   ftypPayload.write("mp41", 12, 4, "ascii");
   const ftyp = mp4Box("ftyp", ftypPayload);
 
-  const videoStbl = mp4Box(
-    "stbl",
-    Buffer.concat([
-      buildVisualStsd(videoCodec, width, height),
-      buildStts(sampleCount, sampleDelta),
-    ]),
-  );
-  const videoMinf = mp4Box("minf", videoStbl);
-  const videoMdia = mp4Box(
-    "mdia",
-    Buffer.concat([buildMdhd(timescale, trackDuration, v1), buildHdlr("vide"), videoMinf]),
-  );
-  const videoTrak = mp4Box(
-    "trak",
-    Buffer.concat([
-      buildTkhd(1, opts.tkhdDimensionsZero ? 0 : width, opts.tkhdDimensionsZero ? 0 : height, v1),
-      videoMdia,
-    ]),
-  );
-
-  const moovChildren: Buffer[] = [buildMvhd(movieTimescale, movieDuration, v1), videoTrak];
-
-  if (hasAudioTrack) {
-    const audioTimescale = 48_000;
-    const audioStbl = mp4Box(
+  const buildMoov = (defaultChunkOffset: number): Buffer => {
+    const videoChunkOffset = opts.videoChunkOffset ?? defaultChunkOffset;
+    const videoStbl = mp4Box(
       "stbl",
-      Buffer.concat([buildAudioStsd(audioCodec), buildStts(Math.round(durationSec * 47), 1024)]),
-    );
-    const audioMinf = mp4Box("minf", audioStbl);
-    const audioMdia = mp4Box(
-      "mdia",
       Buffer.concat([
-        buildMdhd(audioTimescale, Math.round(durationSec * audioTimescale), v1),
-        buildHdlr("soun"),
-        audioMinf,
+        buildVisualStsd(videoCodec, width, height),
+        buildStts(sampleCount, sampleDelta),
+        buildStsz(videoSampleSize, videoSampleCount),
+        buildStco([videoChunkOffset]),
       ]),
     );
-    const audioTrak = mp4Box("trak", Buffer.concat([buildTkhd(2, 0, 0, v1), audioMdia]));
-    moovChildren.push(audioTrak);
+    const videoMinf = mp4Box("minf", videoStbl);
+    const videoMdia = mp4Box(
+      "mdia",
+      Buffer.concat([buildMdhd(timescale, trackDuration, v1), buildHdlr("vide"), videoMinf]),
+    );
+    const videoTrak = mp4Box(
+      "trak",
+      Buffer.concat([
+        buildTkhd(1, opts.tkhdDimensionsZero ? 0 : width, opts.tkhdDimensionsZero ? 0 : height, v1),
+        videoMdia,
+      ]),
+    );
+
+    const moovChildren: Buffer[] = [buildMvhd(movieTimescale, movieDuration, v1), videoTrak];
+
+    if (hasAudioTrack) {
+      const audioTimescale = 48_000;
+      const audioChunkOffset = opts.audioChunkOffset ?? defaultChunkOffset;
+      const audioStbl = mp4Box(
+        "stbl",
+        Buffer.concat([
+          buildAudioStsd(audioCodec),
+          buildStts(audioSampleCount, 1024),
+          buildStsz(audioSampleSize, audioSampleCount),
+          buildStco(audioSampleCount > 0 ? [audioChunkOffset] : []),
+        ]),
+      );
+      const audioMinf = mp4Box("minf", audioStbl);
+      const audioMdia = mp4Box(
+        "mdia",
+        Buffer.concat([
+          buildMdhd(audioTimescale, Math.round(durationSec * audioTimescale), v1),
+          buildHdlr("soun"),
+          audioMinf,
+        ]),
+      );
+      const audioTrak = mp4Box("trak", Buffer.concat([buildTkhd(2, 0, 0, v1), audioMdia]));
+      moovChildren.push(audioTrak);
+    }
+
+    return mp4Box("moov", Buffer.concat(moovChildren));
+  };
+
+  if (opts.omitMdat) {
+    return Buffer.concat([ftyp, buildMoov(ftyp.length)]);
   }
 
-  const moov = mp4Box("moov", Buffer.concat(moovChildren));
-  const mdat = mp4Box("mdat", Buffer.alloc(256, 0xaa));
+  const mdat = mp4Box("mdat", Buffer.alloc(mdatPayloadBytes, 0xaa));
+  if (opts.moovAfterMdat) {
+    const mdatPayloadStart = ftyp.length + 8;
+    const moov = buildMoov(mdatPayloadStart);
+    return Buffer.concat([ftyp, mdat, moov]);
+  }
 
-  return opts.moovAfterMdat ? Buffer.concat([ftyp, mdat, moov]) : Buffer.concat([ftyp, moov, mdat]);
+  const placeholderMoov = buildMoov(0);
+  const mdatPayloadStart = ftyp.length + placeholderMoov.length + 8;
+  const moov = buildMoov(mdatPayloadStart);
+  return Buffer.concat([ftyp, moov, mdat]);
 }
