@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use desk_protocol::{
     BotResponseStreamCleaner, BotWorkloadScope, GenUiBlock, HostMode, QuietRunAction,
     QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy, SessionLiveness,
-    clean_bot_response, is_broken_stream, project_bot_liveness,
+    clean_bot_response, is_broken_stream, project_bot_liveness, read_firing,
 };
 use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler,
@@ -733,6 +733,7 @@ fn estimate_composer_rows(text: &str) -> usize {
 }
 
 pub fn humanize_bot_summary(raw: &str) -> String {
+    let raw = read_firing(raw).unwrap_or(raw);
     let cleaned = clean_bot_response(raw);
     let mut text = strip_bracketed_project_tags(cleaned.trim());
     text = strip_autonomy_level_tags(&text);
@@ -4780,11 +4781,12 @@ fn render_chat_message_bubble(
     let pane_entity = cx.entity().clone();
 
     if is_user {
+        let user_content = read_firing(&msg.content).unwrap_or(msg.content.as_str());
         let copy_id = msg.message_id.clone();
-        let copy_content = msg.content.clone();
+        let copy_content = user_content.to_string();
         let pane_for_copy = pane_entity.clone();
         let ctx_id = msg.message_id.clone();
-        let ctx_content = msg.content.clone();
+        let ctx_content = user_content.to_string();
         let pane_for_ctx = pane_entity.clone();
 
         let mut footer = div()
@@ -4857,7 +4859,7 @@ fn render_chat_message_bubble(
                     .child(render_selectable_markdown_blocks(
                         ix,
                         0,
-                        &msg.content,
+                        user_content,
                         palette,
                         rgb(palette.fg),
                         rgb(palette.s1),
@@ -6105,6 +6107,11 @@ mod tests {
         assert_eq!(
             humanize_bot_summary("실제 코딩은 ` `로 위임하고, `cargo test`와 ```\ncode\n```는 유지합니다"),
             "실제 코딩은 로 위임하고, `cargo test`와 ```\ncode\n```는 유지합니다"
+        );
+        let framed_routine = desk_protocol::frame_firing("매일 오전 9시에 PR 현황 요약해 주세요.");
+        assert_eq!(
+            humanize_bot_summary(&framed_routine),
+            "매일 오전 9시에 PR 현황 요약해 주세요."
         );
         assert_eq!(humanize_bot_summary("   "), "");
     }
