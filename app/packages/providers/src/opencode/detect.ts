@@ -82,7 +82,7 @@ export async function detectOpenCode(opts: OpenCodeDetectOptions = {}): Promise<
       code: "version_unsupported",
       message:
         major < 2
-          ? `OpenCode ${version} is OpenCode 1, which CodeDen does not support. Install OpenCode 2.`
+          ? `OpenCode ${version} is OpenCode 1, which AgentFlow does not support. Install OpenCode 2.`
           : `OpenCode ${version} is older than the tested minimum ${OPENCODE_MIN_VERSION}.`,
       fix:
         major < 2

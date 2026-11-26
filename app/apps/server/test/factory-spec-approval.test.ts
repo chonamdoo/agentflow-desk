@@ -73,7 +73,7 @@ describe("spec approval before building (#363)", () => {
     expect(item(id).specApproval).toMatchObject({ state: "pending", rounds: 0, sentAt: null });
     expect(item(id).acceptanceCriteria).toEqual(SPEC.acceptanceCriteria);
     expect(pipelineStep(item(id))).toBe("analyze");
-    expect(env.gh.comments.at(-1)?.body).toMatch(/approves the spec in CodeDen/);
+    expect(env.gh.comments.at(-1)?.body).toMatch(/approves the spec in AgentFlow/);
     expect(inboxOf(id)).toMatchObject({
       status: "open",
       kind: "spec_approval",

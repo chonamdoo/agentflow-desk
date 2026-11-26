@@ -208,7 +208,7 @@ export class ProviderHistoryService {
       throw new ServiceError(
         409,
         "unsupported",
-        `${providerId} has no history of its own that CodeDen can hide`,
+        `${providerId} has no history of its own that AgentFlow can hide`,
       );
     }
     return {

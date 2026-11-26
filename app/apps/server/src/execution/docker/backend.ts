@@ -145,7 +145,7 @@ export class DockerBackend implements ExecutionBackend {
     const source = (this.opts.imageSource ?? findImageSource)();
     if (!source) {
       throw new BackendError(
-        "This copy of CodeDen can't build the runner image: build the CLI first (pnpm build), or run CodeDen from the codeden package",
+        "This copy of AgentFlow can't build the runner image: build the CLI first (pnpm build), or run AgentFlow from the codeden package",
       );
     }
     const image = imageName(this.version);

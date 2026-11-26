@@ -240,8 +240,8 @@ export function assessClaudeTool(name: string, input: Input, ctx: RiskContext): 
     const below = root ? undefined : searchReachesHome(roots, ctx);
     return mostSevere([
       target ? classifyRead(target, ctx) : SAFE,
-      root ? credentialsRisk(`Reaches CodeDen's own credentials from ${root}`) : SAFE,
-      below ? credentialsRisk(`Reaches CodeDen's own home from ${below}`) : SAFE,
+      root ? credentialsRisk(`Reaches AgentFlow's own credentials from ${root}`) : SAFE,
+      below ? credentialsRisk(`Reaches AgentFlow's own home from ${below}`) : SAFE,
     ]);
   }
   if (name === "Glob") return classifyGlob(str(input, "pattern") ?? "", str(input, "path"), ctx);

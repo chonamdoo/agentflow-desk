@@ -29,7 +29,7 @@ export interface LinkMcpUpstreamOptions {
 /** `fetch`'s (undici's) default headers and body timeouts, which the HTTP upstream has. */
 const DEFAULT_TIMEOUT_MS = 300_000;
 const MiB = 1024 * 1024;
-const STALLED = "the CodeDen server stopped answering";
+const STALLED = "the AgentFlow server stopped answering";
 
 interface Pending {
   channel: McpLinkChannel;
@@ -72,7 +72,7 @@ export class LinkMcpUpstream implements McpUpstream {
     const tooLarge = () =>
       jsonRpcError(
         413,
-        `Request too large for the CodeDen runner link (over ${MCP_LINK_MAX_REQUEST_BYTES / MiB} MiB); share large files by path`,
+        `Request too large for the AgentFlow runner link (over ${MCP_LINK_MAX_REQUEST_BYTES / MiB} MiB); share large files by path`,
       );
     if (Number(request.headers.get("content-length") ?? 0) > MCP_LINK_MAX_REQUEST_BYTES) {
       return tooLarge();
@@ -98,14 +98,14 @@ export class LinkMcpUpstream implements McpUpstream {
     request.signal.throwIfAborted();
     const channel = this.opts.channel();
     if (!channel?.sendMcp(frame.data)) {
-      throw new Error("the runner is not connected to the CodeDen server");
+      throw new Error("the runner is not connected to the AgentFlow server");
     }
     const entry: Pending = { channel, queue: [], ended: false };
     const head = new Promise<Response>((resolve, reject) => {
       entry.head = { resolve, reject };
     });
     this.pending.set(id, entry);
-    this.arm(id, entry, this.headTimeoutMs, "no answer from the CodeDen server in time");
+    this.arm(id, entry, this.headTimeoutMs, "no answer from the AgentFlow server in time");
     const onAbort = () => this.cancel(id, new Error("the agent closed the request"));
     request.signal.addEventListener("abort", onAbort, { once: true });
     return head.finally(() => {
@@ -146,7 +146,7 @@ export class LinkMcpUpstream implements McpUpstream {
         return;
       case "end":
         if (frame.error !== undefined || entry.head) {
-          const error = frame.error ?? "the CodeDen server ended the request";
+          const error = frame.error ?? "the AgentFlow server ended the request";
           this.fail(frame.id, entry, new Error(error));
           return;
         }
@@ -162,7 +162,7 @@ export class LinkMcpUpstream implements McpUpstream {
   closed(channel: McpLinkChannel): void {
     for (const [id, entry] of this.pending) {
       if (entry.channel === channel) {
-        this.fail(id, entry, new Error("the connection to the CodeDen server closed"));
+        this.fail(id, entry, new Error("the connection to the AgentFlow server closed"));
       }
     }
   }

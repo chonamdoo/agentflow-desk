@@ -103,14 +103,14 @@ export async function reportReproduction(
       investigation,
       `Could not reproduce: ${report.summary}`,
       [
-        "**CodeDen software factory**: I could not reproduce this.",
+        "**AgentFlow software factory**: I could not reproduce this.",
         "",
         report.summary,
         report.steps
           ? `\n<details><summary>What I tried</summary>\n\n${report.steps}\n\n</details>`
           : "",
         "",
-        "Please add what's missing (versions, exact steps, expected and actual behaviour). A maintainer can then retry it from CodeDen.",
+        "Please add what's missing (versions, exact steps, expected and actual behaviour). A maintainer can then retry it from AgentFlow.",
       ].join("\n"),
     );
     return {
@@ -123,7 +123,7 @@ export async function reportReproduction(
     ctx,
     item,
     [
-      `**CodeDen software factory**: reproduced. ${report.summary}`,
+      `**AgentFlow software factory**: reproduced. ${report.summary}`,
       investigation.testPath ? `\nReproduction: \`${investigation.testPath}\`` : "",
       report.evidence
         ? `\n<details><summary>Failing output</summary>\n\n\`\`\`text\n${report.evidence.replace(/```/g, "ʼʼʼ").slice(0, 6_000)}\n\`\`\`\n\n</details>`
@@ -173,11 +173,11 @@ export async function submitAnalysis(
       investigation,
       `${label}: ${report.summary}`,
       [
-        `**CodeDen software factory**: analyzed, and not building it. **${label}.**`,
+        `**AgentFlow software factory**: analyzed, and not building it. **${label}.**`,
         "",
         report.summary,
         "",
-        "A maintainer can retry it from CodeDen once that changes.",
+        "A maintainer can retry it from AgentFlow once that changes.",
       ].join("\n"),
     );
     return {
@@ -201,7 +201,7 @@ export async function submitAnalysis(
     ctx,
     item,
     [
-      `**CodeDen software factory**: ${revising ? "revised the analysis" : "analyzed"}. ${report.summary}`,
+      `**AgentFlow software factory**: ${revising ? "revised the analysis" : "analyzed"}. ${report.summary}`,
       "",
       "<details><summary>Spec</summary>",
       "",
@@ -213,7 +213,7 @@ export async function submitAnalysis(
       ...updated.acceptanceCriteria.map((c) => `- [ ] ${c}`),
       "",
       gated
-        ? "Next: a maintainer approves the spec in CodeDen (or asks for changes) before it is built."
+        ? "Next: a maintainer approves the spec in AgentFlow (or asks for changes) before it is built."
         : "Next: Implement.",
     ].join("\n"),
   );

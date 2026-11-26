@@ -15,8 +15,8 @@ import { type SimpleCommand, type WordPaths, wordPaths } from "./shell";
 
 /** How a verdict names what was touched in CodeDen's home (`codedenAccess`). */
 export const CODEDEN_WHAT = {
-  credentials: "CodeDen's own credentials",
-  home: "CodeDen's own home",
+  credentials: "AgentFlow's own credentials",
+  home: "AgentFlow's own home",
 } as const;
 
 /** The paths each word of `cmd` may stand for: itself, and a PowerShell list's elements. */
@@ -61,15 +61,15 @@ export function codedenCommand(
   const paths = pathsOf(cmd);
   const reads = (a: string) => touchesCodedenCredentials(a, ctx);
   const touched = secretArgument(bin, args, [], reads, paths);
-  if (touched) return credentialsRisk(`Accesses CodeDen's own credentials: ${touched}`);
+  if (touched) return credentialsRisk(`Accesses AgentFlow's own credentials: ${touched}`);
   const through = reachesThroughFolder(bin, args, ctx, feeds, paths);
-  if (through) return credentialsRisk(`Reaches CodeDen's own credentials from ${through}`);
+  if (through) return credentialsRisk(`Reaches AgentFlow's own credentials from ${through}`);
   const home = !feeds && !detached && onlyReads(bin, args) ? forReading(ctx) : ctx;
   const inHome = (a: string) => touchesCodedenHome(a, home);
   const opened = secretArgument(bin, args, [], inHome, paths);
-  if (opened) return credentialsRisk(`Accesses CodeDen's own home: ${opened}`);
+  if (opened) return credentialsRisk(`Accesses AgentFlow's own home: ${opened}`);
   const listed = listsCodedenHome(bin, args, home);
-  if (listed) return credentialsRisk(`Lists CodeDen's own home: ${listed}`);
+  if (listed) return credentialsRisk(`Lists AgentFlow's own home: ${listed}`);
   const below = reachesHomeThroughFolder(bin, args, home, feeds, paths);
-  return below ? credentialsRisk(`Reaches CodeDen's own home from ${below}`) : undefined;
+  return below ? credentialsRisk(`Reaches AgentFlow's own home from ${below}`) : undefined;
 }

@@ -193,7 +193,7 @@ describe("a compaction cut off by a runner restart", () => {
     await t.recovery.onRunnerReady();
 
     expect(t.continued).toEqual([
-      [s.id, "You were interrupted by a CodeDen restart; continue where you left off."],
+      [s.id, "You were interrupted by an AgentFlow restart; continue where you left off."],
     ]);
   });
 });

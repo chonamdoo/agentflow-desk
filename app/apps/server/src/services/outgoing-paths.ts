@@ -39,7 +39,7 @@ export function localOutgoingFile(path: string, opts: LocalOutgoingOptions): str
   const roots = [opts.cwd, tmpdir(), opts.artifactsDir].flatMap((p) => realPathOf(p) ?? []);
   if (!roots.some((root) => isInside(root, real))) {
     throw forbidden(
-      `Only files inside your working directory, the temp folder or your own CodeDen artifacts can be ${opts.use}`,
+      `Only files inside your working directory, the temp folder or your own AgentFlow artifacts can be ${opts.use}`,
       "path_outside_root",
     );
   }

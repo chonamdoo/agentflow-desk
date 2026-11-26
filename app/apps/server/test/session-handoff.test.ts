@@ -289,7 +289,7 @@ describe("handing a session off", () => {
     expect(start.options.resumeToken).toBeUndefined();
     expect(start.input?.from).toBe("codeden");
     const brief = start.input?.text ?? "";
-    expect(brief).toContain('another CodeDen session, "Add login" (Claude Code · opus)');
+    expect(brief).toContain('another AgentFlow session, "Add login" (Claude Code · opus)');
     expect(brief).toContain("## The task\n\nAdd a login page");
     expect(brief).toContain("- Built the login form\n- The redirect test still fails");
     expect(brief).toContain("## Files it edited\n\n- src/login.tsx");

@@ -82,7 +82,7 @@ export async function runCommand(args: string[], parsed: ParsedCli): Promise<num
   const running = await findRunningServer(paths.serverLock);
   if (running) {
     const url = `http://127.0.0.1:${running.port}/?token=${token}`;
-    console.log(`CodeDen is already running: ${url}`);
+    console.log(`AgentFlow is already running: ${url}`);
     if (!values["no-open"]) openBrowser(url);
     return 0;
   }

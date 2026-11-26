@@ -9,7 +9,7 @@ import {
   type PrMergeState,
 } from "@codeden/contracts";
 import { errorMessage } from "../errors";
-import { EVIDENCE_HEADING } from "../github/evidence";
+import { isEvidenceComment } from "../github/evidence";
 import type { GithubService } from "../github/github-service";
 import { authorAssociation } from "../github/graphql";
 import * as commentOps from "./github-port-comments";
@@ -331,10 +331,10 @@ export class GithubFactoryPort implements FactoryGithub {
           per_page: 100,
         }),
       );
-      // Only CodeDen's own evidence comments count (anyone can comment on a public repo).
+      // Only AgentFlow's (and legacy CodeDen's) own evidence comments count (anyone can comment on a public repo).
       for (const c of comments) {
         const body = c.body ?? "";
-        if (!body.startsWith(EVIDENCE_HEADING)) continue;
+        if (!isEvidenceComment(body)) continue;
         if (viewer && c.user?.login?.toLowerCase() !== viewer) continue;
         if (IMAGE_LINK.test(body)) found.screenshots = true;
         if (TEST_OUTPUT.test(body)) found.testOutput = true;
@@ -436,7 +436,7 @@ export class GithubFactoryPort implements FactoryGithub {
       const commit = await o.rest.git.createCommit({
         owner,
         repo: name,
-        message: "docs: update the project vision\n\nSaved from the CodeDen vision editor.",
+        message: "docs: update the project vision\n\nSaved from the AgentFlow vision editor.",
         tree: tree.data.sha,
         parents: [parent],
       });
@@ -467,7 +467,7 @@ export class GithubFactoryPort implements FactoryGithub {
         head: VISION_BRANCH,
         base: defaultBranch,
         title: "Update the project vision",
-        body: `Commits \`${path}\`, saved from the CodeDen vision editor. The factory reads the vision from the local checkout right away; merging this shares it with agent worktrees, which start from \`${defaultBranch}\`.`,
+        body: `Commits \`${path}\`, saved from the AgentFlow vision editor. The factory reads the vision from the local checkout right away; merging this shares it with agent worktrees, which start from \`${defaultBranch}\`.`,
       });
       return ref(pr.data);
     });

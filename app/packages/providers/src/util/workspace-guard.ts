@@ -110,7 +110,7 @@ export function workspaceRoot(root: string, home: string): string {
     throw new WorkspaceFsError("root_invalid", "The workspace root is not a folder");
   }
   if (canonical(real) === canonical(home) || isRunnerState(real, home)) {
-    throw new WorkspaceFsError("root_invalid", "CodeDen's own folders are not a workspace");
+    throw new WorkspaceFsError("root_invalid", "AgentFlow's own folders are not a workspace");
   }
   return real;
 }
@@ -165,13 +165,13 @@ export function assertWorkspaceReadable(real: string, home: string): void {
   if (isCodedenCredentialFile(real, home)) {
     throw new WorkspaceFsError(
       "credential_file",
-      `${path.basename(real)} is one of CodeDen's own credential files, which are never read`,
+      `${path.basename(real)} is one of AgentFlow's own credential files, which are never read`,
     );
   }
   if (isRunnerState(real, home)) {
     throw new WorkspaceFsError(
       "protected_path",
-      "CodeDen's runner state (its lock file and journal) is never read or written",
+      "AgentFlow's runner state (its lock file and journal) is never read or written",
     );
   }
 }
@@ -190,7 +190,7 @@ export function assertWorkspaceWritable(realRoot: string, real: string, home: st
   if (owner) {
     throw new WorkspaceFsError(
       "agent_permission_file",
-      `${rel} holds ${owner}'s own permissions, which CodeDen never writes`,
+      `${rel} holds ${owner}'s own permissions, which AgentFlow never writes`,
     );
   }
   assertWorkspaceReadable(real, home);

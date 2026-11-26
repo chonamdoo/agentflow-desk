@@ -65,7 +65,7 @@ function issueBody(item: FactoryItem, f: FactoryFollowUp): string {
     `A follow-up from the independent review of ${pr}, "${item.title}". The reviewer approved the change; this didn't block the merge.`,
     ...(facts.length ? ["", facts.join(" · ")] : []),
     "",
-    "_Filed by the CodeDen factory from a review follow-up._",
+    "_Filed by the AgentFlow factory from a review follow-up._",
     `<!-- codeden:factory follow-up item=${item.id} -->`,
   ].join("\n");
 }

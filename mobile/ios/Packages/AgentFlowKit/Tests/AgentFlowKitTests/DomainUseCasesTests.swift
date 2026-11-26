@@ -116,7 +116,7 @@ private actor StubConnectionRepository: ConnectionRepository {
     }
 
     func checkHealth(profile: RemoteHostProfile) async throws -> ServerHealth {
-        ServerHealth(ok: true, name: "codeden", version: "0.7.10", uptimeSec: 42)
+        ServerHealth(ok: true, name: "agentflow", version: "0.7.10", uptimeSec: 42)
     }
 
     func exchangePairing(

@@ -10,9 +10,9 @@ import { git, gitOutLine, gitText } from "./exec";
 export const CHECKPOINT_ROOT = "refs/codeden/checkpoints";
 
 const IDENTITY = {
-  GIT_AUTHOR_NAME: "CodeDen",
+  GIT_AUTHOR_NAME: "AgentFlow",
   GIT_AUTHOR_EMAIL: "codeden@localhost",
-  GIT_COMMITTER_NAME: "CodeDen",
+  GIT_COMMITTER_NAME: "AgentFlow",
   GIT_COMMITTER_EMAIL: "codeden@localhost",
 };
 
@@ -142,7 +142,7 @@ export async function createCheckpoint(
       ? await resolveCommit(cwd, checkpointRef(sessionId, index - 1), sessionId)
       : undefined) ?? (await resolveCommit(cwd, "HEAD", sessionId));
   const message = [
-    `CodeDen checkpoint ${index}`,
+    `AgentFlow checkpoint ${index}`,
     "",
     `Session: ${sessionId}`,
     ...(turnId ? [`Turn: ${turnId}`] : []),

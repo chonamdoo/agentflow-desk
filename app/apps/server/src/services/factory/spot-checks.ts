@@ -252,10 +252,10 @@ function issueBody(item: FactoryItem, check: SpotCheck): string {
   return [
     check.note ?? "",
     "",
-    `A person spot-checked ${pr}, "${item.title}", after the CodeDen factory merged it, and found this problem.`,
+    `A person spot-checked ${pr}, "${item.title}", after the AgentFlow factory merged it, and found this problem.`,
     ...verdict,
     "",
-    "_Filed by the CodeDen factory from a person's spot-check._",
+    "_Filed by the AgentFlow factory from a person's spot-check._",
     `<!-- codeden:factory spot-check item=${item.id} -->`,
   ].join("\n");
 }

@@ -63,7 +63,7 @@ export function agentPermissionsRisk(owner: Owner, target: string): RiskAssessme
   return {
     risky: true,
     action: "file_change",
-    reason: `Changes ${owner}'s own permissions (${target}): what they allow runs without CodeDen asking`,
+    reason: `Changes ${owner}'s own permissions (${target}): what they allow runs without AgentFlow asking`,
     always: true,
   };
 }

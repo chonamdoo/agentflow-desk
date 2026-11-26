@@ -149,7 +149,7 @@ describe("copies of CodeDen's credential files", () => {
   it("other copies in the home ask as the home, not as credentials (#320)", () => {
     const asHome = (r: ReturnType<typeof classifyRead>, label: string) => {
       expect(r, label).toMatchObject({ risky: true, codeden: true });
-      expect(r.risky && r.reason, label).toMatch(/CodeDen's own home/);
+      expect(r.risky && r.reason, label).toMatch(/AgentFlow's own home/);
     };
     for (const file of [
       // Copies of files that hold no credentials.

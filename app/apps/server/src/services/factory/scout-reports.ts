@@ -165,7 +165,7 @@ export function planRound(
   });
   const held = heldFollowUps(ctx, projectId).length;
   const alone = wip.holding
-    ? `No area reviewers this round.${note} ${wipText(wip)}: the factory files no new issues until open pull requests merge. End your turn now without reviewing: CodeDen asks you to review and file once one has merged.`
+    ? `No area reviewers this round.${note} ${wipText(wip)}: the factory files no new issues until open pull requests merge. End your turn now without reviewing: AgentFlow asks you to review and file once one has merged.`
     : `No area reviewers this round.${note} Review by yourself now and file at most ${loop.tuning.maxIssuesPerRound} issues with \`factory_file_issue\`${held > 0 ? `, the ${held} held review follow-up${held === 1 ? "" : "s"} in your brief included` : ""}, then end your turn.`;
   const plan: ScoutPlan = {
     at,
@@ -173,7 +173,7 @@ export function planRound(
     pending: picked.map((l) => l.area),
     next:
       picked.length > 0
-        ? `Planned ${picked.map((l) => l.area).join(", ")}: CodeDen starts their area reviewers as agents free up.${note} End your turn now: CodeDen sends you their findings when they are done.`
+        ? `Planned ${picked.map((l) => l.area).join(", ")}: AgentFlow starts their area reviewers as agents free up.${note} End your turn now: AgentFlow sends you their findings when they are done.`
         : alone,
   };
   ctx.store.saveLoop({
@@ -309,7 +309,7 @@ export async function fileIssue(
       ...(covered.length > 0
         ? [`Covers review follow-ups${prs.length ? ` of ${prs.join(", ")}` : ""}.`, ""]
         : []),
-      `_Filed by the CodeDen dark factory's scout (${req.type}, ${req.priority} priority)._`,
+      `_Filed by the AgentFlow dark factory's scout (${req.type}, ${req.priority} priority)._`,
     ].join("\n"),
     labels: [FACTORY_LABEL, TYPE_LABEL[req.type], ...(covered.length > 0 ? [FOLLOW_UP_LABEL] : [])],
   });

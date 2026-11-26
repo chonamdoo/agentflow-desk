@@ -277,7 +277,8 @@ export function browserUserAgent(appUserAgent: string): string {
     .replace(/\s+Electron\/\S+/i, "")
     .replace(/\s+codeden\/\S+/i, "")
     .replace(/\s+CodeDen\/\S+/i, "")
-    .replace(/\s+AgentFlow(?:\s+|-)Desk\/\S+/i, "");
+    .replace(/\s+AgentFlow(?:\s+|-)Desk\/\S+/i, "")
+    .replace(/\s+AgentFlow\/\S+/i, "");
 }
 
 /** `report.pdf` -> `report (1).pdf` until the name is free. */

@@ -254,7 +254,7 @@ describe("reviewing a session with another agent", () => {
     expect(start.options.resumeToken).toBeUndefined();
     expect(start.input?.from).toBe("codeden");
     const brief = start.input?.text ?? "";
-    expect(brief).toContain('another CodeDen session made, "Add login" (Claude Code · opus)');
+    expect(brief).toContain('another AgentFlow session made, "Add login" (Claude Code · opus)');
     expect(brief).toContain("its branch `codeden/add-login-s1ab`");
     expect(brief).toContain("## The task\n\nAdd a login page");
     expect(brief).toContain("> The form is in and all tests pass.");

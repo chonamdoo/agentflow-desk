@@ -78,7 +78,7 @@ export async function fetchRemoteImage(
     try {
       res = await doFetch(target, {
         redirect: "manual",
-        headers: { accept: "image/*", "user-agent": "CodeDen" },
+        headers: { accept: "image/*", "user-agent": "AgentFlow" },
         signal,
       });
     } catch (error) {

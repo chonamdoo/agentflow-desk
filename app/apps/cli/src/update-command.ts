@@ -112,7 +112,7 @@ async function viaServer(port: number, token: string, rollback: boolean): Promis
       const poll = await fetch(base, { headers, signal: AbortSignal.timeout(5000) });
       status = UpdateStatus.parse(await poll.json());
     } catch {
-      console.log("CodeDen is restarting; the browser reconnects on its own.");
+      console.log("AgentFlow is restarting; the browser reconnects on its own.");
       return 0;
     }
     const line = status.progress ?? status.state;
@@ -123,11 +123,13 @@ async function viaServer(port: number, token: string, rollback: boolean): Promis
       return 1;
     }
     if (status.state === "restarting") {
-      console.log(`CodeDen is restarting as ${status.target}; the browser reconnects on its own.`);
+      console.log(
+        `AgentFlow is restarting as ${status.target}; the browser reconnects on its own.`,
+      );
       return 0;
     }
     if (status.state === "installed" && !status.canRestart) {
-      console.log(`CodeDen ${status.target} is installed. Restart it: ${status.restartCommand}`);
+      console.log(`AgentFlow ${status.target} is installed. Restart it: ${status.restartCommand}`);
       return 0;
     }
     await new Promise((r) => setTimeout(r, 500));

@@ -125,7 +125,7 @@ describe("CodeDen's own credential files: the classifier", () => {
     ]) {
       expect(assessClaudeTool("Glob", input, posix), JSON.stringify(input)).toMatchObject({
         codeden: true,
-        reason: expect.stringMatching(/CodeDen's own home/),
+        reason: expect.stringMatching(/AgentFlow's own home/),
       });
     }
   });
@@ -310,7 +310,7 @@ describe("CodeDen's own credential files: the classifier", () => {
     ]) {
       expect(classifyCommand(cmd, posix), cmd).toMatchObject({
         codeden: true,
-        reason: expect.stringMatching(/CodeDen's own home/),
+        reason: expect.stringMatching(/AgentFlow's own home/),
       });
     }
   });
@@ -340,7 +340,7 @@ describe("CodeDen's own credential files: the classifier", () => {
     ]) {
       expect(classifyCommand(cmd, posix), cmd).toMatchObject({
         codeden: true,
-        reason: expect.stringMatching(/CodeDen's own home/),
+        reason: expect.stringMatching(/AgentFlow's own home/),
       });
     }
     for (const file of ["install-token", "remote-access.json", "runner/runner.json"]) {
@@ -402,7 +402,7 @@ describe("CodeDen's own credential files: every level", () => {
         expect(p.gate("Bash", { command }), `${level}: ${command}`).toMatchObject({
           ask: true,
           action: "secrets",
-          reason: expect.stringMatching(/CodeDen's own credentials/),
+          reason: expect.stringMatching(/AgentFlow's own credentials/),
         });
       }
       const pwsh = new ClaudePolicy(level, win);

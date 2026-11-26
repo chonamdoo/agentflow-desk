@@ -26,11 +26,11 @@ export function cursorAllowListNotice(cwd: string): string | undefined {
     rules = UNREADABLE;
   } else if (file.data === undefined) {
     if (!/allow/i.test(file.text)) return undefined;
-    rules = "CodeDen couldn't read its rules";
+    rules = "AgentFlow couldn't read its rules";
   } else {
     const allow = stringList(field(field(file.data, "permissions"), "allow"));
     if (!allow.length) return undefined;
     rules = listRules(allow);
   }
-  return `This worktree has Cursor's own allow-list, \`${CURSOR_PROJECT_CONFIG}\` (${rules}). Cursor runs what it allows without asking, so CodeDen's approvals never see those calls, at any permission level. ${CHECK_RULES}`;
+  return `This worktree has Cursor's own allow-list, \`${CURSOR_PROJECT_CONFIG}\` (${rules}). Cursor runs what it allows without asking, so AgentFlow's approvals never see those calls, at any permission level. ${CHECK_RULES}`;
 }

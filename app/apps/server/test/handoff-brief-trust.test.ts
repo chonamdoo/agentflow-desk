@@ -226,6 +226,6 @@ describe("the handed-off session's origin (#248)", () => {
     const first = { ...handOff(factoryBuilder), issue: null, status: "idle" as const };
     const brief = buildHandoffBrief(source([user("You are taking over…", "codeden")], first));
     expect(brief).toContain(UNTRUSTED_INPUT);
-    expect(brief).toContain("## The task\n\nFrom CodeDen:\n> You are taking over…");
+    expect(brief).toContain("## The task\n\nFrom AgentFlow:\n> You are taking over…");
   });
 });

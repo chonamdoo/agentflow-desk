@@ -90,7 +90,7 @@ export class McpLinkServer {
       this.reply(
         frame.id,
         429,
-        `Too many CodeDen MCP requests in flight on this runner (at most ${max}); try again shortly`,
+        `Too many AgentFlow MCP requests in flight on this runner (at most ${max}); try again shortly`,
       );
       return;
     }

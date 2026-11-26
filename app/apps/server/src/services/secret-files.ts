@@ -50,13 +50,13 @@ export function assertNotSecret(file: OutgoingFile, home: string | undefined): v
   ];
   if (label) {
     throw forbidden(
-      `${label} looks like a secrets file (.env, keys, credentials). CodeDen never attaches or shares those, because they would leak secrets. Leave it out and describe what you checked instead.`,
+      `${label} looks like a secrets file (.env, keys, credentials). AgentFlow never attaches or shares those, because they would leak secrets. Leave it out and describe what you checked instead.`,
       "secret_file",
     );
   }
   if (file.realPath && home && isCodedenCredentialFile(file.realPath, home)) {
     throw forbidden(
-      `${basename(file.realPath)} is one of CodeDen's own credential files, which are never attached or shared.`,
+      `${basename(file.realPath)} is one of AgentFlow's own credential files, which are never attached or shared.`,
       "secret_file",
     );
   }

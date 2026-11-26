@@ -137,8 +137,8 @@ function classifyRequestCwd(
         action: access === "credentials" ? "secrets" : "outside_worktree",
         reason:
           access === "credentials"
-            ? "Codex request cwd points into CodeDen credentials"
-            : "Codex request cwd points into CodeDen home",
+            ? "Codex request cwd points into AgentFlow credentials"
+            : "Codex request cwd points into AgentFlow home",
         codeden: true,
       },
     };
@@ -294,6 +294,6 @@ export async function handleServerRequest(
       // Legacy v1 approvals; v2 clients never receive them, but never leave the agent hanging.
       return { decision: { denied: { rejection: "Unsupported approval request" } } };
     default:
-      throw new CodexRpcError(-32601, `CodeDen does not handle ${req.method}`);
+      throw new CodexRpcError(-32601, `AgentFlow does not handle ${req.method}`);
   }
 }

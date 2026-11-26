@@ -485,7 +485,7 @@ export class FakeFactoryGithub implements FactoryGithub {
       sessionId: null,
       title: `Revert "${merge.title}"`,
       files: this.prs.get(merge.prNumber)?.files ?? ["src/app.ts", "test/app.test.ts"],
-      body: `Reverts #${merge.prNumber} (${merge.sha}).\n\nCI on \`main\` failed after the merge, so the CodeDen factory opened this revert and paused its loop.`,
+      body: `Reverts #${merge.prNumber} (${merge.sha}).\n\nCI on \`main\` failed after the merge, so the AgentFlow factory opened this revert and paused its loop.`,
       checks: this.revertChecks,
     });
     if (pr.headSha && this.revertsExact) this.exactReverts.set(pr.headSha, merge.sha);

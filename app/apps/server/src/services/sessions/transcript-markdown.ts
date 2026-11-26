@@ -177,7 +177,7 @@ function header(src: TranscriptSource): string {
   return [
     `# ${transcriptTitle(s, src.projectName)}`,
     facts.map((f) => `- ${f}`).join("\n"),
-    `_Exported from CodeDen ${src.version} on ${utcTime(src.exportedAt.toISOString())}. Reasoning, tool output and diffs are left out._`,
+    `_Exported from AgentFlow ${src.version} on ${utcTime(src.exportedAt.toISOString())}. Reasoning, tool output and diffs are left out._`,
   ].join("\n\n");
 }
 

@@ -122,8 +122,8 @@ export class OpenCodePolicy {
     return {
       kind: "deny",
       message: this.readOnly
-        ? "This session is read-only: CodeDen's own home and credential files are off limits. Act through CodeDen tools instead."
-        : "This session has read-only permissions: CodeDen's own home and credential files are off limits. Report what you found instead.",
+        ? "This session is read-only: AgentFlow's own home and credential files are off limits. Act through AgentFlow tools instead."
+        : "This session has read-only permissions: AgentFlow's own home and credential files are off limits. Report what you found instead.",
     };
   }
 
@@ -132,7 +132,7 @@ export class OpenCodePolicy {
       return {
         kind: "deny",
         message: this.readOnly
-          ? "This session is read-only: it cannot edit files. Act through CodeDen tools instead."
+          ? "This session is read-only: it cannot edit files. Act through AgentFlow tools instead."
           : "This session has read-only permissions: it cannot edit files, commit or push. Report what you found instead.",
       };
     }

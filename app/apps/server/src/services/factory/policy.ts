@@ -160,7 +160,7 @@ export function alwaysProtectedWhy(path: string): string {
   if (name === "project.json") return "setup commands every new worktree runs, and checks";
   if (/^vision\.md$/i.test(name)) return "the vision the factory follows, protected areas included";
   if (name.startsWith("automations/")) return "an automation prompt that runs on a schedule";
-  return "CodeDen's project configuration";
+  return "AgentFlow's project configuration";
 }
 
 /** Why a license file always needs a person, for the escalation's reason. */

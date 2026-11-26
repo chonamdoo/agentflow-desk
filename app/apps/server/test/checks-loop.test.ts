@@ -77,7 +77,7 @@ describe("keep going until checks pass (#371)", () => {
     expect(c.sends().map((s) => s.checksRound)).toEqual([1, 2]);
     const last = c.card(id, "u3");
     expect(last?.data).toMatchObject({ round: 2, maxRounds: 2, outcome: "cap_reached" });
-    expect(last?.item.message).toContain("still fail after 2 rounds; CodeDen stopped");
+    expect(last?.item.message).toContain("still fail after 2 rounds; AgentFlow stopped");
     await wait(30);
     expect(c.sends()).toHaveLength(2);
     expect(c.env.repo.get(id).status).toBe("idle");

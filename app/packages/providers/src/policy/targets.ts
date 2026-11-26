@@ -102,10 +102,10 @@ export function classifyGlob(
   const dir = base ? resolveAgainst(base, ctx) : (ctx.dir ?? ctx.cwd);
   const alts = braceAlternatives(pattern);
   if (alts.some((alt) => touchesCodedenCredentials(alt, { ...ctx, dir }))) {
-    return credentialsRisk(`Lists CodeDen's own credential files: ${pattern}`);
+    return credentialsRisk(`Lists AgentFlow's own credential files: ${pattern}`);
   }
   const reaches = alts.some((alt) => touchesCodedenHome(alt, forReading({ ...ctx, dir })));
-  return reaches ? credentialsRisk(`Lists CodeDen's own home: ${pattern}`) : SAFE;
+  return reaches ? credentialsRisk(`Lists AgentFlow's own home: ${pattern}`) : SAFE;
 }
 
 /** Classify a web fetch. Only flagged when the context has an allowlist of hosts. */

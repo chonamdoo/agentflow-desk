@@ -104,7 +104,7 @@ describe("the handoff brief", () => {
       "## What to do next",
     ]);
     expect(brief).toMatch(
-      /^You are taking over a coding task from another CodeDen session, "Add login" \(Claude Code · opus\)/,
+      /^You are taking over a coding task from another AgentFlow session, "Add login" \(Claude Code · opus\)/,
     );
     expect(brief).toContain(
       "your branch starts from its branch `codeden/add-login-s1ab`, with the uncommitted changes it had restored",

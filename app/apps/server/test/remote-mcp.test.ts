@@ -280,7 +280,7 @@ describe("MCP from a sandbox runner, over its link", () => {
     expect(deleted.status).toBe(405);
     const refused = await call(direct, SENTINEL);
     expect(refused.status).toBe(401);
-    expect(refused.wwwAuthenticate).toBe('Bearer realm="codeden"');
+    expect(refused.wwwAuthenticate).toBe('Bearer realm="agentflow"');
     expect(bad).toEqual(refused);
     expect(borrowed).toEqual(refused);
     // The borrowed token is live: `/mcp` accepts it from its own session's runner.

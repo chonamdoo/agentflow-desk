@@ -31,7 +31,7 @@ const SENDERS: Readonly<Record<Exclude<MessageSender, "user">, string>> = {
   automation: "an automation",
   pm: "the project manager",
   orchestrator: "the orchestrator",
-  codeden: "CodeDen",
+  codeden: "AgentFlow",
 };
 
 /** Who sent a message, as a transcript line names them. */
@@ -41,7 +41,7 @@ const SPEAKERS: Readonly<Record<MessageSender, string>> = {
   automation: "Automation",
   pm: "PM",
   orchestrator: "Orchestrator",
-  codeden: "CodeDen",
+  codeden: "AgentFlow",
 };
 
 /** What a handoff's brief is written from: the source session and its transcript. */
@@ -100,7 +100,7 @@ function intro(src: HandoffSource): string {
     ? ` (\`${s.worktreePath}\`; paths there mean the same files here)`
     : "";
   const lines = [
-    `You are taking over a coding task from another CodeDen session, "${oneLine(title)}" (${providerName}${model}). You don't have its conversation: this brief is what it did.`,
+    `You are taking over a coding task from another AgentFlow session, "${oneLine(title)}" (${providerName}${model}). You don't have its conversation: this brief is what it did.`,
     s.branch
       ? `Its code is already in this worktree: your branch starts from its branch \`${s.branch}\`${changes}. Work here only, not in its folder${folder}.`
       : "",
