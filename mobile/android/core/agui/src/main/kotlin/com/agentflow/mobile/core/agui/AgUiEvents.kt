@@ -1,5 +1,7 @@
 package com.agentflow.mobile.core.agui
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -27,6 +29,7 @@ enum class AgUiRunOutcome {
     INTERRUPT,
 }
 
+@Immutable
 @Serializable
 data class AgUiInterrupt(
     val id: String,
@@ -34,10 +37,12 @@ data class AgUiInterrupt(
     val payload: JsonObject? = null,
 )
 
+@Stable
 @Serializable
 sealed interface JsonPatchOp {
     val path: String
 
+    @Immutable
     @Serializable
     @SerialName("add")
     data class Add(
@@ -45,6 +50,7 @@ sealed interface JsonPatchOp {
         val value: JsonElement,
     ) : JsonPatchOp
 
+    @Immutable
     @Serializable
     @SerialName("replace")
     data class Replace(
@@ -52,6 +58,7 @@ sealed interface JsonPatchOp {
         val value: JsonElement,
     ) : JsonPatchOp
 
+    @Immutable
     @Serializable
     @SerialName("remove")
     data class Remove(
@@ -59,15 +66,18 @@ sealed interface JsonPatchOp {
     ) : JsonPatchOp
 }
 
+@Stable
 sealed interface AgUiEvent {
     val timestamp: Long
 
+    @Immutable
     data class RunStarted(
         val threadId: String,
         val runId: String,
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class RunFinished(
         val threadId: String,
         val runId: String,
@@ -77,6 +87,7 @@ sealed interface AgUiEvent {
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class RunError(
         val threadId: String,
         val runId: String,
@@ -85,6 +96,7 @@ sealed interface AgUiEvent {
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class StepStarted(
         val threadId: String,
         val runId: String,
@@ -92,6 +104,7 @@ sealed interface AgUiEvent {
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class StepFinished(
         val threadId: String,
         val runId: String,
@@ -99,23 +112,27 @@ sealed interface AgUiEvent {
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class TextMessageStart(
         val messageId: String,
         val role: AgUiRole = AgUiRole.ASSISTANT,
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class TextMessageContent(
         val messageId: String,
         val delta: String,
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class TextMessageEnd(
         val messageId: String,
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class ToolCallStart(
         val toolCallId: String,
         val toolCallName: String,
@@ -123,17 +140,20 @@ sealed interface AgUiEvent {
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class ToolCallArgs(
         val toolCallId: String,
         val delta: String,
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class ToolCallEnd(
         val toolCallId: String,
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class ToolCallResult(
         val messageId: String,
         val toolCallId: String,
@@ -142,16 +162,19 @@ sealed interface AgUiEvent {
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class StateSnapshot(
         val snapshot: JsonObject,
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class StateDelta(
         val delta: List<JsonPatchOp>,
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class ActivitySnapshot(
         val messageId: String,
         val activityType: String,
@@ -160,6 +183,7 @@ sealed interface AgUiEvent {
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class ActivityDelta(
         val messageId: String,
         val activityType: String,
@@ -167,6 +191,7 @@ sealed interface AgUiEvent {
         override val timestamp: Long,
     ) : AgUiEvent
 
+    @Immutable
     data class Custom(
         val name: String,
         val value: JsonElement,

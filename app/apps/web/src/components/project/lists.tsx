@@ -76,7 +76,7 @@ export function SessionsList({ sessions }: { sessions: Session[] }) {
         <div
           key={s.id}
           data-session-id={s.id}
-          className="lrow relative text-[13px] transition-colors hover:bg-[var(--s2)]/70"
+          className="lrow relative text-[13px] transition-[background-color,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] hover:bg-[var(--s2)]/70 active:scale-[0.995]"
         >
           <span className="g flex items-center justify-center">
             <StatusDot status={s.status} />

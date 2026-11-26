@@ -25,7 +25,8 @@ import {
   type TailscaleStatus,
   type WsTicketResponse,
 } from "@codeden/contracts";
-import { conflict, featureDisabledError } from "../services/errors";
+import { matchesBearerBoundHost, normalizeHostHeader } from "../security";
+import { conflict, featureDisabledError, forbidden } from "../services/errors";
 import type { AuthenticatedMobileSession } from "./ingress";
 import { HttpListener } from "./listener";
 import type { RemoteAccessStore } from "./store";
@@ -270,6 +271,7 @@ export class TailscaleMobileManager {
   private transitionQueue: Promise<void> = Promise.resolve();
   private activeTransitions = 0;
   private activeDisablePromise: Promise<TailscaleStatus> | null = null;
+  private activeDisableClearsDesired = false;
   private pendingServeCleanup: PendingServeCleanup | null = null;
 
   constructor(opts: TailscaleMobileManagerOptions) {
@@ -461,14 +463,8 @@ export class TailscaleMobileManager {
   }
 
   async disable(opts: { readonly clearDesired?: boolean } = {}): Promise<TailscaleStatus> {
-    if (opts.clearDesired !== false) {
-      persistDesiredServeState(
-        this.desiredStateFile,
-        { desired: false, servePort: this.servePort },
-        this.log,
-      );
-    }
-    if (this.activeDisablePromise !== null) {
+    const clearDesired = opts.clearDesired !== false;
+    if (this.activeDisablePromise !== null && (!clearDesired || this.activeDisableClearsDesired)) {
       return this.activeDisablePromise;
     }
     this.activeTransitions += 1;
@@ -476,14 +472,25 @@ export class TailscaleMobileManager {
     let run: Promise<TailscaleStatus>;
     run = prev
       .catch(() => {})
-      .then(() => this.performDisable())
+      .then(() => {
+        if (clearDesired) {
+          persistDesiredServeState(
+            this.desiredStateFile,
+            { desired: false, servePort: this.servePort },
+            this.log,
+          );
+        }
+        return this.performDisable();
+      })
       .finally(() => {
         if (this.activeDisablePromise === run) {
           this.activeDisablePromise = null;
+          this.activeDisableClearsDesired = false;
         }
         this.activeTransitions -= 1;
       });
     this.activeDisablePromise = run;
+    this.activeDisableClearsDesired = clearDesired;
     this.transitionQueue = run.then(
       () => undefined,
       () => undefined,
@@ -680,10 +687,11 @@ export class TailscaleMobileManager {
     }
 
     const grant = this.activeGrant;
-    const normalizedHost = input.requestHost.trim().toLowerCase();
+    const normalizedHost = normalizeHostHeader(input.requestHost, "https");
+    const normalizedBoundHost = normalizeHostHeader(grant.boundHost, "https");
     const valid =
       input.code.startsWith(PAIRING_CODE_PREFIX) &&
-      normalizedHost === grant.boundHost &&
+      normalizedHost === normalizedBoundHost &&
       input.env === grant.hostId &&
       hashesEqual(sha256Buf(input.code), grant.codeHash);
 
@@ -744,8 +752,8 @@ export class TailscaleMobileManager {
     if (!this.enabled || !token) return undefined;
     const session = this.store.verifySession(token);
     if (!session?.scope || session.scope === "desktop:attach") return undefined;
-    const normalizedHost = requestHost.trim().toLowerCase();
-    if (!session.boundHost || session.boundHost.toLowerCase() !== normalizedHost) {
+    const normalizedHost = normalizeHostHeader(requestHost, "https");
+    if (!session.boundHost || normalizeHostHeader(session.boundHost, "https") !== normalizedHost) {
       return undefined;
     }
     return {
@@ -756,7 +764,10 @@ export class TailscaleMobileManager {
   }
 
   mintWsTicket(session: AuthenticatedMobileSession): WsTicketResponse {
-    const boundHost = (session.boundHost ?? "").trim().toLowerCase();
+    if (session.scope !== "mobile:standard" && session.scope !== "mobile:readonly") {
+      throw forbidden("This session scope cannot mint a WebSocket ticket.", "mobile_scope_denied");
+    }
+    const boundHost = normalizeHostHeader(session.boundHost ?? "");
     if (!boundHost) {
       throw conflict("Tailscale mobile session has no bound host.", "tailscale_not_enabled");
     }
@@ -783,18 +794,23 @@ export class TailscaleMobileManager {
   consumeWsTicket(
     ticket: string | undefined,
     requestHost: string,
+    opts?: { readonly requireEnabled?: boolean; readonly scheme?: "http" | "https" },
   ): AuthenticatedMobileSession | undefined {
-    if (!this.enabled || !ticket?.startsWith(WS_TICKET_PREFIX)) return undefined;
+    const requireEnabled = opts?.requireEnabled ?? true;
+    if ((requireEnabled && !this.enabled) || !ticket?.startsWith(WS_TICKET_PREFIX)) {
+      return undefined;
+    }
     const hash = sha256Hex(ticket);
     const entry = this.wsTickets.get(hash);
     if (!entry) return undefined;
     this.wsTickets.delete(hash);
     const now = this.now();
     if (entry.expiresAt <= now) return undefined;
-    const normalizedHost = requestHost.trim().toLowerCase();
-    if (entry.boundHost.toLowerCase() !== normalizedHost) return undefined;
+    if (entry.scope !== "mobile:standard" && entry.scope !== "mobile:readonly") return undefined;
+    const scheme = opts?.scheme ?? "https";
+    if (!matchesBearerBoundHost(entry.boundHost, requestHost, scheme)) return undefined;
     const live = this.store.liveSessions().find((s) => s.id === entry.sessionId);
-    if (!live) return undefined;
+    if (!live || live.scope !== entry.scope) return undefined;
     return {
       id: entry.sessionId,
       scope: entry.scope,

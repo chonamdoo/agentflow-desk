@@ -9,6 +9,8 @@ kotlin {
 
 dependencies {
     implementation(project(":core:model"))
+    api(libs.kotlinx.collections.immutable)
+    compileOnly(libs.androidx.compose.runtime.annotation)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.okhttp)

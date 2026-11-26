@@ -154,4 +154,165 @@ final class AgUiProtocolTests: XCTestCase {
         XCTAssertEqual(policy.delaySeconds(forAttempt: 5), 15.0)
         XCTAssertEqual(policy.delaySeconds(forAttempt: 6), 15.0)
     }
+
+    func testStateSnapshotResetsStaleTransientStateAcrossReconnect() throws {
+        var state = AgUiSessionState()
+        let initialEvents: [String] = [
+            #"{"type":"RUN_STARTED","threadId":"b1","runId":"r1","timestamp":1}"#,
+            #"{"type":"STEP_STARTED","threadId":"b1","runId":"r1","stepName":"approve","timestamp":2}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","messageId":"approval:stale","activityType":"NEEDS_YOU","content":{"status":"pending"},"replace":true,"timestamp":3}"#,
+            #"{"type":"RUN_FINISHED","threadId":"b1","runId":"r1","outcome":"interrupt","interrupt":{"id":"stale-int","reason":"approval_required"},"timestamp":4}"#,
+            #"{"type":"RUN_ERROR","threadId":"b1","runId":"r1","message":"Old error","code":"OLD","timestamp":5}"#
+        ]
+        for raw in initialEvents {
+            let event = try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw))
+            state = AgUiStateReducer.apply(event, to: state)
+        }
+        XCTAssertEqual(state.activities.count, 1)
+        XCTAssertNotNil(state.activeInterrupt)
+        XCTAssertEqual(state.activeSteps, ["approve"])
+        XCTAssertEqual(state.lastRunError, "[OLD] Old error")
+
+        let reconnectSnapshot = try SseLineParser.decodeAgUiEvent(
+            from: SseFrame(data: #"{"type":"STATE_SNAPSHOT","snapshot":{"pendingApprovalCount":0},"timestamp":10}"#)
+        )
+        state = AgUiStateReducer.apply(reconnectSnapshot, to: state)
+
+        XCTAssertTrue(state.activities.isEmpty)
+        XCTAssertNil(state.activeInterrupt)
+        XCTAssertTrue(state.activeSteps.isEmpty)
+        XCTAssertNil(state.lastRunError)
+        XCTAssertEqual(state.pendingApprovalCount, 0)
+
+        let freshActivity = try SseLineParser.decodeAgUiEvent(
+            from: SseFrame(data: #"{"type":"ACTIVITY_SNAPSHOT","messageId":"approval:fresh","activityType":"NEEDS_YOU","content":{"status":"pending"},"replace":true,"timestamp":11}"#)
+        )
+        state = AgUiStateReducer.apply(freshActivity, to: state)
+        XCTAssertEqual(state.activities.map(\.id), ["approval:fresh"])
+    }
+
+    func testStreamSessionConfigurationUsesInfiniteTimeoutsAndFatalStatusClassification() {
+        let config = URLSessionAgUiStreamClient.makeStreamSessionConfiguration()
+        XCTAssertEqual(config.timeoutIntervalForRequest, .infinity)
+        XCTAssertEqual(config.timeoutIntervalForResource, .infinity)
+
+        XCTAssertTrue(URLSessionAgUiStreamClient.isFatalHTTPStatus(400))
+        XCTAssertTrue(URLSessionAgUiStreamClient.isFatalHTTPStatus(401))
+        XCTAssertTrue(URLSessionAgUiStreamClient.isFatalHTTPStatus(403))
+        XCTAssertTrue(URLSessionAgUiStreamClient.isFatalHTTPStatus(404))
+        XCTAssertFalse(URLSessionAgUiStreamClient.isFatalHTTPStatus(429))
+        XCTAssertFalse(URLSessionAgUiStreamClient.isFatalHTTPStatus(500))
+        XCTAssertFalse(URLSessionAgUiStreamClient.isFatalHTTPStatus(503))
+        XCTAssertFalse(URLSessionAgUiStreamClient.isFatalHTTPStatus(200))
+    }
+
+    func testStreamClientFailsFastWithoutRetryOnFatal4xxAndRetries429() async throws {
+        for fatalCode in [401, 403, 404] {
+            let counter = LockedCounter()
+            MockAgUiURLProtocol.handler = { request in
+                counter.increment()
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: fatalCode,
+                    httpVersion: nil,
+                    headerFields: nil
+                )!
+                return (response, Data())
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [MockAgUiURLProtocol.self]
+            let client = URLSessionAgUiStreamClient(
+                session: URLSession(configuration: config),
+                reconnectPolicy: AgUiReconnectPolicy(initialDelaySeconds: 0.01, maxDelaySeconds: 0.02, multiplier: 2, maxAttempts: 6)
+            )
+            let url = try XCTUnwrap(URL(string: "http://127.0.0.1:4317/api/ag-ui/bots/b1/stream"))
+            var statuses: [AgUiStreamConnectionStatus] = []
+            for await output in client.stream(url: url, bearerToken: "tok") {
+                if case .status(let status) = output {
+                    statuses.append(status)
+                }
+            }
+            XCTAssertEqual(counter.value, 1, "HTTP \(fatalCode) must fail fast without retries")
+            XCTAssertEqual(statuses.last, .failed("AG-UI stream returned HTTP \(fatalCode)"))
+        }
+
+        let rateLimitCounter = LockedCounter()
+        MockAgUiURLProtocol.handler = { request in
+            let attempt = rateLimitCounter.increment()
+            if attempt == 1 {
+                let response = HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil, headerFields: nil)!
+                return (response, Data())
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            let body = Data("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"b1\",\"runId\":\"r1\",\"timestamp\":1}\n\n".utf8)
+            return (response, body)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockAgUiURLProtocol.self]
+        let client = URLSessionAgUiStreamClient(
+            session: URLSession(configuration: config),
+            reconnectPolicy: AgUiReconnectPolicy(initialDelaySeconds: 0.01, maxDelaySeconds: 0.02, multiplier: 2, maxAttempts: 2)
+        )
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:4317/api/ag-ui/bots/b1/stream"))
+        var receivedRunStarted = false
+        for await output in client.stream(url: url, bearerToken: "tok") {
+            if case .event(.runStarted) = output {
+                receivedRunStarted = true
+                break
+            }
+        }
+        XCTAssertTrue(receivedRunStarted)
+        XCTAssertEqual(rateLimitCounter.value, 2)
+        MockAgUiURLProtocol.handler = nil
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    @discardableResult
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
+    }
+}
+
+private final class MockAgUiURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !data.isEmpty {
+                client?.urlProtocol(self, didLoad: data)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }

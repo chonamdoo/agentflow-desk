@@ -136,7 +136,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "search.archived": "보관됨",
   "newSession.notFoundTitle": "프로젝트를 찾을 수 없습니다",
   "newSession.notFoundBody": "보관되었을 수 있습니다.",
-  "newSession.title": "새 세션",
+  "newSession.title": "새 작업 시작",
   "newSession.descRepoRoot":
     "작업을 설명해 주세요. git 저장소가 아니므로 워크트리 없이 프로젝트 폴더에서 직접 작업합니다. 메시지를 보내기 전까지는 생성되지 않습니다.",
   "newSession.descWorktree":
@@ -173,7 +173,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.remoteMissingAria": "GitHub 원격 저장소 없음",
   "project.vision": "비전",
   "project.talkToPm": "프로젝트 대화",
-  "project.newSession": "새 작업",
+  "project.newSession": "새 작업 시작",
   "project.settingsBtn": "설정",
   "project.schedules": "예약",
   "project.sectionsAria": "프로젝트 섹션",
@@ -188,7 +188,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.archivedCount": "보관됨 · {count}",
   "project.noActiveSessions":
     "활성 세션이 없습니다. 세션은 하나의 에이전트가 전용 워크트리와 브랜치에서 한 작업을 수행하는 단위입니다.",
-  "project.startSession": "세션 시작",
+  "project.startSession": "새 작업 시작",
   "project.automations": "자동화",
   "project.manageAutomations": "관리, 실행 기록 및 템플릿 →",
   "reports.title": "사용량 및 비용",
@@ -215,6 +215,11 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "addProject.submit": "프로젝트 추가",
   "addProject.folderTitle": "로컬 폴더",
   "addProject.folderDesc": "이 컴퓨터에 있는 저장소를 선택합니다.",
+  "addProject.remoteFolderTitle": "원격 폴더",
+  "addProject.remoteFolderDesc": "연결된 원격 호스트의 저장소 경로를 입력합니다.",
+  "addProject.remoteFolderPlaceholder": "/home/user/repo",
+  "addProject.remoteFolderHint":
+    "SSH 원격 연결에서는 로컬 폴더 선택기와 원격 디렉터리 탐색이 비활성화됩니다. 원격 머신의 저장소 절대 경로를 입력하세요.",
   "addProject.cloneTitle": "GitHub에서 클론",
   "addProject.cloneDesc": "저장소 URL을 붙여넣으면 AgentFlow가 클론합니다.",
   "addProject.info":
@@ -224,8 +229,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "addProject.adding": "추가 중…",
   "addProject.addedToast": "{name} 추가됨",
   "addProject.addError": "프로젝트를 추가하지 못했습니다",
-  "thread.stop": "중지",
-  "thread.turnStopped": "턴이 중지되었습니다",
+  "remoteDisconnect.actionsDisabled":
+    "원격 SSH 연결이 복구될 때까지 상태를 바꾸는 작업이 비활성화됩니다.",
+  "thread.stop": "답변 멈추기",
+  "thread.turnStopped": "답변을 멈췄습니다",
   "thread.archivedSuffix": " · 보관됨",
   "thread.base": "기준 브랜치: {branch}",
   "thread.worktreeCleaned":
@@ -245,7 +252,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.forkSession": "세션 포크",
   "thread.forkHint": "새 워크트리에서 다른 접근 방식 시도",
   "thread.handoff": "인계…",
-  "thread.handoffHint": "다른 프로바이더의 새 세션에서 이어서 진행",
+  "thread.handoffHint": "다른 프로바이더의 새 작업에서 이어서 진행",
   "thread.review": "다른 에이전트로 리뷰…",
   "thread.reviewHint": "변경 사항에 대한 읽기 전용 세컨드 오피니언",
   "thread.makeAutomation": "자동화 만들기…",
@@ -253,7 +260,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.startFreshHint": "현재 대화를 보관하고 새 대화를 시작합니다",
   "thread.unarchive": "보관 해제",
   "thread.archiveSession": "세션 보관",
-  "thread.stopSession": "세션 중지",
+  "thread.stopSession": "작업 끝내기",
   "composer.filesTitle": "파일",
   "composer.commandsAndSkillsTitle": "명령어 및 스킬",
   "composer.commandsGroup": "명령어",
@@ -408,7 +415,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.routing.err.network": "AgentFlow 서버에 연결할 수 없습니다.",
   "bots.routing.err.saveStepsFailed": "라우트 단계를 저장하지 못했습니다.",
   "bots.gallery.title": "추천 봇 팩 ({count})",
-  "bots.gallery.subtitle": "안전 모드로 추가되며 예약 작업은 일시정지 상태로 시작합니다.",
+  "bots.gallery.subtitle": "안전 모드로 추가되며 예약 작업은 멈춤 상태로 시작합니다.",
   "bots.gallery.templatesBtn": "{count}개 템플릿 갤러리",
   "bots.gallery.loading": "불러오는 중…",
   "bots.gallery.safeModeBadge": "안전 모드 추가",
@@ -417,14 +424,14 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.gallery.loadError": "템플릿 목록을 불러오지 못했습니다.",
   "bots.gallery.installTitle": "{name} 추가",
   "bots.gallery.installSafeModeNote":
-    "안전 모드로 추가됩니다. 실행 전 항상 확인하며 예약 작업은 일시정지 상태로 시작합니다.",
+    "안전 모드로 추가됩니다. 실행 전 항상 확인하며 예약 작업은 멈춤 상태로 시작합니다.",
   "bots.gallery.packDescriptionLabel": "봇 설명",
   "bots.workspace.descriptionLabel": "설명",
   "bots.workspace.startersHeading": "시작 프롬프트 (클릭하면 입력창에 채워집니다)",
   "bots.workspace.clearPrompt": "비우기",
-  "bots.walkthrough.title": "봇 구조 그래프 ({shown} / {total} 노드)",
+  "bots.walkthrough.title": "작업 진행 단계 ({shown} / {total} 노드)",
   "bots.walkthrough.subtitle":
-    "봇 본체 · 보안 가드 · 실행/워크트리 · 산출물 · 페이지 연결을 한눈에 보여줍니다.",
+    "봇 본체 · 안전 규칙 · 실행/워크트리 · 산출물 · 페이지 연결을 한눈에 보여줍니다.",
   "bots.walkthrough.emptyHint":
     "아직 실행 기록이나 산출물이 없어 봇 본체만 표시됩니다. 작업을 실행하면 연결 흐름이 펼쳐집니다.",
   "bots.walkthrough.overflow": "+{count}개 생략",
@@ -432,22 +439,22 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.walkthrough.expand": "그래프 펼치기",
   "bots.walkthrough.collapse": "접기",
   "bots.walkthrough.badge.auto": "자동",
-  "bots.walkthrough.badge.human": "승인 필요",
+  "bots.walkthrough.badge.human": "확인 필요",
   "bots.walkthrough.kind.entry": "본체",
-  "bots.walkthrough.kind.guard": "가드",
+  "bots.walkthrough.kind.guard": "안전 규칙",
   "bots.walkthrough.kind.module": "실행",
   "bots.walkthrough.kind.store": "산출물",
   "bots.walkthrough.kind.ui": "페이지",
   "bots.walkthrough.kind.test": "검증",
   "bots.walkthrough.stage.entry.hint": "봇 지침 및 규칙",
-  "bots.walkthrough.stage.guard.hint": "권한 탭에서 설정",
+  "bots.walkthrough.stage.guard.hint": "확인 기준 탭에서 설정",
   "bots.walkthrough.stage.module.hint": "작업 실행 시 생성",
   "bots.walkthrough.stage.store.hint": "완료 산출물·증거",
   "bots.walkthrough.stage.ui.hint": "생성된 결과 페이지",
   "bots.walkthrough.clickHint":
     "노드를 클릭하면 연결된 흐름이 강조되고 상세 파일 정보를 볼 수 있습니다.",
   "bots.walkthrough.gateHelp.auto": "자동 실행 단계",
-  "bots.walkthrough.gateHelp.human": "사람 확인·승인 필요 단계",
+  "bots.walkthrough.gateHelp.human": "사람 확인 필요 단계",
   "bots.walkthrough.filesLabel": "연결 파일",
   "bots.walkthrough.activeCount": "{count}개 활성",
   "bots.walkthrough.stageEmpty": "아직 없음",
@@ -472,7 +479,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.pack.inbox_triage.starter2": "오늘 우선 처리할 메일의 회신 초안을 작성해 주세요.",
   "bots.pack.ops_incident.title": "운영·장애 분류 봇",
   "bots.pack.ops_incident.summary":
-    "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩 조정 봇을 거쳐 코딩 작업으로 안전하게 위임합니다.",
+    "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩 조정 봇을 거쳐 코딩 작업으로 안전하게 맡깁니다.",
   "bots.pack.ops_incident.starter1":
     "최근 알림 로그를 시간순으로 정리해 장애 원인과 근거를 요약해 주세요.",
   "bots.pack.ops_incident.starter2":
@@ -486,7 +493,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "최근 내보낸 데이터로 주요 지표 요약과 보고서 초안을 만들어 주세요.",
   "bots.pack.coding_coordinator.title": "코딩 조정 봇",
   "bots.pack.coding_coordinator.summary":
-    "저장소를 읽기 전용으로 살펴보고, 직접 수정하지 않은 채 코딩 작업을 안전하게 위임합니다. 검증 완료가 확인된 작업만 완료로 표시합니다.",
+    "저장소를 읽기 전용으로 살펴보고, 직접 수정하지 않은 채 코딩 작업을 안전하게 맡깁니다. 검증 완료가 확인된 작업만 완료로 표시합니다.",
   "bots.pack.coding_coordinator.starter1":
     "저장소를 읽기 전용으로 점검하고 작업 요약과 수락 기준을 작성해 주세요.",
   "bots.pack.coding_coordinator.starter2":
@@ -498,9 +505,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "공개 HTTPS API를 조회하는 읽기 전용 HTTP 도구 명세 초안을 작성해 주세요.",
   "bots.pack.tinkerbot.starter2":
     "제안된 HTTP 도구 명세의 입력·출력 스키마와 필요한 시크릿 항목을 점검해 주세요.",
-  "bots.pack.eggbot.title": "Dr. Eggbot (0-LLM 루틴 진단)",
+  "bots.pack.eggbot.title": "Dr. Eggbot (자동 점검 봇)",
   "bots.pack.eggbot.summary":
-    "LLM 호출 0회로 사용량과 루틴 실행 기록을 진단합니다. 사전 확인 추가, SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
+    "LLM 호출 0회로 사용량과 루틴 실행 기록을 점검합니다. 사전 확인 추가, SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
   "bots.pack.eggbot.starter1":
     "LLM 호출 0회로 루틴 실행 기록을 점검하고 불필요한 반복 호출을 찾아 주세요.",
   "bots.pack.eggbot.starter2":

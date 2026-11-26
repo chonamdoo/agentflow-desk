@@ -49,12 +49,18 @@ function matchesAllowedToolPattern(pattern: string, toolName: string): boolean {
 
 function normalizeMcpToolName(toolName: string): readonly string[] {
   const candidates = [toolName];
-  if (toolName.startsWith("mcp__codeden__")) {
-    candidates.push(toolName.slice("mcp__codeden__".length));
-  } else if (toolName.startsWith("codeden__")) {
-    candidates.push(toolName.slice("codeden__".length));
-  } else if (toolName.startsWith("codeden_")) {
-    candidates.push(toolName.slice("codeden_".length));
+  for (const prefix of [
+    "mcp__agentflow__",
+    "agentflow__",
+    "agentflow_",
+    "mcp__codeden__",
+    "codeden__",
+    "codeden_",
+  ]) {
+    if (toolName.startsWith(prefix)) {
+      candidates.push(toolName.slice(prefix.length));
+      break;
+    }
   }
   return candidates;
 }
@@ -122,7 +128,7 @@ function resolveScopedDeskMcpServers(
   return [
     {
       transport: "http",
-      name: "codeden",
+      name: "agentflow",
       url,
       ...(authHeaders ? { headers: authHeaders } : {}),
       trusted: false,

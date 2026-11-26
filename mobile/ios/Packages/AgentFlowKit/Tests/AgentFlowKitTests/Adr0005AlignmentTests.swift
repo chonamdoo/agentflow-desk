@@ -83,10 +83,10 @@ final class Adr0005AlignmentTests: XCTestCase {
     }
 
     func testApprovalModeAndDeliverableAndEvidenceMappingsMatchAdr0005() {
-        XCTAssertEqual(ApprovalMode(autonomyLevel: 0).labelKo, "매번 묻기")
-        XCTAssertEqual(ApprovalMode(autonomyLevel: 1).labelKo, "자동 검토")
-        XCTAssertEqual(ApprovalMode(autonomyLevel: 2).labelKo, "묻지 않음")
-        XCTAssertEqual(ApprovalMode(autonomyLevel: 3).labelKo, "묻지 않음")
+        XCTAssertEqual(ApprovalMode(autonomyLevel: 0).labelKo, "매번 확인")
+        XCTAssertEqual(ApprovalMode(autonomyLevel: 1).labelKo, "위험할 때만 확인")
+        XCTAssertEqual(ApprovalMode(autonomyLevel: 2).labelKo, "바로 실행")
+        XCTAssertEqual(ApprovalMode(autonomyLevel: 3).labelKo, "바로 실행")
 
         let reportDeliverable = DeliverableReceipt(
             id: "del-report",
@@ -164,7 +164,7 @@ final class Adr0005AlignmentTests: XCTestCase {
             runId: "run_99",
             actionId: "act_1",
             actionClass: .afDelegate,
-            title: "코딩 작업 위임",
+            title: "작업 맡기기",
             authorityTool: "af_delegate",
             authorityTarget: "agentflow-desk",
             payloadSha256: "0123456789abcdef0123456789abcdef",
@@ -180,7 +180,7 @@ final class Adr0005AlignmentTests: XCTestCase {
         let primaryFacts = ApprovalDetailView.verifiedFacts(approval)
         let primaryStrings = primaryFacts.flatMap { [$0.label, $0.value] }
         assertNoForbiddenCopy(primaryStrings, context: "ApprovalDetailView.verifiedFacts")
-        XCTAssertTrue(primaryFacts.contains { $0.label == "행동" && $0.value == "코딩 위임" })
+        XCTAssertTrue(primaryFacts.contains { $0.label == "행동" && $0.value == "작업 맡기기" })
         XCTAssertTrue(primaryFacts.contains { $0.label == "대상" && $0.value == "agentflow-desk" })
         XCTAssertTrue(primaryFacts.contains { $0.label == "영향" && $0.value == "되돌릴 수 없음" })
         XCTAssertFalse(primaryFacts.contains { $0.label == "tool" || $0.label == "epoch" })

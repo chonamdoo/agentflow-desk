@@ -109,7 +109,7 @@ function extractPendingEntries(parsed: Record<string, unknown>): unknown[] {
   return [];
 }
 
-export function parseAbortStdout(stdout: string | undefined): ParsedAbortStdout {
+function parseAbortStdout(stdout: string | undefined): ParsedAbortStdout {
   if (!stdout?.trim()) {
     return { alreadyDone: false, hasIntentDurabilityPending: false };
   }

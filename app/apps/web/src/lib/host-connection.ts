@@ -4,9 +4,9 @@ import { useConnectionStore } from "@/stores/connection";
 import type { CodeDenClient } from "./api/client";
 import { snapshotKey } from "./queries";
 
-export const HOST_HEARTBEAT_INTERVAL_MS = 5_000;
-export const HOST_HEARTBEAT_TIMEOUT_MS = 4_500;
-export const HOST_HEARTBEAT_MISS_THRESHOLD = 2;
+const HOST_HEARTBEAT_INTERVAL_MS = 5_000;
+const HOST_HEARTBEAT_TIMEOUT_MS = 4_500;
+const HOST_HEARTBEAT_MISS_THRESHOLD = 2;
 
 export function formatDisconnectClock(timestampMs: number): string {
   const date = new Date(timestampMs);

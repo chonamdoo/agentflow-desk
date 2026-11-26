@@ -1,9 +1,13 @@
 package com.agentflow.mobile.core.designsystem.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -15,13 +19,18 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -30,6 +39,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.CardGlyph
@@ -160,7 +170,6 @@ fun MonoTag(text: String, modifier: Modifier = Modifier) {
     )
 }
 
-/** Filter chip: selected = filled with the action colour. Hit area is 48dp tall; the visible pill is 32dp+. */
 @Composable
 fun FilterPill(
     label: String,
@@ -171,17 +180,46 @@ fun FilterPill(
 ) {
     val tokens = AgentFlowTokens.colors
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "filter-pill-scale",
+    )
+    val backgroundColorState = animateColorAsState(
+        targetValue = if (selected) tokens.action else tokens.s2,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "filter-pill-bg",
+    )
+    val contentColor = if (selected) tokens.actionInk else tokens.fg2
     Box(
         modifier = modifier
+            .graphicsLayer {
+                val scale = scaleState.value
+                scaleX = scale
+                scaleY = scale
+            }
             .heightIn(min = 48.dp)
             .semantics(mergeDescendants = true) { contentDescription = label }
-            .clickable(role = Role.Button, onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Row(
             modifier = Modifier
                 .heightIn(min = 32.dp)
-                .background(if (selected) tokens.action else tokens.s2, pillShape)
+                .drawBehind {
+                    val r = size.height / 2f
+                    drawRoundRect(
+                        color = backgroundColorState.value,
+                        cornerRadius = CornerRadius(r, r),
+                    )
+                }
                 .let { base ->
                     if (selected) base else base.innerTopHighlight(tokens.hl, pillShape, tokens.line)
                 }
@@ -190,12 +228,12 @@ fun FilterPill(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (icon != null) {
-                Icon(icon, null, tint = if (selected) tokens.actionInk else tokens.fg2, modifier = Modifier.size(13.dp))
+                Icon(icon, null, tint = contentColor, modifier = Modifier.size(13.dp))
             }
             Text(
                 label,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (selected) tokens.actionInk else tokens.fg2,
+                color = contentColor,
                 maxLines = 1,
             )
         }

@@ -8,7 +8,7 @@ import { formatDisconnectClock, probeHostHealth } from "@/lib/host-connection";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { useConnectionStore } from "@/stores/connection";
 
-export const hostStatusQueryKey = ["host", "status"] as const;
+const hostStatusQueryKey = ["host", "status"] as const;
 
 export interface HostControlLocks {
   readonly hostMode: HostMode;

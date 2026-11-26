@@ -10,6 +10,7 @@ import LocalAuthentication
 public struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let connection: ConnectionStore
+    private let onOpenQa: (() -> Void)?
     private let onOpenUsage: () -> Void
     private let onOpenIncidents: () -> Void
     private let onOpenCapabilities: () -> Void
@@ -28,6 +29,7 @@ public struct SettingsView: View {
 
     public init(
         connection: ConnectionStore,
+        onOpenQa: (() -> Void)? = nil,
         onOpenUsage: @escaping () -> Void,
         onOpenIncidents: @escaping () -> Void,
         onOpenCapabilities: @escaping () -> Void,
@@ -36,6 +38,7 @@ public struct SettingsView: View {
         onPair: @escaping () -> Void
     ) {
         self.connection = connection
+        self.onOpenQa = onOpenQa
         self.onOpenUsage = onOpenUsage
         self.onOpenIncidents = onOpenIncidents
         self.onOpenCapabilities = onOpenCapabilities
@@ -56,7 +59,7 @@ public struct SettingsView: View {
 
     private static let desktopOnly: [(name: String, icon: String)] = [
         ("프로바이더와 모델", "bubble.left.and.bubble.right"),
-        ("승인 방식 기본값", "shield"),
+        ("확인 기준 기본값", "shield"),
         ("이미지 생성", "paintbrush"),
         ("네트워크 접근", "qrcode"),
         ("개발 설정", "gearshape"),
@@ -123,6 +126,9 @@ public struct SettingsView: View {
                 }
 
                 SectionHeading(text: "보기")
+                if let onOpenQa {
+                    navRow("모바일 QA", subtitle: "요청 조회·승인·플랫폼별 결과", action: onOpenQa, palette: palette)
+                }
                 navRow("사용량", subtitle: "읽기 전용", action: onOpenUsage, palette: palette)
                 navRow("장애 접수", subtitle: "초안 읽기", action: onOpenIncidents, palette: palette)
                 navRow("모바일 능력 경계", subtitle: "Face ID가 붙으면 열리는 것과 막힌 것", action: onOpenCapabilities, palette: palette)
@@ -154,7 +160,7 @@ public struct SettingsView: View {
                                 ("전송 경로", profile.transport.displayLabel)
                             ])
                         }
-                        navRow("결과 코드", subtitle: "종료 코드 0·1·2·3·4·78 안내", action: onOpenResultCodes, palette: palette)
+                        navRow("결과 코드", subtitle: "종료 코드 0·1·2·3·4·75·78 안내", action: onOpenResultCodes, palette: palette)
                         ForEach([DesignReference.statusBadges, .botCharacters, .tabNavigation, .tokens], id: \.self) { reference in
                             navRow(reference.title, subtitle: "화면에 쓰는 실제 컴포넌트", action: { onOpenDesignReference(reference) }, palette: palette)
                         }
@@ -230,6 +236,7 @@ public struct SettingsView: View {
             }
         }
         .presentationDetents([.medium])
+        .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 
     private static var versionString: String {
@@ -246,7 +253,9 @@ public struct SettingsView: View {
         VStack(spacing: 0) {
             ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                 row.padding(.horizontal, AgentFlowSpace.u3)
-                if index < rows.count - 1 { Divider().overlay(palette.line2) }
+                if index < rows.count - 1 {
+                    Rectangle().fill(palette.line).frame(height: 1)
+                }
             }
         }
         .agentFlowCard()
@@ -265,9 +274,11 @@ public struct SettingsView: View {
     }
 
     private func navRow(_ title: String, subtitle: String, action: @escaping () -> Void, palette: AgentFlowPalette) -> some View {
-        Button(action: action) { NavRowLabel(title: title, subtitle: subtitle) }
-            .buttonStyle(.plain)
-            .agentFlowCard()
+        Button(action: action) {
+            NavRowLabel(title: title, subtitle: subtitle)
+                .agentFlowCard()
+        }
+        .buttonStyle(TactileCardButtonStyle())
     }
 }
 
@@ -284,14 +295,14 @@ public struct CapabilitiesView: View {
                 Text("모바일은 데스크톱을 그대로 옮긴 것이 아니라 승인과 검토만 하는 원격 화면입니다.")
                     .font(AgentFlowFont.body).foregroundStyle(palette.fg2)
                 section("Face ID가 붙으면 열림", allowed: true, [
-                    ("결제 승인", "Face ID"), ("영구 삭제 승인", "Face ID"), ("전체 정지 해제", "Face ID"), ("Diff·증거 열람", "Face ID")
+                    ("결제 승인", "Face ID"), ("영구 삭제 승인", "Face ID"), ("전체 봇 멈춤 해제", "Face ID"), ("Diff·증거 열람", "Face ID")
                 ], palette: palette)
                 section("Face ID 없이도 됨", allowed: true, [
                     ("외부 전송 · 범위 밖에 쓰기", "승인"), ("산출물 검수 서명", "승인"), ("작업 조회 · 머지/승인 실행", "허용")
                 ], palette: palette)
                 section("영구 금지", allowed: false, [
                     ("인계 받기", "데스크톱 전용"), ("비밀 키 원문 보기", "차단"), ("원시 백업 내보내기", "차단"),
-                    ("승인 방식 · 안전 규칙 편집", "금지"), ("음성 승인", "금지")
+                    ("확인 기준 · 안전 규칙 편집", "금지"), ("음성 승인", "금지")
                 ], palette: palette)
             }
             .padding(AgentFlowSpace.u4)

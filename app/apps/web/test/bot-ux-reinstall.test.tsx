@@ -149,7 +149,7 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     );
 
     const quickDraftBtn = screen.getByTestId("bot-quick-enable-draft-btn");
-    expect(quickDraftBtn.textContent).toBe("자동 검토 켜기");
+    expect(quickDraftBtn.textContent).toBe("위험할 때만 확인 켜기");
     fireEvent.click(quickDraftBtn);
     expect(onAutonomyChange).toHaveBeenCalledWith("bot-ux-1", 1);
 
@@ -162,11 +162,11 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     expect(overviewDetails).not.toBeNull();
     expect(overviewDetails?.open).toBe(false);
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "승인 방식" }));
+    fireEvent.click(within(inspector).getByRole("tab", { name: "확인 기준" }));
     const permissionsPanel = within(inspector).getByTestId("inspector-panel-permissions");
-    expect(permissionsPanel.textContent).toContain("매번 묻기");
-    expect(permissionsPanel.textContent).toContain("자동 검토");
-    expect(permissionsPanel.textContent).toContain("묻지 않음");
+    expect(permissionsPanel.textContent).toContain("매번 확인");
+    expect(permissionsPanel.textContent).toContain("위험할 때만 확인");
+    expect(permissionsPanel.textContent).toContain("바로 실행");
     expect(permissionsPanel.textContent).not.toContain("Action Guards");
     expect(permissionsPanel.textContent).not.toContain("Capabilities");
 

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, constants as fsConstants } from "node:fs";
-import { chmod, mkdir, mkdtemp, open, readFile, rename, rm, unlink } from "node:fs/promises";
+import fsPromises, { chmod, mkdir, open, readFile, rename, rm, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { HostMode } from "@codeden/contracts";
@@ -11,10 +11,7 @@ import {
   RestoreSafetySnapshotSchema,
   type SqliteRestoreSanitizationReport,
 } from "../bots/backup/backup-constants-and-schemas";
-import {
-  acquireExclusiveServerLock,
-  assertServerNotRunning,
-} from "../bots/backup/backup-path-guards";
+import { acquireExclusiveServerLock } from "../bots/backup/backup-path-guards";
 import { applyPostRestoreSafetyState } from "../bots/backup/backup-restore";
 import {
   assertQuickCheckOk,
@@ -383,7 +380,6 @@ export async function adoptRestoredHost(
 
   let releaseLock: () => Promise<void>;
   try {
-    assertServerNotRunning(absHome);
     releaseLock = await acquireExclusiveServerLock(lockPath);
   } catch (error) {
     throw new HostAdoptError(
@@ -395,9 +391,8 @@ export async function adoptRestoredHost(
 
   const nowMs = opts.now ? opts.now() : Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const stageDir = await mkdtemp(join(absHome, ".af-adopt-stage-"));
-  await chmod(stageDir, 0o700).catch(() => undefined);
 
+  let stageDir: string | undefined;
   let sqliteSanitization: SqliteRestoreSanitizationReport | undefined;
   let qaSanitization: QaAdoptSanitizationReport = {
     unknownAttempts: 0,
@@ -407,6 +402,9 @@ export async function adoptRestoredHost(
   };
 
   try {
+    stageDir = await fsPromises.mkdtemp(join(absHome, ".af-adopt-stage-"));
+    await chmod(stageDir, 0o700).catch(() => undefined);
+
     const dbExists = existsSync(paths.db);
     const runtimeStatePath = join(absHome, BOT_RUNTIME_STATE_FILENAME);
     const runtimeStateExists = existsSync(runtimeStatePath);
@@ -485,6 +483,7 @@ export async function adoptRestoredHost(
     const remoteStore = new RemoteAccessStore(paths.remoteAccess, () => nowMs);
     const sessionsWiped = remoteStore.liveSessions().length;
     remoteStore.revokeAll();
+    await unlink(paths.serverLock).catch(() => undefined);
 
     if (opts.writeMode) {
       await opts.writeMode("boot-hold");
@@ -503,7 +502,9 @@ export async function adoptRestoredHost(
       sessionsWiped,
     };
   } finally {
-    await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+    if (stageDir) {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+    }
     await releaseLock();
   }
 }

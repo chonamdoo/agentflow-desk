@@ -28,7 +28,7 @@ export interface HarnessProgressRoutesDeps {
 
 const SAFE_ROUTE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
-function defaultResolveActor(c: Context): HarnessProgressRouteActor | undefined {
+function defaultResolveActor(c: Context): HarnessProgressRouteActor | "denied_scope" | undefined {
   const mobile = getRequestMobileSession(c.req.raw);
   if (mobile) {
     if (mobile.scope === "mobile:standard") {
@@ -40,7 +40,7 @@ function defaultResolveActor(c: Context): HarnessProgressRouteActor | undefined 
     if (mobile.scope === "desktop:attach") {
       return { kind: "desktop_owner", id: mobile.id ?? "desktop-attach" };
     }
-    return undefined;
+    return "denied_scope";
   }
   if (isRemoteRequest(c)) return undefined;
   return { kind: "desktop_owner", id: "local-human" };
@@ -68,6 +68,17 @@ export function createHarnessProgressRoutes(deps: HarnessProgressRoutesDeps = {}
 
   const requireReadActor = (c: Context): HarnessProgressRouteActor | Response => {
     const actor = resolveActor(c);
+    if (actor === "denied_scope" || (!actor && getRequestMobileSession(c.req.raw) !== undefined)) {
+      return c.json(
+        {
+          error: {
+            code: "mobile_scope_denied",
+            message: "Session scope is not allowed on QA evidence routes",
+          },
+        },
+        403,
+      );
+    }
     if (!actor) {
       return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
     }
@@ -75,11 +86,9 @@ export function createHarnessProgressRoutes(deps: HarnessProgressRoutesDeps = {}
   };
 
   const requireMutatingActor = (c: Context): HarnessProgressRouteActor | Response => {
-    const actor = resolveActor(c);
-    if (!actor) {
-      return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
-    }
-    if (actor.kind === "mobile_readonly") {
+    const actor = requireReadActor(c);
+    if (actor instanceof Response) return actor;
+    if (actor.kind !== "desktop_owner" && actor.kind !== "mobile_owner") {
       return c.json(
         {
           error: {

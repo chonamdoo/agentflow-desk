@@ -11,7 +11,9 @@ import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
 import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
+import com.agentflow.mobile.core.network.storage.HostProfileStore
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
+import com.agentflow.mobile.core.network.vpn.VpnTransportMonitor
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.PairingFailedException
@@ -27,16 +29,36 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 @Singleton
-class HostConnectionRepositoryImpl @Inject constructor(
-    private val store: EncryptedHostProfileStore,
+class HostConnectionRepositoryImpl internal constructor(
+    private val store: HostProfileStore,
     private val activeHostRegistry: ActiveHostRegistry,
     private val unauthenticatedApiService: UnauthenticatedAgentFlowApiService,
-    private val vpnMonitor: AndroidVpnTransportMonitor,
+    private val vpnMonitor: VpnTransportMonitor,
     private val apiService: AgentFlowApiService,
     private val biometricKeys: BiometricKeyProvider,
+    private val scope: CoroutineScope,
+    private val clockMs: () -> Long,
 ) : HostConnectionRepository {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Inject
+    constructor(
+        store: EncryptedHostProfileStore,
+        activeHostRegistry: ActiveHostRegistry,
+        unauthenticatedApiService: UnauthenticatedAgentFlowApiService,
+        vpnMonitor: AndroidVpnTransportMonitor,
+        apiService: AgentFlowApiService,
+        biometricKeys: BiometricKeyProvider,
+    ) : this(
+        store = store,
+        activeHostRegistry = activeHostRegistry,
+        unauthenticatedApiService = unauthenticatedApiService,
+        vpnMonitor = vpnMonitor,
+        apiService = apiService,
+        biometricKeys = biometricKeys,
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        clockMs = { System.currentTimeMillis() },
+    )
+
     private val mutableProfiles = MutableStateFlow<List<HostProfile>>(emptyList())
     private val mutableActiveProfile = MutableStateFlow<HostProfile?>(null)
 
@@ -47,38 +69,49 @@ class HostConnectionRepositoryImpl @Inject constructor(
     init {
         scope.launch {
             store.profilesFlow.collect { stored ->
-                mutableProfiles.value = stored
                 val active = stored.firstOrNull { it.isActive } ?: stored.firstOrNull()
-                mutableActiveProfile.value = active
                 val token = active?.let { store.readToken(it.id) }
                 activeHostRegistry.update(active?.baseUrl, token)
+                mutableProfiles.value = stored
+                mutableActiveProfile.value = active
             }
         }
     }
 
     override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) {
-        val current = store.readProfiles().filterNot { it.id == profile.id }.map { it.copy(isActive = false) }
-        val updated = listOf(profile.copy(isActive = true)) + current
-        store.saveProfiles(updated)
-        if (bearerToken != null) {
-            store.saveToken(profile.id, bearerToken)
+        val storedProfiles = store.readProfiles()
+        val previousEpoch = storedProfiles.firstOrNull { it.id == profile.id }?.pairedAtEpochMs
+            ?: mutableActiveProfile.value?.pairedAtEpochMs
+            ?: 0L
+        val nextEpoch = if (profile.pairedAtEpochMs > previousEpoch) {
+            profile.pairedAtEpochMs
+        } else {
+            maxOf(clockMs(), previousEpoch + 1L)
         }
-        val effectiveToken = bearerToken ?: store.readToken(profile.id)
+        val activated = profile.copy(isActive = true, pairedAtEpochMs = nextEpoch)
+        val current = storedProfiles.filterNot { it.id == activated.id }.map { it.copy(isActive = false) }
+        val updated = listOf(activated) + current
+        if (bearerToken != null) {
+            store.saveToken(activated.id, bearerToken)
+        }
+        store.saveProfiles(updated)
+        val effectiveToken = bearerToken ?: store.readToken(activated.id)
+        activeHostRegistry.update(activated.baseUrl, effectiveToken)
         mutableProfiles.value = updated
-        mutableActiveProfile.value = profile.copy(isActive = true)
-        activeHostRegistry.update(profile.baseUrl, effectiveToken)
+        mutableActiveProfile.value = activated
     }
 
     override suspend fun switchActiveHost(profileId: String): HostProfile? {
         val current = store.readProfiles()
         val target = current.firstOrNull { it.id == profileId } ?: return null
+        val activated = target.copy(isActive = true)
         val updated = current.map { it.copy(isActive = it.id == profileId) }
-        store.saveProfiles(updated)
         val token = store.readToken(profileId)
+        store.saveProfiles(updated)
+        activeHostRegistry.update(activated.baseUrl, token)
         mutableProfiles.value = updated
-        mutableActiveProfile.value = target.copy(isActive = true)
-        activeHostRegistry.update(target.baseUrl, token)
-        return target.copy(isActive = true)
+        mutableActiveProfile.value = activated
+        return activated
     }
 
     override suspend fun removeProfile(profileId: String) {
@@ -87,10 +120,10 @@ class HostConnectionRepositoryImpl @Inject constructor(
         val normalized = remaining.map { it.copy(isActive = it.id == nextActive?.id) }
         store.saveProfiles(normalized)
         store.saveToken(profileId, null)
-        mutableProfiles.value = normalized
-        mutableActiveProfile.value = nextActive
         val token = nextActive?.let { store.readToken(it.id) }
         activeHostRegistry.update(nextActive?.baseUrl, token)
+        mutableProfiles.value = normalized
+        mutableActiveProfile.value = nextActive
     }
 
     override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String): Result<HostProfile> {
@@ -169,7 +202,7 @@ class HostConnectionRepositoryImpl @Inject constructor(
             isActive = true,
         )
         saveAndActivateProfile(profile, resolvedToken)
-        return Result.success(profile)
+        return Result.success(mutableActiveProfile.value ?: profile)
     }
 
     override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult {

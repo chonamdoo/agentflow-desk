@@ -1,4 +1,7 @@
+import AgentFlowAGUI
+import AgentFlowData
 import AgentFlowDomain
+import AgentFlowFeatures
 import Foundation
 import XCTest
 
@@ -219,5 +222,151 @@ final class MviReducersTests: XCTestCase {
         let projLoaded = projectsReducer.reduce(state: ProjectsState(), intent: .loaded([project]))
         XCTAssertEqual(projLoaded.state.selectedProjectId, "proj-1")
         XCTAssertEqual(projLoaded.effects, [.fetchIssues(projectId: "proj-1")])
+    }
+
+    func testConnectionReducerHaltsPollingOnUnauthorizedAndSchedulesPushOnPairingSucceeded() throws {
+        let reducer = ConnectionReducer()
+        let profile = RemoteHostProfile(
+            id: "http://127.0.0.1:4317",
+            label: "Local Desk",
+            baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:4317")),
+            scope: .standard
+        )
+
+        let paired = reducer.reduce(state: ConnectionState(), intent: .pairingSucceeded(profile))
+        XCTAssertFalse(paired.state.requiresRepair)
+        XCTAssertTrue(paired.state.shouldPollInForeground)
+        XCTAssertEqual(paired.effects, [.probeHealth(profile), .fetchDevices, .registerPendingPush])
+
+        let unauthorized = reducer.reduce(state: paired.state, intent: .sessionUnauthorized)
+        XCTAssertTrue(unauthorized.state.requiresRepair)
+        XCTAssertFalse(unauthorized.state.shouldPollInForeground)
+        XCTAssertNil(unauthorized.state.health)
+        XCTAssertNotNil(unauthorized.state.errorMessage)
+
+        let repaired = reducer.reduce(state: unauthorized.state, intent: .pairingSucceeded(profile))
+        XCTAssertFalse(repaired.state.requiresRepair)
+        XCTAssertTrue(repaired.state.shouldPollInForeground)
+    }
+
+    @MainActor
+    func testReadonlyProfileSkipsAutoBiometricKeyRegistration() {
+        let currentDevice = PairedDevice(
+            id: "dev-1",
+            label: "iPhone",
+            lastSeenAt: nil,
+            isCurrent: true,
+            scope: "mobile:readonly",
+            biometricKeyRegistered: false
+        )
+        let directory = DeviceDirectory(devices: [currentDevice], push: ServerPushStatus(apns: true, fcm: false))
+
+        XCTAssertFalse(
+            AppStores.shouldAutoRegisterBiometricKey(
+                scope: .readonly,
+                existingPublicKey: "base64-spki",
+                directory: directory
+            )
+        )
+        XCTAssertTrue(
+            AppStores.shouldAutoRegisterBiometricKey(
+                scope: .standard,
+                existingPublicKey: "base64-spki",
+                directory: directory
+            )
+        )
+        XCTAssertFalse(
+            AppStores.shouldAutoRegisterBiometricKey(
+                scope: .standard,
+                existingPublicKey: nil,
+                directory: directory
+            )
+        )
+    }
+
+    func testQrScannerGateRearmsAfterInvalidScanAndSuppressesImmediateDuplicate() {
+        var gate = QrScannerGate(rearmDelay: 0.5, duplicateSuppressionInterval: 1.5)
+        let t0 = Date(timeIntervalSince1970: 1_764_115_200)
+
+        XCTAssertTrue(gate.shouldDeliver("invalid-qr", at: t0))
+        XCTAssertFalse(gate.shouldDeliver("valid-qr", at: t0.addingTimeInterval(0.1)))
+
+        gate.markRejected("invalid-qr", at: t0)
+        gate.rearm()
+
+        XCTAssertFalse(gate.shouldDeliver("invalid-qr", at: t0.addingTimeInterval(0.6)))
+        XCTAssertTrue(gate.shouldDeliver("agentflow://pair?host=http://127.0.0.1:4317&token=cds_ok", at: t0.addingTimeInterval(0.6)))
+
+        gate.rearm()
+        XCTAssertTrue(gate.shouldDeliver("invalid-qr", at: t0.addingTimeInterval(2.0)))
+    }
+
+    @MainActor
+    func testBotLiveStreamViewModelReconnectsOnForegroundResume() async throws {
+        let streamClient = RecordingAgUiStreamClient()
+        let tokenStore = InMemoryTestTokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore)
+        let profile = RemoteHostProfile(
+            id: "http://127.0.0.1:4317",
+            label: "Local Desk",
+            baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:4317"))
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "cds_tok")
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        let vm = BotLiveStreamViewModel(client: streamClient, profileStore: profileStore)
+        vm.connect(botId: "bot-1", runId: "run-1")
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(streamClient.streamURLs.count, 1)
+
+        vm.reconnect()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(streamClient.streamURLs.count, 2)
+        XCTAssertEqual(streamClient.streamURLs.last?.absoluteString, "http://127.0.0.1:4317/api/ag-ui/bots/bot-1/stream?runId=run-1")
+        vm.disconnect()
+    }
+}
+
+private final class RecordingAgUiStreamClient: AgUiStreamingClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL] = []
+
+    var streamURLs: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return urls
+    }
+
+    func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput> {
+        lock.lock()
+        urls.append(url)
+        lock.unlock()
+        return AsyncStream { continuation in
+            continuation.yield(.status(.connected))
+            continuation.finish()
+        }
+    }
+}
+
+private final class InMemoryTestTokenStore: SecureTokenStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: String] = [:]
+
+    func saveToken(_ token: String, forKey key: String) throws {
+        lock.lock()
+        storage[key] = token
+        lock.unlock()
+    }
+
+    func loadToken(forKey key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[key]
+    }
+
+    func deleteToken(forKey key: String) {
+        lock.lock()
+        storage.removeValue(forKey: key)
+        lock.unlock()
     }
 }

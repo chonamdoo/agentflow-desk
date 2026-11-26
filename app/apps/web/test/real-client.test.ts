@@ -17,7 +17,7 @@ class FakeSocket {
   sent: unknown[] = [];
   onopen: (() => void) | null = null;
   onmessage: ((e: { data: string }) => void) | null = null;
-  onclose: ((e: { code: number }) => void) | null = null;
+  onclose: ((e: { code: number; reason?: string }) => void) | null = null;
   constructor(readonly url: string) {
     FakeSocket.instances.push(this);
   }
@@ -34,9 +34,9 @@ class FakeSocket {
   push(msg: unknown) {
     this.onmessage?.({ data: typeof msg === "string" ? msg : JSON.stringify(msg) });
   }
-  drop() {
+  drop(code = 1006, reason = "") {
     this.readyState = 3;
-    this.onclose?.({ code: 1006 });
+    this.onclose?.({ code, reason });
   }
 }
 
@@ -103,6 +103,25 @@ describe("RealtimeSocket", () => {
     expect(ws.sent).toEqual([]);
     b();
     expect(ws.sent).toEqual([{ type: "unwatch_session", sessionId: "s1" }]);
+  });
+
+  it("stops reconnecting and invokes onAuthRevoked on close code 4001", () => {
+    const onAuthRevoked = vi.fn();
+    const socket = new RealtimeSocket("ws://127.0.0.1:1/ws", { onAuthRevoked });
+    const states: string[] = [];
+    socket.onState((s) => states.push(s));
+    socket.subscribe(0, () => {});
+    const ws = FakeSocket.instances[0];
+    if (!ws) throw new Error("no socket");
+    ws.open();
+
+    ws.drop(4001, "session_revoked");
+    vi.advanceTimersByTime(30_000);
+
+    expect(FakeSocket.instances).toHaveLength(1);
+    expect(onAuthRevoked).toHaveBeenCalledTimes(1);
+    expect(onAuthRevoked).toHaveBeenCalledWith("session_revoked");
+    expect(states.at(-1)).toBe("closed");
   });
 });
 

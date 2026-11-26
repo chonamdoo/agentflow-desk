@@ -3,6 +3,13 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DEEP_LINK_SCHEME } from "@codeden/contracts";
 
+export interface RemoteLaunchArgs {
+  destination: string;
+  identityFile?: string;
+  remotePort?: number;
+  sshBinary?: string;
+}
+
 /** What the app was started with. */
 export interface LaunchArgs {
   /** `--home <dir>`, else `AFDESK_HOME`, else `CODEDEN_HOME`, else `~/.agentflow-desk`. */
@@ -15,6 +22,8 @@ export interface LaunchArgs {
   fake: boolean;
   /** An `agentflow-desk://` link passed on the command line (Windows and Linux). */
   deepLink: string | null;
+  /** `--remote <ssh-dest>` or `AFDESK_REMOTE_SSH`: attach to a remote headless host (§3.3). */
+  remote?: RemoteLaunchArgs;
 }
 
 export const DEFAULT_PORT = 4317;
@@ -34,6 +43,9 @@ export function parseLaunchArgs(
   let hidden = false;
   let fake = false;
   let deepLink: string | null = null;
+  let remoteDestination: string | null = null;
+  let remoteIdentity: string | null = null;
+  let remotePort: number | null = null;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] as string;
     const [flag, inline] = arg.startsWith("--") ? splitFlag(arg) : [arg, undefined];
@@ -44,18 +56,39 @@ export function parseLaunchArgs(
       port = Number.isInteger(n) && n >= 0 && n <= 65535 ? n : null;
     } else if (flag === "--hidden") hidden = true;
     else if (flag === "--fake") fake = true;
-    else if (arg.toLowerCase().startsWith(`${DEEP_LINK_SCHEME}:`)) deepLink = arg;
+    else if (flag === "--remote") remoteDestination = value()?.trim() || null;
+    else if (flag === "--remote-identity") remoteIdentity = value()?.trim() || null;
+    else if (flag === "--remote-port") {
+      const n = Number(value());
+      remotePort = Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+    } else if (arg.toLowerCase().startsWith(`${DEEP_LINK_SCHEME}:`)) deepLink = arg;
   }
   const chosen = explicitHome || env.AFDESK_HOME || env.CODEDEN_HOME;
   const preferred = join(home, ".agentflow-desk");
   const legacy = join(home, ".codeden");
   const defaultHome = !exists(preferred) && exists(legacy) ? legacy : preferred;
+  const resolvedRemoteDest = remoteDestination || env.AFDESK_REMOTE_SSH?.trim() || null;
+  const resolvedRemoteIdentity = remoteIdentity || env.AFDESK_REMOTE_IDENTITY?.trim() || undefined;
+  const envRemotePort = env.AFDESK_REMOTE_PORT ? Number(env.AFDESK_REMOTE_PORT) : Number.NaN;
+  const resolvedRemotePort =
+    remotePort ??
+    (Number.isInteger(envRemotePort) && envRemotePort >= 1 && envRemotePort <= 65535
+      ? envRemotePort
+      : undefined);
+  const remote: RemoteLaunchArgs | undefined = resolvedRemoteDest
+    ? {
+        destination: resolvedRemoteDest,
+        ...(resolvedRemoteIdentity ? { identityFile: resolvedRemoteIdentity } : {}),
+        ...(resolvedRemotePort !== undefined ? { remotePort: resolvedRemotePort } : {}),
+      }
+    : undefined;
   return {
     home: chosen ? resolve(chosen) : defaultHome,
     port,
     hidden,
     fake: fake || env.CODEDEN_FAKE_PROVIDER === "1",
     deepLink,
+    ...(remote ? { remote } : {}),
   };
 }
 

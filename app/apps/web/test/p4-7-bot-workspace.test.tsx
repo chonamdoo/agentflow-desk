@@ -371,7 +371,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     fireEvent.click(usageDisclosure.querySelector("summary") as HTMLElement);
     expect(usageDisclosure.textContent).toContain("polling_smell");
 
-    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "승인 방식" }));
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "확인 기준" }));
     expect(within(reopenedInspector).getByTestId("autonomy-level-bar")).toBeTruthy();
     fireEvent.click(within(reopenedInspector).getByTestId("autonomy-mode-btn-1"));
     expect(autonomySpy).toHaveBeenCalledWith("bot-chief", 1);

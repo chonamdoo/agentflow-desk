@@ -18,6 +18,11 @@ import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
+import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
+import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
 import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
@@ -40,6 +45,13 @@ import com.agentflow.mobile.core.network.dto.PushTokenRemovedDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
+import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
+import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
+import com.agentflow.mobile.core.network.dto.HostStatusDto
+import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
+import com.agentflow.mobile.core.network.dto.QaAttemptDto
+import com.agentflow.mobile.core.network.dto.QaRequestDto
+import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
 import okhttp3.ResponseBody
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
 import retrofit2.Response
@@ -76,12 +88,23 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun requestBiometricChallenge(request: BiometricChallengeRequestDto): Response<BiometricChallengeResponseDto> = unused()
     override suspend fun requestEstopReleaseChallenge(): Response<EstopReleaseChallengeResponseDto> = unused()
     override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto): Response<GenUiSubmitResponseDto> = unused()
+    override suspend fun getBotMessages(botId: String, conversationId: String?, afterSeq: Int?, limit: Int?): Response<BotChatMessagesResponseDto> = unused()
+    override suspend fun sendBotMessage(botId: String, request: BotChatSendRequestDto): Response<BotChatSendResponseDto> = unused()
+    override suspend fun startBotRun(botId: String, request: BotRunPromptRequestDto): Response<BotRunPromptResponseDto> = unused()
     override suspend fun registerBiometricKey(request: BiometricKeyRequestDto): Response<Unit> = unused()
     override suspend fun getMobileDevices(): Response<MobileDevicesResponseDto> = unused()
     override suspend fun revokeCurrentDevice(): Response<RevokeDeviceResponseDto> = unused()
     override suspend fun registerPushToken(request: PushTokenRequestDto): Response<PushTokenResponseDto> = unused()
     override suspend fun removePushToken(): Response<PushTokenRemovedDto> = unused()
     override suspend fun getQaEvidenceImage(evidenceId: String, artifactId: String?): Response<ResponseBody> = unused()
+    override suspend fun getHostStatus(): Response<HostStatusDto> = unused()
+    override suspend fun resumeHost(body: EmptyJsonBodyDto): Response<HostResumeResponseDto> = unused()
+    override suspend fun getQaRequests(projectId: String?, afRun: String?): Response<QaRequestsResponseDto> = unused()
+    override suspend fun getQaRequest(requestId: String): Response<QaRequestDto> = unused()
+    override suspend fun approveQaRequest(requestId: String, request: QaApproveRequestDto): Response<QaRequestDto> = unused()
+    override suspend fun cancelQaAttempt(requestId: String, platform: String, attempt: Int, body: EmptyJsonBodyDto): Response<QaAttemptDto> = unused()
+    override suspend fun rerunQaPlatform(requestId: String, platform: String, body: EmptyJsonBodyDto): Response<QaAttemptDto> = unused()
+    override suspend fun downloadQaArtifact(requestId: String, platform: String, attempt: Int, artifactId: String): Response<ResponseBody> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }

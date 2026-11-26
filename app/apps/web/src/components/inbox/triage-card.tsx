@@ -57,7 +57,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
 
   return (
     <div
-      className="rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_32%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,0_6px_18px_-6px_oklch(0_0_0/42%)),inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
+      className="ds-amber-rim ds-card-enter overflow-hidden rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))]"
       data-testid="triage-card"
     >
       <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_20%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_7%,transparent)] px-4 py-2 text-2xs">
@@ -66,7 +66,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
           Should I take this on?
         </span>
         <span
-          className="ml-auto rounded-full bg-[color-mix(in_oklch,var(--done,var(--status-done))_14%,transparent)] px-2 py-px font-medium text-[var(--done,var(--status-done))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--done,var(--status-done))_28%,transparent)]"
+          className="ml-auto rounded-full bg-[color-mix(in_oklch,var(--done,var(--status-done))_15%,transparent)] px-2 py-px font-medium text-[var(--done,var(--status-done))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--done,var(--status-done))_30%,transparent)]"
           data-testid="triage-classification"
           title="The PM's triage classification"
         >

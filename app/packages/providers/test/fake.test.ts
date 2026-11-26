@@ -195,7 +195,7 @@ describe("FakeProvider", () => {
     expect(tools.map((t) => t.toolKind)).toEqual(["mcp", "command"]);
     const mcp = tools[0];
     if (mcp?.toolKind !== "mcp") throw new Error("expected an MCP tool call");
-    expect(mcp).toMatchObject({ server: "codeden", tool: "triage_issue" });
+    expect(mcp).toMatchObject({ server: "agentflow", tool: "triage_issue" });
     const text = mcp.output?.text ?? "";
     expect(text.length).toBeGreaterThan(1500);
     expect(text).not.toContain("\n");

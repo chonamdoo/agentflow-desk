@@ -148,8 +148,6 @@ export class FakeSession implements ProviderSession {
     this.events.close();
   }
 
-  // ------------------------------------------------------------------ script
-
   private async runTurn(turn: TurnState, input: UserInput): Promise<void> {
     const { threadId, turnId } = turn;
     // A root turn's fork point is its own id: `forkConversation({ upTo })` names it.
@@ -361,10 +359,10 @@ export class FakeSession implements ProviderSession {
       id: this.nextId("item"),
       kind: "tool_call" as const,
       toolKind: "mcp" as const,
-      toolName: "mcp__codeden__triage_issue",
-      server: "codeden",
+      toolName: "mcp__agentflow__triage_issue",
+      server: "agentflow",
       tool: "triage_issue",
-      title: "codeden: triage_issue",
+      title: "agentflow: triage_issue",
       input: fakeMcpInput,
     };
     await this.step(turn);
@@ -481,8 +479,6 @@ export class FakeSession implements ProviderSession {
       },
     });
   }
-
-  // ------------------------------------------------------------------ helpers
 
   private planTurn(turn: TurnState): FakeTurn {
     return {

@@ -43,9 +43,9 @@ fun GlobalHaltScreen(
     val active = state.estop.active
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = onBack, label = "뒤로") }
-        item { ScreenTitle(if (active) "전체 정지 중" else "전체 정지") }
+        item { ScreenTitle(if (active) "전체 봇 멈춤 중" else "전체 봇 멈춤") }
         if (!connected) {
-            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결해야 정지 상태를 보내고 확인할 수 있습니다.") }
+            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결해야 멈춤 상태를 보내고 확인할 수 있습니다.") }
             return@ScreenList
         }
         item {
@@ -60,27 +60,27 @@ fun GlobalHaltScreen(
                     size = 96.dp,
                     ground = tokens.bg,
                 )
-                if (active) StatusPill("정지 고정됨", StatusTone.FAILED) else StatusPill("정지 아님", tokens.fg3)
+                if (active) StatusPill("멈춤 고정됨", StatusTone.FAILED) else StatusPill("정상", tokens.fg3)
             }
         }
         item {
             DsCard {
                 KeyValueRow("격리 등급", state.estop.containmentGrade)
-                KeyValueRow("상태", if (active) "모든 봇 작업 정지" else "정상")
+                KeyValueRow("상태", if (active) "전체 봇 멈춤" else "정상")
             }
         }
         state.errorMessage?.let { item { NoticeBox("처리하지 못했습니다", it, tone = NoticeTone.DANGER) } }
         if (!active) {
             item {
                 Text(
-                    "누르면 모든 봇의 작업을 멈춥니다. 서버가 접수하기 전에는 정지된 것으로 보지 않습니다.",
+                    "누르면 모든 봇의 작업을 멈춥니다. 서버가 접수하기 전에는 멈춤 상태로 보지 않습니다.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg2,
                 )
             }
             item {
                 DangerActionButton(
-                    "전체 정지",
+                    "전체 봇 멈춤",
                     onEngage,
                     Modifier.fillMaxWidth(),
                     enabled = !state.isSubmitting,
@@ -88,24 +88,41 @@ fun GlobalHaltScreen(
                 )
             }
         } else {
-            item { StatusPill("해제 2단계", tokens.fg2) }
+            item {
+                DsCard {
+                    Text(
+                        "다시 켜면 재개되는 항목",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = tokens.fg,
+                    )
+                    KeyValueRow("예약 루틴", "멈춤 해제 시 재개")
+                    KeyValueRow("봇 복구 단계", "멈춤 해제 시 재개")
+                    KeyValueRow("자동 알림 대기열", "멈춤 해제 시 재개")
+                    Text(
+                        "조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                }
+            }
+            item { StatusPill("멈춤 해제 2단계", tokens.fg2) }
             if (!state.releaseStepOneConfirmed) {
                 item {
-                    NoticeBox("1단계: 해제할지 확인", "해제하면 정지된 봇이 다시 작업을 시작할 수 있습니다.", tone = NoticeTone.WARN)
+                    NoticeBox("1단계: 멈춤 해제 확인", "해제하면 멈춘 봇이 다시 작업을 시작할 수 있습니다.", tone = NoticeTone.WARN)
                 }
-                item { PrimaryActionButton("해제 진행", onConfirmStepOne, Modifier.fillMaxWidth(), enabled = !state.isSubmitting) }
+                item { PrimaryActionButton("멈춤 해제 진행", onConfirmStepOne, Modifier.fillMaxWidth(), enabled = !state.isSubmitting) }
             } else {
                 item {
                     NoticeBox(
-                        "2단계: 지문으로 해제",
-                        "지문 인증 뒤 서버에 해제를 요청합니다. 서버가 거부하면 정지가 유지됩니다.",
+                        "2단계: 지문으로 전체 봇 다시 켜기",
+                        "지문 인증 뒤 서버에 해제를 요청합니다. 서버가 거부하면 멈춤 상태가 유지됩니다.",
                         icon = DsIcons.Fingerprint,
                         tone = NoticeTone.WARN,
                     )
                 }
                 item {
                     PrimaryActionButton(
-                        "지문으로 해제",
+                        "전체 봇 다시 켜기",
                         onRequestBiometricRelease,
                         Modifier.fillMaxWidth(),
                         enabled = !state.isSubmitting,

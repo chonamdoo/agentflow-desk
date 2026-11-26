@@ -1,15 +1,75 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use url::Url;
 
 use crate::error::DeskError;
 
-/// Loopback-enforced client configuration for connecting to a local AgentFlow Desk server.
+/// Memory-only authentication credential for AgentFlow Desk HTTP and WebSocket calls.
+///
+/// Intentionally does not derive `Serialize` or `Deserialize` so attach session cookies
+/// cannot be serialized to disk.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuthCredential {
+    /// Local loopback install bearer token (`Authorization: Bearer <token>`).
+    InstallToken(String),
+    /// Remote SSH-attach session cookie (`Cookie` + bound `Origin`, never `Authorization`).
+    AttachSessionCookie {
+        cookie_header: String,
+        origin: String,
+    },
+}
+
+impl fmt::Debug for AuthCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InstallToken(_) => f.write_str("AuthCredential::InstallToken([REDACTED])"),
+            Self::AttachSessionCookie { origin, .. } => f
+                .debug_struct("AuthCredential::AttachSessionCookie")
+                .field("cookie_header", &"[REDACTED]")
+                .field("origin", origin)
+                .finish(),
+        }
+    }
+}
+
+/// Immediate kill-switch gating all outgoing HTTP and WebSocket requests for a client.
+///
+/// When the SSH forward child exits, `revoke()` flips the atomic flag with `SeqCst`
+/// ordering so no subsequent request or cookie can ever reach another process reusing the port.
+#[derive(Clone, Debug)]
+pub struct SessionGate(Arc<AtomicBool>);
+
+impl SessionGate {
+    /// Creates an open gate that permits outgoing requests.
+    pub fn open() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Permanently revokes the gate, immediately rejecting all subsequent requests.
+    pub fn revoke(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` after `revoke()` has been called.
+    pub fn is_revoked(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for SessionGate {
+    fn default() -> Self {
+        Self::open()
+    }
+}
+
+/// Loopback-enforced client configuration for connecting to a local or SSH-attached Desk server.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeskConfig {
     base_url: Url,
-    token: String,
+    credential: AuthCredential,
     pty_bindings_path: Option<PathBuf>,
 }
 
@@ -17,26 +77,56 @@ impl fmt::Debug for DeskConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeskConfig")
             .field("base_url", &self.base_url.as_str())
-            .field("token", &"[REDACTED]")
+            .field("credential", &self.credential)
             .field("pty_bindings_path", &self.pty_bindings_path)
             .finish()
     }
 }
 
 impl DeskConfig {
-    /// Creates a new configuration after enforcing loopback host and non-empty bearer token.
+    /// Creates a local loopback configuration using an install bearer token.
     pub fn new(base_url: impl AsRef<str>, token: impl Into<String>) -> Result<Self, DeskError> {
         let parsed = parse_loopback_http_url(base_url.as_ref())?;
         let raw_token = token.into();
-        let validated_token = validate_token(&raw_token)?;
+        let validated_token = validate_header_secret(&raw_token, "bearer token")?;
         Ok(Self {
             base_url: parsed,
-            token: validated_token,
+            credential: AuthCredential::InstallToken(validated_token),
             pty_bindings_path: None,
         })
     }
 
-    /// Creates a configuration by reading the bearer token from a file on disk.
+    /// Creates a remote SSH-attach configuration using a memory-only session cookie and bound origin.
+    pub fn new_remote_attach(
+        base_url: &str,
+        cookie_header: String,
+        origin: String,
+    ) -> Result<Self, DeskError> {
+        let parsed = parse_strict_ipv4_loopback_port_url(base_url)?;
+        let expected_origin = expected_origin_for_url(&parsed)?;
+        let trimmed_origin = origin.trim();
+        if trimmed_origin != expected_origin {
+            return Err(DeskError::InvalidConfig(format!(
+                "remote attach origin '{trimmed_origin}' must exactly match '{expected_origin}'"
+            )));
+        }
+        let validated_cookie = validate_header_secret(&cookie_header, "session cookie")?;
+        if !validated_cookie.contains('=') {
+            return Err(DeskError::InvalidConfig(
+                "session cookie must be in '<name>=<value>' format".to_string(),
+            ));
+        }
+        Ok(Self {
+            base_url: parsed,
+            credential: AuthCredential::AttachSessionCookie {
+                cookie_header: validated_cookie,
+                origin: expected_origin,
+            },
+            pty_bindings_path: None,
+        })
+    }
+
+    /// Creates a local configuration by reading the bearer token from a file on disk.
     pub fn from_token_file(
         base_url: impl AsRef<str>,
         token_path: impl AsRef<Path>,
@@ -50,6 +140,11 @@ impl DeskConfig {
         mut self,
         path: impl Into<PathBuf>,
     ) -> Result<Self, DeskError> {
+        if self.is_remote_attach() {
+            return Err(DeskError::InvalidConfig(
+                "remote attach mode must not configure a local pty bindings file".to_string(),
+            ));
+        }
         let candidate = path.into();
         validate_binding_path(&candidate)?;
         self.pty_bindings_path = Some(candidate);
@@ -61,9 +156,38 @@ impl DeskConfig {
         &self.base_url
     }
 
-    /// Non-empty bearer token string.
+    /// Returns the memory-only authentication credential.
+    pub fn credential(&self) -> &AuthCredential {
+        &self.credential
+    }
+
+    /// Returns `true` when configured for remote SSH-attach cookie authentication.
+    pub fn is_remote_attach(&self) -> bool {
+        matches!(self.credential, AuthCredential::AttachSessionCookie { .. })
+    }
+
+    /// Returns the bearer token string for local install-token configs, or an empty string in remote mode.
     pub fn token(&self) -> &str {
-        &self.token
+        match &self.credential {
+            AuthCredential::InstallToken(token) => token,
+            AuthCredential::AttachSessionCookie { .. } => "",
+        }
+    }
+
+    /// Returns the `Cookie` header value when in remote SSH-attach mode.
+    pub fn cookie_header(&self) -> Option<&str> {
+        match &self.credential {
+            AuthCredential::AttachSessionCookie { cookie_header, .. } => Some(cookie_header),
+            AuthCredential::InstallToken(_) => None,
+        }
+    }
+
+    /// Returns the bound `Origin` header value when in remote SSH-attach mode.
+    pub fn origin(&self) -> Option<&str> {
+        match &self.credential {
+            AuthCredential::AttachSessionCookie { origin, .. } => Some(origin),
+            AuthCredential::InstallToken(_) => None,
+        }
     }
 
     /// Optional client-side PTY slot binding file path.
@@ -71,9 +195,12 @@ impl DeskConfig {
         self.pty_bindings_path.as_deref()
     }
 
-    /// Formats the `Authorization: Bearer <token>` header value.
+    /// Formats the `Authorization: Bearer <token>` header value for local install-token mode.
     pub fn bearer_header_value(&self) -> String {
-        format!("Bearer {}", self.token)
+        match &self.credential {
+            AuthCredential::InstallToken(token) => format!("Bearer {token}"),
+            AuthCredential::AttachSessionCookie { .. } => String::new(),
+        }
     }
 
     /// Formats the HTTP `Host` header value matching the configured loopback authority.
@@ -123,17 +250,17 @@ pub(crate) fn validate_binding_path(path: &Path) -> Result<(), DeskError> {
     Ok(())
 }
 
-fn validate_token(raw: &str) -> Result<String, DeskError> {
+fn validate_header_secret(raw: &str, label: &str) -> Result<String, DeskError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(DeskError::InvalidConfig(
-            "bearer token must not be empty".to_string(),
-        ));
+        return Err(DeskError::InvalidConfig(format!(
+            "{label} must not be empty"
+        )));
     }
     if trimmed.contains('\r') || trimmed.contains('\n') {
-        return Err(DeskError::InvalidConfig(
-            "bearer token must not contain CR/LF".to_string(),
-        ));
+        return Err(DeskError::InvalidConfig(format!(
+            "{label} must not contain CR/LF"
+        )));
     }
     Ok(trimmed.to_string())
 }
@@ -145,6 +272,27 @@ pub(crate) fn host_header_for_url(url: &Url) -> Result<String, DeskError> {
     match url.port() {
         Some(port) => Ok(format!("{host}:{port}")),
         None => Ok(host.to_string()),
+    }
+}
+
+pub(crate) fn expected_origin_for_url(url: &Url) -> Result<String, DeskError> {
+    let host_port = host_header_for_url(url)?;
+    Ok(format!("{}://{host_port}", url.scheme()))
+}
+
+pub(crate) fn parse_strict_ipv4_loopback_port_url(raw: &str) -> Result<Url, DeskError> {
+    let parsed = parse_loopback_http_url(raw)?;
+    if parsed.host_str() != Some("127.0.0.1") {
+        return Err(DeskError::InvalidConfig(format!(
+            "remote attach URL must use 127.0.0.1, got '{:?}'",
+            parsed.host_str()
+        )));
+    }
+    match parsed.port() {
+        Some(port) if port > 0 => Ok(parsed),
+        _ => Err(DeskError::InvalidConfig(
+            "remote attach URL must specify an explicit non-zero local port".to_string(),
+        )),
     }
 }
 
@@ -191,7 +339,9 @@ fn is_allowed_loopback_host(host: &str) -> bool {
 }
 
 fn ensure_same_loopback_origin(base: &Url, target: &Url) -> Result<(), DeskError> {
-    if base.host_str() != target.host_str() || base.port_or_known_default() != target.port_or_known_default() {
+    if base.host_str() != target.host_str()
+        || base.port_or_known_default() != target.port_or_known_default()
+    {
         return Err(DeskError::InvalidConfig(
             "resolved URL escaped configured loopback origin".to_string(),
         ));

@@ -3,6 +3,8 @@ package com.agentflow.mobile.domain.repository
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.BotChatSendResult
+import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.DeviceOverview
@@ -17,7 +19,14 @@ import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.HostResumeResult
+import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.QaArtifact
+import com.agentflow.mobile.core.model.QaAttempt
+import com.agentflow.mobile.core.model.QaPlatform
+import com.agentflow.mobile.core.model.QaRequest
+import com.agentflow.mobile.core.model.QaResumeAnchor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import com.agentflow.mobile.core.model.VpnTransportState
@@ -43,6 +52,10 @@ class PairingFailedException(val reason: PairingFailureReason, message: String) 
 
 class HostNotConnectedException : IllegalStateException("연결된 Desk 호스트가 없습니다")
 
+class UnauthorizedSessionException(
+    message: String = "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
+) : IllegalStateException(message)
+
 interface DeskSnapshotRepository {
     suspend fun fetchSnapshot(): Result<DeskSnapshot>
 }
@@ -53,6 +66,11 @@ interface ApprovalRepository {
 
 interface BotStreamRepository {
     fun observeBotStream(botId: String, runId: String? = null): Flow<AgUiStreamSignal>
+}
+
+interface BotChatRepository {
+    suspend fun loadMessages(botId: String, conversationId: String? = null): Result<BotChatThread>
+    suspend fun sendMessage(botId: String, prompt: String, conversationId: String? = null): Result<BotChatSendResult>
 }
 
 /** What the host wants signed: a single-use challenge (60 s) bound to this device and a subject (ticket or E-Stop epoch). */
@@ -135,4 +153,29 @@ interface QuickInstructionRepository {
 interface NotificationReadStore {
     val lastReadEpochMs: StateFlow<Long>
     fun markAllRead(nowEpochMs: Long)
+}
+
+interface HostModeRepository {
+    suspend fun fetchStatus(): Result<HostStatus>
+    suspend fun resume(): Result<HostResumeResult>
+}
+
+interface QaRepository {
+    suspend fun listRequests(projectId: String? = null, afRun: String? = null): Result<List<QaRequest>>
+    suspend fun getRequest(requestId: String): Result<QaRequest>
+    suspend fun approveRequest(requestId: String, expectedPayloadSha256: String): Result<QaRequest>
+    suspend fun cancelAttempt(requestId: String, platform: QaPlatform, attempt: Int): Result<QaAttempt>
+    suspend fun rerunPlatform(requestId: String, platform: QaPlatform): Result<QaAttempt>
+    suspend fun downloadArtifact(
+        requestId: String,
+        platform: QaPlatform,
+        attempt: Int,
+        artifact: QaArtifact,
+    ): Result<EvidenceImage>
+}
+
+interface QaResumeStore {
+    val current: StateFlow<QaResumeAnchor?>
+    fun save(anchor: QaResumeAnchor)
+    fun clear()
 }

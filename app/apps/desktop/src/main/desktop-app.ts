@@ -3,6 +3,7 @@ import { join, resolve, sep } from "node:path";
 import {
   type DesktopFirstRunAfNotice,
   type DesktopInfo,
+  type DesktopRemoteDisconnect,
   type DesktopUpdateCommand,
   deepLinkPath,
   parseDeepLink,
@@ -14,7 +15,9 @@ import {
   globalShortcut,
   Menu,
   Notification,
+  type Session,
   safeStorage,
+  session,
   shell,
   type WebContents,
   webContents,
@@ -61,6 +64,14 @@ import { type OpaqueFillIpcRequest, type OpaqueFillIpcResponse, registerBridge }
 import { appMenuTemplate } from "./menu";
 import { QUIT_SERVER_WAIT_MS, runningWorkersQuitNotice, stopServersWithLimit } from "./quit-policy";
 import { loadAfterReady, waitForServer } from "./recovery";
+import {
+  attachRemoteServer,
+  createEphemeralRemotePartition,
+  type RemoteAttachConfig,
+  type RemoteAttachSessionLike,
+  type RemoteDisconnectInfo,
+  readRemoteAttachSettings,
+} from "./remote-attach";
 import { RendererLifecycleController, type RendererWindowHandle } from "./renderer-lifecycle";
 import { homeFiles, mayReconnect, serverHealthy } from "./server-plan";
 import type { ServerProcess } from "./server-process";
@@ -143,6 +154,9 @@ export class DesktopApp {
   private connecting = false;
   private quitReady = false;
   private standaloneTimer: NodeJS.Timeout | undefined;
+  private remoteConfig: RemoteAttachConfig | null = null;
+  private remoteSession: Session | null = null;
+  private lastRemoteDisconnect: RemoteDisconnectInfo | null = null;
 
   /** True once a quit has started (startup errors after that are part of quitting). */
   get isQuitting(): boolean {
@@ -208,6 +222,10 @@ export class DesktopApp {
         quit: () => this.quit("tray"),
       },
     );
+    this.remoteConfig = await this.resolveRemoteConfig();
+    if (this.remoteConfig) {
+      this.remoteSession = this.createEphemeralElectronSession(createEphemeralRemotePartition());
+    }
     this.bindWebContentsJail();
     this.ambientController = this.createAmbientController();
     this.rendererLifecycle = this.createRendererLifecycle();
@@ -230,6 +248,7 @@ export class DesktopApp {
       setBadge: (count) => this.badge.set(count),
       icon: this.asset("icon.png"),
       log: this.log,
+      isRemote: () => this.isRemoteMode(),
       browser: this.browser.browsers,
       ambient: {
         pushStatus: (status) => this.ambientController?.pushStatus(status),
@@ -243,7 +262,9 @@ export class DesktopApp {
       },
     });
     this.exposeForTests();
-    await this.installBundledAf();
+    if (!this.isRemoteMode()) {
+      await this.installBundledAf();
+    }
     await this.open();
   }
 
@@ -279,10 +300,147 @@ export class DesktopApp {
     }
   }
 
+  private isRemoteMode(): boolean {
+    return (
+      this.remoteConfig !== null || this.args.remote !== undefined || this.conn?.mode === "remote"
+    );
+  }
+
+  private async resolveRemoteConfig(): Promise<RemoteAttachConfig | null> {
+    if (this.args.remote) {
+      return this.args.remote;
+    }
+    return readRemoteAttachSettings(homeFiles(this.args.home).desktop);
+  }
+
+  private createEphemeralElectronSession(partition: string): Session | null {
+    if (!session || typeof session.fromPartition !== "function") return null;
+    return session.fromPartition(partition, { cache: false });
+  }
+
+  private toRemoteSessionAdapter(target: Session | null): RemoteAttachSessionLike | null {
+    if (!target) return null;
+    return {
+      cookies: {
+        set: (details) => target.cookies.set(details),
+        remove: (url, name) => target.cookies.remove(url, name),
+      },
+      clearStorageData: (options) =>
+        target.clearStorageData(options as Parameters<Session["clearStorageData"]>[0]),
+      closeAllConnections:
+        typeof target.closeAllConnections === "function"
+          ? () => target.closeAllConnections()
+          : undefined,
+      webRequest: {
+        onBeforeRequest: (listener) => {
+          target.webRequest.onBeforeRequest(
+            listener as Parameters<Session["webRequest"]["onBeforeRequest"]>[0],
+          );
+        },
+        onBeforeSendHeaders: (listener) => {
+          target.webRequest.onBeforeSendHeaders(
+            listener as Parameters<Session["webRequest"]["onBeforeSendHeaders"]>[0],
+          );
+        },
+      },
+    };
+  }
+
+  private toWireRemoteDisconnect(
+    info: RemoteDisconnectInfo | null,
+  ): DesktopRemoteDisconnect | null {
+    if (!info) return null;
+    return {
+      reason: info.reason,
+      exitCode: info.exitCode,
+      signal: info.signal,
+      lastSeenAt: info.lastSeenAt,
+      bannerText: info.bannerText,
+    };
+  }
+
+  private emitRemoteDisconnect(info: RemoteDisconnectInfo | null): void {
+    if (!this.window || this.window.isDestroyed() || !this.loaded) return;
+    this.window.window.webContents.send(
+      CHANNELS.remoteDisconnect,
+      this.toWireRemoteDisconnect(info),
+    );
+  }
+
+  private onRemoteDisconnect(info: RemoteDisconnectInfo): void {
+    this.lastRemoteDisconnect = info;
+    this.monitor?.stop();
+    this.status = { ...this.status, connected: false };
+    this.emitRemoteDisconnect(info);
+    this.refresh();
+  }
+
+  private async openRemote(remoteConfig: RemoteAttachConfig): Promise<void> {
+    try {
+      this.connectAbort = new AbortController();
+      const remote = await attachRemoteServer({
+        config: remoteConfig,
+        signal: this.connectAbort.signal,
+        createSession: (partition) => {
+          const target = this.remoteSession ?? this.createEphemeralElectronSession(partition);
+          this.remoteSession = target;
+          return this.toRemoteSessionAdapter(target);
+        },
+        onDisconnect: (info) => this.onRemoteDisconnect(info),
+        log: this.log,
+      });
+      this.conn = {
+        url: remote.url,
+        token: "",
+        version: remote.version,
+        server: null,
+        mode: "remote",
+        remote,
+      };
+      this.lastRemoteDisconnect = null;
+      this.emitRemoteDisconnect(null);
+    } catch (error) {
+      if (this.quitting) return;
+      this.log(`app: remote attach failed: ${String(error)}`);
+      await dialog.showMessageBox({
+        type: "error",
+        title: "AgentFlow could not connect",
+        message: "AgentFlow could not attach to the remote server.",
+        detail: `${error instanceof Error ? error.message : String(error)}\n\nSee ${homeFiles(this.args.home).logs}.`,
+      });
+      await this.window.showRecovery();
+      return;
+    } finally {
+      this.connecting = false;
+      this.connectAbort = null;
+    }
+    if (this.quitting) {
+      await this.conn?.remote?.close();
+      return;
+    }
+    const remoteConn = this.conn?.remote;
+    if (!remoteConn) return;
+    this.monitor?.stop();
+    this.monitor = new ActivityMonitor({
+      baseUrl: remoteConn.url,
+      token: "",
+      authenticatedFetch: (path, init) => remoteConn.gate.fetch(path, init),
+      onChange: (status) => this.onStatus(status),
+    });
+    this.monitor.start();
+    await this.loadUi();
+  }
+
   /** Connect to (or start) the server and load the UI. */
   private async open(): Promise<void> {
     if (this.conn || this.connecting || this.quitting) return;
     this.connecting = true;
+    const remoteConfig = this.remoteConfig ?? (await this.resolveRemoteConfig());
+    if (remoteConfig) {
+      this.remoteConfig = remoteConfig;
+      await this.openRemote(remoteConfig);
+      return;
+    }
     try {
       this.connectAbort = new AbortController();
       this.conn = await connect({
@@ -355,6 +513,9 @@ export class DesktopApp {
       );
       if (this.quitting || this.conn !== conn) return;
       this.loaded = true;
+      if (this.lastRemoteDisconnect) {
+        this.emitRemoteDisconnect(this.lastRemoteDisconnect);
+      }
       const nextPath = this.pendingPath;
       this.pendingPath = null;
       if (nextPath && nextPath !== pendingPath) this.navigate(nextPath);
@@ -371,6 +532,18 @@ export class DesktopApp {
   private async retryLoading(): Promise<void> {
     if (this.quitting) return;
     const conn = this.conn;
+    if (conn?.mode === "remote") {
+      if (!conn.remote || conn.remote.isDisconnected()) {
+        await conn.remote?.close();
+        this.conn = undefined;
+        this.loaded = false;
+        this.monitor?.stop();
+        await this.open();
+        return;
+      }
+      await this.loadUi();
+      return;
+    }
     if (conn && !conn.server) {
       const reconnect = !(await serverHealthy(conn.url)) && (await mayReconnect(this.args.home));
       if (this.conn !== conn || this.quitting) return;
@@ -429,6 +602,7 @@ export class DesktopApp {
         else void this.window.showRecovery();
       },
       log: this.log,
+      ...(this.remoteSession ? { session: this.remoteSession } : {}),
     });
   }
 
@@ -749,8 +923,13 @@ export class DesktopApp {
 
   async executeBotOpaqueFill(request: OpaqueFillIpcRequest): Promise<OpaqueFillIpcResponse> {
     try {
-      if (this.quitting) {
-        throw new ElectronCdpOpaqueFillError("E_ESTOPPED", "Opaque fill blocked while quitting");
+      if (this.quitting || this.isRemoteMode()) {
+        throw new ElectronCdpOpaqueFillError(
+          "E_ESTOPPED",
+          this.isRemoteMode()
+            ? "Opaque fill is disabled in remote mode"
+            : "Opaque fill blocked while quitting",
+        );
       }
       const initialAmbient = this.ambientController?.getLatestStatus() ?? null;
       let confirmedEstopOff = initialAmbient !== null && initialAmbient.estop === false;
@@ -987,6 +1166,9 @@ export class DesktopApp {
           }
         }
         this.connectAbort?.abort();
+        if (this.conn?.remote) {
+          await this.conn.remote.close();
+        }
         const toStop = [
           ...new Set(
             [this.conn?.server, this.startingServer].filter((s): s is ServerProcess => Boolean(s)),
@@ -1133,7 +1315,9 @@ export class DesktopApp {
       packaged: app.isPackaged,
       ownsServer: Boolean(this.conn?.server),
       launchAtLoginSupported,
-      nativeBrowser: true,
+      nativeBrowser: !this.isRemoteMode(),
+      remoteAttach: this.isRemoteMode(),
+      remoteDisconnect: this.toWireRemoteDisconnect(this.lastRemoteDisconnect),
       firstRunAf: this.firstRunAf,
     };
   }
@@ -1176,6 +1360,7 @@ export class DesktopApp {
       ambientStatus: () => this.ambientController?.getLatestStatus() ?? null,
       ambientStats: () => this.ambientController?.stats() ?? null,
       lastAmbientPayload: () => this.lastAmbientPayload,
+      lastRemoteDisconnect: () => this.lastRemoteDisconnect,
     };
   }
 }

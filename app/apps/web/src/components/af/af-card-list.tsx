@@ -1,4 +1,4 @@
-import type { AfCard } from "@codeden/contracts";
+import type { AfCard, Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus, ShieldAlert, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -59,7 +59,12 @@ export function AfCardList({
     trigger: "start" | "cancel";
   } | null>(null);
   const attemptSeqRef = useRef(0);
-  const deadlineTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const deadlineTimersRef = useRef(
+    new Map<string, { attemptId: number; timer: ReturnType<typeof setTimeout> }>(),
+  );
+  const pendingAttemptRef = useRef(new Map<string, number>());
+  const reachableRef = useRef(reachable);
+  reachableRef.current = reachable;
 
   if (trackedProjectId !== projectId) {
     setTrackedProjectId(projectId);
@@ -73,8 +78,8 @@ export function AfCardList({
   useEffect(() => {
     const timers = deadlineTimersRef.current;
     return () => {
-      for (const timer of timers.values()) {
-        clearTimeout(timer);
+      for (const entry of timers.values()) {
+        clearTimeout(entry.timer);
       }
       timers.clear();
     };
@@ -122,11 +127,55 @@ export function AfCardList({
   const startKey = `${projectId}:start`;
   recordAfSnapshotCards(afState);
 
-  const clearTargetTimer = (targetKey: string) => {
+  const clearTargetTimer = (targetKey: string, expectedAttemptId?: number) => {
     const existing = deadlineTimersRef.current.get(targetKey);
-    if (existing !== undefined) {
-      clearTimeout(existing);
-      deadlineTimersRef.current.delete(targetKey);
+    if (!existing) return;
+    if (expectedAttemptId !== undefined && existing.attemptId !== expectedAttemptId) return;
+    clearTimeout(existing.timer);
+    deadlineTimersRef.current.delete(targetKey);
+  };
+
+  const clearPendingForAttempt = (pendingKey: string, attemptId: number) => {
+    if (pendingAttemptRef.current.get(pendingKey) !== attemptId) return;
+    pendingAttemptRef.current.delete(pendingKey);
+    setPending((current) => {
+      if (!current.has(pendingKey)) return current;
+      const remaining = new Set(current);
+      remaining.delete(pendingKey);
+      return remaining;
+    });
+  };
+
+  const reconcileTargetWithSnapshot = (targetKey: string, snap: Snapshot | undefined) => {
+    if (!snap || !reachableRef.current) return;
+    const snapAf = snap.af;
+    const snapProject = snapAf?.projects.find((p) => p.id === projectId);
+    const now = Date.now();
+    setRequestBanners((current) => {
+      const banner = current[targetKey];
+      if (!banner || banner.kind === "none") return current;
+      const updated = reconcileBannerWithBoard(banner, snapProject, snapAf, true, now);
+      if (updated === banner) return current;
+      if (updated.kind === "none") {
+        const { [targetKey]: _removed, ...rest } = current;
+        return rest;
+      }
+      return { ...current, [targetKey]: updated };
+    });
+  };
+
+  const reconcileAfterAmbiguous = async (targetKey: string) => {
+    reconcileTargetWithSnapshot(targetKey, queryClient.getQueryData<Snapshot>(snapshotKey));
+    try {
+      await queryClient.refetchQueries({ queryKey: snapshotKey });
+    } catch (err) {
+      void err;
+      return;
+    }
+    const fresh = queryClient.getQueryData<Snapshot>(snapshotKey);
+    const queryState = queryClient.getQueryState(snapshotKey);
+    if (queryState?.status === "success" && fresh) {
+      reconcileTargetWithSnapshot(targetKey, fresh);
     }
   };
 
@@ -145,6 +194,7 @@ export function AfCardList({
     recordUiCancelClick(diagTarget);
 
     clearTargetTimer(targetId);
+    pendingAttemptRef.current.set(pendingKey, attemptId);
     setPending((current) => new Set(current).add(pendingKey));
     setRequestBanners((current) => ({
       ...current,
@@ -152,7 +202,7 @@ export function AfCardList({
     }));
 
     const timer = setTimeout(() => {
-      deadlineTimersRef.current.delete(targetId);
+      clearTargetTimer(targetId, attemptId);
       setRequestBanners((current) => {
         const existing = current[targetId];
         if (!existing) return current;
@@ -160,17 +210,14 @@ export function AfCardList({
         if (expired === existing) return current;
         return { ...current, [targetId]: expired };
       });
-      setPending((current) => {
-        const remaining = new Set(current);
-        remaining.delete(pendingKey);
-        return remaining;
-      });
+      clearPendingForAttempt(pendingKey, attemptId);
+      void reconcileAfterAmbiguous(targetId);
     }, abortDeadlineMs);
-    deadlineTimersRef.current.set(targetId, timer);
+    deadlineTimersRef.current.set(targetId, { attemptId, timer });
 
     try {
       const result = await client.afOp(target.op, target.body);
-      clearTargetTimer(targetId);
+      clearTargetTimer(targetId, attemptId);
       recordUiCancelAfResponse(diagTarget);
 
       setRequestBanners((current) => {
@@ -196,7 +243,7 @@ export function AfCardList({
       }
       await queryClient.refetchQueries({ queryKey: snapshotKey });
     } catch (error) {
-      clearTargetTimer(targetId);
+      clearTargetTimer(targetId, attemptId);
       setRequestBanners((current) => {
         const existing = current[targetId];
         if (!existing) return current;
@@ -213,12 +260,9 @@ export function AfCardList({
         }
         return { ...current, [targetId]: updated };
       });
+      void reconcileAfterAmbiguous(targetId);
     } finally {
-      setPending((current) => {
-        const remaining = new Set(current);
-        remaining.delete(pendingKey);
-        return remaining;
-      });
+      clearPendingForAttempt(pendingKey, attemptId);
     }
   };
 
@@ -363,7 +407,7 @@ export function AfCardList({
           {startButton}
         </div>
       ) : (
-        <div className="lst" data-testid="af-card-list">
+        <div className="lst ds-card-enter" data-testid="af-card-list">
           <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--sunk)] px-4 py-2.5 [box-shadow:inset_0_-1px_0_var(--line)]">
             <div className="flex flex-wrap items-center gap-2">
               <span className="t-3xs caps text-[var(--fg4)]">작업 카드 목록</span>

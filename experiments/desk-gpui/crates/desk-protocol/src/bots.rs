@@ -1,13 +1,10 @@
-use std::time::Duration;
-
-use http::header::{AUTHORIZATION, HOST};
-use reqwest::{Client, Method};
+use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::client::DeskClient;
+use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -651,6 +648,25 @@ struct EstopToggleBody {
     active: bool,
 }
 
+/// Request payload for `POST /api/bots` to create a new workspace bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBotRequest {
+    pub slug: String,
+    pub display_name: String,
+    pub kind: String,
+    pub role: String,
+    pub autonomy_level: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions_md: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_template_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exec_host_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_harness: Option<String>,
+}
+
 impl DeskClient {
     /// Calls `GET /api/bots/status` to read E-Stop, run driver, and bridge status.
     pub async fn get_bots_status(&self) -> Result<BotsStatus, DeskError> {
@@ -666,6 +682,23 @@ impl DeskClient {
             .bots_send_json(Method::GET, url, Option::<&()>::None)
             .await?;
         Ok(envelope.bots)
+    }
+
+    /// Calls `POST /api/bots` to create a new bot and return its summary record.
+    pub async fn create_bot(&self, req: &CreateBotRequest) -> Result<BotSummary, DeskError> {
+        if req.slug.trim().is_empty()
+            || req.display_name.trim().is_empty()
+            || req.role.trim().is_empty()
+        {
+            return Err(DeskError::InvalidConfig(
+                "bot slug, display_name, and role must not be empty".to_string(),
+            ));
+        }
+        let url = self.config().http_url("api/bots")?;
+        let envelope: BotSingleEnvelope = self.bots_send_json(Method::POST, url, Some(req)).await?;
+        envelope
+            .bot
+            .ok_or_else(|| DeskError::Protocol("bot record missing from response".to_string()))
     }
 
     /// Calls `GET /api/bots/:id` to load detailed bot metadata, guards, routines, and usage.
@@ -858,11 +891,7 @@ impl DeskClient {
         B: Serialize + ?Sized,
         T: DeserializeOwned,
     {
-        let http = build_bots_http_client()?;
-        let mut request = http
-            .request(method, url)
-            .header(AUTHORIZATION, self.config().bearer_header_value())
-            .header(HOST, self.config().host_header_value()?);
+        let mut request = self.authorized_request(method, url)?;
         if let Some(payload) = body {
             request = request.json(payload);
         }
@@ -870,7 +899,7 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_bots_json_response(response).await
+        decode_json_response(response).await
     }
 }
 
@@ -890,31 +919,29 @@ fn percent_encode_path_segment(segment: &str) -> String {
     }
     encoded
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn build_bots_http_client() -> Result<Client, DeskError> {
-    Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|err| DeskError::Transport(err.to_string()))
-}
-
-async fn decode_bots_json_response<T: DeserializeOwned>(
-    response: reqwest::Response,
-) -> Result<T, DeskError> {
-    let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| DeskError::Transport(err.to_string()))?;
-    if !status.is_success() {
-        let message = String::from_utf8_lossy(&bytes).into_owned();
-        return Err(DeskError::HttpStatus {
-            status: status.as_u16(),
-            message,
-        });
+    #[test]
+    fn create_bot_request_serializes_strict_camel_case_fields() {
+        let req = CreateBotRequest {
+            slug: "research-brief-12ab".to_string(),
+            display_name: "리서치 브리프 봇".to_string(),
+            kind: "specialist".to_string(),
+            role: "자료를 조사하고 핵심 브리프를 작성합니다.".to_string(),
+            autonomy_level: 1,
+            instructions_md: None,
+            origin_template_id: None,
+            exec_host_id: None,
+            agent_harness: None,
+        };
+        let value = serde_json::to_value(&req).expect("serialize");
+        assert_eq!(value["slug"], "research-brief-12ab");
+        assert_eq!(value["displayName"], "리서치 브리프 봇");
+        assert_eq!(value["kind"], "specialist");
+        assert_eq!(value["autonomyLevel"], 1);
+        assert!(value.get("instructionsMd").is_none());
+        assert!(value.get("originTemplateId").is_none());
     }
-    Ok(serde_json::from_slice(&bytes)?)
 }

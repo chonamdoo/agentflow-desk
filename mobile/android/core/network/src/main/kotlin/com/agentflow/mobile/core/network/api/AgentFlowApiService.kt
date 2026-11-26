@@ -16,6 +16,11 @@ import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
+import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
+import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
 import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
@@ -30,14 +35,21 @@ import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
 import com.agentflow.mobile.core.network.dto.SignOutResponseDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
+import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.EnvironmentInfoDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.EstopResponseDto
 import com.agentflow.mobile.core.network.dto.HealthResponseDto
+import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
+import com.agentflow.mobile.core.network.dto.HostStatusDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketResponseDto
 import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.dto.PairExchangeResponseDto
+import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
+import com.agentflow.mobile.core.network.dto.QaAttemptDto
+import com.agentflow.mobile.core.network.dto.QaRequestDto
+import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
 import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
@@ -173,6 +185,26 @@ interface AgentFlowApiService {
         @Body request: GenUiSubmitRequestDto,
     ): Response<GenUiSubmitResponseDto>
 
+    @GET("/api/bots/{botId}/messages")
+    suspend fun getBotMessages(
+        @Path("botId") botId: String,
+        @Query("conversationId") conversationId: String? = null,
+        @Query("afterSeq") afterSeq: Int? = null,
+        @Query("limit") limit: Int? = null,
+    ): Response<BotChatMessagesResponseDto>
+
+    @POST("/api/bots/{botId}/messages")
+    suspend fun sendBotMessage(
+        @Path("botId") botId: String,
+        @Body request: BotChatSendRequestDto,
+    ): Response<BotChatSendResponseDto>
+
+    @POST("/api/bots/{botId}/runs")
+    suspend fun startBotRun(
+        @Path("botId") botId: String,
+        @Body request: BotRunPromptRequestDto,
+    ): Response<BotRunPromptResponseDto>
+
     @GET("/api/mobile/devices")
     suspend fun getMobileDevices(): Response<MobileDevicesResponseDto>
 
@@ -202,4 +234,52 @@ interface AgentFlowApiService {
 
     @POST("/api/auth/sign-out")
     suspend fun signOut(): Response<SignOutResponseDto>
+
+    @GET("/api/host/status")
+    suspend fun getHostStatus(): Response<HostStatusDto>
+
+    @POST("/api/host/resume")
+    suspend fun resumeHost(
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<HostResumeResponseDto>
+
+    @GET("/api/qa/requests")
+    suspend fun getQaRequests(
+        @Query("projectId") projectId: String? = null,
+        @Query("afRun") afRun: String? = null,
+    ): Response<QaRequestsResponseDto>
+
+    @GET("/api/qa/requests/{requestId}")
+    suspend fun getQaRequest(
+        @Path("requestId") requestId: String,
+    ): Response<QaRequestDto>
+
+    @POST("/api/qa/requests/{requestId}/approve")
+    suspend fun approveQaRequest(
+        @Path("requestId") requestId: String,
+        @Body request: QaApproveRequestDto,
+    ): Response<QaRequestDto>
+
+    @POST("/api/qa/requests/{requestId}/jobs/{platform}/{attempt}/cancel")
+    suspend fun cancelQaAttempt(
+        @Path("requestId") requestId: String,
+        @Path("platform") platform: String,
+        @Path("attempt") attempt: Int,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<QaAttemptDto>
+
+    @POST("/api/qa/requests/{requestId}/jobs/{platform}/rerun")
+    suspend fun rerunQaPlatform(
+        @Path("requestId") requestId: String,
+        @Path("platform") platform: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<QaAttemptDto>
+
+    @GET("/api/qa/requests/{requestId}/jobs/{platform}/{attempt}/artifacts/{artifactId}")
+    suspend fun downloadQaArtifact(
+        @Path("requestId") requestId: String,
+        @Path("platform") platform: String,
+        @Path("attempt") attempt: Int,
+        @Path("artifactId") artifactId: String,
+    ): Response<ResponseBody>
 }

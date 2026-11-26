@@ -10,6 +10,7 @@ import { RightPanel } from "@/components/workbench/right-panel";
 import { TerminalDrawer } from "@/components/workbench/terminal-drawer";
 import { useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
+import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { DRAWER, RIGHT, SIDEBAR, useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
@@ -19,6 +20,7 @@ import { FirstRunAfBanner } from "./first-run-af-banner";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
 import { MobileNavDrawer } from "./mobile-nav";
+import { RemoteDisconnectBanner, useRemoteDisconnect } from "./remote-disconnect-banner";
 import { ResizeHandle } from "./resize-handle";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar/sidebar";
@@ -66,15 +68,24 @@ export function AppShell() {
   const inlineSidebar = !viewport.drawerNav;
   const collapsed = viewport.railNav || layout.sidebarCollapsed;
   const panel = sessionId && (hasWorkbench || hasSideChat) ? sessionId : null;
+  const remoteDisconnect = useRemoteDisconnect();
+  const isDisconnected = Boolean(remoteDisconnect);
 
   return (
     <div className="flex h-dvh overflow-hidden bg-background text-foreground">
-      {inlineSidebar &&
-        (collapsed ? (
-          <SidebarRail onExpand={viewport.railNav ? () => setNavOpen(true) : undefined} />
-        ) : (
-          <Sidebar width={layout.sidebarWidth} />
-        ))}
+      {inlineSidebar && (
+        <div
+          inert={isDisconnected || undefined}
+          aria-disabled={isDisconnected || undefined}
+          className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
+        >
+          {collapsed ? (
+            <SidebarRail onExpand={viewport.railNav ? () => setNavOpen(true) : undefined} />
+          ) : (
+            <Sidebar width={layout.sidebarWidth} />
+          )}
+        </div>
+      )}
       {!inlineSidebar ? null : !collapsed ? (
         <ResizeHandle
           label="Resize sidebar"
@@ -89,32 +100,43 @@ export function AppShell() {
       )}
 
       <main className="relative flex min-w-0 flex-1 flex-col">
-        <AmbientTopBar />
-        <HostDisconnectBanner />
-        <HostModeBanner />
-        <FirstRunAfBanner />
-        <UpdateBanner />
-        <AfHoldBanner globalOnly />
-        <AfUnregisteredScopesBanner />
-        <div className="flex min-h-0 flex-1 flex-col">
-          <Outlet />
+        <RemoteDisconnectBanner disconnect={remoteDisconnect} />
+        <div
+          inert={isDisconnected || undefined}
+          aria-disabled={isDisconnected || undefined}
+          data-testid={isDisconnected ? "remote-disconnected-surface" : undefined}
+          className={cn(
+            "flex min-h-0 flex-1 flex-col",
+            isDisconnected && "pointer-events-none opacity-60",
+          )}
+        >
+          <AmbientTopBar />
+          <HostDisconnectBanner />
+          <HostModeBanner />
+          <FirstRunAfBanner />
+          <UpdateBanner />
+          <AfHoldBanner globalOnly />
+          <AfUnregisteredScopesBanner />
+          <div className="flex min-h-0 flex-1 flex-col">
+            <Outlet />
+          </div>
+          <AmbientStatusFooter />
+          {layout.drawerOpen && !viewport.phone && (
+            <>
+              <ResizeHandle
+                orientation="horizontal"
+                label="Resize terminal"
+                value={layout.drawerHeight}
+                direction={-1}
+                onResize={layout.setDrawerHeight}
+                onReset={() => layout.setDrawerHeight(DRAWER.default)}
+              />
+              <div style={{ height: layout.drawerHeight }} className="shrink-0">
+                <TerminalDrawer sessionId={sessionId ?? null} />
+              </div>
+            </>
+          )}
         </div>
-        <AmbientStatusFooter />
-        {layout.drawerOpen && !viewport.phone && (
-          <>
-            <ResizeHandle
-              orientation="horizontal"
-              label="Resize terminal"
-              value={layout.drawerHeight}
-              direction={-1}
-              onResize={layout.setDrawerHeight}
-              onReset={() => layout.setDrawerHeight(DRAWER.default)}
-            />
-            <div style={{ height: layout.drawerHeight }} className="shrink-0">
-              <TerminalDrawer sessionId={sessionId ?? null} />
-            </div>
-          </>
-        )}
       </main>
 
       {panel && viewport.sheetPanels && (
@@ -127,7 +149,16 @@ export function AppShell() {
           >
             <SheetTitle className="sr-only">Session panel</SheetTitle>
             <SheetDescription className="sr-only">Diff, files, browser and more</SheetDescription>
-            <RightPanel sessionId={panel} width="100%" />
+            <div
+              inert={isDisconnected || undefined}
+              aria-disabled={isDisconnected || undefined}
+              className={cn(
+                "flex min-h-0 flex-1 flex-col",
+                isDisconnected && "pointer-events-none opacity-60",
+              )}
+            >
+              <RightPanel sessionId={panel} width="100%" />
+            </div>
           </SheetContent>
         </Sheet>
       )}
@@ -140,15 +171,21 @@ export function AppShell() {
             onResize={layout.setRightWidth}
             onReset={() => layout.setRightWidth(RIGHT.default)}
           />
-          <RightPanel sessionId={panel} width={layout.rightWidth} />
+          <div
+            inert={isDisconnected || undefined}
+            aria-disabled={isDisconnected || undefined}
+            className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
+          >
+            <RightPanel sessionId={panel} width={layout.rightWidth} />
+          </div>
         </>
       )}
 
-      {(viewport.drawerNav || viewport.railNav) && <MobileNavDrawer />}
-      <CommandPalette />
-      <AddProjectDialog />
-      <HandoffDialog />
-      <ReviewDialog />
+      {!isDisconnected && (viewport.drawerNav || viewport.railNav) && <MobileNavDrawer />}
+      {!isDisconnected && <CommandPalette />}
+      {!isDisconnected && <AddProjectDialog />}
+      {!isDisconnected && <HandoffDialog />}
+      {!isDisconnected && <ReviewDialog />}
       <ShortcutsDialog />
       <LiveEffects />
     </div>

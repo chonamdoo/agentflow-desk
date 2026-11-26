@@ -492,4 +492,108 @@ describe("Model 12 5-State Request Banner (9 screen invariants)", () => {
       expect(call.body).not.toHaveProperty("card");
     }
   });
+
+  it("10. scopes deadline timer and pending cleanup by attemptId across retries", async () => {
+    const snap = await buildSnapshot(makeWorkingState());
+    const firstAbort = Promise.withResolvers<Response>();
+    const secondAbort = Promise.withResolvers<Response>();
+    let abortCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snap);
+        if (url.endsWith("/api/af/abort-run")) {
+          abortCalls += 1;
+          return abortCalls === 1 ? firstAbort.promise : secondAbort.promise;
+        }
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    vi.useFakeTimers();
+    try {
+      renderWithClient(
+        <AfCardList projectId={PROJECT_ID} abortDeadlineMs={1_000} />,
+        createHttpClient("http://desk"),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const card = within(screen.getByTestId("af-card-card:task-1"));
+      await act(async () => {
+        fireEvent.click(card.getByTestId("af-action-abort"));
+        await vi.advanceTimersByTimeAsync(1_050);
+      });
+
+      const banner = screen.getByTestId("af-request-banner");
+      expect(banner.getAttribute("data-banner-state")).toBe("unknown");
+
+      await act(async () => {
+        fireEvent.click(within(banner).getByTestId("af-request-banner-retry"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByTestId("af-request-banner").getAttribute("data-banner-state")).toBe(
+        "requesting",
+      );
+      expect(card.getByTestId("af-action-abort").hasAttribute("disabled")).toBe(true);
+
+      await act(async () => {
+        firstAbort.reject(new Error("late network failure"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(screen.getByTestId("af-request-banner").getAttribute("data-banner-state")).toBe(
+        "requesting",
+      );
+      expect(card.getByTestId("af-action-abort").hasAttribute("disabled")).toBe(true);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_050);
+      });
+      expect(screen.getByTestId("af-request-banner").getAttribute("data-banner-state")).toBe(
+        "unknown",
+      );
+      expect(card.getByTestId("af-action-abort").hasAttribute("disabled")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("11. rereads and reconciles the board after an ambiguous abort failure resolves in snapshot", async () => {
+    const workingSnap = await buildSnapshot(makeWorkingState());
+    const cancelledSnap = await buildSnapshot(
+      makeWorkingState(
+        { card_state: "CANCELLED" },
+        { card_state: "CANCELLED", desired: "cancelled" },
+      ),
+    );
+    let snapshotCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) {
+          snapshotCalls += 1;
+          return Response.json(snapshotCalls <= 1 ? workingSnap : cancelledSnap);
+        }
+        if (url.endsWith("/api/af/abort-run")) {
+          throw new Error("ECONNRESET");
+        }
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    renderWithClient(<AfCardList projectId={PROJECT_ID} />, createHttpClient("http://desk"));
+    const card = within(await screen.findByTestId("af-card-card:task-1"));
+    fireEvent.click(card.getByTestId("af-action-abort"));
+
+    await waitFor(() => {
+      expect(snapshotCalls).toBeGreaterThanOrEqual(2);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("af-request-banner")).toBeNull();
+    });
+  });
 });

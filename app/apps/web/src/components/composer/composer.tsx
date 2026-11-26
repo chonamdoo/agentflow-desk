@@ -85,7 +85,7 @@ export function Composer({
 
   const canSend = canSendDraft(draft);
   const submit = (override?: SendMode) => {
-    if (!canSend) return;
+    if (!canSend || sending) return;
     onSend(draftInput(draft), override ?? (running ? (canSteer ? mode : "queue") : "send"));
   };
 
