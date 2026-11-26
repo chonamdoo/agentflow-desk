@@ -4,6 +4,7 @@ import {
   AF_DELEGATION_REQUEST_ID_NAMESPACE,
   computeAfRunCompositeSha256 as computeCanonicalAfRunCompositeSha256,
 } from "@codeden/contracts/bots";
+import { scopeTierForProvider } from "@codeden/providers";
 import { type PersistedEstopPort, readPersistedEstopFailClosed } from "../box/harness-gate";
 import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 
@@ -16,6 +17,38 @@ const INTERNAL_ALLOW_SELF_REPORT = Symbol("af_delegation_allow_self_report");
 function assertVitestOnly(): void {
   if (process.env.VITEST !== "true") {
     throw new Error("AfDelegationManager test override is forbidden outside VITEST");
+  }
+}
+
+const AF_SCOPED_WORKER_PROVIDERS = ["claude", "codex"] as const;
+export type AfScopedWorkerProvider = (typeof AF_SCOPED_WORKER_PROVIDERS)[number];
+export const DEFAULT_AF_DELEGATION_COMPOSITION = "core-stage1@1";
+
+export function isAfScopedWorkerProvider(value: string): value is AfScopedWorkerProvider {
+  return (value === "claude" || value === "codex") && scopeTierForProvider(value) === "scoped";
+}
+
+export type AfSubmitErrorKind = "deterministic_refusal" | "uncertain_transport";
+
+export class AfSubmitError extends Error {
+  readonly kind: AfSubmitErrorKind;
+  readonly reasonCode: string;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+
+  constructor(input: {
+    readonly kind: AfSubmitErrorKind;
+    readonly reasonCode: string;
+    readonly message: string;
+    readonly exitCode?: number | null;
+    readonly timedOut?: boolean;
+  }) {
+    super(input.message);
+    this.name = "AfSubmitError";
+    this.kind = input.kind;
+    this.reasonCode = input.reasonCode;
+    this.exitCode = input.exitCode ?? null;
+    this.timedOut = input.timedOut ?? false;
   }
 }
 
@@ -41,6 +74,11 @@ export interface AfDelegationRequest {
   provenance?: string;
   requireOwnerApproval?: boolean;
   ownerApprovalId?: string;
+  composition?: string;
+  workerProvider?: AfScopedWorkerProvider;
+  workerModel?: string;
+  workerEffort?: string;
+  managed?: boolean;
 }
 
 const AUTOMATION_DELEGATION_PROVENANCES = new Set([
@@ -67,7 +105,8 @@ function isAutomationDelegationProvenance(provenance: string | undefined): boole
     norm.startsWith("cron") ||
     norm.startsWith("webhook") ||
     norm.startsWith("automation") ||
-    norm.startsWith("trigger")
+    norm.startsWith("trigger") ||
+    norm.startsWith("channel:")
   );
 }
 
@@ -76,12 +115,16 @@ export interface OwnerApprovalGrant {
   botId: string;
   repoId: string;
   taskSha256: string;
+  runId?: string;
+  stepId?: string;
   expiresAt?: number;
 }
 
 export type OwnerApprovalVerifier = (input: {
   approvalId: string;
   botId: string;
+  runId: string;
+  stepId: string;
   repoId: string;
   taskSha256: string;
 }) => boolean | Promise<boolean>;
@@ -115,6 +158,11 @@ export interface ControlBridgePort {
     task: string;
     acceptance: string;
     taskSha256: string;
+    composition?: string;
+    workerProvider?: AfScopedWorkerProvider;
+    workerModel?: string;
+    workerEffort?: string;
+    managed?: boolean;
   }): Promise<AfSubmitResult>;
   readRunStatus(afRunId: string): Promise<AfFreshStatusRead>;
 }
@@ -203,6 +251,12 @@ export type DelegationStartOutcome =
   | {
       outcome: "denied";
       reason: "repo_not_allowed" | "estop_active" | "delegation_cancelled" | "idempotency_conflict";
+    }
+  | {
+      outcome: "failed";
+      delegation: AfDelegationRecord;
+      reasonCode: string;
+      message: string;
     };
 
 export type DelegationVerifyOutcome =
@@ -658,6 +712,8 @@ export class AfDelegationManager {
   private async consumeOwnerApproval(input: {
     approvalId: string | undefined;
     botId: string;
+    runId: string;
+    stepId: string;
     repoId: string;
     taskSha256: string;
   }): Promise<boolean> {
@@ -667,6 +723,8 @@ export class AfDelegationManager {
         await this.opts.verifyOwnerApproval({
           approvalId: input.approvalId,
           botId: input.botId,
+          runId: input.runId,
+          stepId: input.stepId,
           repoId: input.repoId,
           taskSha256: input.taskSha256,
         }),
@@ -697,13 +755,85 @@ export class AfDelegationManager {
     if (
       grant.botId !== input.botId ||
       grant.repoId !== input.repoId ||
-      grant.taskSha256 !== input.taskSha256
+      grant.taskSha256 !== input.taskSha256 ||
+      (grant.runId !== undefined && grant.runId !== input.runId) ||
+      (grant.stepId !== undefined && grant.stepId !== input.stepId)
     ) {
       return false;
     }
     this.ownerApprovals.delete(input.approvalId);
     this.markApprovalConsumed(input.approvalId);
     return true;
+  }
+
+  private async submitDelegationRecord(
+    record: AfDelegationRecord,
+    req: AfDelegationRequest,
+    taskSha256: string,
+    repeatKey: string,
+  ): Promise<DelegationStartOutcome> {
+    if (req.workerProvider !== undefined) {
+      const trimmedProvider = String(req.workerProvider).trim();
+      if (!isAfScopedWorkerProvider(trimmedProvider)) {
+        record.status = "FAILED";
+        record.observedAt = this.now();
+        this.markFailedTask(repeatKey);
+        this.persistRecord(record);
+        return {
+          outcome: "failed",
+          delegation: { ...record },
+          reasonCode: "provider_not_af_scoped",
+          message: `af_delegate workerProvider "${trimmedProvider}" is not af-scoped (allowed: claude, codex)`,
+        };
+      }
+    }
+
+    let submitted: AfSubmitResult;
+    try {
+      submitted = await this.opts.controlBridge.submitRun({
+        requestId: record.requestId,
+        stepId: record.stepId,
+        repoId: req.repoId,
+        task: req.task,
+        acceptance: req.acceptance,
+        taskSha256,
+        ...(req.composition !== undefined ? { composition: req.composition } : {}),
+        ...(req.workerProvider !== undefined ? { workerProvider: req.workerProvider } : {}),
+        ...(req.workerModel !== undefined ? { workerModel: req.workerModel } : {}),
+        ...(req.workerEffort !== undefined ? { workerEffort: req.workerEffort } : {}),
+        ...(req.managed !== undefined ? { managed: req.managed } : {}),
+      });
+    } catch (err) {
+      if (err instanceof AfSubmitError && err.kind === "deterministic_refusal") {
+        record.status = "FAILED";
+        record.observedAt = this.now();
+        this.markFailedTask(repeatKey);
+        this.persistRecord(record);
+        return {
+          outcome: "failed",
+          delegation: { ...record },
+          reasonCode: err.reasonCode,
+          message: err.message,
+        };
+      }
+      throw err;
+    }
+
+    record.afRunId = submitted.afRunId;
+    record.observedAt = this.now();
+    this.syncPersistedEstop();
+    if (this.estopped) {
+      record.status = "CANCELLED";
+      this.persistRecord(record);
+      return { outcome: "denied", reason: "estop_active" };
+    }
+    if ((record.status as AfDelegationStatus) === "CANCELLED") {
+      this.persistRecord(record);
+      return { outcome: "denied", reason: "delegation_cancelled" };
+    }
+    record.status = "RUNNING";
+    this.persistRecord(record);
+    return { outcome: "submitted", delegation: { ...record } };
   }
 
   async delegate(req: AfDelegationRequest): Promise<DelegationStartOutcome> {
@@ -749,29 +879,7 @@ export class AfDelegationManager {
         return { outcome: "submitted", delegation: { ...existing } };
       }
       if (existing.status === "PENDING") {
-        const submitted = await this.opts.controlBridge.submitRun({
-          requestId: existing.requestId,
-          stepId: existing.stepId,
-          repoId: req.repoId,
-          task: req.task,
-          acceptance: req.acceptance,
-          taskSha256,
-        });
-        existing.afRunId = submitted.afRunId;
-        existing.observedAt = this.now();
-        this.syncPersistedEstop();
-        if (this.estopped) {
-          existing.status = "CANCELLED";
-          this.persistRecord(existing);
-          return { outcome: "denied", reason: "estop_active" };
-        }
-        if ((existing.status as AfDelegationStatus) === "CANCELLED") {
-          this.persistRecord(existing);
-          return { outcome: "denied", reason: "delegation_cancelled" };
-        }
-        existing.status = "RUNNING";
-        this.persistRecord(existing);
-        return { outcome: "submitted", delegation: { ...existing } };
+        return this.submitDelegationRecord(existing, req, taskSha256, repeatKey);
       }
     }
 
@@ -792,6 +900,8 @@ export class AfDelegationManager {
       const approved = await this.consumeOwnerApproval({
         approvalId: req.ownerApprovalId,
         botId: req.botId,
+        runId: req.runId,
+        stepId: req.stepId,
         repoId: req.repoId,
         taskSha256,
       });
@@ -831,29 +941,7 @@ export class AfDelegationManager {
     };
     this.persistRecord(record);
 
-    const submitted = await this.opts.controlBridge.submitRun({
-      requestId,
-      stepId: req.stepId,
-      repoId: req.repoId,
-      task: req.task,
-      acceptance: req.acceptance,
-      taskSha256,
-    });
-    record.afRunId = submitted.afRunId;
-    record.observedAt = this.now();
-    this.syncPersistedEstop();
-    if (this.estopped) {
-      record.status = "CANCELLED";
-      this.persistRecord(record);
-      return { outcome: "denied", reason: "estop_active" };
-    }
-    if (record.status === "CANCELLED") {
-      this.persistRecord(record);
-      return { outcome: "denied", reason: "delegation_cancelled" };
-    }
-    record.status = "RUNNING";
-    this.persistRecord(record);
-    return { outcome: "submitted", delegation: { ...record } };
+    return this.submitDelegationRecord(record, req, taskSha256, repeatKey);
   }
 
   private checkImmutableOrAborted(record: AfDelegationRecord): DelegationVerifyOutcome | null {
@@ -1181,6 +1269,15 @@ export class AfDelegationManager {
     record.receipt = receipt;
     this.persistRecord(record);
     return { status: "DONE_VERIFIED", delegation: { ...record }, receipt };
+  }
+
+  markPendingUncertain(delegationId: string): AfDelegationRecord | undefined {
+    const rec = this.records.get(delegationId) ?? this.store?.getRecord(delegationId);
+    if (!rec || rec.afRunId !== null || rec.status !== "PENDING") return undefined;
+    rec.status = "NEEDS_YOU";
+    rec.observedAt = this.now();
+    this.persistRecord(rec);
+    return { ...rec };
   }
 
   cancelWaiting(delegationId: string): boolean {

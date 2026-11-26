@@ -1439,6 +1439,36 @@ export class BotRunRuntime {
     });
   }
 
+  markStepUncertain(stepId: string, reasonCode: string): BotRunStepRecord {
+    return this.runInTransaction(() => {
+      const step = this.getStep(stepId);
+      if (!step) throw new Error(`Step '${stepId}' not found`);
+      const run = this.requireRun(step.runId);
+      if (TERMINAL_BOT_RUN_STATES.has(run.state)) {
+        throw new Error(`Cannot mark step uncertain on terminal run '${run.runId}' (${run.state})`);
+      }
+      if (step.state === "uncertain") {
+        return step;
+      }
+      if (step.state !== "executing" && step.state !== "planned" && step.state !== "gated") {
+        throw new Error(`Step '${stepId}' cannot become uncertain from state '${step.state}'`);
+      }
+      const ts = this.now();
+      this.db
+        .prepare("UPDATE bot_run_steps SET state = 'uncertain', ended_at = ? WHERE step_id = ?")
+        .run(ts, stepId);
+      this.emit(
+        step.runId,
+        "step.uncertain",
+        { stepId, idempotencyKey: step.idempotencyKey, reasonCode },
+        ts,
+      );
+      const updatedStep = this.getStep(stepId);
+      if (!updatedStep) throw new Error("Failed to reload uncertain step");
+      return updatedStep;
+    });
+  }
+
   reconcileUncertainStep(
     stepId: string,
     outcome: "succeeded" | "failed" | "skipped",
@@ -1979,6 +2009,27 @@ export class BotRunRuntime {
     });
   }
 
+  private hasSubmittedAfDelegation(runId: string, stepId: string): boolean {
+    const table = this.db
+      .prepare(
+        "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'af_delegations'",
+      )
+      .get();
+    if (!table) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit
+           FROM af_delegations
+          WHERE run_id = ?
+            AND step_id = ?
+            AND af_run_id IS NOT NULL
+            AND trim(af_run_id) != ''
+          LIMIT 1`,
+      )
+      .get(runId, stepId);
+    return Boolean(row);
+  }
+
   recoverAfterCrash(runIdFilter?: string): CrashRecoveryReport {
     return this.runInTransaction(() => {
       const execQuery = runIdFilter
@@ -1999,6 +2050,30 @@ export class BotRunRuntime {
         const isTerminal = TERMINAL_BOT_RUN_STATES.has(run.state);
 
         if (step.sideEffect) {
+          if (
+            !isTerminal &&
+            step.kind === "af_delegate" &&
+            this.hasSubmittedAfDelegation(step.runId, step.stepId)
+          ) {
+            if (run.state !== "WAITING_DELEGATION") {
+              this.db
+                .prepare(
+                  "UPDATE bot_runs SET state = 'WAITING_DELEGATION', updated_at = ? WHERE run_id = ?",
+                )
+                .run(ts, step.runId);
+              this.emit(
+                step.runId,
+                "run.state_changed",
+                {
+                  from: run.state,
+                  to: "WAITING_DELEGATION",
+                  reasonCode: "crash_recovered_active_delegation",
+                },
+                ts,
+              );
+            }
+            continue;
+          }
           this.db
             .prepare("UPDATE bot_run_steps SET state = 'uncertain', ended_at = ? WHERE step_id = ?")
             .run(ts, step.stepId);

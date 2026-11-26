@@ -74,8 +74,11 @@ import type { SecretStore } from "../../services/secrets";
 import {
   AfDelegationManager,
   type AfFreshStatusRead,
+  AfSubmitError,
   type AfSubmitResult,
   type ControlBridgePort,
+  DEFAULT_AF_DELEGATION_COMPOSITION,
+  isAfScopedWorkerProvider,
   SqliteAfDelegationStore,
   type TamperGatePort,
 } from "../af-delegation/af-delegation";
@@ -633,6 +636,7 @@ export interface AfCommandBridgeResult {
   readonly code: number | null;
   readonly stdout: string;
   readonly stderr: string;
+  readonly timedOut?: boolean;
 }
 
 export type AfCommandBridge =
@@ -640,6 +644,45 @@ export type AfCommandBridge =
   | {
       readonly af: (call: AfCommandBridgeCall) => Promise<AfCommandBridgeResult>;
     };
+
+const SAFE_DELEGATION_OPTION_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+const AF_STDERR_CODE_RE = /\baf:\s*([a-z0-9_-]+)\s*:/i;
+const KNOWN_AF_START_REFUSAL_CODES = [
+  "composition_required",
+  "invalid_args",
+  "on_hold",
+  "dirty_leader",
+  "conflict_state",
+  "at_capacity",
+  "start_cancelled",
+  "busy",
+] as const;
+
+function classifyAfStartFailureReasonCode(stderr: string): string {
+  const trimmed = stderr.trim();
+  for (const line of trimmed.split(/\r?\n/)) {
+    const obj = parseJsonObjectSafe(line.trim());
+    if (obj && typeof obj.code === "string" && obj.code.trim().length > 0) {
+      const normalized = obj.code
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_]+/g, "_");
+      return normalized.startsWith("af_start_") ? normalized : `af_start_${normalized}`;
+    }
+  }
+  const lower = trimmed.toLowerCase();
+  for (const known of KNOWN_AF_START_REFUSAL_CODES) {
+    if (lower.includes(known)) {
+      return `af_start_${known}`;
+    }
+  }
+  const prefixed = AF_STDERR_CODE_RE.exec(trimmed);
+  if (prefixed?.[1]) {
+    const normalized = prefixed[1].toLowerCase().replace(/[^a-z0-9_]+/g, "_");
+    return `af_start_${normalized}`;
+  }
+  return "af_start_refused";
+}
 
 export function createRealAfControlBridgeAdapter(opts: {
   readonly invoker: AfCommandBridge;
@@ -672,19 +715,90 @@ export function createRealAfControlBridgeAdapter(opts: {
       const cwd = opts.resolveRepoPath(input.repoId);
       const rawStep = input.stepId?.trim() ?? "";
       if (!ORIGIN_SEG_RE.test(rawStep)) {
-        throw new Error(`Invalid or missing stepId for af --origin: "${rawStep}"`);
+        throw new AfSubmitError({
+          kind: "deterministic_refusal",
+          reasonCode: "invalid_step_id",
+          message: `Invalid or missing stepId for af --origin: "${rawStep}"`,
+        });
       }
+
+      const composition =
+        input.composition?.trim() ||
+        opts.defaultComposition?.trim() ||
+        DEFAULT_AF_DELEGATION_COMPOSITION;
+      if (!SAFE_DELEGATION_OPTION_RE.test(composition)) {
+        throw new AfSubmitError({
+          kind: "deterministic_refusal",
+          reasonCode: "invalid_composition",
+          message: `Invalid af start --composition value: "${composition}"`,
+        });
+      }
+
       let resolvedProvider: string | undefined;
-      const routeCtx = opts.resolveRouteContext?.(input.repoId);
-      if (routeCtx) {
-        const routeResult = resolveExecutionRoute("code_implement", routeCtx);
-        if (!routeResult.ok) {
-          throw new Error(
-            `af_delegate route resolution failed (${routeResult.code}): ${routeResult.message}`,
-          );
+      if (input.workerProvider !== undefined) {
+        const trimmedProvider = String(input.workerProvider).trim();
+        if (!isAfScopedWorkerProvider(trimmedProvider)) {
+          throw new AfSubmitError({
+            kind: "deterministic_refusal",
+            reasonCode: "provider_not_af_scoped",
+            message: `af_delegate workerProvider "${trimmedProvider}" is not af-scoped (allowed: claude, codex)`,
+          });
         }
-        resolvedProvider = routeResult.route.provider;
+        resolvedProvider = trimmedProvider;
+      } else {
+        const routeCtx = opts.resolveRouteContext?.(input.repoId);
+        if (routeCtx) {
+          const routeResult = resolveExecutionRoute("code_implement", routeCtx);
+          if (!routeResult.ok) {
+            throw new AfSubmitError({
+              kind: "deterministic_refusal",
+              reasonCode: routeResult.code,
+              message: `af_delegate route resolution failed (${routeResult.code}): ${routeResult.message}`,
+            });
+          }
+          if (!isAfScopedWorkerProvider(routeResult.route.provider)) {
+            throw new AfSubmitError({
+              kind: "deterministic_refusal",
+              reasonCode: "lane_scope_required",
+              message: `af_delegate resolved provider "${routeResult.route.provider}" is not af-scoped (allowed: claude, codex)`,
+            });
+          }
+          resolvedProvider = routeResult.route.provider;
+        }
       }
+
+      const workerModel = input.workerModel?.trim() || undefined;
+      const workerEffort = input.workerEffort?.trim() || undefined;
+      if (workerModel !== undefined && !SAFE_DELEGATION_OPTION_RE.test(workerModel)) {
+        throw new AfSubmitError({
+          kind: "deterministic_refusal",
+          reasonCode: "invalid_worker_model",
+          message: `Invalid af start --model worker value: "${workerModel}"`,
+        });
+      }
+      if (workerEffort !== undefined && !SAFE_DELEGATION_OPTION_RE.test(workerEffort)) {
+        throw new AfSubmitError({
+          kind: "deterministic_refusal",
+          reasonCode: "invalid_worker_effort",
+          message: `Invalid af start --effort worker value: "${workerEffort}"`,
+        });
+      }
+      if (workerEffort !== undefined && workerModel === undefined) {
+        throw new AfSubmitError({
+          kind: "deterministic_refusal",
+          reasonCode: "effort_requires_model",
+          message: "af start --effort worker=<level> requires --model worker=<model>",
+        });
+      }
+      const requiresManaged = composition === "orchestrate@1" || workerModel !== undefined;
+      if (requiresManaged && input.managed !== true) {
+        throw new AfSubmitError({
+          kind: "deterministic_refusal",
+          reasonCode: "managed_required",
+          message: `af start requires --managed for composition "${composition}"${workerModel ? ` and --model worker=${workerModel}` : ""}`,
+        });
+      }
+
       const origin = `bot:${rawStep}`;
       const combinedPrompt =
         input.acceptance.trim().length > 0
@@ -692,21 +806,65 @@ export function createRealAfControlBridgeAdapter(opts: {
           : `Task: ${input.task.trim()}`;
       const startArgv = [
         "start",
-        ...(opts.defaultComposition ? ["--composition", opts.defaultComposition] : []),
+        "--composition",
+        composition,
         ...(resolvedProvider ? ["--provider", resolvedProvider] : []),
+        ...(workerModel ? ["--model", `worker=${workerModel}`] : []),
+        ...(workerModel && workerEffort ? ["--effort", `worker=${workerEffort}`] : []),
+        ...(input.managed === true ? ["--managed"] : []),
         "--request-id",
         input.requestId,
         "--origin",
         origin,
         combinedPrompt,
       ];
-      const res = await invokeAf("write", startArgv, cwd);
+
+      let res: AfCommandBridgeResult;
+      try {
+        res = await invokeAf("write", startArgv, cwd);
+      } catch (err) {
+        if (err instanceof AfSubmitError) throw err;
+        throw new AfSubmitError({
+          kind: "uncertain_transport",
+          reasonCode: "af_start_transport_error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      if (res.timedOut === true) {
+        throw new AfSubmitError({
+          kind: "uncertain_transport",
+          reasonCode: "af_start_timeout",
+          message: `af start timed out: ${res.stderr.trim() || "deadline exceeded"}`,
+          exitCode: res.code,
+          timedOut: true,
+        });
+      }
+      if (res.code === null) {
+        throw new AfSubmitError({
+          kind: "uncertain_transport",
+          reasonCode: "af_start_uncertain_exit",
+          message: `af start terminated without exit code: ${res.stderr.trim()}`,
+          exitCode: null,
+        });
+      }
       if (res.code !== 0) {
-        throw new Error(`af start failed (exit=${String(res.code)}): ${res.stderr.trim()}`);
+        const reasonCode = classifyAfStartFailureReasonCode(res.stderr);
+        throw new AfSubmitError({
+          kind: "deterministic_refusal",
+          reasonCode,
+          message: `af start failed (exit=${String(res.code)}): ${res.stderr.trim()}`,
+          exitCode: res.code,
+        });
       }
       const afRunId = parseAfStartRunId(res.stdout);
       if (!afRunId) {
-        throw new Error("af start did not return a run id");
+        throw new AfSubmitError({
+          kind: "uncertain_transport",
+          reasonCode: "af_start_missing_run_id",
+          message: "af start did not return a run id",
+          exitCode: 0,
+        });
       }
       runRepoByAfRunId.set(afRunId, input.repoId);
       return { afRunId };
@@ -2937,17 +3095,23 @@ export function createBotPlatformWiring(opts: {
             if (hasSqliteTable(opts.db, "bot_approvals")) {
               const row = opts.db
                 .prepare(
-                  "SELECT run_id, action_class, payload_sha256, policy_epoch FROM bot_approvals WHERE approval_id = ?",
+                  "SELECT run_id, action_id, action_class, payload_sha256, policy_epoch FROM bot_approvals WHERE approval_id = ?",
                 )
                 .get(input.approvalId) as
                 | {
                     readonly run_id?: string;
+                    readonly action_id?: string | null;
                     readonly action_class?: string;
                     readonly payload_sha256?: string;
                     readonly policy_epoch?: number;
                   }
                 | undefined;
-              if (row?.run_id && row.action_class === "af_delegate") {
+              if (row) {
+                if (row.action_class !== "af_delegate") return false;
+                if (!row.run_id || row.run_id !== input.runId) return false;
+                const storedActionId =
+                  typeof row.action_id === "string" ? row.action_id.trim() : "";
+                if (storedActionId.length > 0 && storedActionId !== input.stepId) return false;
                 const botRow = opts.db
                   .prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?")
                   .get(input.botId) as { readonly policy_epoch?: number } | undefined;
@@ -2955,7 +3119,7 @@ export function createBotPlatformWiring(opts: {
                 const res = consumeApprovalRecord(opts.db, {
                   approvalId: input.approvalId,
                   botId: input.botId,
-                  runId: row.run_id,
+                  runId: input.runId,
                   actionClass: "af_delegate",
                   payloadSha256: input.taskSha256,
                   policyEpoch: botRow.policy_epoch,
