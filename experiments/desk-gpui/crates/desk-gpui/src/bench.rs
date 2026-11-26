@@ -10,6 +10,7 @@ pub struct BenchReport {
     pub task_list_ready_ms: Option<f64>,
     pub thread_loaded_ms: Option<f64>,
     pub thread_item_count: usize,
+    pub inbox_open_count: usize,
     pub pty_attached_ms: Option<f64>,
     pub pty_id: Option<String>,
     pub pty_pid: Option<i64>,
@@ -75,6 +76,11 @@ impl BenchTracker {
             self.report.thread_loaded_ms = Some(self.elapsed_ms());
         }
         self.report.thread_item_count = item_count;
+        self.flush();
+    }
+
+    pub fn set_inbox_open_count(&mut self, count: usize) {
+        self.report.inbox_open_count = count;
         self.flush();
     }
 
@@ -153,6 +159,7 @@ mod tests {
         tracker.mark_window_open();
         tracker.mark_task_list_ready(12);
         tracker.mark_thread_loaded(4);
+        tracker.set_inbox_open_count(2);
         tracker.set_terminal_tab_count(2);
         tracker.mark_pty_attached("pty-1", 4321, true);
         let found = tracker.check_marker_in_text("hello AF_BENCH_MARKER_abc");
@@ -165,6 +172,7 @@ mod tests {
         assert!(parsed.auto_discovered);
         assert!(parsed.thread_loaded_ms.is_some());
         assert_eq!(parsed.thread_item_count, 4);
+        assert_eq!(parsed.inbox_open_count, 2);
         assert_eq!(parsed.terminal_tab_count, 2);
         assert_eq!(parsed.pty_id.as_deref(), Some("pty-1"));
         assert_eq!(parsed.pty_pid, Some(4321));

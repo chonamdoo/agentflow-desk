@@ -8,6 +8,8 @@ use tokio_tungstenite::tungstenite::http::Request;
 
 use crate::config::DeskConfig;
 use crate::error::DeskError;
+use crate::inbox::{DismissInboxResponse, InboxItem, RuntimeResponse};
+use crate::sessions::{StartSessionOutcome, StartSessionRequest};
 use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
 use crate::types::{DiffResult, DiffScope, HealthResponse, Snapshot};
 
@@ -22,6 +24,20 @@ struct SendMessageInput<'a> {
 struct SendMessageBody<'a> {
     input: SendMessageInput<'a>,
     when_busy: WhenBusy,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RespondBody<'a> {
+    request_id: &'a str,
+    response: &'a RuntimeResponse,
+}
+
+#[derive(Serialize)]
+struct DismissInboxBody {
+    ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 /// Authenticated loopback HTTP and WebSocket request builder for AgentFlow Desk.
@@ -143,6 +159,144 @@ impl DeskClient {
     /// Calls `POST /api/sessions/:id/interrupt` to interrupt an active turn.
     pub async fn interrupt_session(&self, session_id: &str) -> Result<(), DeskError> {
         let url = self.session_url(session_id, "interrupt")?;
+        let response = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, self.config.bearer_header_value())
+            .header(HOST, self.config.host_header_value()?)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let _: serde_json::Value = decode_json_response(response).await?;
+        Ok(())
+    }
+
+    /// Calls `GET /api/inbox` to fetch open inbox items.
+    pub async fn list_inbox(&self) -> Result<Vec<InboxItem>, DeskError> {
+        self.get_json("api/inbox").await
+    }
+
+    /// Calls `POST /api/sessions/:id/respond` to answer an approval request or user question.
+    pub async fn respond_session_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        response_payload: RuntimeResponse,
+    ) -> Result<(), DeskError> {
+        if request_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "request_id must not be empty".to_string(),
+            ));
+        }
+        let url = self.session_url(session_id, "respond")?;
+        let body = RespondBody {
+            request_id,
+            response: &response_payload,
+        };
+        let response = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, self.config.bearer_header_value())
+            .header(HOST, self.config.host_header_value()?)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let _: serde_json::Value = decode_json_response(response).await?;
+        Ok(())
+    }
+
+    /// Calls `POST /api/inbox/:id/resolve`, preserving exact server errors (e.g. `af:` guard).
+    pub async fn resolve_inbox_item(
+        &self,
+        item_id: &str,
+        resolution: serde_json::Value,
+    ) -> Result<InboxItem, DeskError> {
+        if item_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "item_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/inbox")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(item_id)
+            .push("resolve");
+
+        let response = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, self.config.bearer_header_value())
+            .header(HOST, self.config.host_header_value()?)
+            .json(&resolution)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    /// Calls `POST /api/inbox/dismiss` for one or more non-`af:` inbox item ids.
+    pub async fn dismiss_inbox_items(
+        &self,
+        ids: Vec<String>,
+        note: Option<String>,
+    ) -> Result<DismissInboxResponse, DeskError> {
+        if ids.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "ids must contain at least one inbox item id".to_string(),
+            ));
+        }
+        let url = self.config.http_url("api/inbox/dismiss")?;
+        let body = DismissInboxBody { ids, note };
+        let response = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, self.config.bearer_header_value())
+            .header(HOST, self.config.host_header_value()?)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    /// Calls `POST /api/sessions` and handles both `200` and `409 Conflict` outcomes.
+    pub async fn start_session(
+        &self,
+        req: &StartSessionRequest,
+    ) -> Result<StartSessionOutcome, DeskError> {
+        let url = self.config.http_url("api/sessions")?;
+        let response = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, self.config.bearer_header_value())
+            .header(HOST, self.config.host_header_value()?)
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        if status.is_success() || status.as_u16() == 409 {
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        Err(DeskError::HttpStatus {
+            status: status.as_u16(),
+            message: String::from_utf8_lossy(&bytes).into_owned(),
+        })
+    }
+
+    /// Calls `POST /api/sessions/:id/stop` to stop a running session.
+    pub async fn stop_session(&self, session_id: &str) -> Result<(), DeskError> {
+        let url = self.session_url(session_id, "stop")?;
         let response = self
             .http
             .post(url)

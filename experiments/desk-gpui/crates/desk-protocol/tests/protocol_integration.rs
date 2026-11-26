@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use desk_protocol::{
-    ConnectionState, DeskClient, DeskConfig, DeskError, DiffScope, Item, OutputOrigin, PtyBinding,
-    PtyBindingStore, PtyClient, PtyEvent, RealtimeClient, RealtimeNotice, RealtimeOptions,
-    ResyncReason, SendMessageStatus, SessionStatus, WhenBusy, discover_local_desk,
+    ApprovalDecision, ConnectionState, DeskClient, DeskConfig, DeskError, DiffScope,
+    InboxItemKind, InboxItemStatus, Item, OutputOrigin, PtyBinding, PtyBindingStore, PtyClient,
+    PtyEvent, RealtimeClient, RealtimeNotice, RealtimeOptions, ResyncReason, RuntimeResponse,
+    SendMessageStatus, SessionStatus, StartSessionOutcome, StartSessionRequest, WhenBusy,
+    discover_local_desk,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -37,6 +39,12 @@ struct MockServerState {
     session_message_requests: Vec<(String, Value)>,
     session_interrupts: Vec<String>,
     ws_emit_agent_item_on_seq10: bool,
+    ws_emit_inbox_on_seq10: bool,
+    respond_requests: Vec<(String, Value)>,
+    resolve_requests: Vec<(String, Value)>,
+    dismiss_requests: Vec<Value>,
+    start_session_requests: Vec<Value>,
+    stop_requests: Vec<String>,
 }
 
 impl Default for MockServerState {
@@ -59,6 +67,12 @@ impl Default for MockServerState {
             session_message_requests: Vec::new(),
             session_interrupts: Vec::new(),
             ws_emit_agent_item_on_seq10: false,
+            ws_emit_inbox_on_seq10: false,
+            respond_requests: Vec::new(),
+            resolve_requests: Vec::new(),
+            dismiss_requests: Vec::new(),
+            start_session_requests: Vec::new(),
+            stop_requests: Vec::new(),
         }
     }
 }
@@ -206,6 +220,18 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
                     "lastError": null,
                     "responsive": true
                 },
+                "inbox": [{
+                    "id": "inb-snap-1",
+                    "kind": "approval",
+                    "status": "open",
+                    "priority": "high",
+                    "notify": "needs_you",
+                    "title": "Approve tool",
+                    "sessionId": "sess-1",
+                    "requestId": "req-1",
+                    "createdAt": "2026-11-26T09:00:00.000Z",
+                    "updatedAt": "2026-11-26T09:00:00.000Z"
+                }],
                 "af": {
                     "cards": [{ "key": "card:139", "card_state": "RUNNING", "run": "run-1" }],
                     "runs": [{ "run": "run-1", "project": "proj-1", "desired": "live", "card_state": "RUNNING", "worktree": "/repo" }]
@@ -333,6 +359,166 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
         return;
     }
 
+    if method == "GET" && path == "/api/inbox" {
+        let items = json!([{
+            "id": "inb-1",
+            "kind": "approval",
+            "status": "open",
+            "priority": "high",
+            "notify": "needs_you",
+            "title": "Run deployment check",
+            "sessionId": "sess-1",
+            "requestId": "req-1",
+            "createdAt": "2026-11-26T09:00:00.000Z",
+            "updatedAt": "2026-11-26T09:00:00.000Z"
+        }]);
+        let _ = write_http_response(&mut stream, 200, &items).await;
+        return;
+    }
+
+    if method == "POST" && path == "/api/sessions/sess-1/respond" {
+        let parsed_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        state
+            .lock()
+            .await
+            .respond_requests
+            .push(("sess-1".to_string(), parsed_body));
+        let _ = write_http_response(&mut stream, 200, &json!({ "ok": true })).await;
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/api/inbox/") && path.ends_with("/resolve") {
+        let item_id = path
+            .trim_start_matches("/api/inbox/")
+            .trim_end_matches("/resolve")
+            .to_string();
+        let parsed_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        state
+            .lock()
+            .await
+            .resolve_requests
+            .push((item_id.clone(), parsed_body));
+        if item_id.starts_with("af%3A") || item_id.starts_with("af:") {
+            let _ = write_http_response(
+                &mut stream,
+                409,
+                &json!({
+                    "error": {
+                        "code": "af_inbox_read_only",
+                        "message": "af: inbox items are governed by af verbs"
+                    }
+                }),
+            )
+            .await;
+            return;
+        }
+        let resolved = json!({
+            "id": item_id,
+            "kind": "approval",
+            "status": "resolved",
+            "priority": "high",
+            "notify": "needs_you",
+            "title": "Run deployment check",
+            "createdAt": "2026-11-26T09:00:00.000Z",
+            "updatedAt": "2026-11-26T09:01:00.000Z",
+            "resolvedAt": "2026-11-26T09:01:00.000Z"
+        });
+        let _ = write_http_response(&mut stream, 200, &resolved).await;
+        return;
+    }
+
+    if method == "POST" && path == "/api/inbox/dismiss" {
+        let parsed_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        state
+            .lock()
+            .await
+            .dismiss_requests
+            .push(parsed_body.clone());
+        let ids: Vec<String> = parsed_body
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let non_af: Vec<String> = ids.iter().filter(|id| !id.starts_with("af:")).cloned().collect();
+        let af_ids: Vec<String> = ids.iter().filter(|id| id.starts_with("af:")).cloned().collect();
+        let mut resp = json!({
+            "dismissed": non_af.len(),
+            "ids": non_af,
+            "kept": 0
+        });
+        if !af_ids.is_empty() {
+            resp["skippedAfIds"] = json!(af_ids);
+        }
+        let _ = write_http_response(&mut stream, 200, &resp).await;
+        return;
+    }
+
+    if method == "POST" && path == "/api/sessions" {
+        let parsed_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        state
+            .lock()
+            .await
+            .start_session_requests
+            .push(parsed_body.clone());
+        if parsed_body.get("purpose").and_then(Value::as_str) == Some("conflict-trigger") {
+            let _ = write_http_response(
+                &mut stream,
+                409,
+                &json!({
+                    "status": "conflict",
+                    "conflictId": "conf-42",
+                    "existing": [{
+                        "kind": "session",
+                        "id": "sess-1",
+                        "sessionId": "sess-1",
+                        "projectId": "proj-1",
+                        "purpose": "Already running",
+                        "workKey": "issue:139",
+                        "status": "running",
+                        "startedAt": "2026-11-26T09:00:00.000Z"
+                    }]
+                }),
+            )
+            .await;
+            return;
+        }
+        let _ = write_http_response(
+            &mut stream,
+            200,
+            &json!({
+                "status": "started",
+                "sessionId": "sess-new-1"
+            }),
+        )
+        .await;
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/api/sessions/") && path.ends_with("/stop") {
+        let session_id = path
+            .trim_start_matches("/api/sessions/")
+            .trim_end_matches("/stop")
+            .to_string();
+        state.lock().await.stop_requests.push(session_id.clone());
+        let _ = write_http_response(
+            &mut stream,
+            200,
+            &json!({
+                "id": session_id,
+                "status": "stopped",
+                "cwd": "/repo",
+                "provider": "fake"
+            }),
+        )
+        .await;
+        return;
+    }
+
     let _ = write_http_response(&mut stream, 404, &json!({ "error": "not_found" })).await;
 }
 
@@ -415,7 +601,7 @@ async fn handle_realtime_ws(
             continue;
         }
         let from_seq = msg.get("fromSeq").and_then(Value::as_u64).unwrap_or(0);
-        let (drop_first, trigger_resync, emit_agent_item) = {
+        let (drop_first, trigger_resync, emit_agent_item, emit_inbox) = {
             let mut g = state.lock().await;
             g.ws_subscribes.push(from_seq);
             let d = g.ws_drop_on_first_subscribe && conn_num == 1;
@@ -424,11 +610,44 @@ async fn handle_realtime_ws(
                 g.ws_trigger_resync_once = false;
                 g.snapshot_seq = 20;
             }
-            (d, r, g.ws_emit_agent_item_on_seq10)
+            (
+                d,
+                r,
+                g.ws_emit_agent_item_on_seq10,
+                g.ws_emit_inbox_on_seq10,
+            )
         };
         notify.notify_waiters();
 
         if from_seq == 10 {
+            if emit_inbox {
+                let inbox_msg = json!({
+                    "type": "inbox",
+                    "items": [
+                        {
+                            "id": "inb-ws-1",
+                            "kind": "message",
+                            "status": "open",
+                            "priority": "normal",
+                            "notify": "automation",
+                            "title": "Automation complete",
+                            "createdAt": "2026-11-26T09:01:00.000Z",
+                            "updatedAt": "2026-11-26T09:01:00.000Z"
+                        },
+                        {
+                            "id": "af:run-1:hold",
+                            "kind": "triage",
+                            "status": "open",
+                            "priority": "high",
+                            "notify": "needs_you",
+                            "title": "Run held",
+                            "createdAt": "2026-11-26T09:01:00.000Z",
+                            "updatedAt": "2026-11-26T09:01:00.000Z"
+                        }
+                    ]
+                });
+                let _ = write.send(Message::Text(inbox_msg.to_string().into())).await;
+            }
             let mut events = vec![
                 json!({
                     "seq": 11,
@@ -1163,4 +1382,143 @@ async fn pty_open_new_starts_live_without_affecting_strict_attach() {
     assert_eq!(g.pty_requests_without_id, 1);
     assert!(g.pty_requests[0].contains("sessionId=sess-1"));
     assert_eq!(g.pty_kill_count, 0);
+}
+
+#[tokio::test]
+async fn inbox_ws_updates_and_rest_actions_preserve_server_errors() {
+    let state = Arc::new(Mutex::new(MockServerState {
+        ws_emit_inbox_on_seq10: true,
+        ..Default::default()
+    }));
+    let (url, _) = spawn_mock_server(state.clone()).await;
+    let cfg = DeskConfig::new(&url, TEST_TOKEN).unwrap();
+    let client = DeskClient::new(cfg).unwrap();
+
+    let listed = client.list_inbox().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].kind, InboxItemKind::Approval);
+
+    client
+        .respond_session_request(
+            "sess-1",
+            "req-1",
+            RuntimeResponse::Approval {
+                decision: ApprovalDecision::AllowOnce,
+                message: Some("approved from gpui".to_string()),
+                decided_by: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let resolved = client
+        .resolve_inbox_item("inb-1", json!({ "status": "resolved", "note": "ok" }))
+        .await
+        .unwrap();
+    assert_eq!(resolved.status, InboxItemStatus::Resolved);
+
+    let af_err = client
+        .resolve_inbox_item("af:run-1:hold", json!({ "status": "resolved" }))
+        .await
+        .unwrap_err();
+    match af_err {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 409);
+            assert!(message.contains("af_inbox_read_only"));
+        }
+        other => panic!("expected HttpStatus 409, got {other:?}"),
+    }
+
+    let dismissed = client
+        .dismiss_inbox_items(
+            vec!["inb-ws-1".to_string(), "af:run-1:hold".to_string()],
+            Some("bulk".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dismissed.dismissed, 1);
+    assert_eq!(dismissed.ids, vec!["inb-ws-1".to_string()]);
+    assert_eq!(
+        dismissed.skipped_af_ids,
+        Some(vec!["af:run-1:hold".to_string()])
+    );
+
+    let realtime = RealtimeClient::new(client);
+    let handle = realtime.start().await.unwrap();
+    let state_rx = handle.state();
+    let mut notices = handle.subscribe_notices();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_inbox_notice = false;
+    while tokio::time::Instant::now() < deadline {
+        if state_rx.borrow().inbox.len() == 2 {
+            break;
+        }
+        if let Ok(RealtimeNotice::InboxUpdated { open_count: 2 }) =
+            tokio::time::timeout(Duration::from_millis(30), notices.recv())
+                .await
+                .unwrap_or(Err(tokio::sync::broadcast::error::RecvError::Closed))
+        {
+            saw_inbox_notice = true;
+        }
+    }
+    assert_eq!(state_rx.borrow().inbox.len(), 2);
+    assert_eq!(state_rx.borrow().inbox[0].id, "inb-ws-1");
+    assert!(state_rx.borrow().inbox[1].is_af_managed());
+    let _ = saw_inbox_notice;
+    handle.shutdown().await;
+
+    let g = state.lock().await;
+    assert_eq!(g.respond_requests.len(), 1);
+    assert_eq!(g.resolve_requests.len(), 2);
+    assert_eq!(g.dismiss_requests.len(), 1);
+}
+
+#[tokio::test]
+async fn start_session_handles_200_409_conflict_and_stop_session() {
+    let state = Arc::new(Mutex::new(MockServerState::default()));
+    let (url, _) = spawn_mock_server(state.clone()).await;
+    let cfg = DeskConfig::new(&url, TEST_TOKEN).unwrap();
+    let client = DeskClient::new(cfg).unwrap();
+
+    let started = client
+        .start_session(&StartSessionRequest {
+            project_id: Some("proj-1".to_string()),
+            provider: Some("fake".to_string()),
+            purpose: Some("Add P3 modal".to_string()),
+            title: Some("P3 Modal".to_string()),
+            text: Some("Build it".to_string()),
+            create_worktree: Some(true),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        started,
+        StartSessionOutcome::Started { session_id, .. } if session_id == "sess-new-1"
+    ));
+
+    let conflict = client
+        .start_session(&StartSessionRequest {
+            project_id: Some("proj-1".to_string()),
+            provider: Some("auto".to_string()),
+            purpose: Some("conflict-trigger".to_string()),
+            title: None,
+            text: None,
+            create_worktree: Some(false),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        conflict,
+        StartSessionOutcome::Conflict {
+            conflict_id: Some(cid),
+            existing
+        } if cid == "conf-42" && existing.len() == 1
+    ));
+
+    client.stop_session("sess-new-1").await.unwrap();
+
+    let g = state.lock().await;
+    assert_eq!(g.start_session_requests.len(), 2);
+    assert_eq!(g.stop_requests, vec!["sess-new-1".to_string()]);
 }

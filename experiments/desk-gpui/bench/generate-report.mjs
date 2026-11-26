@@ -45,10 +45,14 @@ function main() {
   const p1Path = join(BENCH_DIR, "p1-gpui-samples.json");
   const p2Path = join(BENCH_DIR, "p2-gpui-samples.json");
   const p2E2ePath = join(BENCH_DIR, "p2-e2e-results.json");
+  const p3Path = join(BENCH_DIR, "p3-gpui-samples.json");
+  const p3E2ePath = join(BENCH_DIR, "p3-e2e-results.json");
   const p0 = JSON.parse(readFileSync(p0Path, "utf8"));
   const p1 = JSON.parse(readFileSync(p1Path, "utf8"));
   const p2 = existsSync(p2Path) ? JSON.parse(readFileSync(p2Path, "utf8")) : null;
   const p2E2e = existsSync(p2E2ePath) ? JSON.parse(readFileSync(p2E2ePath, "utf8")) : null;
+  const p3 = existsSync(p3Path) ? JSON.parse(readFileSync(p3Path, "utf8")) : null;
+  const p3E2e = existsSync(p3E2ePath) ? JSON.parse(readFileSync(p3E2ePath, "utf8")) : null;
 
   const gpuiSizeMb = roundNum(statSync(p1.gpuiBinary).size / (1024 * 1024), 2);
   const electronVer = (() => {
@@ -256,6 +260,78 @@ function main() {
       }
     : null;
 
+  const p3NonRegression = p3
+    ? {
+        gpuiBinarySizeMb: roundNum(statSync(p3.gpuiBinary).size / (1024 * 1024), 2),
+        runs: p3.runs,
+        comparisons: {
+          windowOpenMs: {
+            p0: p0s.warmFirstWindowMs.median,
+            p1: p1s.windowOpenMs.median,
+            p2: p2 ? p2.summary.windowOpenMs.median : null,
+            p3: p3.summary.windowOpenMs.median,
+            p3VsP2DeltaPct: p2 ? pctDelta(p2.summary.windowOpenMs.median, p3.summary.windowOpenMs.median) : "n/a",
+            p3VsP1DeltaPct: pctDelta(p1s.windowOpenMs.median, p3.summary.windowOpenMs.median),
+            p3VsP0DeltaPct: pctDelta(p0s.warmFirstWindowMs.median, p3.summary.windowOpenMs.median),
+          },
+          taskListReadyMs: {
+            p0: p0s.warmInteractiveMs.median,
+            p1: p1s.taskListReadyMs.median,
+            p2: p2 ? p2.summary.taskListReadyMs.median : null,
+            p3: p3.summary.taskListReadyMs.median,
+            p3VsP2DeltaPct: p2 ? pctDelta(p2.summary.taskListReadyMs.median, p3.summary.taskListReadyMs.median) : "n/a",
+            p3VsP1DeltaPct: pctDelta(p1s.taskListReadyMs.median, p3.summary.taskListReadyMs.median),
+            p3VsP0DeltaPct: pctDelta(p0s.warmInteractiveMs.median, p3.summary.taskListReadyMs.median),
+          },
+          largeDiffOpenMs: {
+            p0: p0s.largeDiffOpenMs.median,
+            p1: p1s.largeDiffOpenMs.median,
+            p2: p2 ? p2.summary.largeDiffOpenMs.median : null,
+            p3: p3.summary.largeDiffOpenMs.median,
+            p3VsP2DeltaPct: p2 ? pctDelta(p2.summary.largeDiffOpenMs.median, p3.summary.largeDiffOpenMs.median) : "n/a",
+            p3VsP1DeltaPct: pctDelta(p1s.largeDiffOpenMs.median, p3.summary.largeDiffOpenMs.median),
+            p3VsP0DeltaPct: pctDelta(p0s.largeDiffOpenMs.median, p3.summary.largeDiffOpenMs.median),
+          },
+          terminalFirstOutputMs: {
+            p0: p0s.terminalFirstOutputMs.median,
+            p1: p1s.terminalFirstOutputMs.median,
+            p2: p2 ? p2.summary.terminalFirstOutputMs.median : null,
+            p3: p3.summary.terminalFirstOutputMs.median,
+            p3VsP2DeltaPct: p2 ? pctDelta(p2.summary.terminalFirstOutputMs.median, p3.summary.terminalFirstOutputMs.median) : "n/a",
+            p3VsP1DeltaPct: pctDelta(p1s.terminalFirstOutputMs.median, p3.summary.terminalFirstOutputMs.median),
+            p3VsP0DeltaPct: pctDelta(p0s.terminalFirstOutputMs.median, p3.summary.terminalFirstOutputMs.median),
+          },
+          terminalInputEchoMs: {
+            p0: p0s.terminalInputEchoMs.median,
+            p1: p1s.terminalInputEchoMs.median,
+            p2: p2 ? p2.summary.terminalInputEchoMs.median : null,
+            p3: p3.summary.terminalInputEchoMs.median,
+            p3VsP2DeltaPct: p2 ? pctDelta(p2.summary.terminalInputEchoMs.median, p3.summary.terminalInputEchoMs.median) : "n/a",
+            p3VsP1DeltaPct: pctDelta(p1s.terminalInputEchoMs.median, p3.summary.terminalInputEchoMs.median),
+            p3VsP0DeltaPct: pctDelta(p0s.terminalInputEchoMs.median, p3.summary.terminalInputEchoMs.median),
+          },
+          desktopClientRssMb: {
+            p0: p0s.activeWorkspaceMemory.desktopTotalRssMb.median,
+            p1: p1s.activeWorkspaceMemory.desktopTotalRssMb.median,
+            p2: p2 ? p2.summary.activeWorkspaceMemory.desktopTotalRssMb.median : null,
+            p3: p3.summary.activeWorkspaceMemory.desktopTotalRssMb.median,
+            p3VsP2DeltaPct: p2 ? pctDelta(p2.summary.activeWorkspaceMemory.desktopTotalRssMb.median, p3.summary.activeWorkspaceMemory.desktopTotalRssMb.median) : "n/a",
+            p3VsP1DeltaPct: pctDelta(p1s.activeWorkspaceMemory.desktopTotalRssMb.median, p3.summary.activeWorkspaceMemory.desktopTotalRssMb.median),
+            p3VsP0DeltaPct: pctDelta(p0s.activeWorkspaceMemory.desktopTotalRssMb.median, p3.summary.activeWorkspaceMemory.desktopTotalRssMb.median),
+          },
+          desktopClientPhysFootprintMb: {
+            p0: p0s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            p1: p1s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            p2: p2 ? p2.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median : null,
+            p3: p3.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            p3VsP2DeltaPct: p2 ? pctDelta(p2.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median, p3.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median) : "n/a",
+            p3VsP1DeltaPct: pctDelta(p1s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median, p3.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median),
+            p3VsP0DeltaPct: pctDelta(p0s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median, p3.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median),
+          },
+        },
+      }
+    : null;
+
   const rawSamples = {
     schemaVersion: "desk-gpui-bench-raw/1",
     generatedAt: new Date().toISOString(),
@@ -266,6 +342,8 @@ function main() {
     p1Gpui: p1,
     ...(p2 ? { p2Gpui: p2, p2NonRegression } : {}),
     ...(p2E2e ? { p2E2e } : {}),
+    ...(p3 ? { p3Gpui: p3, p3NonRegression } : {}),
+    ...(p3E2e ? { p3E2e } : {}),
   };
 
   writeFileSync(join(BENCH_DIR, "raw-samples.json"), `${JSON.stringify(rawSamples, null, 2)}\n`);
@@ -449,6 +527,37 @@ ${
 - **Zero-flag \`AFDESK_HOME\` Auto-Discovery:** \`passed=${p2E2e.zeroFlagAutoDiscovery.passed}\`, \`auto_discovered=${p2E2e.zeroFlagAutoDiscovery.report.auto_discovered}\`, \`task_list_ready_ms=${roundNum(p2E2e.zeroFlagAutoDiscovery.report.task_list_ready_ms)}\`, \`thread_item_count=${p2E2e.zeroFlagAutoDiscovery.report.thread_item_count}\`, \`diff_file_count=${p2E2e.zeroFlagAutoDiscovery.report.diff_file_count}\`.
 - **Thread Message Send & Reload:** \`passed=${p2E2e.threadSendAndReload.passed}\` (\`beforeItems=${p2E2e.threadSendAndReload.beforeItemCount}\` → \`afterItems=${p2E2e.threadSendAndReload.afterItemCount}\`, \`turns=${p2E2e.threadSendAndReload.beforeTurnCount}\` → \`${p2E2e.threadSendAndReload.afterTurnCount}\`, GPUI reload \`thread_item_count=${p2E2e.threadSendAndReload.gpuiReloadReport.thread_item_count}\`).
 - **Zero-flag Window-Close & Relaunch PTY Reattach:** \`passed=${p2E2e.autoDiscoveryPtyReattach.passed}\` (PID ${p2E2e.autoDiscoveryPtyReattach.pid1} killed → PID ${p2E2e.autoDiscoveryPtyReattach.pid2} zero-flag relaunched via \`gpui-pty-bindings.json\` to \`ptyId=${p2E2e.autoDiscoveryPtyReattach.ptyId}\`, \`runnerPtyPid=${p2E2e.autoDiscoveryPtyReattach.runnerPtyPid}\`, pre/post markers \`1\`/\`1\`, negative invalid-\`ptyId\` check \`passed=${p2E2e.autoDiscoveryPtyReattach.negativeInvalidPtyCheck.passed}\`).`
+    : ""
+}
+`
+    : ""
+}${
+  p3 && p3NonRegression
+    ? `
+---
+
+## 9. P3 Daily-Driver Non-Regression Comparison (P0 Electron vs P1 GPUI vs P2 GPUI vs P3 GPUI, n = ${p3.runs} runs)
+
+P3 adds the live \`InboxPane\` (\`Cmd+5\`, approvals/questions/dismiss/resolve with \`af:\` read-only guard), \`NewSessionModal\` (\`Cmd+N\`, Korean IME composer + conflict resolution), Stop button, and the unsigned macOS \`AgentFlow Desk GPUI.app\` bundle + \`launch-real-desk.sh\`. Binary size: **${p3NonRegression.gpuiBinarySizeMb} MB**.
+
+| Metric | P0 Electron (Median) | P1 GPUI (Median) | P2 GPUI (Median) | P3 GPUI (Median) | P3 vs P2 | P3 vs P0 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Warm startup → window open | ${p3NonRegression.comparisons.windowOpenMs.p0} ms | ${p3NonRegression.comparisons.windowOpenMs.p1} ms | ${p3NonRegression.comparisons.windowOpenMs.p2 ?? "n/a"} ms | ${p3NonRegression.comparisons.windowOpenMs.p3} ms | ${p3NonRegression.comparisons.windowOpenMs.p3VsP2DeltaPct} | ${p3NonRegression.comparisons.windowOpenMs.p3VsP0DeltaPct} |
+| Warm startup → task-list interactive | ${p3NonRegression.comparisons.taskListReadyMs.p0} ms | ${p3NonRegression.comparisons.taskListReadyMs.p1} ms | ${p3NonRegression.comparisons.taskListReadyMs.p2 ?? "n/a"} ms | ${p3NonRegression.comparisons.taskListReadyMs.p3} ms | ${p3NonRegression.comparisons.taskListReadyMs.p3VsP2DeltaPct} | ${p3NonRegression.comparisons.taskListReadyMs.p3VsP0DeltaPct} |
+| Large diff open (20 files, 5,400+ lines) | ${p3NonRegression.comparisons.largeDiffOpenMs.p0} ms | ${p3NonRegression.comparisons.largeDiffOpenMs.p1} ms | ${p3NonRegression.comparisons.largeDiffOpenMs.p2 ?? "n/a"} ms | ${p3NonRegression.comparisons.largeDiffOpenMs.p3} ms | ${p3NonRegression.comparisons.largeDiffOpenMs.p3VsP2DeltaPct} | ${p3NonRegression.comparisons.largeDiffOpenMs.p3VsP0DeltaPct} |
+| Terminal first output | ${p3NonRegression.comparisons.terminalFirstOutputMs.p0} ms | ${p3NonRegression.comparisons.terminalFirstOutputMs.p1} ms | ${p3NonRegression.comparisons.terminalFirstOutputMs.p2 ?? "n/a"} ms | ${p3NonRegression.comparisons.terminalFirstOutputMs.p3} ms | ${p3NonRegression.comparisons.terminalFirstOutputMs.p3VsP2DeltaPct} | ${p3NonRegression.comparisons.terminalFirstOutputMs.p3VsP0DeltaPct} |
+| Terminal input echo | ${p3NonRegression.comparisons.terminalInputEchoMs.p0} ms | ${p3NonRegression.comparisons.terminalInputEchoMs.p1} ms | ${p3NonRegression.comparisons.terminalInputEchoMs.p2 ?? "n/a"} ms | ${p3NonRegression.comparisons.terminalInputEchoMs.p3} ms | ${p3NonRegression.comparisons.terminalInputEchoMs.p3VsP2DeltaPct} | ${p3NonRegression.comparisons.terminalInputEchoMs.p3VsP0DeltaPct} |
+| Active Desktop Client RSS (\`ps\`) | ${p3NonRegression.comparisons.desktopClientRssMb.p0} MB | ${p3NonRegression.comparisons.desktopClientRssMb.p1} MB | ${p3NonRegression.comparisons.desktopClientRssMb.p2 ?? "n/a"} MB | ${p3NonRegression.comparisons.desktopClientRssMb.p3} MB | ${p3NonRegression.comparisons.desktopClientRssMb.p3VsP2DeltaPct} | ${p3NonRegression.comparisons.desktopClientRssMb.p3VsP0DeltaPct} |
+| Active Desktop Client \`phys_footprint\` | ${p3NonRegression.comparisons.desktopClientPhysFootprintMb.p0} MB | ${p3NonRegression.comparisons.desktopClientPhysFootprintMb.p1} MB | ${p3NonRegression.comparisons.desktopClientPhysFootprintMb.p2 ?? "n/a"} MB | ${p3NonRegression.comparisons.desktopClientPhysFootprintMb.p3} MB | ${p3NonRegression.comparisons.desktopClientPhysFootprintMb.p3VsP2DeltaPct} | ${p3NonRegression.comparisons.desktopClientPhysFootprintMb.p3VsP0DeltaPct} |
+
+${
+  p3E2e
+    ? `### P3 Automated Daily-Driver E2E Checks (\`bench-p3-e2e.mjs\`)
+- **Overall Status:** **${p3E2e.passed ? "PASS" : "FAIL"}**
+- **Zero-flag \`AFDESK_HOME\` + INBOX + PTY:** \`passed=${p3E2e.zeroFlagInboxAndPty.passed}\`, \`auto_discovered=${p3E2e.zeroFlagInboxAndPty.report.auto_discovered}\`, \`inbox_open_count=${p3E2e.zeroFlagInboxAndPty.report.inbox_open_count}\`, \`thread_item_count=${p3E2e.zeroFlagInboxAndPty.report.thread_item_count}\`, \`diff_file_count=${p3E2e.zeroFlagInboxAndPty.report.diff_file_count}\`, \`pty_attached=${p3E2e.zeroFlagInboxAndPty.report.pty_attached}\`.
+- **New Session & Inbox Dismiss:** \`passed=${p3E2e.newSessionAndInboxDismiss.passed}\` (\`sessions=${p3E2e.newSessionAndInboxDismiss.beforeSessions}\` → \`${p3E2e.newSessionAndInboxDismiss.afterSessions}\`, \`inbox=${p3E2e.newSessionAndInboxDismiss.beforeInbox}\` → \`${p3E2e.newSessionAndInboxDismiss.afterInbox}\`, GPUI \`inbox_open_count=${p3E2e.newSessionAndInboxDismiss.gpuiAfterDismissReport.inbox_open_count}\`).
+- **PTY Reattach & Negative Invalid-\`ptyId\`:** \`passed=${p3E2e.ptyReattach.passed}\` (PID ${p3E2e.ptyReattach.pid1} killed → PID ${p3E2e.ptyReattach.pid2} zero-flag relaunched to \`ptyId=${p3E2e.ptyReattach.ptyId}\`, \`runnerPtyPid=${p3E2e.ptyReattach.runnerPtyPid}\`, pre/post markers \`1\`/\`1\`, negative check \`passed=${p3E2e.ptyReattach.negativeInvalidPtyCheck.passed}\`).
+- **macOS \`.app\` Bundle Smoke:** \`passed=${p3E2e.macAppBundle.passed}\` (\`--help\` exited 0, zero-flag \`auto_discovered=${p3E2e.macAppBundle.smokeReport.auto_discovered}\`, \`inbox_open_count=${p3E2e.macAppBundle.smokeReport.inbox_open_count}\`, \`diff_file_count=${p3E2e.macAppBundle.smokeReport.diff_file_count}\`).`
     : ""
 }
 `

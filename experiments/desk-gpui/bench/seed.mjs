@@ -587,6 +587,49 @@ echo '{"ok":true}'
     `turn-${primarySessionId}-1`,
     nowIso,
   );
+
+  // Seed 2 open inbox_items (1 approval linked to bench-sess-01 + 1 dismissible message notice).
+  const insertInbox = db.prepare(
+    `INSERT OR REPLACE INTO inbox_items (
+      id, kind, status, priority, notify, title, body, project_id, session_id,
+      thread_id, item_id, request_id, attempts, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  insertInbox.run(
+    "bench-inbox-approval-01",
+    "approval",
+    "open",
+    "high",
+    "needs_you",
+    "Approve benchmark workspace check",
+    "Simulated approval request linked to bench-sess-01 for P3 INBOX verification.",
+    projectId,
+    primarySessionId,
+    `thr-${primarySessionId}`,
+    `item-${primarySessionId}-1`,
+    "req-bench-01",
+    1,
+    nowIso,
+    nowIso,
+  );
+  insertInbox.run(
+    "bench-inbox-notice-01",
+    "message",
+    "open",
+    "normal",
+    "needs_you",
+    "Benchmark workspace notice",
+    "Dismissible non-af notice item for P3 INBOX E2E.",
+    projectId,
+    primarySessionId,
+    null,
+    null,
+    null,
+    1,
+    nowIso,
+    nowIso,
+  );
+
   db.exec("COMMIT");
   db.close();
 

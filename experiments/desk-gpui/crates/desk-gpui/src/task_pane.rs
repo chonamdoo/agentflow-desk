@@ -26,6 +26,7 @@ pub enum TaskEntry {
 }
 
 pub type SessionSelectHandler = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+pub type NewSessionHandler = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 pub struct TaskListPane {
     pub focus_handle: FocusHandle,
@@ -39,10 +40,15 @@ pub struct TaskListPane {
     pub error_message: Option<String>,
     scroll_handle: UniformListScrollHandle,
     on_select_session: SessionSelectHandler,
+    on_new_session: NewSessionHandler,
 }
 
 impl TaskListPane {
-    pub fn new(cx: &mut Context<Self>, on_select_session: SessionSelectHandler) -> Self {
+    pub fn new(
+        cx: &mut Context<Self>,
+        on_select_session: SessionSelectHandler,
+        on_new_session: NewSessionHandler,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             runs: Vec::new(),
@@ -55,6 +61,7 @@ impl TaskListPane {
             error_message: None,
             scroll_handle: UniformListScrollHandle::new(),
             on_select_session,
+            on_new_session,
         }
     }
 
@@ -192,11 +199,32 @@ impl Render for TaskListPane {
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .justify_between()
                             .text_xs()
                             .text_color(rgb(0x8b949e))
-                            .child(format!("seq: {}", self.seq))
-                            .child(format!("resync: {}", self.resync_count)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(format!("seq: {}", self.seq))
+                                    .child(format!("resync: {}", self.resync_count)),
+                            )
+                            .child(
+                                div()
+                                    .id("tasks-new-session-btn")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(0x238636))
+                                    .hover(|s| s.bg(rgb(0x2ea043)))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        (this.on_new_session)();
+                                    }))
+                                    .child("+ New Session"),
+                            ),
                     ),
             );
 

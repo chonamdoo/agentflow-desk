@@ -104,6 +104,7 @@ async function main() {
     diffFiles: fixture.expectedFileCount,
     diffAddedLines: fixture.expectedAddedLines,
     baseSha: fixture.baseSha,
+    inboxOpenItems: 2,
     zeroFlagLaunchCommand: `AFDESK_HOME=${shellQuote(fixture.homeDir)} ${shellQuote(GPUI_BIN)}`,
     reattachScript,
   };

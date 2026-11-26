@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+use crate::inbox::InboxItem;
+
 fn default_true() -> bool {
     true
 }
@@ -28,7 +30,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub archived_session_counts: HashMap<String, u64>,
     #[serde(default)]
-    pub inbox: Vec<Value>,
+    pub inbox: Vec<InboxItem>,
     #[serde(default)]
     pub af_inbox_version: Option<Value>,
     #[serde(default)]
@@ -471,7 +473,7 @@ pub enum WsServerMessage {
         update: Value,
     },
     Inbox {
-        items: Vec<Value>,
+        items: Vec<InboxItem>,
         #[serde(default, rename = "afInboxVersion")]
         af_inbox_version: Option<Value>,
     },

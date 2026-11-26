@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::inbox::InboxItem;
 use crate::types::{Project, RawEventEnvelope, Session, Snapshot};
 
 /// Connection lifecycle state for `/ws` realtime synchronization.
@@ -18,6 +19,7 @@ pub enum ConnectionState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeskState {
     pub snapshot: Option<Snapshot>,
+    pub inbox: Vec<InboxItem>,
     pub last_seq: u64,
     pub connection: ConnectionState,
     pub resync_count: u64,
@@ -28,6 +30,7 @@ impl Default for DeskState {
     fn default() -> Self {
         Self {
             snapshot: None,
+            inbox: Vec::new(),
             last_seq: 0,
             connection: ConnectionState::Disconnected,
             resync_count: 0,
@@ -76,7 +79,7 @@ pub fn apply_domain_event(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> Ap
         "projects.reordered" => apply_projects_reordered(snapshot, &raw.payload),
         "session.created" => apply_session_event(snapshot, &raw.payload, true),
         "session.updated" => apply_session_event(snapshot, &raw.payload, false),
-        "inbox.created" | "inbox.updated" => apply_value_upsert(&mut snapshot.inbox, &raw.payload, "item"),
+        "inbox.created" | "inbox.updated" => apply_inbox_upsert(snapshot, &raw.payload),
         "automation.saved" => apply_value_upsert(&mut snapshot.automations, &raw.payload, "automation"),
         "automation.deleted" => apply_automation_deleted(snapshot, &raw.payload),
         "settings.updated" => apply_settings_updated(snapshot, &raw.payload),
@@ -233,12 +236,23 @@ fn apply_project_rekeyed(snapshot: &mut Snapshot, payload: &Value) -> bool {
     }
 
     for item in &mut snapshot.inbox {
-        if let Some(obj) = item.as_object_mut()
-            && obj.get("projectId").and_then(Value::as_str) == Some(rekey.from_id.as_str())
-        {
-            obj.insert("projectId".to_string(), Value::String(rekey.to_id.clone()));
+        if item.project_id.as_deref() == Some(rekey.from_id.as_str()) {
+            item.project_id = Some(rekey.to_id.clone());
         }
     }
+    true
+}
+
+#[derive(Deserialize)]
+struct InboxItemPayload {
+    item: InboxItem,
+}
+
+fn apply_inbox_upsert(snapshot: &mut Snapshot, payload: &Value) -> bool {
+    let Ok(parsed) = serde_json::from_value::<InboxItemPayload>(payload.clone()) else {
+        return false;
+    };
+    upsert_by_id(&mut snapshot.inbox, parsed.item, |i| i.id.as_str());
     true
 }
 

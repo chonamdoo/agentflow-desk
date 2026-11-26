@@ -16,8 +16,10 @@ pub mod config;
 pub mod diff;
 pub mod discovery;
 pub mod error;
+pub mod inbox;
 pub mod pty;
 pub mod realtime;
+pub mod sessions;
 pub mod state;
 pub mod transcript;
 pub mod types;
@@ -31,11 +33,16 @@ pub use diff::{
 };
 pub use discovery::{DiscoveredDesk, discover_local_desk, resolve_desk_home, resolve_desk_home_with};
 pub use error::DeskError;
+pub use inbox::{
+    ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem, InboxItemKind,
+    InboxItemStatus, InboxNotify, InboxPriority, RuntimeResponse,
+};
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,
     PtyEvent, ScrollbackTracker, TERMINAL_CONTROL_PREFIX, parse_pty_text_frame,
 };
 pub use realtime::{RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions};
+pub use sessions::{StartSessionOutcome, StartSessionRequest, WorkSummary};
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
 pub use transcript::{
     ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields, ReasoningItemFields,

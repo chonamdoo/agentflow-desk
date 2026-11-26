@@ -4,6 +4,8 @@ mod cli;
 mod composer;
 mod diff_pane;
 mod ime;
+mod inbox_pane;
+mod new_session_modal;
 mod task_pane;
 mod terminal;
 mod thread_pane;
@@ -13,10 +15,12 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use desk_protocol::{ConnectionState, DeskState, DiffScope, PtyEvent};
+use desk_protocol::{
+    ConnectionState, DeskState, DiffScope, InboxItemStatus, PtyEvent, StartSessionOutcome,
+};
 use gpui::{
     App, Application, Bounds, Context, Entity, KeyBinding, ParentElement, Styled, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+    WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::backend::{
@@ -25,6 +29,10 @@ use crate::backend::{
 use crate::bench::BenchTracker;
 use crate::cli::{Args, CliDiffScope};
 use crate::diff_pane::{DiffPane, DiffScopeChoice};
+use crate::inbox_pane::{InboxItemView, InboxPane};
+use crate::new_session_modal::{
+    NewSessionModal, NewSessionPaste, ProjectOption, format_conflict_feedback,
+};
 use crate::task_pane::{TaskListPane, TaskRunItem, TaskSessionItem};
 use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
 use crate::thread_pane::{ComposerPaste, ThreadPane};
@@ -36,6 +44,8 @@ actions!(
         FocusThread,
         FocusTerminal,
         FocusDiff,
+        FocusInbox,
+        OpenNewSession,
         CloseWindow,
         QuitApp
     ]
@@ -45,6 +55,7 @@ actions!(
 enum CenterMode {
     Thread,
     Terminal,
+    Inbox,
 }
 
 struct TerminalTabEntry {
@@ -60,7 +71,11 @@ struct DeskApp {
     args: Args,
     task_pane: Entity<TaskListPane>,
     thread_pane: Entity<ThreadPane>,
+    inbox_pane: Entity<InboxPane>,
     diff_pane: Entity<DiffPane>,
+    new_session_modal: Entity<NewSessionModal>,
+    show_new_session_modal: bool,
+    pending_modal_focus: bool,
     terminal_tabs: Vec<TerminalTabEntry>,
     active_tab_id: Option<u64>,
     next_tab_id: u64,
@@ -92,11 +107,15 @@ impl DeskApp {
         };
 
         let task_ui_tx = backend.ui_tx.clone();
+        let task_new_tx = backend.ui_tx.clone();
         let task_pane = cx.new(|cx| {
             TaskListPane::new(
                 cx,
                 Arc::new(move |sid| {
                     let _ = task_ui_tx.try_send(BackendMsg::SelectSession(sid));
+                }),
+                Arc::new(move || {
+                    let _ = task_new_tx.try_send(BackendMsg::OpenNewSessionModal);
                 }),
             )
         });
@@ -108,6 +127,8 @@ impl DeskApp {
         let sid_for_send = session_slot.clone();
         let backend_for_interrupt = backend.clone();
         let sid_for_interrupt = session_slot.clone();
+        let backend_for_stop = backend.clone();
+        let sid_for_stop = session_slot.clone();
         let thread_pane = cx.new(|cx| {
             ThreadPane::new(
                 cx,
@@ -120,6 +141,29 @@ impl DeskApp {
                     if let Some(sid) = sid_for_interrupt.lock().expect("sid").clone() {
                         backend_for_interrupt.interrupt_session(sid);
                     }
+                }),
+                Arc::new(move || {
+                    if let Some(sid) = sid_for_stop.lock().expect("sid").clone() {
+                        backend_for_stop.stop_session(sid);
+                    }
+                }),
+            )
+        });
+
+        let backend_for_decide = backend.clone();
+        let backend_for_dismiss = backend.clone();
+        let jump_ui_tx = backend.ui_tx.clone();
+        let inbox_pane = cx.new(|cx| {
+            InboxPane::new(
+                cx,
+                Arc::new(move |item, approve| {
+                    backend_for_decide.decide_inbox(item, approve);
+                }),
+                Arc::new(move |id| {
+                    backend_for_dismiss.dismiss_inbox(id);
+                }),
+                Arc::new(move |sid| {
+                    let _ = jump_ui_tx.try_send(BackendMsg::SelectSession(sid));
                 }),
             )
         });
@@ -139,6 +183,22 @@ impl DeskApp {
             )
         });
 
+        let backend_for_modal = backend.clone();
+        let modal_close_tx = backend.ui_tx.clone();
+        let new_session_modal = cx.new(|cx| {
+            NewSessionModal::new(
+                cx,
+                Arc::new(move |submit| {
+                    backend_for_modal.start_session(submit);
+                }),
+                Arc::new(move || {
+                    let _ = modal_close_tx.try_send(BackendMsg::SessionStarted(Ok(
+                        StartSessionOutcome::Skipped,
+                    )));
+                }),
+            )
+        });
+
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
         } else {
@@ -149,7 +209,11 @@ impl DeskApp {
             args: args.clone(),
             task_pane,
             thread_pane,
+            inbox_pane,
             diff_pane,
+            new_session_modal,
+            show_new_session_modal: false,
+            pending_modal_focus: false,
             terminal_tabs: Vec::new(),
             active_tab_id: None,
             next_tab_id: 1,
@@ -184,6 +248,7 @@ impl DeskApp {
                     tab.pane.read(cx).focus_handle.focus(window);
                 }
             }
+            CenterMode::Inbox => app.inbox_pane.read(cx).focus_handle.focus(window),
         }
 
         cx.spawn(async move |this, cx| {
@@ -215,7 +280,14 @@ impl DeskApp {
         app
     }
 
-    fn alloc_tab(&mut self, label: String, slot_key: Option<String>, save_default: bool, target_pty_id: Option<String>, cx: &mut Context<Self>) -> u64 {
+    fn alloc_tab(
+        &mut self,
+        label: String,
+        slot_key: Option<String>,
+        save_default: bool,
+        target_pty_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
 
@@ -395,9 +467,7 @@ impl DeskApp {
 
         let idx = self.terminal_tabs.len();
         let sid = self.active_session_id.clone();
-        let slot_key = sid
-            .as_deref()
-            .map(|s| format!("session:{s}:tab-{idx}"));
+        let slot_key = sid.as_deref().map(|s| format!("session:{s}:tab-{idx}"));
         let tab_id = self.alloc_tab(format!("PTY {}", idx + 1), slot_key.clone(), false, None, cx);
         self.active_tab_id = Some(tab_id);
         self.center_mode = CenterMode::Terminal;
@@ -454,6 +524,17 @@ impl DeskApp {
     fn active_tab(&self) -> Option<&TerminalTabEntry> {
         self.active_tab_id
             .and_then(|id| self.terminal_tabs.iter().find(|t| t.tab_id == id))
+    }
+
+    fn open_new_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_new_session_modal = true;
+        self.new_session_modal.update(cx, |modal, cx| {
+            modal.state.error_message = None;
+            modal.state.submitting = false;
+            modal.focus_handle.focus(window);
+            cx.notify();
+        });
+        cx.notify();
     }
 
     fn load_session_surfaces(&mut self, sid: &str, cx: &mut Context<Self>) {
@@ -521,6 +602,9 @@ impl DeskApp {
                 } else {
                     self.backend.request_thread(sid);
                 }
+                if self.center_mode == CenterMode::Inbox {
+                    self.center_mode = CenterMode::Thread;
+                }
                 cx.notify();
             }
             BackendMsg::SessionTranscriptChanged(sid) => {
@@ -568,6 +652,69 @@ impl DeskApp {
                     self.backend.request_thread(session_id);
                 }
             }
+            BackendMsg::InboxActionResult(result) => {
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.busy_item_id = None;
+                    pane.error_message = result.err();
+                    cx.notify();
+                });
+            }
+            BackendMsg::OpenNewSessionModal => {
+                self.show_new_session_modal = true;
+                self.pending_modal_focus = true;
+                self.new_session_modal.update(cx, |modal, cx| {
+                    modal.state.error_message = None;
+                    modal.state.submitting = false;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::SessionStarted(result) => match result {
+                Ok(StartSessionOutcome::Started { session_id, .. })
+                | Ok(StartSessionOutcome::Queued { session_id, .. })
+                | Ok(StartSessionOutcome::Joined { session_id }) => {
+                    self.show_new_session_modal = false;
+                    self.new_session_modal.update(cx, |m, _| {
+                        m.state.submitting = false;
+                        m.state.error_message = None;
+                    });
+                    self.active_session_id = Some(session_id.clone());
+                    *session_slot.lock().expect("sid") = Some(session_id.clone());
+                    self.center_mode = CenterMode::Thread;
+                    self.load_session_surfaces(&session_id, cx);
+                    cx.notify();
+                }
+                Ok(StartSessionOutcome::Skipped) => {
+                    self.show_new_session_modal = false;
+                    self.new_session_modal.update(cx, |m, _| {
+                        m.state.submitting = false;
+                    });
+                    cx.notify();
+                }
+                Ok(StartSessionOutcome::Conflict {
+                    existing,
+                    conflict_id,
+                }) => {
+                    let first = existing.first();
+                    let msg = format_conflict_feedback(
+                        first.map(|w| w.purpose.as_str()).unwrap_or("Overlapping work"),
+                        first.and_then(|w| w.session_id.as_deref()),
+                        conflict_id.as_deref().or_else(|| first.map(|w| w.kind.as_str())),
+                    );
+                    self.new_session_modal.update(cx, |m, cx| {
+                        m.state.submitting = false;
+                        m.state.error_message = Some(msg);
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    self.new_session_modal.update(cx, |m, cx| {
+                        m.state.submitting = false;
+                        m.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
             BackendMsg::PtyConnecting { tab_id } => {
                 if let Some(tab) = self.terminal_tabs.iter().find(|t| t.tab_id == tab_id) {
                     tab.pane.update(cx, |pane, cx| {
@@ -632,7 +779,21 @@ impl DeskApp {
 
         let mut runs = Vec::new();
         let mut sessions = Vec::new();
+        let mut project_options = Vec::new();
+        let mut provider_ids = Vec::new();
+
         if let Some(snap) = &state.snapshot {
+            for p in &snap.projects {
+                if p.archived_at.is_none() {
+                    project_options.push(ProjectOption {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                    });
+                }
+            }
+            for prov in &snap.runner.providers {
+                provider_ids.push(prov.id.clone());
+            }
             if let Some(af) = &snap.af {
                 for r in &af.runs {
                     runs.push(TaskRunItem {
@@ -660,6 +821,41 @@ impl DeskApp {
                 });
             }
         }
+
+        let inbox_views: Vec<InboxItemView> = state
+            .inbox
+            .iter()
+            .map(|item| InboxItemView {
+                id: item.id.clone(),
+                kind: item.kind.as_str().to_string(),
+                status: match item.status {
+                    InboxItemStatus::Open => "open",
+                    InboxItemStatus::Resolved => "resolved",
+                    InboxItemStatus::Dismissed => "dismissed",
+                    InboxItemStatus::Unknown => "unknown",
+                }
+                .to_string(),
+                priority: format!("{:?}", item.priority).to_lowercase(),
+                title: item.title.clone(),
+                body: item.body.clone().unwrap_or_default(),
+                session_id: item.session_id.clone(),
+                request_id: item.request_id.clone(),
+            })
+            .collect();
+
+        let open_inbox_count = self.inbox_pane.update(cx, |pane, cx| {
+            pane.set_items(inbox_views);
+            cx.notify();
+            pane.open_count()
+        });
+        self.bench
+            .lock()
+            .expect("bench")
+            .set_inbox_open_count(open_inbox_count);
+
+        self.new_session_modal.update(cx, |modal, _| {
+            modal.state.sync_options(project_options, provider_ids);
+        });
 
         if self.active_session_id.is_none()
             && let Some(first_session) = sessions.first()
@@ -780,12 +976,17 @@ fn to_proto_scope(choice: DiffScopeChoice, turn_id: Option<String>) -> DiffScope
 }
 
 impl Render for DeskApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_modal_focus {
+            self.pending_modal_focus = false;
+            self.new_session_modal.read(cx).focus_handle.focus(window);
+        }
         let center_mode = self.center_mode;
         let active_tab_id = self.active_tab_id;
         let active_pane = self.active_tab().map(|t| t.pane.clone());
+        let inbox_count = self.inbox_pane.read(cx).open_count();
 
-        let tab_bar_btn = |id: &'static str, label: &'static str, active: bool, target: CenterMode| {
+        let tab_bar_btn = |id: &'static str, label: String, active: bool, target: CenterMode| {
             div()
                 .id(id)
                 .px_2p5()
@@ -804,6 +1005,7 @@ impl Render for DeskApp {
                                 tab.pane.read(cx).focus_handle.focus(window);
                             }
                         }
+                        CenterMode::Inbox => this.inbox_pane.read(cx).focus_handle.focus(window),
                     }
                     cx.notify();
                 }))
@@ -833,15 +1035,21 @@ impl Render for DeskApp {
                             .gap_1p5()
                             .child(tab_bar_btn(
                                 "mode-thread",
-                                "Thread (Cmd+2)",
+                                "Thread (Cmd+2)".to_string(),
                                 center_mode == CenterMode::Thread,
                                 CenterMode::Thread,
                             ))
                             .child(tab_bar_btn(
                                 "mode-terminal",
-                                "Terminal (Cmd+3)",
+                                "Terminal (Cmd+3)".to_string(),
                                 center_mode == CenterMode::Terminal,
                                 CenterMode::Terminal,
+                            ))
+                            .child(tab_bar_btn(
+                                "mode-inbox",
+                                format!("Inbox ({inbox_count}) (Cmd+5)"),
+                                center_mode == CenterMode::Inbox,
+                                CenterMode::Inbox,
                             )),
                     )
                     .child(
@@ -940,13 +1148,18 @@ impl Render for DeskApp {
         }
 
         center = match center_mode {
-            CenterMode::Thread => center.child(div().flex_1().size_full().child(self.thread_pane.clone())),
+            CenterMode::Thread => {
+                center.child(div().flex_1().size_full().child(self.thread_pane.clone()))
+            }
             CenterMode::Terminal => {
                 if let Some(pane) = active_pane {
                     center.child(div().flex_1().size_full().child(pane))
                 } else {
                     center
                 }
+            }
+            CenterMode::Inbox => {
+                center.child(div().flex_1().size_full().child(self.inbox_pane.clone()))
             }
         };
 
@@ -970,12 +1183,21 @@ impl Render for DeskApp {
             .on_action(cx.listener(|this, _: &FocusDiff, window, cx| {
                 this.diff_pane.read(cx).focus_handle.focus(window);
             }))
+            .on_action(cx.listener(|this, _: &FocusInbox, window, cx| {
+                this.center_mode = CenterMode::Inbox;
+                this.inbox_pane.read(cx).focus_handle.focus(window);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenNewSession, window, cx| {
+                this.open_new_session_modal(window, cx);
+            }))
             .on_action(|_: &CloseWindow, window, _| {
                 window.remove_window();
             })
             .on_action(|_: &QuitApp, _, cx| {
                 cx.quit();
             })
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -1013,8 +1235,52 @@ impl Render for DeskApp {
                     )
                     .child(
                         div()
-                            .text_color(rgb(0x8b949e))
-                            .child("Cmd+1 Tasks · Cmd+2 Thread · Cmd+3 Terminal · Cmd+4 Diff"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("topbar-inbox-pill")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(if inbox_count > 0 {
+                                        rgb(0x3a2f1d)
+                                    } else {
+                                        rgb(0x21262d)
+                                    })
+                                    .text_color(if inbox_count > 0 {
+                                        rgb(0xe3b341)
+                                    } else {
+                                        rgb(0x8b949e)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.center_mode = CenterMode::Inbox;
+                                        this.inbox_pane.read(cx).focus_handle.focus(window);
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Inbox ({inbox_count})")),
+                            )
+                            .child(
+                                div()
+                                    .id("topbar-new-session-btn")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(rgb(0x238636))
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_session_modal(window, cx);
+                                    }))
+                                    .child("+ New Session"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(0x8b949e))
+                                    .child("Cmd+1..5 Panes · Cmd+N New"),
+                            ),
                     ),
             );
 
@@ -1055,7 +1321,7 @@ impl Render for DeskApp {
             );
         }
 
-        root.child(
+        root = root.child(
             div()
                 .flex_1()
                 .flex()
@@ -1065,7 +1331,22 @@ impl Render for DeskApp {
                 .child(div().w(px(280.0)).h_full().child(self.task_pane.clone()))
                 .child(center)
                 .child(div().w(px(460.0)).h_full().child(self.diff_pane.clone())),
-        )
+        );
+
+        if self.show_new_session_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000099))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.new_session_modal.clone()),
+            );
+        }
+
+        root
     }
 }
 
@@ -1120,10 +1401,13 @@ fn main() -> Result<()> {
             KeyBinding::new("cmd-2", FocusThread, None),
             KeyBinding::new("cmd-3", FocusTerminal, None),
             KeyBinding::new("cmd-4", FocusDiff, None),
+            KeyBinding::new("cmd-5", FocusInbox, None),
+            KeyBinding::new("cmd-n", OpenNewSession, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-v", PasteClipboard, Some("TerminalPane")),
             KeyBinding::new("cmd-v", ComposerPaste, Some("ThreadPane")),
+            KeyBinding::new("cmd-v", NewSessionPaste, Some("NewSessionModal")),
         ]);
 
         let backend_close = backend_for_quit.clone();

@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 
 use desk_protocol::{
-    AppliedEvent, DeskConfig, DiffChange, DiffFile, DiffLineKind, DiffResult, DiffScope, Item,
+    AppliedEvent, ApprovalDecider, ApprovalDecision, DeskConfig, DiffChange, DiffFile,
+    DiffLineKind, DiffResult, DiffScope, InboxItem, InboxItemKind, InboxItemStatus, Item,
     ItemStatus, Project, PtyBinding, PtyBindingStore, PtyControlFrame, ParsedPtyFrame,
-    RawEventEnvelope, RunnerConnectionStatus, RunnerState, ScrollbackTracker, Session,
-    SessionSnapshot, SessionStatus, Snapshot, ToolKind, TurnStatus, VirtualDiffRow,
-    WsServerMessage, apply_domain_event, flatten_diff, parse_pty_text_frame, parse_unified_patch,
-    resolve_desk_home_with,
+    RawEventEnvelope, RunnerConnectionStatus, RunnerState, RuntimeResponse, ScrollbackTracker,
+    Session, SessionSnapshot, SessionStatus, Snapshot, StartSessionOutcome, StartSessionRequest,
+    ToolKind, TurnStatus, VirtualDiffRow, WsServerMessage, apply_domain_event, flatten_diff,
+    parse_pty_text_frame, parse_unified_patch, resolve_desk_home_with,
 };
 use serde_json::json;
 
@@ -546,4 +547,116 @@ fn session_snapshot_parses_known_items_and_unknown_fallback() {
     ));
     assert_eq!(snap.items[5].item.status(), Some(ItemStatus::Completed));
     assert_eq!(snap.items[5].item.kind_name(), "future_item_kind");
+}
+
+#[test]
+fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
+    let mut snap = sample_snapshot(10);
+    let created = RawEventEnvelope {
+        seq: 11,
+        session_id: None,
+        event_type: "inbox.created".to_string(),
+        payload: json!({
+            "item": {
+                "id": "inb-1",
+                "kind": "approval",
+                "status": "open",
+                "priority": "high",
+                "notify": "needs_you",
+                "title": "Approve git push",
+                "body": "Push branch",
+                "projectId": "proj-1",
+                "sessionId": "sess-1",
+                "requestId": "req-1",
+                "createdAt": "2026-11-26T09:00:00.000Z",
+                "updatedAt": "2026-11-26T09:00:00.000Z"
+            }
+        }),
+        ts: "2026-11-26T09:00:00.000Z".to_string(),
+    };
+    assert_eq!(apply_domain_event(&mut snap, &created), AppliedEvent::Applied);
+    assert_eq!(snap.inbox.len(), 1);
+    assert_eq!(snap.inbox[0].kind, InboxItemKind::Approval);
+    assert_eq!(snap.inbox[0].status, InboxItemStatus::Open);
+    assert!(!snap.inbox[0].is_af_managed());
+
+    let unknown_kind: InboxItem = serde_json::from_value(json!({
+        "id": "af:run-1:hold",
+        "kind": "future_alert",
+        "status": "open",
+        "title": "Hold active"
+    }))
+    .unwrap();
+    assert_eq!(
+        unknown_kind.kind,
+        InboxItemKind::Other("future_alert".to_string())
+    );
+    assert!(unknown_kind.is_af_managed());
+
+    let approval = RuntimeResponse::Approval {
+        decision: ApprovalDecision::AllowOnce,
+        message: None,
+        decided_by: Some(ApprovalDecider::User),
+    };
+    assert_eq!(
+        serde_json::to_value(&approval).unwrap(),
+        json!({
+            "kind": "approval",
+            "decision": "allow_once",
+            "decidedBy": "user"
+        })
+    );
+
+    let req = StartSessionRequest {
+        project_id: None,
+        provider: Some("fake".to_string()),
+        purpose: Some("Check inbox".to_string()),
+        title: Some("P3 Session".to_string()),
+        text: Some("Run cargo test".to_string()),
+        create_worktree: Some(true),
+    };
+    assert_eq!(
+        serde_json::to_value(&req).unwrap(),
+        json!({
+            "projectId": null,
+            "provider": "fake",
+            "purpose": "Check inbox",
+            "title": "P3 Session",
+            "input": { "text": "Run cargo test", "attachments": [] },
+            "workspace": { "mode": "worktree" }
+        })
+    );
+
+    let started: StartSessionOutcome = serde_json::from_value(json!({
+        "status": "started",
+        "sessionId": "sess-9"
+    }))
+    .unwrap();
+    assert!(matches!(
+        started,
+        StartSessionOutcome::Started { session_id, .. } if session_id == "sess-9"
+    ));
+
+    let conflict: StartSessionOutcome = serde_json::from_value(json!({
+        "status": "conflict",
+        "conflictId": "conf-1",
+        "existing": [{
+            "kind": "session",
+            "id": "sess-1",
+            "sessionId": "sess-1",
+            "projectId": "proj-1",
+            "purpose": "Existing work",
+            "workKey": "issue:139",
+            "status": "running",
+            "startedAt": "2026-11-26T09:00:00.000Z"
+        }]
+    }))
+    .unwrap();
+    assert!(matches!(
+        conflict,
+        StartSessionOutcome::Conflict {
+            conflict_id: Some(cid),
+            existing
+        } if cid == "conf-1" && existing.len() == 1
+    ));
 }

@@ -4,14 +4,17 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use desk_protocol::{
-    DeskClient, DeskConfig, DeskState, DiffResult, DiffScope, DiscoveredDesk, Item, PtyBinding,
-    PtyBindingStore, PtyClient, PtyEvent, RealtimeClient, RealtimeHandle, RealtimeNotice,
-    SessionSnapshot, WhenBusy, discover_local_desk,
+    ApprovalDecider, ApprovalDecision, DeskClient, DeskConfig, DeskState, DiffResult, DiffScope,
+    DiscoveredDesk, Item, PtyBinding, PtyBindingStore, PtyClient, PtyEvent, RealtimeClient,
+    RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome,
+    StartSessionRequest, WhenBusy, discover_local_desk,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use crate::cli::Args;
+use crate::inbox_pane::InboxItemView;
+use crate::new_session_modal::NewSessionSubmit;
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
 
 pub enum BackendMsg {
@@ -32,6 +35,9 @@ pub enum BackendMsg {
         session_id: String,
         result: Result<(), String>,
     },
+    InboxActionResult(Result<(), String>),
+    OpenNewSessionModal,
+    SessionStarted(Result<StartSessionOutcome, String>),
     PtyConnecting {
         tab_id: u64,
     },
@@ -350,6 +356,102 @@ impl BackendController {
             if let Err(err) = client.interrupt_session(&session_id).await {
                 let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
             }
+        });
+    }
+
+    pub fn stop_session(&self, session_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = client.stop_session(&session_id).await {
+                let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+            }
+        });
+    }
+
+    pub fn decide_inbox(&self, item: InboxItemView, approve: bool) {
+        if item.is_af_managed() {
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult(Err(
+                "af: inbox items are read-only and governed by af verbs".to_string(),
+            )));
+            return;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = if let (Some(sid), Some(req_id)) = (&item.session_id, &item.request_id) {
+                let decision = if approve {
+                    ApprovalDecision::AllowOnce
+                } else {
+                    ApprovalDecision::Deny
+                };
+                client
+                    .respond_session_request(
+                        sid,
+                        req_id,
+                        RuntimeResponse::Approval {
+                            decision,
+                            message: None,
+                            decided_by: Some(ApprovalDecider::User),
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                client
+                    .resolve_inbox_item(&item.id, serde_json::json!({ "approved": approve }))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            let _ = tx.send(BackendMsg::InboxActionResult(res)).await;
+        });
+    }
+
+    pub fn dismiss_inbox(&self, id: String) {
+        if id.starts_with("af:") {
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult(Err(
+                "af: inbox items are read-only and cannot be dismissed".to_string(),
+            )));
+            return;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .dismiss_inbox_items(vec![id], None)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::InboxActionResult(res)).await;
+        });
+    }
+
+    pub fn start_session(&self, submit: NewSessionSubmit) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionStarted(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let req = StartSessionRequest {
+                project_id: submit.project_id,
+                provider: submit.provider,
+                purpose: None,
+                title: None,
+                text: Some(submit.text),
+                create_worktree: Some(submit.create_worktree),
+            };
+            let res = client.start_session(&req).await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::SessionStarted(res)).await;
         });
     }
 

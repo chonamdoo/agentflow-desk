@@ -36,6 +36,7 @@ pub enum RealtimeNotice {
     SnapshotLoaded { seq: u64 },
     EventsApplied { last_seq: u64, count: usize },
     SessionTranscriptChanged { session_id: String },
+    InboxUpdated { open_count: usize },
     Resynced { reason: ResyncReason, seq: u64 },
     RunnerUpdated,
     ConnectionChanged(ConnectionState),
@@ -102,8 +103,10 @@ impl RealtimeClient {
     pub async fn start(&self) -> Result<RealtimeHandle, DeskError> {
         let initial = self.client.get_snapshot().await?;
         let initial_seq = initial.seq;
+        let initial_inbox = initial.inbox.clone();
         let initial_state = DeskState {
             snapshot: Some(initial),
+            inbox: initial_inbox,
             last_seq: initial_seq,
             connection: ConnectionState::Connecting,
             resync_count: 0,
@@ -265,6 +268,8 @@ impl RealtimeLoop {
                 let count = events.len();
                 let mut next_last_seq = self.state_tx.borrow().last_seq;
                 let mut changed_sessions = BTreeSet::new();
+                let mut inbox_changed = false;
+                let mut open_inbox_count = 0usize;
                 self.state_tx.send_modify(|state| {
                     for raw in &events {
                         state.last_seq = state.last_seq.max(raw.seq);
@@ -274,6 +279,20 @@ impl RealtimeLoop {
                         if let Some(snapshot) = state.snapshot.as_mut() {
                             apply_domain_event(snapshot, raw);
                         }
+                        if matches!(
+                            raw.event_type.as_str(),
+                            "inbox.created" | "inbox.updated" | "project.rekeyed"
+                        ) {
+                            inbox_changed = true;
+                        }
+                    }
+                    if inbox_changed && let Some(snapshot) = state.snapshot.as_ref() {
+                        state.inbox = snapshot.inbox.clone();
+                        open_inbox_count = state
+                            .inbox
+                            .iter()
+                            .filter(|item| item.status == crate::inbox::InboxItemStatus::Open)
+                            .count();
                     }
                     next_last_seq = state.last_seq;
                 });
@@ -286,10 +305,20 @@ impl RealtimeLoop {
                         .notice_tx
                         .send(RealtimeNotice::SessionTranscriptChanged { session_id });
                 }
+                if inbox_changed {
+                    let _ = self.notice_tx.send(RealtimeNotice::InboxUpdated {
+                        open_count: open_inbox_count,
+                    });
+                }
             }
             WsServerMessage::Resync { reason, .. } => {
                 let snap = self.client.get_snapshot().await?;
                 let next_seq = snap.seq;
+                let next_inbox = snap.inbox.clone();
+                let open_inbox_count = next_inbox
+                    .iter()
+                    .filter(|item| item.status == crate::inbox::InboxItemStatus::Open)
+                    .count();
                 let mut effective_seq = next_seq;
                 self.state_tx.send_modify(|state| {
                     state.resync_count += 1;
@@ -299,6 +328,7 @@ impl RealtimeLoop {
                         state.last_seq.max(next_seq)
                     };
                     state.last_seq = effective_seq;
+                    state.inbox = next_inbox;
                     state.snapshot = Some(snap);
                     state.last_error = None;
                 });
@@ -306,6 +336,9 @@ impl RealtimeLoop {
                 let _ = self.notice_tx.send(RealtimeNotice::Resynced {
                     reason,
                     seq: effective_seq,
+                });
+                let _ = self.notice_tx.send(RealtimeNotice::InboxUpdated {
+                    open_count: open_inbox_count,
                 });
             }
             WsServerMessage::Runner { runner, runners } => {
@@ -323,7 +356,12 @@ impl RealtimeLoop {
                 items,
                 af_inbox_version,
             } => {
+                let open_count = items
+                    .iter()
+                    .filter(|item| item.status == crate::inbox::InboxItemStatus::Open)
+                    .count();
                 self.state_tx.send_modify(|state| {
+                    state.inbox = items.clone();
                     if let Some(snapshot) = state.snapshot.as_mut() {
                         snapshot.inbox = items;
                         if af_inbox_version.is_some() {
@@ -331,6 +369,9 @@ impl RealtimeLoop {
                         }
                     }
                 });
+                let _ = self
+                    .notice_tx
+                    .send(RealtimeNotice::InboxUpdated { open_count });
             }
             WsServerMessage::Error { error } => {
                 self.set_error(error.message.clone());

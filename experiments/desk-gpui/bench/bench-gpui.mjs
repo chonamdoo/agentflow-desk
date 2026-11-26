@@ -385,13 +385,13 @@ async function runPtyReattachAndNegativeE2E(gpuiBin, fx, srv, fixedPty) {
     data: `printf '\\033[36mPOST_CLOSE\\033[0m %s\\n' '${postMarker}'\r`,
   });
 
-  // Poll runner scrollback until postMarker is present
+  // Poll runner scrollback until the ANSI-colored printf output line for postMarker is present
   let runnerScrollbackAfterPost = "";
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     const check = await sendRunnerCommand(fx.homeDir, { name: "pty.attach", ptyId: fixedPty.ptyId });
     runnerScrollbackAfterPost = check.scrollback ?? "";
-    if (runnerScrollbackAfterPost.includes(postMarker)) break;
+    if (runnerScrollbackAfterPost.includes(`\x1b[0m ${postMarker}`)) break;
     await sleep(30);
   }
 

@@ -34,6 +34,7 @@ pub enum ThreadRoleKind {
 
 pub type SendMessageHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type InterruptHandler = Arc<dyn Fn() + Send + Sync>;
+pub type StopSessionHandler = Arc<dyn Fn() + Send + Sync>;
 
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
@@ -49,6 +50,7 @@ pub struct ThreadPane {
     composer_bounds: Option<Bounds<Pixels>>,
     on_send: SendMessageHandler,
     on_interrupt: InterruptHandler,
+    on_stop_session: StopSessionHandler,
 }
 
 impl ThreadPane {
@@ -56,6 +58,7 @@ impl ThreadPane {
         cx: &mut Context<Self>,
         on_send: SendMessageHandler,
         on_interrupt: InterruptHandler,
+        on_stop_session: StopSessionHandler,
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
@@ -71,6 +74,7 @@ impl ThreadPane {
             composer_bounds: None,
             on_send,
             on_interrupt,
+            on_stop_session,
         }
     }
 
@@ -417,6 +421,7 @@ impl Render for ThreadPane {
         let is_focused = self.focus_handle.is_focused(window);
         let item_count = self.items.len();
         let on_interrupt = self.on_interrupt.clone();
+        let on_stop_session = self.on_stop_session.clone();
 
         let mut root = div()
             .id("thread-pane")
@@ -473,18 +478,39 @@ impl Render for ThreadPane {
                     )
                     .child(
                         div()
-                            .id("thread-interrupt-btn")
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(0x3b181c))
-                            .hover(|s| s.bg(rgb(0x5a2329)))
-                            .text_color(rgb(0xffb8b1))
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| {
-                                on_interrupt();
-                            })
-                            .child("Stop"),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("thread-interrupt-btn")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(0x3a2f1d))
+                                    .hover(|s| s.bg(rgb(0x4d3e26)))
+                                    .text_color(rgb(0xf2cc60))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        on_interrupt();
+                                    })
+                                    .child("Interrupt"),
+                            )
+                            .child(
+                                div()
+                                    .id("thread-stop-session-btn")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(0x3b181c))
+                                    .hover(|s| s.bg(rgb(0x5a2329)))
+                                    .text_color(rgb(0xffb8b1))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        on_stop_session();
+                                    })
+                                    .child("Stop Session"),
+                            ),
                     ),
             );
 
