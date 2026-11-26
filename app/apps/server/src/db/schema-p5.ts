@@ -255,6 +255,7 @@ export const botRouteSteps = sqliteTable(
       .notNull()
       .references(() => providerBindings.bindingId),
     requiredCapsJson: text("required_caps_json").notNull().default("[]"),
+    paramsJson: text("params_json").notNull().default("{}"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
@@ -263,7 +264,11 @@ export const botRouteSteps = sqliteTable(
     index("idx_bot_route_steps_binding").on(t.bindingId),
     check("bot_route_steps_seq_chk", sql`${t.seq} >= 1`),
     check("bot_route_steps_step_key_chk", sql`length(trim(${t.stepKey})) > 0`),
-    check("bot_route_steps_slot_chk", sql`${t.slot} IN ('bot_turn','bot_draft','bot_polish')`),
+    check(
+      "bot_route_steps_slot_chk",
+      sql`${t.slot} IN ('bot_turn','bot_draft','bot_polish','bot_media')`,
+    ),
     check("bot_route_steps_required_caps_json_chk", sql`json_valid(${t.requiredCapsJson})`),
+    check("bot_route_steps_params_json_chk", sql`json_valid(${t.paramsJson})`),
   ],
 );
