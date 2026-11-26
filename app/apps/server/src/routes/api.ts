@@ -39,6 +39,7 @@ import { automations, sessions } from "../db/schema";
 import { getRequestMobileSession } from "../network/ingress";
 import type { PushDispatcher } from "../push/push-dispatcher";
 import type { PushTokenStore } from "../push/push-store";
+import { QaArtifactStore } from "../qa";
 import { QaEvidenceCollector } from "../qa-evidence";
 import {
   type BotRealtimeBroadcaster,
@@ -189,9 +190,14 @@ export function createApi(ctx: ApiContext) {
   // only enforced on submit, and only served from, when that directory exists on this host.
   const qaArtifactRoot =
     process.env.AFDESK_QA_ARTIFACT_ROOT?.trim() || join(s.paths.home, "qa-evidence");
-  const qaEvidenceCollector = new QaEvidenceCollector(
-    existsSync(qaArtifactRoot) ? { artifactRootDir: qaArtifactRoot } : {},
-  );
+  const qaArtifactRootExists = existsSync(qaArtifactRoot);
+  const qaEvidenceCollector = new QaEvidenceCollector({
+    db: s.db,
+    ...(qaArtifactRootExists ? { artifactRootDir: qaArtifactRoot } : {}),
+  });
+  if (qaArtifactRootExists) {
+    new QaArtifactStore({ db: s.db, artifactRootDir: qaArtifactRoot }).cleanupOrphans();
+  }
   const botBroadcaster =
     ctx.botBroadcaster ??
     (ctx.botRealtimeHub
