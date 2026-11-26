@@ -354,6 +354,23 @@ export type ForkSessionRequest = z.infer<typeof ForkSessionRequest>;
 export const ForkSessionResponse = z.object({ sessionId: Id });
 export type ForkSessionResponse = z.infer<typeof ForkSessionResponse>;
 
+/** Longest initial question for a side chat (`POST /api/sessions/:id/side-chat`). */
+export const SIDE_CHAT_QUESTION_MAX = 16_000;
+
+/**
+ * `POST /api/sessions/:id/side-chat`: a lightweight, read-only side chat beside any non-side-chat
+ * session (`agent`, `orchestrator`, `pm`, everyday, or `af`), with no git worktree mutation.
+ */
+export const StartSideChatRequest = z.object({
+  question: z.string().trim().max(SIDE_CHAT_QUESTION_MAX).optional(),
+  turnId: Id.optional(),
+});
+export type StartSideChatRequest = z.infer<typeof StartSideChatRequest>;
+
+/** `POST /api/sessions/:id/side-chat` response: the new read-only side-chat session id. */
+export const StartSideChatResponse = z.object({ sessionId: Id });
+export type StartSideChatResponse = z.infer<typeof StartSideChatResponse>;
+
 /**
  * `GET /api/sessions/:id/export`: the session's transcript as Markdown, to copy or download and
  * share outside CodeDen (§13). Messages, plans, one line per tool call and subagent threads,

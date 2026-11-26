@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useClient } from "@/lib/api";
+import { type SideChatSlashCommand, withSideChatCommands } from "./side-chat-command";
 import { orderSuggestions, type Suggestion } from "./suggestion-menu";
 import { detectTrigger, rankCommands, type Trigger } from "./trigger";
 
@@ -10,7 +11,7 @@ import { detectTrigger, rankCommands, type Trigger } from "./trigger";
  * ready: no `/` entries).
  */
 export type SuggestionSource =
-  | { kind: "session"; sessionId: string }
+  | { kind: "session"; sessionId: string; sideChatDisabledReason?: string | null }
   | { kind: "project"; projectId: string; provider: string | null };
 
 /** Suggestions for the active `@` or `/` trigger at the caret. */
@@ -55,8 +56,12 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         insert: `@${m.path}`,
       }));
     }
-    const ranked = rankCommands(commands.data ?? [], trigger.query);
-    const toSuggestion = (c: (typeof ranked)[number]): Suggestion => {
+    const rawCommands: SideChatSlashCommand[] =
+      source.kind === "session"
+        ? withSideChatCommands(commands.data ?? [], source.sideChatDisabledReason)
+        : (commands.data ?? []);
+    const ranked = rankCommands(rawCommands, trigger.query);
+    const toSuggestion = (c: SideChatSlashCommand): Suggestion => {
       const isSkill = c.kind === "skill";
       const label = c.name.startsWith("skill:")
         ? `/${c.name}`
@@ -71,12 +76,13 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         group: isSkill ? "skill" : "command",
         icon: isSkill ? ("skill" as const) : ("command" as const),
         insert: `/${c.name}`,
+        ...(c.disabledReason ? { disabledReason: c.disabledReason } : {}),
       };
     };
     const commandItems = ranked.filter((c) => c.kind !== "skill").map(toSuggestion);
     const skillItems = ranked.filter((c) => c.kind === "skill").map(toSuggestion);
     return orderSuggestions([...commandItems, ...skillItems]);
-  }, [trigger, mentions.data, commands.data]);
+  }, [trigger, mentions.data, commands.data, source]);
 
   const resetKey = `${trigger ? `${trigger.kind}:${trigger.query}` : ""}\0${sourceKey.join("\0")}`;
   const prevResetKeyRef = useRef(resetKey);

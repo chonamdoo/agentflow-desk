@@ -1,9 +1,19 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { type ProviderCommand, SessionFileList, SlashCommandList } from "@codeden/contracts";
+import {
+  type ProviderCommand,
+  type Session,
+  SessionFileList,
+  SlashCommandList,
+} from "@codeden/contracts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { Db } from "../src/db/client";
 import { AgentConfigService } from "../src/services/agent-config/agent-config-service";
+import { filesUnder } from "../src/services/agent-config/discovery";
+import type { NoticeCards } from "../src/services/orchestration/cards";
+import { NoticeDelivery } from "../src/services/orchestration/delivery";
+import type { NoticeStore } from "../src/services/orchestration/notices";
 import type { ProjectService } from "../src/services/projects/project-service";
 import type { SessionRepo } from "../src/services/sessions/repo";
 import { type Harness, startHarness, TOKEN } from "./support/harness";
@@ -142,7 +152,7 @@ describe("a session's `/` commands and skills", () => {
       { name: "standup", description: "Write my standup", ...claude },
     ]);
 
-    // Once it has, its list decides; the files mark its skills and fill in descriptions.
+    // Once it has, reported commands union with discovered skills/commands (reported wins on builtins/metadata).
     reported = [
       { name: "compact", description: "Free up context", builtin: true },
       { name: "deploy", description: "deploy (user)" },
@@ -158,7 +168,10 @@ describe("a session's `/` commands and skills", () => {
         ...claude,
         argumentHint: "[issue-number]",
       },
+      { name: "lint", description: "", kind: "skill", provider: "claude" },
+      { name: "notes", description: "Project notes", ...claude },
       { name: "plugin:review", description: "Review a PR", ...claude, argumentHint: "<pr>" },
+      { name: "standup", description: "Write my standup", ...claude },
     ]);
   });
 
@@ -239,6 +252,7 @@ describe("a session's `/` commands and skills", () => {
     const draft = (provider: string) =>
       SlashCommandList.parse(service.projectSlashCommands("p1", provider));
     expect(draft("claude")).toEqual([
+      { name: "deploy", description: "", kind: "skill", provider: "claude" },
       { name: "lint", description: "", kind: "skill", provider: "claude" },
       { name: "release", description: "Cut a release", kind: "command", provider: "claude" },
     ]);
@@ -246,5 +260,137 @@ describe("a session's `/` commands and skills", () => {
       { name: "deploy", description: "", kind: "skill", provider: "codex" },
     ]);
     expect(draft("fake")).toEqual([]);
+  });
+
+  it("discovers symlinked skill directories and command files without symlink recursion loops", () => {
+    const externalSkill = join(dir, "external-skills", "linked-skill");
+    put(
+      join(externalSkill, "SKILL.md"),
+      "---\nname: linked-skill\ndescription: From a symlink\n---\nBody\n",
+    );
+    mkdirSync(join(home, ".claude", "skills"), { recursive: true });
+    symlinkSync(externalSkill, join(home, ".claude", "skills", "linked-skill"), "dir");
+    symlinkSync(join(dir, "does-not-exist"), join(home, ".claude", "skills", "broken-link"), "dir");
+
+    const externalCommands = join(dir, "external-commands");
+    put(join(externalCommands, "linked-cmd.md"), "---\ndescription: Linked command\n---\n");
+    mkdirSync(join(home, ".claude", "commands"), { recursive: true });
+    symlinkSync(externalCommands, join(home, ".claude", "commands", "ext"), "dir");
+    symlinkSync(join(home, ".claude", "commands"), join(externalCommands, "loop"), "dir");
+
+    expect(filesUnder(join(home, ".claude", "commands"))).toContain(
+      join(home, ".claude", "commands", "ext", "linked-cmd.md"),
+    );
+    expect(list()).toEqual([
+      {
+        name: "ext:linked-cmd",
+        description: "Linked command",
+        kind: "command",
+        provider: "claude",
+      },
+      {
+        name: "linked-skill",
+        description: "From a symlink",
+        kind: "skill",
+        provider: "claude",
+      },
+    ]);
+  });
+
+  it("scans ~/.agents/skills and project .agents/skills for Claude with .claude/skills precedence", () => {
+    put(
+      join(home, ".claude", "skills", "shared", "SKILL.md"),
+      "---\nname: shared\ndescription: From claude dir\n---\n",
+    );
+    put(
+      join(home, ".agents", "skills", "shared", "SKILL.md"),
+      "---\nname: shared\ndescription: From agents dir\n---\n",
+    );
+    put(
+      join(home, ".agents", "skills", "user-agent-skill", "SKILL.md"),
+      "---\nname: user-agent-skill\ndescription: Shared user skill\n---\n",
+    );
+    put(
+      join(repo, ".agents", "skills", "repo-agent-skill", "SKILL.md"),
+      "---\nname: repo-agent-skill\ndescription: Shared repo skill\n---\n",
+    );
+
+    expect(list()).toEqual([
+      {
+        name: "repo-agent-skill",
+        description: "Shared repo skill",
+        kind: "skill",
+        provider: "claude",
+      },
+      {
+        name: "shared",
+        description: "From claude dir",
+        kind: "skill",
+        provider: "claude",
+      },
+      {
+        name: "user-agent-skill",
+        description: "Shared user skill",
+        kind: "skill",
+        provider: "claude",
+      },
+    ]);
+  });
+
+  it("discovers agy skills (including builtin and symlinks) and generic .agents/skills for other providers", () => {
+    const linked = join(dir, "ext-agy-skill");
+    put(join(linked, "SKILL.md"), "---\nname: agy-user\ndescription: User agy skill\n---\n");
+    const agySkills = join(home, ".gemini", "antigravity-cli", "skills");
+    mkdirSync(agySkills, { recursive: true });
+    symlinkSync(linked, join(agySkills, "agy-user"), "dir");
+    put(
+      join(home, ".gemini", "antigravity-cli", "builtin", "skills", "agy-builtin", "SKILL.md"),
+      "---\nname: agy-builtin\ndescription: Builtin agy skill\n---\n",
+    );
+    put(
+      join(home, ".agents", "skills", "shared-skill", "SKILL.md"),
+      "---\nname: shared-skill\ndescription: Shared skill\n---\n",
+    );
+    put(
+      join(repo, ".agents", "skills", "repo-skill", "SKILL.md"),
+      "---\nname: repo-skill\ndescription: Repo skill\n---\n",
+    );
+
+    session = { provider: "agy", cwd: repo, projectId: "p1" };
+    expect(list()).toEqual([
+      { name: "agy-builtin", description: "Builtin agy skill", kind: "skill", provider: "agy" },
+      { name: "agy-user", description: "User agy skill", kind: "skill", provider: "agy" },
+      { name: "repo-skill", description: "Repo skill", kind: "skill", provider: "agy" },
+      { name: "shared-skill", description: "Shared skill", kind: "skill", provider: "agy" },
+    ]);
+
+    session = { provider: "cursor", cwd: repo, projectId: "p1" };
+    expect(list()).toEqual([
+      { name: "repo-skill", description: "Repo skill", kind: "skill", provider: "cursor" },
+      { name: "shared-skill", description: "Shared skill", kind: "skill", provider: "cursor" },
+    ]);
+  });
+
+  it("keeps leading user slash commands ahead of injected role status digests", () => {
+    const digest = '<codeden_status scope="all projects">\nRunning: none\n</codeden_status>';
+    const delivery = new NoticeDelivery({
+      db: {} as Db,
+      notices: {
+        undelivered: () => [],
+        markDelivered: () => {},
+        markReturned: () => {},
+      } as unknown as NoticeStore,
+      cards: { add: () => {}, remove: () => {} } as unknown as NoticeCards,
+      wakes: { request: () => {} },
+      digestFor: () => digest,
+      projectName: () => "demo",
+      session: () => undefined,
+      projectIds: () => [],
+    });
+    const orch = { id: "s-orch", role: "orchestrator", projectId: null } as unknown as Session;
+    const slashOut = delivery.decorate(orch, { text: "/review src/app.ts", attachments: [] });
+    expect(slashOut.input.text).toBe(`/review src/app.ts\n\n${digest}`);
+    const normalOut = delivery.decorate(orch, { text: "Check status", attachments: [] });
+    expect(normalOut.input.text).toBe(`${digest}\n\nCheck status`);
   });
 });

@@ -49,6 +49,7 @@ import {
   Snapshot,
   SpeechSummaryResponse,
   StartSessionResponse,
+  StartSideChatResponse,
   ToolOutputResponse,
   TranscriptSearchResponse,
   UpdateStatus,
@@ -165,6 +166,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post(`/sessions/${enc(id)}/handoff`, req, (v) => HandoffSessionResponse.parse(v)),
     reviewSession: (id, req) =>
       post(`/sessions/${enc(id)}/review`, req, (v) => ReviewSessionResponse.parse(v)),
+    startSideChat: (id, req) =>
+      post(`/sessions/${enc(id)}/side-chat`, req ?? {}, (v) => StartSideChatResponse.parse(v)),
     promoteSession: (id, req) =>
       post(`/sessions/${enc(id)}/promote`, req, (v) => PromoteSessionResponse.parse(v)),
     exportSession: (id) =>

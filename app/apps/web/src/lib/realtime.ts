@@ -105,10 +105,27 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const env = parsed.data;
     if (isAgentEnvelope(env)) {
       useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts);
+      if (env.payload.type === "session.updated" && env.payload.commands !== undefined) {
+        void queryClient.invalidateQueries({ queryKey: ["commands", env.sessionId] });
+      }
     } else {
+      const prevSession =
+        env.type === "session.updated"
+          ? queryClient
+              .getQueryData<Snapshot>(snapshotKey)
+              ?.sessions.find((s) => s.id === env.payload.session.id)
+          : undefined;
       queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) =>
         s ? applyDomainEvent(s, env) : s,
       );
+      if (
+        env.type === "session.updated" &&
+        prevSession &&
+        ((prevSession.status === "starting" && env.payload.session.status !== "starting") ||
+          (!prevSession.rootThreadId && Boolean(env.payload.session.rootThreadId)))
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ["commands", env.payload.session.id] });
+      }
       syncSessionQueries(queryClient, env);
       invalidateWorkbench(queryClient, env);
       invalidateAutomations(queryClient, env);

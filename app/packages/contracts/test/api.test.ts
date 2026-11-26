@@ -17,6 +17,7 @@ import {
   type InboxItem,
   type InboxItemKind,
   inboxWaitsOnYou,
+  isSideChatSession,
   ListSessionsQuery,
   LoginCommandResponse,
   LoginToolId,
@@ -31,13 +32,17 @@ import {
   RunnerConnectionStatus,
   SESSION_LOOKUP_MAX,
   SendMessageRequest,
+  Session,
   SessionSnapshot,
   SessionSnapshotQuery,
   SessionTranscriptExport,
   SetupCheck,
   SetupToolId,
+  SIDE_CHAT_QUESTION_MAX,
   StartSessionRequest,
   StartSessionResponse,
+  StartSideChatRequest,
+  StartSideChatResponse,
   ThreadItemsQuery,
   UiClientMessage,
   UiServerMessage,
@@ -540,6 +545,35 @@ describe("api schemas", () => {
 
   it("defaults setup to not completed", () => {
     expect(defaultSettings().setup).toEqual({ completed: false, completedAt: null });
+  });
+
+  it("round-trips side-chat requests, responses, and session fork kind", () => {
+    expect(roundTrip(StartSideChatRequest, {})).toEqual({});
+    expect(
+      roundTrip(StartSideChatRequest, { question: "What does this do?", turnId: "t1" }),
+    ).toEqual({
+      question: "What does this do?",
+      turnId: "t1",
+    });
+    expect(
+      StartSideChatRequest.safeParse({ question: "x".repeat(SIDE_CHAT_QUESTION_MAX + 1) }).success,
+    ).toBe(false);
+    expect(roundTrip(StartSideChatResponse, { sessionId: "s-side" })).toEqual({
+      sessionId: "s-side",
+    });
+    const sideSession = Session.parse({
+      ...sampleSession,
+      forkedFrom: {
+        sessionId: "s-parent",
+        kind: "side_chat",
+        title: "Parent",
+        turnId: null,
+        turnNumber: null,
+        checkpoint: null,
+      },
+    });
+    expect(isSideChatSession(sideSession)).toBe(true);
+    expect(isSideChatSession(sampleSession)).toBe(false);
   });
 });
 

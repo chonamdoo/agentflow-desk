@@ -436,6 +436,51 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       runTurn(id, brief, "codeden");
       return delay({ sessionId: id }, 400);
     },
+    async startSideChat(sessionId, req) {
+      const source = world.snapshot.sessions.find((s) => s.id === sessionId);
+      if (!source) throw new Error("Session not found");
+      if (source.forkedFrom?.kind === "side_chat") {
+        throw new Error("Cannot start a side chat from another side chat");
+      }
+      const id = uid("s");
+      const now = new Date().toISOString();
+      const question = req?.question?.trim() || "";
+      const session = makeSession({
+        ...source,
+        id,
+        role: "agent",
+        autonomy: "read_only",
+        planMode: false,
+        title: question ? question.slice(0, 80) : "Side chat",
+        purpose: question || `Side chat: ${source.title ?? source.purpose}`,
+        workKey: `side-chat:${source.id.slice(0, 8)}:${id.slice(0, 8)}`,
+        status: question ? "starting" : "idle",
+        startedBy: { kind: "user" },
+        parentSessionId: source.id,
+        pr: null,
+        issue: null,
+        progress: null,
+        result: null,
+        archivedAt: null,
+        worktreeRemovedAt: null,
+        branch: null,
+        baseBranch: null,
+        worktreePath: null,
+        forkedFrom: {
+          sessionId,
+          checkpoint: null,
+          kind: "side_chat",
+          ...(req?.turnId ? { turnId: req.turnId } : {}),
+        },
+        rootThreadId: `t-${id.slice(2)}`,
+        createdAt: now,
+        updatedAt: now,
+        endedAt: null,
+      });
+      world.emitDomain({ type: "session.created", sessionId: null, payload: { session } });
+      if (question) runTurn(id, question, "user");
+      return delay({ sessionId: id }, 120);
+    },
     queue: queue.api({
       running: (sessionId) => running.has(sessionId),
       steer: (sessionId, input) => client.sendMessage(sessionId, input, "steer"),

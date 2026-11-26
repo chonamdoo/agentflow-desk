@@ -575,9 +575,10 @@ describe("skill switches", () => {
       expect(loaded.skills.map((s) => [s.name, s.enabled, s.visibility])).toEqual([
         ["deploy", true, "user-invocable-only"],
         ["lint", false, undefined],
+        ["release", true, undefined],
       ]);
       const names = SlashCommandList.parse(service.slashCommands("s1")).map((c) => c.name);
-      expect(names).toEqual(["deploy"]);
+      expect(names).toEqual(["deploy", "release"]);
 
       session = { provider: "codex", cwd: repo, projectId: "p1" };
       put(codexConfig(), '[[skills.config]]\nname = "release"\nenabled = false\n');

@@ -66,6 +66,8 @@ import type {
   SpeechSummaryResponse,
   StartSessionRequestInit,
   StartSessionResponse,
+  StartSideChatRequest,
+  StartSideChatResponse,
   ToolOutputResponse,
   TranscriptMessage,
   TranscriptSearchResponse,
@@ -196,6 +198,8 @@ export interface CodeDenClient {
    * code and a review brief. The source is unchanged.
    */
   reviewSession(sessionId: string, req: ReviewSessionRequest): Promise<ReviewSessionResponse>;
+  /** Start a read-only side chat beside any non-side-chat session (`/btw`, `/side`). */
+  startSideChat(sessionId: string, req?: StartSideChatRequest): Promise<StartSideChatResponse>;
   promoteSession(
     sessionId: string,
     req: PromoteSessionRequestInit,

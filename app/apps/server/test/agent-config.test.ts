@@ -385,6 +385,7 @@ describe("agent configuration API", () => {
       (await h.api("GET", `/sessions/${sessionId}/agent-config/loaded`)).body,
     );
     expect(loaded.mcpServers.map((s) => s.name)).toContain("codeden");
+    expect(loaded.mcpServers.find((s) => s.name === "codeden")?.file).toBe("AgentFlow");
     // The Fake provider has no native hooks.
     expect(loaded.hooks).toBeNull();
   });
@@ -397,7 +398,7 @@ describe("agent configuration API", () => {
     const ours = claude.memory.filter((f) => f.absolutePath.startsWith(h.home));
     expect(ours[0]?.absolutePath).toBe(join(h.home, ".claude", "CLAUDE.md"));
     expect(ours.map((f) => f.kind)).toEqual(["memory", "rule", "memory", "memory", "auto_memory"]);
-    expect(claude.skills.map((s) => s.name)).toEqual(["deploy"]);
+    expect(claude.skills.map((s) => s.name)).toEqual(["deploy", "lint"]);
     expect(claude.subagents.map((s) => s.name)).toEqual(["reviewer"]);
 
     const codex = loadedCodex(h.home, cwd, h.repo, project);

@@ -12,6 +12,17 @@ export function forkOriginText(origin: ForkOrigin): {
   conversation: string | null;
 } {
   const n = origin.turnNumber ?? null;
+  if (origin.kind === "side_chat") {
+    return {
+      upTo: n ? `after turn ${n}` : "so far",
+      code: "Code: read-only in the parent's folder",
+      conversation: origin.turnId
+        ? n
+          ? `Conversation: read-only side chat from turn ${n}`
+          : "Conversation: read-only side chat from an earlier turn"
+        : "Conversation: read-only side chat",
+    };
+  }
   if (origin.turnId) {
     return {
       upTo: n ? `as they were after turn ${n}` : "as they were after the turn it was forked from",
@@ -50,13 +61,17 @@ export const isHandoff = (origin: ForkOrigin) => origin.kind === "handoff";
 /** Whether a session is a read-only review of another one's changes (§9). */
 export const isReview = (origin: ForkOrigin | null | undefined) => origin?.kind === "review";
 
+/** Whether a session is a read-only side chat started from another session. */
+export const isSideChat = (origin: ForkOrigin | null | undefined) => origin?.kind === "side_chat";
+
 /**
  * How a session made from another one names it: `from` in Details and tooltips, `chip` in the
- * thread header ("Fork of …", "Handed off from …", "Review of …").
+ * thread header ("Fork of …", "Handed off from …", "Review of …", "Side chat of …").
  */
 export function forkOriginLabel(origin: ForkOrigin): { from: string; chip: string } {
   if (origin.kind === "handoff") return { from: "Handed off from", chip: "Handed off from" };
   if (origin.kind === "review") return { from: "Review of", chip: "Review of" };
+  if (origin.kind === "side_chat") return { from: "Side chat from", chip: "Side chat of" };
   return { from: "Forked from", chip: "Fork of" };
 }
 
@@ -80,7 +95,11 @@ const newestFirst = (a: Session, b: Session) => b.createdAt.localeCompare(a.crea
 export function relatedSessions(session: Session, all: readonly Session[]): RelatedSession[] {
   if (!session.projectId) return [];
   const candidates = all.filter(
-    (s) => s.id !== session.id && s.projectId === session.projectId && !isReview(s.forkedFrom),
+    (s) =>
+      s.id !== session.id &&
+      s.projectId === session.projectId &&
+      !isReview(s.forkedFrom) &&
+      !isSideChat(s.forkedFrom),
   );
   const sourceId = session.forkedFrom?.sessionId;
   const source = candidates.find((s) => s.id === sourceId);

@@ -7,6 +7,7 @@ import type {
 } from "@codeden/contracts";
 import { NoticeBatchData } from "@codeden/contracts";
 import { and, eq } from "drizzle-orm";
+import { isPureSlashCommand } from "../../af/legacy-guard";
 import type { Db } from "../../db/client";
 import { items } from "../../db/schema";
 import { errorMessage } from "../errors";
@@ -66,15 +67,19 @@ export class NoticeDelivery {
   decorate(session: Session, input: UserInput): DecoratedInput {
     if (session.role === "agent") return { input };
     try {
-      const parts = [this.deps.digestFor(session)];
       const pending = this.deps.notices
         .undelivered(
           session.role === "pm" ? "pm" : "orchestrator",
           session.role === "pm" ? session.projectId : null,
         )
         .filter((n) => !this.claimed.has(n.id));
-      parts.push(...(pending.length > 0 ? [renderNotices(pending, this.deps.projectName)] : []));
-      parts.push(input.text);
+      const injected = [
+        this.deps.digestFor(session),
+        ...(pending.length > 0 ? [renderNotices(pending, this.deps.projectName)] : []),
+      ];
+      const keepSlashFirst =
+        (input.from === undefined || input.from === "user") && isPureSlashCommand(input.text);
+      const parts = keepSlashFirst ? [input.text, ...injected] : [...injected, input.text];
       const ids = pending.map((n) => n.id);
       for (const id of ids) this.claimed.add(id);
       if (pending.length > 0) this.deps.cards.add(session.id, pending);

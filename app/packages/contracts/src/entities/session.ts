@@ -69,8 +69,12 @@ export const isActiveSession = (session: { status: SessionStatus }): boolean =>
  * another provider, that reviews the source's changes from a review brief (§9). All start from
  * the source's code.
  */
-export const ForkKind = z.enum(["fork", "handoff", "review"]);
+export const ForkKind = z.enum(["fork", "handoff", "review", "side_chat"]);
 export type ForkKind = z.infer<typeof ForkKind>;
+
+export const isSideChatSession = (
+  session: { forkedFrom?: { kind?: ForkKind } | null } | null | undefined,
+): boolean => session?.forkedFrom?.kind === "side_chat";
 
 /**
  * Where a forked, handed-off or reviewing session came from: the source session and the

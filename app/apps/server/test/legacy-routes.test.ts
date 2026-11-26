@@ -325,6 +325,7 @@ describe("M1 C7 legacy CodeDen route guards", () => {
       "POST /api/sessions/:id/respond",
       "POST /api/sessions/:id/stop",
       "POST /api/sessions/:id/fork",
+      "POST /api/sessions/:id/side-chat",
       "POST /api/sessions/:id/handoff",
       "POST /api/sessions/:id/review",
       "POST /api/sessions/:id/promote",
@@ -424,6 +425,14 @@ describe("M1 C7 legacy CodeDen route guards", () => {
         path: ({ afLive }) => `/sessions/${afLive}/fork`,
         body: {},
         afExpectedStatus: 409,
+        nonAfExpectedStatus: 200,
+      },
+      {
+        route: "POST /api/sessions/:id/side-chat",
+        method: "POST",
+        path: ({ afLive }) => `/sessions/${afLive}/side-chat`,
+        body: { question: "Quick question" },
+        afExpectedStatus: 200,
         nonAfExpectedStatus: 200,
       },
       {
@@ -622,6 +631,7 @@ describe("M1 C7 legacy CodeDen route guards", () => {
       vi.spyOn(tblSrv.services.sessions, "compact").mockResolvedValue({ status: "compacting" }),
       vi.spyOn(tblSrv.services.sessions, "respond").mockResolvedValue(undefined),
       vi.spyOn(tblSrv.services.sessions, "fork").mockResolvedValue({ sessionId: "f" }),
+      vi.spyOn(tblSrv.services.sessions, "sideChat").mockResolvedValue({ sessionId: "sc" }),
       vi.spyOn(tblSrv.services.sessions, "handoff").mockResolvedValue({ sessionId: "h" }),
       vi.spyOn(tblSrv.services.sessions, "review").mockResolvedValue({ sessionId: "r" }),
       vi.spyOn(tblSrv.services.factory, "providerRunnableNow").mockResolvedValue({

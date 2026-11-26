@@ -1,4 +1,9 @@
-import { isEverydaySession, type Session, type UserInputInit } from "@codeden/contracts";
+import {
+  isEverydaySession,
+  isSideChatSession,
+  type Session,
+  type UserInputInit,
+} from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import {
   Archive,
@@ -20,6 +25,8 @@ import { sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useLayoutStore } from "@/stores/layout";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import {
   ComposerBox,
   canSendDraft,
@@ -28,6 +35,12 @@ import {
   isSendKey,
 } from "./composer-box";
 import { SessionOptions } from "./session-options";
+import {
+  hasCompletedAssistantReply,
+  parseSideChatDraft,
+  SIDE_CHAT_NEEDS_REPLY_REASON,
+  SIDE_CHAT_NESTED_REASON,
+} from "./side-chat-command";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
 import { applyTrigger } from "./trigger";
 import { type SuggestionSource, useSuggestions } from "./use-suggestions";
@@ -273,17 +286,31 @@ export function SessionComposer({
   running,
   checking = false,
   pinnedBanner,
+  allowSideChat,
+  compact = false,
 }: {
   session: Session;
   running: boolean;
   checking?: boolean;
   pinnedBanner?: ReactNode;
+  allowSideChat?: boolean;
+  compact?: boolean;
 }) {
   const client = useClient();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const archived = useProjectArchived(session.projectId);
   const { setText, clear } = useComposerStore.getState();
+  const openSideChat = useLayoutStore((s) => s.openSideChat);
+  const hasCompletedReply = useTranscriptsStore((s) =>
+    hasCompletedAssistantReply(s.byId[session.id]),
+  );
   const provider = providers.find((p) => p.id === session.provider);
+  const sideChatDisabledReason =
+    allowSideChat === false || isSideChatSession(session)
+      ? SIDE_CHAT_NESTED_REASON
+      : !hasCompletedReply
+        ? SIDE_CHAT_NEEDS_REPLY_REASON
+        : null;
 
   // The input is captured at submit time: `onMutate` clears the draft before `mutationFn` runs.
   const send = useMutation({
@@ -297,6 +324,18 @@ export function SessionComposer({
     onError: (e, { input }) => {
       setText(session.id, input.text);
       toast.error("Message not sent", { description: e.message });
+    },
+  });
+  const sideChat = useMutation({
+    mutationFn: ({ question }: { question: string; rawText: string }) =>
+      client.startSideChat(session.id, question ? { question } : {}),
+    onMutate: () => clear(session.id),
+    onSuccess: (res) => {
+      openSideChat(session.id, res.sessionId);
+    },
+    onError: (e, { rawText }) => {
+      setText(session.id, rawText);
+      toast.error("Couldn't start side chat", { description: e.message });
     },
   });
   const stop = useMutation({ mutationFn: () => client.interrupt(session.id) });
@@ -322,20 +361,37 @@ export function SessionComposer({
   return (
     <Composer
       draftKey={session.id}
-      source={{ kind: "session", sessionId: session.id }}
+      source={{ kind: "session", sessionId: session.id, sideChatDisabledReason }}
       placeholder={
-        running
-          ? "Queue a follow-up, or steer the running turn…"
-          : composerPlaceholders[session.role]
+        compact
+          ? "Ask a follow-up in this side chat…"
+          : running
+            ? "Queue a follow-up, or steer the running turn…"
+            : composerPlaceholders[session.role]
       }
-      options={<SessionOptions session={session} running={running} />}
+      options={compact ? null : <SessionOptions session={session} running={running} />}
       pinnedBanner={pinnedBanner}
-      footer={<ExecutionLocationBar session={session} />}
+      footer={compact ? undefined : <ExecutionLocationBar session={session} />}
       running={running}
       stoppable={checking}
       canSteer={provider?.capabilities.steer ?? false}
-      sending={send.isPending}
-      onSend={(input, sendMode) => send.mutate({ sendMode, input })}
+      sending={send.isPending || sideChat.isPending}
+      onSend={(input, sendMode) => {
+        const parsed = parseSideChatDraft(input.text);
+        if (parsed) {
+          if (sideChatDisabledReason) {
+            toast.error(sideChatDisabledReason);
+            return;
+          }
+          if (input.attachments && input.attachments.length > 0) {
+            toast.error("Side chats don't support attachments yet");
+            return;
+          }
+          sideChat.mutate({ question: parsed.question, rawText: input.text });
+          return;
+        }
+        send.mutate({ sendMode, input });
+      }}
       onStop={() => stop.mutate()}
     />
   );

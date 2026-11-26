@@ -141,9 +141,13 @@ describe("OpenCode's `/` commands and skills from its files", () => {
       { name: "init", description: "guided AGENTS.md setup", kind: "command", ...oc },
       { name: "pdf", description: "Read PDFs", kind: "skill", ...oc },
     ]);
-    // What the session runs for a name decides its kind, over what a file says.
+    // What the session runs for a name decides its kind, over what a file says, while
+    // discovered commands not in the report stay available.
     reported = [{ name: "pdf", description: "", kind: "command" }];
-    expect(list()).toEqual([{ name: "pdf", description: "Read PDFs", kind: "command", ...oc }]);
+    expect(list()).toEqual([
+      { name: "hello", description: "Say hello", kind: "command", ...oc },
+      { name: "pdf", description: "Read PDFs", kind: "command", ...oc },
+    ]);
   });
 
   it("takes a linked skill folder as a skill, and never walks through a link", () => {
