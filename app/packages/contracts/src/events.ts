@@ -29,8 +29,10 @@ import { Project } from "./entities/project";
 import { Session } from "./entities/session";
 import { FACTORY_EVENT_PAYLOADS } from "./factory-api";
 import { GITHUB_EVENT_PAYLOADS } from "./github";
+import { HostModeChangedPayload } from "./host-mode";
 import { ConflictRecord, Notice } from "./orchestration";
 import { PageVisibilitySchema } from "./p45-pages";
+import { QaResultEvent } from "./qa";
 import { PtyId } from "./runner/commands";
 import { RunnerDeletedPayload, RunnerRecordRef, RunnerRegisteredPayload } from "./runners";
 import { Settings } from "./settings";
@@ -481,6 +483,8 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("bot.genui_block", BOT_EVENT_PAYLOADS["bot.genui_block"]),
   globalEvent("bot.chat.delta", BOT_EVENT_PAYLOADS["bot.chat.delta"]),
   globalEvent("bot.chat.done", BOT_EVENT_PAYLOADS["bot.chat.done"]),
+  globalEvent("host.mode_changed", HostModeChangedPayload),
+  globalEvent("qa.result", QaResultEvent),
 ]);
 export type EventEnvelope = z.infer<typeof EventEnvelope>;
 export type EventType = EventEnvelope["type"];

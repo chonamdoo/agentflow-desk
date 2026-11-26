@@ -4,6 +4,7 @@ export interface AfdeskFlags {
   readonly lessonsAutoInject: boolean;
   readonly remoteAccess: boolean;
   readonly tailscaleMobile: boolean;
+  readonly headlessHost: boolean;
   readonly dockerBackend: boolean;
   readonly selfUpdate: boolean;
 }
@@ -24,6 +25,7 @@ export interface FeatureDisabledBody {
 }
 
 export const AFDESK_TAILSCALE_MOBILE_ENV = "AFDESK_TAILSCALE_MOBILE";
+export const AFDESK_HEADLESS_HOST_ENV = "AFDESK_HEADLESS_HOST";
 
 export const DEFAULT_AFDESK_FLAGS: Readonly<AfdeskFlags> = Object.freeze({
   factory: false,
@@ -31,6 +33,7 @@ export const DEFAULT_AFDESK_FLAGS: Readonly<AfdeskFlags> = Object.freeze({
   lessonsAutoInject: false,
   remoteAccess: false,
   tailscaleMobile: false,
+  headlessHost: false,
   dockerBackend: false,
   selfUpdate: false,
 });
@@ -51,7 +54,11 @@ export function readAfdeskEnvFlags(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): AfdeskFlagOverrides {
   const tailscaleMobile = parseEnvBooleanFlag(env[AFDESK_TAILSCALE_MOBILE_ENV]);
-  return tailscaleMobile === undefined ? {} : { tailscaleMobile };
+  const headlessHost = parseEnvBooleanFlag(env[AFDESK_HEADLESS_HOST_ENV]);
+  return {
+    ...(tailscaleMobile === undefined ? {} : { tailscaleMobile }),
+    ...(headlessHost === undefined ? {} : { headlessHost }),
+  };
 }
 
 export function resolveCliTailscaleMobile(
@@ -63,12 +70,23 @@ export function resolveCliTailscaleMobile(
   return readAfdeskEnvFlags(env).tailscaleMobile;
 }
 
+export function resolveCliHeadlessHost(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean | undefined {
+  if (argv.includes("--headless-host")) return true;
+  if (argv.includes("--no-headless-host")) return false;
+  return readAfdeskEnvFlags(env).headlessHost;
+}
+
 export function resolveAfdeskFlags(
   overrides?: AfdeskFlagOverrides,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Readonly<AfdeskFlags> {
   const envFlags = readAfdeskEnvFlags(env);
-  if (!overrides && envFlags.tailscaleMobile === undefined) return DEFAULT_AFDESK_FLAGS;
+  if (!overrides && envFlags.tailscaleMobile === undefined && envFlags.headlessHost === undefined) {
+    return DEFAULT_AFDESK_FLAGS;
+  }
   return Object.freeze({
     factory: overrides?.factory ?? DEFAULT_AFDESK_FLAGS.factory,
     automations: overrides?.automations ?? DEFAULT_AFDESK_FLAGS.automations,
@@ -78,6 +96,8 @@ export function resolveAfdeskFlags(
       overrides?.tailscaleMobile ??
       envFlags.tailscaleMobile ??
       DEFAULT_AFDESK_FLAGS.tailscaleMobile,
+    headlessHost:
+      overrides?.headlessHost ?? envFlags.headlessHost ?? DEFAULT_AFDESK_FLAGS.headlessHost,
     dockerBackend: overrides?.dockerBackend ?? DEFAULT_AFDESK_FLAGS.dockerBackend,
     selfUpdate: overrides?.selfUpdate ?? DEFAULT_AFDESK_FLAGS.selfUpdate,
   });

@@ -4,10 +4,12 @@ import { join } from "node:path";
 import type { Project } from "@codeden/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AFDESK_HEADLESS_HOST_ENV,
   AFDESK_TAILSCALE_MOBILE_ENV,
   DEFAULT_AFDESK_FLAGS,
   readAfdeskEnvFlags,
   resolveAfdeskFlags,
+  resolveCliHeadlessHost,
   resolveCliTailscaleMobile,
 } from "../src/afdesk-flags";
 import { openDatabase } from "../src/db/client";
@@ -84,7 +86,7 @@ afterEach(() => {
 });
 
 describe("afdesk feature flags SSOT", () => {
-  it("exports frozen defaults with all seven non-core features disabled", () => {
+  it("exports frozen defaults with all eight non-core features disabled", () => {
     expect(Object.isFrozen(DEFAULT_AFDESK_FLAGS)).toBe(true);
     expect(DEFAULT_AFDESK_FLAGS).toEqual({
       factory: false,
@@ -92,6 +94,7 @@ describe("afdesk feature flags SSOT", () => {
       lessonsAutoInject: false,
       remoteAccess: false,
       tailscaleMobile: false,
+      headlessHost: false,
       dockerBackend: false,
       selfUpdate: false,
     });
@@ -434,5 +437,47 @@ describe("afdesk feature flags SSOT", () => {
       await running?.close();
       vi.unstubAllEnvs();
     }
+  });
+
+  it("wires AFDESK_HEADLESS_HOST=1|true and CLI override without changing frozen defaults", () => {
+    expect(AFDESK_HEADLESS_HOST_ENV).toBe("AFDESK_HEADLESS_HOST");
+    expect(DEFAULT_AFDESK_FLAGS.headlessHost).toBe(false);
+    expect(readAfdeskEnvFlags({})).toEqual({});
+    expect(readAfdeskEnvFlags({ [AFDESK_HEADLESS_HOST_ENV]: "1" })).toEqual({
+      headlessHost: true,
+    });
+    expect(readAfdeskEnvFlags({ [AFDESK_HEADLESS_HOST_ENV]: "true" })).toEqual({
+      headlessHost: true,
+    });
+    expect(readAfdeskEnvFlags({ [AFDESK_HEADLESS_HOST_ENV]: "TRUE" })).toEqual({
+      headlessHost: true,
+    });
+    expect(readAfdeskEnvFlags({ [AFDESK_HEADLESS_HOST_ENV]: "0" })).toEqual({
+      headlessHost: false,
+    });
+    expect(readAfdeskEnvFlags({ [AFDESK_HEADLESS_HOST_ENV]: "false" })).toEqual({
+      headlessHost: false,
+    });
+    expect(readAfdeskEnvFlags({ [AFDESK_HEADLESS_HOST_ENV]: "invalid" })).toEqual({});
+
+    expect(resolveCliHeadlessHost(["--headless-host"], {})).toBe(true);
+    expect(
+      resolveCliHeadlessHost(["--no-headless-host"], { [AFDESK_HEADLESS_HOST_ENV]: "1" }),
+    ).toBe(false);
+    expect(resolveCliHeadlessHost([], { [AFDESK_HEADLESS_HOST_ENV]: "true" })).toBe(true);
+    expect(resolveCliHeadlessHost([], {})).toBeUndefined();
+
+    expect(resolveAfdeskFlags(undefined, {})).toBe(DEFAULT_AFDESK_FLAGS);
+    expect(resolveAfdeskFlags(undefined, { [AFDESK_HEADLESS_HOST_ENV]: "1" })).toEqual({
+      ...DEFAULT_AFDESK_FLAGS,
+      headlessHost: true,
+    });
+    expect(resolveAfdeskFlags(undefined, { [AFDESK_HEADLESS_HOST_ENV]: "true" })).toEqual({
+      ...DEFAULT_AFDESK_FLAGS,
+      headlessHost: true,
+    });
+    expect(
+      resolveAfdeskFlags({ headlessHost: false }, { [AFDESK_HEADLESS_HOST_ENV]: "1" }),
+    ).toEqual(DEFAULT_AFDESK_FLAGS);
   });
 });

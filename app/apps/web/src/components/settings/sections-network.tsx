@@ -121,7 +121,7 @@ const TAILSCALE_STATE_KEY: Record<TailscaleServeState, MessageKey> = {
   degraded: "settings.network.tsState.degraded",
 };
 
-const TAILSCALE_SCOPE_KEY: Record<MobileScope, MessageKey> = {
+const TAILSCALE_SCOPE_KEY: Partial<Record<MobileScope, MessageKey>> = {
   "mobile:standard": "settings.network.tsScopeStandard",
   "mobile:readonly": "settings.network.tsScopeReadonly",
 };
@@ -455,10 +455,14 @@ function TailscaleMobileSection({
                   className="in h-9 w-auto px-2.5 text-[13px]"
                 >
                   <option value="mobile:standard">
-                    {t(TAILSCALE_SCOPE_KEY["mobile:standard"])}
+                    {t(
+                      TAILSCALE_SCOPE_KEY["mobile:standard"] ?? "settings.network.tsScopeStandard",
+                    )}
                   </option>
                   <option value="mobile:readonly">
-                    {t(TAILSCALE_SCOPE_KEY["mobile:readonly"])}
+                    {t(
+                      TAILSCALE_SCOPE_KEY["mobile:readonly"] ?? "settings.network.tsScopeReadonly",
+                    )}
                   </option>
                 </select>
                 <Button
@@ -487,7 +491,10 @@ function TailscaleMobileSection({
                         {t("settings.network.tsScanHeading")}
                       </span>
                       <span className="chip t-3xs py-px px-2">
-                        {t(TAILSCALE_SCOPE_KEY[pairing.scope])}
+                        {(() => {
+                          const scopeKey = TAILSCALE_SCOPE_KEY[pairing.scope];
+                          return scopeKey ? t(scopeKey) : pairing.scope;
+                        })()}
                       </span>
                     </div>
                     <dl className="kv">

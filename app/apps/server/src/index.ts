@@ -49,6 +49,7 @@ export {
   type ToolsLock,
 } from "./af/tools";
 export {
+  AFDESK_HEADLESS_HOST_ENV,
   AFDESK_TAILSCALE_MOBILE_ENV,
   type AfdeskFeature,
   type AfdeskFlagOverrides,
@@ -59,6 +60,7 @@ export {
   isAfdeskFeatureEnabled,
   readAfdeskEnvFlags,
   resolveAfdeskFlags,
+  resolveCliHeadlessHost,
   resolveCliTailscaleMobile,
 } from "./afdesk-flags";
 export type { NetworkAccess } from "./network/access";
