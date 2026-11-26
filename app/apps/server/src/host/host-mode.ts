@@ -109,7 +109,7 @@ export function isBootHoldBlockedStartPath(method: string, path: string): boolea
   if (method.toUpperCase() !== "POST") return false;
   const subPath = path.startsWith("/api/") ? path.slice(4) : path;
   if (subPath === "/sessions" || subPath === "/sessions/") return true;
-  if (subPath === "/af/start") return true;
+  if (subPath === "/af/start" || subPath === "/af/publish") return true;
   if (SESSION_SPAWN_PATH_RE.test(subPath)) return true;
   if (BOT_RUN_START_PATH_RE.test(subPath)) return true;
   if (BOT_ROUTINE_RUN_PATH_RE.test(subPath)) return true;

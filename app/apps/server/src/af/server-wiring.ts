@@ -21,6 +21,7 @@ import type { AfProgressLoop } from "./progress-loop";
 import { ProjectionDb, type ProjectionProjectRecord, projectionDbPath } from "./projection-db";
 import { projectionSnapshot } from "./projection-snapshot";
 import { Projector } from "./projector";
+import type { PublishCredentialHandle } from "./publish-credential";
 import type { AfInvokeFn, AfInvokerLike } from "./routes-table";
 
 const HOST_ID_TIMEOUT_MS = 5_000;
@@ -92,6 +93,7 @@ type AfServerOptions = Pick<
   "afInvoker" | "invoker" | "projectionDb" | "afLegacyGuard" | "hostId" | "testMode" | "userHome"
 > & {
   afDiagnostics?: boolean;
+  publishCredential?: PublishCredentialHandle;
 };
 
 interface AfServerCallbacks {
@@ -154,7 +156,11 @@ function projectGitRefresh(
 }
 
 export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfServerCallbacks) {
-  const scopedInvoker = createAfInvoker({ home, userHome: opts.userHome });
+  const scopedInvoker = createAfInvoker({
+    home,
+    userHome: opts.userHome,
+    publishCredential: opts.publishCredential,
+  });
   const afInvoker: AfInvokerLike = opts.afInvoker ?? opts.invoker ?? scopedInvoker;
   const invoke: AfInvokeFn =
     typeof afInvoker === "function" ? afInvoker : (call) => afInvoker.af(call);
