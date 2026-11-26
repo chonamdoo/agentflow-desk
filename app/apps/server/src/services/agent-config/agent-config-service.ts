@@ -180,7 +180,7 @@ export class AgentConfigService {
       mcpServers.push({
         provider: "codeden",
         scope: "user",
-        name: "codeden",
+        name: "agentflow",
         spec: { type: "http", url: proxy },
         file: "AgentFlow",
         projectId: session.projectId,

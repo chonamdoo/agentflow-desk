@@ -1,3 +1,4 @@
+mod add_bot_modal;
 mod backend;
 mod bench;
 mod bots_pane;
@@ -32,6 +33,7 @@ use gpui::{
     WindowOptions, actions, div, point, prelude::*, px, rgb, rgba, size,
 };
 
+use crate::add_bot_modal::{AddBotModal, AddBotPaste};
 use crate::backend::{
     BackendController, BackendMsg, PtyCommand, ResolvedConnection, open_in_browser,
     resolve_connection_sync,
@@ -151,6 +153,9 @@ struct DeskApp {
     new_session_modal: Entity<NewSessionModal>,
     show_new_session_modal: bool,
     pending_modal_focus: bool,
+    add_bot_modal: Entity<AddBotModal>,
+    show_add_bot_modal: bool,
+    pending_add_bot_focus: bool,
     pending_bot_focus: bool,
     terminal_tabs: Vec<TerminalTabEntry>,
     active_tab_id: Option<u64>,
@@ -237,8 +242,7 @@ impl DeskApp {
                         let _ = task_bot_tx.try_send(BackendMsg::SelectBot(bot_id));
                     }),
                     on_add_bot: Arc::new(move || {
-                        let _ = task_add_bot_tx
-                            .try_send(BackendMsg::OpenWebUi(Some("/bots".to_string())));
+                        let _ = task_add_bot_tx.try_send(BackendMsg::OpenAddBotModal);
                     }),
                     on_select_home: Arc::new(move || {
                         let _ = task_home_tx.try_send(BackendMsg::NavigateHome);
@@ -323,9 +327,8 @@ impl DeskApp {
         let backend_for_bot_approval = backend.clone();
         let backend_for_bot_estop = backend.clone();
         let backend_for_bot_refresh = backend.clone();
-        let backend_for_bot_web = backend.clone();
         let backend_for_bot_genui = backend.clone();
-        let bot_web_err_tx = backend.ui_tx.clone();
+        let bot_add_modal_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
         let bot_new_session_tx = backend.ui_tx.clone();
         let bots_pane = cx.new(|cx| {
@@ -352,17 +355,7 @@ impl DeskApp {
                         backend_for_bot_refresh.refresh_bots();
                     }),
                     on_open_web_bots: Arc::new(move || {
-                        let Some(base_url) = backend_for_bot_web.current_base_url() else {
-                            let _ = bot_web_err_tx.try_send(BackendMsg::BotsError(Some(
-                                "Desk 서버에 연결되지 않았습니다".to_string(),
-                            )));
-                            return;
-                        };
-                        let url = format!("{base_url}/bots");
-                        if let Err(err) = open_in_browser(&url) {
-                            let _ = bot_web_err_tx
-                                .try_send(BackendMsg::BotsError(Some(err.to_string())));
-                        }
+                        let _ = bot_add_modal_tx.try_send(BackendMsg::OpenAddBotModal);
                     }),
                     on_open_confirm: Arc::new(move || {
                         let _ = bot_confirm_tx.try_send(BackendMsg::NavigateConfirm);
@@ -410,6 +403,20 @@ impl DeskApp {
             )
         });
 
+        let backend_for_add_bot = backend.clone();
+        let add_bot_close_tx = backend.ui_tx.clone();
+        let add_bot_modal = cx.new(|cx| {
+            AddBotModal::new(
+                cx,
+                Arc::new(move |req| {
+                    backend_for_add_bot.create_bot(req);
+                }),
+                Arc::new(move || {
+                    let _ = add_bot_close_tx.try_send(BackendMsg::CloseAddBotModal);
+                }),
+            )
+        });
+
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
         } else {
@@ -430,6 +437,9 @@ impl DeskApp {
             new_session_modal,
             show_new_session_modal: false,
             pending_modal_focus: false,
+            add_bot_modal,
+            show_add_bot_modal: false,
+            pending_add_bot_focus: false,
             pending_bot_focus: false,
             terminal_tabs: Vec::new(),
             active_tab_id: None,
@@ -1061,6 +1071,49 @@ impl DeskApp {
                 });
                 cx.notify();
             }
+            BackendMsg::OpenAddBotModal => {
+                self.show_add_bot_modal = true;
+                self.pending_add_bot_focus = true;
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.state.reset();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::CloseAddBotModal => {
+                self.show_add_bot_modal = false;
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.state.submitting = false;
+                    modal.state.error_message = None;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::BotCreated(result) => match result {
+                Ok(created) => {
+                    self.show_add_bot_modal = false;
+                    self.add_bot_modal.update(cx, |modal, _| {
+                        modal.state.reset();
+                    });
+                    self.active_bot_id = Some(created.bot_id.clone());
+                    self.center_mode = CenterMode::Bots;
+                    self.last_workspace_mode = CenterMode::Bots;
+                    self.pending_bot_focus = true;
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.select_bot_external(created.bot_id.clone(), cx);
+                    });
+                    self.backend.load_bot_scope(created.bot_id);
+                    self.sync_sidebar_selection(cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.add_bot_modal.update(cx, |modal, cx| {
+                        modal.state.submitting = false;
+                        modal.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
             BackendMsg::ToggleDiffPane => {
                 let next = !self.show_diff_pane;
                 self.show_diff_pane = next;
@@ -2041,6 +2094,10 @@ impl DeskApp {
             cx.notify();
         });
         self.new_session_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.add_bot_modal.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
         });
@@ -3857,6 +3914,10 @@ impl Render for DeskApp {
             self.pending_modal_focus = false;
             self.new_session_modal.read(cx).focus_handle.focus(window);
         }
+        if self.pending_add_bot_focus {
+            self.pending_add_bot_focus = false;
+            self.add_bot_modal.read(cx).focus_handle.focus(window);
+        }
         if self.pending_bot_focus {
             self.pending_bot_focus = false;
             self.bots_pane
@@ -4002,6 +4063,18 @@ impl Render for DeskApp {
                     .child(self.new_session_modal.clone()),
             );
         }
+        if self.show_add_bot_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.add_bot_modal.clone()),
+            );
+        }
 
         root
     }
@@ -4042,6 +4115,7 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new(&primary_key("a"), BotsSelectAll, Some("BotsPane")),
         KeyBinding::new(&primary_key("f"), BotsFindInChat, Some("BotsPane")),
         KeyBinding::new(&primary_key("v"), NewSessionPaste, Some("NewSessionModal")),
+        KeyBinding::new(&primary_key("v"), AddBotPaste, Some("AddBotModal")),
         KeyBinding::new(&primary_key("v"), TaskFilterPaste, Some("TaskListPane")),
     ];
 

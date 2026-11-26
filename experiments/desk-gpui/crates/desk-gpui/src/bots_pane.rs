@@ -756,7 +756,7 @@ pub fn humanize_bot_summary(raw: &str) -> String {
 }
 
 fn scrub_legacy_bot_jargon(input: &str) -> String {
-    let mut text = input
+    let mut text = desk_protocol::bot_guard::scrub_legacy_brand(input)
         .replace("af에 위임할", "프로젝트에 맡길")
         .replace("af에 위임하는", "프로젝트에 맡기는")
         .replace("af에 위임합니다", "프로젝트에 맡깁니다")
@@ -2459,7 +2459,7 @@ impl BotsPane {
                                 .text_color(rgb(palette.fg))
                                 .cursor_pointer()
                                 .on_click(move |_, _, _| on_open_web())
-                                .child("웹에서 봇 추가"),
+                                .child("새 봇 추가"),
                         ),
                 );
         };

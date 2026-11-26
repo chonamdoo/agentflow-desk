@@ -384,8 +384,8 @@ describe("agent configuration API", () => {
     const loaded = LoadedAgentConfig.parse(
       (await h.api("GET", `/sessions/${sessionId}/agent-config/loaded`)).body,
     );
-    expect(loaded.mcpServers.map((s) => s.name)).toContain("codeden");
-    expect(loaded.mcpServers.find((s) => s.name === "codeden")?.file).toBe("AgentFlow");
+    expect(loaded.mcpServers.map((s) => s.name)).toContain("agentflow");
+    expect(loaded.mcpServers.find((s) => s.name === "agentflow")?.file).toBe("AgentFlow");
     // The Fake provider has no native hooks.
     expect(loaded.hooks).toBeNull();
   });

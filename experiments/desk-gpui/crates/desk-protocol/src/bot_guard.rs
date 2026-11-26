@@ -958,6 +958,7 @@ pub enum LeakageKind {
     InternalToolToken,
     RunProtocolToken,
     LegacyConfirmationPrefix,
+    LegacyBrandName,
     ProjectIdTag,
     RawToolCallFence,
     ThoughtChannelToken,
@@ -973,8 +974,42 @@ pub struct LeakageFinding {
     pub byte_offset: usize,
 }
 
-/// Scans user-facing text for leaked internal jargon, project ID tags, raw `tool_call` fences,
-/// thought-channel tags, or model turn delimiters.
+/// Replaces standalone legacy brand references with `"AgentFlow"` while leaving package scopes
+/// (`@codeden/...`) and path/branch prefixes (`codeden/...`) untouched.
+pub fn scrub_legacy_brand(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let needle = b"codeden";
+    if bytes.len() < needle.len() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + needle.len() <= bytes.len()
+            && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            let left_ok = i == 0 || !is_brand_neighbor_byte(bytes[i - 1], true);
+            let right_idx = i + needle.len();
+            let right_ok = right_idx == bytes.len() || !is_brand_neighbor_byte(bytes[right_idx], false);
+            if left_ok && right_ok {
+                out.push_str("AgentFlow");
+                i = right_idx;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().expect("valid utf8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_brand_neighbor_byte(b: u8, is_left: bool) -> bool {
+    is_ascii_ident_byte(b) || b == b'/' || b == b'-' || (is_left && b == b'@')
+}
+
+/// Scans user-facing text for leaked internal jargon, legacy brand names, project ID tags,
+/// raw `tool_call` fences, thought-channel tags, or model turn delimiters.
 pub fn detect_artifact_leakage(text: &str) -> Vec<LeakageFinding> {
     let mut findings = Vec::new();
     let mut covered_autonomy_ranges: Vec<(usize, usize)> = Vec::new();
@@ -986,6 +1021,7 @@ pub fn detect_artifact_leakage(text: &str) -> Vec<LeakageFinding> {
     collect_boundary_token(text, "af_delegate", true, LeakageKind::InternalToolToken, &mut findings);
     collect_boundary_token(text, "af_run", false, LeakageKind::InternalToolToken, &mut findings);
     collect_boundary_token(text, "run.done", false, LeakageKind::RunProtocolToken, &mut findings);
+    collect_boundary_token(text, "codeden", false, LeakageKind::LegacyBrandName, &mut findings);
 
     collect_literal_token(
         text,
@@ -1494,7 +1530,7 @@ mod tests {
 
         let dirty = concat!(
             "Owner confirmation required (L0): ",
-            "L1 L2 (L3) af_delegate af_run run.done ",
+            "L1 L2 (L3) af_delegate af_run run.done CodeDen ",
             "[project: 299774561c21] ```tool_call <|channel>thought <think> ",
             "<turn|> <|turn> <|im_end|>"
         );
@@ -1509,6 +1545,7 @@ mod tests {
             "af_delegate",
             "af_run",
             "run.done",
+            "CodeDen",
             "[project: 299774561c21]",
             "```tool_call",
             "<|channel>thought",
@@ -1522,6 +1559,11 @@ mod tests {
                 "expected leakage token `{expected}` in {matched:?}"
             );
         }
+
+        assert_eq!(
+            scrub_legacy_brand("저는 CodeDen 오케스트레이터예요. @codeden/server와 codeden/pr은 유지합니다."),
+            "저는 AgentFlow 오케스트레이터예요. @codeden/server와 codeden/pr은 유지합니다."
+        );
     }
 
     #[test]
