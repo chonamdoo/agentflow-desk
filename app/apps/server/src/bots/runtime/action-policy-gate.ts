@@ -27,6 +27,7 @@ import {
 import { loadBotCapabilities, loadBotConnections, loadBotGuards } from "../core/bot-snapshot";
 import { BotStore } from "../core/bot-store";
 import { isEstopFlagActive } from "../core/bot-validation";
+import { readActiveVitestFaults } from "../core/vitest-fault-harness";
 import { decide as evaluateBotPolicy } from "../policy/policy-engine";
 import { type ArtifactVault, MemoryArtifactVault } from "../receipts/receipt-validators";
 import {
@@ -308,7 +309,6 @@ export async function evaluateAndGateBotToolCall(input: {
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly vault?: ArtifactVault;
   readonly nowMs?: number;
-  readonly bypassPolicyForNegativeTest?: boolean;
 }): Promise<GatedActionOutcome> {
   const nowMs = input.nowMs ?? Date.now();
   const payloadSha256 = computeProposedActionPayloadSha256({
@@ -357,9 +357,10 @@ export async function evaluateAndGateBotToolCall(input: {
     ...(input.proposed.credentialId ? { credentialId: input.proposed.credentialId } : {}),
   };
 
-  const decision = input.bypassPolicyForNegativeTest
-    ? ({ kind: "allow", rule: "negative_test_guard_disabled" } as const)
-    : evaluateBotPolicy(descriptor, snapshot);
+  const decision =
+    readActiveVitestFaults()?.disableActionPolicyGate === true
+      ? ({ kind: "allow", rule: "negative_test_guard_disabled" } as const)
+      : evaluateBotPolicy(descriptor, snapshot);
 
   if (decision.kind === "deny") {
     return {

@@ -14,6 +14,10 @@ import {
   resetLoginShellPathApplied,
 } from "../../src/af/tools";
 import { BotStore } from "../../src/bots/core/bot-store";
+import {
+  withBotTestFaults,
+  withBotTestFaultsAsync,
+} from "../../src/bots/core/vitest-fault-harness";
 import { BotMemoryStore } from "../../src/bots/memory/memory-notes";
 import { MemoryArtifactVault } from "../../src/bots/receipts/receipt-validators";
 import {
@@ -367,24 +371,27 @@ describe("ADR-0005 P0 Runtime (DC1-DC5)", () => {
       expect(sideEffects).toBe(1);
 
       let bypassedEffects = 0;
-      const negativeUnguarded = await evaluateAndGateBotToolCall({
-        db: opened.client,
-        bot,
-        actorId: "owner-1",
-        prompt: "bypass guard negative check",
-        proposed: {
-          tool: "slack.post_message",
-          actionClass: "write_external",
-          reversible: false,
-          target: { kind: "connector", value: "slack:announcements" },
-          args: { text: "unguarded" },
-        },
-        actionExecutor: async () => {
-          bypassedEffects += 1;
-          return { ok: true, summary: "sent" };
-        },
-        bypassPolicyForNegativeTest: true,
-      });
+      const negativeUnguarded = await withBotTestFaultsAsync(
+        { disableActionPolicyGate: true },
+        () =>
+          evaluateAndGateBotToolCall({
+            db: opened.client,
+            bot,
+            actorId: "owner-1",
+            prompt: "bypass guard negative check",
+            proposed: {
+              tool: "slack.post_message",
+              actionClass: "write_external",
+              reversible: false,
+              target: { kind: "connector", value: "slack:announcements" },
+              args: { text: "unguarded" },
+            },
+            actionExecutor: async () => {
+              bypassedEffects += 1;
+              return { ok: true, summary: "sent" };
+            },
+          }),
+      );
       expect(negativeUnguarded.kind).toBe("allowed");
       expect(bypassedEffects).toBe(1);
     } finally {
@@ -486,14 +493,17 @@ describe("ADR-0005 P0 Runtime (DC1-DC5)", () => {
       expect(unpermittedRead.ok).toBe(false);
       if (!unpermittedRead.ok) expect(unpermittedRead.code).toBe("project_read_not_permitted");
 
-      const negativeNoPermGuard = executeReadProjectFile({
-        db: opened.client,
-        port,
-        botId: bot.botId,
-        projectId: "proj-a",
-        relativePath: "README.md",
-        skipReadPermissionCheckForTest: true,
-      });
+      const negativeNoPermGuard = withBotTestFaults(
+        { disableProjectReadPermissionCheck: true },
+        () =>
+          executeReadProjectFile({
+            db: opened.client,
+            port,
+            botId: bot.botId,
+            projectId: "proj-a",
+            relativePath: "README.md",
+          }),
+      );
       expect(negativeNoPermGuard.ok).toBe(true);
 
       opened.client

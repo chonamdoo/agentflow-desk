@@ -2,6 +2,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { RegisteredTool } from "@codeden/contracts/bots";
+import { readActiveVitestFaults } from "../core/vitest-fault-harness";
 
 export interface RegisteredProjectCatalogItem {
   readonly id: string;
@@ -309,7 +310,6 @@ export function executeReadProjectFile(input: {
   readonly projectId: string;
   readonly relativePath: string;
   readonly maxBytes?: number;
-  readonly skipReadPermissionCheckForTest?: boolean;
 }): ProjectDiscoveryToolResult {
   const projectId = input.projectId.trim();
   if (!projectId) {
@@ -322,7 +322,7 @@ export function executeReadProjectFile(input: {
   }
 
   if (
-    !input.skipReadPermissionCheckForTest &&
+    readActiveVitestFaults()?.disableProjectReadPermissionCheck !== true &&
     !hasBotProjectReadPermission(input.db, input.botId, projectId)
   ) {
     return {
