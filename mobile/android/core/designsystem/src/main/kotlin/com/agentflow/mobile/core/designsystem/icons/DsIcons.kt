@@ -1,0 +1,204 @@
+package com.agentflow.mobile.core.designsystem.icons
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.unit.dp
+
+/** Icons redrawn on the design system's 24 grid. Path strings are copied from the mockup SVGs. */
+private data class Part(val d: String, val filled: Boolean = false, val stroke: Float = 1.75f)
+
+private fun line(d: String, stroke: Float = 1.75f) = Part(d, filled = false, stroke = stroke)
+private fun solid(d: String) = Part(d, filled = true)
+
+private fun build(name: String, vararg parts: Part): ImageVector {
+    val builder = ImageVector.Builder(
+        name = name,
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    )
+    parts.forEach { part ->
+        val nodes = PathParser().parsePathString(part.d).toNodes()
+        if (part.filled) {
+            builder.addPath(
+                pathData = nodes,
+                pathFillType = PathFillType.EvenOdd,
+                fill = SolidColor(Color.Black),
+            )
+        } else {
+            builder.addPath(
+                pathData = nodes,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = part.stroke,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            )
+        }
+    }
+    return builder.build()
+}
+
+object DsIcons {
+    val TabBoard = build(
+        "tab-board",
+        line("M3.6 5.2a1.8 1.8 0 0 1 1.8-1.8h13.2a1.8 1.8 0 0 1 1.8 1.8v13.6a1.8 1.8 0 0 1-1.8 1.8H5.4a1.8 1.8 0 0 1-1.8-1.8z"),
+        line("M9.9 3.4v17.2"),
+        line("M14.1 3.4v17.2"),
+    )
+    val TabBriefing = build(
+        "tab-briefing",
+        line("M3.6 6.4a2.4 2.4 0 0 1 2.4-2.4h12a2.4 2.4 0 0 1 2.4 2.4v7.6a2.4 2.4 0 0 1-2.4 2.4h-7.3L6.6 20.4V16.4H6a2.4 2.4 0 0 1-2.4-2.4z"),
+        line("M7.6 8.6h8.8"),
+        line("M7.6 12.1h5.6"),
+    )
+    val TabThreads = build(
+        "tab-threads",
+        line("M2.8 9.4a2.3 2.3 0 0 1 2.3-2.3h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-2.3 2.3H8.9L5.5 20v-3.1h-.4a2.3 2.3 0 0 1-2.3-2.3z"),
+        line("M8.4 4.6a2.3 2.3 0 0 1 2.1-1.4h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-1.5 2.2"),
+    )
+    val TabEvidence = build(
+        "tab-evidence",
+        line("M5.4 4.6a2 2 0 0 1 2-2h5.9l5.3 5.3v11.5a2 2 0 0 1-2 2H7.4a2 2 0 0 1-2-2z"),
+        line("M13.1 2.8v5.2h5.2"),
+        line("M8.9 14.6l2.4 2.4 4.1-4.6"),
+    )
+    val Back = build("back", line("M20 12H4.6"), line("M10.8 5.2 4 12l6.8 6.8"))
+    val Chevron = build("chevron", line("M9 4.8 16.2 12 9 19.2"))
+    val Close = build("close", line("M5.6 5.6 18.4 18.4M18.4 5.6 5.6 18.4"))
+    val Check = build("check", line("M4.8 12.6 10 17.8 19.2 6.8"))
+    val Warning = build(
+        "warning",
+        line("M12 3.2 21.4 19.8H2.6z"),
+        line("M12 9.4v4.4"),
+        solid("M12 15.9a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8Z"),
+    )
+    val Info = build(
+        "info",
+        line("M12 2.8a9.2 9.2 0 1 1 0 18.4 9.2 9.2 0 0 1 0-18.4Z"),
+        line("M12 11v6"),
+        solid("M12 6.4a1.35 1.35 0 1 1 0 2.7 1.35 1.35 0 0 1 0-2.7Z"),
+    )
+    val CheckCircle = build(
+        "check-circle",
+        solid("M12 2.8000000000000007a9.2 9.2 0 1 0 0 18.4a9.2 9.2 0 1 0 0 -18.4ZM16.9 9.0l-1.95-1.95-4.35 4.35-1.55-1.55L7.1 11.8l3.5 3.5Z"),
+    )
+    val Bell = build(
+        "bell",
+        line("M6.6 16.4V10.8a5.4 5.4 0 0 1 10.8 0v5.6l1.6 2.2H5z"),
+        line("M9.9 18.6a2.2 2.2 0 0 0 4.2 0"),
+    )
+    val Stop = build(
+        "stop",
+        solid("M5.4 7a1.6 1.6 0 0 1 1.6-1.6h10a1.6 1.6 0 0 1 1.6 1.6v10a1.6 1.6 0 0 1-1.6 1.6H7A1.6 1.6 0 0 1 5.4 17Z"),
+    )
+    val Fingerprint = build(
+        "fingerprint",
+        line("M4 11.6a8 8 0 0 1 16 0"),
+        line("M7.6 12a4.4 4.4 0 0 1 8.8 0v3.4"),
+        line("M11.4 12.4a.9.9 0 0 1 1.8 0v6.8"),
+        line("M8 16v4"),
+        line("M16.2 18.2v2.2"),
+    )
+    val Lock = build(
+        "lock",
+        line("M4.8 11.4a2 2 0 0 1 2-2h10.4a2 2 0 0 1 2 2v7.2a2 2 0 0 1-2 2H6.8a2 2 0 0 1-2-2z"),
+        line("M8.2 9.4V7.2a3.8 3.8 0 0 1 7.6 0v2.2"),
+    )
+    val Hourglass = build(
+        "hourglass",
+        line("M6.4 3.2h11.2"),
+        line("M6.4 20.8h11.2"),
+        line("M7.8 3.2c0 4.4 4.2 5.8 4.2 8.8s-4.2 4.4-4.2 8.8"),
+        line("M16.2 3.2c0 4.4-4.2 5.8-4.2 8.8s4.2 4.4 4.2 8.8"),
+    )
+    val Gauge = build(
+        "gauge",
+        line("M3.4 17.6a8.6 8.6 0 1 1 17.2 0"),
+        line("M12 17.2 16 10.6"),
+        solid("M12 15.6a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6Z"),
+    )
+    val Person = build(
+        "person",
+        solid("M12 3.4a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z"),
+        line("M4.4 20.6c0-4 3.4-7.2 7.6-7.2s7.6 3.2 7.6 7.2"),
+    )
+    val Controller = build(
+        "controller",
+        line("M12 8.4a3.6 3.6 0 1 1 0 7.2 3.6 3.6 0 0 1 0-7.2Z"),
+        line("M12 2.6v2.4M12 19v2.4M2.6 12h2.4M19 12h2.4M5.4 5.4l1.7 1.7M16.9 16.9l1.7 1.7M18.6 5.4l-1.7 1.7M7.1 16.9l-1.7 1.7"),
+    )
+    val Shield = build("shield", line("M12 2.8 20 6v6.4c0 4.6-3.2 8-8 9.2-4.8-1.2-8-4.6-8-9.2V6z"))
+    val Palette = build(
+        "palette",
+        line("M12 3.2c4.9 0 8.8 3.6 8.8 8 0 2.6-2.1 4.4-4.6 4.4h-1.6c-1.2 0-2.2 1-2.2 2.2 0 .5.2 1 .5 1.4.3.4.5.8.5 1.3 0 1.2-1 2.2-2.2 2.2-4.9 0-8.8-4-8.8-8.8S7.1 3.2 12 3.2Z"),
+        solid("M8 9.2a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Zm4-2.4a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Zm4.4 2.4a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Z"),
+    )
+    val Keyboard = build(
+        "keyboard",
+        line("M2.6 7a2 2 0 0 1 2-2h14.8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4.6a2 2 0 0 1-2-2z"),
+        line("M6.6 9.6h.02M10.2 9.6h.02M13.8 9.6h.02M17.4 9.6h.02M8.2 14.4h7.6", stroke = 2.1f),
+    )
+    val Dots = build(
+        "dots",
+        solid("M5 10.2a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6Zm7 0a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6Zm7 0a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6Z"),
+    )
+    val Layers = build(
+        "layers",
+        line("M12 3.2 21 8l-9 4.8L3 8z"),
+        line("M3 12.8 12 17.6l9-4.8"),
+        line("M3 17.2 12 22l9-4.8"),
+    )
+    val QrGrid = build(
+        "qr-grid",
+        line("M3.4 5.4a2 2 0 0 1 2-2h3.2a2 2 0 0 1 2 2v3.2a2 2 0 0 1-2 2H5.4a2 2 0 0 1-2-2z"),
+        line("M13.4 5.4a2 2 0 0 1 2-2h3.2a2 2 0 0 1 2 2v3.2a2 2 0 0 1-2 2h-3.2a2 2 0 0 1-2-2z"),
+        line("M3.4 15.4a2 2 0 0 1 2-2h3.2a2 2 0 0 1 2 2v3.2a2 2 0 0 1-2 2H5.4a2 2 0 0 1-2-2z"),
+        line("M13.6 13.6h2.8v2.8M20.6 13.6v2.8M17.8 20.6h2.8M13.6 19.4v1.2"),
+    )
+    val Spinner = build(
+        "spinner",
+        solid("M12 2.8a9.2 9.2 0 1 0 9.2 9.2 1.4 1.4 0 0 0-2.8 0A6.4 6.4 0 1 1 12 5.6Z"),
+    )
+
+    // card_state glyphs, identical to the desktop badge vocabulary
+    val GlyphQueued = build(
+        "glyph-queued",
+        solid("M3.6 4.6a1.5 1.5 0 0 1 1.5-1.5h8a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-8a1.5 1.5 0 0 1-1.5-1.5zm2.6 2.6v6.9a1.5 1.5 0 0 0 1.5 1.5h6.9v2.3a1.5 1.5 0 0 1-1.5 1.5h-8a1.5 1.5 0 0 1-1.5-1.5v-8a1.5 1.5 0 0 1 1.5-1.5z"),
+    )
+    val GlyphNeeds = build(
+        "glyph-needs",
+        solid("M12 2.8000000000000007a9.2 9.2 0 1 0 0 18.4a9.2 9.2 0 1 0 0 -18.4ZM10.75 6.6h2.5l-.45 6.6h-1.6ZM12 15.2a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Z"),
+    )
+    val GlyphBlocked = build(
+        "glyph-blocked",
+        solid("M12 2.8000000000000007a9.2 9.2 0 1 0 0 18.4a9.2 9.2 0 1 0 0 -18.4ZM6.9 10.6h10.2v2.8H6.9Z"),
+    )
+    val GlyphPaused = build(
+        "glyph-paused",
+        solid("M7 3.4h3.2a.9.9 0 0 1 .9.9v15.4a.9.9 0 0 1-.9.9H7a.9.9 0 0 1-.9-.9V4.3a.9.9 0 0 1 .9-.9Zm6.8 0H17a.9.9 0 0 1 .9.9v15.4a.9.9 0 0 1-.9.9h-3.2a.9.9 0 0 1-.9-.9V4.3a.9.9 0 0 1 .9-.9Z"),
+    )
+    val GlyphPrOpen = build(
+        "glyph-pr-open",
+        solid("M6.6 4.4a2.6 2.6 0 1 1 0 5.2 2.6 2.6 0 0 1 0-5.2Zm0 10a2.6 2.6 0 1 1 0 5.2 2.6 2.6 0 0 1 0-5.2Zm10.8-10a2.6 2.6 0 1 1 0 5.2 2.6 2.6 0 0 1 0-5.2Z"),
+        line("M6.6 9.6v4.8"),
+        line("M14.8 7h-5.6"),
+        line("M17.4 9.6c0 3.2-2.6 4.8-5.6 4.8"),
+    )
+    val GlyphMerged = build(
+        "glyph-merged",
+        line("M5.2 4.2v4.3a4 4 0 0 0 4 4h5.4"),
+        line("M5.2 19.8v-4.6"),
+        solid("M13.6 8.4l4.4 4.1-4.4 4.1Z"),
+    )
+    val GlyphCancelled = build(
+        "glyph-cancelled",
+        solid("M12 2.8000000000000007a9.2 9.2 0 1 0 0 18.4a9.2 9.2 0 1 0 0 -18.4ZM9.1 7.1 12 10l2.9-2.9 2 2L14 12l2.9 2.9-2 2L12 14l-2.9 2.9-2-2L10 12 7.1 9.1Z"),
+    )
+    val GlyphIdle = build("glyph-idle", solid("M12 7.2a4.8 4.8 0 1 1 0 9.6 4.8 4.8 0 0 1 0-9.6Z"))
+}

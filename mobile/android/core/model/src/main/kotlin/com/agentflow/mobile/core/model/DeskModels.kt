@@ -17,6 +17,7 @@ data class BotSummary(
     val pendingApprovalCount: Int = 0,
     val sealedDeliverableCount: Int = 0,
     val avatarUrl: String? = null,
+    val identitySeed: String = botId,
 )
 
 @Serializable
@@ -48,7 +49,6 @@ data class ActionDescriptor(
     val policyEpoch: Int,
     val reversible: Boolean,
     val tainted: Boolean,
-    val amountDisplay: String? = null,
     val afVerb: String? = null,
 )
 
@@ -95,27 +95,6 @@ data class ApprovalOutcome(
 )
 
 @Serializable
-data class ProjectSummary(
-    val projectId: String,
-    val name: String,
-    val path: String,
-    val branch: String,
-    val cardState: CardState,
-    val activeRunCount: Int,
-    val needsYouCount: Int,
-    val issues: List<ProjectIssueSummary> = emptyList(),
-)
-
-@Serializable
-data class ProjectIssueSummary(
-    val issueId: String,
-    val title: String,
-    val cardState: CardState,
-    val runId: String? = null,
-    val delegatedBotName: String? = null,
-)
-
-@Serializable
 data class RunDiffLine(
     val lineNumber: Int?,
     val kind: DiffLineKind,
@@ -139,34 +118,22 @@ data class RunDiffFile(
 )
 
 @Serializable
-data class SessionSummary(
-    val sessionId: String,
-    val projectId: String,
-    val title: String,
-    val cardState: CardState,
-    val gitSha: String,
-    val sealedSha256: String? = null,
-    val verifiedScope: List<String> = emptyList(),
-    val unverifiedScope: List<String> = emptyList(),
-    val botSummaryProse: String = "",
-    val attachmentUrls: List<String> = emptyList(),
-    val diffs: List<RunDiffFile> = emptyList(),
-)
-
-@Serializable
 data class EstopState(
     val active: Boolean,
     val containmentGrade: String = "D · seatbelt",
     val updatedAtEpochMs: Long = 0L,
 )
 
-@Serializable
 data class DeskSnapshot(
     val serverVersion: String,
     val generatedAt: String,
     val estop: EstopState,
     val bots: List<BotSummary>,
     val approvals: List<BotApprovalItem>,
-    val projects: List<ProjectSummary>,
-    val sessions: List<SessionSummary>,
+    val rooms: List<RoomSummary>,
+    val boardCards: List<BoardCard>,
+    val notifications: List<NotificationEntry>,
+    val evidence: List<EvidenceTarget>,
+    /** The orchestrator role session that receives a quick instruction; null when the host has none. */
+    val orchestratorSessionId: String?,
 )

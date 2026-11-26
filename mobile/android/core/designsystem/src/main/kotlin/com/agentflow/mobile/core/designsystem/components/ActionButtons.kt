@@ -1,16 +1,25 @@
 package com.agentflow.mobile.core.designsystem.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextAlign
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -20,29 +29,42 @@ import coil3.request.ImageRequest
 import coil3.svg.SvgDecoder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
+enum class ButtonPhase { IDLE, SUBMITTING, WAITING_SNAPSHOT }
+
+private val PillShape = RoundedCornerShape(999.dp)
+private val ButtonPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
+
+@Composable
+private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (icon != null) Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+        Text(text = label, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+    }
+}
+
+/** Filled achromatic pill, 48dp minimum hit height. */
 @Composable
 fun PrimaryActionButton(
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    icon: ImageVector? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     Button(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.heightIn(min = 40.dp),
-        shape = RoundedCornerShape(9.dp),
+        modifier = modifier.heightIn(min = 52.dp),
+        shape = PillShape,
         colors = ButtonDefaults.buttonColors(
             containerColor = tokens.action,
             contentColor = tokens.actionInk,
             disabledContainerColor = tokens.s2,
             disabledContentColor = tokens.fg4,
         ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-    ) {
-        Text(text = label, style = MaterialTheme.typography.labelLarge)
-    }
+        contentPadding = ButtonPadding,
+    ) { ButtonLabel(label, icon, if (enabled) tokens.actionInk else tokens.fg4) }
 }
 
 @Composable
@@ -51,23 +73,22 @@ fun SecondaryActionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    icon: ImageVector? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.heightIn(min = 40.dp),
-        shape = RoundedCornerShape(9.dp),
+        modifier = modifier.heightIn(min = 52.dp),
+        shape = PillShape,
         border = BorderStroke(1.dp, tokens.line2),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = tokens.s2,
             contentColor = tokens.fg,
             disabledContentColor = tokens.fg4,
         ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-    ) {
-        Text(text = label, style = MaterialTheme.typography.labelLarge)
-    }
+        contentPadding = ButtonPadding,
+    ) { ButtonLabel(label, icon, if (enabled) tokens.fg else tokens.fg4) }
 }
 
 @Composable
@@ -76,22 +97,49 @@ fun DangerActionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    icon: ImageVector? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.heightIn(min = 40.dp),
-        shape = RoundedCornerShape(9.dp),
-        border = BorderStroke(1.dp, tokens.failed.copy(alpha = 0.40f)),
+        modifier = modifier.heightIn(min = 52.dp),
+        shape = PillShape,
+        border = BorderStroke(1.dp, tokens.failed.copy(alpha = if (enabled) 0.45f else 0.18f)),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = tokens.failed.copy(alpha = 0.14f),
             contentColor = tokens.failed,
-            disabledContentColor = tokens.fg4,
+            disabledContentColor = tokens.failed.copy(alpha = 0.45f),
         ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-    ) {
-        Text(text = label, style = MaterialTheme.typography.labelLarge)
+        contentPadding = ButtonPadding,
+    ) { ButtonLabel(label, icon, if (enabled) tokens.failed else tokens.failed.copy(alpha = 0.45f)) }
+}
+
+/**
+ * Approve-style button that never shows success before the server answers.
+ * IDLE shows the label; SUBMITTING and WAITING_SNAPSHOT disable it. Success is never drawn from the tap.
+ */
+@Composable
+fun PhasedActionButton(
+    label: String,
+    phase: ButtonPhase,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+) {
+    val tokens = AgentFlowTokens.colors
+    when (phase) {
+        ButtonPhase.IDLE -> PrimaryActionButton(label, onClick, modifier, icon = icon)
+        ButtonPhase.SUBMITTING -> PrimaryActionButton("보내는 중", {}, modifier, enabled = false)
+        ButtonPhase.WAITING_SNAPSHOT -> OutlinedButton(
+            onClick = {},
+            enabled = false,
+            modifier = modifier.heightIn(min = 52.dp),
+            shape = PillShape,
+            border = BorderStroke(1.dp, tokens.line),
+            colors = ButtonDefaults.outlinedButtonColors(containerColor = tokens.s1, disabledContentColor = tokens.fg3),
+            contentPadding = ButtonPadding,
+        ) { ButtonLabel("다음 스냅샷 대기", DsIcons.Hourglass, tokens.fg3) }
     }
 }
 

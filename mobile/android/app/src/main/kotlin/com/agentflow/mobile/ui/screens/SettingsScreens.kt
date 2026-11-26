@@ -1,0 +1,377 @@
+package com.agentflow.mobile.ui.screens
+
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.BackHeader
+import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.DsSwitch
+import com.agentflow.mobile.core.designsystem.components.KeyValueRow
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.IncidentOverview
+import com.agentflow.mobile.core.model.IncidentDraftRow
+import com.agentflow.mobile.core.model.LimitLevel
+import com.agentflow.mobile.core.model.BudgetLevel
+import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.ui.BiometricAuthGate
+import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.ScreenList
+
+@Composable
+fun SettingsScreen(
+    host: HostProfile?,
+    serverVersion: String?,
+    reachable: Boolean,
+    prefs: DevicePrefsState,
+    onNotifications: (Boolean) -> Unit,
+    onReadAloud: (Boolean) -> Unit,
+    onQuietHours: (Boolean) -> Unit,
+    onOpenScope: () -> Unit,
+    onOpenUsage: () -> Unit,
+    onOpenIncidents: () -> Unit,
+    onOpenReference: (String) -> Unit,
+    onOpenPairing: () -> Unit,
+    onSignOut: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val context = LocalContext.current
+    val biometricReady = remember(context) { BiometricAuthGate.isStrongAvailable(context) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        onNotifications(granted)
+    }
+    var confirmSignOut by rememberSaveable { mutableStateOf(false) }
+
+    ScreenList(modifier = modifier, spacing = 4.dp) {
+        item { BackHeader(onBack = onBack, label = "보드") }
+        item { ScreenTitle("설정") }
+        item { SectionLabel("이 기기") }
+        item {
+            SettingsRow(
+                title = "알림",
+                subtitle = "승인이 필요할 때만 보냅니다",
+                trailing = {
+                    DsSwitch(prefs.notificationsEnabled, { on ->
+                        if (on && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else onNotifications(on)
+                    })
+                },
+            )
+        }
+        item {
+            SettingsRow(
+                title = "지문 인증",
+                subtitle = "결제·영구 삭제 승인에 필수",
+                trailing = { StatusPill(if (biometricReady) "등록됨" else "미등록", if (biometricReady) tokens.done else tokens.needs) },
+            )
+        }
+        item {
+            SettingsRow(
+                title = "음성 읽기",
+                subtitle = "턴이 끝나면 마지막 메시지를 읽어 줍니다",
+                trailing = { DsSwitch(prefs.readAloud, onReadAloud) },
+            )
+        }
+        item {
+            SettingsRow(
+                title = "조용한 시간",
+                subtitle = DevicePrefs.QUIET_RANGE_LABEL,
+                subtitleMono = true,
+                trailing = { DsSwitch(prefs.quietHours, onQuietHours) },
+            )
+        }
+        item { SectionLabel("연결") }
+        if (host == null) {
+            item { NoticeBox("연결된 호스트가 없습니다", "기기를 연결하면 승인과 검토를 할 수 있습니다.") }
+            item { PrimaryActionButton("기기 연결", onOpenPairing, Modifier.fillMaxWidth()) }
+        } else {
+            item {
+                SettingsRow(
+                    title = "호스트",
+                    subtitle = host.baseUrl.substringAfter("://"),
+                    subtitleMono = true,
+                    trailing = { StatusPill(if (reachable) "연결됨" else "응답 없음", if (reachable) tokens.done else tokens.needs) },
+                )
+            }
+            item { SettingsRow(title = "권한 범위", subtitle = host.scope, subtitleMono = true, onClick = onOpenScope) }
+            item {
+                SettingsRow(
+                    title = "연결 해제",
+                    subtitle = "이 기기와 데스크톱 연결을 끊습니다",
+                    onClick = { confirmSignOut = true },
+                )
+            }
+        }
+        item { SectionLabel("읽기 전용 화면") }
+        item { SettingsRow(title = "사용량", leading = DsIcons.Gauge, onClick = onOpenUsage) }
+        item { SettingsRow(title = "장애 접수", leading = DsIcons.Warning, onClick = onOpenIncidents) }
+        item { SectionLabel("디자인 기준") }
+        listOf(
+            "capabilities" to "모바일 능력 경계",
+            "tabs" to "탭 네비게이션",
+            "badges" to "상태 배지",
+            "buttons" to "버튼·결과 코드",
+            "characters" to "봇 캐릭터",
+            "tokens" to "토큰·탭 타깃",
+        ).forEach { (page, label) -> item { SettingsRow(title = label, onClick = { onOpenReference(page) }) } }
+        item { SectionLabel("데스크톱에서만") }
+        listOf("프로바이더와 모델", "자율성 기본값", "이미지 생성", "네트워크 접근", "에이전트 구성", "단축키").forEach { label ->
+            item { SettingsRow(title = label, locked = true) }
+        }
+        item {
+            Text(
+                "데스크톱 동작을 바꾸는 설정이라 모바일에서는 잠가 둡니다.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg3,
+            )
+        }
+        item { SectionLabel("정보") }
+        item { KeyValueRow("앱", "AgentFlow Mobile") }
+        serverVersion?.let { item { KeyValueRow("서버", it) } }
+    }
+
+    if (confirmSignOut) {
+        AlertDialog(
+            onDismissRequest = { confirmSignOut = false },
+            title = { Text("연결을 끊을까요?") },
+            text = { Text("이 기기에서 보드와 승인을 더 이상 볼 수 없습니다. 다시 연결하려면 새 QR이 필요합니다.") },
+            confirmButton = { TextButton({ confirmSignOut = false; onSignOut() }) { Text("연결 해제") } },
+            dismissButton = { TextButton({ confirmSignOut = false }) { Text("취소") } },
+        )
+    }
+}
+
+@Composable
+fun ScopeScreen(host: HostProfile?, onBack: () -> Unit, modifier: Modifier = Modifier) {
+    ScreenList(modifier = modifier) {
+        item { BackHeader(onBack = onBack, label = "설정") }
+        item { ScreenTitle("권한 범위") }
+        item { ScopeCards(host?.scope ?: "mobile:readonly") }
+    }
+}
+
+@Composable
+fun UsageScreen(
+    state: Loadable<UsageSnapshot>,
+    nowMs: Long,
+    onRetry: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    ScreenList(modifier = modifier) {
+        item { BackHeader(onBack = onBack, label = "설정") }
+        item { ScreenTitle("사용량") }
+        when (state) {
+            Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
+            is Loadable.Failed -> {
+                item { NoticeBox("사용량을 불러오지 못했습니다", state.message, tone = NoticeTone.DANGER) }
+                item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
+            }
+            is Loadable.Loaded -> {
+                val u = state.value
+                item { Text(u.rangeLabel, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3) }
+                item {
+                    DsCard {
+                        Text(if (u.isApiEquivalent) "API 환산 비용" else "비용", style = MaterialTheme.typography.labelLarge, color = tokens.fg3)
+                        Text(UiFormat.usd(u.totalCostUsd), style = MaterialTheme.typography.displaySmall, color = tokens.fg)
+                        Text("${UiFormat.usd(u.perDayUsd)}/일 · ${u.billingLabel}", style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
+                        if (u.isApiEquivalent) {
+                            Text(
+                                "구독 로그인이라 이 금액은 같은 작업을 API로 돌렸을 때의 추정치이고, 실제 청구액이 아닙니다.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg3,
+                            )
+                        }
+                    }
+                }
+                if (u.dailyCostUsd.isNotEmpty()) {
+                    item { SectionLabel("지난 ${u.dailyCostUsd.size}일") }
+                    item { DailyBars(u.dailyCostUsd, u.dailyLabels) }
+                }
+                item { SectionLabel("구독 한도") }
+                if (u.windows.isEmpty()) {
+                    item { NoticeBox("관측된 구독 한도가 없습니다", "프로바이더가 한도를 알려 주면 표시합니다.", emphasized = false) }
+                }
+                items(u.windows.size) { index ->
+                    val w = u.windows[index]
+                    DsCard {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(w.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                            val (text, color) = when {
+                                w.level == LimitLevel.LIMITED -> "한도 도달" to tokens.needs
+                                w.usedPercent != null -> "${w.usedPercent}% 사용" to if (w.level == LimitLevel.WARNING) tokens.needs else tokens.fg2
+                                else -> "미관측" to tokens.fg3
+                            }
+                            Text(text, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = color)
+                        }
+                        ProgressBar((w.usedPercent ?: 0) / 100f, if (w.level == LimitLevel.OK) tokens.agent2 else tokens.needs)
+                        Text(
+                            UiFormat.resetsLabel(nowMs, w.resetsAtEpochMs) + if (w.stale) " · 오래된 값" else "",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                }
+                item { SectionLabel("예산") }
+                if (u.budgets.isEmpty()) {
+                    item { NoticeBox("설정된 예산이 없습니다", "예산은 데스크톱에서 정합니다.", emphasized = false) }
+                }
+                items(u.budgets.size) { index ->
+                    val b = u.budgets[index]
+                    DsCard {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(b.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                            StatusPill(
+                                b.level.labelKo,
+                                when (b.level) {
+                                    BudgetLevel.OK -> tokens.done
+                                    BudgetLevel.WARNING -> tokens.needs
+                                    BudgetLevel.EXCEEDED -> tokens.failed
+                                },
+                            )
+                        }
+                        Text(b.periodLabel, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                        Text(
+                            "${UiFormat.usd(b.spentUsd)} / ${UiFormat.usd(b.limitUsd)}",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = tokens.fg2,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProgressBar(fraction: Float, color: androidx.compose.ui.graphics.Color) {
+    val tokens = AgentFlowTokens.colors
+    Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(tokens.s3)) {
+        Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(6.dp).background(color))
+    }
+}
+
+@Composable
+private fun DailyBars(values: List<Double>, labels: List<String>) {
+    val tokens = AgentFlowTokens.colors
+    val max = (values.maxOrNull() ?: 0.0).coerceAtLeast(0.0001)
+    DsCard {
+        Row(Modifier.fillMaxWidth().height(72.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.Bottom) {
+            values.forEach { v ->
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight((v / max).toFloat().coerceIn(0.04f, 1f))
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(tokens.agent2),
+                )
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(labels.firstOrNull().orEmpty(), style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3)
+            Text(labels.lastOrNull().orEmpty(), style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3)
+        }
+    }
+}
+
+@Composable
+fun IncidentsScreen(
+    state: Loadable<IncidentOverview>,
+    onRetry: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    ScreenList(modifier = modifier) {
+        item { BackHeader(onBack = onBack, label = "설정") }
+        item { ScreenTitle("장애 접수") }
+        when (state) {
+            Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
+            is Loadable.Failed -> {
+                item { NoticeBox("장애 초안을 불러오지 못했습니다", state.message, tone = NoticeTone.DANGER) }
+                item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
+            }
+            is Loadable.Loaded -> {
+                val o = state.value
+                item {
+                    Text(
+                        "공유 초안 ${o.shareable.size} · 민감 ${o.privateDrafts.size}",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg3,
+                    )
+                }
+                if (!o.publishSupported) {
+                    item { NoticeBox("외부 전송이 꺼져 있습니다", "이 기기에서는 초안 확인과 저장소 지정만 할 수 있습니다. 승인과 외부 공개는 데스크톱에서 하세요.", tone = NoticeTone.WARN) }
+                }
+                item { SectionLabel("공유 가능 초안") }
+                if (o.shareable.isEmpty()) item { NoticeBox("공유할 초안이 없습니다", "", emphasized = false) }
+                items(o.shareable.size) { IncidentCard(o.shareable[it]) }
+                item { SectionLabel("민감 · 비공개") }
+                if (o.privateDrafts.isEmpty()) item { NoticeBox("비공개 초안이 없습니다", "", emphasized = false) }
+                items(o.privateDrafts.size) { IncidentCard(o.privateDrafts[it]) }
+                item {
+                    Text(
+                        "미관측 ${o.unobservedCount} · 환경 전용 ${o.envOnlyCount}",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg3,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IncidentCard(row: IncidentDraftRow) {
+    val tokens = AgentFlowTokens.colors
+    DsCard {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(row.draftId, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
+            StatusPill(row.statusLabel, if (row.isPrivate) tokens.needs else tokens.fg2)
+        }
+        Text("${row.contractId} · ${row.reasonCode}", style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg)
+        Text("${row.ownerRepoLabel} · 발생 ${row.occurrenceCount}건", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+        row.linkedIssue?.let { Text(it, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3) }
+    }
+}

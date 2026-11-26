@@ -1,0 +1,117 @@
+package com.agentflow.mobile.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.BackHeader
+import com.agentflow.mobile.core.designsystem.components.DangerActionButton
+import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.KeyValueRow
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.domain.mvi.GlobalHaltUiState
+import com.agentflow.mobile.ui.components.BotAvatar
+import com.agentflow.mobile.ui.components.ScreenList
+
+@Composable
+fun GlobalHaltScreen(
+    state: GlobalHaltUiState,
+    connected: Boolean,
+    onEngage: () -> Unit,
+    onConfirmStepOne: () -> Unit,
+    onRequestBiometricRelease: () -> Unit,
+    onResetRelease: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val active = state.estop.active
+    ScreenList(modifier = modifier) {
+        item { BackHeader(onBack = onBack, label = "보드") }
+        item { ScreenTitle(if (active) "전체 정지 중" else "전체 정지") }
+        if (!connected) {
+            item { NoticeBox("Desk 호스트에 연결돼 있지 않습니다", "연결해야 정지 상태를 보내고 확인할 수 있습니다.") }
+            return@ScreenList
+        }
+        item {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                BotAvatar(
+                    seed = "agentflow-halt",
+                    state = if (active) BotCharacterState.ESTOPPED else BotCharacterState.IDLE,
+                    size = 96.dp,
+                )
+                StatusPill(if (active) "정지 고정됨" else "정지 아님", if (active) tokens.failed else tokens.fg3)
+            }
+        }
+        item {
+            DsCard {
+                KeyValueRow("격리 등급", state.estop.containmentGrade)
+                KeyValueRow("상태", if (active) "모든 봇 run 정지" else "정상")
+            }
+        }
+        state.errorMessage?.let { item { NoticeBox("처리하지 못했습니다", it, tone = NoticeTone.DANGER) } }
+        if (!active) {
+            item {
+                Text(
+                    "누르면 모든 봇의 run을 멈춥니다. 서버가 접수하기 전에는 정지된 것으로 보지 않습니다.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg2,
+                )
+            }
+            item {
+                DangerActionButton(
+                    "전체 정지",
+                    onEngage,
+                    Modifier.fillMaxWidth(),
+                    enabled = !state.isSubmitting,
+                    icon = DsIcons.Stop,
+                )
+            }
+        } else {
+            item { StatusPill("해제 2단계", tokens.fg2) }
+            if (!state.releaseStepOneConfirmed) {
+                item {
+                    NoticeBox("1단계: 해제할지 확인", "해제하면 정지된 봇이 다시 run을 시작할 수 있습니다.", tone = NoticeTone.WARN)
+                }
+                item { PrimaryActionButton("해제 진행", onConfirmStepOne, Modifier.fillMaxWidth(), enabled = !state.isSubmitting) }
+            } else {
+                item {
+                    NoticeBox(
+                        "2단계: 지문으로 해제",
+                        "지문 인증 뒤 서버에 해제를 요청합니다. 서버가 거부하면 정지가 유지됩니다.",
+                        icon = DsIcons.Fingerprint,
+                        tone = NoticeTone.WARN,
+                    )
+                }
+                item {
+                    PrimaryActionButton(
+                        "지문으로 해제",
+                        onRequestBiometricRelease,
+                        Modifier.fillMaxWidth(),
+                        enabled = !state.isSubmitting,
+                        icon = DsIcons.Fingerprint,
+                    )
+                }
+                item { SecondaryActionButton("1단계로 돌아가기", onResetRelease, Modifier.fillMaxWidth()) }
+            }
+        }
+    }
+}

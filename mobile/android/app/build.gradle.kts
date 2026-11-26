@@ -76,6 +76,10 @@ dependencies {
     implementation(libs.coil.network.okhttp)
     implementation(libs.coil.svg)
 
+    // In-app QR reader for pairing (camera view + decoder, no Play services needed).
+    implementation(libs.zxing.embedded)
+    implementation(libs.zxing.core)
+
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)

@@ -1,0 +1,572 @@
+package com.agentflow.mobile.ui.screens
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.agentflow.mobile.core.designsystem.components.BackHeader
+import com.agentflow.mobile.core.designsystem.components.DangerActionButton
+import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.KeyValueRow
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.ConnectionUiState
+import com.agentflow.mobile.domain.mvi.PairingStep
+import com.agentflow.mobile.domain.repository.PairingFailureReason
+import com.agentflow.mobile.ui.BiometricAuthGate
+import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.ScreenList
+import com.google.zxing.BarcodeFormat
+import com.journeyapps.barcodescanner.BarcodeCallback
+import com.journeyapps.barcodescanner.DecoratedBarcodeView
+import com.journeyapps.barcodescanner.DefaultDecoderFactory
+
+/** Everything the pairing flow can do; each entry maps to a ConnectionViewModel function. */
+data class PairingActions(
+    val onUpdateInput: (String) -> Unit,
+    val onStage: (String) -> Unit,
+    val onConfirmQrSummary: () -> Unit,
+    val onCodesMatch: () -> Unit,
+    val onCodesDiffer: () -> Unit,
+    val onConnect: () -> Unit,
+    val onFinishPermissions: () -> Unit,
+    val onRestart: () -> Unit,
+    val onUpdateManualName: (String) -> Unit,
+    val onUpdateManualHost: (String) -> Unit,
+    val onUpdateManualToken: (String) -> Unit,
+    val onSubmitManual: () -> Unit,
+    val onClose: () -> Unit,
+)
+
+private val ScopeBlocked = listOf(
+    "작업 넘겨받기" to "데스크톱 로컬 전용",
+    "시크릿 원문 보기" to "차단",
+    "백업 원본 API" to "403",
+    "자율성 등급·guard 편집" to "금지",
+)
+
+@Composable
+fun StepHeader(step: PairingStep, title: String, subtitle: String? = null) {
+    val tokens = AgentFlowTokens.colors
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        ScreenTitle(title)
+        val line = listOfNotNull(step.indexLabel, subtitle).joinToString(" · ")
+        if (line.isNotBlank()) {
+            Text(line, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3)
+        }
+    }
+}
+
+@Composable
+fun PairingScreen(
+    state: ConnectionUiState,
+    actions: PairingActions,
+    modifier: Modifier = Modifier,
+) {
+    val pending = state.pendingPairingConfirmation
+    ScreenList(modifier = modifier) {
+        item { BackHeader(onBack = actions.onClose, label = if (state.pairingStep == PairingStep.DONE) "닫기" else "뒤로") }
+        when (state.pairingStep) {
+            PairingStep.ENTRY -> {
+                item { ScreenTitle("기기 연결") }
+                if (pending == null) {
+                    item { QrScanner(onScanned = actions.onStage) }
+                    item {
+                        Text(
+                            "데스크톱 Desk의 모바일 연결 화면에 있는 QR을 사각형 안에 맞추세요.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = AgentFlowTokens.colors.fg2,
+                        )
+                    }
+                    state.statusMessage?.let { item { NoticeBox("연결했습니다", it, icon = DsIcons.CheckCircle) } }
+                    state.errorMessage?.let { item { NoticeBox("연결할 수 없습니다", it, tone = NoticeTone.DANGER) } }
+                    item { LinkEntry(state, actions) }
+                    item { ManualConnect(state, actions) }
+                } else {
+                    item { QrSummary(pending.payload, state, actions) }
+                }
+            }
+
+            PairingStep.HOST_CONFIRM -> {
+                item { StepHeader(state.pairingStep, "호스트 확인") }
+                item { HostConfirm(pending?.payload, state, actions) }
+            }
+
+            PairingStep.SCOPE -> {
+                item { StepHeader(state.pairingStep, "이 기기의 권한", "나중에 데스크톱에서만 바꿀 수 있습니다") }
+                item { ScopeCards(pending?.payload?.scope ?: "mobile:readonly") }
+                item { PrimaryActionButton("이 권한으로 연결", actions.onConnect, Modifier.fillMaxWidth()) }
+                item { SecondaryActionButton("취소", actions.onRestart, Modifier.fillMaxWidth()) }
+            }
+
+            PairingStep.REGISTERING -> {
+                item { StepHeader(state.pairingStep, "연결하는 중") }
+                item { NoticeBox("호스트에 기기를 등록합니다", "QR 티켓은 30초 뒤 만료됩니다.", icon = DsIcons.Hourglass) }
+            }
+
+            PairingStep.PERMISSIONS -> {
+                item { StepHeader(state.pairingStep, "권한 등록") }
+                item { PermissionsStep(actions) }
+            }
+
+            PairingStep.DONE -> {
+                item { PairedHeader(state.activeProfile) }
+                item { DeviceList(state) }
+                item { PrimaryActionButton("보드로", actions.onClose, Modifier.fillMaxWidth()) }
+            }
+
+            PairingStep.FAILED -> {
+                item { ScreenTitle("연결하지 못했습니다") }
+                val failure = state.pairingFailure
+                item { FailureReasons(failure?.reason ?: PairingFailureReason.OTHER, failure?.detail.orEmpty()) }
+                item { PrimaryActionButton("다시 시도", actions.onRestart, Modifier.fillMaxWidth()) }
+                item {
+                    Text(
+                        "데스크톱에서 코드를 다시 띄운 뒤 새 QR을 읽어 주세요.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AgentFlowTokens.colors.fg3,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Live camera view that only decodes QR codes; the decoded text goes through the same parser as a pasted link. */
+@Composable
+private fun QrScanner(onScanned: (String) -> Unit) {
+    val tokens = AgentFlowTokens.colors
+    val context = LocalContext.current
+    var granted by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
+    val shape = RoundedCornerShape(18.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(shape)
+            .background(tokens.sunk)
+            .border(1.dp, tokens.line2, shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (granted) {
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
+            val view = remember {
+                DecoratedBarcodeView(context).apply {
+                    barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
+                    setStatusText("")
+                }
+            }
+            DisposableEffect(view, lifecycle) {
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_RESUME -> view.resume()
+                        Lifecycle.Event.ON_PAUSE -> view.pause()
+                        else -> Unit
+                    }
+                }
+                lifecycle.addObserver(observer)
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.resume()
+                view.decodeSingle(BarcodeCallback { result -> result.text?.let(onScanned) })
+                onDispose {
+                    lifecycle.removeObserver(observer)
+                    view.pause()
+                }
+            }
+            AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth().aspectRatio(1f))
+        } else {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(DsIcons.QrGrid, null, tint = tokens.fg3, modifier = Modifier.size(40.dp))
+                Text("QR을 읽으려면 카메라 권한이 필요합니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+                SecondaryActionButton("카메라 허용", { permission.launch(Manifest.permission.CAMERA) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun LinkEntry(state: ConnectionUiState, actions: PairingActions) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = state.pairingInput,
+            onValueChange = actions.onUpdateInput,
+            label = { Text("연결 링크") },
+            placeholder = { Text("afdesk-pair://v1?…") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        PrimaryActionButton(
+            "다음",
+            { actions.onStage(state.pairingInput) },
+            Modifier.fillMaxWidth(),
+            enabled = state.pairingInput.isNotBlank(),
+        )
+    }
+}
+
+private fun hostOf(payload: PairingPayload): String = payload.primaryBaseUrl.substringAfter("://").substringBefore("/")
+
+private fun networkLabel(payload: PairingPayload): String {
+    val host = hostOf(payload)
+    return when (payload.transportKind) {
+        TailscaleTransportKind.LAN_FALLBACK -> payload.transportKind.labelKo
+        else -> UiFormat.tailnetName(host)?.let { "$it · 사설" } ?: "Tailnet · 사설"
+    }
+}
+
+/** The scanned payload, read back to the user before anything is sent. */
+@Composable
+private fun QrSummary(payload: PairingPayload, state: ConnectionUiState, actions: PairingActions) {
+    val tokens = AgentFlowTokens.colors
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(
+            "afdesk-pair://v1?url=${payload.primaryBaseUrl}",
+            style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+            color = tokens.fg2,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(tokens.sunk, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+        )
+        DsCard {
+            KeyValueRow("호스트", hostOf(payload))
+            (state.hostPreview?.environmentId ?: payload.environmentId)?.let { KeyValueRow("환경", it) }
+            KeyValueRow("범위", payload.scope)
+            if (payload.isExchangeCode) KeyValueRow("티켓", "1회용 · 30초 뒤 만료")
+        }
+        NoticeBox(
+            "내 Tailnet이 맞는지 확인하세요",
+            "이름이 비슷한 다른 호스트에 연결하면 승인 권한이 그쪽으로 넘어갑니다.",
+            tone = NoticeTone.WARN,
+        )
+        PrimaryActionButton("호스트 확인하고 연결", actions.onConfirmQrSummary, Modifier.fillMaxWidth())
+        SecondaryActionButton("다시 읽기", actions.onRestart, Modifier.fillMaxWidth())
+        Text(
+            "기기 키는 기기 보안 저장소에 보관되고 서버로 나가지 않습니다.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg3,
+        )
+    }
+}
+
+@Composable
+private fun HostConfirm(payload: PairingPayload?, state: ConnectionUiState, actions: PairingActions) {
+    val tokens = AgentFlowTokens.colors
+    if (payload == null) return
+    val preview = state.hostPreview
+    val code = state.pendingPairingConfirmation?.comparisonCode
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        DsCard {
+            KeyValueRow("호스트", hostOf(payload))
+            KeyValueRow("네트워크", networkLabel(payload))
+            (preview?.environmentId ?: payload.environmentId)?.let { KeyValueRow("환경", it) }
+            (preview?.serverVersion ?: payload.serverVersion)?.let { KeyValueRow("af", "v${it.removePrefix("v")}") }
+        }
+        NoticeBox(
+            "내 Tailnet이 맞는지 확인하세요",
+            "이름이 비슷한 다른 호스트에 연결하면 승인 권한이 그쪽으로 넘어갑니다. Tailnet 이름과 기기 이름을 데스크톱 화면과 직접 대조해 주세요.",
+            tone = NoticeTone.WARN,
+        )
+        if (code != null) {
+            DsCard {
+                Text("데스크톱에 표시된 코드", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                Text(
+                    code,
+                    style = MaterialTheme.typography.displaySmall.copy(
+                        fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 34.sp,
+                    ),
+                    color = tokens.fg,
+                )
+                Text("두 화면의 코드가 같아야 합니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            }
+            PrimaryActionButton("코드가 같습니다", actions.onCodesMatch, Modifier.fillMaxWidth())
+        } else {
+            NoticeBox("이 QR에는 비교할 코드가 없습니다", "호스트 주소가 데스크톱 화면과 같은지 직접 확인하세요.", tone = NoticeTone.WARN)
+            PrimaryActionButton("주소가 같습니다", actions.onCodesMatch, Modifier.fillMaxWidth())
+        }
+        DangerActionButton("다릅니다, 중단", actions.onCodesDiffer, Modifier.fillMaxWidth())
+    }
+}
+
+@Composable
+private fun ManualConnect(state: ConnectionUiState, actions: PairingActions) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    if (!open) {
+        SecondaryActionButton("주소와 토큰으로 직접 연결", { open = true }, Modifier.fillMaxWidth())
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionLabel("직접 연결")
+        OutlinedTextField(state.manualNameInput, actions.onUpdateManualName, label = { Text("이름") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(state.manualHostInput, actions.onUpdateManualHost, label = { Text("호스트 주소") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(state.manualTokenInput, actions.onUpdateManualToken, label = { Text("토큰") }, modifier = Modifier.fillMaxWidth())
+        PrimaryActionButton(
+            "직접 연결",
+            actions.onSubmitManual,
+            Modifier.fillMaxWidth(),
+            enabled = state.manualHostInput.isNotBlank() && !state.isBusy,
+        )
+    }
+}
+
+/** Scope shown on the pairing screen and again from 설정. The scope itself is set by the desktop QR, not chosen here. */
+@Composable
+fun ScopeCards(scope: String) {
+    val tokens = AgentFlowTokens.colors
+    val readonly = scope.contains("readonly")
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        listOf(
+            Triple("승인·검토", "mobile:rw", "승인 대기를 보고 승인·거절할 수 있습니다. 고위험 건은 지문 인증이 따로 붙습니다."),
+            Triple("보기만", "mobile:readonly", "상태와 Diff를 볼 수 있고 아무것도 바꾸지 못합니다."),
+        ).forEach { (title, wire, body) ->
+            val current = (wire == "mobile:readonly") == readonly
+            DsCard {
+                Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    if (current) StatusPill("현재", tokens.done)
+                }
+                Text(wire, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
+                Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            }
+        }
+        Text(
+            "권한은 데스크톱 QR이 정합니다. 바꾸려면 데스크톱에서 새 QR을 만드세요.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg3,
+        )
+        SectionLabel("어느 쪽이든 막히는 것")
+        DsCard {
+            ScopeBlocked.forEach { (item, status) ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(DsIcons.Lock, null, tint = tokens.fg3, modifier = Modifier.size(18.dp))
+                    Text(item, style = MaterialTheme.typography.bodyLarge, color = tokens.fg2, modifier = Modifier.weight(1f))
+                    Text(status, style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionsStep(actions: PairingActions) {
+    val tokens = AgentFlowTokens.colors
+    val context = LocalContext.current
+    var biometricReady by remember { mutableStateOf(BiometricAuthGate.isStrongAvailable(context)) }
+    var notificationsAsked by rememberSaveable { mutableStateOf(false) }
+    val notificationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { notificationsAsked = true }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // Coming back from the system enrollment screen re-checks the biometric.
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) biometricReady = BiometricAuthGate.isStrongAvailable(context)
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        DsCard(contentPadding = 16) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(DsIcons.Fingerprint, null, tint = tokens.fg, modifier = Modifier.size(28.dp))
+                Column {
+                    Text("지문 인증", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Text("필수", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                }
+            }
+            Text(
+                "등록하지 않으면 결제와 영구 삭제 승인, 전체 정지 해제, Diff·증거 열람을 이 기기에서 할 수 없습니다. 나머지 기능은 그대로 쓸 수 있습니다.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg2,
+            )
+            if (biometricReady) {
+                StatusPill("등록됨", tokens.done)
+            } else {
+                PrimaryActionButton(
+                    "지문 인증 등록",
+                    onClick = {
+                        val intent = if (Build.VERSION.SDK_INT >= 30) {
+                            Intent(Settings.ACTION_BIOMETRIC_ENROLL).putExtra(
+                                Settings.EXTRA_BIOMETRIC_AUTHENTICATORS_ALLOWED,
+                                androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG,
+                            )
+                        } else {
+                            Intent(Settings.ACTION_SECURITY_SETTINGS)
+                        }
+                        context.startActivity(intent)
+                    },
+                    icon = DsIcons.Fingerprint,
+                )
+            }
+        }
+        DsCard(contentPadding = 16) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(DsIcons.Bell, null, tint = tokens.fg2, modifier = Modifier.size(28.dp))
+                Column {
+                    Text("알림", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Text("권장", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                }
+            }
+            Text(
+                "승인이 필요할 때만 보냅니다. 본문은 \"봇 이름: 종류 승인 필요\"로 고정이고 금액·수신자·해시는 들어가지 않습니다.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg2,
+            )
+            if (Build.VERSION.SDK_INT >= 33 && !notificationsAsked) {
+                SecondaryActionButton("알림 허용", { notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }, icon = DsIcons.Bell)
+            } else {
+                StatusPill(if (notificationsAsked) "응답함" else "허용됨", tokens.fg2)
+            }
+        }
+        DsCard(contentPadding = 16) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
+                Icon(DsIcons.Lock, null, tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                Column {
+                    Text("기기 키", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Text(
+                        "기기 보안 저장소에 보관 · 서버로 나가지 않음",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg3,
+                    )
+                }
+            }
+            HorizontalDivider(color = tokens.line)
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
+                Icon(DsIcons.Hourglass, null, tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                Column {
+                    Text("티켓", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Text(
+                        "1회용 · 30초 뒤 만료",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg3,
+                    )
+                }
+            }
+        }
+        PrimaryActionButton("완료", actions.onFinishPermissions, Modifier.fillMaxWidth())
+    }
+}
+
+@Composable
+private fun PairedHeader(host: HostProfile?) {
+    val tokens = AgentFlowTokens.colors
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        StatusPill("연결됨", tokens.done)
+        ScreenTitle(host?.let { "${hostLabel(it)}에 연결됐습니다" } ?: "연결됐습니다")
+        host?.let {
+            val biometric = if (BiometricAuthGate.isStrongAvailable(LocalContext.current)) " · 지문 인증 등록됨" else " · 지문 인증 미등록"
+            Text("권한 ${it.scope}$biometric", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+        }
+    }
+}
+
+private fun hostLabel(host: HostProfile): String =
+    host.baseUrl.substringAfter("://").substringBefore(":").substringBefore(".").ifBlank { host.displayName }
+
+@Composable
+fun DeviceList(state: ConnectionUiState) {
+    val tokens = AgentFlowTokens.colors
+    val host = state.activeProfile
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SectionLabel("이 데스크톱에 연결된 기기")
+        if (host == null) {
+            NoticeBox("연결된 호스트가 없습니다", "")
+        } else {
+            DsCard {
+                Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column {
+                        Text("이 기기 · ${Build.MODEL}", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text(
+                            "방금 · ${host.scope}",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = tokens.fg3,
+                        )
+                    }
+                    StatusPill("현재", tokens.done)
+                }
+            }
+        }
+        Text(
+            "기기 해제는 데스크톱에서도 할 수 있습니다. 다른 기기 목록은 모바일 권한으로 읽을 수 없어 데스크톱에서 봅니다.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg3,
+        )
+    }
+}
+
+@Composable
+private fun FailureReasons(active: PairingFailureReason, detail: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (detail.isNotBlank()) NoticeBox("서버 응답", detail, tone = NoticeTone.DANGER)
+        listOf(
+            Triple(PairingFailureReason.TICKET_EXPIRED, "티켓이 만료됐습니다", "QR 티켓은 30초 뒤 만료됩니다. 데스크톱에서 코드를 다시 띄워 주세요."),
+            Triple(PairingFailureReason.NOT_ON_TAILNET, "Tailnet에 연결돼 있지 않습니다", "휴대폰이 데스크톱과 같은 Tailnet에 있어야 합니다. VPN을 켠 뒤 다시 시도해 주세요."),
+            Triple(PairingFailureReason.CODE_MISMATCH, "코드가 다릅니다", "연결을 중단했습니다. 다른 기기가 같은 QR을 읽었을 수 있으니 데스크톱에서 새로 시작하세요."),
+        ).forEach { (reason, title, body) ->
+            NoticeBox(
+                title = title,
+                body = body,
+                tone = if (reason == active) NoticeTone.DANGER else NoticeTone.INFO,
+                emphasized = reason == active,
+            )
+        }
+    }
+}

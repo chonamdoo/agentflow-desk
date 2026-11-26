@@ -1,17 +1,48 @@
 package com.agentflow.mobile.viewmodel
 
 import androidx.lifecycle.ViewModel
+import android.os.Build
+import com.agentflow.mobile.core.model.ApprovalAlertPolicy
+import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.GenUiFormPrompt
+import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.domain.mvi.FormSubmitState
+import com.agentflow.mobile.domain.repository.BotPromptRepository
+import com.agentflow.mobile.notification.ApprovalNotifier
+import com.agentflow.mobile.core.model.AfActionRef
+import com.agentflow.mobile.core.model.BoardFilter
+import com.agentflow.mobile.core.model.EvidenceDetail
+import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.IncidentOverview
+import com.agentflow.mobile.core.model.NotificationFilter
+import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.domain.mvi.ActionButtonReducer
+import com.agentflow.mobile.domain.mvi.ActionButtonState
+import com.agentflow.mobile.domain.mvi.BriefingReducer
+import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.DiffMode
+import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.domain.mvi.NotificationsUiState
+import com.agentflow.mobile.domain.mvi.PairingFailure
+import com.agentflow.mobile.domain.repository.AfActionRepository
+import com.agentflow.mobile.domain.repository.EvidenceRepository
+import com.agentflow.mobile.domain.repository.IncidentRepository
+import com.agentflow.mobile.domain.repository.NotificationReadStore
+import com.agentflow.mobile.domain.repository.PairingFailedException
+import com.agentflow.mobile.domain.repository.PairingFailureReason
+import com.agentflow.mobile.domain.repository.QuickInstructionRepository
+import com.agentflow.mobile.domain.repository.UsageRepository
+import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
+import com.agentflow.mobile.notification.OngoingStatusNotifier
+import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.prefs.DevicePrefsState
+import java.time.LocalTime
+import kotlinx.coroutines.delay
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
-import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.EstopState
-import com.agentflow.mobile.core.model.GenUiFormField
-import com.agentflow.mobile.core.model.GenUiPayload
-import com.agentflow.mobile.core.model.GenUiPolicyGate
-import com.agentflow.mobile.core.model.GenUiProgressItem
-import com.agentflow.mobile.core.model.GenUiRequest
 import com.agentflow.mobile.domain.mvi.BotLiveReducer
 import com.agentflow.mobile.domain.mvi.BotLiveUiIntent
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
@@ -52,6 +83,9 @@ import kotlinx.coroutines.launch
 class HomeViewModel @Inject constructor(
     private val loadHomeDashboard: LoadHomeDashboardUseCase,
     private val hostRepository: HostConnectionRepository,
+    private val notifier: OngoingStatusNotifier,
+    private val approvalNotifier: ApprovalNotifier,
+    private val devicePrefs: DevicePrefs,
 ) : ViewModel() {
 
     private val mutableState = MutableStateFlow(HomeUiState())
@@ -60,13 +94,26 @@ class HomeViewModel @Inject constructor(
     private val effectChannel = Channel<HomeUiEffect>(Channel.BUFFERED)
     val effects: Flow<HomeUiEffect> = effectChannel.receiveAsFlow()
 
+    private var pollJob: Job? = null
+
     init {
         viewModelScope.launch {
             combine(hostRepository.activeProfile, hostRepository.vpnState) { host, vpn ->
                 host to vpn
             }.collect { (host, vpn) ->
                 dispatch(HomeUiIntent.HostChanged(host, vpn))
-                refresh()
+                pollJob?.cancel()
+                if (host == null) {
+                    mutableState.value = mutableState.value.copy(snapshot = null, isLoading = false, errorMessage = null)
+                    notifier.clear()
+                } else {
+                    pollJob = viewModelScope.launch {
+                        while (true) {
+                            refreshNow()
+                            delay(POLL_INTERVAL_MS)
+                        }
+                    }
+                }
             }
         }
     }
@@ -80,29 +127,56 @@ class HomeViewModel @Inject constructor(
         }
     }
 
+    fun selectFilter(filter: BoardFilter) = dispatch(HomeUiIntent.SelectFilter(filter))
+
     fun refresh() {
-        viewModelScope.launch {
-            mutableState.value = HomeReducer.reduce(mutableState.value, HomeUiIntent.Refresh).state
-            loadHomeDashboard()
-                .onSuccess { snapshot ->
-                    mutableState.value = HomeReducer.reduce(
-                        mutableState.value,
-                        HomeUiIntent.SnapshotLoaded(snapshot),
-                    ).state
-                }
-                .onFailure { error ->
-                    mutableState.value = HomeReducer.reduce(
-                        mutableState.value,
-                        HomeUiIntent.LoadFailed(error.message ?: "대시보드를 불러오지 못했습니다"),
-                    ).state
-                }
+        viewModelScope.launch { refreshNow() }
+    }
+
+    private suspend fun refreshNow() {
+        if (hostRepository.activeProfile.value == null) return
+        mutableState.value = HomeReducer.reduce(mutableState.value, HomeUiIntent.Refresh).state
+        loadHomeDashboard()
+            .onSuccess { snapshot ->
+                mutableState.value = HomeReducer.reduce(
+                    mutableState.value,
+                    HomeUiIntent.SnapshotLoaded(snapshot),
+                ).state
+                val prefs = devicePrefs.state.value
+                val quiet = prefs.quietHours && DevicePrefs.isQuietNow(LocalTime.now())
+                val allowAlerts = prefs.notificationsEnabled && !quiet
+                if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
+                alertNewApprovals(snapshot.approvals, allowAlerts)
+            }
+            .onFailure { error ->
+                mutableState.value = HomeReducer.reduce(
+                    mutableState.value,
+                    HomeUiIntent.LoadFailed(error.message ?: "보드를 불러오지 못했습니다"),
+                ).state
+            }
+    }
+
+    /** Alerts once per approval that starts waiting; ids that are no longer pending are forgotten and their alert removed. */
+    private fun alertNewApprovals(approvals: List<BotApprovalItem>, allowAlerts: Boolean) {
+        val notified = devicePrefs.notifiedApprovalIds()
+        val stillPending = ApprovalAlertPolicy.retain(approvals, notified)
+        (notified - stillPending).forEach(approvalNotifier::cancel)
+        if (!allowAlerts) {
+            devicePrefs.setNotifiedApprovalIds(stillPending)
+            return
         }
+        val fresh = ApprovalAlertPolicy.newApprovals(approvals, stillPending)
+        fresh.forEach(approvalNotifier::post)
+        devicePrefs.setNotifiedApprovalIds(stillPending + fresh.map { it.approvalId })
+    }
+
+    private companion object {
+        const val POLL_INTERVAL_MS = 15_000L
     }
 }
 
 @HiltViewModel
 class InboxViewModel @Inject constructor(
-    private val loadHomeDashboard: LoadHomeDashboardUseCase,
     private val resolveApproval: ResolveApprovalUseCase,
 ) : ViewModel() {
 
@@ -111,10 +185,6 @@ class InboxViewModel @Inject constructor(
 
     private val effectChannel = Channel<InboxUiEffect>(Channel.BUFFERED)
     val effects: Flow<InboxUiEffect> = effectChannel.receiveAsFlow()
-
-    init {
-        refresh()
-    }
 
     fun dispatch(intent: InboxUiIntent) {
         val reduction = InboxReducer.reduce(mutableState.value, intent)
@@ -130,14 +200,11 @@ class InboxViewModel @Inject constructor(
                 else -> effectChannel.trySend(effect)
             }
         }
-        if (intent == InboxUiIntent.Refresh) {
-            refresh()
-        }
     }
 
     fun onBiometricCompleted(item: BotApprovalItem, scope: ApprovalScopeChoice, verified: Boolean) {
         if (!verified) {
-            effectChannel.trySend(InboxUiEffect.ShowMessage("생체 인증이 취소되어 승인을 전송하지 않았습니다", isRefusal = true))
+            effectChannel.trySend(InboxUiEffect.ShowMessage("지문 인증을 마치지 못해 승인을 보내지 않았습니다. 지문이 등록돼 있어야 합니다.", isRefusal = true))
             return
         }
         dispatch(InboxUiIntent.DecisionSubmitted(item.approvalId))
@@ -170,31 +237,45 @@ class InboxViewModel @Inject constructor(
             ).onSuccess { outcome ->
                 dispatch(InboxUiIntent.DecisionCompleted(outcome))
             }.onFailure { error ->
-                effectChannel.trySend(
-                    InboxUiEffect.ShowMessage(error.message ?: "승인 요청 전송 실패", isRefusal = false),
-                )
+                dispatch(InboxUiIntent.DecisionFailed(item.approvalId, error.message ?: "승인 요청 전송 실패"))
             }
         }
     }
 
-    fun refresh() {
-        viewModelScope.launch {
-            mutableState.value = InboxReducer.reduce(mutableState.value, InboxUiIntent.Refresh).state
-            loadHomeDashboard()
-                .onSuccess { snapshot ->
-                    dispatch(InboxUiIntent.Loaded(snapshot.approvals))
-                }
-                .onFailure { error ->
-                    dispatch(InboxUiIntent.LoadFailed(error.message ?: "대기함을 불러오지 못했습니다"))
-                }
-        }
-    }
+    /** Approvals always come from the latest snapshot; the phone keeps no copy of its own. */
+    fun setApprovals(items: List<BotApprovalItem>) = dispatch(InboxUiIntent.Loaded(items))
 }
 
 @HiltViewModel
 class BotLiveViewModel @Inject constructor(
     private val observeBotLiveRun: ObserveBotLiveRunUseCase,
+    private val botPrompts: BotPromptRepository,
 ) : ViewModel() {
+
+    private val effectChannel = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = effectChannel.receiveAsFlow()
+
+    private val mutableForms = MutableStateFlow<Map<String, FormSubmitState>>(emptyMap())
+    val formStates: StateFlow<Map<String, FormSubmitState>> = mutableForms.asStateFlow()
+
+    /** Sends the filled form to the bot's run verb. 접수 is reported only after the server acknowledged it. */
+    fun submitForm(botId: String, block: GenUiGateResult.Allowed, values: Map<String, String>) {
+        if (mutableForms.value[block.id] is FormSubmitState.Submitting) return
+        mutableForms.value = mutableForms.value + (block.id to FormSubmitState.Submitting)
+        val prompt = GenUiFormPrompt.compose(block.title, block.payload.fields, values)
+        viewModelScope.launch {
+            botPrompts.sendBotPrompt(botId, prompt)
+                .onSuccess {
+                    mutableForms.value = mutableForms.value + (block.id to FormSubmitState.Accepted(it))
+                    effectChannel.trySend("접수했습니다")
+                }
+                .onFailure {
+                    val message = it.message ?: "봇에 보내지 못했습니다"
+                    mutableForms.value = mutableForms.value + (block.id to FormSubmitState.Failed(message))
+                    effectChannel.trySend(message)
+                }
+        }
+    }
 
     private val mutableState = MutableStateFlow(BotLiveUiState())
     val state: StateFlow<BotLiveUiState> = mutableState.asStateFlow()
@@ -202,47 +283,23 @@ class BotLiveViewModel @Inject constructor(
     private var streamJob: Job? = null
 
     fun attach(bot: BotSummary) {
-        mutableState.value = BotLiveReducer.reduce(mutableState.value, BotLiveUiIntent.BotLoaded(bot)).state
-        val sampleGenUi = listOf(
-            GenUiRequest(
-                id = "gen-progress",
-                botDisplayName = bot.displayName,
-                componentType = "progress_group",
-                title = "실행 단계 진행률",
-                payload = GenUiPayload(
-                    progressItems = listOf(
-                        GenUiProgressItem("원장 상태 동기화", "완료", 1f),
-                        GenUiProgressItem("AG-UI 델타 수신", "실시간", 0.72f),
-                    ),
-                ),
-            ),
-            GenUiRequest(
-                id = "gen-form",
-                botDisplayName = bot.displayName,
-                componentType = "form",
-                title = "추가 지시 입력",
-                payload = GenUiPayload(
-                    fields = listOf(
-                        GenUiFormField("note", "지시 내용", placeholder = "검토 기준 또는 대상 경로"),
-                    ),
-                ),
-            ),
-            GenUiRequest(
-                id = "gen-forbidden-check",
-                botDisplayName = bot.displayName,
-                componentType = "approval_button",
-                title = "승인 버튼 위조 시도",
-                payload = GenUiPayload(fallbackText = "에이전트가 보낸 승인 버튼 요청은 평문으로 강등됩니다."),
-            ),
-        ).map(GenUiPolicyGate::evaluate)
-        mutableState.value = BotLiveReducer.reduce(mutableState.value, BotLiveUiIntent.GenUiEvaluated(sampleGenUi)).state
-
+        if (mutableState.value.bot?.botId == bot.botId && streamJob?.isActive == true) {
+            mutableState.value = BotLiveReducer.reduce(mutableState.value, BotLiveUiIntent.BotLoaded(bot)).state
+            return
+        }
+        mutableState.value = BotLiveUiState(bot = bot)
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
             observeBotLiveRun(bot.botId, bot.activeRunId).collect { streamState ->
                 mutableState.value = BotLiveReducer.reduce(
                     mutableState.value,
                     BotLiveUiIntent.StreamUpdated(streamState),
+                ).state
+                mutableState.value = BotLiveReducer.reduce(
+                    mutableState.value,
+                    BotLiveUiIntent.GenUiEvaluated(
+                        GenUiActivityMapper.evaluate(bot.displayName, streamState.activities.values),
+                    ),
                 ).state
             }
         }
@@ -281,10 +338,20 @@ class ConnectionViewModel @Inject constructor(
     }
 
     fun dispatch(intent: ConnectionUiIntent) {
+        val previousUrl = mutableState.value.pendingPairingConfirmation?.payload?.primaryBaseUrl
         val reduction = ConnectionReducer.reduce(mutableState.value, intent)
         mutableState.value = reduction.state
         reduction.effects.forEach { effectChannel.trySend(it) }
+        val url = reduction.state.pendingPairingConfirmation?.payload?.primaryBaseUrl
+        if (url != null && url != previousUrl) {
+            viewModelScope.launch {
+                val preview = hostRepository.previewHost(url)
+                dispatch(ConnectionUiIntent.HostPreviewLoaded(preview))
+            }
+        }
     }
+
+    fun confirmQrSummary() = dispatch(ConnectionUiIntent.ConfirmQrSummary)
 
     fun connectManual() {
         val current = mutableState.value
@@ -315,7 +382,15 @@ class ConnectionViewModel @Inject constructor(
         dispatch(ConnectionUiIntent.DismissPendingPairing)
     }
 
-    fun confirmPendingPairing(deviceLabel: String = "Android") {
+    fun codesMatch() = dispatch(ConnectionUiIntent.CodesMatch)
+
+    fun codesDiffer() = dispatch(ConnectionUiIntent.CodesDiffer)
+
+    fun finishPairing() = dispatch(ConnectionUiIntent.FinishPairing)
+
+    fun restartPairing() = dispatch(ConnectionUiIntent.RestartPairing)
+
+    fun confirmPendingPairing(deviceLabel: String = Build.MODEL ?: "Android") {
         val reduction = ConnectionReducer.reduce(mutableState.value, ConnectionUiIntent.ConfirmPendingPairing)
         mutableState.value = reduction.state
         reduction.effects.forEach { effect ->
@@ -323,12 +398,17 @@ class ConnectionViewModel @Inject constructor(
                 is ConnectionUiEffect.ExecutePairing -> {
                     viewModelScope.launch {
                         connectRemoteHost.connectParsedPairingPayload(effect.payload, deviceLabel)
-                            .onSuccess { profile ->
-                                dispatch(ConnectionUiIntent.OperationSucceeded("${profile.displayName} 페어링 완료"))
+                            .onSuccess {
+                                dispatch(ConnectionUiIntent.PairingSucceeded)
                                 probeActiveHost()
                             }
                             .onFailure { error ->
-                                dispatch(ConnectionUiIntent.OperationFailed(error.message ?: "페어링 실패"))
+                                val failure = if (error is PairingFailedException) {
+                                    PairingFailure(error.reason, error.message.orEmpty())
+                                } else {
+                                    PairingFailure(PairingFailureReason.OTHER, error.message ?: "페어링에 실패했습니다")
+                                }
+                                dispatch(ConnectionUiIntent.PairingFailed(failure))
                             }
                     }
                 }
@@ -383,6 +463,10 @@ class GlobalHaltViewModel @Inject constructor(
         ).state
     }
 
+    fun dispatchReset() {
+        mutableState.value = GlobalHaltReducer.reduce(mutableState.value, GlobalHaltUiIntent.ResetReleaseFlow).state
+    }
+
     fun confirmReleaseStepOne() {
         mutableState.value = GlobalHaltReducer.reduce(
             mutableState.value,
@@ -403,7 +487,7 @@ class GlobalHaltViewModel @Inject constructor(
             }.onFailure { error ->
                 mutableState.value = GlobalHaltReducer.reduce(
                     mutableState.value,
-                    GlobalHaltUiIntent.SubmitFailed(error.message ?: "전역 정지 요청 실패"),
+                    GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 정지 요청 실패"),
                 ).state
             }
         }
@@ -413,7 +497,7 @@ class GlobalHaltViewModel @Inject constructor(
         if (!verified) {
             mutableState.value = GlobalHaltReducer.reduce(
                 mutableState.value,
-                GlobalHaltUiIntent.SubmitFailed("생체 인증이 완료되지 않아 전역 정지를 유지합니다"),
+                GlobalHaltUiIntent.SubmitFailed("지문 인증을 마치지 못해 전체 정지를 유지합니다"),
             ).state
             return
         }
@@ -430,9 +514,172 @@ class GlobalHaltViewModel @Inject constructor(
             }.onFailure { error ->
                 mutableState.value = GlobalHaltReducer.reduce(
                     mutableState.value,
-                    GlobalHaltUiIntent.SubmitFailed(error.message ?: "전역 정지 해제 거부"),
+                    GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 정지 해제 거부"),
                 ).state
             }
+        }
+    }
+}
+
+@HiltViewModel
+class NotificationsViewModel @Inject constructor(
+    private val readStore: NotificationReadStore,
+) : ViewModel() {
+    private val mutableState = MutableStateFlow(NotificationsUiState())
+    val state: StateFlow<NotificationsUiState> = mutableState.asStateFlow()
+    val lastReadEpochMs: StateFlow<Long> = readStore.lastReadEpochMs
+
+    fun selectFilter(filter: NotificationFilter) {
+        mutableState.value = mutableState.value.copy(filter = filter)
+    }
+
+    fun markAllRead() = readStore.markAllRead(System.currentTimeMillis())
+}
+
+@HiltViewModel
+class EvidenceViewModel @Inject constructor(
+    private val evidenceRepository: EvidenceRepository,
+    private val afActionRepository: AfActionRepository,
+) : ViewModel() {
+
+    data class State(
+        val detail: Loadable<EvidenceDetail> = Loadable.Idle,
+        val mode: DiffMode = DiffMode.UNIFIED,
+        val action: ActionButtonState = ActionButtonState.Idle,
+        /** Diff and evidence open only after a biometric check on this device. */
+        val unlockedRunId: String? = null,
+    )
+
+    private val mutableState = MutableStateFlow(State())
+    val state: StateFlow<State> = mutableState.asStateFlow()
+
+    private val effectChannel = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = effectChannel.receiveAsFlow()
+
+    fun unlock(runId: String) {
+        mutableState.value = mutableState.value.copy(unlockedRunId = runId)
+    }
+
+    fun load(target: EvidenceTarget) {
+        mutableState.value = mutableState.value.copy(detail = Loadable.Loading, action = ActionButtonState.Idle)
+        viewModelScope.launch {
+            evidenceRepository.loadEvidence(target)
+                .onSuccess { mutableState.value = mutableState.value.copy(detail = Loadable.Loaded(it)) }
+                .onFailure {
+                    mutableState.value = mutableState.value.copy(detail = Loadable.Failed(it.message ?: "증거를 불러오지 못했습니다"))
+                }
+        }
+    }
+
+    fun setMode(mode: DiffMode) {
+        mutableState.value = mutableState.value.copy(mode = mode)
+    }
+
+    fun onSnapshot() {
+        mutableState.value = mutableState.value.copy(action = ActionButtonReducer.onSnapshot(mutableState.value.action))
+    }
+
+    fun act(target: EvidenceTarget, action: AfActionRef) {
+        val current = mutableState.value.action
+        val next = ActionButtonReducer.submit(current)
+        if (next == current && current !is ActionButtonState.Idle) return
+        mutableState.value = mutableState.value.copy(action = next)
+        viewModelScope.launch {
+            afActionRepository.act(target, action)
+                .onSuccess { outcome ->
+                    mutableState.value = mutableState.value.copy(action = ActionButtonReducer.outcome(outcome))
+                    effectChannel.trySend(if (outcome.accepted) "접수했습니다" else outcome.detail)
+                }
+                .onFailure {
+                    val message = it.message ?: "전송 오류"
+                    mutableState.value = mutableState.value.copy(action = ActionButtonReducer.failure(message))
+                }
+        }
+    }
+}
+
+@HiltViewModel
+class BriefingViewModel @Inject constructor(
+    private val quickInstruction: QuickInstructionRepository,
+) : ViewModel() {
+    private val mutableState = MutableStateFlow(BriefingUiState())
+    val state: StateFlow<BriefingUiState> = mutableState.asStateFlow()
+
+    fun edit(text: String) {
+        mutableState.value = BriefingReducer.edit(mutableState.value, text)
+    }
+
+    fun send(sessionId: String?) {
+        val current = mutableState.value
+        if (sessionId == null || !BriefingReducer.canSend(current, sessionId)) return
+        mutableState.value = BriefingReducer.sending(current)
+        viewModelScope.launch {
+            quickInstruction.send(sessionId, current.input)
+                .onSuccess { mutableState.value = BriefingReducer.sent(mutableState.value, it) }
+                .onFailure { mutableState.value = BriefingReducer.failed(mutableState.value, it.message ?: "지시 전송 실패") }
+        }
+    }
+}
+
+@HiltViewModel
+class UsageViewModel @Inject constructor(
+    private val usageRepository: UsageRepository,
+) : ViewModel() {
+    private val mutableState = MutableStateFlow<Loadable<UsageSnapshot>>(Loadable.Idle)
+    val state: StateFlow<Loadable<UsageSnapshot>> = mutableState.asStateFlow()
+
+    fun load() {
+        mutableState.value = Loadable.Loading
+        viewModelScope.launch {
+            usageRepository.load()
+                .onSuccess { mutableState.value = Loadable.Loaded(it) }
+                .onFailure { mutableState.value = Loadable.Failed(it.message ?: "사용량을 불러오지 못했습니다") }
+        }
+    }
+}
+
+@HiltViewModel
+class IncidentsViewModel @Inject constructor(
+    private val incidentRepository: IncidentRepository,
+) : ViewModel() {
+    private val mutableState = MutableStateFlow<Loadable<IncidentOverview>>(Loadable.Idle)
+    val state: StateFlow<Loadable<IncidentOverview>> = mutableState.asStateFlow()
+
+    fun load() {
+        mutableState.value = Loadable.Loading
+        viewModelScope.launch {
+            incidentRepository.load()
+                .onSuccess { mutableState.value = Loadable.Loaded(it) }
+                .onFailure { mutableState.value = Loadable.Failed(it.message ?: "장애 초안을 불러오지 못했습니다") }
+        }
+    }
+}
+
+@HiltViewModel
+class SettingsViewModel @Inject constructor(
+    private val devicePrefs: DevicePrefs,
+    private val hostRepository: HostConnectionRepository,
+    private val notifier: OngoingStatusNotifier,
+) : ViewModel() {
+    val prefs: StateFlow<DevicePrefsState> = devicePrefs.state
+
+    private val effectChannel = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = effectChannel.receiveAsFlow()
+
+    fun setNotifications(value: Boolean) {
+        devicePrefs.setNotifications(value)
+        if (!value) notifier.clear()
+    }
+
+    fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
+
+    fun setQuietHours(value: Boolean) = devicePrefs.setQuietHours(value)
+
+    fun signOut() {
+        viewModelScope.launch {
+            hostRepository.signOutActiveDevice()
+                .onSuccess { notifier.clear(); effectChannel.trySend("이 기기의 연결을 끊었습니다") }
+                .onFailure { effectChannel.trySend(it.message ?: "연결을 끊지 못했습니다") }
         }
     }
 }

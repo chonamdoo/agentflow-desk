@@ -9,6 +9,21 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.dto.AfActRequestDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
+import com.agentflow.mobile.core.network.dto.RoomsResponseDto
+import com.agentflow.mobile.core.network.dto.DiffRequestDto
+import com.agentflow.mobile.core.network.dto.DiffResultDto
+import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
+import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
+import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
+import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.UsageReportDto
+import com.agentflow.mobile.core.network.dto.RateLimitsDto
+import com.agentflow.mobile.core.network.dto.BudgetsDto
+import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
+import com.agentflow.mobile.core.network.dto.SignOutResponseDto
 import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
@@ -61,6 +76,8 @@ class ApprovalRepositoryImplTest {
         override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult =
             HostProbeResult(reachable = true)
         override suspend fun activeBearerToken(): String = "cds_token"
+        override suspend fun previewHost(baseUrl: String) = com.agentflow.mobile.core.model.HostPreview()
+        override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
     }
 
     @Test
@@ -213,5 +230,20 @@ class ApprovalRepositoryImplTest {
             Response.success(Unit)
         override suspend fun invokeAfOp(op: String, request: AfOperationRequestDto): Response<AfOperationResponseDto> =
             Response.success(AfOperationResponseDto())
+        // The approval path never touches these endpoints; fail loudly if it ever starts to.
+        override suspend fun actOnRun(request: AfActRequestDto): Response<AfOperationResponseDto> = unused()
+        override suspend fun getRooms(): Response<RoomsResponseDto> = unused()
+        override suspend fun getSessionDiff(sessionId: String, request: DiffRequestDto): Response<DiffResultDto> = unused()
+        override suspend fun getHarnessProgress(runId: String): Response<HarnessRunProgressDto> = unused()
+        override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
+        override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
+        override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> = unused()
+        override suspend fun getUsageLimits(): Response<RateLimitsDto> = unused()
+        override suspend fun getUsageBudgets(): Response<BudgetsDto> = unused()
+        override suspend fun getIncidents(): Response<IncidentsOverviewDto> = unused()
+        override suspend fun signOut(): Response<SignOutResponseDto> = unused()
+        override suspend fun sendBotPrompt(botId: String, request: BotRunPromptRequestDto): Response<BotRunPromptResponseDto> = unused()
+
+        private fun <T> unused(): T = throw UnsupportedOperationException("not used by approval tests")
     }
 }

@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -17,7 +18,6 @@ import dagger.hilt.android.AndroidEntryPoint
 class MainActivity : FragmentActivity() {
 
     private var pendingPairingUri by mutableStateOf<String?>(null)
-    private var darkThemeOverride by mutableStateOf<Boolean?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -25,11 +25,8 @@ class MainActivity : FragmentActivity() {
         capturePairingIntent(intent)
 
         setContent {
-            val useDark = darkThemeOverride ?: true
-            AgentFlowTheme(darkTheme = useDark) {
+            AgentFlowTheme(darkTheme = isSystemInDarkTheme()) {
                 AgentFlowAppShell(
-                    darkTheme = useDark,
-                    onToggleTheme = { darkThemeOverride = !useDark },
                     incomingPairingUri = pendingPairingUri,
                     onPairingUriConsumed = { pendingPairingUri = null },
                     onRequestBiometric = { title, subtitle, onResult ->

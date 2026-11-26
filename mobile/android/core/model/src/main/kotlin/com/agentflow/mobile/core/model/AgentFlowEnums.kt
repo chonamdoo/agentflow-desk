@@ -35,17 +35,17 @@ enum class CardState(
     val glyph: CardGlyph,
     val tone: StatusTone,
 ) {
-    QUEUED("대기열", CardGlyph.DOUBLE_SQUARE, StatusTone.IDLE),
-    WORKING("작동 중", CardGlyph.OPEN_ARC, StatusTone.RUNNING),
-    NEEDS_YOU("당신 차례", CardGlyph.EXCLAMATION_CIRCLE, StatusTone.NEEDS),
+    QUEUED("대기 중", CardGlyph.DOUBLE_SQUARE, StatusTone.IDLE),
+    WORKING("실행 중", CardGlyph.OPEN_ARC, StatusTone.RUNNING),
+    NEEDS_YOU("사람 승인", CardGlyph.EXCLAMATION_CIRCLE, StatusTone.NEEDS),
     BLOCKED("막힘", CardGlyph.HORIZONTAL_BAR_CIRCLE, StatusTone.FAILED),
     PAUSED("일시정지", CardGlyph.DOUBLE_VERTICAL_BAR, StatusTone.IDLE),
-    READY_TO_MERGE("병합 준비", CardGlyph.CHECK_CIRCLE, StatusTone.DONE),
+    READY_TO_MERGE("머지 준비", CardGlyph.CHECK_CIRCLE, StatusTone.DONE),
     PR_OPEN("PR 열림", CardGlyph.BRANCH_LINE, StatusTone.HUMAN),
-    MERGED("병합됨", CardGlyph.MERGE_ARROW, StatusTone.MERGED),
-    ABORTING("취소 접수 · 정리 중", CardGlyph.DASHED_CIRCLE, StatusTone.REFUSAL),
+    MERGED("머지됨", CardGlyph.MERGE_ARROW, StatusTone.MERGED),
+    ABORTING("중단 처리 중", CardGlyph.DASHED_CIRCLE, StatusTone.REFUSAL),
     CANCELLED("취소됨", CardGlyph.CROSS_CIRCLE, StatusTone.IDLE),
-    IDLE("유휴", CardGlyph.SOLID_DOT, StatusTone.IDLE),
+    IDLE("쉬는 중", CardGlyph.SOLID_DOT, StatusTone.IDLE),
 }
 
 @Serializable
@@ -66,16 +66,36 @@ enum class BotRunState {
     ESTOPPED,
 }
 
-enum class BotCharacterState(val tone: StatusTone) {
-    WORKING(StatusTone.RUNNING),
-    NEEDS_YOU(StatusTone.NEEDS),
-    BLOCKED(StatusTone.FAILED),
-    HUMAN_CONTROL(StatusTone.HUMAN),
-    PAUSED(StatusTone.IDLE),
-    DONE(StatusTone.DONE),
-    QUEUED(StatusTone.IDLE),
-    ERROR(StatusTone.FAILED),
-    IDLE(StatusTone.IDLE),
+enum class BotCharacterState(val labelKo: String, val tone: StatusTone) {
+    WORKING("실행 중", StatusTone.RUNNING),
+    NEEDS_YOU("사람 승인", StatusTone.NEEDS),
+    BLOCKED("막힘", StatusTone.FAILED),
+    HUMAN_CONTROL("사람이 조작 중 · 봇 관측 차단", StatusTone.HUMAN),
+    PAUSED("일시정지", StatusTone.IDLE),
+    READY_TO_MERGE("머지 준비", StatusTone.DONE),
+    CANCELLED("취소됨", StatusTone.IDLE),
+    ESTOPPED("전체 정지", StatusTone.FAILED),
+    IDLE("쉬는 중", StatusTone.IDLE),
+}
+
+@Serializable
+enum class WaitingKind(
+    val wire: String,
+    val labelKo: String,
+    val tone: StatusTone,
+) {
+    NONE("none", "없음", StatusTone.IDLE),
+    HUMAN("human", "사람", StatusTone.NEEDS),
+    PROVIDER_BACKOFF("provider_backoff", "프로바이더 한도", StatusTone.RUNNING),
+    CI("ci", "CI", StatusTone.IDLE),
+    CONTROLLER("controller", "컨트롤러", StatusTone.HUMAN);
+
+    companion object {
+        fun fromWire(raw: String?): WaitingKind {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized } ?: NONE
+        }
+    }
 }
 
 enum class AgentHueSlot {
@@ -88,9 +108,23 @@ enum class AgentHueSlot {
     SLOT_7;
 
     companion object {
-        fun fromSeed(seed: String): AgentHueSlot {
-            val hash = seed.fold(0) { acc, ch -> (acc * 31 + ch.code) and 0x7FFFFFFF }
-            return entries[hash % entries.size]
+        fun fromSeed(seed: String): AgentHueSlot = BotIdentity.of(seed).hue
+    }
+}
+
+enum class BotSilhouette { CIRCLE, HEX, DROP, TRI, CLOUD, SHIELD, EGG }
+
+/** Same FNV-1a derivation as the desktop `botIdentity(seed)`, so one bot looks the same everywhere. */
+data class BotIdentity(val silhouette: BotSilhouette, val hue: AgentHueSlot) {
+    companion object {
+        fun of(seed: String): BotIdentity {
+            var hash = -2128831035 // 2166136261 as Int
+            for (ch in seed) {
+                hash = hash xor ch.code
+                hash *= 16777619
+            }
+            val index = Math.abs(hash.toLong()).toInt() % BotSilhouette.entries.size
+            return BotIdentity(BotSilhouette.entries[index], AgentHueSlot.entries[index])
         }
     }
 }
@@ -114,6 +148,21 @@ enum class ActionClass(
     DESTRUCTIVE("destructive", true, true, false),
     POLICY_CHANGE("policy_change", true, true, false),
     AF_DELEGATE("af_delegate", false, false, false);
+
+    /** Short Korean name used in notification bodies and approval copy. */
+    val kindLabelKo: String
+        get() = when (this) {
+            READ_LOCAL, READ_EXTERNAL -> "읽기"
+            WRITE_LOCAL -> "로컬 쓰기"
+            WRITE_EXTERNAL, SEND -> "외부 전송"
+            EXECUTE_LOCAL -> "로컬 실행"
+            NETWORK_MUTATE -> "네트워크 변경"
+            INSTALL_SKILL -> "스킬 설치"
+            FINANCIAL -> "결제"
+            DESTRUCTIVE -> "영구 삭제"
+            POLICY_CHANGE -> "정책 변경"
+            AF_DELEGATE -> "af 위임"
+        }
 
     companion object {
         fun fromWire(raw: String): ActionClass {

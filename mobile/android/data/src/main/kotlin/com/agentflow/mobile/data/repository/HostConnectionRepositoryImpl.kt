@@ -1,16 +1,20 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
 import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.PairingFailedException
+import com.agentflow.mobile.domain.repository.PairingFailureReason
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
@@ -27,6 +31,7 @@ class HostConnectionRepositoryImpl @Inject constructor(
     private val activeHostRegistry: ActiveHostRegistry,
     private val unauthenticatedApiService: UnauthenticatedAgentFlowApiService,
     private val vpnMonitor: AndroidVpnTransportMonitor,
+    private val apiService: AgentFlowApiService,
 ) : HostConnectionRepository {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -118,12 +123,29 @@ class HostConnectionRepositoryImpl @Inject constructor(
                     ),
                 )
             }.getOrElse { error ->
-                return Result.failure(error)
+                // Only a transport failure means the phone cannot reach the host; a bad reply is a different problem.
+                return Result.failure(
+                    if (error is java.io.IOException) {
+                        PairingFailedException(PairingFailureReason.NOT_ON_TAILNET, error.message ?: "호스트에 연결할 수 없습니다")
+                    } else {
+                        PairingFailedException(PairingFailureReason.OTHER, "호스트의 응답을 해석하지 못했습니다")
+                    },
+                )
             }
 
             val body = exchangeResponse.body()
             if (!exchangeResponse.isSuccessful || body == null) {
-                return Result.failure(IllegalStateException("페어링 교환 실패 (HTTP ${exchangeResponse.code()})"))
+                val errorCode = exchangeResponse.errorBody()?.string()?.let { raw ->
+                    Regex(""""code"\s*:\s*"([a-z_]+)"""").find(raw)?.groupValues?.get(1)
+                }
+                val reason = when (errorCode) {
+                    "invalid_pairing_code", "pairing_code_burned", "rate_limited" -> PairingFailureReason.TICKET_EXPIRED
+                    "tailscale_ingress_required" -> PairingFailureReason.NOT_ON_TAILNET
+                    else -> PairingFailureReason.OTHER
+                }
+                return Result.failure(
+                    PairingFailedException(reason, "페어링 교환 실패 (HTTP ${exchangeResponse.code()}${errorCode?.let { " · $it" }.orEmpty()})"),
+                )
             }
             resolvedToken = body.sessionToken
             resolvedScope = body.scope
@@ -177,8 +199,30 @@ class HostConnectionRepositoryImpl @Inject constructor(
         }
     }
 
+    override suspend fun previewHost(baseUrl: String): HostPreview {
+        val cleanBase = baseUrl.trimEnd('/')
+        val env = runCatching {
+            unauthenticatedApiService.getEnvironmentInfo("$cleanBase/.well-known/afdesk/environment").body()
+        }.getOrNull()
+        val health = runCatching { unauthenticatedApiService.probeHealth("$cleanBase/api/health").body() }.getOrNull()
+        return HostPreview(
+            environmentId = env?.environmentId?.takeIf { it.isNotBlank() },
+            serverVersion = (env?.serverVersion?.takeIf { it.isNotBlank() } ?: health?.version?.takeIf { it.isNotBlank() }),
+        )
+    }
+
     override suspend fun activeBearerToken(): String? {
         val active = mutableActiveProfile.value ?: return null
         return store.readToken(active.id)
+    }
+
+    override suspend fun signOutActiveDevice(): Result<Unit> {
+        val active = mutableActiveProfile.value ?: return Result.failure(IllegalStateException("연결된 Desk 호스트가 없습니다"))
+        val response = runCatching { apiService.signOut() }.getOrElse { return Result.failure(it) }
+        if (!response.isSuccessful) {
+            return Result.failure(IllegalStateException("연결 해제 요청 실패 (HTTP ${response.code()})"))
+        }
+        removeProfile(active.id)
+        return Result.success(Unit)
     }
 }

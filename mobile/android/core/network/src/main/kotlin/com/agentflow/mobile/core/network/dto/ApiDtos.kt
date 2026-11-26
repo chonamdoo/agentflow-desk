@@ -1,6 +1,8 @@
 package com.agentflow.mobile.core.network.dto
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 
 @Serializable
 data class HealthResponseDto(
@@ -48,7 +50,7 @@ data class BotDto(
     val botId: String,
     val slug: String = "",
     val displayName: String = "",
-    val role: String = "",
+    val role: String? = null,
     val policyEpoch: Int = 1,
     val state: String = "IDLE",
     val avatarSeed: String? = null,
@@ -182,17 +184,17 @@ data class EstopResponseDto(
 @Serializable
 data class ProjectDto(
     val id: String,
-    val name: String = "",
-    val path: String = "",
-    val defaultBranch: String = "main",
+    val name: String? = null,
 )
 
 @Serializable
 data class SessionDto(
     val id: String,
-    val projectId: String = "",
-    val title: String = "",
+    val projectId: String? = null,
+    val title: String? = null,
     val status: String = "idle",
+    val role: String? = null,
+    @SerialName("af_run") val afRun: String? = null,
 )
 
 @Serializable
@@ -200,10 +202,81 @@ data class InboxItemDto(
     val id: String,
     val kind: String = "approval",
     val status: String = "open",
+    val notify: String = "needs_you",
     val title: String = "",
-    val body: String = "",
+    val body: String? = null,
     val projectId: String? = null,
     val sessionId: String? = null,
+    val createdAt: String? = null,
+)
+
+@Serializable
+data class AfWaitingDto(
+    val kind: String = "none",
+    val since: Long? = null,
+    @SerialName("retry_at") val retryAt: Long? = null,
+    val retries: Int? = null,
+)
+
+@Serializable
+data class AfActionDto(
+    val op: String = "",
+    val label: String? = null,
+    val decision: String? = null,
+)
+
+@Serializable
+data class AfRunDto(
+    val run: String,
+    val project: String? = null,
+    val desired: String? = null,
+    @SerialName("card_state") val cardState: String = "IDLE",
+    val attempt: AfAttemptDto? = null,
+    val actions: List<AfActionDto> = emptyList(),
+    val waiting: AfWaitingDto? = null,
+)
+
+@Serializable
+data class AfAttemptDto(
+    val task: String = "",
+    val n: Int = 0,
+)
+
+@Serializable
+data class AfCardDto(
+    val key: String,
+    val title: String? = null,
+    val provider: String? = null,
+    val run: String? = null,
+    @SerialName("card_state") val cardState: String = "IDLE",
+    val project: String? = null,
+    val refused: String? = null,
+)
+
+@Serializable
+data class AfPrDto(
+    val run: String,
+    val sha: String = "",
+    val url: String = "",
+    val merged: Boolean = false,
+)
+
+@Serializable
+data class AfProjectStateDto(
+    val id: String,
+    val cards: List<AfCardDto> = emptyList(),
+    val runs: List<AfRunDto> = emptyList(),
+    val prs: List<AfPrDto> = emptyList(),
+)
+
+@Serializable
+data class AfStateDto(
+    val projects: List<AfProjectStateDto> = emptyList(),
+)
+
+@Serializable
+data class RoleSessionsDto(
+    val orchestrator: String? = null,
 )
 
 @Serializable
@@ -214,6 +287,195 @@ data class SnapshotResponseDto(
     val projects: List<ProjectDto> = emptyList(),
     val sessions: List<SessionDto> = emptyList(),
     val inbox: List<InboxItemDto> = emptyList(),
+    val roleSessions: RoleSessionsDto? = null,
+    val af: AfStateDto? = null,
+)
+
+@Serializable
+data class RoomMemberDto(
+    val botId: String = "",
+    val ordinal: Int = 0,
+)
+
+@Serializable
+data class RoomDto(
+    val roomId: String,
+    val name: String = "",
+    val mode: String = "",
+    val state: String = "",
+    val memberCount: Int = 0,
+    val activeChainStatus: String = "idle",
+    val turnSeq: Int = 0,
+    val maxHops: Int = 0,
+)
+
+@Serializable
+data class RoomsResponseDto(
+    val rooms: List<RoomDto> = emptyList(),
+)
+
+@Serializable
+data class DiffFileDto(
+    val path: String,
+    val change: String = "modify",
+    val additions: Int = 0,
+    val deletions: Int = 0,
+    val binary: Boolean = false,
+    val patch: String = "",
+)
+
+@Serializable
+data class DiffRequestDto(
+    val kind: String = "session",
+)
+
+@Serializable
+data class DiffResultDto(
+    val files: List<DiffFileDto> = emptyList(),
+)
+
+@Serializable
+data class ManagedRunDto(
+    val runId: String = "",
+    val cardState: String = "",
+    val runDoneVerified: Boolean = false,
+)
+
+@Serializable
+data class HarnessRunProgressDto(
+    val runId: String = "",
+    val managedRun: ManagedRunDto = ManagedRunDto(),
+)
+
+@Serializable
+data class QaArtifactDto(
+    val artifactId: String,
+    val kind: String = "",
+    val mimeType: String = "",
+    val sha256: String = "",
+    val capturedAt: String = "",
+)
+
+@Serializable
+data class QaEvidenceRecordDto(
+    val evidenceId: String = "",
+    val runId: String? = null,
+    val artifacts: List<QaArtifactDto> = emptyList(),
+)
+
+@Serializable
+data class QaEvidenceListDto(
+    val records: List<QaEvidenceRecordDto> = emptyList(),
+)
+
+@Serializable
+data class SendMessageInputDto(
+    val text: String,
+)
+
+@Serializable
+data class SendMessageRequestDto(
+    val input: SendMessageInputDto,
+    val whenBusy: String = "queue",
+)
+
+@Serializable
+data class SendMessageResponseDto(
+    val status: String = "sent",
+)
+
+@Serializable
+data class UsageTotalsDto(
+    val costUsd: Double = 0.0,
+    val estimatedCostUsd: Double = 0.0,
+    val turns: Int = 0,
+)
+
+@Serializable
+data class UsageReportDto(
+    val timezone: String = "UTC",
+    val days: List<String> = emptyList(),
+    val totals: UsageTotalsDto = UsageTotalsDto(),
+    val series: Map<String, List<UsageSeriesDto>> = emptyMap(),
+    val billing: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class UsageSeriesDto(
+    val key: String = "",
+    val dailyCostUsd: List<Double> = emptyList(),
+)
+
+@Serializable
+data class RateLimitWindowDto(
+    val provider: String = "",
+    val windowId: String = "",
+    val label: String = "",
+    val status: String = "ok",
+    val usedPercent: Double? = null,
+    val resetsAt: String? = null,
+    val stale: Boolean = false,
+)
+
+@Serializable
+data class RateLimitsDto(
+    val windows: List<RateLimitWindowDto> = emptyList(),
+)
+
+@Serializable
+data class UsageBudgetDto(
+    val id: String = "",
+    val projectId: String? = null,
+    val period: String = "daily",
+    val limitUsd: Double = 0.0,
+    val warnAtPercent: Int = 80,
+    val enabled: Boolean = true,
+)
+
+@Serializable
+data class BudgetStatusDto(
+    val budget: UsageBudgetDto = UsageBudgetDto(),
+    val spentUsd: Double = 0.0,
+    val percent: Double = 0.0,
+    val state: String = "ok",
+)
+
+@Serializable
+data class BudgetsDto(
+    val budgets: List<BudgetStatusDto> = emptyList(),
+)
+
+@Serializable
+data class IncidentDraftDto(
+    @SerialName("draft_id") val draftId: String,
+    @SerialName("contract_id") val contractId: String = "",
+    @SerialName("reason_code") val reasonCode: String = "",
+    @SerialName("owner_repo") val ownerRepo: String = "",
+    val status: String = "",
+    @SerialName("unique_occurrence_count") val uniqueOccurrenceCount: Int = 0,
+    @SerialName("linked_issue") val linkedIssue: String? = null,
+)
+
+@Serializable
+data class IncidentsOverviewDto(
+    val drafts: List<IncidentDraftDto> = emptyList(),
+    val privateDrafts: List<IncidentDraftDto> = emptyList(),
+    val unobserved: List<JsonElement> = emptyList(),
+    val envOnly: List<JsonElement> = emptyList(),
+    val publishSupported: Boolean = false,
+)
+
+@Serializable
+data class SignOutResponseDto(
+    val ok: Boolean = false,
+)
+
+@Serializable
+data class AfActRequestDto(
+    val project: String,
+    val run: String,
+    val op: String,
+    val index: Int,
 )
 
 @Serializable
@@ -235,4 +497,14 @@ data class AfOperationResponseDto(
     val stdout: String = "",
     val stderr: String = "",
     val timedOut: Boolean = false,
+)
+
+@Serializable
+data class BotRunPromptRequestDto(
+    val prompt: String,
+)
+
+@Serializable
+data class BotRunPromptResponseDto(
+    val runId: String? = null,
 )

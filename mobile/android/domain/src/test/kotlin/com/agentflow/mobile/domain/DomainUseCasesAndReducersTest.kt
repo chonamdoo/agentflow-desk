@@ -85,7 +85,7 @@ class DomainUseCasesAndReducersTest {
                         accepted = true,
                         exitCode = AfExitCode.OK,
                         awaitingSnapshot = true,
-                        detail = "접수됨 / 다음 스냅숏 대기",
+                        detail = "접수됨 / 다음 스냅샷 대기",
                     ),
                 )
             }
@@ -173,7 +173,7 @@ class DomainUseCasesAndReducersTest {
                     accepted = true,
                     exitCode = AfExitCode.OK,
                     awaitingSnapshot = true,
-                    detail = "접수됨 · 다음 스냅숏 대기",
+                    detail = "접수됨 · 다음 스냅샷 대기",
                 ),
             ),
         )

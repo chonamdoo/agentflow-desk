@@ -104,10 +104,10 @@ class ToggleGlobalHaltUseCase @Inject constructor(
             return estopRepository.setGlobalHalt(active = true, reason = reason.ifBlank { "mobile_global_estop" })
         }
         if (!releaseStepOneConfirmed) {
-            return Result.failure(IllegalStateException("전역 정지 해제는 1단계 의사 확인이 필요합니다"))
+            return Result.failure(IllegalStateException("전체 정지 해제는 1단계 확인이 필요합니다"))
         }
         if (!biometricVerified) {
-            return Result.failure(IllegalStateException("전역 정지 해제는 생체 인증이 필요합니다"))
+            return Result.failure(IllegalStateException("전체 정지 해제는 생체 인증이 필요합니다"))
         }
         return estopRepository.setGlobalHalt(active = false, reason = reason.ifBlank { "mobile_estop_release" })
     }
