@@ -2,18 +2,23 @@ import {
   type BotMediaStepParams,
   BotMediaStepParamsSchema,
   type HarnessId,
+  PROVIDER_ADAPTER_ID_RE,
+  PROVIDER_VAULT_REF_RE,
   type ProviderAuthMode,
   type ProviderBinding,
   ProviderBindingSchema,
+  VAULT_REF_RE,
+  validateProviderEndpoint,
 } from "@codeden/contracts/bots";
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import {
+  ApiRequestError,
   type BotRouteStepRecord,
   type BotRouteStepSlot,
   type SetBotRouteStepInput,
   useClient,
 } from "@/lib/api";
-import { useI18n } from "@/lib/i18n";
+import { type MessageKey, type MessageParams, useI18n } from "@/lib/i18n";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -26,17 +31,37 @@ const BINDING_HARNESS_OPTIONS: readonly HarnessId[] = [
   "claude-code",
   "codex",
   "agy",
+  "ollama",
+  "lmstudio",
+  "acp",
   "openai-compat",
   "http-media",
 ];
 
+const ENDPOINT_ALLOWED_HARNESSES: ReadonlySet<HarnessId> = new Set([
+  "ollama",
+  "lmstudio",
+  "acp",
+  "openai-compat",
+  "http-media",
+]);
+
+const HTTP_API_HARNESSES: ReadonlySet<HarnessId> = new Set(["openai-compat", "http-media"]);
+
+const LOOPBACK_HOSTS = new Set<string>(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
 const STEP_SLOT_OPTIONS: readonly BotRouteStepSlot[] = ["bot_draft", "bot_polish", "bot_media"];
+
+type TranslateFn = (key: MessageKey, params?: MessageParams) => string;
 
 interface EditableRouteStep {
   readonly id: string;
   readonly stepKey: string;
   readonly slot: BotRouteStepSlot;
   readonly bindingId: string;
+  readonly requiredCaps: readonly string[];
+  readonly originalParamsJson: string;
+  readonly originalParams: Record<string, unknown>;
   readonly mediaKind: "image" | "video";
   readonly duration: string;
   readonly resolution: string;
@@ -44,27 +69,43 @@ interface EditableRouteStep {
   readonly budgetCeilingMicros: string;
 }
 
-function isHttpHarness(harness: HarnessId): boolean {
-  return harness === "openai-compat" || harness === "http-media";
+function isHttpApiHarness(harness: HarnessId): boolean {
+  return HTTP_API_HARNESSES.has(harness);
 }
 
-function parseMediaParamsSafe(raw: string): Partial<BotMediaStepParams> {
+function supportsEndpointHarness(harness: HarnessId): boolean {
+  return ENDPOINT_ALLOWED_HARNESSES.has(harness);
+}
+
+function parseParamsObjectSafe(raw: string): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(raw);
-    const result = BotMediaStepParamsSchema.safeParse(parsed);
-    return result.success ? result.data : {};
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return { ...(parsed as Record<string, unknown>) };
+    }
+    return {};
   } catch {
     return {};
   }
 }
 
+function parseMediaParamsSafe(raw: string): Partial<BotMediaStepParams> {
+  const obj = parseParamsObjectSafe(raw);
+  const result = BotMediaStepParamsSchema.safeParse(obj);
+  return result.success ? result.data : {};
+}
+
 function stepRecordToEditable(record: BotRouteStepRecord, index: number): EditableRouteStep {
+  const originalParams = parseParamsObjectSafe(record.paramsJson);
   const media = record.slot === "bot_media" ? parseMediaParamsSafe(record.paramsJson) : {};
   return {
     id: `${record.stepKey}-${index}`,
     stepKey: record.stepKey,
     slot: record.slot,
     bindingId: record.bindingId,
+    requiredCaps: [...record.requiredCaps],
+    originalParamsJson: record.paramsJson,
+    originalParams,
     mediaKind: media.kind ?? "image",
     duration: media.duration ?? "",
     resolution: media.resolution ?? "",
@@ -74,18 +115,192 @@ function stepRecordToEditable(record: BotRouteStepRecord, index: number): Editab
   };
 }
 
-function buildMediaParamsJson(step: EditableRouteStep): string {
+function buildMediaParamsJson(step: EditableRouteStep): string | null {
+  const payload: Record<string, unknown> = { ...step.originalParams };
+  payload.kind = step.mediaKind;
+
   const duration = step.duration.trim();
+  if (duration) {
+    payload.duration = duration;
+  } else {
+    delete payload.duration;
+  }
+
   const resolution = step.resolution.trim();
+  if (resolution) {
+    payload.resolution = resolution;
+  } else {
+    delete payload.resolution;
+  }
+
+  if (step.mediaKind === "video") {
+    payload.audio = step.audio;
+  } else {
+    delete payload.audio;
+  }
+
   const budgetRaw = step.budgetCeilingMicros.trim();
-  const payload: Record<string, unknown> = {
-    kind: step.mediaKind,
-    ...(duration ? { duration } : {}),
-    ...(resolution ? { resolution } : {}),
-    ...(step.mediaKind === "video" ? { audio: step.audio } : {}),
-    ...(budgetRaw !== "" ? { budgetCeilingMicros: Number(budgetRaw) } : {}),
+  if (budgetRaw !== "") {
+    payload.budgetCeilingMicros = Number(budgetRaw);
+  } else {
+    delete payload.budgetCeilingMicros;
+  }
+
+  const parsed = BotMediaStepParamsSchema.safeParse(payload);
+  return parsed.success ? JSON.stringify(parsed.data) : null;
+}
+
+function mapEndpointValidationError(
+  harness: HarnessId,
+  endpoint: string | null,
+  t: TranslateFn,
+): string | null {
+  const err = validateProviderEndpoint(harness, endpoint);
+  if (err === null) return null;
+  if (err.startsWith("endpoint is required")) {
+    return t("bots.routing.err.endpointRequired", { harness });
+  }
+  if (err.startsWith("endpoint is only allowed")) {
+    return t("bots.routing.err.endpointNotAllowed", { harness });
+  }
+  if (err.includes("userinfo credentials")) {
+    return t("bots.routing.err.endpointNoCredentials");
+  }
+  if (err.includes("query parameters or fragments")) {
+    return t("bots.routing.err.endpointNoQueryOrHash");
+  }
+  if (err.includes("must use https://")) {
+    return t("bots.routing.err.endpointHttpsRequired", { harness });
+  }
+  return t("bots.routing.err.endpointInvalidUrl");
+}
+
+function validateBindingInput(
+  input: {
+    readonly bindingId: string;
+    readonly harness: HarnessId;
+    readonly model: string;
+    readonly authMode: ProviderAuthMode;
+    readonly adapter: string;
+    readonly endpoint: string;
+    readonly vaultRef: string;
+  },
+  t: TranslateFn,
+):
+  | { readonly ok: true; readonly binding: ProviderBinding }
+  | { readonly ok: false; readonly error: string } {
+  if (!input.bindingId) {
+    return { ok: false, error: t("bots.routing.err.bindingIdRequired") };
+  }
+  if (!input.model) {
+    return { ok: false, error: t("bots.routing.err.modelRequired") };
+  }
+  if (input.harness === "http-media") {
+    if (!input.adapter) {
+      return { ok: false, error: t("bots.routing.err.adapterRequired") };
+    }
+    if (!PROVIDER_ADAPTER_ID_RE.test(input.adapter)) {
+      return { ok: false, error: t("bots.routing.err.invalidAdapter") };
+    }
+  }
+
+  const resolvedEndpoint = supportsEndpointHarness(input.harness) ? input.endpoint || null : null;
+  const endpointErr = mapEndpointValidationError(input.harness, resolvedEndpoint, t);
+  if (endpointErr !== null) {
+    return { ok: false, error: endpointErr };
+  }
+
+  if (isHttpApiHarness(input.harness) && input.authMode === "host_cli_login") {
+    return {
+      ok: false,
+      error: t("bots.routing.err.authModeNotAllowed", { harness: input.harness }),
+    };
+  }
+
+  if (isHttpApiHarness(input.harness) && resolvedEndpoint !== null) {
+    const host = new URL(resolvedEndpoint).hostname.toLowerCase();
+    if (!LOOPBACK_HOSTS.has(host) && input.authMode !== "vault_ref") {
+      return {
+        ok: false,
+        error: t("bots.routing.err.remoteRequiresVaultRef", { harness: input.harness }),
+      };
+    }
+  }
+
+  if (input.authMode === "vault_ref") {
+    if (!input.vaultRef) {
+      return { ok: false, error: t("bots.routing.err.vaultRefRequired") };
+    }
+    if (isHttpApiHarness(input.harness)) {
+      if (!PROVIDER_VAULT_REF_RE.test(input.vaultRef)) {
+        return { ok: false, error: t("bots.routing.err.invalidProviderVaultRef") };
+      }
+    } else if (!VAULT_REF_RE.test(input.vaultRef)) {
+      return { ok: false, error: t("bots.routing.err.invalidVaultRef") };
+    }
+  }
+
+  const candidate = {
+    bindingId: input.bindingId,
+    harness: input.harness,
+    model: input.model,
+    authMode: input.authMode,
+    vaultRef: input.authMode === "vault_ref" ? input.vaultRef || null : null,
+    endpoint: resolvedEndpoint,
+    ...(input.harness === "http-media" ? { adapter: input.adapter || null } : {}),
   };
-  return JSON.stringify(BotMediaStepParamsSchema.parse(payload));
+  const parsed = ProviderBindingSchema.safeParse(candidate);
+  if (!parsed.success) {
+    return { ok: false, error: t("bots.routing.err.invalidBinding") };
+  }
+  return { ok: true, binding: parsed.data };
+}
+
+const SERVER_ERROR_CODE_MAP: Readonly<Record<string, MessageKey>> = {
+  invalid_provider_binding: "bots.routing.err.invalidBinding",
+  binding_id_mismatch: "bots.routing.err.bindingIdMismatch",
+  invalid_provider_endpoint: "bots.routing.err.endpointNotAllowedServer",
+  endpoint_not_allowed: "bots.routing.err.endpointNotAllowedServer",
+  invalid_route_steps: "bots.routing.err.invalidRouteSteps",
+  invalid_route_step: "bots.routing.err.invalidRouteSteps",
+  invalid_route_step_slot: "bots.routing.err.invalidRouteSteps",
+  duplicate_route_step_seq: "bots.routing.err.invalidRouteSteps",
+  invalid_route_step_params: "bots.routing.err.invalidMediaParams",
+  invalid_route_step_harness: "bots.routing.err.invalidStepHarness",
+  mcp_unsupported_for_harness: "bots.routing.err.mcpUnsupported",
+  queued_video_must_be_tail: "bots.routing.videoMustBeLast",
+  queued_media_must_be_last_step: "bots.routing.videoMustBeLast",
+  binding_not_found: "bots.routing.err.bindingNotFound",
+  bot_not_found: "bots.routing.err.botNotFound",
+  keychain_unavailable: "bots.routing.err.keychainUnavailable",
+  db_unavailable: "bots.routing.err.dbUnavailable",
+  network: "bots.routing.err.network",
+};
+
+function mapRoutingError(err: unknown, t: TranslateFn, fallbackKey: MessageKey): string {
+  if (err instanceof ApiRequestError) {
+    const mappedKey = SERVER_ERROR_CODE_MAP[err.code];
+    if (mappedKey) return t(mappedKey);
+  }
+  if (err instanceof Error) {
+    const msg = err.message;
+    if (msg.includes("must be loopback or owner-allowlisted")) {
+      return t("bots.routing.err.endpointNotAllowedServer");
+    }
+    if (msg.includes("Queued video") || msg.includes("queued_video")) {
+      return t("bots.routing.videoMustBeLast");
+    }
+    if (msg.includes("Unknown provider binding")) {
+      return t("bots.routing.err.bindingNotFound");
+    }
+    if (
+      msg.includes("requires 'http-media' harness") ||
+      msg.includes("cannot use 'http-media' harness")
+    ) {
+      return t("bots.routing.err.invalidStepHarness");
+    }
+  }
+  return t(fallbackKey);
 }
 
 export interface BotRoutingPanelProps {
@@ -98,6 +313,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loadedBotId, setLoadedBotId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [bindings, setBindings] = useState<ProviderBinding[]>([]);
@@ -118,38 +334,57 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
   const [stepsError, setStepsError] = useState<string | null>(null);
   const [stepsNotice, setStepsNotice] = useState<string | null>(null);
 
-  const loadRouting = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const [loadedBindings, loadedSteps] = await Promise.all([
-        client.listProviderBindings(),
-        client.listBotRouteSteps(botId),
-      ]);
-      setBindings(loadedBindings);
-      setSteps(loadedSteps.map(stepRecordToEditable));
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : t("bots.routing.loadError"));
-    } finally {
-      setLoading(false);
-    }
-  }, [botId, client, t]);
+  const activeBotIdRef = useRef(botId);
+  activeBotIdRef.current = botId;
+
+  const routeDataReady = loadedBotId === botId && !loading && loadError === null;
+  const visibleSteps = loadedBotId === botId ? steps : [];
 
   useEffect(() => {
     if (!open) return;
-    void loadRouting();
-  }, [open, loadRouting]);
+    let cancelled = false;
+    setLoading(true);
+    setLoadedBotId(null);
+    setLoadError(null);
+    setSteps([]);
+    setStepsError(null);
+    setStepsNotice(null);
+
+    const targetBotId = botId;
+    void (async () => {
+      try {
+        const [loadedBindings, loadedSteps] = await Promise.all([
+          client.listProviderBindings(),
+          client.listBotRouteSteps(targetBotId),
+        ]);
+        if (cancelled) return;
+        setBindings(loadedBindings);
+        setSteps(loadedSteps.map(stepRecordToEditable));
+        setLoadedBotId(targetBotId);
+      } catch (err) {
+        if (cancelled) return;
+        setLoadError(mapRoutingError(err, t, "bots.routing.loadError"));
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, botId, client, t]);
 
   const handleHarnessChange = (nextHarness: HarnessId) => {
     setHarness(nextHarness);
     setBindingError(null);
     setBindingNotice(null);
-    if (isHttpHarness(nextHarness) && authMode === "host_cli_login") {
+    if (isHttpApiHarness(nextHarness) && authMode === "host_cli_login") {
       setAuthMode("vault_ref");
-    } else if (!isHttpHarness(nextHarness)) {
+    } else if (!supportsEndpointHarness(nextHarness)) {
       setAuthMode("host_cli_login");
       setEndpoint("");
-      setAdapter("");
       setVaultRef("");
     }
     if (nextHarness !== "http-media") {
@@ -173,34 +408,33 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     event.preventDefault();
     setBindingError(null);
     setBindingNotice(null);
-    const trimmedId = bindingId.trim();
-    const trimmedModel = model.trim();
-    const trimmedEndpoint = endpoint.trim();
-    const trimmedVaultRef = vaultRef.trim();
-    const trimmedAdapter = adapter.trim();
-    const candidate = {
-      bindingId: trimmedId,
-      harness,
-      model: trimmedModel,
-      authMode,
-      vaultRef: authMode === "vault_ref" ? trimmedVaultRef || null : null,
-      endpoint: isHttpHarness(harness) ? trimmedEndpoint || null : null,
-      ...(harness === "http-media" ? { adapter: trimmedAdapter || null } : {}),
-    };
-    const parsed = ProviderBindingSchema.safeParse(candidate);
-    if (!parsed.success) {
-      setBindingError(parsed.error.issues[0]?.message ?? "Invalid provider binding");
+    const validation = validateBindingInput(
+      {
+        bindingId: bindingId.trim(),
+        harness,
+        model: model.trim(),
+        authMode,
+        adapter: adapter.trim(),
+        endpoint: endpoint.trim(),
+        vaultRef: vaultRef.trim(),
+      },
+      t,
+    );
+    if (!validation.ok) {
+      setBindingError(validation.error);
       return;
     }
     setBindingBusy(true);
     try {
-      const saved = await client.upsertProviderBinding(parsed.data.bindingId, {
-        harness: parsed.data.harness,
-        model: parsed.data.model,
-        authMode: parsed.data.authMode,
-        vaultRef: parsed.data.vaultRef,
-        endpoint: parsed.data.endpoint,
-        ...(parsed.data.adapter !== undefined ? { adapter: parsed.data.adapter } : {}),
+      const saved = await client.upsertProviderBinding(validation.binding.bindingId, {
+        harness: validation.binding.harness,
+        model: validation.binding.model,
+        authMode: validation.binding.authMode,
+        vaultRef: validation.binding.vaultRef,
+        endpoint: validation.binding.endpoint,
+        ...(validation.binding.adapter !== undefined
+          ? { adapter: validation.binding.adapter }
+          : {}),
       });
       setBindings((prev) =>
         [...prev.filter((item) => item.bindingId !== saved.bindingId), saved].sort((a, b) =>
@@ -209,13 +443,14 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
       );
       setBindingNotice(t("bots.routing.bindingSaved"));
     } catch (err) {
-      setBindingError(err instanceof Error ? err.message : "Failed to save binding");
+      setBindingError(mapRoutingError(err, t, "bots.routing.err.saveBindingFailed"));
     } finally {
       setBindingBusy(false);
     }
   };
 
   const handleAddStep = () => {
+    if (!routeDataReady) return;
     const nextIndex = steps.length;
     const defaultSlot: BotRouteStepSlot =
       nextIndex === 0 ? "bot_draft" : nextIndex === 1 ? "bot_polish" : "bot_media";
@@ -227,6 +462,9 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
         stepKey: `step-${nextIndex + 1}`,
         slot: defaultSlot,
         bindingId: fallbackBindingId,
+        requiredCaps: [],
+        originalParamsJson: "{}",
+        originalParams: {},
         mediaKind: "image",
         duration: "",
         resolution: "",
@@ -239,12 +477,14 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
   };
 
   const updateStep = (id: string, patch: Partial<EditableRouteStep>) => {
+    if (!routeDataReady) return;
     setSteps((prev) => prev.map((step) => (step.id === id ? { ...step, ...patch } : step)));
     setStepsError(null);
     setStepsNotice(null);
   };
 
   const removeStep = (id: string) => {
+    if (!routeDataReady) return;
     setSteps((prev) => prev.filter((step) => step.id !== id));
     setStepsError(null);
     setStepsNotice(null);
@@ -252,48 +492,75 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
 
   const handleSaveSteps = async (event: FormEvent) => {
     event.preventDefault();
+    if (!routeDataReady) return;
     setStepsError(null);
     setStepsNotice(null);
     const payloadSteps: SetBotRouteStepInput[] = [];
+    const bindingsById = new Map(bindings.map((item) => [item.bindingId, item]));
     for (let index = 0; index < steps.length; index += 1) {
       const step = steps[index];
       if (!step) continue;
+      const trimmedStepKey = step.stepKey.trim();
+      if (!trimmedStepKey) {
+        setStepsError(t("bots.routing.err.stepKeyRequired"));
+        return;
+      }
       if (!step.bindingId.trim()) {
         setStepsError(t("bots.routing.missingBinding"));
         return;
       }
-      let paramsJson = "{}";
+      const selectedBinding = bindingsById.get(step.bindingId);
+      if (selectedBinding) {
+        if (step.slot === "bot_media" && selectedBinding.harness !== "http-media") {
+          setStepsError(t("bots.routing.err.mediaSlotRequiresHttpMedia"));
+          return;
+        }
+        if (step.slot !== "bot_media" && selectedBinding.harness === "http-media") {
+          setStepsError(t("bots.routing.err.textSlotRejectsHttpMedia", { slot: step.slot }));
+          return;
+        }
+      }
+
+      let paramsJson = step.originalParamsJson.trim() ? step.originalParamsJson : "{}";
       if (step.slot === "bot_media") {
         if (step.mediaKind === "video" && index !== steps.length - 1) {
           setStepsError(t("bots.routing.videoMustBeLast"));
           return;
         }
-        try {
-          paramsJson = buildMediaParamsJson(step);
-        } catch (err) {
-          setStepsError(err instanceof Error ? err.message : "Invalid media step parameters");
+        const built = buildMediaParamsJson(step);
+        if (built === null) {
+          setStepsError(t("bots.routing.err.invalidMediaParams"));
           return;
         }
+        paramsJson = built;
       }
       payloadSteps.push({
         seq: index + 1,
-        stepKey: step.stepKey.trim() || `step-${index + 1}`,
+        stepKey: trimmedStepKey,
         slot: step.slot,
         bindingId: step.bindingId,
+        ...(step.requiredCaps.length > 0 ? { requiredCaps: [...step.requiredCaps] } : {}),
         paramsJson,
       });
     }
+    const targetBotId = botId;
     setStepsBusy(true);
     try {
-      const saved = await client.setBotRouteSteps(botId, { steps: payloadSteps });
+      const saved = await client.setBotRouteSteps(targetBotId, { steps: payloadSteps });
+      if (activeBotIdRef.current !== targetBotId) return;
       setSteps(saved.map(stepRecordToEditable));
       setStepsNotice(t("bots.routing.stepsSaved"));
     } catch (err) {
-      setStepsError(err instanceof Error ? err.message : "Failed to save route steps");
+      if (activeBotIdRef.current !== targetBotId) return;
+      setStepsError(mapRoutingError(err, t, "bots.routing.err.saveStepsFailed"));
     } finally {
-      setStepsBusy(false);
+      if (activeBotIdRef.current === targetBotId) {
+        setStepsBusy(false);
+      }
     }
   };
+
+  const routeControlsDisabled = estopActive || !routeDataReady || stepsBusy;
 
   return (
     <details
@@ -305,7 +572,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
       <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
         <span>{t("bots.routing.title")}</span>
         <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
-          {steps.length}
+          {visibleSteps.length}
         </span>
       </summary>
 
@@ -365,6 +632,9 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                   data-testid="binding-harness-select"
                   className={AF_INPUT_CLASS}
                 >
+                  {!BINDING_HARNESS_OPTIONS.includes(harness) ? (
+                    <option value={harness}>{harness}</option>
+                  ) : null}
                   {BINDING_HARNESS_OPTIONS.map((option) => (
                     <option key={option} value={option}>
                       {option}
@@ -393,7 +663,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                   data-testid="binding-auth-mode-select"
                   className={AF_INPUT_CLASS}
                 >
-                  {!isHttpHarness(harness) ? (
+                  {!isHttpApiHarness(harness) ? (
                     <option value="host_cli_login">host_cli_login</option>
                   ) : null}
                   <option value="vault_ref">vault_ref</option>
@@ -415,13 +685,17 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
               </label>
             ) : null}
 
-            {isHttpHarness(harness) ? (
+            {supportsEndpointHarness(harness) ? (
               <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
                 <span>{t("bots.routing.endpoint")}</span>
                 <input
                   value={endpoint}
                   onChange={(event) => setEndpoint(event.target.value)}
-                  placeholder="https://api.venice.ai/api/v1"
+                  placeholder={
+                    isHttpApiHarness(harness)
+                      ? "https://api.venice.ai/api/v1"
+                      : "http://127.0.0.1:11434"
+                  }
                   data-testid="binding-endpoint-input"
                   className={AF_INPUT_CLASS}
                 />
@@ -472,7 +746,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
             </p>
             <button
               type="button"
-              disabled={estopActive}
+              disabled={routeControlsDisabled}
               onClick={handleAddStep}
               data-testid="route-step-add-btn"
               className={AF_BTN_SECONDARY}
@@ -481,11 +755,11 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
             </button>
           </div>
 
-          {steps.length === 0 ? (
+          {visibleSteps.length === 0 ? (
             <p className="text-[11px] text-muted-foreground">{t("bots.routing.noSteps")}</p>
           ) : (
             <ol className="flex flex-col gap-2" data-testid="route-steps-list">
-              {steps.map((step, index) => (
+              {visibleSteps.map((step, index) => (
                 <li
                   key={step.id}
                   data-testid={`route-step-${index}`}
@@ -497,7 +771,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                     </span>
                     <button
                       type="button"
-                      disabled={estopActive}
+                      disabled={routeControlsDisabled}
                       onClick={() => removeStep(step.id)}
                       className={AF_BTN_DANGER}
                     >
@@ -510,6 +784,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                       <span>{t("bots.routing.stepKey")}</span>
                       <input
                         value={step.stepKey}
+                        disabled={routeControlsDisabled}
                         onChange={(event) => updateStep(step.id, { stepKey: event.target.value })}
                         data-testid={`route-step-key-${index}`}
                         className={AF_INPUT_CLASS}
@@ -519,6 +794,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                       <span>{t("bots.routing.slot")}</span>
                       <select
                         value={step.slot}
+                        disabled={routeControlsDisabled}
                         onChange={(event) =>
                           updateStep(step.id, { slot: event.target.value as BotRouteStepSlot })
                         }
@@ -541,6 +817,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                     <span>{t("bots.routing.binding")}</span>
                     <select
                       value={step.bindingId}
+                      disabled={routeControlsDisabled}
                       onChange={(event) => updateStep(step.id, { bindingId: event.target.value })}
                       data-testid={`route-step-binding-${index}`}
                       className={AF_INPUT_CLASS}
@@ -560,6 +837,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                         <span>{t("bots.routing.mediaKind")}</span>
                         <select
                           value={step.mediaKind}
+                          disabled={routeControlsDisabled}
                           onChange={(event) =>
                             updateStep(step.id, {
                               mediaKind: event.target.value as "image" | "video",
@@ -576,6 +854,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                         <span>{t("bots.routing.duration")}</span>
                         <input
                           value={step.duration}
+                          disabled={routeControlsDisabled}
                           onChange={(event) =>
                             updateStep(step.id, { duration: event.target.value })
                           }
@@ -588,6 +867,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                         <span>{t("bots.routing.resolution")}</span>
                         <input
                           value={step.resolution}
+                          disabled={routeControlsDisabled}
                           onChange={(event) =>
                             updateStep(step.id, { resolution: event.target.value })
                           }
@@ -603,6 +883,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                           min={0}
                           step={1}
                           value={step.budgetCeilingMicros}
+                          disabled={routeControlsDisabled}
                           onChange={(event) =>
                             updateStep(step.id, { budgetCeilingMicros: event.target.value })
                           }
@@ -616,6 +897,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                           <input
                             type="checkbox"
                             checked={step.audio}
+                            disabled={routeControlsDisabled}
                             onChange={(event) =>
                               updateStep(step.id, { audio: event.target.checked })
                             }
@@ -645,7 +927,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
           <div className="flex justify-end pt-0.5">
             <button
               type="submit"
-              disabled={estopActive || stepsBusy}
+              disabled={routeControlsDisabled}
               data-testid="route-steps-save-btn"
               className={AF_BTN_ACTION}
             >

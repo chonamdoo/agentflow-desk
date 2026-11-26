@@ -350,4 +350,48 @@ export const enPages = {
   "bots.routing.stepsSaved": "Route steps saved",
   "bots.routing.videoMustBeLast": "Queued video steps must be the final step in the route.",
   "bots.routing.missingBinding": "Select a provider binding for every step.",
+  "bots.routing.err.bindingIdRequired": "Enter a binding ID.",
+  "bots.routing.err.modelRequired": "Enter a model name.",
+  "bots.routing.err.adapterRequired": "Enter an adapter for the http-media harness.",
+  "bots.routing.err.invalidAdapter":
+    "Adapter must be 1–63 lowercase letters, digits, or hyphens starting with a letter or digit.",
+  "bots.routing.err.endpointRequired": "Endpoint is required for the {harness} harness.",
+  "bots.routing.err.endpointInvalidUrl": "Enter a valid http:// or https:// endpoint URL.",
+  "bots.routing.err.endpointNoCredentials": "Endpoint URL must not include username or password.",
+  "bots.routing.err.endpointNoQueryOrHash":
+    "Endpoint URL must not include query parameters or fragments.",
+  "bots.routing.err.endpointHttpsRequired": "Non-loopback {harness} endpoints must use https://.",
+  "bots.routing.err.endpointNotAllowed": "The {harness} harness does not support custom endpoints.",
+  "bots.routing.err.endpointNotAllowedServer":
+    "Endpoint host is not allowed. Add the host to HTTP endpoint allowed hosts in Settings or use a loopback address.",
+  "bots.routing.err.authModeNotAllowed": "host_cli_login is not allowed for the {harness} harness.",
+  "bots.routing.err.remoteRequiresVaultRef":
+    "Non-loopback {harness} endpoints require vault_ref authentication.",
+  "bots.routing.err.vaultRefRequired": "Enter a secret ref when using vault_ref authentication.",
+  "bots.routing.err.invalidProviderVaultRef":
+    "HTTP provider secret ref must match vault:provider.<slug>.apiKey.",
+  "bots.routing.err.invalidVaultRef": "Secret ref must start with vault: and use valid characters.",
+  "bots.routing.err.invalidBinding": "Check the provider binding fields and try again.",
+  "bots.routing.err.bindingIdMismatch":
+    "Binding ID in the payload does not match the request path.",
+  "bots.routing.err.saveBindingFailed": "Failed to save provider binding.",
+  "bots.routing.err.stepKeyRequired": "Enter a step key for every step.",
+  "bots.routing.err.invalidMediaParams":
+    "Check the media step parameters (duration, resolution, and non-negative integer budget ceiling).",
+  "bots.routing.err.mediaSlotRequiresHttpMedia":
+    "The bot_media slot requires a binding with the http-media harness.",
+  "bots.routing.err.textSlotRejectsHttpMedia":
+    "The {slot} slot cannot use a binding with the http-media harness.",
+  "bots.routing.err.invalidRouteSteps":
+    "Invalid route steps configuration. Check each step's key, slot, and binding.",
+  "bots.routing.err.invalidStepHarness":
+    "Selected binding harness is incompatible with the route step slot.",
+  "bots.routing.err.mcpUnsupported":
+    "Selected harness does not support the mcp capability required by this step.",
+  "bots.routing.err.bindingNotFound": "Referenced provider binding was not found.",
+  "bots.routing.err.botNotFound": "Bot was not found.",
+  "bots.routing.err.keychainUnavailable": "OS keychain is unavailable on this machine.",
+  "bots.routing.err.dbUnavailable": "Bot storage is temporarily unavailable.",
+  "bots.routing.err.network": "Could not reach the AgentFlow server.",
+  "bots.routing.err.saveStepsFailed": "Failed to save route steps.",
 } as const;

@@ -389,4 +389,6 @@ export const enSettings = {
   "settings.providerKeys.emptyValue": "Enter an API key value to save.",
   "settings.providerKeys.savedToast": "Saved {key}",
   "settings.providerKeys.saveError": "Could not save provider API key",
+  "settings.providerKeys.keychainUnavailable": "OS keychain is unavailable on this machine.",
+  "settings.providerKeys.networkError": "Could not reach the AgentFlow server.",
 } as const;

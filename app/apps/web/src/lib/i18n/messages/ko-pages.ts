@@ -321,7 +321,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.fixCommandDesc": "이 컴퓨터의 터미널에서 명령을 실행합니다. 완료되면 이 창을 닫으세요.",
   "setup.installGuide": "설치 안내",
   "setup.doneRecheck": "완료, 다시 확인",
-  "bots.routing.title": "프로바이더 바인딩 · 라우트 단계",
+  "bots.routing.title": "프로바이더 바인딩과 라우트 단계",
   "bots.routing.loading": "바인딩과 라우트 단계를 불러오는 중…",
   "bots.routing.loadError": "라우팅 설정을 불러오지 못했습니다",
   "bots.routing.bindingsHeading": "프로바이더 바인딩",
@@ -354,4 +354,53 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.routing.stepsSaved": "라우트 단계 저장됨",
   "bots.routing.videoMustBeLast": "비동기 비디오 단계는 라우트의 마지막 단계여야 합니다.",
   "bots.routing.missingBinding": "모든 단계에 프로바이더 바인딩을 선택하세요.",
+  "bots.routing.err.bindingIdRequired": "바인딩 ID를 입력하세요.",
+  "bots.routing.err.modelRequired": "모델 이름을 입력하세요.",
+  "bots.routing.err.adapterRequired": "http-media 하네스에는 어댑터를 입력해야 합니다.",
+  "bots.routing.err.invalidAdapter":
+    "어댑터는 영문 소문자나 숫자로 시작하는 1~63자의 소문자·숫자·하이픈이어야 합니다.",
+  "bots.routing.err.endpointRequired": "{harness} 하네스에는 엔드포인트를 입력해야 합니다.",
+  "bots.routing.err.endpointInvalidUrl":
+    "올바른 http:// 또는 https:// 엔드포인트 URL을 입력하세요.",
+  "bots.routing.err.endpointNoCredentials":
+    "엔드포인트 URL에는 사용자 이름이나 비밀번호를 넣을 수 없습니다.",
+  "bots.routing.err.endpointNoQueryOrHash":
+    "엔드포인트 URL에는 쿼리 문자열이나 프래그먼트를 넣을 수 없습니다.",
+  "bots.routing.err.endpointHttpsRequired":
+    "루프백이 아닌 {harness} 엔드포인트는 https://를 사용해야 합니다.",
+  "bots.routing.err.endpointNotAllowed":
+    "{harness} 하네스는 커스텀 엔드포인트를 지원하지 않습니다.",
+  "bots.routing.err.endpointNotAllowedServer":
+    "허용되지 않은 엔드포인트 호스트입니다. 설정의 HTTP 엔드포인트 허용 호스트에 추가하거나 루프백 주소를 사용하세요.",
+  "bots.routing.err.authModeNotAllowed":
+    "{harness} 하네스에서는 host_cli_login 인증 방식을 사용할 수 없습니다.",
+  "bots.routing.err.remoteRequiresVaultRef":
+    "루프백이 아닌 {harness} 엔드포인트는 vault_ref 인증이 필요합니다.",
+  "bots.routing.err.vaultRefRequired":
+    "vault_ref 인증을 사용할 때는 시크릿 참조를 입력해야 합니다.",
+  "bots.routing.err.invalidProviderVaultRef":
+    "HTTP 프로바이더 시크릿 참조는 vault:provider.<slug>.apiKey 형식이어야 합니다.",
+  "bots.routing.err.invalidVaultRef": "시크릿 참조는 vault:로 시작하는 올바른 형식이어야 합니다.",
+  "bots.routing.err.invalidBinding": "프로바이더 바인딩 입력값을 확인한 뒤 다시 시도하세요.",
+  "bots.routing.err.bindingIdMismatch": "요청 본문의 바인딩 ID가 경로와 일치하지 않습니다.",
+  "bots.routing.err.saveBindingFailed": "프로바이더 바인딩을 저장하지 못했습니다.",
+  "bots.routing.err.stepKeyRequired": "모든 단계에 단계 키를 입력하세요.",
+  "bots.routing.err.invalidMediaParams":
+    "미디어 단계 파라미터(길이, 해상도, 0 이상의 정수 예산 상한)를 확인하세요.",
+  "bots.routing.err.mediaSlotRequiresHttpMedia":
+    "bot_media 슬롯에는 http-media 하네스 바인딩이 필요합니다.",
+  "bots.routing.err.textSlotRejectsHttpMedia":
+    "{slot} 슬롯에는 http-media 하네스 바인딩을 사용할 수 없습니다.",
+  "bots.routing.err.invalidRouteSteps":
+    "라우트 단계 설정이 올바르지 않습니다. 각 단계의 키, 슬롯, 바인딩을 확인하세요.",
+  "bots.routing.err.invalidStepHarness":
+    "선택한 바인딩 하네스가 해당 라우트 단계 슬롯과 호환되지 않습니다.",
+  "bots.routing.err.mcpUnsupported":
+    "선택한 하네스는 이 단계에 필요한 mcp 기능을 지원하지 않습니다.",
+  "bots.routing.err.bindingNotFound": "지정한 프로바이더 바인딩을 찾을 수 없습니다.",
+  "bots.routing.err.botNotFound": "봇을 찾을 수 없습니다.",
+  "bots.routing.err.keychainUnavailable": "이 컴퓨터에서 OS 키체인을 사용할 수 없습니다.",
+  "bots.routing.err.dbUnavailable": "봇 저장소를 일시적으로 사용할 수 없습니다.",
+  "bots.routing.err.network": "AgentFlow 서버에 연결할 수 없습니다.",
+  "bots.routing.err.saveStepsFailed": "라우트 단계를 저장하지 못했습니다.",
 };
