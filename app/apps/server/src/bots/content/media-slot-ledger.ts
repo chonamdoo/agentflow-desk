@@ -164,6 +164,18 @@ export interface BotEffectBudgetSummary {
   readonly totalCostMicros: number;
 }
 
+export interface ReleaseSubmittedOptions {
+  readonly evidence?: string;
+  readonly now?: number;
+  readonly nowMs?: number;
+}
+
+export interface ListActiveSubmittedEffectsOptions {
+  readonly botId?: string;
+  readonly runId?: string;
+  readonly kind?: P45ExternalEffectKind;
+}
+
 export class MediaSlotLedger {
   private readonly db: DatabaseSync;
   private readonly nowMs: () => number;
@@ -208,6 +220,51 @@ export class MediaSlotLedger {
          ORDER BY updated_at ASC, effect_id ASC`,
       )
       .all(...states) as unknown as EffectRow[];
+    return rows.map(rowToRecord);
+  }
+
+  listActiveSubmittedEffects(opts?: ListActiveSubmittedEffectsOptions): ExternalEffectRecord[] {
+    const conditions: string[] = ["state = 'submitted'"];
+    const params: string[] = [];
+
+    if (opts?.botId !== undefined) {
+      const botId = opts.botId.trim();
+      if (!botId) return [];
+      conditions.push("bot_id = ?");
+      params.push(botId);
+    }
+    if (opts?.runId !== undefined) {
+      const runId = opts.runId.trim();
+      if (!runId) return [];
+      conditions.push("run_id = ?");
+      params.push(runId);
+    }
+    if (opts?.kind !== undefined) {
+      const kind = P45ExternalEffectKindSchema.parse(opts.kind);
+      conditions.push("kind = ?");
+      params.push(kind);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_external_effects
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY updated_at ASC, effect_id ASC`,
+      )
+      .all(...params) as unknown as EffectRow[];
+    return rows.map(rowToRecord);
+  }
+
+  listUncertainEffectsForRun(runId: string): ExternalEffectRecord[] {
+    const trimmedRunId = runId.trim();
+    if (!trimmedRunId) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_external_effects
+         WHERE run_id = ? AND state = 'uncertain'
+         ORDER BY slot_index ASC, effect_id ASC`,
+      )
+      .all(trimmedRunId) as unknown as EffectRow[];
     return rows.map(rowToRecord);
   }
 
@@ -501,6 +558,42 @@ export class MediaSlotLedger {
       if (Number(res.changes) !== 1) {
         throw new Error(
           `Cannot release effect ${effectId}: only pre-network reserved effects can be released`,
+        );
+      }
+      const updated = this.getEffect(effectId);
+      if (!updated) throw new Error(`Missing effect ${effectId}`);
+      return updated;
+    });
+  }
+
+  releaseSubmitted(effectId: string, opts?: ReleaseSubmittedOptions): ExternalEffectRecord {
+    const now = opts?.now ?? opts?.nowMs ?? this.nowMs();
+    if (!Number.isSafeInteger(now) || now < 0) {
+      throw new RangeError("now must be a non-negative safe integer");
+    }
+    return runInP45Savepoint(this.db, () => {
+      const existing = this.getEffect(effectId);
+      if (!existing) {
+        throw new Error(`Unknown effect ${effectId}`);
+      }
+      if (existing.state !== "submitted") {
+        throw new Error(
+          `Cannot release submitted effect ${effectId} from state ${existing.state}: only submitted effects can be released via releaseSubmitted`,
+        );
+      }
+      const res = this.db
+        .prepare(
+          `UPDATE bot_external_effects
+           SET state = 'released',
+               pending_cost_micros = 0,
+               confirmed_cost_micros = 0,
+               updated_at = ?
+           WHERE effect_id = ? AND state = 'submitted'`,
+        )
+        .run(now, effectId);
+      if (Number(res.changes) !== 1) {
+        throw new Error(
+          `Cannot release submitted effect ${effectId}: only submitted effects can be released via releaseSubmitted`,
         );
       }
       const updated = this.getEffect(effectId);
