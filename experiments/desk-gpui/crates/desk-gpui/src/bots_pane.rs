@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use desk_protocol::GenUiBlock;
+use desk_protocol::{BotResponseStreamCleaner, GenUiBlock, clean_bot_response};
 use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
@@ -729,7 +729,8 @@ fn estimate_composer_rows(text: &str) -> usize {
 }
 
 pub fn humanize_bot_summary(raw: &str) -> String {
-    let mut text = strip_bracketed_project_tags(raw.trim());
+    let cleaned = clean_bot_response(raw);
+    let mut text = strip_bracketed_project_tags(cleaned.trim());
     text = strip_autonomy_level_tags(&text);
     text = scrub_legacy_bot_jargon(&text);
     text = collapse_inline_spaces(&text);
@@ -922,6 +923,7 @@ pub struct BotsPane {
     composer_caret_pos: Option<Point<Pixels>>,
     text_selection: SharedChatTextSelection,
     last_delta_seq_by_msg: HashMap<(String, String), u64>,
+    stream_cleaners_by_msg: HashMap<(String, String), BotResponseStreamCleaner>,
     copied_item_id: Option<String>,
     copy_feedback_gen: u64,
     search_open: bool,
@@ -958,6 +960,7 @@ impl BotsPane {
             composer_caret_pos: None,
             text_selection: ChatTextSelection::shared(),
             last_delta_seq_by_msg: HashMap::new(),
+            stream_cleaners_by_msg: HashMap::new(),
             copied_item_id: None,
             copy_feedback_gen: 0,
             search_open: false,
@@ -1028,6 +1031,8 @@ impl BotsPane {
     ) {
         self.last_delta_seq_by_msg
             .retain(|(b_id, _), _| b_id != bot_id);
+        self.stream_cleaners_by_msg
+            .retain(|(b_id, _), _| b_id != bot_id);
         self.messages_by_bot.insert(bot_id.to_string(), messages);
         if self.selected_bot_id.as_deref() == Some(bot_id) {
             self.sync_auto_fill();
@@ -1050,16 +1055,23 @@ impl BotsPane {
             {
                 return;
             }
-            self.last_delta_seq_by_msg.insert(key, seq);
+            self.last_delta_seq_by_msg.insert(key.clone(), seq);
         }
+        let cleaned_delta = self
+            .stream_cleaners_by_msg
+            .entry(key)
+            .or_default()
+            .push(delta);
         let entry = self.messages_by_bot.entry(bot_id.to_string()).or_default();
         if let Some(existing) = entry.iter_mut().find(|m| m.message_id == message_id) {
-            existing.content.push_str(delta);
+            if !cleaned_delta.is_empty() {
+                existing.content.push_str(&cleaned_delta);
+            }
         } else {
             entry.push(BotChatMessageView {
                 message_id: message_id.to_string(),
                 role: "assistant".to_string(),
-                content: delta.to_string(),
+                content: cleaned_delta,
                 created_label: Some("응답 중".to_string()),
                 work_titles: Vec::new(),
             });
@@ -1074,19 +1086,34 @@ impl BotsPane {
         content: &str,
         cx: &mut Context<Self>,
     ) {
-        self.last_delta_seq_by_msg
-            .remove(&(bot_id.to_string(), message_id.to_string()));
+        let key = (bot_id.to_string(), message_id.to_string());
+        self.last_delta_seq_by_msg.remove(&key);
+        let flushed_tail = self
+            .stream_cleaners_by_msg
+            .remove(&key)
+            .map(|mut cleaner| cleaner.finish())
+            .unwrap_or_default();
+        let cleaned_content = clean_bot_response(content);
         let entry = self.messages_by_bot.entry(bot_id.to_string()).or_default();
         if let Some(existing) = entry.iter_mut().find(|m| m.message_id == message_id) {
-            existing.content = content.to_string();
+            if !cleaned_content.is_empty() {
+                existing.content = cleaned_content;
+            } else if !flushed_tail.is_empty() {
+                existing.content.push_str(&flushed_tail);
+            }
             if existing.created_label.as_deref() == Some("응답 중") {
                 existing.created_label = None;
             }
         } else {
+            let final_content = if !cleaned_content.is_empty() {
+                cleaned_content
+            } else {
+                flushed_tail
+            };
             entry.push(BotChatMessageView {
                 message_id: message_id.to_string(),
                 role: "assistant".to_string(),
-                content: content.to_string(),
+                content: final_content,
                 created_label: None,
                 work_titles: Vec::new(),
             });
@@ -1238,14 +1265,18 @@ impl BotsPane {
         if !messages.is_empty() {
             return messages
                 .iter()
-                .filter(|m| !m.content.trim().is_empty())
-                .map(|m| {
-                    let speaker = if m.role.trim().eq_ignore_ascii_case("user") {
-                        "나"
+                .filter_map(|m| {
+                    let is_user = m.role.trim().eq_ignore_ascii_case("user");
+                    let body = if is_user {
+                        m.content.trim().to_string()
                     } else {
-                        bot_title.as_str()
+                        clean_bot_response(&m.content)
                     };
-                    format!("[{speaker}]\n{}", m.content.trim())
+                    if body.is_empty() {
+                        return None;
+                    }
+                    let speaker = if is_user { "나" } else { bot_title.as_str() };
+                    Some(format!("[{speaker}]\n{body}"))
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n");
@@ -2715,7 +2746,17 @@ impl BotsPane {
         let filtered_messages: Vec<(usize, &BotChatMessageView)> = messages
             .iter()
             .enumerate()
-            .filter(|(_, m)| !is_filtering || matches_chat_search(&search_query, &m.content))
+            .filter(|(_, m)| {
+                if !is_filtering {
+                    return true;
+                }
+                if m.role.trim().eq_ignore_ascii_case("user") {
+                    matches_chat_search(&search_query, &m.content)
+                } else {
+                    let cleaned = clean_bot_response(&m.content);
+                    matches_chat_search(&search_query, &cleaned)
+                }
+            })
             .collect();
         let filtered_runs: Vec<(usize, &BotRunItemView)> = runs
             .iter()
@@ -4206,11 +4247,12 @@ fn render_chat_message_bubble(
             .child(footer);
     }
 
+    let cleaned_assistant_content = clean_bot_response(&msg.content);
     let copy_id = msg.message_id.clone();
-    let copy_content = msg.content.clone();
+    let copy_content = cleaned_assistant_content.clone();
     let pane_for_copy = pane_entity.clone();
     let ctx_id = msg.message_id.clone();
-    let ctx_content = msg.content.clone();
+    let ctx_content = cleaned_assistant_content.clone();
     let pane_for_ctx = pane_entity.clone();
 
     let mut body = div()
@@ -4256,7 +4298,7 @@ fn render_chat_message_bubble(
                 .child(render_selectable_markdown_blocks(
                     ix,
                     1,
-                    &msg.content,
+                    &cleaned_assistant_content,
                     palette,
                     rgb(palette.fg),
                     rgb(palette.s2),
@@ -5439,5 +5481,87 @@ mod tests {
             "safe after craft 확인"
         );
         assert_eq!(humanize_bot_summary("   "), "");
+    }
+
+    #[test]
+    fn rendered_bot_copy_summaries_and_cleaned_replies_have_zero_artifact_leakage() {
+        use desk_protocol::detect_artifact_leakage;
+
+        for pack in &BUILTIN_PACKS {
+            for text in [pack.title, pack.summary, pack.starters[0], pack.starters[1]] {
+                let findings = detect_artifact_leakage(text);
+                assert!(
+                    findings.is_empty(),
+                    "pack `{}` leaked internal artifacts: {findings:?} in `{text}`",
+                    pack.pack_id
+                );
+            }
+            let humanized_summary = humanize_bot_summary(pack.summary);
+            assert!(
+                detect_artifact_leakage(&humanized_summary).is_empty(),
+                "humanized pack `{}` summary leaked: `{humanized_summary}`",
+                pack.pack_id
+            );
+        }
+
+        for (_, label, hint, _) in &PIPELINE_STAGES {
+            assert!(detect_artifact_leakage(label).is_empty());
+            assert!(detect_artifact_leakage(hint).is_empty());
+        }
+
+        for mode in BotApprovalMode::ALL {
+            assert!(detect_artifact_leakage(mode.label()).is_empty());
+            assert!(detect_artifact_leakage(mode.description()).is_empty());
+        }
+
+        for role in [
+            "research_watch",
+            "content",
+            "inbox_calendar_draft",
+            "ops_incident",
+            "data_analysis",
+            "coding",
+            "tool_builder",
+            "ops_doctor",
+            "",
+        ] {
+            let bot = sample_bot("b-role", "Bot", role, None, "active");
+            let subtitle = bot_role_subtitle(&bot);
+            assert!(
+                detect_artifact_leakage(subtitle).is_empty(),
+                "role subtitle `{subtitle}` leaked internal artifacts"
+            );
+        }
+
+        let dirty_summaries = [
+            r#"<|channel>thought\n내부 생각<channel|>Owner confirmation required (L0): "등록된 저장소 점검" [project: 299774561c21]<turn|>"#,
+            "<think>검토 중</think>Owner confirmation required (L1): '메일 초안 발송'<|im_end|>",
+            "```tool_call\n{\"tool\":\"af_run\"}\n```\n작업 완료 (L2) af_delegate af_run run.done [project: deadbeef01]",
+            "<|turn>model\nsafe after craft L3 확인<turn|>",
+        ];
+        for raw in dirty_summaries {
+            let out = humanize_bot_summary(raw);
+            let findings = detect_artifact_leakage(&out);
+            assert!(
+                findings.is_empty(),
+                "humanize_bot_summary leaked {findings:?} for raw `{raw}` -> `{out}`"
+            );
+        }
+
+        let mut cleaner = BotResponseStreamCleaner::new();
+        let mut streamed = String::new();
+        for chunk in [
+            "<|turn>model\n<|chan",
+            "nel>thought\n비공개 추론<chan",
+            "nel|>\n<thi",
+            "nk>추가 추론</thi",
+            "nk>검토가 완료되었습니다. ```tool_call\n{\"name\":\"x\"}\n```<turn|><|im_end|>",
+        ] {
+            streamed.push_str(&cleaner.push(chunk));
+        }
+        streamed.push_str(&cleaner.finish());
+        let cleaned = clean_bot_response(&streamed);
+        assert_eq!(cleaned, "검토가 완료되었습니다.");
+        assert!(detect_artifact_leakage(&cleaned).is_empty());
     }
 }

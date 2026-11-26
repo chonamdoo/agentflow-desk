@@ -11,6 +11,7 @@
 //! - [`diff`] parses unified patches into structured hunks and virtualized UI rows.
 
 pub mod bindings;
+pub mod bot_guard;
 pub mod bots;
 pub mod client;
 pub mod config;
@@ -28,6 +29,13 @@ pub mod transcript;
 pub mod types;
 
 pub use bindings::{PtyBinding, PtyBindingStore};
+pub use bot_guard::{
+    BotMemoryRecord, BotResponseStreamCleaner, DEFAULT_MAX_PROMPT_GROWTH_CHARS, LeakageFinding,
+    LeakageKind, MAX_MEMORY_RECORDS_PER_TURN, MEMORY_NOTES_HEADER, MEMORY_NOTES_NOTICE,
+    MemoryCategory, MemoryImportance, MemoryLifecycle, PromptBudgetVerdict, check_prompt_budget,
+    clean_bot_response, detect_artifact_leakage, extract_structured_memory_records,
+    format_memory_notes_reference_block,
+};
 pub use bots::{
     BotApprovalAction, BotApprovalCard, BotApprovalDescriptor, BotApprovalExecuteRequest,
     BotCapability, BotChatMessage,
