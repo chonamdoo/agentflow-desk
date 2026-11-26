@@ -464,6 +464,9 @@ export function applyBotEventToAgUiState(
     case "bot.genui_block":
     case "bot.chat.delta":
     case "bot.chat.done":
+    case "bot.browser.step":
+    case "bot.browser.screenshot":
+    case "bot.browser.wall":
       return base;
     case "bot.page_updated": {
       const p = event.payload;
@@ -786,6 +789,79 @@ export function mapBotEventToAgUiEvents(
       ];
       if (deltaEvent) out.push(deltaEvent);
       return out;
+    }
+    case "bot.browser.step": {
+      const p = event.payload;
+      return [
+        validatedEvent({
+          type: "ACTIVITY_SNAPSHOT",
+          messageId: `browser-step:${p.stepId}`,
+          activityType: "BOT_BROWSER_STEP",
+          content: scrubAgUiValue({
+            botId: p.botId,
+            runId: p.runId ?? null,
+            stepId: p.stepId,
+            kind: p.kind,
+            url: p.url,
+            origin: p.origin,
+            title: p.title ?? null,
+            status: p.status,
+            summary: p.summary ?? null,
+            artifactId: p.artifactId ?? null,
+            wallKind: p.wallKind ?? null,
+            at: p.at,
+          }) as Record<string, unknown>,
+          replace: true,
+          timestamp,
+        }),
+      ];
+    }
+    case "bot.browser.screenshot": {
+      const p = event.payload;
+      return [
+        validatedEvent({
+          type: "ACTIVITY_SNAPSHOT",
+          messageId: `browser-shot:${p.artifactId}`,
+          activityType: "BOT_BROWSER_SCREENSHOT",
+          content: scrubAgUiValue({
+            botId: p.botId,
+            runId: p.runId ?? null,
+            artifactId: p.artifactId,
+            url: p.url,
+            origin: p.origin,
+            width: p.width,
+            height: p.height,
+            redacted: p.redacted,
+            capturedAt: p.capturedAt,
+          }) as Record<string, unknown>,
+          replace: true,
+          timestamp,
+        }),
+      ];
+    }
+    case "bot.browser.wall": {
+      const p = event.payload;
+      return [
+        validatedEvent({
+          type: "ACTIVITY_SNAPSHOT",
+          messageId: `browser-wall:${p.botId}:${p.runId ?? "session"}`,
+          activityType: "BOT_BROWSER_WALL",
+          content: scrubAgUiValue({
+            botId: p.botId,
+            runId: p.runId ?? null,
+            wallKind: p.wallKind,
+            url: p.url,
+            origin: p.origin,
+            siteEtld1: p.siteEtld1,
+            signal: p.signal,
+            artifactId: p.artifactId ?? null,
+            message: p.message,
+            at: p.at,
+          }) as Record<string, unknown>,
+          replace: true,
+          timestamp,
+        }),
+      ];
     }
   }
 }

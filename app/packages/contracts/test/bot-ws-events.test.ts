@@ -114,10 +114,43 @@ const VALID_PAYLOADS = {
     linkedApprovalId: null,
     linkedProjectId: null,
   },
+  "bot.browser.step": {
+    botId: "bot-research-1",
+    runId: "run-1",
+    stepId: "step-1",
+    kind: "open" as const,
+    url: "https://example.com/docs",
+    origin: "https://example.com",
+    status: "succeeded" as const,
+    at: NOW_ISO,
+  },
+  "bot.browser.screenshot": {
+    botId: "bot-research-1",
+    runId: "run-1",
+    artifactId: "art-1",
+    url: "https://example.com/docs",
+    origin: "https://example.com",
+    width: 1280,
+    height: 800,
+    redacted: false,
+    capturedAt: NOW_ISO,
+  },
+  "bot.browser.wall": {
+    botId: "bot-research-1",
+    runId: "run-1",
+    wallKind: "captcha" as const,
+    url: "https://example.com/challenge",
+    origin: "https://example.com",
+    siteEtld1: "example.com",
+    signal: "frame:https://challenges.cloudflare.com",
+    artifactId: null,
+    message: "보안 확인이 필요해 브라우저 작업을 멈췄습니다.",
+    at: NOW_ISO,
+  },
 } as const;
 
 describe("Bot Platform realtime WS event contracts", () => {
-  it("validates all 11 bot event types across payloads, BotRealtimeEvent, EventEnvelope, and WS messages", () => {
+  it("validates all 14 bot event types across payloads, BotRealtimeEvent, EventEnvelope, and WS messages", () => {
     expect(BOT_EVENT_TYPES).toEqual([
       "bot.updated",
       "bot.status_changed",
@@ -130,6 +163,9 @@ describe("Bot Platform realtime WS event contracts", () => {
       "bot.genui_block",
       "bot.chat.delta",
       "bot.chat.done",
+      "bot.browser.step",
+      "bot.browser.screenshot",
+      "bot.browser.wall",
     ]);
 
     for (const type of BOT_EVENT_TYPES) {

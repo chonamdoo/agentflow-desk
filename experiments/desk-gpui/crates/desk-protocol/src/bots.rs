@@ -171,6 +171,111 @@ pub struct BotGuard {
 #[serde(rename_all = "camelCase")]
 pub struct BotCapability {
     pub capability: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub scope_json: String,
+}
+
+/// Capability entry written on `POST /api/bots` or `PATCH /api/bots/:id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotCapabilityInput {
+    pub capability: String,
+    pub scope_json: String,
+}
+
+/// Live bot browser step event (`bot.browser.step`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBrowserStepEvent {
+    pub bot_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    pub step_id: String,
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub origin: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub status: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub wall_kind: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub at: String,
+}
+
+/// Live bot browser screenshot artifact notification (`bot.browser.screenshot`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBrowserScreenshotEvent {
+    pub bot_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    pub artifact_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub origin: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub redacted: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub captured_at: String,
+}
+
+/// CAPTCHA / sign-in / 2FA wall notification (`bot.browser.wall`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBrowserWallEvent {
+    pub bot_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    pub wall_kind: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub origin: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub site_etld1: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub signal: String,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub message: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub at: String,
+}
+
+/// Payload for `POST /api/bots/:id/browser/wall/resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBrowserWallResolveRequest {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// Response from `POST /api/bots/:id/browser/wall/resolve`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBrowserWallResolveResponse {
+    pub ok: bool,
+    pub bot_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub run_state: Option<String>,
 }
 
 /// Routine summary returned in [`BotDetail`].
@@ -470,6 +575,8 @@ pub struct BotPatchRequest {
     pub binding_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<BotCapabilityInput>>,
 }
 
 impl BotPatchRequest {
@@ -483,6 +590,7 @@ impl BotPatchRequest {
             && self.exec_tier.is_none()
             && self.binding_id.is_none()
             && self.state.is_none()
+            && self.capabilities.is_none()
     }
 }
 
@@ -661,6 +769,8 @@ pub struct CreateBotRequest {
     pub instructions_md: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<BotCapabilityInput>>,
 }
 
 impl DeskClient {
@@ -848,6 +958,64 @@ impl DeskClient {
         self.bots_send_json(Method::POST, url, Some(&body)).await
     }
 
+    /// Fetches a masked bot browser screenshot PNG via `GET /api/bots/:id/browser/screenshots/:artifactId`.
+    pub async fn get_bot_browser_screenshot(
+        &self,
+        bot_id: &str,
+        artifact_id: &str,
+    ) -> Result<Vec<u8>, DeskError> {
+        let trimmed_artifact = artifact_id.trim();
+        if trimmed_artifact.is_empty()
+            || trimmed_artifact == "."
+            || trimmed_artifact == ".."
+            || trimmed_artifact.contains('/')
+            || trimmed_artifact.contains('\\')
+        {
+            return Err(DeskError::InvalidConfig(
+                "artifact_id must be a safe identifier".to_string(),
+            ));
+        }
+        let encoded_artifact = percent_encode_path_segment(trimmed_artifact);
+        let tail = format!("browser/screenshots/{encoded_artifact}");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let request = self.authorized_request(Method::GET, url)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let message = response.text().await.unwrap_or_default();
+            return Err(DeskError::HttpStatus {
+                status: status.as_u16(),
+                message,
+            });
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Resolves a CAPTCHA/human-wall pause via `POST /api/bots/:id/browser/wall/resolve`.
+    pub async fn resolve_bot_browser_wall(
+        &self,
+        bot_id: &str,
+        action: &str,
+        run_id: Option<&str>,
+    ) -> Result<BotBrowserWallResolveResponse, DeskError> {
+        let url = self.bot_scoped_url(bot_id, Some("browser/wall/resolve"))?;
+        let body = BotBrowserWallResolveRequest {
+            action: action.trim().to_string(),
+            run_id: run_id
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
+        };
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
     fn bot_scoped_url(&self, bot_id: &str, suffix: Option<&str>) -> Result<Url, DeskError> {
         let trimmed = bot_id.trim();
         if trimmed.is_empty() {
@@ -926,6 +1094,7 @@ mod tests {
             autonomy_level: 1,
             instructions_md: None,
             origin_template_id: None,
+            capabilities: None,
         };
         let value = serde_json::to_value(&req).expect("serialize");
         assert_eq!(value["slug"], "research-brief-12ab");
@@ -934,5 +1103,46 @@ mod tests {
         assert_eq!(value["autonomyLevel"], 1);
         assert!(value.get("instructionsMd").is_none());
         assert!(value.get("originTemplateId").is_none());
+        assert!(value.get("capabilities").is_none());
+    }
+
+    #[test]
+    fn browser_capability_patch_and_event_contracts_roundtrip() {
+        let patch = BotPatchRequest {
+            capabilities: Some(vec![
+                BotCapabilityInput {
+                    capability: "browser.read".to_string(),
+                    scope_json: r#"{"enabled":true}"#.to_string(),
+                },
+                BotCapabilityInput {
+                    capability: "browser.interact".to_string(),
+                    scope_json: "{}".to_string(),
+                },
+            ]),
+            ..Default::default()
+        };
+        assert!(!patch.is_empty());
+        let val = serde_json::to_value(&patch).expect("serialize patch");
+        assert_eq!(val["capabilities"][0]["capability"], "browser.read");
+        assert_eq!(val["capabilities"][1]["capability"], "browser.interact");
+
+        let wall: BotBrowserWallEvent = serde_json::from_str(
+            r#"{
+                "botId":"bot_1",
+                "runId":"run_1",
+                "wallKind":"captcha",
+                "url":"https://example.com/check",
+                "origin":"https://example.com",
+                "siteEtld1":"example.com",
+                "signal":"turnstile",
+                "artifactId":"shot_abc",
+                "message":"CAPTCHA wall",
+                "at":"2026-11-27T00:00:00.000Z"
+            }"#,
+        )
+        .expect("deserialize wall");
+        assert_eq!(wall.wall_kind, "captcha");
+        assert_eq!(wall.site_etld1, "example.com");
+        assert_eq!(wall.artifact_id.as_deref(), Some("shot_abc"));
     }
 }

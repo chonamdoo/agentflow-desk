@@ -187,6 +187,9 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
     case "bot.genui_block":
     case "bot.chat.delta":
     case "bot.chat.done":
+    case "bot.browser.step":
+    case "bot.browser.screenshot":
+    case "bot.browser.wall":
     case "host.mode_changed":
     case "qa.result":
       return [];

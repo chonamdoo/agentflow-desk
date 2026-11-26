@@ -13,6 +13,8 @@ import {
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import { cronError, nextOccurrence } from "../../services/automations/cron";
 import type { AfDelegationManager } from "../af-delegation/af-delegation";
+import type { BotBrowserManager } from "../browser/manager";
+import { registerBotBrowserCatalogTools } from "../browser/tools";
 import type {
   MediaJobPollerPort,
   MediaJobPollReadyResult,
@@ -194,6 +196,7 @@ export interface P45RunDriverOptions {
     item: ClaimedOutboxItem,
   ) => OccurrenceDispatchOutcome | Promise<OccurrenceDispatchOutcome>;
   readonly onRunQueued?: (runId: string) => void | Promise<void>;
+  readonly botBrowserManager?: BotBrowserManager;
 }
 
 function hasDriverTable(db: DatabaseSync, tableName: string): boolean {
@@ -353,6 +356,7 @@ export class P45RunDriver {
   private readonly delegationManager?: AfDelegationManager;
   private readonly mediaSlotLedger?: MediaSlotLedger;
   private readonly mediaJobPoller?: MediaJobPollerPort;
+  private readonly botBrowserManager?: BotBrowserManager;
   private readonly mediaJobDeadlineMs: number;
   private readonly media?: BotMediaExecutionOptions;
   private readonly mediaJobBackoff = new Map<
@@ -535,6 +539,15 @@ export class P45RunDriver {
     for (const tool of opts.catalogTools ?? []) {
       this.toolCatalog.registerTool(tool);
     }
+    this.botBrowserManager = opts.botBrowserManager;
+    if (opts.botBrowserManager) {
+      registerBotBrowserCatalogTools(this.toolCatalog, {
+        manager: opts.botBrowserManager,
+        db: this.db,
+        broadcaster: opts.broadcaster,
+        now: () => this.clock.nowMs(),
+      });
+    }
     this.pollIntervalMs = opts.pollIntervalMs ?? 5_000;
     this.consumerOwnerId = opts.consumerOwnerId ?? "desk-run-driver";
     this.isShimAvailable = opts.isShimAvailable;
@@ -561,6 +574,10 @@ export class P45RunDriver {
 
   getSubscriptions(): SubscriptionManager | undefined {
     return this.subscriptions;
+  }
+
+  getBotBrowserManager(): BotBrowserManager | undefined {
+    return this.botBrowserManager;
   }
 
   private abortActiveMediaPolls(reason: string): void {
@@ -603,6 +620,7 @@ export class P45RunDriver {
   }): Promise<HandleMcpTasksEstopResult | null> {
     this.abortActiveMediaPolls("E_ESTOP");
     this.subscriptions?.abortAll("estop");
+    await this.botBrowserManager?.killAll("E_ESTOP");
 
     if (this.mediaSlotLedger && hasDriverTable(this.db, "bot_external_effects")) {
       const byEffectId = new Map<string, MediaSlotEffectRow>();

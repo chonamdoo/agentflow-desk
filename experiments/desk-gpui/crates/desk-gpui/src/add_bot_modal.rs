@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use desk_protocol::CreateBotRequest;
+use desk_protocol::{BotCapabilityInput, CreateBotRequest};
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
@@ -107,6 +107,8 @@ pub struct AddBotModalState {
     pub active_field: AddBotField,
     pub selected_preset: Option<usize>,
     pub approval_tier: ApprovalTier,
+    pub browser_enabled: bool,
+    pub browser_interact: bool,
     pub submitting: bool,
     pub error_message: Option<String>,
 }
@@ -145,6 +147,8 @@ impl AddBotModalState {
         self.active_field = AddBotField::Name;
         self.selected_preset = None;
         self.approval_tier = ApprovalTier::AskEveryTime;
+        self.browser_enabled = false;
+        self.browser_interact = false;
         self.submitting = false;
         self.error_message = None;
     }
@@ -167,6 +171,21 @@ impl AddBotModalState {
             .and_then(|idx| BOT_QUICK_PRESETS.get(idx))
             .map(|p| p.slug_base);
         let slug = generate_bot_slug(&display_name, preset_base, current_epoch_millis());
+        let capabilities = if self.browser_enabled {
+            let mut caps = vec![BotCapabilityInput {
+                capability: "browser.read".to_string(),
+                scope_json: r#"{"enabled":true}"#.to_string(),
+            }];
+            if self.browser_interact {
+                caps.push(BotCapabilityInput {
+                    capability: "browser.interact".to_string(),
+                    scope_json: "{}".to_string(),
+                });
+            }
+            Some(caps)
+        } else {
+            None
+        };
         Ok(CreateBotRequest {
             slug,
             display_name,
@@ -175,6 +194,7 @@ impl AddBotModalState {
             autonomy_level: self.approval_tier.autonomy_level(),
             instructions_md: None,
             origin_template_id: None,
+            capabilities,
         })
     }
 }
@@ -969,6 +989,135 @@ impl Render for AddBotModal {
                             .child("확인 기준"),
                     )
                     .child(tier_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .p_2p5()
+                    .rounded_lg()
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .child("내장 브라우저"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("로컬 · 클라우드 지원"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("add-bot-browser-read")
+                                    .flex_1()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(radius::SM))
+                                    .bg(if self.state.browser_enabled {
+                                        rgb(palette.s2)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .border_1()
+                                    .border_color(if self.state.browser_enabled {
+                                        palette.active_border()
+                                    } else {
+                                        rgba(palette.line)
+                                    })
+                                    .text_xs()
+                                    .font_weight(if self.state.browser_enabled {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if self.state.browser_enabled {
+                                        rgb(palette.fg)
+                                    } else {
+                                        rgb(palette.fg3)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.browser_enabled = !this.state.browser_enabled;
+                                        if !this.state.browser_enabled {
+                                            this.state.browser_interact = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if self.state.browser_enabled {
+                                        "✓ 내장 브라우저 사용"
+                                    } else {
+                                        "내장 브라우저 사용 안 함"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("add-bot-browser-interact")
+                                    .flex_1()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(radius::SM))
+                                    .bg(if self.state.browser_enabled && self.state.browser_interact {
+                                        rgb(palette.s2)
+                                    } else {
+                                        rgba(0x0000_0000)
+                                    })
+                                    .border_1()
+                                    .border_color(if self.state.browser_enabled && self.state.browser_interact {
+                                        palette.active_border()
+                                    } else {
+                                        rgba(palette.line)
+                                    })
+                                    .text_xs()
+                                    .font_weight(if self.state.browser_enabled && self.state.browser_interact {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if !self.state.browser_enabled {
+                                        rgb(palette.fg4)
+                                    } else if self.state.browser_interact {
+                                        rgb(palette.fg)
+                                    } else {
+                                        rgb(palette.fg3)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.state.browser_enabled {
+                                            this.state.browser_interact = !this.state.browser_interact;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(if self.state.browser_enabled && self.state.browser_interact {
+                                        "✓ 페이지 조작 (매번 확인)"
+                                    } else {
+                                        "페이지 조작 (매번 확인)"
+                                    }),
+                            ),
+                    ),
             );
 
         if let Some(err) = &self.state.error_message {
@@ -1101,5 +1250,25 @@ mod tests {
         ] {
             assert!(is_valid_server_slug(&slug), "invalid slug: {slug}");
         }
+    }
+
+    #[test]
+    fn browser_capability_toggles_emit_read_and_interact_only_when_enabled() {
+        let mut state = AddBotModalState::default();
+        state.name_composer.replace_text_in_range(None, "브라우저 봇");
+        let disabled_req = state.build_request().expect("valid");
+        assert!(disabled_req.capabilities.is_none());
+
+        state.browser_enabled = true;
+        state.browser_interact = true;
+        let enabled_req = state.build_request().expect("valid");
+        let caps = enabled_req.capabilities.expect("capabilities");
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0].capability, "browser.read");
+        assert_eq!(caps[1].capability, "browser.interact");
+
+        state.reset();
+        assert!(!state.browser_enabled);
+        assert!(!state.browser_interact);
     }
 }

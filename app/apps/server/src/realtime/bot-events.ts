@@ -124,6 +124,20 @@ export class BotRealtimeBroadcaster {
   emitChatDone(payload: BotEventPayloadInputMap["bot.chat.done"]): BotRealtimeEvent {
     return this.emit("bot.chat.done", payload);
   }
+
+  emitBrowserStep(payload: BotEventPayloadInputMap["bot.browser.step"]): BotRealtimeEvent {
+    return this.emit("bot.browser.step", payload);
+  }
+
+  emitBrowserScreenshot(
+    payload: BotEventPayloadInputMap["bot.browser.screenshot"],
+  ): BotRealtimeEvent {
+    return this.emit("bot.browser.screenshot", payload);
+  }
+
+  emitBrowserWall(payload: BotEventPayloadInputMap["bot.browser.wall"]): BotRealtimeEvent {
+    return this.emit("bot.browser.wall", payload);
+  }
 }
 
 export function createBotRealtimeBroadcaster(

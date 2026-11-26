@@ -372,6 +372,8 @@ impl DeskApp {
         let backend_for_bot_refresh = backend.clone();
         let backend_for_bot_resync = backend.clone();
         let backend_for_bot_genui = backend.clone();
+        let backend_for_bot_browser_caps = backend.clone();
+        let backend_for_bot_browser_wall = backend.clone();
         let bot_add_modal_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
         let bot_new_session_tx = backend.ui_tx.clone();
@@ -413,6 +415,20 @@ impl DeskApp {
                     }),
                     on_submit_genui: Arc::new(move |bot_id, block_id, values| {
                         backend_for_bot_genui.submit_bot_genui(bot_id, block_id, values);
+                    }),
+                    on_set_browser_capabilities: Arc::new(
+                        move |bot_id, read_enabled, interact_enabled| {
+                            backend_for_bot_browser_caps.update_bot_browser_capabilities(
+                                bot_id,
+                                read_enabled,
+                                interact_enabled,
+                            );
+                        },
+                    ),
+                    on_resolve_browser_wall: Arc::new(move |bot_id, action, run_id| {
+                        backend_for_bot_browser_wall.resolve_bot_browser_wall(
+                            bot_id, action, run_id,
+                        );
                     }),
                 },
             )
@@ -1776,6 +1792,33 @@ impl DeskApp {
                 } else {
                     self.backend.refresh_bot_scope(bot_id);
                 }
+            }
+            BackendMsg::BotBrowserCapabilities {
+                bot_id,
+                capabilities,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.set_browser_capabilities(&bot_id, &capabilities, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::BotBrowserStep(ev) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_browser_step(ev, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::BotBrowserScreenshot { event, png_bytes } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_browser_screenshot(event, png_bytes, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::BotBrowserWall(ev) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_browser_wall(ev, cx);
+                });
+                cx.notify();
             }
             BackendMsg::BotsBusy(busy) => {
                 self.bots_pane.update(cx, |pane, cx| {
