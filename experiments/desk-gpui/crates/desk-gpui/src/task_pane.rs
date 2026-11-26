@@ -11,8 +11,8 @@ use gpui::{
 
 use crate::composer::ComposerBuffer;
 use crate::theme::{
-    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state,
-    badge_for_session_status, danger_pill_colors, panel_border, primary_action_style, status_badge,
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state, danger_pill_colors,
+    panel_border,
 };
 
 actions!(desk_tasks, [TaskFilterPaste]);
@@ -108,10 +108,12 @@ impl TaskListPane {
             }
         }
         for session in &self.sessions {
+            let status_label = session_status_spec(&session.status).label;
             if query.is_empty()
                 || session.id.to_ascii_lowercase().contains(&query)
                 || session.title.to_ascii_lowercase().contains(&query)
                 || session.status.to_ascii_lowercase().contains(&query)
+                || status_label.contains(&query)
             {
                 out.push(TaskEntry::Session(session.clone()));
             }
@@ -134,6 +136,12 @@ impl TaskListPane {
         } else if self.selected_index >= count {
             self.selected_index = count - 1;
         }
+    }
+
+    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_composer = ComposerBuffer::new();
+        self.clamp_selection();
+        cx.notify();
     }
 
     fn activate_index(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -343,7 +351,7 @@ impl EntityInputHandler for TaskListPane {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let base = self.filter_bounds.unwrap_or(element_bounds);
-        let x = self.filter_caret_x.unwrap_or_else(|| base.left() + px(8.0));
+        let x = self.filter_caret_x.unwrap_or_else(|| base.left() + px(6.0));
         Some(Bounds::new(
             gpui::point(x, base.top() + px(6.0)),
             size(px(12.0), px(18.0)),
@@ -412,7 +420,7 @@ impl gpui::Element for SidebarFilterHook {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let display: SharedString = if self.text.is_empty() {
-            "검색 또는 필터…  (⌘K)".into()
+            "세션 검색…".into()
         } else {
             self.text.clone().into()
         };
@@ -481,7 +489,7 @@ impl gpui::Element for SidebarFilterHook {
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(8.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(4.0) + shaped.x_for_index(cursor_utf8);
         self.pane.update(cx, |pane, _| {
             pane.filter_bounds = Some(bounds);
             pane.filter_caret_x = Some(caret_x);
@@ -508,7 +516,7 @@ impl gpui::Element for SidebarFilterHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(8.0), bounds.top() + px(6.0));
+            let origin = gpui::point(bounds.left() + px(4.0), bounds.top() + px(6.0));
             let _ = line.paint(origin, px(16.0), window, cx);
             if self.focused {
                 let cursor_utf8 = if self.text.is_empty() {
@@ -526,37 +534,101 @@ impl gpui::Element for SidebarFilterHook {
     }
 }
 
+fn is_uuid_like(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() != 36 {
+        return false;
+    }
+    trimmed.bytes().enumerate().all(|(ix, b)| match ix {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+fn display_session_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || is_uuid_like(trimmed) {
+        "새 세션".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn clean_run_subtitle(run: &TaskRunItem) -> Option<String> {
+    let wt = run.worktree.trim();
+    if !wt.is_empty() && wt != "-" {
+        return Some(wt.to_string());
+    }
+    let desired = run.desired.trim();
+    if !desired.is_empty() && desired != "-" {
+        return Some(desired.to_string());
+    }
+    None
+}
+
+fn session_status_spec(status: &str) -> StatusBadgeSpec {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "active" | "working" | "running" | "busy" => StatusBadgeSpec {
+            glyph: "●",
+            label: "실행 중",
+            tone: StatusTone::Running,
+        },
+        "waiting" | "needs_you" | "approval" => StatusBadgeSpec {
+            glyph: "●",
+            label: "확인 필요",
+            tone: StatusTone::Needs,
+        },
+        "done" | "completed" | "ready" => StatusBadgeSpec {
+            glyph: "✓",
+            label: "완료",
+            tone: StatusTone::Done,
+        },
+        "failed" | "error" | "blocked" => StatusBadgeSpec {
+            glyph: "⊘",
+            label: "오류",
+            tone: StatusTone::Failed,
+        },
+        "paused" => StatusBadgeSpec {
+            glyph: "⏸",
+            label: "일시정지",
+            tone: StatusTone::Idle,
+        },
+        "stopped" | "closed" | "aborted" | "cancelled" => StatusBadgeSpec {
+            glyph: "✕",
+            label: "중단됨",
+            tone: StatusTone::Refusal,
+        },
+        _ => StatusBadgeSpec {
+            glyph: "●",
+            label: "대기",
+            tone: StatusTone::Idle,
+        },
+    }
+}
+
+fn ws_footer_status(ws_state: &str) -> (&'static str, StatusTone) {
+    match ws_state {
+        "open" | "connected" => ("준비됨", StatusTone::Done),
+        "connecting" => ("연결 중…", StatusTone::Running),
+        _ => ("연결 끊김", StatusTone::Failed),
+    }
+}
+
 impl Render for TaskListPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
         let palette = ThemePalette::for_mode(self.theme_mode);
         let entries = self.filtered_entries();
         let count = entries.len();
-        let runs_len = self.runs.len();
-        let sessions_len = self.sessions.len();
+        let total_count = self.runs.len() + self.sessions.len();
         let selected_ix = self.selected_index;
         let active_sid = self.active_session_id.clone();
+        let has_query = !self.filter_composer.text().trim().is_empty();
 
-        let ws_spec = match self.ws_state.as_str() {
-            "open" | "connected" => StatusBadgeSpec {
-                glyph: "●",
-                label: "준비됨",
-                tone: StatusTone::Done,
-            },
-            "connecting" => StatusBadgeSpec {
-                glyph: "◐",
-                label: "연결 중",
-                tone: StatusTone::Running,
-            },
-            _ => StatusBadgeSpec {
-                glyph: "○",
-                label: "끊김",
-                tone: StatusTone::Failed,
-            },
-        };
-        let (action_bg, action_fg) = primary_action_style(palette, true);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let filter_active = is_focused && self.filter_focused;
+        let (ws_label, ws_tone) = ws_footer_status(&self.ws_state);
+        let ws_dot_hex = palette.tone_hex(ws_tone);
 
         let mut root = div()
             .id("task-list-pane")
@@ -575,11 +647,10 @@ impl Render for TaskListPane {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_2p5()
                     .px_3()
-                    .py_2p5()
-                    .bg(rgb(palette.s1))
-                    .border_t_1()
+                    .pt_3()
+                    .pb_2p5()
                     .border_b_1()
                     .border_color(rgba(palette.line))
                     .child(
@@ -587,36 +658,32 @@ impl Render for TaskListPane {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.fg))
-                                            .child(format!("작업 · {runs_len} / {sessions_len}")),
+                                            .child("세션"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(rgb(palette.s2))
+                                            .border_1()
+                                            .border_color(rgba(palette.line))
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .text_color(rgb(palette.fg3))
+                                            .child(total_count.to_string()),
                                     ),
-                            )
-                            .child(status_badge(palette, ws_spec)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .font_family("Menlo")
-                                    .text_color(rgb(palette.fg3))
-                                    .child(format!("seq {}", self.seq))
-                                    .child(format!("resync {}", self.resync_count)),
                             )
                             .child(
                                 div()
@@ -624,26 +691,34 @@ impl Render for TaskListPane {
                                     .px_2p5()
                                     .py_1()
                                     .rounded_md()
-                                    .bg(action_bg)
-                                    .text_color(action_fg)
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, _| {
                                         (this.on_new_session)();
                                     }))
-                                    .child("+ New Session"),
+                                    .child("+ 새 세션"),
                             ),
                     )
                     .child(
                         div()
                             .id("tasks-filter-box")
-                            .rounded_md()
-                            .bg(rgb(palette.s2))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2()
+                            .rounded_lg()
+                            .bg(rgb(palette.s1))
                             .border_1()
                             .border_color(if filter_active {
                                 rgb(palette.ring)
                             } else {
-                                rgba(palette.line)
+                                rgba(palette.line2)
                             })
                             .cursor_text()
                             .on_mouse_down(
@@ -653,13 +728,45 @@ impl Render for TaskListPane {
                                     this.focus_filter(window, cx);
                                 }),
                             )
-                            .child(SidebarFilterHook {
+                            .child(div().text_xs().text_color(rgb(palette.fg4)).child("⌕"))
+                            .child(div().flex_1().overflow_hidden().child(SidebarFilterHook {
                                 pane: cx.entity().clone(),
                                 palette,
                                 text: self.filter_composer.text().to_string(),
                                 selected: self.filter_composer.selected_range(),
                                 marked: self.filter_composer.marked_range(),
                                 focused: filter_active,
+                            }))
+                            .child(if has_query {
+                                div()
+                                    .id("tasks-filter-clear")
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg3))
+                                    .hover(|s| s.text_color(rgb(palette.fg)))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.clear_filter(cx);
+                                        }),
+                                    )
+                                    .child("×")
+                            } else {
+                                div()
+                                    .id("tasks-filter-kbd")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg4))
+                                    .child("⌘K")
                             }),
                     ),
             );
@@ -678,55 +785,147 @@ impl Render for TaskListPane {
             );
         }
 
-        if count == 0 {
-            let empty_label = if !self.filter_composer.text().trim().is_empty() {
-                "필터에 맞는 항목이 없습니다"
-            } else {
-                "스냅숏 대기 중…"
-            };
-            return root.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(rgb(palette.fg3))
-                    .child(empty_label),
-            );
-        }
-
-        root.child(
+        let content = if count == 0 {
+            render_empty_sidebar(has_query, palette, cx)
+        } else {
             div().flex_1().size_full().px_2().py_2().child(
                 uniform_list(
                     "task-list-items",
                     count,
-                    cx.processor(
-                        move |_this: &mut Self, range: Range<usize>, _window, cx| {
-                            let mut out = Vec::with_capacity(range.len());
-                            for ix in range {
-                                let Some(entry) = entries.get(ix) else {
-                                    continue;
-                                };
-                                let is_selected = ix == selected_ix;
-                                out.push(render_task_row(
-                                    ix,
-                                    entry,
-                                    is_selected,
-                                    active_sid.as_deref(),
-                                    palette,
-                                    cx,
-                                ));
-                            }
-                            out
-                        },
-                    ),
+                    cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
+                        let mut out = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let Some(entry) = entries.get(ix) else {
+                                continue;
+                            };
+                            let is_selected = ix == selected_ix;
+                            out.push(render_task_row(
+                                ix,
+                                entry,
+                                is_selected,
+                                active_sid.as_deref(),
+                                palette,
+                                cx,
+                            ));
+                        }
+                        out
+                    }),
                 )
                 .track_scroll(self.scroll_handle.clone())
                 .size_full(),
-            ),
+            )
+        };
+
+        root.child(content).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(rgba(palette.line))
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(7.0)).rounded_full().bg(rgb(ws_dot_hex)))
+                        .child(div().text_color(rgb(palette.fg3)).child(ws_label)),
+                ),
         )
     }
+}
+
+fn render_empty_sidebar(
+    has_query: bool,
+    palette: &'static ThemePalette,
+    cx: &mut Context<TaskListPane>,
+) -> gpui::Div {
+    let (glyph, title, helper) = if has_query {
+        (
+            "⌕",
+            "필터에 맞는 결과가 없습니다",
+            "다른 키워드로 검색하거나 필터를 지워 보세요.",
+        )
+    } else {
+        (
+            "○",
+            "열린 세션이 없습니다",
+            "새 세션을 시작하면 이곳에 표시됩니다.",
+        )
+    };
+
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .px_5()
+        .child(
+            div()
+                .size(px(34.0))
+                .rounded_full()
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgb(palette.fg4))
+                .child(glyph),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg2))
+                .child(title),
+        )
+        .child(div().text_xs().text_color(rgb(palette.fg3)).child(helper))
+        .child(if has_query {
+            div()
+                .id("tasks-empty-clear-filter")
+                .mt_1()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.clear_filter(cx);
+                }))
+                .child("필터 지우기")
+        } else {
+            div()
+                .id("tasks-empty-new-session")
+                .mt_1()
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, _| {
+                    (this.on_new_session)();
+                }))
+                .child("+ 새 세션")
+        })
 }
 
 fn render_task_row(
@@ -737,37 +936,106 @@ fn render_task_row(
     palette: &'static ThemePalette,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
-    let (title, subtitle, spec, is_active, kind_prefix) = match entry {
+    let (title, subtitle, spec, is_active, is_run) = match entry {
         TaskEntry::Run(run) => (
             run.run_id.clone(),
-            format!("desired: {} · wt: {}", run.desired, run.worktree),
+            clean_run_subtitle(run),
             badge_for_card_state(&run.card_state),
             false,
-            Some("RUN"),
+            true,
         ),
         TaskEntry::Session(session) => (
-            session.title.clone(),
-            session.id.clone(),
-            badge_for_session_status(&session.status),
-            active_sid == Some(session.id.as_str()),
+            display_session_title(&session.title),
             None,
+            session_status_spec(&session.status),
+            active_sid == Some(session.id.as_str()),
+            false,
         ),
     };
 
     let highlighted = is_selected || is_active;
-    let card_bg = if highlighted { palette.s2 } else { palette.s1 };
-    let border_col = if highlighted {
-        palette.active_border()
+    let status_hex = palette.tone_hex(spec.tone);
+    let (badge_fg, badge_bg, badge_border) = palette.badge_colors(spec.tone);
+
+    let card_bg = if is_active {
+        rgb(palette.s2)
+    } else if is_selected {
+        rgb(palette.s1)
     } else {
-        rgba(palette.line)
+        rgba(0x00000000)
     };
-    let agent_dot = palette.agents[ix % palette.agents.len()];
+    let border_col = if is_active {
+        palette.active_border()
+    } else if is_selected {
+        rgba(palette.line2)
+    } else {
+        rgba(0x00000000)
+    };
+    let title_color = if highlighted {
+        rgb(palette.fg)
+    } else {
+        rgb(palette.fg2)
+    };
+
+    let mut content = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap_0p5()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .overflow_hidden()
+                .when(is_run, |d| {
+                    d.child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(rgba(palette.line2))
+                            .text_color(rgb(palette.fg3))
+                            .text_xs()
+                            .font_family("Menlo")
+                            .child("RUN"),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(if highlighted {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(title_color)
+                        .child(title),
+                ),
+        );
+
+    if let Some(sub) = subtitle {
+        content = content.child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_xs()
+                .font_family("Menlo")
+                .text_color(rgb(palette.fg4))
+                .child(sub),
+        );
+    }
 
     div()
         .id(("task-row-wrap", ix))
-        .h(px(62.0))
+        .h(px(48.0))
         .w_full()
-        .pb(px(4.0))
+        .pb(px(3.0))
         .overflow_hidden()
         .child(
             div()
@@ -776,10 +1044,9 @@ fn render_task_row(
                 .w_full()
                 .overflow_hidden()
                 .px_2p5()
-                .py_1p5()
                 .rounded_lg()
-                .bg(rgb(card_bg))
-                .hover(|s| s.bg(rgb(palette.s3)))
+                .bg(card_bg)
+                .hover(|s| s.bg(rgb(palette.s2)))
                 .border_1()
                 .border_color(border_col)
                 .cursor_pointer()
@@ -788,57 +1055,32 @@ fn render_task_row(
                     pane.activate_index(ix, cx);
                 }))
                 .flex()
-                .flex_col()
+                .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
+                        .flex_1()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap_1p5()
+                        .gap_2()
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .overflow_hidden()
-                                .child(div().size(px(6.0)).rounded_full().bg(rgb(agent_dot)))
-                                .when_some(kind_prefix, |d, prefix| {
-                                    d.child(
-                                        div()
-                                            .px_1()
-                                            .rounded_sm()
-                                            .bg(rgba(palette.line2))
-                                            .text_color(rgb(palette.fg3))
-                                            .text_xs()
-                                            .font_family("Menlo")
-                                            .child(prefix),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .child(title),
-                                ),
-                        )
-                        .child(status_badge(palette, spec)),
+                        .child(div().size(px(7.0)).rounded_full().bg(rgb(status_hex)))
+                        .child(content),
                 )
                 .child(
                     div()
-                        .w_full()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(badge_bg)
+                        .border_1()
+                        .border_color(badge_border)
                         .text_xs()
-                        .font_family("Menlo")
-                        .text_color(rgb(palette.fg3))
-                        .child(subtitle),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(badge_fg)
+                        .whitespace_nowrap()
+                        .child(spec.label),
                 ),
         )
 }
@@ -880,5 +1122,44 @@ mod tests {
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id, "s-1");
         assert_eq!(badge_for_card_state(&runs[0].card_state).label, "당신 차례");
+    }
+
+    #[test]
+    fn hides_raw_uuids_and_maps_korean_session_status_labels() {
+        assert!(is_uuid_like("73faf05a-3725-4d86-9b4a-2546bb927fdf"));
+        assert!(!is_uuid_like("결제 웹훅 정리"));
+        assert_eq!(
+            display_session_title("73faf05a-3725-4d86-9b4a-2546bb927fdf"),
+            "새 세션"
+        );
+        assert_eq!(
+            display_session_title("  결제 웹훅 정리  "),
+            "결제 웹훅 정리"
+        );
+
+        assert_eq!(session_status_spec("running").label, "실행 중");
+        assert_eq!(session_status_spec("idle").label, "대기");
+        assert_eq!(session_status_spec("completed").label, "완료");
+        assert_eq!(session_status_spec("stopped").label, "중단됨");
+        assert_eq!(session_status_spec("waiting").label, "확인 필요");
+    }
+
+    #[test]
+    fn omits_placeholder_dash_metadata_from_run_subtitle() {
+        let blank_run = TaskRunItem {
+            run_id: "run-1".to_string(),
+            card_state: "WORKING".to_string(),
+            desired: "-".to_string(),
+            worktree: "-".to_string(),
+        };
+        assert_eq!(clean_run_subtitle(&blank_run), None);
+
+        let wt_run = TaskRunItem {
+            run_id: "run-2".to_string(),
+            card_state: "WORKING".to_string(),
+            desired: "merge".to_string(),
+            worktree: "wt/payments".to_string(),
+        };
+        assert_eq!(clean_run_subtitle(&wt_run).as_deref(), Some("wt/payments"));
     }
 }
