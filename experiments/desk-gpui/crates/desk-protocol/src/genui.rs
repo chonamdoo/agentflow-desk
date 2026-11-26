@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -61,6 +61,18 @@ const SECRET_FIELD_KO_CODES: [&str; 4] = ["인증번호", "인증 번호", "보�
 const SECRET_FIELD_SHORT_TOKENS: [&str; 3] = ["otp", "pin", "ssn"];
 const DEFAULT_SUBMIT_LABEL: &str = "보내기";
 const DEFAULT_FALLBACK_NOTICE: &str = "지원하지 않거나 제한된 GenUI 블록";
+
+/// Error response sent to the model when a display GenUI block is called alongside other tools.
+pub const GENUI_NOT_DRAWN_MESSAGE: &str = "Not drawn: you called this in the same step as other tools, before their results came back. Draw it now, from those results.";
+
+/// Error response sent to the model when an interactive GenUI block is called alongside other tools.
+pub const GENUI_NOT_ASKED_MESSAGE: &str = "Not asked: you called this in the same step as other tools, before their results came back. Ask it now, from those results.";
+
+const WAITING_PLACEHOLDERS: [&str; 3] = [
+    "Forwarded to client",
+    "\"Forwarded to client\"",
+    "{\"waiting\":true}",
+];
 
 fn default_true() -> bool {
     true
@@ -130,6 +142,261 @@ pub fn is_secret_field_hint(text: &str) -> bool {
     normalized
         .split(|ch: char| !ch.is_alphanumeric())
         .any(|token| SECRET_FIELD_SHORT_TOKENS.contains(&token))
+}
+
+/// Tool call entry within an assistant step used to guard premature GenUI rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenUiStepCall {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub result: Option<String>,
+}
+
+/// Returns true when a streaming value at `key` is unstable or half-formed and should be withheld until settled.
+pub fn is_unsettled_value(key: &str, value: &Value) -> bool {
+    if value.is_number() {
+        return true;
+    }
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let lower_key = key.trim().to_ascii_lowercase();
+    let key_is_link_or_color = lower_key.ends_with("url")
+        || lower_key.ends_with("href")
+        || lower_key.ends_with("src")
+        || lower_key.ends_with("color")
+        || lower_key.ends_with("colour");
+    if key_is_link_or_color {
+        return true;
+    }
+    let trimmed = text.trim_start();
+    trimmed.starts_with('#') || trimmed.to_ascii_lowercase().starts_with("http")
+}
+
+/// Holds back a half-arrived trailing numeric, link, or hex color property while a GenUI call streams.
+pub fn settled_args(args: &Value, complete: bool) -> Value {
+    if complete {
+        return args.clone();
+    }
+    let Some(path) = last_leaf_path(args) else {
+        return args.clone();
+    };
+    if path.is_empty() {
+        return args.clone();
+    }
+    let Some(leaf) = value_at_path(args, &path) else {
+        return args.clone();
+    };
+    let key = path.last().map(PathSegment::as_key).unwrap_or("");
+    if !is_unsettled_value(key, leaf) {
+        return args.clone();
+    }
+    without_path(args, &path)
+}
+
+#[derive(Debug, Clone)]
+enum PathSegment {
+    Key(String),
+    Index(usize),
+}
+
+impl PathSegment {
+    fn as_key(&self) -> &str {
+        match self {
+            Self::Key(key) => key.as_str(),
+            Self::Index(_) => "",
+        }
+    }
+}
+
+fn last_leaf_path(value: &Value) -> Option<Vec<PathSegment>> {
+    match value {
+        Value::Object(map) => {
+            let (key, child) = map.iter().next_back()?;
+            let mut rest = last_leaf_path(child)?;
+            let mut path = Vec::with_capacity(rest.len() + 1);
+            path.push(PathSegment::Key(key.clone()));
+            path.append(&mut rest);
+            Some(path)
+        }
+        Value::Array(items) => {
+            let idx = items.len().checked_sub(1)?;
+            let mut rest = last_leaf_path(&items[idx])?;
+            let mut path = Vec::with_capacity(rest.len() + 1);
+            path.push(PathSegment::Index(idx));
+            path.append(&mut rest);
+            Some(path)
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
+fn value_at_path<'a>(mut value: &'a Value, path: &[PathSegment]) -> Option<&'a Value> {
+    for segment in path {
+        value = match (value, segment) {
+            (Value::Object(map), PathSegment::Key(key)) => map.get(key)?,
+            (Value::Array(items), PathSegment::Index(idx)) => items.get(*idx)?,
+            _ => return None,
+        };
+    }
+    Some(value)
+}
+
+fn without_path(value: &Value, path: &[PathSegment]) -> Value {
+    let Some((head, tail)) = path.split_first() else {
+        return value.clone();
+    };
+    match (value, head) {
+        (Value::Object(map), PathSegment::Key(key)) => {
+            let mut next = map.clone();
+            if tail.is_empty() {
+                next.remove(key);
+            } else if let Some(child) = next.get(key) {
+                let updated = without_path(child, tail);
+                next.insert(key.clone(), updated);
+            }
+            Value::Object(next)
+        }
+        (Value::Array(items), PathSegment::Index(idx)) => {
+            let mut next = items.clone();
+            if *idx < next.len() {
+                if tail.is_empty() {
+                    next.remove(*idx);
+                } else {
+                    next[*idx] = without_path(&next[*idx], tail);
+                }
+            }
+            Value::Array(next)
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Returns true when `name` refers to a GenUI component or inline decision card tool.
+pub fn is_genui_component_call(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "genui"
+            | "render_genui"
+            | "askapproval"
+            | "ask_approval"
+            | "askchoice"
+            | "ask_choice"
+            | "askform"
+            | "ask_form"
+    ) || normalized.starts_with("draw_")
+        || GENUI_ALLOWED_KINDS.contains(&normalized.as_str())
+}
+
+/// Returns true when `name` asks the person for a decision (`form`, `choice_list`, or approval card).
+pub fn is_decision_genui_tool(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "askapproval"
+            | "ask_approval"
+            | "askchoice"
+            | "ask_choice"
+            | "askform"
+            | "ask_form"
+            | "form"
+            | "choice_list"
+    )
+}
+
+/// Returns the model-facing error sentence for a component called in the same step as other tools.
+pub fn drawn_too_early_answer(name: &str) -> &'static str {
+    if is_decision_genui_tool(name) {
+        GENUI_NOT_ASKED_MESSAGE
+    } else {
+        GENUI_NOT_DRAWN_MESSAGE
+    }
+}
+
+/// Returns true when a tool result indicates the component was rejected as drawn/asked too early.
+pub fn answered_too_early(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed == GENUI_NOT_DRAWN_MESSAGE || trimmed == GENUI_NOT_ASKED_MESSAGE
+}
+
+/// Returns true when `result` carries a settled tool answer rather than empty or waiting transport placeholders.
+pub fn is_settled_tool_result(result: Option<&str>) -> bool {
+    let Some(trimmed) = result.map(str::trim) else {
+        return false;
+    };
+    !trimmed.is_empty() && !WAITING_PLACEHOLDERS.contains(&trimmed)
+}
+
+/// Returns component call IDs that must not draw because the same step also includes unresolved non-component calls.
+pub fn drawn_too_early<F>(calls: &[GenUiStepCall], is_component: F) -> HashSet<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let has_unresolved_other = calls.iter().any(|call| {
+        !is_component(&call.name) && !call.resolved && !is_settled_tool_result(call.result.as_deref())
+    });
+    if !has_unresolved_other {
+        return HashSet::new();
+    }
+    calls
+        .iter()
+        .filter(|call| is_component(&call.name))
+        .map(|call| call.id.clone())
+        .collect()
+}
+
+/// Returns true when a component call must be omitted from the transcript while sibling tool calls remain unresolved.
+pub fn left_out_of_transcript<F>(
+    calls: &[GenUiStepCall],
+    call: &GenUiStepCall,
+    result: Option<&str>,
+    is_component: F,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    if !is_component(&call.name) {
+        return false;
+    }
+    if result.is_some_and(answered_too_early) {
+        return true;
+    }
+    if is_settled_tool_result(result) {
+        return false;
+    }
+    drawn_too_early(calls, is_component).contains(&call.id)
+}
+
+/// Evaluates whether a [`GenUiBlock`] should be suppressed while non-GenUI tool calls in the same step are unresolved.
+pub fn is_block_left_out_of_transcript(
+    block: &GenUiBlock,
+    step_calls: &[GenUiStepCall],
+    block_result: Option<&str>,
+) -> bool {
+    if block_result.is_some_and(answered_too_early) {
+        return true;
+    }
+    if is_settled_tool_result(block_result) {
+        return false;
+    }
+    if let Some(self_call) = step_calls.iter().find(|call| call.id == block.block_id) {
+        return left_out_of_transcript(
+            step_calls,
+            self_call,
+            block_result.or(self_call.result.as_deref()),
+            is_genui_component_call,
+        );
+    }
+    step_calls.iter().any(|call| {
+        !is_genui_component_call(&call.name)
+            && !call.resolved
+            && !is_settled_tool_result(call.result.as_deref())
+    })
 }
 
 /// Sanitizes a bot-requested submit label, falling back to `"보내기"` when missing or authority-like.
@@ -465,6 +732,40 @@ impl From<GenUiBlockWire> for GenUiBlock {
 }
 
 impl GenUiBlock {
+    /// Returns true when the block is actively streaming partial arguments.
+    pub fn is_streaming(&self) -> bool {
+        matches!(
+            self.status.trim().to_ascii_lowercase().as_str(),
+            "streaming" | "in_progress" | "partial"
+        )
+    }
+
+    /// Returns a copy with unsettled trailing streaming args removed when `complete` is false.
+    pub fn settled(&self, complete: bool) -> Self {
+        if complete {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.payload = settled_args(&self.payload, false);
+        next.content = self.content.as_ref().map(|c| settled_args(c, false));
+        next
+    }
+
+    /// Extracts step-level sibling tool calls when attached to `content.stepCalls` or `payload.stepCalls`.
+    pub fn step_calls(&self) -> Vec<GenUiStepCall> {
+        extract_vec_field(self.content.as_ref(), "stepCalls")
+            .or_else(|| extract_vec_field(Some(&self.payload), "stepCalls"))
+            .unwrap_or_default()
+    }
+
+    /// Extracts an optional step result status string when attached to `content.stepResult` or `payload.stepResult`.
+    pub fn step_result(&self) -> Option<&str> {
+        str_field(self.content.as_ref(), "stepResult")
+            .or_else(|| str_field(Some(&self.payload), "stepResult"))
+            .or_else(|| str_field(self.content.as_ref(), "blockResult"))
+            .or_else(|| str_field(Some(&self.payload), "blockResult"))
+    }
+
     /// Returns true when the block passes client-side GenUI policy checks and may be rendered natively.
     pub fn is_policy_allowed(&self) -> bool {
         if !self.kind.is_allowed() || is_forbidden_genui_kind(self.kind.as_str()) {
@@ -880,4 +1181,159 @@ fn percent_encode_segment(segment: &str) -> String {
         }
     }
     encoded
+}
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn is_unsettled_value_flags_numbers_links_and_hex_colors() {
+        assert!(is_unsettled_value("count", &json!(12)));
+        assert!(is_unsettled_value("fraction", &json!(0.45)));
+        assert!(is_unsettled_value("previewUrl", &json!("example.com")));
+        assert!(is_unsettled_value("linkHref", &json!("/docs")));
+        assert!(is_unsettled_value("imageSrc", &json!("asset")));
+        assert!(is_unsettled_value("accentColor", &json!("red")));
+        assert!(is_unsettled_value("bgColour", &json!("blue")));
+        assert!(is_unsettled_value("badge", &json!("#ff0")));
+        assert!(is_unsettled_value("link", &json!("https://half")));
+        assert!(is_unsettled_value("link", &json!("HTTP://PART")));
+
+        assert!(!is_unsettled_value("title", &json!("써니 베이커리")));
+        assert!(!is_unsettled_value("label", &json!("진행 중")));
+        assert!(!is_unsettled_value("live", &json!(true)));
+        assert!(!is_unsettled_value("empty", &json!(null)));
+    }
+
+    #[test]
+    fn settled_args_suppresses_trailing_unsettled_leaf_only_while_incomplete() {
+        let streaming_url = json!({
+            "previewTitle": "써니 베이커리",
+            "previewUrl": "https://sun"
+        });
+        assert_eq!(
+            settled_args(&streaming_url, false),
+            json!({ "previewTitle": "써니 베이커리" })
+        );
+        assert_eq!(settled_args(&streaming_url, true), streaming_url);
+
+        let streaming_number = json!({
+            "label": "배포",
+            "progress": 12
+        });
+        assert_eq!(
+            settled_args(&streaming_number, false),
+            json!({ "label": "배포" })
+        );
+
+        let streaming_nested_hex = json!({
+            "items": [
+                { "label": "done", "zcolor": "#112233" },
+                { "label": "next", "zcolor": "#ab" }
+            ]
+        });
+        assert_eq!(
+            settled_args(&streaming_nested_hex, false),
+            json!({
+                "items": [
+                    { "label": "done", "zcolor": "#112233" },
+                    { "label": "next" }
+                ]
+            })
+        );
+
+        let settled_following_text = json!({
+            "color": "#112233",
+            "title": "완성된 제목"
+        });
+        assert_eq!(settled_args(&settled_following_text, false), settled_following_text);
+    }
+
+    #[test]
+    fn drawn_too_early_and_left_out_of_transcript_guard_mixed_steps() {
+        let search = GenUiStepCall {
+            id: "call_search".to_string(),
+            name: "web_search".to_string(),
+            resolved: false,
+            result: None,
+        };
+        let table = GenUiStepCall {
+            id: "call_table".to_string(),
+            name: "table".to_string(),
+            resolved: false,
+            result: None,
+        };
+        let form = GenUiStepCall {
+            id: "call_form".to_string(),
+            name: "askForm".to_string(),
+            resolved: false,
+            result: None,
+        };
+
+        let mixed = vec![search.clone(), table.clone(), form.clone()];
+        let early = drawn_too_early(&mixed, is_genui_component_call);
+        assert!(early.contains("call_table"));
+        assert!(early.contains("call_form"));
+        assert!(!early.contains("call_search"));
+
+        assert!(left_out_of_transcript(
+            &mixed,
+            &table,
+            None,
+            is_genui_component_call
+        ));
+        assert!(left_out_of_transcript(
+            &mixed,
+            &table,
+            Some("{\"waiting\":true}"),
+            is_genui_component_call
+        ));
+        assert!(!left_out_of_transcript(
+            &mixed,
+            &search,
+            None,
+            is_genui_component_call
+        ));
+        assert!(!left_out_of_transcript(
+            &mixed,
+            &table,
+            Some("rendered"),
+            is_genui_component_call
+        ));
+        assert!(left_out_of_transcript(
+            std::slice::from_ref(&table),
+            &table,
+            Some(GENUI_NOT_DRAWN_MESSAGE),
+            is_genui_component_call
+        ));
+        assert!(left_out_of_transcript(
+            std::slice::from_ref(&form),
+            &form,
+            Some(GENUI_NOT_ASKED_MESSAGE),
+            is_genui_component_call
+        ));
+
+        let components_only = vec![table.clone(), form.clone()];
+        assert!(drawn_too_early(&components_only, is_genui_component_call).is_empty());
+        assert!(!left_out_of_transcript(
+            &components_only,
+            &table,
+            None,
+            is_genui_component_call
+        ));
+
+        let resolved_search = GenUiStepCall {
+            id: "call_search".to_string(),
+            name: "web_search".to_string(),
+            resolved: true,
+            result: Some("ok".to_string()),
+        };
+        assert!(drawn_too_early(&[resolved_search, table], is_genui_component_call).is_empty());
+
+        assert_eq!(drawn_too_early_answer("table"), GENUI_NOT_DRAWN_MESSAGE);
+        assert_eq!(drawn_too_early_answer("askForm"), GENUI_NOT_ASKED_MESSAGE);
+        assert_eq!(drawn_too_early_answer("askApproval"), GENUI_NOT_ASKED_MESSAGE);
+    }
 }
