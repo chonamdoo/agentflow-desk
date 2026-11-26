@@ -128,6 +128,30 @@ export function createHarnessProgressRoutes(deps: HarnessProgressRoutesDeps = {}
       }
       return c.json(record);
     })
+    .get("/qa-evidence/:evidenceId/image", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      const evidenceId = c.req.param("evidenceId");
+      if (!SAFE_ROUTE_ID_RE.test(evidenceId)) {
+        throw badRequest("Invalid evidenceId");
+      }
+      const artifactId = c.req.query("artifactId");
+      if (artifactId !== undefined && !SAFE_ROUTE_ID_RE.test(artifactId)) {
+        throw badRequest("Invalid artifactId");
+      }
+      const image = qaEvidence.readImage(evidenceId, artifactId);
+      if (!image.ok) {
+        return c.json({ error: { code: image.code, message: image.message } }, image.status);
+      }
+      return c.body(new Uint8Array(image.bytes), 200, {
+        "Content-Type": image.artifact.mimeType,
+        "Content-Length": String(image.bytes.length),
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Content-SHA256": image.artifact.sha256,
+        "Content-Disposition": "inline",
+      });
+    })
     .post("/qa-evidence", async (c) => {
       const actor = requireMutatingActor(c);
       if (actor instanceof Response) return actor;

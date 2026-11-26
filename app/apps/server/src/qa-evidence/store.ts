@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   QA_EVIDENCE_SCHEMA_VERSION,
+  type QaArtifactRef,
   type QaEvidenceListQuery,
   type QaEvidenceListResponse,
   type QaEvidenceRecord,
@@ -12,8 +13,18 @@ import {
   assertNoQaEvidenceSecrets,
   evaluateQaEvidenceVerdict,
   hashDeviceSerial,
+  readVerifiedQaArtifact,
   verifyQaArtifactsOnDisk,
 } from "./verifier";
+
+export type QaImageReadResult =
+  | { readonly ok: true; readonly artifact: QaArtifactRef; readonly bytes: Buffer }
+  | {
+      readonly ok: false;
+      readonly status: 404 | 409 | 503;
+      readonly code: string;
+      readonly message: string;
+    };
 
 export interface QaEvidenceCollectorOptions {
   readonly artifactRootDir?: string;
@@ -117,6 +128,43 @@ export class QaEvidenceCollector {
     }
     this.records.set(evidenceId, record);
     return record;
+  }
+
+  /**
+   * The captured image behind a record's visual evidence. The bytes are re-read from the artifact
+   * root and must hash to the SHA-256 recorded at submit time, or nothing is served.
+   */
+  readImage(evidenceId: string, artifactId?: string): QaImageReadResult {
+    const record = this.records.get(evidenceId);
+    if (!record) {
+      return {
+        ok: false,
+        status: 404,
+        code: "evidence_not_found",
+        message: "QA evidence not found",
+      };
+    }
+    const images = record.artifacts.filter((artifact) => artifact.mimeType.startsWith("image/"));
+    const artifact =
+      artifactId === undefined
+        ? (images.find((candidate) => candidate.kind === "moru_screenshot_jpeg") ?? images[0])
+        : images.find((candidate) => candidate.artifactId === artifactId);
+    if (!artifact) {
+      return { ok: false, status: 404, code: "image_not_found", message: "No such image artifact" };
+    }
+    if (!this.artifactRootDir) {
+      return {
+        ok: false,
+        status: 503,
+        code: "artifact_root_unavailable",
+        message: "No QA artifact directory is configured on this host",
+      };
+    }
+    const read = readVerifiedQaArtifact(artifact, this.artifactRootDir);
+    if (!read.ok) {
+      return { ok: false, status: 409, code: "artifact_unverified", message: read.error };
+    }
+    return { ok: true, artifact, bytes: read.bytes };
   }
 
   getById(evidenceId: string): QaEvidenceRecord | null {

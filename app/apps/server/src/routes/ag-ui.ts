@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { type AgUiEvent, AgUiEventSchema, AgUiStreamQuerySchema } from "@codeden/contracts";
 import { Hono } from "hono";
+import { GENUI_ACTIVITY_TYPE } from "../bots/genui/genui-content";
+import { listOpenGenUiBlocks } from "../bots/genui/genui-store";
 import {
   applyBotEventToAgUiState,
   encodeAgUiComment,
@@ -323,6 +325,19 @@ function buildInitialStreamPayload(
           sealedAt:
             deliverable.sealed_at !== null ? new Date(deliverable.sealed_at).toISOString() : null,
         }) as Record<string, unknown>,
+        replace: true,
+        timestamp: nowMs,
+      }),
+    );
+  }
+
+  for (const genUi of listOpenGenUiBlocks(db, bot.bot_id)) {
+    initialEvents.push(
+      AgUiEventSchema.parse({
+        type: "ACTIVITY_SNAPSHOT",
+        messageId: `genui:${genUi.blockId}`,
+        activityType: GENUI_ACTIVITY_TYPE,
+        content: scrubAgUiValue(genUi.content) as Record<string, unknown>,
         replace: true,
         timestamp: nowMs,
       }),

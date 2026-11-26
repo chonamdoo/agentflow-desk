@@ -56,6 +56,64 @@ export function assertNoQaEvidenceSecrets(input: QaEvidenceSubmitRequest): void 
   }
 }
 
+export type VerifiedArtifactRead =
+  | { readonly ok: true; readonly bytes: Buffer }
+  | { readonly ok: false; readonly error: string };
+
+/**
+ * Reads an artifact once and checks, on those same bytes, that the path stays inside the
+ * canonical root, the file is regular, and its size and SHA-256 match the recorded values.
+ */
+function readVerifiedArtifactFromRoot(
+  artifact: QaArtifactRef,
+  canonicalRoot: string,
+): VerifiedArtifactRead {
+  if (!isSafeRelativeEvidencePath(artifact.relativePath)) {
+    return { ok: false, error: `${artifact.artifactId}: unsafe relative path` };
+  }
+  let canonicalTarget: string;
+  try {
+    canonicalTarget = realpathSync.native(resolve(canonicalRoot, artifact.relativePath));
+  } catch {
+    return { ok: false, error: `${artifact.artifactId}: artifact file not found on disk` };
+  }
+  if (canonicalTarget !== canonicalRoot && !canonicalTarget.startsWith(`${canonicalRoot}${sep}`)) {
+    return { ok: false, error: `${artifact.artifactId}: symlink or path escapes artifact root` };
+  }
+  const stats = statSync(canonicalTarget);
+  if (!stats.isFile()) {
+    return { ok: false, error: `${artifact.artifactId}: target is not a regular file` };
+  }
+  if (stats.size !== artifact.sizeBytes) {
+    return {
+      ok: false,
+      error: `${artifact.artifactId}: size mismatch (expected ${artifact.sizeBytes}, actual ${stats.size})`,
+    };
+  }
+  const bytes = readFileSync(canonicalTarget);
+  if (bytes.length !== artifact.sizeBytes) {
+    return { ok: false, error: `${artifact.artifactId}: size mismatch while reading` };
+  }
+  if (createHash("sha256").update(bytes).digest("hex") !== artifact.sha256) {
+    return { ok: false, error: `${artifact.artifactId}: sha256 mismatch` };
+  }
+  return { ok: true, bytes };
+}
+
+/** Reads one recorded artifact from the artifact root, or says why it cannot be served. */
+export function readVerifiedQaArtifact(
+  artifact: QaArtifactRef,
+  artifactRootDir: string,
+): VerifiedArtifactRead {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync.native(resolve(artifactRootDir));
+  } catch {
+    return { ok: false, error: "Artifact root directory does not exist or is unreadable" };
+  }
+  return readVerifiedArtifactFromRoot(artifact, canonicalRoot);
+}
+
 export function verifyQaArtifactsOnDisk(
   artifacts: readonly QaArtifactRef[],
   artifactRootDir: string,
@@ -69,41 +127,8 @@ export function verifyQaArtifactsOnDisk(
   }
 
   for (const artifact of artifacts) {
-    if (!isSafeRelativeEvidencePath(artifact.relativePath)) {
-      errors.push(`${artifact.artifactId}: unsafe relative path`);
-      continue;
-    }
-    const candidatePath = resolve(canonicalRoot, artifact.relativePath);
-    let canonicalTarget: string;
-    try {
-      canonicalTarget = realpathSync.native(candidatePath);
-    } catch {
-      errors.push(`${artifact.artifactId}: artifact file not found on disk`);
-      continue;
-    }
-    if (
-      canonicalTarget !== canonicalRoot &&
-      !canonicalTarget.startsWith(`${canonicalRoot}${sep}`)
-    ) {
-      errors.push(`${artifact.artifactId}: symlink or path escapes artifact root`);
-      continue;
-    }
-    const stats = statSync(canonicalTarget);
-    if (!stats.isFile()) {
-      errors.push(`${artifact.artifactId}: target is not a regular file`);
-      continue;
-    }
-    if (stats.size !== artifact.sizeBytes) {
-      errors.push(
-        `${artifact.artifactId}: size mismatch (expected ${artifact.sizeBytes}, actual ${stats.size})`,
-      );
-      continue;
-    }
-    const bytes = readFileSync(canonicalTarget);
-    const actualSha256 = createHash("sha256").update(bytes).digest("hex");
-    if (actualSha256 !== artifact.sha256) {
-      errors.push(`${artifact.artifactId}: sha256 mismatch`);
-    }
+    const read = readVerifiedArtifactFromRoot(artifact, canonicalRoot);
+    if (!read.ok) errors.push(read.error);
   }
 
   return { ok: errors.length === 0, errors };

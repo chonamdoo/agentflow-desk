@@ -10,6 +10,8 @@ import { runnerOneShot } from "../../services/utility";
 import type { AfDelegationManager, DelegationVerifyOutcome } from "../af-delegation/af-delegation";
 import { createApprovalRequestRecord } from "../core/bot-approvals-store";
 import { isEstopFlagActive } from "../core/bot-validation";
+import { publishGenUiBlocksFromOutput } from "../genui/genui-publish";
+import { extractGenUiBlocks } from "../genui/genui-store";
 import type { FakeHarness, FakeHarnessScriptEvent } from "../harness/fake-harness";
 import {
   type ArtifactVault,
@@ -30,6 +32,11 @@ import {
   storeDeliverableArtifact,
   validateRunnableBot,
 } from "./bot-run-shared";
+import {
+  collectPendingOwnerMessages,
+  composeTurnPrompt,
+  markOwnerMessagesDelivered,
+} from "./owner-messages";
 import {
   type BotRunRecord,
   type BotRunRuntime,
@@ -54,6 +61,8 @@ export interface BotModelExecutionRequest {
   readonly bot: BotRecord;
   readonly binding: BotModelBindingInfo | null;
   readonly prompt: string;
+  /** Owner input (deny reasons, form submissions) for this turn, kept out of `prompt`'s digest. */
+  readonly ownerMessages?: readonly string[];
   readonly instructionsMd?: string;
   readonly allowedMcpTools?: readonly string[];
   readonly expectedBinding?: ExpectedBotBindingSpec;
@@ -441,7 +450,7 @@ export function createRunnerBotModelExecutor(
       try {
         response = await awaitWithAbort(
           oneShot.oneShot(target.providerId, {
-            prompt: req.prompt,
+            prompt: composeTurnPrompt(req.prompt, req.ownerMessages),
             system: req.instructionsMd ?? req.bot.role,
             ...(model ? { model } : {}),
             allowedMcpTools,
@@ -669,7 +678,7 @@ function mapExecutionError(err: unknown): {
   return { code, status: 502, message };
 }
 
-function reconstructPersistedPrompt(runtime: BotRunRuntime, runId: string): string {
+export function reconstructPersistedPrompt(runtime: BotRunRuntime, runId: string): string {
   const events = runtime.listRunEvents(runId);
   const parts: string[] = [];
   for (const ev of events) {
@@ -1151,7 +1160,7 @@ export function createFakeHarnessModelExecutor(opts: {
           req.allowedMcpTools && req.allowedMcpTools.length > 0
             ? `\nAllowed MCP Tools: ${req.allowedMcpTools.join(", ")}`
             : "";
-        let nextPrompt = `${systemSection}${toolsSection}\n\n${req.prompt}`;
+        let nextPrompt = `${systemSection}${toolsSection}\n\n${composeTurnPrompt(req.prompt, req.ownerMessages)}`;
         const outputs: string[] = [];
 
         while (true) {
@@ -1962,6 +1971,7 @@ export async function executeBotRunLive(
     });
 
     let modelOutput: string;
+    let awaitsOwnerForm = false;
     try {
       let binding: BotModelBindingInfo | null = null;
       if (bot.bindingId) {
@@ -1981,10 +1991,12 @@ export async function executeBotRunLive(
       }
       const instructionsMd = resolveBotInstructionsMd(db, bot.botId, opts.instructionsMd);
       const allowedMcpTools = resolveBotAllowedMcpTools(db, bot.botId, opts.allowedMcpTools);
+      const ownerInput = collectPendingOwnerMessages(runtime, runId);
       const rawOutput = await modelExecutor.execute({
         bot,
         binding,
         prompt,
+        ...(ownerInput.messages.length > 0 ? { ownerMessages: ownerInput.messages } : {}),
         ...(instructionsMd !== undefined ? { instructionsMd } : {}),
         allowedMcpTools,
         ...(opts.expectedBinding ? { expectedBinding: opts.expectedBinding } : {}),
@@ -1992,7 +2004,9 @@ export async function executeBotRunLive(
         projectId,
         signal: abortController.signal,
       });
+      markOwnerMessagesDelivered(runtime, runId, ownerInput);
       modelOutput = boundUtf8Bytes(rawOutput.trim(), MAX_BOT_OUTPUT_BYTES);
+      awaitsOwnerForm = extractGenUiBlocks(modelOutput).some((block) => block.kind === "form");
       if (modelOutput.length === 0) {
         throw new BotModelExecutionError(
           "empty_model_response",
@@ -2278,6 +2292,20 @@ export async function executeBotRunLive(
           nowMs: nowFn(),
         });
       }
+      if (awaitsOwnerForm) {
+        // A form the owner has not filled in yet: the run waits on the existing approval wait and
+        // resumes when the owner's answer arrives (see run-resume.ts). It is not DONE.
+        const waitingRun = runtime.transitionRun(runId, "WAITING_APPROVAL", {
+          reasonCode: "genui_awaiting_owner",
+          metadata: { projectId: projectId ?? null, summary: boundedSummary },
+        });
+        runtime.appendEvent(runId, "run.outcome", {
+          state: waitingRun.state,
+          summary: boundedSummary,
+          projectId: projectId ?? null,
+        });
+        return { kind: "done" as const, run: waitingRun, sealed, summary: boundedSummary };
+      }
       runtime.transitionRun(runId, "VERIFYING", { reasonCode: "live_run_verifying" });
       const doneRun = runtime.transitionRun(runId, "DONE", {
         reasonCode: "live_run_completed",
@@ -2356,12 +2384,22 @@ export async function executeBotRunLive(
       });
     }
 
+    publishGenUiBlocksFromOutput({
+      db,
+      broadcaster: opts.broadcaster,
+      botId: bot.botId,
+      runId,
+      output: modelOutput,
+      nowMs: nowFn(),
+    });
+
     opts.broadcaster?.emitBotStatusChanged({
       botId: bot.botId,
       runId: outcome.run.runId,
       previousState: "RUNNING",
       state: outcome.run.state,
-      reason: "live_run_completed",
+      reason:
+        outcome.run.state === "WAITING_APPROVAL" ? "genui_awaiting_owner" : "live_run_completed",
     });
 
     return {

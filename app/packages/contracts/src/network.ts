@@ -241,6 +241,8 @@ export const TailscaleEnvironmentInfo = z.object({
   environmentId: z.string().min(1),
   serverVersion: z.string().min(1),
   tailscaleIngress: z.literal(true),
+  /** Pinned `af` version, when `af tools resolve` has run on the host. */
+  afVersion: z.string().min(1).max(64).optional(),
 });
 export type TailscaleEnvironmentInfo = z.infer<typeof TailscaleEnvironmentInfo>;
 
@@ -304,6 +306,8 @@ export const PairExchangeRequest = z.object({
   code: z.string().min(1).max(256),
   deviceLabel: z.string().min(1).max(200),
   env: z.string().min(1).max(128),
+  /** Optional biometric-bound device key (base64 X.509 SPKI, ECDSA P-256). */
+  biometricPublicKey: z.string().min(1).max(512).optional(),
 });
 export type PairExchangeRequest = z.infer<typeof PairExchangeRequest>;
 
@@ -335,6 +339,8 @@ export const RemoteSessionRecord = z.object({
   expiresAt: Timestamp,
   scope: MobileScope.optional(),
   boundHost: z.string().optional(),
+  /** Base64 X.509 SPKI of the device's biometric-bound ECDSA P-256 key (set once). */
+  biometricPublicKey: z.string().max(512).optional(),
 });
 export type RemoteSessionRecord = z.infer<typeof RemoteSessionRecord>;
 
