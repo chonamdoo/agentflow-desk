@@ -27,6 +27,7 @@ import {
 import { PROVIDER_NAMES } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -48,11 +49,11 @@ const PRIMARY_CHECK_IDS = new Set(["claude", "codex", "agy", "gh", "git", "brows
 
 const OPTIONAL_PROVIDER_IDS = new Set(["opencode", "cursor"]);
 
-const fixLabel: Record<NonNullable<SetupCheck["fix"]>["kind"], string> = {
-  install: "Install",
-  login: "Sign in",
-  upgrade: "Upgrade",
-  configure: "Set up",
+const fixLabelKey: Record<NonNullable<SetupCheck["fix"]>["kind"], MessageKey> = {
+  install: "setup.fix.install",
+  login: "setup.fix.login",
+  upgrade: "setup.fix.upgrade",
+  configure: "setup.fix.configure",
 };
 
 function markResult(state: RowState): MarkResult {
@@ -84,11 +85,12 @@ function StateIcon({ state }: { state: RowState }) {
  * the underlying error. Collapsed by default; nothing when the check has neither.
  */
 function CheckDetails({ check }: { check: SetupCheck }) {
+  const { t } = useI18n();
   const broken = check.broken ?? [];
   if (broken.length === 0 && !check.detail) return null;
   return (
     <details className="mt-1 text-2xs text-muted-foreground" data-testid="check-details">
-      <summary className="cursor-pointer select-none">Details</summary>
+      <summary className="cursor-pointer select-none">{t("setup.details")}</summary>
       {broken.length > 0 && (
         <ul className="mt-1 space-y-1">
           {broken.map((b) => (
@@ -118,6 +120,7 @@ export { useSetupStatus };
 /** First-run checklist (§14): parallel checks with live ticks; one fix per failed check. */
 export function SetupChecklist() {
   const client = useClient();
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const [fixing, setFixing] = useState<SetupCheck | null>(null);
   const [rechecking, setRechecking] = useState(false);
@@ -132,9 +135,11 @@ export function SetupChecklist() {
       const next = await client.getSetupStatus({ refresh: true });
       queryClient.setQueryData<SetupStatus>(["setup"], next);
       const after = focus && next.checks.find((c) => c.id === focus.id);
-      if (focus && after?.state === "ok") toast.success(`${focus.label} is ready`);
+      if (focus && after?.state === "ok") {
+        toast.success(t("setup.readyToast", { label: focus.label }));
+      }
     } catch (e) {
-      toast.error("Couldn't re-check", { description: (e as Error).message });
+      toast.error(t("setup.recheckError"), { description: (e as Error).message });
     } finally {
       setRechecking(false);
     }
@@ -180,7 +185,7 @@ export function SetupChecklist() {
             <div className="t-ui flex items-center gap-2 font-medium text-foreground">
               <span>{label}</span>
               {providerIds.has(id) ? (
-                <span className="t-3xs ink4 font-normal">provider</span>
+                <span className="t-3xs ink4 font-normal">{t("setup.providerTag")}</span>
               ) : null}
             </div>
             <div
@@ -191,7 +196,7 @@ export function SetupChecklist() {
               )}
               title={c?.message}
             >
-              {state === "checking" ? "Checking…" : c?.message}
+              {state === "checking" ? t("setup.checking") : c?.message}
             </div>
             {c && needsAttention && <CheckDetails check={c} />}
           </div>
@@ -202,7 +207,9 @@ export function SetupChecklist() {
                 variant="ghost"
                 className="min-w-0 max-w-56 shrink font-mono text-muted-foreground"
                 title={c.fix.command}
-                onClick={() => void copyWithFeedback(c.fix?.command ?? "", "Command copied")}
+                onClick={() =>
+                  void copyWithFeedback(c.fix?.command ?? "", t("setup.commandCopied"))
+                }
               >
                 <Copy /> <span className="truncate">{c.fix.command}</span>
               </Button>
@@ -214,7 +221,7 @@ export function SetupChecklist() {
                 ) : (
                   <Wrench />
                 )}
-                {fixLabel[c.fix.kind]}
+                {t(fixLabelKey[c.fix.kind])}
               </Button>
             </div>
           ) : (
@@ -238,9 +245,7 @@ export function SetupChecklist() {
               className="ic size-4 shrink-0 transition-transform group-open:rotate-90"
               aria-hidden="true"
             />
-            <span className="t-ui font-medium text-foreground">
-              Optional providers (OpenCode, Cursor)
-            </span>
+            <span className="t-ui font-medium text-foreground">{t("setup.optionalProviders")}</span>
             <span
               className="chip t-3xs py-px px-2 tabular-nums"
               data-testid="setup-optional-providers-count"
@@ -266,9 +271,9 @@ export function SetupChecklist() {
               aria-hidden="true"
             />
             <p className="t-2xs ink2 leading-relaxed">
-              No agent provider is ready yet. AgentFlow can still open, but runs cannot start until
-              at least one provider is installed and signed in. Use <strong>Skip setup</strong> to
-              enter now and return to First-run setup anytime from Settings.
+              {t("setup.noProvidersBefore")}
+              <strong>{t("setup.skip")}</strong>
+              {t("setup.noProvidersAfter")}
             </p>
           </div>
         </div>
@@ -289,40 +294,37 @@ export function SetupChecklist() {
                 style={{ "--tone": "var(--needs)" } as CSSProperties}
               >
                 <Terminal className="size-3.5" aria-hidden="true" />
-                <span>Terminal</span>
+                <span>{t("setup.terminalChip")}</span>
               </span>
               <span className="txt">{check.label}</span>
               <code className="cmd">$ {check.fix?.command}</code>
               <Button
                 size="xs"
                 variant="outline"
-                onClick={() => void copyWithFeedback(check.fix?.command ?? "", "Command copied")}
+                onClick={() =>
+                  void copyWithFeedback(check.fix?.command ?? "", t("setup.commandCopied"))
+                }
               >
-                <Copy /> Copy
+                <Copy /> {t("setup.copy")}
               </Button>
             </div>
           ))}
         </div>
       ) : null}
       <div className="mt-4 flex items-start gap-4">
-        <p className="t-2xs ink3 max-w-[62ch] flex-1">
-          AgentFlow reuses your existing logins and never stores provider or GitHub credentials. At
-          least one agent provider is required; GitHub is recommended.
-        </p>
+        <p className="t-2xs ink3 max-w-[62ch] flex-1">{t("setup.recheckFootnote")}</p>
         <Button size="xs" variant="outline" disabled={rechecking} onClick={() => void recheck()}>
-          <RefreshCw className={cn(rechecking && "animate-spin")} /> Re-check
+          <RefreshCw className={cn(rechecking && "animate-spin")} /> {t("setup.recheck")}
         </Button>
       </div>
       <Dialog open={fixing !== null} onOpenChange={(o) => !o && closeFix()}>
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>
-              {fixing?.fix ? fixLabel[fixing.fix.kind] : ""} · {fixing?.label}
+              {fixing?.fix ? t(fixLabelKey[fixing.fix.kind]) : ""} · {fixing?.label}
             </DialogTitle>
             <DialogDescription>
-              {fixing?.fix?.kind === "login"
-                ? "Runs the tool's own login. Finish in your browser, then close this window."
-                : "Runs the command in a terminal on this machine. Close this window when it's done."}
+              {fixing?.fix?.kind === "login" ? t("setup.fixLoginDesc") : t("setup.fixCommandDesc")}
             </DialogDescription>
           </DialogHeader>
           <div className="h-64 overflow-hidden rounded-lg border border-border">
@@ -335,12 +337,12 @@ export function SetupChecklist() {
                 size="sm"
                 onClick={() => fixing.fix?.url && platform.openExternal(fixing.fix.url)}
               >
-                Install guide
+                {t("setup.installGuide")}
               </Button>
             ) : (
               <span />
             )}
-            <Button onClick={closeFix}>Done, re-check</Button>
+            <Button onClick={closeFix}>{t("setup.doneRecheck")}</Button>
           </div>
         </DialogContent>
       </Dialog>

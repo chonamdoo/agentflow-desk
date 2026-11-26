@@ -117,13 +117,13 @@ describe("composer skill & command menu", () => {
     expect(ranked.map((item) => item.name)).toEqual(["react-best-practices"]);
   });
 
-  it("renders grouped 명령어 and 스킬 sections with argumentHint, two-line rows, and /skill:<name>", async () => {
+  it("renders grouped Commands and Skills sections with argumentHint, two-line rows, and /skill:<name>", async () => {
     const { box, onSend } = renderMainComposer();
     fireEvent.change(box, { target: { value: "/" } });
 
     const listbox = await screen.findByRole("listbox", { name: "Commands & skills" });
-    expect(await within(listbox).findByText("명령어")).toBeTruthy();
-    expect(within(listbox).getByText("스킬")).toBeTruthy();
+    expect(await within(listbox).findByText("Commands")).toBeTruthy();
+    expect(within(listbox).getByText("Skills")).toBeTruthy();
 
     expect(within(listbox).getByText("/btw")).toBeTruthy();
     expect(within(listbox).getByText("<question>")).toBeTruthy();
@@ -151,8 +151,8 @@ describe("composer skill & command menu", () => {
       const filtered = within(listbox).getAllByRole("option");
       expect(filtered).toHaveLength(1);
     });
-    expect(within(listbox).queryByText("명령어")).toBeNull();
-    expect(within(listbox).getByText("스킬")).toBeTruthy();
+    expect(within(listbox).queryByText("Commands")).toBeNull();
+    expect(within(listbox).getByText("Skills")).toBeTruthy();
     expect(within(listbox).getByText("/skill:react-best-practices")).toBeTruthy();
 
     fireEvent.keyDown(box, { key: "Enter" });
@@ -325,8 +325,8 @@ describe("composer skill & command menu", () => {
     );
 
     const listbox = screen.getByRole("listbox", { name: "Commands & skills" });
-    expect(within(listbox).getByRole("group", { name: "명령어" })).toBeTruthy();
-    expect(within(listbox).getByRole("group", { name: "스킬" })).toBeTruthy();
+    expect(within(listbox).getByRole("group", { name: "Commands" })).toBeTruthy();
+    expect(within(listbox).getByRole("group", { name: "Skills" })).toBeTruthy();
     const options = within(listbox).getAllByRole("option");
     expect(options.map((o) => `${o.getAttribute("data-index")}:${o.textContent}`)).toEqual([
       "0:/status",

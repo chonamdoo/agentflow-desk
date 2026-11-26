@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { DiffPanel, FilesPanel, TerminalView } from "@/components/on-demand";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import { useSession } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
@@ -33,6 +34,7 @@ const TABS: { id: RightTab; label: string; icon: LucideIcon }[] = [
 
 /** Right panel (§13): diff, files, browser, terminal, issue/PR, details, and subagent threads. */
 export function RightPanel({ sessionId, width }: { sessionId: string; width: number | string }) {
+  const { t } = useI18n();
   const tab = useLayoutStore((s) => s.rightTab);
   const openTab = useLayoutStore((s) => s.openRightTab);
   const toggleRight = useLayoutStore((s) => s.toggleRight);
@@ -67,7 +69,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
               active={active === "side-chat"}
               onClick={() => openTab("side-chat")}
               icon={MessageSquareText}
-              label="Side chat"
+              label={t("sideChat.title")}
               accent
             />
           )}

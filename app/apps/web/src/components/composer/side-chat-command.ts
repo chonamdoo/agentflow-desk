@@ -1,4 +1,5 @@
-import type { SlashCommand } from "@codeden/contracts";
+import type { SlashCommand, UiLanguage } from "@codeden/contracts";
+import { translate } from "@/lib/i18n";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 
 const SIDE_CHAT_DRAFT_RE = /^\/(side|btw)(?:\s+([\s\S]*))?$/i;
@@ -75,12 +76,18 @@ export function hasCompletedAssistantReply(transcript: TranscriptState | undefin
 export function withSideChatCommands(
   commands: readonly SlashCommand[],
   disabledReason?: string | null,
+  lang: UiLanguage = "en",
 ): SideChatSlashCommand[] {
   const filtered: SideChatSlashCommand[] = commands.filter(
     (c) => !SIDE_CHAT_NAMES.has(c.name.toLowerCase()),
   );
-  const hostEntries: SideChatSlashCommand[] = SIDE_CHAT_COMMANDS.map((cmd) =>
-    disabledReason ? { ...cmd, disabledReason } : cmd,
-  );
+  const hostEntries: SideChatSlashCommand[] = SIDE_CHAT_COMMANDS.map((cmd) => {
+    const description =
+      lang === "en"
+        ? cmd.description
+        : translate(lang, cmd.name === "btw" ? "composer.btwDesc" : "composer.sideDesc");
+    const localized = description === cmd.description ? cmd : { ...cmd, description };
+    return disabledReason ? { ...localized, disabledReason } : localized;
+  });
   return [...hostEntries, ...filtered];
 }

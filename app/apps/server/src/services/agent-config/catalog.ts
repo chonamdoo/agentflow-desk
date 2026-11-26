@@ -353,7 +353,7 @@ export function loadedAgy(home: string, cwd: string, gitRoot: string | null): Sl
 
 /**
  * Shared `.agents/skills` discovery fallback for providers without a provider-specific catalog
- * (`cursor`, `grok`, `gemini`, etc.): `<cwd..gitRoot>/.agents/skills`, then `~/.agents/skills`.
+ * (`cursor`, `grok`, etc.): `<cwd..gitRoot>/.agents/skills`, then `~/.agents/skills`.
  */
 export function loadedAgentSkills(
   provider: string,

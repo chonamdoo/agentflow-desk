@@ -1,10 +1,13 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { SuggestionMenu } from "@/components/composer/suggestion-menu";
 import { GeneralSettings } from "@/components/settings/sections-core";
+import { SetupChecklist } from "@/components/setup/checklist";
 import { AmbientTopBar } from "@/components/shell/ambient-bar";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { LiveEffects } from "@/components/shell/live-effects";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { SideChatPanel } from "@/components/workbench/side-chat-panel";
 import { createMockClient } from "@/lib/api/mock";
 import { MESSAGES, type MessageKey, t, translate } from "@/lib/i18n";
 import { HomePage } from "@/routes/home";
@@ -197,5 +200,56 @@ describe("Shell and page controls", () => {
     renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });
     expect(await screen.findByRole("heading", { name: "받은함" })).toBeTruthy();
     expect(screen.getByText("응답 필요")).toBeTruthy();
+  });
+
+  it("renders Korean copy for composer slash menu, side chat panel, and setup checklist", async () => {
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+
+    const menu = renderWithClient(
+      <SuggestionMenu
+        id="ko-menu"
+        title={t("composer.commandsAndSkillsTitle")}
+        items={[
+          {
+            id: "btw",
+            label: "/btw",
+            group: "command",
+            icon: "command",
+            insert: "/btw",
+            disabledReason: t("composer.sideChatNeedsReply"),
+          },
+          {
+            id: "review",
+            label: "/skill:review",
+            group: "skill",
+            icon: "skill",
+            insert: "/review",
+          },
+        ]}
+        active={0}
+        isSlash
+        onHover={() => {}}
+        onPick={() => {}}
+      />,
+      createMockClient(),
+    );
+    const listbox = screen.getByRole("listbox", { name: "명령어 및 스킬" });
+    expect(within(listbox).getByRole("group", { name: "명령어" })).toBeTruthy();
+    expect(within(listbox).getByRole("group", { name: "스킬" })).toBeTruthy();
+    expect(within(listbox).getByText("첫 응답 이후에 사용할 수 있습니다.")).toBeTruthy();
+    menu.unmount();
+
+    const sideChat = renderWithClient(
+      <SideChatPanel sessionId="s-missing" onClose={() => {}} />,
+      createMockClient(),
+      { withRouter: true },
+    );
+    expect(await screen.findByText("메인 화면에서 열기")).toBeTruthy();
+    expect(screen.getByText("읽기 전용 사이드 채팅")).toBeTruthy();
+    sideChat.unmount();
+
+    const setup = renderWithClient(<SetupChecklist />, createMockClient(), { withRouter: true });
+    expect(await screen.findByRole("button", { name: "다시 확인" })).toBeTruthy();
+    setup.unmount();
   });
 });

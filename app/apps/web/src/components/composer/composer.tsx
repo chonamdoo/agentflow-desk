@@ -20,6 +20,7 @@ import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "rea
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { sendToSession } from "@/lib/send-to-session";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
@@ -35,12 +36,7 @@ import {
   isSendKey,
 } from "./composer-box";
 import { SessionOptions } from "./session-options";
-import {
-  hasCompletedAssistantReply,
-  parseSideChatDraft,
-  SIDE_CHAT_NEEDS_REPLY_REASON,
-  SIDE_CHAT_NESTED_REASON,
-} from "./side-chat-command";
+import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
 import { applyTrigger } from "./trigger";
 import { type SuggestionSource, useSuggestions } from "./use-suggestions";
@@ -297,6 +293,7 @@ export function SessionComposer({
   compact?: boolean;
 }) {
   const client = useClient();
+  const { t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const archived = useProjectArchived(session.projectId);
   const { setText, clear } = useComposerStore.getState();
@@ -307,9 +304,9 @@ export function SessionComposer({
   const provider = providers.find((p) => p.id === session.provider);
   const sideChatDisabledReason =
     allowSideChat === false || isSideChatSession(session)
-      ? SIDE_CHAT_NESTED_REASON
+      ? t("composer.sideChatNested")
       : !hasCompletedReply
-        ? SIDE_CHAT_NEEDS_REPLY_REASON
+        ? t("composer.sideChatNeedsReply")
         : null;
 
   // The input is captured at submit time: `onMutate` clears the draft before `mutationFn` runs.
@@ -335,7 +332,7 @@ export function SessionComposer({
     },
     onError: (e, { rawText }) => {
       setText(session.id, rawText);
-      toast.error("Couldn't start side chat", { description: e.message });
+      toast.error(t("composer.sideChatStartError"), { description: e.message });
     },
   });
   const stop = useMutation({ mutationFn: () => client.interrupt(session.id) });
@@ -364,7 +361,7 @@ export function SessionComposer({
       source={{ kind: "session", sessionId: session.id, sideChatDisabledReason }}
       placeholder={
         compact
-          ? "Ask a follow-up in this side chat…"
+          ? t("composer.sideChatPlaceholder")
           : running
             ? "Queue a follow-up, or steer the running turn…"
             : composerPlaceholders[session.role]
@@ -384,7 +381,7 @@ export function SessionComposer({
             return;
           }
           if (input.attachments && input.attachments.length > 0) {
-            toast.error("Side chats don't support attachments yet");
+            toast.error(t("composer.sideChatNoAttachments"));
             return;
           }
           sideChat.mutate({ question: parsed.question, rawText: input.text });

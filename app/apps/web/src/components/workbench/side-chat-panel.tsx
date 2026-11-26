@@ -7,10 +7,12 @@ import { Transcript } from "@/components/thread/transcript";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { statusLabel } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useEarlierTurns, useSessionLookup, useTranscript } from "@/lib/queries";
 import { activeTurn } from "@/lib/transcript/reducer";
 
 export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClose: () => void }) {
+  const { t } = useI18n();
   const { session, loading } = useSessionLookup(sessionId);
   const { transcript, isLoading, error } = useTranscript(sessionId);
   const earlier = useEarlierTurns(sessionId);
@@ -30,12 +32,12 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
           <div className="flex items-center gap-1.5">
             {session && <StatusDot status={session.status} />}
             <span className="truncate text-[13px] font-medium">
-              {session?.title ?? "Side chat"}
+              {session?.title ?? t("sideChat.title")}
             </span>
           </div>
           <div className="flex items-center gap-1.5 text-3xs text-muted-foreground">
             <Lock className="size-2.5" />
-            <span>Read-only side chat</span>
+            <span>{t("sideChat.readOnly")}</span>
             {session && <span>· {statusLabel[session.status]}</span>}
           </div>
         </div>
@@ -46,7 +48,7 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
           className="shrink-0 gap-1 text-2xs text-muted-foreground"
         >
           <Link to="/sessions/$sessionId" params={{ sessionId }}>
-            Open in main view
+            {t("sideChat.openInMainView")}
             <ArrowUpRight className="size-3" />
           </Link>
         </Button>
@@ -55,7 +57,7 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
           size="icon-xs"
           className="shrink-0 text-muted-foreground"
           onClick={onClose}
-          aria-label="Close side chat"
+          aria-label={t("sideChat.close")}
         >
           <X className="size-3.5" />
         </Button>
@@ -65,7 +67,7 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
         {error ? (
           <EmptyState
             icon={<MessageSquareText />}
-            title="Couldn't load side chat"
+            title={t("sideChat.loadError")}
             className="flex-1"
           >
             {error.message}
@@ -85,8 +87,8 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
             <Skeleton className="h-4 w-1/2" />
           </div>
         ) : (
-          <EmptyState icon={<MessageSquareText />} title="Side chat" className="flex-1">
-            Ask a quick read-only question without altering the main conversation.
+          <EmptyState icon={<MessageSquareText />} title={t("sideChat.title")} className="flex-1">
+            {t("sideChat.emptyBody")}
           </EmptyState>
         )}
       </div>

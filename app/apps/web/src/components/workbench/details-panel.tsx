@@ -17,6 +17,7 @@ import { SessionCostText } from "@/components/usage/session-cost";
 import { useCompactSession } from "@/lib/compact-session";
 import { forkOriginLabel, forkOriginText } from "@/lib/fork-origin";
 import { ago, compact, duration, statusLabel } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSession, useSnapshotData } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -172,6 +173,7 @@ function ContextWindow({ session }: { session: Session }) {
 }
 
 export function DetailsPanel({ session }: { session: Session }) {
+  const { t } = useI18n();
   const muted = useVoiceStore((s) => Boolean(s.muted[session.id]));
   const setMuted = useVoiceStore((s) => s.setMuted);
   const openSideChat = useLayoutStore((s) => s.openSideChat);
@@ -286,14 +288,14 @@ export function DetailsPanel({ session }: { session: Session }) {
 
       {sideChats.length > 0 && (
         <section
-          aria-label="Side chats"
+          aria-label={t("sideChat.plural")}
           data-testid="details-side-chats"
           className="space-y-2 rounded-[var(--r-xl,14px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1)]"
         >
           <div className="flex items-center justify-between gap-2">
             <h3 className="flex items-center gap-1.5 text-2xs font-medium tracking-wider text-muted-foreground uppercase">
               <MessageSquareText className="size-3.5" />
-              Side chats
+              {t("sideChat.plural")}
             </h3>
             <span className="font-mono text-3xs text-muted-foreground tabular-nums">
               {sideChats.length}

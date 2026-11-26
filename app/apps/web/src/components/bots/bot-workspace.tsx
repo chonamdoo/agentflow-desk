@@ -1725,6 +1725,8 @@ export function BotWorkspace({
                     <SuggestionMenu
                       id={slashListId}
                       title="명령어 및 스킬"
+                      commandGroupLabel="명령어"
+                      skillGroupLabel="스킬"
                       items={slashSuggestions}
                       active={clampedSlashActive}
                       onHover={setSlashActive}
