@@ -73,6 +73,7 @@ struct QrScannerView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: PreviewView, coordinator: Coordinator) {
+        coordinator.cancelPendingRearm()
         coordinator.session?.stopRunning()
     }
 
@@ -81,21 +82,37 @@ struct QrScannerView: UIViewRepresentable {
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
     }
 
+    @MainActor
     final class Coordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate {
         var onCode: (String) -> Bool
         var session: AVCaptureSession?
         private var gate = QrScannerGate()
+        private var rearmTask: Task<Void, Never>?
 
         init(onCode: @escaping (String) -> Bool) { self.onCode = onCode }
 
-        func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject], from connection: AVCaptureConnection) {
-            guard let code = (objects.first as? AVMetadataMachineReadableCodeObject)?.stringValue,
-                  gate.shouldDeliver(code) else { return }
-            if !onCode(code) {
-                gate.markRejected(code)
-                let delay = gate.rearmDelay
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    self?.gate.rearm()
+        func cancelPendingRearm() {
+            rearmTask?.cancel()
+            rearmTask = nil
+        }
+
+        nonisolated func metadataOutput(
+            _ output: AVCaptureMetadataOutput,
+            didOutput objects: [AVMetadataObject],
+            from connection: AVCaptureConnection
+        ) {
+            guard let code = (objects.first as? AVMetadataMachineReadableCodeObject)?.stringValue else { return }
+            MainActor.assumeIsolated {
+                guard gate.shouldDeliver(code) else { return }
+                if !onCode(code) {
+                    gate.markRejected(code)
+                    let delay = gate.rearmDelay
+                    rearmTask?.cancel()
+                    rearmTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        guard !Task.isCancelled else { return }
+                        self?.gate.rearm()
+                    }
                 }
             }
         }
