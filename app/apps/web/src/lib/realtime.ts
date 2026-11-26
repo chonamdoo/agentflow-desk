@@ -16,6 +16,7 @@ import { ApiRequestError } from "./api/http";
 import { syncSessionQueries } from "./archived-sessions";
 import { invalidateAutomations } from "./automations";
 import { invalidateFactory } from "./factory";
+import { startHostHeartbeat } from "./host-connection";
 import {
   advanceSnapshotEpoch,
   applyLiveInbox,
@@ -98,6 +99,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   conn().setSocket("connecting");
   const offState = client.onConnectionChange((state) => conn().setSocket(state));
+  const stopHeartbeat = client.kind === "http" ? startHostHeartbeat(client, queryClient) : () => {};
 
   const apply = (raw: unknown) => {
     const parsed = EventEnvelopeSchema.safeParse(raw);
@@ -118,6 +120,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) =>
         s ? applyDomainEvent(s, env) : s,
       );
+      if (env.type === "host.mode_changed") {
+        conn().setHostMode(env.payload.mode, env.payload.instanceId);
+      }
       if (
         env.type === "session.updated" &&
         prevSession &&
@@ -317,6 +322,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       conn().setAuth("ok");
       conn().setSeq(snap.seq);
       conn().setRunner(snap.runner, snap.runners);
+      if (snap.hostMode) {
+        conn().setHostMode(snap.hostMode);
+      }
       connect(snap.seq);
     } catch (error) {
       retrySnapshot(error, () => void start());
@@ -329,6 +337,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     clearTimeout(snapshotRetry);
     clearTimeout(retryTimer);
     resetProjectionRetry();
+    stopHeartbeat();
     offState();
     unsubscribe?.();
   };

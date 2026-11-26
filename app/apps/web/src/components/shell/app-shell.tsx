@@ -16,6 +16,7 @@ import { useUiStore } from "@/stores/ui";
 import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
 import { FirstRunAfBanner } from "./first-run-af-banner";
+import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
 import { MobileNavDrawer } from "./mobile-nav";
 import { ResizeHandle } from "./resize-handle";
@@ -89,6 +90,8 @@ export function AppShell() {
 
       <main className="relative flex min-w-0 flex-1 flex-col">
         <AmbientTopBar />
+        <HostDisconnectBanner />
+        <HostModeBanner />
         <FirstRunAfBanner />
         <UpdateBanner />
         <AfHoldBanner globalOnly />

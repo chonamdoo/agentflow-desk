@@ -1,8 +1,9 @@
 import type { AfCard } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus, ShieldAlert, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { Button } from "@/components/ui/button";
 import {
   recordAfSnapshotCards,
@@ -14,6 +15,18 @@ import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import type { ExecuteAf } from "./af-card-actions";
 import { AfCardRow } from "./af-card-row";
 import { afPendingMessage } from "./af-feedback";
+import { AfRequestBanner } from "./af-request-banner";
+import {
+  type AfRequestBannerRecord,
+  applyAbortDeadline,
+  applyAbortResponse,
+  applyConnectivityChange,
+  createRequestingBanner,
+  DEFAULT_ABORT_REQUEST_DEADLINE_MS,
+  type PinnedAbortTarget,
+  pinnedTargetId,
+  reconcileBannerWithBoard,
+} from "./af-request-banner-state";
 import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-scope-badge";
 import { AfStartDialog } from "./af-start-dialog";
 
@@ -23,23 +36,30 @@ export function AfCardList({
   projectId,
   selectedRunId,
   onSelectRun,
+  abortDeadlineMs = DEFAULT_ABORT_REQUEST_DEADLINE_MS,
 }: {
   projectId: string;
   selectedRunId?: string | null;
   onSelectRun?: (runId: string | null) => void;
+  abortDeadlineMs?: number;
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const afState = useSnapshotData((s) => s.af, undefined);
+  const { disconnected, startLocked, mutationsLocked } = useHostControlLocks();
+  const reachable = !disconnected;
   const [pending, setPending] = useState(() => new Set<string>());
   const [startCard, setStartCard] = useState<AfCard | null | undefined>(undefined);
   const [startRefusal, setStartRefusal] = useState<string | null>(null);
   const [hasShownStartNotice, setHasShownStartNotice] = useState(false);
   const [trackedProjectId, setTrackedProjectId] = useState(projectId);
+  const [requestBanners, setRequestBanners] = useState<Record<string, AfRequestBannerRecord>>({});
   const [bestEffortNotice, setBestEffortNotice] = useState<{
     seq: number;
     trigger: "start" | "cancel";
   } | null>(null);
+  const attemptSeqRef = useRef(0);
+  const deadlineTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
   if (trackedProjectId !== projectId) {
     setTrackedProjectId(projectId);
@@ -47,7 +67,19 @@ export function AfCardList({
     setStartRefusal(null);
     setHasShownStartNotice(false);
     setBestEffortNotice(null);
+    setRequestBanners({});
   }
+
+  useEffect(() => {
+    const timers = deadlineTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
   const project = afState?.projects.find((p) => p.id === projectId);
   const cards = project?.cards ?? afState?.cards.filter((card) => card.project === projectId) ?? [];
   const runs = project?.runs ?? afState?.runs.filter((run) => run.project === projectId) ?? [];
@@ -65,8 +97,131 @@ export function AfCardList({
     afState?.scope?.grade;
   const bestEffortEnv = isBestEffortGrade(scopeGrade);
 
+  useEffect(() => {
+    setRequestBanners((current) => {
+      const entries = Object.entries(current);
+      if (entries.length === 0) return current;
+      const now = Date.now();
+      let changed = false;
+      const next: Record<string, AfRequestBannerRecord> = {};
+      for (const [key, banner] of entries) {
+        const updated = reachable
+          ? reconcileBannerWithBoard(banner, project, afState, true, now)
+          : applyConnectivityChange(banner, false, now);
+        if (updated !== banner) changed = true;
+        if (updated.kind !== "none") {
+          next[key] = updated;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [project, afState, reachable]);
+
   const startKey = `${projectId}:start`;
   recordAfSnapshotCards(afState);
+
+  const clearTargetTimer = (targetKey: string) => {
+    const existing = deadlineTimersRef.current.get(targetKey);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      deadlineTimersRef.current.delete(targetKey);
+    }
+  };
+
+  const runPinnedAbort = async (target: PinnedAbortTarget, cardOrigin?: string | null) => {
+    const targetId = pinnedTargetId(target);
+    const pendingKey = `${projectId}:cancel:${targetId}`;
+    const attemptId = attemptSeqRef.current + 1;
+    attemptSeqRef.current = attemptId;
+
+    const diagTarget = {
+      projectId,
+      runId: target.kind === "run" ? target.run : null,
+      requestId: target.kind === "request" ? target.requestId : null,
+      origin: cardOrigin ?? null,
+    };
+    recordUiCancelClick(diagTarget);
+
+    clearTargetTimer(targetId);
+    setPending((current) => new Set(current).add(pendingKey));
+    setRequestBanners((current) => ({
+      ...current,
+      [targetId]: createRequestingBanner(target, attemptId, Date.now()),
+    }));
+
+    const timer = setTimeout(() => {
+      deadlineTimersRef.current.delete(targetId);
+      setRequestBanners((current) => {
+        const existing = current[targetId];
+        if (!existing) return current;
+        const expired = applyAbortDeadline(existing, attemptId, Date.now());
+        if (expired === existing) return current;
+        return { ...current, [targetId]: expired };
+      });
+      setPending((current) => {
+        const remaining = new Set(current);
+        remaining.delete(pendingKey);
+        return remaining;
+      });
+    }, abortDeadlineMs);
+    deadlineTimersRef.current.set(targetId, timer);
+
+    try {
+      const result = await client.afOp(target.op, target.body);
+      clearTargetTimer(targetId);
+      recordUiCancelAfResponse(diagTarget);
+
+      setRequestBanners((current) => {
+        const existing = current[targetId];
+        if (!existing) return current;
+        const updated = applyAbortResponse(
+          existing,
+          attemptId,
+          { kind: "result", result },
+          Date.now(),
+        );
+        if (updated === existing) return current;
+        if (updated.kind === "none") {
+          const { [targetId]: _removed, ...rest } = current;
+          return rest;
+        }
+        return { ...current, [targetId]: updated };
+      });
+
+      const resultBestEffort = isBestEffortStdout(result.stdout) || bestEffortEnv;
+      if ((result.code === 0 || result.code === 4) && resultBestEffort) {
+        setBestEffortNotice((prev) => ({ seq: (prev?.seq ?? 0) + 1, trigger: "cancel" }));
+      }
+      await queryClient.refetchQueries({ queryKey: snapshotKey });
+    } catch (error) {
+      clearTargetTimer(targetId);
+      setRequestBanners((current) => {
+        const existing = current[targetId];
+        if (!existing) return current;
+        const updated = applyAbortResponse(
+          existing,
+          attemptId,
+          { kind: "error", error },
+          Date.now(),
+        );
+        if (updated === existing) return current;
+        if (updated.kind === "none") {
+          const { [targetId]: _removed, ...rest } = current;
+          return rest;
+        }
+        return { ...current, [targetId]: updated };
+      });
+    } finally {
+      setPending((current) => {
+        const remaining = new Set(current);
+        remaining.delete(pendingKey);
+        return remaining;
+      });
+    }
+  };
+
   const executeAf =
     (actionKey: string, cancelKey = actionKey, card?: AfCard): ExecuteAf =>
     async (op, body, successMsg) => {
@@ -121,10 +276,19 @@ export function AfCardList({
       }
     };
 
+  const rereadBoard = () => {
+    void queryClient.refetchQueries({ queryKey: snapshotKey });
+  };
+
+  const allBanners = Object.values(requestBanners).filter((banner) => banner.kind !== "none");
+  const visibleCardKeys = new Set(cards.map((card) => card.key));
+  const orphanBanners = allBanners.filter((banner) => !visibleCardKeys.has(banner.target.cardKey));
+
   const startButton = (
     <Button
       size="sm"
       variant="outline"
+      disabled={startLocked}
       data-testid="af-action-new-task"
       className="border-[var(--line-2)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl)] hover:bg-[var(--s3)]"
       onClick={() => {
@@ -171,6 +335,24 @@ export function AfCardList({
           </Button>
         </div>
       )}
+      {orphanBanners.length > 0 && (
+        <div className="mb-3 space-y-2">
+          {orphanBanners.map((banner) => {
+            const targetId = pinnedTargetId(banner.target);
+            const targetBusy = pending.has(`${projectId}:cancel:${targetId}`);
+            return (
+              <AfRequestBanner
+                key={targetId}
+                banner={banner}
+                reachable={reachable}
+                busy={targetBusy || mutationsLocked}
+                onRetry={(item) => void runPinnedAbort(item.target)}
+                onReread={rereadBoard}
+              />
+            );
+          })}
+        </div>
+      )}
       {empty ? (
         <div
           data-testid="af-cards-empty"
@@ -192,14 +374,15 @@ export function AfCardList({
           {cards.map((card) => {
             const run = card.run ? runMap.get(card.run) : undefined;
             const pr = card.run ? prMap.get(card.run) : undefined;
-            const cancelTarget = card.request_id
-              ? `req:${card.request_id}`
-              : card.run
-                ? `run:${card.run}`
+            const cancelTarget = card.run
+              ? `run:${card.run}`
+              : card.request_id
+                ? `request:${card.request_id}`
                 : `key:${card.key}`;
             const actionKey = `${projectId}:card:${card.key}:${cancelTarget}`;
-            const cancelKey = `${projectId}:cancel:${card.key}:${cancelTarget}`;
+            const cancelKey = `${projectId}:cancel:${cancelTarget}`;
             const cancelBusy = pending.has(cancelKey);
+            const cardBanners = allBanners.filter((banner) => banner.target.cardKey === card.key);
             return (
               <AfCardRow
                 key={`${projectId}:${card.key}`}
@@ -218,6 +401,13 @@ export function AfCardList({
                 }}
                 busy={pending.has(actionKey) || cancelBusy}
                 cancelBusy={cancelBusy}
+                startLocked={startLocked}
+                mutationsLocked={mutationsLocked}
+                reachable={reachable}
+                requestBanners={cardBanners}
+                onAbortTarget={(target) => void runPinnedAbort(target, card.origin)}
+                onRetryBanner={(banner) => void runPinnedAbort(banner.target, card.origin)}
+                onRereadBoard={rereadBoard}
                 executeAf={executeAf(actionKey, cancelKey, card)}
                 onRenderReport={(report) => void client.reportAfRender(report).catch(() => {})}
               />
@@ -233,6 +423,7 @@ export function AfCardList({
           activeCards={activeCards}
           refusalMessage={startRefusal}
           busy={pending.has(startKey)}
+          startLocked={startLocked}
           bestEffortNotice={bestEffortEnv && !hasShownStartNotice}
           executeAf={executeAf(startKey)}
           onOpenChange={(open) => {

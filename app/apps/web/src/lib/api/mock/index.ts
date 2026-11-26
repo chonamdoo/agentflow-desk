@@ -598,6 +598,33 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         registration: { project: { id: project.id, path }, added: !registered, kit },
       };
     },
+    async getHealth() {
+      return {
+        ok: true as const,
+        name: "agentflow" as const,
+        version: world.snapshot.serverVersion,
+        uptimeSec: 120,
+        instanceId: "mock-instance",
+        hostMode: world.snapshot.hostMode ?? "normal",
+      };
+    },
+    async getHostStatus() {
+      const mode = world.snapshot.hostMode ?? "normal";
+      return {
+        mode,
+        headlessHost: mode !== "normal",
+        canResume: mode === "boot-hold",
+        instanceId: "mock-instance",
+      };
+    },
+    async resumeHost() {
+      world.snapshot = { ...world.snapshot, hostMode: "normal" };
+      return {
+        ok: true as const,
+        mode: "normal" as const,
+        restarting: true as const,
+      };
+    },
     async getAfState(): Promise<AfState> {
       return (
         world.snapshot.af ?? {

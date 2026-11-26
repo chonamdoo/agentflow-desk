@@ -20,7 +20,10 @@ import {
   GitPushResponse,
   GitStatusResponse,
   HandoffSessionResponse,
+  HealthResponse,
   HideProviderHistoryResponse,
+  HostResumeResponse,
+  HostStatusResponse,
   InboxItem,
   LoginCommandResponse,
   Project,
@@ -59,7 +62,7 @@ import { z } from "zod";
 import { httpAutomationsApi } from "./automations-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpFactoryApi } from "./factory-api";
-import { createFetcher } from "./http";
+import { ApiRequestError, createFetcher } from "./http";
 import {
   httpAgentConfigApi,
   httpBrowserApi,
@@ -314,7 +317,12 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     afOp: async (op, body) => {
       const res = await post(`/af/${enc(op)}`, body ?? {}, AfOperationResult.parse);
       if (res.timedOut) {
-        throw new Error(`af ${op} timed out`);
+        throw new ApiRequestError(200, "af_timeout", `af ${op} timed out`, {
+          exitCode: res.code,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          timedOut: true,
+        });
       }
       const reportsPartial = [
         "abort",
@@ -326,10 +334,18 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       ].includes(op);
       if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
         const detail = (res.stderr || res.stdout).trim();
-        throw new Error(
+        throw new ApiRequestError(
+          200,
+          "af_failed",
           detail
             ? `af ${op} failed (exit ${res.code}): ${detail}`
             : `af ${op} failed with exit code ${res.code}`,
+          {
+            exitCode: res.code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            timedOut: false,
+          },
         );
       }
       if (op === "start") {
@@ -344,6 +360,9 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       }
       return res;
     },
+    getHealth: () => get("/health", HealthResponse.parse),
+    getHostStatus: () => get("/host/status", HostStatusResponse.parse),
+    resumeHost: () => post("/host/resume", {}, HostResumeResponse.parse),
     getAfState: () => get("/af/state", (v) => v as AfState),
     getAfDiagnostics: () => get("/af/diagnostics", AfDiagnosticsStateResponse.parse),
     compareAfDiagnostics: (input) =>

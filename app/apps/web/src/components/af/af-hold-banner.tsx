@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { AlertOctagon, CheckCircle2, Pause, PauseCircle, ShieldAlert, Square } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -27,6 +28,7 @@ export function AfHoldBanner({
   const client = useClient();
   const queryClient = useQueryClient();
   const afState = useSnapshotData((s) => s.af, undefined);
+  const { mutationsLocked } = useHostControlLocks();
   const [busy, setBusy] = useState(false);
 
   const rawProjectHold =
@@ -82,7 +84,7 @@ export function AfHoldBanner({
         <Button
           size="sm"
           variant="outline"
-          disabled={busy}
+          disabled={busy || mutationsLocked}
           onClick={onClear}
           data-testid={isGlobal ? "af-global-hold-clear" : "af-hold-clear"}
           className="border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] text-[var(--needs,var(--status-waiting))] hover:bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_16%,transparent)]"
@@ -99,6 +101,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const afState = useSnapshotData((s) => s.af, undefined);
+  const { mutationsLocked } = useHostControlLocks();
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -148,7 +151,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
     <Button
       size="sm"
       variant="destructive"
-      disabled={busy}
+      disabled={busy || mutationsLocked}
       onClick={() => setCancelDialogOpen(true)}
       data-testid="af-hold-button-cancel-trigger"
     >
@@ -165,7 +168,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
             <Button
               size="sm"
               variant="outline"
-              disabled={busy}
+              disabled={busy || mutationsLocked}
               onClick={() => void applyHold("clear")}
               data-testid="af-hold-button-clear"
               className="text-amber-500 hover:bg-amber-500/10"
@@ -180,7 +183,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
             <Button
               size="sm"
               variant="outline"
-              disabled={busy}
+              disabled={busy || mutationsLocked}
               onClick={() => void applyHold("pause")}
               data-testid="af-hold-button-pause"
             >

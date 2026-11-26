@@ -16,6 +16,13 @@ import { Button } from "@/components/ui/button";
 import { recordUiCardRendered } from "@/lib/af-diagnostics";
 import { cn } from "@/lib/utils";
 import { AfCardActions, type ExecuteAf } from "./af-card-actions";
+import { AfRequestBanner } from "./af-request-banner";
+import {
+  type AfRequestBannerRecord,
+  type PinnedAbortTarget,
+  pinnedTargetId,
+  resolvePinnedAbortTarget,
+} from "./af-request-banner-state";
 import { ABORTING_SLOW_HEADING, ABORTING_THRESHOLD_MS } from "./af-scope-badge";
 
 export function cardStateBadgeClass(state: string): string {
@@ -142,6 +149,13 @@ export function AfCardRow({
   onRestart,
   busy,
   cancelBusy = busy,
+  startLocked = false,
+  mutationsLocked = false,
+  reachable = true,
+  requestBanners = [],
+  onAbortTarget,
+  onRetryBanner,
+  onRereadBoard,
   executeAf,
   onRenderReport,
 }: {
@@ -157,6 +171,13 @@ export function AfCardRow({
   onRestart: () => void;
   busy: boolean;
   cancelBusy?: boolean;
+  startLocked?: boolean;
+  mutationsLocked?: boolean;
+  reachable?: boolean;
+  requestBanners?: readonly AfRequestBannerRecord[];
+  onAbortTarget?: (target: PinnedAbortTarget) => void;
+  onRetryBanner?: (banner: AfRequestBannerRecord) => void;
+  onRereadBoard?: () => void;
   executeAf: ExecuteAf;
   onRenderReport?: (report: AfRecordUiRenderRequest) => void;
 }) {
@@ -165,12 +186,7 @@ export function AfCardRow({
   const cleanupPending = matchingRun?.cleanup?.pending?.length
     ? matchingRun.cleanup.pending
     : (card.cleanup?.pending ?? []);
-  const originCard = card.origin?.startsWith("card:") ? card.origin.slice("card:".length) : null;
-  const abort = originCard
-    ? { op: "abort", body: { project: projectId, card: originCard } }
-    : card.run
-      ? { op: "abort-run", body: { project: projectId, run: card.run } }
-      : null;
+  const abort = resolvePinnedAbortTarget(projectId, card);
   const isAborting = card.card_state === "ABORTING";
   const [localAbortingSince, setLocalAbortingSince] = useState<number | null>(null);
   const [abortingSlow, setAbortingSlow] = useState(false);
@@ -376,7 +392,7 @@ export function AfCardRow({
           <Button
             size="sm"
             variant="outline"
-            disabled={busy}
+            disabled={busy || startLocked}
             data-testid="af-action-restart"
             onClick={onRestart}
           >
@@ -392,7 +408,7 @@ export function AfCardRow({
             <Button
               size="sm"
               variant="outline"
-              disabled={busy}
+              disabled={busy || mutationsLocked}
               data-testid="af-action-pause"
               onClick={() =>
                 void executeAf(
@@ -411,7 +427,7 @@ export function AfCardRow({
           <Button
             size="sm"
             variant="outline"
-            disabled={busy}
+            disabled={busy || mutationsLocked}
             data-testid="af-action-resume"
             onClick={() =>
               void executeAf(
@@ -433,9 +449,15 @@ export function AfCardRow({
             <Button
               size="sm"
               variant="destructive"
-              disabled={cancelBusy}
+              disabled={cancelBusy || mutationsLocked}
               data-testid="af-action-abort"
-              onClick={() => void executeAf(abort.op, abort.body, "작업 취소를 요청했습니다.")}
+              onClick={() => {
+                if (onAbortTarget) {
+                  onAbortTarget(abort);
+                } else {
+                  void executeAf(abort.op, abort.body, "작업 취소를 요청했습니다.");
+                }
+              }}
             >
               <XCircle className="mr-1 size-3" />
               취소
@@ -446,7 +468,7 @@ export function AfCardRow({
           <Button
             size="sm"
             variant="outline"
-            disabled={busy}
+            disabled={busy || mutationsLocked}
             data-testid="af-action-publish"
             onClick={() =>
               void executeAf(
@@ -469,7 +491,7 @@ export function AfCardRow({
             <Button
               size="sm"
               variant="default"
-              disabled={busy}
+              disabled={busy || mutationsLocked}
               data-testid="af-action-merge"
               className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
               onClick={() =>
@@ -489,7 +511,7 @@ export function AfCardRow({
           <Button
             size="sm"
             variant="ghost"
-            disabled={busy}
+            disabled={busy || mutationsLocked}
             data-testid="af-action-reconcile"
             onClick={() => {
               if (card.run) {
@@ -516,7 +538,7 @@ export function AfCardRow({
           <Button
             size="sm"
             variant="ghost"
-            disabled={busy}
+            disabled={busy || mutationsLocked}
             data-testid="af-action-claim"
             onClick={() =>
               void executeAf(
@@ -538,7 +560,7 @@ export function AfCardRow({
           <Button
             size="sm"
             variant="ghost"
-            disabled={busy}
+            disabled={busy || mutationsLocked}
             data-testid="af-action-gc"
             onClick={() =>
               void executeAf(
@@ -558,11 +580,22 @@ export function AfCardRow({
             actions={matchingRun.actions}
             projectId={projectId}
             runId={card.run}
-            busy={busy}
+            busy={busy || mutationsLocked}
             executeAf={executeAf}
           />
         )}
       </div>
+
+      {requestBanners.map((banner) => (
+        <AfRequestBanner
+          key={pinnedTargetId(banner.target)}
+          banner={banner}
+          reachable={reachable}
+          busy={cancelBusy || mutationsLocked}
+          onRetry={(item) => onRetryBanner?.(item)}
+          onReread={() => onRereadBoard?.()}
+        />
+      ))}
     </div>
   );
 }
