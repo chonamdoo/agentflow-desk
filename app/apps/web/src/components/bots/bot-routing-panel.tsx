@@ -276,7 +276,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
         }
       }
       payloadSteps.push({
-        seq: index,
+        seq: index + 1,
         stepKey: step.stepKey.trim() || `step-${index + 1}`,
         slot: step.slot,
         bindingId: step.bindingId,

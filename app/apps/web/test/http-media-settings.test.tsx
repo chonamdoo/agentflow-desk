@@ -227,14 +227,14 @@ describe("Bot Inspector Provider Bindings & Multi-Step Route panel", () => {
       expect(setStepsSpy).toHaveBeenCalledWith("bot-media", {
         steps: [
           {
-            seq: 0,
+            seq: 1,
             stepKey: "draft",
             slot: "bot_draft",
             bindingId: "default-claude",
             paramsJson: "{}",
           },
           {
-            seq: 1,
+            seq: 2,
             stepKey: "render",
             slot: "bot_media",
             bindingId: "venice-video",
@@ -328,8 +328,8 @@ describe("HTTP client routes for dynamic secrets, bindings, and route steps", ()
     };
     const sampleStep = {
       botId: "bot-1",
-      routineKey: "default",
-      seq: 0,
+      routineKey: "daily",
+      seq: 1,
       stepKey: "media",
       slot: "bot_media",
       bindingId: "venice-media",
@@ -398,7 +398,7 @@ describe("HTTP client routes for dynamic secrets, bindings, and route steps", ()
       routineKey: "daily",
       steps: [
         {
-          seq: 0,
+          seq: 1,
           stepKey: "media",
           slot: "bot_media",
           bindingId: "venice-media",

@@ -89,7 +89,7 @@ const BotRouteStepSlotSchema = z.enum(["bot_turn", "bot_draft", "bot_polish", "b
 const BotRouteStepRecordSchema = z.object({
   botId: z.string(),
   routineKey: z.string(),
-  seq: z.number().int(),
+  seq: z.number().int().min(1),
   stepKey: z.string(),
   slot: BotRouteStepSlotSchema,
   bindingId: z.string(),

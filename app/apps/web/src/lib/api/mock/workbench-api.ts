@@ -101,7 +101,7 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     ],
   ]);
   const botRouteSteps = new Map<string, BotRouteStepRecord[]>();
-  const routeKey = (botId: string, routineKey?: string) => `${botId}\0${routineKey ?? "default"}`;
+  const routeKey = (botId: string, routineKey?: string) => `${botId}\0${routineKey?.trim() ?? ""}`;
   // Claude Code support "installs" over ~2.5s so the setup screen shows its progress.
   let sdkInstallStarted: number | null = null;
   const sdkStatus = (): ClaudeSdkStatus => {
@@ -325,8 +325,18 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     listBotRouteSteps: (botId, routineKey) =>
       delay(botRouteSteps.get(routeKey(botId, routineKey)) ?? [], 40),
     async setBotRouteSteps(botId, body) {
-      const resolvedRoutineKey = body.routineKey?.trim() || "default";
-      const maxSeq = body.steps.reduce((acc, step) => Math.max(acc, step.seq), -1);
+      const resolvedRoutineKey = body.routineKey?.trim() ?? "";
+      const seenSeq = new Set<number>();
+      for (const step of body.steps) {
+        if (!Number.isInteger(step.seq) || step.seq < 1) {
+          throw new Error("Route step seq must be an integer >= 1");
+        }
+        if (seenSeq.has(step.seq)) {
+          throw new Error(`Duplicate route step seq ${step.seq}`);
+        }
+        seenSeq.add(step.seq);
+      }
+      const maxSeq = body.steps.reduce((acc, step) => Math.max(acc, step.seq), 0);
       const now = Date.now();
       const next: BotRouteStepRecord[] = body.steps
         .map((step) => {
