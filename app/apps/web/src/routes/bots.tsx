@@ -11,6 +11,7 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
+import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
 import {
   acceptFirstChatOnboarding,
@@ -53,6 +54,7 @@ import { WalkthroughSvgGraph } from "@/components/bots/p45-worktrees/Walkthrough
 import { WorktreeCockpitPanel } from "@/components/bots/p45-worktrees/WorktreeCockpitPanel";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { serverOrigin } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -122,6 +124,7 @@ export function BotsPage({
   onTicketDispatched,
   onHumanSteer,
 }: BotsPageProps = {}) {
+  const { lang } = useI18n();
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
   const [selectedBotId, setSelectedBotId] = useState<string>(initialBots[0]?.botId ?? "");
   const [rooms, setRooms] = useState<BotRoomSummary[]>(initialRooms);
@@ -135,6 +138,7 @@ export function BotsPage({
   const [installPreview, setInstallPreview] = useState<PackInstallPreview | null>(
     initialInstallPreview,
   );
+  const [pendingPreviewPack, setPendingPreviewPack] = useState<ScenarioPackV1 | null>(null);
   const [pendingPackFiles, setPendingPackFiles] = useState<ImportBundleFile[] | null>(null);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
   const [activeBundle, setActiveBundle] = useState<CompiledPageBundle | null>(initialPageBundle);
@@ -225,6 +229,8 @@ export function BotsPage({
                     ...existing,
                     name: nextItem.name,
                     role: nextItem.role,
+                    originTemplateId:
+                      nextItem.originTemplateId ?? existing.originTemplateId ?? null,
                     isPrimary: nextItem.isPrimary,
                     status: nextItem.status,
                     autonomyLevel: nextItem.autonomyLevel,
@@ -756,6 +762,7 @@ export function BotsPage({
       }
       setPendingPackFiles(result.files);
       setPendingPackPolicyEpoch(result.policyEpoch);
+      setPendingPreviewPack(pack);
       setInstallPreview(result.preview);
     });
   }, []);
@@ -764,6 +771,7 @@ export function BotsPage({
     (intentId: string) => {
       if (!installPreview || !pendingPackFiles) {
         setInstallPreview(null);
+        setPendingPreviewPack(null);
         return;
       }
       setDispatchError(null);
@@ -782,6 +790,7 @@ export function BotsPage({
         hydrationSeqRef.current += 1;
         hydrationAbortRef.current?.abort();
         setInstallPreview(null);
+        setPendingPreviewPack(null);
         setPendingPackFiles(null);
         setPendingPackPolicyEpoch(null);
         if (result.botId) {
@@ -1021,16 +1030,26 @@ export function BotsPage({
           />
         ) : null}
 
-        {installPreview ? (
-          <BotPackInstallerModal
-            preview={installPreview}
-            onConfirmInstall={handleConfirmPackInstall}
-            onCancel={() => {
-              setInstallPreview(null);
-              setPendingPackFiles(null);
-            }}
-          />
-        ) : null}
+        {installPreview
+          ? (() => {
+              const pendingPackCopy = pendingPreviewPack
+                ? resolveLocalizedPackCopy(pendingPreviewPack, lang)
+                : null;
+              return (
+                <BotPackInstallerModal
+                  preview={installPreview}
+                  displayPackName={pendingPackCopy?.title}
+                  packSummary={pendingPackCopy?.summary}
+                  onConfirmInstall={handleConfirmPackInstall}
+                  onCancel={() => {
+                    setInstallPreview(null);
+                    setPendingPreviewPack(null);
+                    setPendingPackFiles(null);
+                  }}
+                />
+              );
+            })()
+          : null}
 
         <BotCreateModal
           key={createNonce}

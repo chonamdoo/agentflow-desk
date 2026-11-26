@@ -1,9 +1,11 @@
 import { isBotEnvelope } from "@codeden/contracts";
 import type { ScenarioPackV1 } from "@codeden/contracts/bots";
 import { useCallback, useEffect, useState } from "react";
+import { useI18n } from "@/lib/i18n";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { BotCharacter } from "./bot-character";
 import { AF_BTN_ACTION, AF_BTN_SECONDARY, AF_SURFACE_CARD, ToneBadge } from "./bot-design-tokens";
+import { resolveLocalizedPackCopy } from "./bot-pack-copy";
 import {
   type BotTemplateInstallSelection,
   type BotTemplatesResponse,
@@ -34,6 +36,7 @@ export function BotPackGallery({
   onTemplateCommitted,
   initialTemplatesData = null,
 }: BotPackGalleryProps) {
+  const { lang, t } = useI18n();
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [templatesData, setTemplatesData] = useState<BotTemplatesResponse | null>(
     initialTemplatesData,
@@ -58,15 +61,13 @@ export function BotPackGallery({
           setTemplatesData(initialTemplatesData);
           setTemplatesOpen(true);
         } else {
-          setGalleryError(
-            err instanceof Error ? err.message : "템플릿 목록을 불러오지 못했습니다.",
-          );
+          setGalleryError(err instanceof Error ? err.message : t("bots.gallery.loadError"));
         }
       } finally {
         setLoadingTemplates(false);
       }
     },
-    [initialTemplatesData, selectedBotId],
+    [initialTemplatesData, selectedBotId, t],
   );
 
   useEffect(() => {
@@ -120,11 +121,9 @@ export function BotPackGallery({
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-[15px] font-semibold tracking-tight text-foreground">
-            추천 봇 팩 ({packs.length})
+            {t("bots.gallery.title", { count: packs.length })}
           </h2>
-          <p className="text-xs text-muted-foreground">
-            안전 모드로 추가되며 예약 작업은 일시정지 상태로 시작합니다.
-          </p>
+          <p className="text-xs text-muted-foreground">{t("bots.gallery.subtitle")}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -136,10 +135,10 @@ export function BotPackGallery({
             }}
             className={AF_BTN_ACTION}
           >
-            {loadingTemplates ? "불러오는 중..." : "17개 템플릿 갤러리"}
+            {loadingTemplates ? t("bots.gallery.loading") : t("bots.gallery.templatesBtn")}
           </button>
           <ToneBadge tone="needs" glyph="shield">
-            안전 모드 추가
+            {t("bots.gallery.safeModeBadge")}
           </ToneBadge>
         </div>
       </header>
@@ -153,6 +152,7 @@ export function BotPackGallery({
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
         {packs.map((pack) => {
           const isLoading = installingPackId === pack.packId;
+          const localizedCopy = resolveLocalizedPackCopy(pack, lang);
           return (
             <article
               key={pack.packId}
@@ -168,11 +168,11 @@ export function BotPackGallery({
                     ground="var(--s2, var(--secondary))"
                   />
                   <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold text-foreground">
-                    {pack.title}
+                    {localizedCopy.title}
                   </span>
                 </div>
                 <p className="line-clamp-3 text-[11.5px] leading-[1.5] text-muted-foreground">
-                  {pack.summary}
+                  {localizedCopy.summary}
                 </p>
               </div>
               <div className="flex items-center justify-end gap-2 border-t border-[var(--line,var(--border))] pt-2.5">
@@ -183,7 +183,7 @@ export function BotPackGallery({
                   onClick={() => onPreviewPack(pack)}
                   className={`${AF_BTN_SECONDARY} shrink-0 px-2.5 py-1 text-[11px]`}
                 >
-                  {isLoading ? "준비 중..." : "추가"}
+                  {isLoading ? t("bots.gallery.preparing") : t("bots.gallery.addBtn")}
                 </button>
               </div>
             </article>

@@ -1,5 +1,6 @@
 import type { PackInstallPreview } from "@codeden/contracts/bots";
 import { useState } from "react";
+import { useI18n } from "@/lib/i18n";
 import {
   AF_BTN_ACTION,
   AF_BTN_SECONDARY,
@@ -8,9 +9,12 @@ import {
   ToneBadge,
   toneSurfaceStyle,
 } from "../bot-design-tokens";
+import { resolveLocalizedPackCopy } from "../bot-pack-copy";
 
 export interface BotPackInstallerModalProps {
   preview: PackInstallPreview;
+  displayPackName?: string;
+  packSummary?: string;
   onConfirmInstall: (intentId: string) => void;
   onCancel: () => void;
 }
@@ -29,9 +33,17 @@ function buildKeyedMessages(
 
 export function BotPackInstallerModal({
   preview,
+  displayPackName,
+  packSummary,
   onConfirmInstall,
   onCancel,
 }: BotPackInstallerModalProps) {
+  const { lang, t } = useI18n();
+  const fallbackCopy = resolveLocalizedPackCopy({ title: preview.packName }, lang);
+  const resolvedPackName =
+    displayPackName?.trim() || (fallbackCopy.packId ? fallbackCopy.title : preview.packName);
+  const resolvedPackSummary =
+    packSummary?.trim() || (fallbackCopy.packId ? fallbackCopy.summary : "");
   const previewKey = `${preview.intentId}:${preview.previewSha256}`;
   const [confirmedPreviewKey, setConfirmedPreviewKey] = useState<string | null>(null);
   const [showFullHashes, setShowFullHashes] = useState(false);
@@ -54,21 +66,35 @@ export function BotPackInstallerModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={`Install ${preview.packName}`}
+        aria-label={`Install ${resolvedPackName}`}
         data-testid="bot-pack-installer-modal"
         className="flex max-h-[85vh] w-full max-w-[640px] flex-col gap-3.5 overflow-y-auto rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_22px_54px_-16px_oklch(0_0_0/68%)]"
       >
         <div className="flex items-center justify-between gap-2">
           <h2 className="break-keep text-[15.5px] font-semibold tracking-tight">
-            {preview.packName} 추가
+            {t("bots.gallery.installTitle", { name: resolvedPackName })}
           </h2>
           <ToneBadge tone="needs" glyph="shield">
             안전 모드
           </ToneBadge>
         </div>
 
+        {resolvedPackSummary ? (
+          <div
+            data-testid="pack-installer-summary"
+            className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-3 py-2.5"
+          >
+            <p className="mb-1 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
+              {t("bots.gallery.packDescriptionLabel")}
+            </p>
+            <p className="break-keep text-xs leading-[1.55] text-foreground/90">
+              {resolvedPackSummary}
+            </p>
+          </div>
+        ) : null}
+
         <p className="break-keep text-xs leading-[1.55] text-muted-foreground">
-          안전 모드로 추가됩니다. 실행 전 항상 확인하며 예약 작업은 일시정지 상태로 시작합니다.
+          {t("bots.gallery.installSafeModeNote")}
         </p>
 
         <details

@@ -22,6 +22,7 @@ import {
   type RoomState,
 } from "@/components/ui/fsm";
 import { type CodeDenClient, serverOrigin, useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import {
   orderSuggestions,
   type Suggestion,
@@ -52,6 +53,7 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { resolveLocalizedPackCopy } from "./bot-pack-copy";
 import { BotRoutingPanel } from "./bot-routing-panel";
 import { fetchWorkBoardSnapshot } from "./bot-templates-api";
 import type { BotRunSummaryRow } from "./bots-api";
@@ -99,6 +101,7 @@ export interface BotRosterItem {
   botId: string;
   name: string;
   role: string;
+  originTemplateId?: string | null;
   isPrimary: boolean;
   status: "idle" | "thinking" | "browsing" | "waiting" | "delegating" | "paused";
   autonomyLevel: 0 | 1 | 2 | 3;
@@ -477,6 +480,7 @@ export function BotWorkspace({
     return [...bots].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
   }, [bots]);
 
+  const { lang, t } = useI18n();
   const client = useClient();
   const slashListId = useId();
   const runPromptRef = useRef<HTMLTextAreaElement>(null);
@@ -578,6 +582,10 @@ export function BotWorkspace({
     [orderedBots, effectiveBotId],
   );
   const activeBotId = activeBot?.botId ?? null;
+  const activeBotPackCopy = useMemo(
+    () => (activeBot ? resolveLocalizedPackCopy(activeBot, lang) : null),
+    [activeBot, lang],
+  );
 
   const activeRoom = useMemo(
     () => rooms.find((r) => r.roomId === selectedRoomId) ?? rooms[0] ?? null,
@@ -907,6 +915,14 @@ export function BotWorkspace({
     setRunPrompt("");
     setRunPromptCaret(0);
     setSlashDismissedAt(null);
+  };
+
+  const handlePickStarterPrompt = (starter: string) => {
+    if (runPromptInputDisabled) return;
+    setRunPrompt(starter);
+    setRunPromptCaret(starter.length);
+    setSlashDismissedAt(null);
+    schedulePromptSelection(starter, starter.length);
   };
 
   const handleDirectRunSubmit = (event: FormEvent) => {
@@ -1243,36 +1259,56 @@ export function BotWorkspace({
 
         {selectedView === "bot" && activeBot ? (
           <section data-testid="bot-thread-view" className="flex flex-col gap-3">
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
-              <div className="flex min-w-0 items-center gap-3">
-                <BotCharacter
-                  seed={`${activeBot.botId}:${activeBot.name}`}
-                  state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
-                  size={34}
-                  ground="var(--s1, var(--card))"
-                />
-                <div className="min-w-0">
-                  <h2 className="truncate text-[15.5px] font-semibold text-foreground">
-                    {activeBot.name}
-                  </h2>
-                  <p className="truncate text-xs text-muted-foreground">{activeBot.role}</p>
+            <div className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-3">
+                  <BotCharacter
+                    seed={`${activeBot.botId}:${activeBot.name}`}
+                    state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
+                    size={34}
+                    ground="var(--s1, var(--card))"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="truncate text-[15.5px] font-semibold text-foreground">
+                        {activeBot.name}
+                      </h2>
+                      {activeBotPackCopy?.packId && activeBotPackCopy.title !== activeBot.name ? (
+                        <span
+                          data-testid="bot-thread-localized-title"
+                          className="truncate text-[11.5px] font-medium text-muted-foreground"
+                        >
+                          {activeBotPackCopy.title}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="truncate text-xs text-muted-foreground">{activeBot.role}</p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span data-testid="m4-guarantee-grade">
+                    <ToneBadge tone="idle" glyph="shield">
+                      {activeBot.guaranteeGrade?.labelKo ??
+                        guaranteeGrade?.labelKo ??
+                        "Grade D · 격리 수준 미확인"}
+                    </ToneBadge>
+                  </span>
+                  <ToneBadge
+                    tone={AUTONOMY_TONES[activeBot.autonomyLevel]}
+                    glyph={activeBot.status === "paused" ? "paused" : "working"}
+                  >
+                    {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].short} · {activeBot.status}
+                  </ToneBadge>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span data-testid="m4-guarantee-grade">
-                  <ToneBadge tone="idle" glyph="shield">
-                    {activeBot.guaranteeGrade?.labelKo ??
-                      guaranteeGrade?.labelKo ??
-                      "Grade D · 격리 수준 미확인"}
-                  </ToneBadge>
-                </span>
-                <ToneBadge
-                  tone={AUTONOMY_TONES[activeBot.autonomyLevel]}
-                  glyph={activeBot.status === "paused" ? "paused" : "working"}
+              {activeBotPackCopy?.summary ? (
+                <p
+                  data-testid="bot-thread-description"
+                  className="break-keep border-t border-[var(--line,var(--border))] pt-2 text-xs leading-[1.55] text-muted-foreground"
                 >
-                  {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].short} · {activeBot.status}
-                </ToneBadge>
-              </div>
+                  {activeBotPackCopy.summary}
+                </p>
+              ) : null}
             </div>
 
             {(() => {
@@ -1720,6 +1756,32 @@ export function BotWorkspace({
                   </ToneBadge>
                 ) : null}
               </div>
+              {botRuns.length === 0 &&
+              activeBotPackCopy &&
+              activeBotPackCopy.starters.length > 0 ? (
+                <div
+                  data-testid="bot-starter-chips"
+                  className="flex flex-col gap-1.5 px-3.5 pb-2.5"
+                >
+                  <p className="text-[10.5px] font-medium text-muted-foreground">
+                    {t("bots.workspace.startersHeading")}
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {activeBotPackCopy.starters.map((starter, idx) => (
+                      <button
+                        key={starter}
+                        type="button"
+                        data-testid={`bot-starter-chip-${idx}`}
+                        disabled={runPromptInputDisabled}
+                        onClick={() => handlePickStarterPrompt(starter)}
+                        className="break-keep rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-left text-[11px] text-foreground/90 transition-colors hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
+                      >
+                        {starter}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
               <div className="px-3.5">
                 <div className="relative w-full">
                   {slashMenuOpen && (
@@ -2099,11 +2161,33 @@ export function BotWorkspace({
                     <div className="truncate text-[13.5px] font-semibold text-foreground">
                       {activeBot.name}
                     </div>
+                    {activeBotPackCopy?.packId && activeBotPackCopy.title !== activeBot.name ? (
+                      <div
+                        data-testid="inspector-bot-localized-title"
+                        className="truncate text-[11px] font-medium text-muted-foreground"
+                      >
+                        {activeBotPackCopy.title}
+                      </div>
+                    ) : null}
                     <div className="truncate text-[11.5px] text-muted-foreground">
                       역할: {activeBot.role}
                     </div>
                   </div>
                 </div>
+
+                {activeBotPackCopy?.summary ? (
+                  <div
+                    data-testid="inspector-bot-description"
+                    className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+                  >
+                    <p className="mb-1 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+                      {t("bots.workspace.descriptionLabel")}
+                    </p>
+                    <p className="break-keep text-[11.5px] leading-[1.55] text-foreground/90">
+                      {activeBotPackCopy.summary}
+                    </p>
+                  </div>
+                ) : null}
 
                 <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
                   <p className="mb-2 flex items-center gap-1.5 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">

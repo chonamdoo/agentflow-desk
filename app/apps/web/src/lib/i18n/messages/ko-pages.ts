@@ -403,4 +403,72 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.routing.err.dbUnavailable": "봇 저장소를 일시적으로 사용할 수 없습니다.",
   "bots.routing.err.network": "AgentFlow 서버에 연결할 수 없습니다.",
   "bots.routing.err.saveStepsFailed": "라우트 단계를 저장하지 못했습니다.",
+  "bots.gallery.title": "추천 봇 팩 ({count})",
+  "bots.gallery.subtitle": "안전 모드로 추가되며 예약 작업은 일시정지 상태로 시작합니다.",
+  "bots.gallery.templatesBtn": "17개 템플릿 갤러리",
+  "bots.gallery.loading": "불러오는 중…",
+  "bots.gallery.safeModeBadge": "안전 모드 추가",
+  "bots.gallery.addBtn": "추가",
+  "bots.gallery.preparing": "준비 중…",
+  "bots.gallery.loadError": "템플릿 목록을 불러오지 못했습니다.",
+  "bots.gallery.installTitle": "{name} 추가",
+  "bots.gallery.installSafeModeNote":
+    "안전 모드로 추가됩니다. 실행 전 항상 확인하며 예약 작업은 일시정지 상태로 시작합니다.",
+  "bots.gallery.packDescriptionLabel": "봇 설명",
+  "bots.workspace.descriptionLabel": "설명",
+  "bots.workspace.startersHeading": "시작 프롬프트 (클릭하면 입력창에 채워집니다)",
+  "bots.pack.research_watch.title": "자료 조사·모니터링 봇",
+  "bots.pack.research_watch.summary":
+    "허용된 피드와 문서의 변화를 LLM 호출 없이 감지하고, 출처를 밝힌 조사 보고서를 작성합니다.",
+  "bots.pack.research_watch.starter1":
+    "등록된 피드에서 최근 바뀐 내용을 출처와 함께 요약해 주세요.",
+  "bots.pack.research_watch.starter2":
+    "최근 변경 사항을 정리한 조사 보고서 초안을 만들고, 확인되지 않은 항목을 따로 표시해 주세요.",
+  "bots.pack.content_studio.title": "콘텐츠 스튜디오 봇",
+  "bots.pack.content_studio.summary":
+    "정해진 플랫폼 규칙에 맞춰 멀티 슬라이드 카드뉴스, PDF 발표 자료, 소셜 초안을 만듭니다. 모든 결과물은 사람의 검수 승인을 거쳐야 합니다.",
+  "bots.pack.content_studio.starter1":
+    "새 기능 안내용 5장 카드뉴스 구성안과 본문 초안을 만들어 주세요.",
+  "bots.pack.content_studio.starter2": "검수용 PDF 발표 자료 초안을 정리해 주세요.",
+  "bots.pack.inbox_triage.title": "받은함·일정 초안 봇",
+  "bots.pack.inbox_triage.summary":
+    "확인된 메일 스레드를 읽고 사람이 검토할 회신 초안만 작성합니다. 외부 전송 권한이 없어 메일을 직접 보낼 수 없습니다.",
+  "bots.pack.inbox_triage.starter1":
+    "읽지 않은 스레드를 긴급도순으로 정리하고 답장이 필요한 항목을 알려 주세요.",
+  "bots.pack.inbox_triage.starter2": "오늘 우선 처리할 메일의 회신 초안을 작성해 주세요.",
+  "bots.pack.ops_incident.title": "운영·장애 분류 봇",
+  "bots.pack.ops_incident.summary":
+    "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩 조정 봇을 거쳐 af에 위임합니다.",
+  "bots.pack.ops_incident.starter1":
+    "최근 알림 로그를 시간순으로 정리해 장애 원인과 근거를 요약해 주세요.",
+  "bots.pack.ops_incident.starter2":
+    "장애 보고서 초안을 작성하고 af에 넘길 코드 수정 요청서를 정리해 주세요.",
+  "bots.pack.data_analyst.title": "데이터 분석 봇",
+  "bots.pack.data_analyst.summary":
+    "격리된 SQLite 환경에서 표 데이터를 분석하고, 합계를 대조한 CSV 파일과 Bot Page 보고서를 만듭니다.",
+  "bots.pack.data_analyst.starter1":
+    "SQLite에서 최근 CSV 데이터의 일별 합계와 누락 항목을 대조해 주세요.",
+  "bots.pack.data_analyst.starter2":
+    "최근 내보낸 데이터로 주요 지표 요약과 Bot Page 초안을 만들어 주세요.",
+  "bots.pack.coding_coordinator.title": "코딩 조정 봇",
+  "bots.pack.coding_coordinator.summary":
+    "저장소를 읽기 전용으로 살펴보고, 직접 git을 수정하지 않은 채 코딩 작업을 af에 위임합니다. 완료는 검증된 run.done 영수증이 확인될 때만 인정합니다.",
+  "bots.pack.coding_coordinator.starter1":
+    "저장소를 읽기 전용으로 점검하고 af에 위임할 작업 요약과 수락 기준을 작성해 주세요.",
+  "bots.pack.coding_coordinator.starter2":
+    "열린 PR과 CI 상태를 확인하고 run.done이 완료된 작업만 정리해 주세요.",
+  "bots.pack.tinkerbot.title": "TinkerBot (HTTP 도구 명세 작성)",
+  "bots.pack.tinkerbot.summary":
+    "선언형 HTTP 도구 명세 초안을 작성합니다. 생성된 결과물은 사람이 직접 검수해 승인하기 전까지 실행되지 않는 비활성 상태로 유지됩니다.",
+  "bots.pack.tinkerbot.starter1":
+    "공개 HTTPS API를 조회하는 읽기 전용 HTTP 도구 명세 초안을 작성해 주세요.",
+  "bots.pack.tinkerbot.starter2":
+    "제안된 HTTP 도구 명세의 입력·출력 스키마와 필요한 시크릿 항목을 점검해 주세요.",
+  "bots.pack.eggbot.title": "Dr. Eggbot (0-LLM 루틴 진단)",
+  "bots.pack.eggbot.summary":
+    "LLM 호출 0회로 사용량과 루틴 실행 기록을 진단합니다. 사전 확인 추가, SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
+  "bots.pack.eggbot.starter1":
+    "LLM 호출 0회로 루틴 실행 기록을 점검하고 불필요한 반복 호출을 찾아 주세요.",
+  "bots.pack.eggbot.starter2":
+    "최근 토큰 사용량과 큰 CSV 처리 기록을 분석해 절감 방안을 정리해 주세요.",
 };
