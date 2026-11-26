@@ -142,4 +142,70 @@ final class TailscalePairingTests: XCTestCase {
         XCTAssertNil(profile.agUiStreamURL(botId: "..", runId: nil))
         XCTAssertNil(profile.agUiStreamURL(botId: "", runId: nil))
     }
+
+    func testRedactedPairingSummaryNeverLeaksRawTokenOrCode() throws {
+        let tokenSecret = "cds_super_secret_token_987654"
+        let tokenURI = "agentflow://pair?host=https://desk.tail91a.ts.net&token=\(tokenSecret)&scope=mobile:standard"
+        let tokenPayload = try PairingUriParser.parse(tokenURI)
+        let tokenPending = PendingPairingConfirmation(rawURI: tokenURI, payload: tokenPayload, existingProfile: nil)
+        XCTAssertEqual(tokenPending.redactedSummaryURI, "agentflow-pair://v1?host=https://desk.tail91a.ts.net")
+        XCTAssertFalse(tokenPending.redactedSummaryURI.contains(tokenSecret))
+        XCTAssertFalse(tokenPending.redactedSummaryURI.contains("token="))
+
+        let codeSecret = "afp_secret_code_555"
+        let codeURI = "afdesk-pair://v1?url=http://127.0.0.1:4317&code=\(codeSecret)&env=host-1&scope=mobile:readonly"
+        let codePayload = try PairingUriParser.parse(codeURI)
+        let codePending = PendingPairingConfirmation(rawURI: codeURI, payload: codePayload, existingProfile: nil)
+        XCTAssertEqual(codePending.redactedSummaryURI, "agentflow-pair://v1?host=http://127.0.0.1:4317")
+        XCTAssertFalse(codePending.redactedSummaryURI.contains(codeSecret))
+        XCTAssertFalse(codePending.redactedSummaryURI.contains("code="))
+    }
+
+    func testManualPairingUriBuilderValidatesAndDetectsTokenVsCode() throws {
+        let codeURI = try PairingUriParser.buildManualPairingURI(
+            host: "https://desk.tail91a.ts.net",
+            credential: "afp_123456",
+            scope: .readonly
+        )
+        let parsedCode = try PairingUriParser.parse(codeURI)
+        XCTAssertEqual(parsedCode.primaryURL.absoluteString, "https://desk.tail91a.ts.net")
+        XCTAssertEqual(parsedCode.pairingCode, "afp_123456")
+        XCTAssertNil(parsedCode.bearerToken)
+        XCTAssertEqual(parsedCode.scope, .readonly)
+
+        let tokenURI = try PairingUriParser.buildManualPairingURI(
+            host: "http://127.0.0.1:4317",
+            credential: "cds_local_session_1",
+            scope: .standard
+        )
+        let parsedToken = try PairingUriParser.parse(tokenURI)
+        XCTAssertEqual(parsedToken.primaryURL.absoluteString, "http://127.0.0.1:4317")
+        XCTAssertEqual(parsedToken.bearerToken, "cds_local_session_1")
+        XCTAssertNil(parsedToken.pairingCode)
+
+        XCTAssertThrowsError(try PairingUriParser.buildManualPairingURI(host: "   ", credential: "afp_1")) { error in
+            XCTAssertEqual(error as? PairingParseError, .missingHost)
+        }
+        XCTAssertThrowsError(try PairingUriParser.buildManualPairingURI(host: "https://desk.tail.ts.net", credential: "")) { error in
+            XCTAssertEqual(error as? PairingParseError, .missingCredential)
+        }
+        XCTAssertThrowsError(try PairingUriParser.buildManualPairingURI(host: "https://evil.example", credential: "afp_1")) { error in
+            XCTAssertEqual(error as? PairingParseError, .externalHostNotAllowed("evil.example"))
+        }
+    }
+
+    func testPairingCompletionGateRequiresBiometricsOnHardwareAndAllowsFallbackWithoutSecureEnclave() {
+        XCTAssertFalse(
+            PairingVerification.canCompletePairing(biometricRegistered: false, hardwareSecureEnclaveAvailable: true)
+        )
+        XCTAssertTrue(
+            PairingVerification.canCompletePairing(biometricRegistered: true, hardwareSecureEnclaveAvailable: true)
+        )
+        XCTAssertTrue(
+            PairingVerification.canCompletePairing(biometricRegistered: false, hardwareSecureEnclaveAvailable: false)
+        )
+        XCTAssertTrue(
+            PairingVerification.canCompletePairing(biometricRegistered: true, hardwareSecureEnclaveAvailable: false)
+        )
+    }
 }

@@ -92,6 +92,7 @@ public struct RootView: View {
         .sheet(isPresented: $router.isPairingPresented, onDismiss: { stores.connection.send(.cancelPendingPairing) }) {
             PairingFlowView(
                 connection: stores.connection,
+                hardwareSecureEnclaveAvailable: stores.isHardwareSecureEnclaveAvailable,
                 onRegisterBiometrics: stores.registerBiometrics,
                 onRequestNotifications: stores.requestNotificationPermission,
                 onClose: {
@@ -99,6 +100,7 @@ public struct RootView: View {
                     stores.refreshAll()
                 }
             )
+            .presentationCornerRadius(AgentFlowRadius.xl2)
         }
         .task {
             stores.refreshAll()

@@ -230,6 +230,10 @@ public struct PendingPairingConfirmation: Identifiable, Sendable, Equatable, Has
     public var willOverwriteExistingProfile: Bool {
         existingProfile != nil
     }
+
+    public var redactedSummaryURI: String {
+        PairingVerification.redactedSummaryURI(for: payload)
+    }
 }
 
 public enum PairingParseError: Error, Sendable, Equatable, LocalizedError {
@@ -382,6 +386,37 @@ public enum PairingUriParser {
             throw PairingParseError.invalidHostURL(raw)
         }
         return url
+    }
+
+    /// Builds and validates an `agentflow://pair` URI from manual host and credential fields.
+    public static func buildManualPairingURI(
+        host: String,
+        credential: String,
+        isBearerToken: Bool? = nil,
+        scope: MobileScope = .standard
+    ) throws -> String {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty else {
+            throw PairingParseError.missingHost
+        }
+        let trimmedCredential = credential.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCredential.isEmpty else {
+            throw PairingParseError.missingCredential
+        }
+        let treatAsToken = isBearerToken ?? trimmedCredential.hasPrefix("cds_")
+        var components = URLComponents()
+        components.scheme = "agentflow"
+        components.host = "pair"
+        components.queryItems = [
+            URLQueryItem(name: "host", value: trimmedHost),
+            URLQueryItem(name: treatAsToken ? "token" : "code", value: trimmedCredential),
+            URLQueryItem(name: "scope", value: scope.rawValue)
+        ]
+        guard let uri = components.string else {
+            throw PairingParseError.invalidURI
+        }
+        _ = try parse(uri)
+        return uri
     }
 }
 

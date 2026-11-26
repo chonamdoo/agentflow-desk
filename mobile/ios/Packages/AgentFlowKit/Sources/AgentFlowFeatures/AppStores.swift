@@ -290,6 +290,10 @@ public final class AppStores {
         halt.send(.refresh)
     }
 
+    public var isHardwareSecureEnclaveAvailable: Bool {
+        signer.isHardwareSecureEnclaveAvailable
+    }
+
     public func authenticate(reason: String) async -> Bool {
         if case .success = await biometrics.authenticate(reason: reason) { return true }
         return false

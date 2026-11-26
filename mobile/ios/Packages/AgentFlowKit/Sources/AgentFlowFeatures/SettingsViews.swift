@@ -230,6 +230,7 @@ public struct SettingsView: View {
             }
         }
         .presentationDetents([.medium])
+        .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 
     private static var versionString: String {
@@ -246,7 +247,9 @@ public struct SettingsView: View {
         VStack(spacing: 0) {
             ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                 row.padding(.horizontal, AgentFlowSpace.u3)
-                if index < rows.count - 1 { Divider().overlay(palette.line2) }
+                if index < rows.count - 1 {
+                    Rectangle().fill(palette.line).frame(height: 1)
+                }
             }
         }
         .agentFlowCard()
@@ -265,9 +268,11 @@ public struct SettingsView: View {
     }
 
     private func navRow(_ title: String, subtitle: String, action: @escaping () -> Void, palette: AgentFlowPalette) -> some View {
-        Button(action: action) { NavRowLabel(title: title, subtitle: subtitle) }
-            .buttonStyle(.plain)
-            .agentFlowCard()
+        Button(action: action) {
+            NavRowLabel(title: title, subtitle: subtitle)
+                .agentFlowCard()
+        }
+        .buttonStyle(TactileCardButtonStyle())
     }
 }
 

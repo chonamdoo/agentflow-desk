@@ -68,7 +68,7 @@ public struct ThreadsView: View {
                         .frame(minHeight: 56)
                         .agentFlowCard()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileCardButtonStyle())
                 }
 
                 if !state.rooms.isEmpty {
