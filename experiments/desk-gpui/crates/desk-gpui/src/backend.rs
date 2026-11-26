@@ -1660,7 +1660,7 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         let turn_time = format_iso_hhmm(&turn.started_at);
         let status_suffix = match turn.status {
             TurnStatus::Failed => Some("실패"),
-            TurnStatus::Interrupted => Some("중단됨"),
+            TurnStatus::Interrupted => Some("종료됨"),
             _ => None,
         };
         let meta = match (turn_time, status_suffix) {

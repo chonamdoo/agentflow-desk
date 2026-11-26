@@ -1862,8 +1862,8 @@ fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
 fn humanize_task_origin(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "cli" | "terminal" => "터미널 CLI",
-        "home" => "홈에서 위임",
-        "bot" => "봇 위임",
+        "home" => "작업 맡기기",
+        "bot" => "봇 작업 맡기기",
         _ => "앱 대화",
     }
 }
@@ -2105,9 +2105,9 @@ impl DeskApp {
         let show_stop =
             (in_home || in_project) && thread_ready && can_stop_session(&thread_status);
         let (status_glyph, status_label, status_tone) = if self.bots_estop {
-            ("⊘", "전역 정지", StatusTone::Failed)
+            ("⊘", "전체 봇 멈춤", StatusTone::Failed)
         } else if self.server_error.is_some() {
-            ("●", "연결 대기", StatusTone::Needs)
+            ("●", "다시 연결 중…", StatusTone::Needs)
         } else if show_interrupt || self.total_working_count() > 0 {
             ("●", "작동 중", StatusTone::Running)
         } else {
@@ -2175,7 +2175,7 @@ impl DeskApp {
                     .whitespace_nowrap()
                     .text_size(px(12.0))
                     .text_color(rgb(palette.text_disabled))
-                    .child("바로 말하기 · 필요한 프로젝트에 자동 위임"),
+                    .child("바로 말하기 · 필요한 프로젝트에 작업 맡기기"),
             );
         } else if in_project
             && let Some(branch) = project_branch
@@ -2218,7 +2218,7 @@ impl DeskApp {
                         this.thread_pane.read(cx).trigger_interrupt();
                     }))
                     .child(top_highlight_hairline(palette, false))
-                    .child("일시 중단"),
+                    .child("답변 멈추기"),
             );
         }
 
@@ -2239,7 +2239,7 @@ impl DeskApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.thread_pane.read(cx).trigger_stop();
                     }))
-                    .child("중단"),
+                    .child("작업 끝내기"),
             );
         }
 
@@ -2531,9 +2531,9 @@ impl DeskApp {
                         this.backend.toggle_bots_estop(!estop_active);
                     }))
                     .child(if estop_active {
-                        "⊘ 정지 해제"
+                        "⊘ 전체 봇 다시 켜기"
                     } else {
-                        "■ 전역 정지"
+                        "■ 전체 봇 멈춤"
                     }),
             );
 
@@ -3424,7 +3424,7 @@ impl DeskApp {
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.text_primary))
-                                            .child("전역 정지"),
+                                            .child("전체 봇 멈춤"),
                                     )
                                     .child(estop_badge),
                             )
@@ -3467,9 +3467,9 @@ impl DeskApp {
                                 this.backend.toggle_bots_estop(!estop_active);
                             }))
                             .child(if estop_active {
-                                "전역 정지 해제"
+                                "전체 봇 다시 켜기"
                             } else {
-                                "전역 정지 켜기"
+                                "전체 봇 멈춤 켜기"
                             }),
                     ),
             )
@@ -3524,7 +3524,7 @@ impl DeskApp {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text_secondary))
-                            .child("고급 · 진단"),
+                            .child("문제 해결 정보"),
                     )
                     .child(
                         div()
@@ -3827,13 +3827,11 @@ fn resolve_context_label(
     }
 }
 
-fn status_bar_connection_copy(has_error: bool, is_standalone: bool) -> &'static str {
+fn status_bar_connection_copy(has_error: bool, _is_standalone: bool) -> &'static str {
     if has_error {
-        "연결 대기"
-    } else if is_standalone {
-        "준비됨 · 단독 서버"
+        "다시 연결 중…"
     } else {
-        "준비됨 · 서버 연결됨"
+        "연결됨"
     }
 }
 
@@ -4214,16 +4212,10 @@ mod tests {
 
     #[test]
     fn status_bar_and_diff_visibility_rules_match_adr0005_defaults() {
-        assert_eq!(
-            status_bar_connection_copy(false, true),
-            "준비됨 · 단독 서버"
-        );
-        assert_eq!(
-            status_bar_connection_copy(false, false),
-            "준비됨 · 서버 연결됨"
-        );
-        assert_eq!(status_bar_connection_copy(true, true), "연결 대기");
-        assert_eq!(status_bar_connection_copy(true, false), "연결 대기");
+        assert_eq!(status_bar_connection_copy(false, true), "연결됨");
+        assert_eq!(status_bar_connection_copy(false, false), "연결됨");
+        assert_eq!(status_bar_connection_copy(true, true), "다시 연결 중…");
+        assert_eq!(status_bar_connection_copy(true, false), "다시 연결 중…");
 
         assert!(should_show_diff_after_load(true, None, 0));
         assert!(should_show_diff_after_load(true, Some(false), 0));

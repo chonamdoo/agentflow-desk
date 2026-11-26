@@ -62,9 +62,15 @@ impl BotApprovalMode {
     pub fn from_bot(approval_mode: Option<&str>, autonomy_level: u8) -> Self {
         if let Some(raw) = approval_mode {
             match raw.trim().to_ascii_lowercase().as_str() {
-                "ask_every_time" | "ask" | "manual" | "매번 묻기" => return Self::AskEveryTime,
-                "auto_review" | "review" | "policy" | "자동 검토" => return Self::AutoReview,
-                "do_not_ask" | "auto" | "preapproved" | "묻지 않음" => return Self::DoNotAsk,
+                "ask_every_time" | "ask" | "manual" | "매번 묻기" | "매번 확인" => {
+                    return Self::AskEveryTime;
+                }
+                "auto_review" | "review" | "policy" | "자동 검토" | "위험할 때만 확인" => {
+                    return Self::AutoReview;
+                }
+                "do_not_ask" | "auto" | "preapproved" | "묻지 않음" | "바로 실행" => {
+                    return Self::DoNotAsk;
+                }
                 _ => {}
             }
         }
@@ -77,9 +83,9 @@ impl BotApprovalMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::AskEveryTime => "매번 묻기",
-            Self::AutoReview => "자동 검토",
-            Self::DoNotAsk => "묻지 않음",
+            Self::AskEveryTime => "매번 확인",
+            Self::AutoReview => "위험할 때만 확인",
+            Self::DoNotAsk => "바로 실행",
         }
     }
 
@@ -92,7 +98,7 @@ impl BotApprovalMode {
                 "제안된 실제 도구와 대상을 정책으로 검토해 허용·확인·거부를 결정합니다."
             }
             Self::DoNotAsk => {
-                "사전 허용한 행동과 대상만 추가 확인을 생략합니다. 필수 안전 가드는 그대로 유지됩니다."
+                "사전 허용한 행동과 대상만 추가 확인을 생략합니다. 필수 안전 규칙은 그대로 유지됩니다."
             }
         }
     }
@@ -227,7 +233,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
         pack_id: "ops_incident",
         canonical_role: "ops_incident",
         title: "운영·장애 분류 봇",
-        summary: "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩 조정 봇을 거쳐 검증 작업으로 위임합니다.",
+        summary: "알림 로그와 운영 문서를 대조해 장애 보고서를 작성하고, 코드 수정은 코딩 조정 봇을 거쳐 검증 작업으로 맡깁니다.",
         starters: [
             "최근 알림 로그를 시간순으로 정리해 장애 원인과 근거를 요약해 주세요.",
             "장애 보고서 초안을 작성하고 코드 수정 요청서를 정리해 주세요.",
@@ -247,7 +253,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
         pack_id: "coding_coordinator",
         canonical_role: "coding",
         title: "코딩 조정 봇",
-        summary: "등록된 저장소를 읽기 전용으로 살펴보고, 필요한 코드 수정 작업을 위임합니다. 완료는 검증 결과가 확인될 때만 인정합니다.",
+        summary: "등록된 저장소를 읽기 전용으로 살펴보고, 필요한 코드 수정 작업을 맡깁니다. 완료는 검증 결과가 확인될 때만 인정합니다.",
         starters: [
             "등록된 저장소를 읽기 전용으로 점검하고 수정 작업 요약과 수락 기준을 작성해 주세요.",
             "열린 PR과 CI 상태를 확인하고 검증이 완료된 작업만 정리해 주세요.",
@@ -266,7 +272,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
     BuiltinPackCopy {
         pack_id: "eggbot",
         canonical_role: "ops_doctor",
-        title: "Dr. Eggbot (0-LLM 루틴 진단)",
+        title: "Dr. Eggbot (자동 점검 봇)",
         summary: "LLM 호출 0회로 사용량과 루틴 실행 기록을 진단합니다. 사전 확인 추가, SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
         starters: [
             "LLM 호출 0회로 루틴 실행 기록을 점검하고 불필요한 반복 호출을 찾아 주세요.",
@@ -275,7 +281,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
     },
 ];
 
-const FALLBACK_ALIASES: [(&str, &str); 17] = [
+const FALLBACK_ALIASES: [(&str, &str); 18] = [
     ("research & watch bot", "research_watch"),
     ("자료 조사·모니터링 봇", "research_watch"),
     ("content studio bot", "content_studio"),
@@ -293,6 +299,7 @@ const FALLBACK_ALIASES: [(&str, &str); 17] = [
     ("tinkerbot (http 도구 명세 작성)", "tinkerbot"),
     ("dr. eggbot (0-llm routine doctor)", "eggbot"),
     ("dr. eggbot (0-llm 루틴 진단)", "eggbot"),
+    ("dr. eggbot (자동 점검 봇)", "eggbot"),
 ];
 
 fn normalize_identifier(raw: &str) -> String {
@@ -349,7 +356,7 @@ pub struct WalkthroughStageSummary {
 
 const PIPELINE_STAGES: [(&str, &str, &str, StatusTone); 5] = [
     ("entry", "본체", "봇 기본 지침", StatusTone::Running),
-    ("guard", "가드", "승인 방식에서 설정", StatusTone::Failed),
+    ("guard", "안전 규칙", "확인 기준에서 설정", StatusTone::Failed),
     ("module", "실행", "작업 실행 시 생성", StatusTone::Done),
     ("store", "산출물", "완료 산출물·증거", StatusTone::Sealed),
     ("ui", "페이지", "생성된 결과 페이지", StatusTone::Needs),
@@ -395,7 +402,7 @@ fn nodes_for_walkthrough_stage<'a>(
 fn walkthrough_kind_label(kind: &str) -> &'static str {
     match kind.trim().to_ascii_lowercase().as_str() {
         "entry" => "본체",
-        "guard" => "가드",
+        "guard" => "안전 규칙",
         "module" => "실행",
         "store" => "산출물",
         "ui" => "페이지",
@@ -536,7 +543,7 @@ fn bot_role_subtitle(bot: &BotListItemView) -> &str {
         "data_analysis" => "데이터 분석 · 리포트",
         "coding" => "코딩 조정 · 전 프로젝트 재사용",
         "tool_builder" => "HTTP 도구 명세",
-        "ops_doctor" => "0-LLM 루틴 진단",
+        "ops_doctor" => "자동 점검 봇",
         _ if !bot.role.trim().is_empty() => bot.role.as_str(),
         _ => "전 프로젝트 재사용 봇",
     }
@@ -592,17 +599,17 @@ fn badge_for_bot_state(state: &str) -> StatusBadgeSpec {
         },
         "paused" => StatusBadgeSpec {
             glyph: "⏸",
-            label: "일시정지",
+            label: "멈춤",
             tone: StatusTone::Refusal,
         },
         "estopped" => StatusBadgeSpec {
             glyph: "⊘",
-            label: "비상 정지",
+            label: "전체 봇 멈춤",
             tone: StatusTone::Failed,
         },
         "archived" => StatusBadgeSpec {
             glyph: "▣",
-            label: "보관됨",
+            label: "숨김",
             tone: StatusTone::Refusal,
         },
         "error" | "failed" => StatusBadgeSpec {
@@ -666,7 +673,7 @@ fn badge_for_run_state(state: &str) -> StatusBadgeSpec {
         },
         "estopped" => StatusBadgeSpec {
             glyph: "⊘",
-            label: "비상 정지",
+            label: "전체 봇 멈춤",
             tone: StatusTone::Failed,
         },
         "failed" | "error" | "blocked" => StatusBadgeSpec {
@@ -2468,7 +2475,7 @@ impl BotsPane {
         );
         let paused = is_bot_paused(bot);
         let next_state = if paused { "active" } else { "paused" }.to_string();
-        let toggle_label = if paused { "재개" } else { "일시정지" };
+        let toggle_label = if paused { "다시 켜기" } else { "이 봇 멈추기" };
         let bot_id = bot.bot_id.clone();
         let on_toggle_state = self.callbacks.on_toggle_state.clone();
         let busy = self.busy;
@@ -2537,7 +2544,6 @@ impl BotsPane {
 
         let approval_mode =
             BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_toggle_estop = self.callbacks.on_toggle_estop.clone();
         let estop_active = self.estop_active;
         let next_estop = !estop_active;
@@ -2598,29 +2604,7 @@ impl BotsPane {
                         .on_click(move |_, _, _| {
                             toggle_estop(next_estop);
                         })
-                        .child("⊘ 비상 정지 해제"),
-                )
-            })
-            .when(!estop_active, |d| {
-                let toggle_estop = on_toggle_estop.clone();
-                d.child(
-                    div()
-                        .id("bots-estop-btn")
-                        .px(px(9.0))
-                        .py(px(5.0))
-                        .rounded(px(8.0))
-                        .bg(danger_bg)
-                        .border_1()
-                        .border_color(danger_border)
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(danger_fg)
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            toggle_estop(next_estop);
-                        })
-                        .child("비상 정지"),
+                        .child("⊘ 전체 봇 다시 켜기"),
                 )
             })
             .child(
@@ -2983,7 +2967,7 @@ impl BotsPane {
                                     .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| on_open_confirm())
-                                    .child("확인하러 가기"),
+                                    .child("내용 보고 승인하기"),
                             )
                             .child(
                                 div()
@@ -3176,11 +3160,11 @@ impl BotsPane {
         let current_text = self.composer.text().to_string();
 
         let placeholder: SharedString = if self.estop_active || is_bot_estopped(bot) {
-            "비상 정지가 활성화되어 요청이 잠겨 있습니다.".into()
+            "전체 봇 멈춤이 켜져 있어 요청이 잠겨 있습니다.".into()
         } else if is_bot_archived(bot) {
-            "보관된 봇입니다. 상단에서 재개한 뒤 말씀해 주세요.".into()
+            "숨김 상태의 봇입니다. 상단에서 다시 켠 뒤 말씀해 주세요.".into()
         } else if is_bot_paused(bot) {
-            "일시정지된 봇입니다. 상단에서 재개한 뒤 말씀해 주세요.".into()
+            "멈춤 상태의 봇입니다. 상단에서 다시 켠 뒤 말씀해 주세요.".into()
         } else {
             format!("{}에게 바로 말해보세요…", display_bot_title(bot)).into()
         };
@@ -3323,9 +3307,9 @@ impl BotsPane {
 
         if self.estop_active || is_bot_estopped(bot) {
             left_hints =
-                left_hints.child(status_pill(palette, "⊘", "비상 정지 활성", StatusTone::Failed));
+                left_hints.child(status_pill(palette, "⊘", "전체 봇 멈춤", StatusTone::Failed));
         } else if is_bot_archived(bot) {
-            left_hints = left_hints.child(status_pill(palette, "▣", "보관됨", StatusTone::Refusal));
+            left_hints = left_hints.child(status_pill(palette, "▣", "숨김", StatusTone::Refusal));
         } else if is_bot_paused(bot) {
             left_hints = left_hints.child(status_pill(
                 palette,
@@ -3582,7 +3566,7 @@ impl BotsPane {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
-                            .child("승인 방식 (행동 단위)"),
+                            .child("확인 기준"),
                     )
                     .child(
                         div()
@@ -3634,7 +3618,7 @@ impl BotsPane {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
-                            .child("고급 · 진단"),
+                            .child("문제 해결 정보"),
                     )
                     .child(
                         div()
@@ -3709,7 +3693,7 @@ impl BotsPane {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg3))
-                    .child("5단계 워크스루"),
+                    .child("작업 진행 단계"),
             )
             .child(
                 div()
@@ -4633,7 +4617,7 @@ fn render_inspector_summary_card(
             false,
         ))
         .child(render_inspector_kv_row(
-            "승인 방식",
+            "확인 기준",
             div()
                 .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -4862,7 +4846,7 @@ mod tests {
             ("data_analyst", "데이터 분석 봇"),
             ("coding_coordinator", "코딩 조정 봇"),
             ("tinkerbot", "TinkerBot (HTTP 도구 명세 작성)"),
-            ("eggbot", "Dr. Eggbot (0-LLM 루틴 진단)"),
+            ("eggbot", "Dr. Eggbot (자동 점검 봇)"),
         ];
         for (template_id, expected_title) in cases {
             let bot = sample_bot("b1", "Custom Name", "any_role", Some(template_id), "active");
@@ -5043,7 +5027,7 @@ mod tests {
             empty.map(|s| (s.kind, s.label, s.hint, s.count)),
             [
                 ("entry", "본체", "봇 기본 지침", 0),
-                ("guard", "가드", "승인 방식에서 설정", 0),
+                ("guard", "안전 규칙", "확인 기준에서 설정", 0),
                 ("module", "실행", "작업 실행 시 생성", 0),
                 ("store", "산출물", "완료 산출물·증거", 0),
                 ("ui", "페이지", "생성된 결과 페이지", 0),
@@ -5151,10 +5135,10 @@ mod tests {
         assert!(is_bot_paused(&archived_bot));
 
         assert_eq!(badge_for_bot_state("active").tone, StatusTone::Done);
-        assert_eq!(badge_for_bot_state("paused").label, "일시정지");
-        assert_eq!(badge_for_bot_state("estopped").label, "비상 정지");
+        assert_eq!(badge_for_bot_state("paused").label, "멈춤");
+        assert_eq!(badge_for_bot_state("estopped").label, "전체 봇 멈춤");
         assert_eq!(badge_for_bot_state("estopped").tone, StatusTone::Failed);
-        assert_eq!(badge_for_bot_state("archived").label, "보관됨");
+        assert_eq!(badge_for_bot_state("archived").label, "숨김");
         assert_eq!(badge_for_bot_state("archived").tone, StatusTone::Refusal);
 
         let mut composer = ComposerBuffer::new();
@@ -5192,7 +5176,7 @@ mod tests {
         assert_eq!(quiet.tone, StatusTone::Idle);
 
         let estopped_run = badge_for_run_state("ESTOPPED");
-        assert_eq!(estopped_run.label, "비상 정지");
+        assert_eq!(estopped_run.label, "전체 봇 멈춤");
         assert_eq!(estopped_run.tone, StatusTone::Failed);
 
         let done_run = badge_for_run_state("DONE");
@@ -5210,11 +5194,11 @@ mod tests {
 
     #[test]
     fn inspector_autonomy_labels_tier_and_safety_banner_match_spec() {
-        assert_eq!(autonomy_mode_label(0), "매번 묻기");
-        assert_eq!(autonomy_mode_label(1), "자동 검토");
-        assert_eq!(autonomy_mode_label(2), "묻지 않음");
-        assert_eq!(autonomy_mode_label(3), "묻지 않음");
-        assert_eq!(autonomy_mode_label(9), "묻지 않음");
+        assert_eq!(autonomy_mode_label(0), "매번 확인");
+        assert_eq!(autonomy_mode_label(1), "위험할 때만 확인");
+        assert_eq!(autonomy_mode_label(2), "바로 실행");
+        assert_eq!(autonomy_mode_label(3), "바로 실행");
+        assert_eq!(autonomy_mode_label(9), "바로 실행");
 
         assert_eq!(autonomy_tone(0), StatusTone::Needs);
         assert_eq!(autonomy_tone(1), StatusTone::Running);
@@ -5328,7 +5312,7 @@ mod tests {
         assert_eq!(roster_status_badge(&bot, &waiting).tone, StatusTone::Needs);
 
         bot.state = "paused".into();
-        assert_eq!(roster_status_badge(&bot, &running).label, "일시정지");
+        assert_eq!(roster_status_badge(&bot, &running).label, "멈춤");
         assert_eq!(
             roster_status_badge(&bot, &running).tone,
             StatusTone::Refusal

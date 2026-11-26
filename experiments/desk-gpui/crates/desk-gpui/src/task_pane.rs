@@ -58,7 +58,7 @@ pub struct ProjectLiveBadge {
 pub fn project_live_status_badge(project: &ProjectSidebarItem) -> Option<ProjectLiveBadge> {
     if project.held {
         return Some(ProjectLiveBadge {
-            label: "보류됨".to_string(),
+            label: "잠김".to_string(),
             tone: StatusTone::Failed,
         });
     }
@@ -86,7 +86,7 @@ pub fn project_live_status_badge(project: &ProjectSidebarItem) -> Option<Project
 pub fn bot_live_status_badge(bot: &BotSidebarItem) -> Option<ProjectLiveBadge> {
     if bot.estopped {
         return Some(ProjectLiveBadge {
-            label: "비상 정지".to_string(),
+            label: "전체 봇 멈춤".to_string(),
             tone: StatusTone::Failed,
         });
     }
@@ -104,7 +104,7 @@ pub fn bot_live_status_badge(bot: &BotSidebarItem) -> Option<ProjectLiveBadge> {
     }
     if bot.paused {
         return Some(ProjectLiveBadge {
-            label: "일시정지".to_string(),
+            label: "멈춤".to_string(),
             tone: StatusTone::Refusal,
         });
     }
@@ -773,12 +773,12 @@ fn session_status_spec(status: &str) -> StatusBadgeSpec {
         },
         "paused" => StatusBadgeSpec {
             glyph: "⏸",
-            label: "일시정지",
+            label: "멈춤",
             tone: StatusTone::Idle,
         },
         "stopped" | "closed" | "aborted" | "cancelled" | "interrupted" => StatusBadgeSpec {
             glyph: "✕",
-            label: "중단됨",
+            label: "종료됨",
             tone: StatusTone::Refusal,
         },
         _ => StatusBadgeSpec {
@@ -1890,7 +1890,7 @@ mod tests {
         assert_eq!(session_status_spec("running").label, "작업 중");
         assert_eq!(session_status_spec("idle").label, "대기");
         assert_eq!(session_status_spec("completed").label, "완료");
-        assert_eq!(session_status_spec("stopped").label, "중단됨");
+        assert_eq!(session_status_spec("stopped").label, "종료됨");
         assert_eq!(session_status_spec("waiting").label, "확인 필요");
     }
 
@@ -1959,7 +1959,7 @@ mod tests {
         };
         assert_eq!(
             project_live_status_badge(&held).map(|b| (b.label, b.tone)),
-            Some(("보류됨".to_string(), StatusTone::Failed))
+            Some(("잠김".to_string(), StatusTone::Failed))
         );
 
         let bot = BotSidebarItem {

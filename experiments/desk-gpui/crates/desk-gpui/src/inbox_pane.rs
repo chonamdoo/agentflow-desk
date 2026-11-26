@@ -711,7 +711,7 @@ fn render_inbox_detail(
                                 cx.notify();
                             }))
                             .child(icon_svg(IconName::Check, 13.0, Hsla::from(action_fg)))
-                            .child("이번만 승인"),
+                            .child("승인"),
                     )
                     .child(
                         div()
@@ -738,7 +738,7 @@ fn render_inbox_detail(
                                 cx.notify();
                             }))
                             .child(icon_svg(IconName::Close, 12.0, Hsla::from(danger_fg)))
-                            .child("거절하기"),
+                            .child("거절"),
                     )
                 })
                 .child(

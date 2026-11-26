@@ -1218,7 +1218,7 @@ impl Render for ThreadPane {
                                         .on_click(move |_, _, _| {
                                             on_interrupt();
                                         })
-                                        .child("일시 중단"),
+                                        .child("답변 멈추기"),
                                 )
                             })
                             .when(show_stop, |d| {
@@ -1237,7 +1237,7 @@ impl Render for ThreadPane {
                                         .on_click(move |_, _, _| {
                                             on_stop_session();
                                         })
-                                        .child("중단"),
+                                        .child("작업 끝내기"),
                                 )
                             }),
                     ),

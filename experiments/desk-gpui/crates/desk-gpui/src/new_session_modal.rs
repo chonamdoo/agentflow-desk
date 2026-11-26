@@ -596,7 +596,7 @@ impl Render for NewSessionModal {
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("새 세션 · New Session"),
+                                    .child("새 작업 시작"),
                             )
                             .child(status_badge(
                                 palette,

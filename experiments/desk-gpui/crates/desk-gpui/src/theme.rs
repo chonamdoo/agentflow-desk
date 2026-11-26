@@ -775,12 +775,12 @@ pub fn badge_for_session_status(status: &str) -> StatusBadgeSpec {
         },
         "paused" => StatusBadgeSpec {
             glyph: "⏸",
-            label: "일시정지",
+            label: "멈춤",
             tone: StatusTone::Idle,
         },
         "stopped" | "closed" | "aborted" | "cancelled" | "interrupted" => StatusBadgeSpec {
             glyph: "✕",
-            label: "중단됨",
+            label: "종료됨",
             tone: StatusTone::Refusal,
         },
         _ => StatusBadgeSpec {
