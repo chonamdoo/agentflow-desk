@@ -4,3 +4,5 @@ upstream-license: app/LICENSE (MIT)
 note-584: cold-start executable discovery runs outside session scope. Provider launches retain their M1 C6 scope hooks and C7 route boundaries.
 upstream-unmerged: #576 @ef08d7b842560baf509bb434e02de958079f8307 (closed upstream; superseded by #592, retained for fork shell-command compatibility)
 upstream-unmerged: #604 @9390a1017e0a691edf8b6134983ca48a24cc2a5d
+upstream-unmerged: #676 @84cbe672502e6848640e876354edc7b18114969d
+upstream-unmerged: #677 @1b3421ff5213f1ac6cf93e3f08fbc4bbb8e73109

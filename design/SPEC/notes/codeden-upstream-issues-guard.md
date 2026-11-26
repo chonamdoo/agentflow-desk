@@ -1,8 +1,8 @@
-# CodeDen Upstream 이슈·PR(`#552`–`#671`) 전수 확인 및 예방 가드 명세
+# CodeDen Upstream 이슈·PR(`#552`–`#677`) 전수 확인 및 예방 가드 명세
 
 - **최종 갱신일**: 2026-11-26
-- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` (`0.7.10`, `2026-11-25T13:51:25Z`), **`#671`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#672`**. upstream `main` HEAD와 기존 열린 PR(`#596`, `#604`, `#645`, `#667`, `#668`, `#669`, `#670`, `#671`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
-- **포크 동기화 브랜치**: `feat/p5-deletable-harness-bots` (`app/UPSTREAM`: `upstream-commit: b0b2a5a8a5e938efe1675dad2889507155fc2b3a`, `upstream-unmerged`: `#576 @ef08d7b8` [closed upstream; superseded by `#592`], `#604 @9390a101`; `#646`은 `#664` 병합 완료로 `upstream-unmerged`에서 제거)
+- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` (`0.7.10`, `2026-11-25T13:51:25Z`), **`#677`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#678`**. upstream `main` HEAD와 기존 열린 PR(`#596`, `#604`, `#645`, `#667`, `#668`, `#669`, `#670`, `#671`, `#672`, `#674`, `#675`, `#676`, `#677`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
+- **포크 동기화 브랜치**: `swarm-upstream-677-676-6905e32f` (`app/UPSTREAM`: `upstream-commit: b0b2a5a8a5e938efe1675dad2889507155fc2b3a`, `upstream-unmerged`: `#576 @ef08d7b8` [closed upstream; superseded by `#592`], `#604 @9390a101`, `#676 @84cbe672`, `#677 @1b3421ff`; `#646`은 `#664` 병합 완료로 `upstream-unmerged`에서 제거)
 - **대상 저장소**: `agentflow-desk` (설계 7판 최종본 기준), `agentFlow` (`feat/afdesk-m0-integrated`), CodeDen 포크(`app/`, M1–M5)
 - **upstream 기준선**: `leonvanzyl/codeden` `main` @ `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` (`0.7.10`, `2026-11-25T13:51:25Z`) `[이슈 확인]`
 - **표기 원칙 (추론 금지)**:
@@ -545,6 +545,17 @@
     - **`#666` (`7c5ae340`, MERGED -> `0.7.10`)**, **`#656` (OPEN)**, **`#658` (OPEN)**: `SKIP` — `DEFAULT_AFDESK_FLAGS.factory = false`(`T9`)로 Factory 비활성.
     - **`#667` (`1c35c2ea`, OPEN, refs `#661`)**, **`#661` (OPEN)**: `SKIP` — AgentFlow 디자인 시스템 교체 작업과 충돌/대체됨(향후 WCAG 대비 테스트 하네스만 선택 참고 가능).
     - **`#645` (`09c15d63`, OPEN)**, **`#596` (`70fc3b02`, OPEN)**: `SKIP` — `headRefOid` 변동 없음; 각각 두 번째 코어 금지 및 프로젝트 상태 격리(`S-1`–`S-4`) 위반으로 제외 유지.
+
+- **신규 upstream 이슈·PR(`#672`–`#677`) 전수 감사 및 동기화 (2026-11-26, Cutoff `#677`, `main` @ `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` 변동 없음)** `[이슈 확인]` `[PR diff 확인]`:
+  - **반영 완료 (`APPLY / ADAPT`)**:
+    - **`#677` (`1b3421ff5213f1ac6cf93e3f08fbc4bbb8e73109`, OPEN)**: `APPLY` — `app/apps/server/src/services/usage/prices.ts`에 Codex `gpt-6.2-astra`(`$8 / $40 / $0.40 / $0`) 및 `gpt-6.2-sol`(`$2 / $10 / $0.10 / $0`) 단가 추가 및 `AS_OF = "2026-11-26"` 갱신, `app/apps/server/test/usage-units.test.ts` 검증, `app/changes/gpt-6.2-prices.md` 추가, `app/UPSTREAM`에 `upstream-unmerged: #677 @1b3421ff5213f1ac6cf93e3f08fbc4bbb8e73109` 고정.
+    - **`#676` (`84cbe672502e6848640e876354edc7b18114969d`, OPEN, fixes `#657`)**: `ADAPT` — (1) `app/apps/server/src/services/sessions/session-service.ts`의 `deliver()`에 `mayHaveStarted(error) && this.deps.repo.turnCount(session.id) > turnsBefore` 복구를 이식해 응답 지연으로 턴이 이미 시작된 전송을 `idle` 되돌림/중복 재전송/30s hold 없이 전달 완료 처리 (`outbox-delivery.test.ts`·`pm-untrusted-issues.test.ts` 갱신) (2) `enqueue()`에 비-사용자(`from !== "user"`) 동일 발신자·동일 입력 중복 대기 병합을 이식하되, **포크 필수 적응으로 중복 건너뜀 시에도 기존 대기 메시지의 `queuedMessageId`를 반환(절대 `undefined` 반환 금지)** 해 `app/apps/server/src/af/wake-provenance.ts` 계약을 보존 (3) `app/apps/web/src/components/thread/queued-messages.tsx`에 1분 이상 대기 시 `next waiting <age>`(10분 이상 `text-status-waiting`) 표시 및 `queued-messages.test.tsx` 추가 (4) `app/changes/657-queue-stall.md` 추가 및 `app/UPSTREAM`에 `upstream-unmerged: #676 @84cbe672502e6848640e876354edc7b18114969d` 고정. (`#657` 해소)
+  - **기반영 (`SKIP` — 포크에 이미 반영됨)**:
+    - **`#668`**, **`#669`**, **`#671`**: 이전 `#671` 동기화 웨이브에서 포크에 반영 완료.
+    - **`#675` (`fabf1a9ba8b344fede735ed536a3d34622a22a57`, OPEN)**: `SKIP (기반영)` — 트랜스크립트 턴 응답 시각 표시는 포크의 `#653`(`messageTimestamp()`)에 이미 반영 완료.
+  - **제외 (`REJECT` — Factory `T9` 비활성)**:
+    - **`#672` (`203dae46193d7f909693f4b111582689f97d7c28`, OPEN)**: `REJECT` — Factory 보류 이슈 및 병합 체크 수정. `DEFAULT_AFDESK_FLAGS.factory = false`(`T9`)로 Factory 비활성.
+    - **`#673` (이슈, OPEN)** / **`#674` (`b875741c2fc97bc80f630f0cd5424dd782570c35`, OPEN)**: `REJECT` — Factory 트리아지 결정 자동 종료 및 PM 인박스 해결 도구. Factory 비활성(`T9`) 및 `af` 단일 코어(`S-1`–`S-4`) 경계로 제외.
 
 - **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 23:18 KST 조회 watermark `#607`, 2026-11-23 `0.7.8` @ `1341dd14d9` 동기화, 2026-11-24 `0.7.9` @ `774f02fafa` + `#648` 후속 감사)**:
   - `main` HEAD: `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`)

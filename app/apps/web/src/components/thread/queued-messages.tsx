@@ -4,12 +4,17 @@ import { FileText, ListOrdered, Pencil, SendHorizontal, Square, Trash2 } from "l
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
+import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { attachmentGallery } from "@/lib/attachments";
+import { ageShort } from "@/lib/format";
 import { useSnapshotData } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
+import { cn } from "@/lib/utils";
+
+const LONG_WAIT_MS = 10 * 60_000;
 
 function attachmentName(attachment: Attachment): string {
   if (attachment.type === "file") return attachment.name ?? attachment.path;
@@ -222,7 +227,10 @@ export function QueuedMessages({ session, running }: { session: Session; running
     onSuccess: () => toast("Turn stopped"),
   });
   const canSteer = running && providerCanSteer;
+  const now = useNow();
   if (messages.length === 0) return null;
+  const next = messages[0]?.createdAt;
+  const waited = next ? now - Date.parse(next) : 0;
   const preview = messages
     .slice(0, 2)
     .map((m) => m.input.text.trim())
@@ -243,6 +251,17 @@ export function QueuedMessages({ session, running }: { session: Session; running
           <span className="min-w-0 flex-1 truncate">
             {preview ? `· ${preview}` : "· sent one at a time when the current turn ends"}
           </span>
+          {next && waited >= 60_000 && (
+            <span
+              className={cn(
+                "shrink-0 tabular-nums",
+                waited >= LONG_WAIT_MS && "font-medium text-status-waiting",
+              )}
+              title={`The next message was queued ${new Date(next).toLocaleString()}`}
+            >
+              next waiting {ageShort(next, now)}
+            </span>
+          )}
           {running && (
             <Button
               size="xs"
