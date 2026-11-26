@@ -13,7 +13,7 @@ use gpui::{
     rgba, size,
 };
 
-use crate::composer::ComposerBuffer;
+use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::genui_view::{
     GenUiCallbacks, GenUiRenderContext, render_genui_block, render_genui_block_default,
 };
@@ -25,8 +25,7 @@ use crate::selectable_text::{
 };
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
-    motion, popover_surface, primary_action_style, radius, status_badge, status_pill,
-    top_highlight_hairline,
+    motion, primary_action_style, radius, status_badge, status_pill, top_highlight_hairline,
 };
 use crate::thread_pane::{
     MessageBlock, THREAD_READING_MAX_WIDTH_PX, parse_message_blocks, render_inline_markdown,
@@ -916,6 +915,7 @@ pub struct BotsPane {
     busy: bool,
     error_message: Option<String>,
     composer: ComposerBuffer,
+    cursor_blink: CursorBlink,
     auto_fill: StarterAutoFillState,
     runs_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
@@ -929,6 +929,9 @@ pub struct BotsPane {
     search_open: bool,
     search_focused: bool,
     search_composer: ComposerBuffer,
+    search_cursor_blink: CursorBlink,
+    search_bounds: Option<Bounds<Pixels>>,
+    search_caret_x: Option<Pixels>,
     context_menu: Option<ContextMenuTarget>,
     callbacks: BotsPaneCallbacks,
 }
@@ -953,6 +956,7 @@ impl BotsPane {
             busy: false,
             error_message: None,
             composer: ComposerBuffer::new(),
+            cursor_blink: CursorBlink::default(),
             auto_fill: StarterAutoFillState::default(),
             runs_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
@@ -966,6 +970,9 @@ impl BotsPane {
             search_open: false,
             search_focused: false,
             search_composer: ComposerBuffer::new(),
+            search_cursor_blink: CursorBlink::default(),
+            search_bounds: None,
+            search_caret_x: None,
             context_menu: None,
             callbacks,
         }
@@ -1193,6 +1200,7 @@ impl BotsPane {
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -1202,6 +1210,7 @@ impl BotsPane {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 self.search_composer
                     .replace_text_in_range(None, &text.replace('\n', " "));
+                CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
                 cx.notify();
             }
             return;
@@ -1213,6 +1222,7 @@ impl BotsPane {
             let active_id = self.selected_bot_id.clone();
             self.auto_fill.mark_manual_edit(active_id.as_deref());
             self.composer.replace_text_in_range(None, &text);
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
     }
@@ -1301,6 +1311,7 @@ impl BotsPane {
         self.context_menu = None;
         self.search_open = true;
         self.search_focused = true;
+        CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -1309,6 +1320,7 @@ impl BotsPane {
         self.search_open = false;
         self.search_focused = false;
         self.search_composer.clear();
+        self.search_cursor_blink.stop();
         cx.notify();
     }
 
@@ -1322,6 +1334,7 @@ impl BotsPane {
         let active_id = self.selected_bot_id.clone();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         self.composer.replace_text_in_range(None, &excerpt);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -1345,6 +1358,7 @@ impl BotsPane {
         self.auto_fill.mark_manual_edit(Some(&target_bot_id));
         self.composer.clear();
         self.composer.replace_text_in_range(None, &prefill);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -1361,7 +1375,16 @@ impl BotsPane {
 
     fn handle_select_all(&mut self, cx: &mut Context<Self>) {
         self.active_composer_mut().select_all();
+        self.touch_active_cursor_blink(cx);
         cx.notify();
+    }
+
+    fn touch_active_cursor_blink(&mut self, cx: &mut Context<Self>) {
+        if self.search_open && self.search_focused {
+            CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
+        } else {
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        }
     }
 
     fn active_bot(&self) -> Option<&BotListItemView> {
@@ -1424,6 +1447,7 @@ impl BotsPane {
         let active_id = self.selected_bot_id.clone();
         self.auto_fill
             .clear_prompt(&mut self.composer, active_id.as_deref());
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -1434,6 +1458,7 @@ impl BotsPane {
         let active_id = self.selected_bot_id.clone();
         self.auto_fill
             .pick_starter(&mut self.composer, active_id.as_deref(), starter);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -1485,6 +1510,7 @@ impl BotsPane {
                         return;
                     }
                     if self.search_composer.backspace() {
+                        CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -1495,6 +1521,7 @@ impl BotsPane {
                         return;
                     }
                     if self.search_composer.delete() {
+                        CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -1505,6 +1532,7 @@ impl BotsPane {
                         return;
                     }
                     self.search_composer.move_left();
+                    CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -1514,6 +1542,7 @@ impl BotsPane {
                         return;
                     }
                     self.search_composer.move_right();
+                    CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -1523,6 +1552,7 @@ impl BotsPane {
                         return;
                     }
                     self.search_composer.move_home();
+                    CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -1532,6 +1562,7 @@ impl BotsPane {
                         return;
                     }
                     self.search_composer.move_end();
+                    CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -1572,6 +1603,7 @@ impl BotsPane {
                 if ks.modifiers.shift {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
                     self.composer.insert_newline();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else {
                     self.trigger_submit(cx);
                 }
@@ -1584,6 +1616,7 @@ impl BotsPane {
                 }
                 if self.composer.backspace() {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1594,6 +1627,7 @@ impl BotsPane {
                 }
                 if self.composer.delete() {
                     self.auto_fill.mark_manual_edit(active_id.as_deref());
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1603,6 +1637,7 @@ impl BotsPane {
                     return;
                 }
                 self.composer.move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -1611,6 +1646,7 @@ impl BotsPane {
                     return;
                 }
                 self.composer.move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -1619,6 +1655,7 @@ impl BotsPane {
                     return;
                 }
                 self.composer.move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -1627,6 +1664,7 @@ impl BotsPane {
                     return;
                 }
                 self.composer.move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -1638,6 +1676,7 @@ impl BotsPane {
         self.context_menu = None;
         self.search_focused = false;
         self.text_selection.borrow_mut().clear();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -1683,6 +1722,7 @@ impl EntityInputHandler for BotsPane {
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.active_composer_mut().unmark_text();
+        self.touch_active_cursor_blink(cx);
         cx.notify();
     }
 
@@ -1696,6 +1736,7 @@ impl EntityInputHandler for BotsPane {
         if self.search_open && self.search_focused {
             self.search_composer
                 .replace_text_in_range(range_utf16, &text.replace('\n', " "));
+            CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
             cx.notify();
             return;
         }
@@ -1705,6 +1746,7 @@ impl EntityInputHandler for BotsPane {
         let active_id = self.selected_bot_id.clone();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         self.composer.replace_text_in_range(range_utf16, text);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -1722,6 +1764,7 @@ impl EntityInputHandler for BotsPane {
                 &new_text.replace('\n', " "),
                 new_selected_range,
             );
+            CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
             cx.notify();
             return;
         }
@@ -1732,6 +1775,7 @@ impl EntityInputHandler for BotsPane {
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         self.composer
             .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -1742,6 +1786,11 @@ impl EntityInputHandler for BotsPane {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.search_open && self.search_focused {
+            let base = self.search_bounds.unwrap_or(element_bounds);
+            let x = self.search_caret_x.unwrap_or_else(|| base.left());
+            return Some(Bounds::new(gpui::point(x, base.top()), size(px(12.0), px(18.0))));
+        }
         let base = self.composer_bounds.unwrap_or(element_bounds);
         let pos = self.composer_caret_pos.unwrap_or_else(|| {
             gpui::point(
@@ -1779,6 +1828,7 @@ struct BotsComposerInputHook {
     selected: Range<usize>,
     marked: Option<Range<usize>>,
     focused: bool,
+    caret_visible: bool,
     disabled: bool,
 }
 
@@ -1997,7 +2047,7 @@ impl gpui::Element for BotsComposerInputHook {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if !self.disabled {
+        if !self.disabled && !self.pane.read(cx).search_focused {
             let focus_handle = self.pane.read(cx).focus_handle.clone();
             window.handle_input(
                 &focus_handle,
@@ -2046,7 +2096,7 @@ impl gpui::Element for BotsComposerInputHook {
                     let _ = line.paint(line_origin, line_height, TextAlign::Left, None, window, cx);
                     y += line.size(line_height).height;
                 }
-                if self.focused && !self.disabled {
+                if self.caret_visible && !self.disabled {
                     window.paint_quad(gpui::fill(
                         Bounds::new(
                             gpui::point(prepaint.caret_pos.x, prepaint.caret_pos.y + px(1.0)),
@@ -2057,6 +2107,124 @@ impl gpui::Element for BotsComposerInputHook {
                 }
             },
         );
+    }
+}
+
+struct BotsSearchInputHook {
+    pane: Entity<BotsPane>,
+    palette: &'static ThemePalette,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    focused: bool,
+    caret_visible: bool,
+}
+
+impl IntoElement for BotsSearchInputHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for BotsSearchInputHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(20.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let is_placeholder = self.text.is_empty();
+        let display: SharedString = if is_placeholder {
+            "대화에서 찾기… (Esc 닫기)".into()
+        } else {
+            self.text.clone().into()
+        };
+        let runs = build_composer_runs(
+            display.len(),
+            is_placeholder,
+            self.marked.as_ref(),
+            self.palette,
+            false,
+        );
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(12.5), &runs, None);
+        let cursor_utf8 = if is_placeholder {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + shaped.x_for_index(cursor_utf8);
+        self.pane.update(cx, |pane, _| {
+            pane.search_bounds = Some(bounds);
+            pane.search_caret_x = Some(caret_x);
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.focused {
+            let focus_handle = self.pane.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.pane.clone()),
+                cx,
+            );
+        }
+        if let Some(line) = prepaint.take() {
+            let origin = gpui::point(bounds.left(), bounds.top() + px(2.0));
+            let _ = line.paint(origin, px(16.0), window, cx);
+            if self.caret_visible {
+                let cursor_utf8 = if self.text.is_empty() {
+                    0
+                } else {
+                    self.selected.end.min(self.text.len())
+                };
+                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(1.5), px(15.0))),
+                    rgb(self.palette.term_cursor),
+                ));
+            }
+        }
     }
 }
 
@@ -2071,6 +2239,21 @@ impl Render for BotsPane {
         self.text_selection.borrow_mut().begin_frame();
         let is_focused = self.focus_handle.is_focused(window);
         let composer_focused = is_focused && !self.search_focused;
+        let search_focused = is_focused && self.search_open && self.search_focused;
+        let window_active = window.is_window_active();
+        let composer_disabled = self.is_input_disabled();
+        let composer_caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            composer_focused && !composer_disabled && window_active,
+            cx,
+        );
+        let search_caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.search_cursor_blink,
+            search_focused && window_active,
+            cx,
+        );
         let palette = ThemePalette::for_mode(self.theme_mode);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let active_bot = self.active_bot().cloned();
@@ -2133,6 +2316,9 @@ impl Render for BotsPane {
                 active_bot.as_ref(),
                 center_data,
                 composer_focused,
+                composer_caret_visible,
+                search_focused,
+                search_caret_visible,
                 palette,
                 cx,
             ));
@@ -2170,16 +2356,16 @@ impl Render for BotsPane {
                 .map(|b| (b.bot_id.clone(), display_bot_title(b).to_string()))
                 .collect();
 
-            let mut popover = popover_surface(palette)
-                .id("bots-context-menu")
-                .w(px(244.0))
-                .p(px(5.0))
-                .flex()
-                .flex_col()
+            let mut popover = crate::selectable_text::context_menu_container("bots-context-menu", palette)
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.context_menu = None;
                     cx.notify();
                 }))
+                .child(crate::selectable_text::context_menu_header(
+                    source_bot_title.clone(),
+                    Some(item_id.clone()),
+                    palette,
+                ))
                 .child(context_menu_section_label("복사", palette));
 
             if has_selection {
@@ -2385,11 +2571,15 @@ struct BotCenterData<'a> {
 }
 
 impl BotsPane {
+    #[allow(clippy::too_many_arguments)]
     fn render_center_column(
         &self,
         active_bot: Option<&BotListItemView>,
         data: BotCenterData<'_>,
         is_focused: bool,
+        composer_caret_visible: bool,
+        search_focused: bool,
+        search_caret_visible: bool,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -2480,15 +2670,25 @@ impl BotsPane {
             col = col.child(self.render_safety_banner(palette, cx));
         }
 
-        col.child(self.render_runs_section(bot, runs, messages, genui_blocks, palette, cx))
-            .child(self.render_composer_section(
-                bot,
-                history_len,
-                pack_copy,
-                is_focused,
-                palette,
-                cx,
-            ))
+        col.child(self.render_runs_section(
+            bot,
+            runs,
+            messages,
+            genui_blocks,
+            search_focused,
+            search_caret_visible,
+            palette,
+            cx,
+        ))
+        .child(self.render_composer_section(
+            bot,
+            history_len,
+            pack_copy,
+            is_focused,
+            composer_caret_visible,
+            palette,
+            cx,
+        ))
     }
 
     fn render_bot_hero_header(
@@ -2684,12 +2884,15 @@ impl BotsPane {
             .child(actions_bar)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_runs_section(
         &self,
         bot: &BotListItemView,
         runs: &[BotRunItemView],
         messages: &[BotChatMessageView],
         genui_blocks: &[GenUiBlock],
+        search_focused: bool,
+        search_caret_visible: bool,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -2948,15 +3151,17 @@ impl BotsPane {
                     .flex_shrink_0()
                     .w_full()
                     .max_w(px(540.0))
-                    .px(px(14.0))
-                    .py(px(12.0))
+                    .px(px(16.0))
+                    .pt(px(14.0))
+                    .pb(px(16.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(12.0))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
+                            .flex_shrink_0()
                             .flex()
                             .items_start()
                             .gap(px(8.0))
@@ -2987,21 +3192,25 @@ impl BotsPane {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .flex_shrink_0()
                             .flex()
-                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-open", ix))
+                                    .h(px(32.0))
                                     .flex_shrink_0()
                                     .px(px(12.0))
-                                    .py(px(6.0))
                                     .rounded(px(radius::MD))
                                     .bg(action_bg)
                                     .hover(|s| s.shadow(palette.lift_2()))
                                     .active(|s| s.shadow(palette.lift_1()))
                                     .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(action_fg)
@@ -3013,11 +3222,9 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-defer", ix))
-                                    .relative()
+                                    .h(px(32.0))
                                     .flex_shrink_0()
-                                    .overflow_hidden()
-                                    .px(px(11.0))
-                                    .py(px(6.0))
+                                    .px(px(12.0))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
@@ -3025,17 +3232,25 @@ impl BotsPane {
                                     .border_1()
                                     .border_color(rgba(palette.line2))
                                     .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dismissed_confirm_run_ids
-                                            .push(dismiss_run_id.clone());
+                                        if !this
+                                            .dismissed_confirm_run_ids
+                                            .iter()
+                                            .any(|id| id == &dismiss_run_id)
+                                        {
+                                            this.dismissed_confirm_run_ids
+                                                .push(dismiss_run_id.clone());
+                                        }
                                         cx.notify();
                                     }))
-                                    .child(top_highlight_hairline(palette, false))
                                     .child("나중에"),
                             ),
                     ),
@@ -3104,6 +3319,7 @@ impl BotsPane {
                                 cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.search_focused = true;
+                                    CursorBlink::touch(this, |v| &mut v.search_cursor_blink, cx);
                                     this.focus_handle.focus(window);
                                     cx.notify();
                                 }),
@@ -3117,18 +3333,15 @@ impl BotsPane {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(12.5))
-                                    .text_color(if raw_query.is_empty() {
-                                        rgb(palette.fg4)
-                                    } else {
-                                        rgb(palette.fg)
-                                    })
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(if raw_query.is_empty() {
-                                        "대화에서 찾기… (Esc 닫기)".to_string()
-                                    } else {
-                                        raw_query
+                                    .child(BotsSearchInputHook {
+                                        pane: cx.entity().clone(),
+                                        palette,
+                                        text: raw_query,
+                                        selected: self.search_composer.selected_range(),
+                                        marked: self.search_composer.marked_range(),
+                                        focused: search_focused,
+                                        caret_visible: search_caret_visible,
                                     }),
                             )
                             .child(
@@ -3153,6 +3366,11 @@ impl BotsPane {
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.search_composer.clear();
+                                            CursorBlink::touch(
+                                                this,
+                                                |v| &mut v.search_cursor_blink,
+                                                cx,
+                                            );
                                             cx.notify();
                                         }))
                                         .child("지우기"),
@@ -3184,12 +3402,14 @@ impl BotsPane {
         section.child(feed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_composer_section(
         &self,
         bot: &BotListItemView,
         runs_len: usize,
         pack_copy: Option<&'static BuiltinPackCopy>,
         is_focused: bool,
+        caret_visible: bool,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -3221,13 +3441,14 @@ impl BotsPane {
         if runs_len == 0
             && let Some(copy) = pack_copy
         {
-            let mut chips = div().flex().flex_wrap().gap(px(6.0));
+            let mut chips = div().w_full().flex_shrink_0().flex().flex_wrap().gap(px(6.0));
             for (idx, starter) in copy.starters.iter().enumerate() {
                 let is_active_chip = current_text == *starter;
                 let starter_text = *starter;
                 chips = chips.child(
                     div()
                         .id(("bots-starter-chip", idx))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
@@ -3288,8 +3509,6 @@ impl BotsPane {
             ))
             .child(
                 div()
-                    .relative()
-                    .overflow_hidden()
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(radius::SM))
@@ -3299,13 +3518,10 @@ impl BotsPane {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg3))
-                    .child(top_highlight_hairline(palette, false))
                     .child("@ 멘션"),
             )
             .child(
                 div()
-                    .relative()
-                    .overflow_hidden()
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(radius::SM))
@@ -3315,7 +3531,6 @@ impl BotsPane {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg3))
-                    .child(top_highlight_hairline(palette, false))
                     .child("/ 스킬"),
             );
 
@@ -3384,6 +3599,7 @@ impl BotsPane {
                 selected: self.composer.selected_range(),
                 marked: self.composer.marked_range(),
                 focused: is_focused,
+                caret_visible,
                 disabled,
             }))
             .child(
@@ -3990,8 +4206,6 @@ impl BotsPane {
             .child(
                 div()
                     .id("bots-safety-change-perm-btn")
-                    .relative()
-                    .overflow_hidden()
                     .px(px(10.0))
                     .py(px(4.0))
                     .rounded(px(radius::SM))
@@ -4011,7 +4225,6 @@ impl BotsPane {
                         this.inspector_open = true;
                         cx.notify();
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child("권한 바꾸기"),
             )
     }
@@ -4310,9 +4523,7 @@ fn render_chat_message_bubble(
     for title in &msg.work_titles {
         body = body.child(
             div()
-                .relative()
                 .flex_shrink_0()
-                .overflow_hidden()
                 .px(px(10.0))
                 .py(px(6.0))
                 .rounded(px(radius::SM))
@@ -4322,7 +4533,6 @@ fn render_chat_message_bubble(
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
-                .child(top_highlight_hairline(palette, false))
                 .child(format!("연결 작업 · {title}")),
         );
     }

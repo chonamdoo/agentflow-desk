@@ -8,7 +8,7 @@ import { Id, Timestamp } from "./common";
  * `/api/agent-config`.
  */
 
-export const AgentConfigProvider = z.enum(["claude", "codex"]);
+export const AgentConfigProvider = z.enum(["claude", "codex", "agy"]);
 export type AgentConfigProvider = z.infer<typeof AgentConfigProvider>;
 
 /** Agent-config screens that exist only for some providers. */
@@ -29,6 +29,7 @@ export interface AgentConfigFeatures {
 export const agentConfigFeatures: Record<AgentConfigProvider, AgentConfigFeatures> = {
   claude: { hooks: true, skillSwitches: true },
   codex: { hooks: false, skillSwitches: true },
+  agy: { hooks: false, skillSwitches: false },
 };
 
 /** The providers that have a given agent-config feature. */
@@ -151,8 +152,6 @@ export const AgentConfigDiffRequest = AgentConfigLocator.extend({
   content: z.string().max(2 * 1024 * 1024),
 });
 export type AgentConfigDiffRequest = z.infer<typeof AgentConfigDiffRequest>;
-
-// ------------------------------------------------------------------------- MCP servers
 
 /** Where an MCP server is configured. */
 export const McpConfigScope = z.enum(["user", "local", "project"]);

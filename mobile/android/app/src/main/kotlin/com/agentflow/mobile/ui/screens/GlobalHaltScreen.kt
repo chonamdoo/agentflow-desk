@@ -88,6 +88,23 @@ fun GlobalHaltScreen(
                 )
             }
         } else {
+            item {
+                DsCard {
+                    Text(
+                        "다시 켜면 재개되는 항목",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = tokens.fg,
+                    )
+                    KeyValueRow("예약 루틴", "멈춤 해제 시 재개")
+                    KeyValueRow("봇 복구 단계", "멈춤 해제 시 재개")
+                    KeyValueRow("자동 알림 대기열", "멈춤 해제 시 재개")
+                    Text(
+                        "조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                }
+            }
             item { StatusPill("멈춤 해제 2단계", tokens.fg2) }
             if (!state.releaseStepOneConfirmed) {
                 item {

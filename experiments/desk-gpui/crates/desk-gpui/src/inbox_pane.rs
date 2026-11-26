@@ -326,7 +326,6 @@ impl Render for InboxPane {
                         rgb(palette.fg2)
                     })
                     .cursor_pointer()
-                    .when(!is_active, |d| d.child(top_highlight_hairline(palette, false)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_filter = filter;
                         cx.notify();
@@ -600,6 +599,7 @@ fn render_inbox_detail(
         .w_full()
         .flex_1()
         .min_h_0()
+        .overflow_hidden()
         .p(px(16.0))
         .shadow(palette.lift_2())
         .flex()
@@ -750,8 +750,6 @@ fn render_inbox_detail(
                             d.child(
                                 div()
                                     .id("inbox-detail-jump")
-                                    .relative()
-                                    .overflow_hidden()
                                     .flex_1()
                                     .py(px(7.0))
                                     .rounded(px(radius::MD))
@@ -768,7 +766,6 @@ fn render_inbox_detail(
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         (this.on_jump_session)(sid.clone());
                                     }))
-                                    .child(top_highlight_hairline(palette, false))
                                     .child("대화 열기"),
                             )
                         })

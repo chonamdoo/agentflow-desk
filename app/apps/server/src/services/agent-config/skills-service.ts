@@ -95,6 +95,9 @@ export class AgentConfigSkills {
     const claude = highestFirst(context.map((f) => readOverrides(f)));
     const codexRules = this.codexRules();
     return skills.map((skill) => {
+      if (skill.provider === "agy") {
+        return { ...skill, enabled: true, setIn: null };
+      }
       if (skill.provider === "codex") {
         const state = ruleState(codexRules, { name: skill.name, path: skill.file.absolutePath });
         return { ...skill, enabled: state.enabled, setIn: state.set ? this.codexConfig() : null };

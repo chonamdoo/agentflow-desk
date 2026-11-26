@@ -35,6 +35,7 @@ const SCOPES: Record<AgentConfigProvider, { value: McpConfigScope; label: string
     { value: "project", label: "Project (.mcp.json)" },
   ],
   codex: [{ value: "user", label: "User (config.toml)" }],
+  agy: [{ value: "user", label: "User" }],
 };
 
 function Field({ id, label, children }: { id: string; label: string; children: React.ReactNode }) {
@@ -75,8 +76,12 @@ export function McpServerDialog({
   const [diffError, setDiffError] = useState<string | null>(null);
   const [review, setReview] = useState(false);
 
+  const test = useMcpTest();
+  const resetTest = test.reset;
+
   useEffect(() => {
     if (!open) return;
+    resetTest();
     if (editing && editing.provider !== "codeden") {
       setProvider(editing.provider);
       setScope(editing.scope);
@@ -88,9 +93,12 @@ export function McpServerDialog({
       setName("");
       setForm(emptyMcpForm);
     }
-  }, [open, editing]);
+  }, [open, editing, resetTest]);
 
-  const set = (patch: Partial<McpForm>) => setForm((f) => ({ ...f, ...patch }));
+  const set = (patch: Partial<McpForm>) => {
+    resetTest();
+    setForm((f) => ({ ...f, ...patch }));
+  };
   const target: McpServerTarget = {
     provider,
     scope,
@@ -107,11 +115,6 @@ export function McpServerDialog({
   // The test needs no name: it runs the values in the form, saved or not.
   const testable = mcpFormValid(form) && !needsProject;
 
-  // A result describes the values it tested: it goes when they change or the dialog reopens.
-  const test = useMcpTest();
-  const resetTest = test.reset;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset whenever the tested values change
-  useEffect(() => resetTest(), [open, provider, scope, form, resetTest]);
   const runTest = () => void test.run({ ...target, name: nameValid ? name : "unsaved", spec });
 
   const preview = async () => {
@@ -155,6 +158,7 @@ export function McpServerDialog({
                 <Segmented
                   value={provider}
                   onChange={(p) => {
+                    resetTest();
                     setProvider(p);
                     setScope("user");
                     if (p === "codex" && form.type === "sse") set({ type: "http" });
@@ -164,7 +168,14 @@ export function McpServerDialog({
                     { value: "codex", label: "Codex" },
                   ]}
                 />
-                <Segmented value={scope} onChange={setScope} options={SCOPES[provider]} />
+                <Segmented
+                  value={scope}
+                  onChange={(nextScope) => {
+                    resetTest();
+                    setScope(nextScope);
+                  }}
+                  options={SCOPES[provider]}
+                />
               </div>
             )}
             {needsProject && (

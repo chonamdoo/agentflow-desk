@@ -102,11 +102,20 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
     diff: (req) => delay(naiveDiff(req.path, content(req), req.content), 100),
     listMcp: () => delay({ servers }),
     upsertMcp: (req) => {
+      if (req.provider !== "claude" && req.provider !== "codex") {
+        throw new Error(`AgentFlow does not edit ${req.provider} MCP servers`);
+      }
       const { spec, ...t } = req;
       servers = servers.filter(
         (s) => !(s.provider === t.provider && s.scope === t.scope && s.name === t.name),
       );
-      servers.push({ ...t, spec, file: "mock", projectId: t.projectId ?? null });
+      servers.push({
+        ...t,
+        provider: req.provider,
+        spec,
+        file: "mock",
+        projectId: t.projectId ?? null,
+      });
       return delay({ file: "mock", backupPath: "~/.codeden/backups/agent-config/mock", servers });
     },
     removeMcp: (t) => {

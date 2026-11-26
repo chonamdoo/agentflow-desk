@@ -1809,6 +1809,42 @@
     </div>
   </section>
 
+  <section id="sec-ds-menu" class="doc-section">
+    <div class="sec-head">
+      <span class="sec-kicker">06:27 NON-CLOUD DELTA</span>
+      <h2>컨텍스트 메뉴 해부 (ds-menu) &amp; 반응형 그리드 규격</h2>
+      <p class="sec-desc">원격·클라우드 화면(<code>ds-remote</code>, <code>screen-remote</code>)은 제외하고, 로컬 데스크톱(GPUI)·웹·모바일에 적용되는 06:27 비클라우드 설계 규격입니다.</p>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:22%;">규격 항목</th>
+            <th>적용 기준 (GPUI · Web · Mobile)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>컨텍스트 메뉴 표면 (<code>.cm</code>)</strong></td>
+            <td>폭 <code>248px</code>, 패딩 <code>5px</code>, 반경 <code>12px</code>(<code>--r-lg</code>), 표면 <code>--s1</code>, 상단 <code>1px</code> 하이라이트(<code>--hl</code>), 테두리 <code>--line-2</code>, 그림자 <code>--lift-3</code>. 뷰포트 경계 자동 반전, 우클릭 대상 활성 링(<code>data-ctx-open</code>), <code>Esc</code>·바깥 클릭·스크롤·리사이즈 시 즉시 닫힘.</td>
+          </tr>
+          <tr>
+            <td><strong>7단 메뉴 해부</strong></td>
+            <td>① 대상 헤더(<code>.cm-hd</code>: 대상 이름 + 모노 보조 ID + 하단 구분선) → ② 그룹 라벨(<code>.cm-g</code>) → ③ 일반 행(<code>.cm-i</code>: 아이콘·라벨·모노 단축키) → ④ 사람 확인 행(<code>--needs</code> 앰버 아이콘) → ⑤ 토글 행(<code>--ember</code> 체크마크 <code>.cm-ck</code>) → ⑥ 비활성 행 + 1줄 사유(<code>.cm-why</code>) → ⑦ 되돌릴 수 없는 파괴 동작만 최하단 위험(<code>--failed</code>) 섹션(봇 멈추기는 일반 행).</td>
+          </tr>
+          <tr>
+            <td><strong>적용 표면</strong></td>
+            <td>GPUI 사이드바 봇 행(대화 열기 · 확인 기준 토글 · 이 봇 멈추기/다시 켜기 · 봇 ID 복사), Diff 줄(줄 복사 · 파일 경로 복사 · 공백 변화 숨기기 토글), 대화 말풍선(봇·스레드) 및 웹 사이드바 봇 행·봇 대화 말풍선.</td>
+          </tr>
+          <tr>
+            <td><strong>반응형 그리드 &amp; 모바일 재개 목록</strong></td>
+            <td><code>.grid</code> 반응형 분기(<code>max-width: 1280px</code> 260px auto-fit, <code>max-width: 760px</code> 1열) 및 <code>span:has(&gt; svg.od-icon:only-child)</code> 아이콘 정렬. iOS/Android <code>전체 봇 멈춤</code> 화면에 <strong>다시 켜면 재개되는 항목</strong>(예약 루틴 · 봇 복구 단계 · 자동 알림 대기열)과 <em>“조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.”</em> 안내 추가.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
 </main>
 
 <footer>

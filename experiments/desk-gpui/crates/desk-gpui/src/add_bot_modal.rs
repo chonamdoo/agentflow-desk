@@ -10,7 +10,7 @@ use gpui::{
     UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::composer::ComposerBuffer;
+use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
     ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
     top_highlight_hairline,
@@ -235,6 +235,7 @@ pub struct AddBotModal {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub state: AddBotModalState,
+    cursor_blink: CursorBlink,
     name_bounds: Option<Bounds<Pixels>>,
     name_caret_x: Option<Pixels>,
     role_bounds: Option<Bounds<Pixels>>,
@@ -253,6 +254,7 @@ impl AddBotModal {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             state: AddBotModalState::default(),
+            cursor_blink: CursorBlink::default(),
             name_bounds: None,
             name_caret_x: None,
             role_bounds: None,
@@ -285,6 +287,7 @@ impl AddBotModal {
             self.state.active_composer_mut().unmark_text();
             self.state.active_field = target;
         }
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -313,6 +316,7 @@ impl AddBotModal {
                     AddBotField::Name => AddBotField::Role,
                     AddBotField::Role => AddBotField::Name,
                 };
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -332,6 +336,7 @@ impl AddBotModal {
                     if self.state.active_field == AddBotField::Name {
                         self.state.selected_preset = None;
                     }
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -341,6 +346,7 @@ impl AddBotModal {
                     return;
                 }
                 if self.state.active_composer_mut().delete() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -350,6 +356,7 @@ impl AddBotModal {
                     return;
                 }
                 self.state.active_composer_mut().move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -358,6 +365,7 @@ impl AddBotModal {
                     return;
                 }
                 self.state.active_composer_mut().move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -366,6 +374,7 @@ impl AddBotModal {
                     return;
                 }
                 self.state.active_composer_mut().move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -374,6 +383,7 @@ impl AddBotModal {
                     return;
                 }
                 self.state.active_composer_mut().move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -388,11 +398,13 @@ impl AddBotModal {
                 .active_composer_mut()
                 .replace_text_in_range(None, &single_line);
             self.state.error_message = None;
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
     }
 
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -453,6 +465,7 @@ impl EntityInputHandler for AddBotModal {
             .active_composer_mut()
             .replace_text_in_range(range_utf16, text);
         self.state.error_message = None;
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -468,6 +481,7 @@ impl EntityInputHandler for AddBotModal {
             .active_composer_mut()
             .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
         self.state.error_message = None;
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -680,20 +694,27 @@ impl gpui::Element for BotFieldInputHook {
 impl Render for AddBotModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
-        let palette = ThemePalette::for_mode(self.theme_mode);
         let submitting = self.state.submitting;
+        let caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            is_focused && !submitting && window.is_window_active(),
+            cx,
+        );
+        let palette = ThemePalette::for_mode(self.theme_mode);
         let can_submit = !submitting && !self.state.name_composer.text().trim().is_empty();
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
         let (action_bg, action_fg) = primary_action_style(palette, can_submit);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        let mut presets_row = div().flex().flex_wrap().gap_1p5();
+        let mut presets_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
         for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
             let active = self.state.selected_preset == Some(idx);
             presets_row = presets_row.child(
                 div()
                     .id(("add-bot-preset", idx))
+                    .flex_shrink_0()
                     .px_2p5()
                     .py_1()
                     .rounded(px(radius::PILL))
@@ -888,7 +909,7 @@ impl Render for AddBotModal {
                                 selected: self.state.name_composer.selected_range(),
                                 marked: self.state.name_composer.marked_range(),
                                 is_active: name_active,
-                                modal_focused: is_focused,
+                                modal_focused: caret_visible,
                             }),
                     ),
             )
@@ -931,7 +952,7 @@ impl Render for AddBotModal {
                                 selected: self.state.role_composer.selected_range(),
                                 marked: self.state.role_composer.marked_range(),
                                 is_active: role_active,
-                                modal_focused: is_focused,
+                                modal_focused: caret_visible,
                             }),
                     ),
             )

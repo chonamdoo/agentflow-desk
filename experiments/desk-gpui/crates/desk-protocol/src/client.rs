@@ -43,6 +43,10 @@ struct DismissInboxBody {
     note: Option<String>,
 }
 
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Authenticated loopback HTTP and WebSocket request builder for AgentFlow Desk.
 #[derive(Debug, Clone)]
 pub struct DeskClient {
@@ -64,7 +68,8 @@ impl DeskClient {
             .join("api/health")
             .map_err(|err| DeskError::InvalidConfig(format!("invalid health path: {err}")))?;
         let host = host_header_for_url(&base)?;
-        let http = build_loopback_http_client()?;
+        let http =
+            build_loopback_http_client_with_timeout(HEALTH_PROBE_TIMEOUT, HEALTH_PROBE_TIMEOUT)?;
         get_unauthenticated_json(&http, url, &host).await
     }
 
@@ -410,11 +415,18 @@ impl DeskClient {
 }
 
 fn build_loopback_http_client() -> Result<Client, DeskError> {
+    build_loopback_http_client_with_timeout(DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+}
+
+fn build_loopback_http_client_with_timeout(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Client, DeskError> {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
         .build()
         .map_err(|err| DeskError::Transport(err.to_string()))
 }

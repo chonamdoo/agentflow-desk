@@ -1,6 +1,99 @@
 use std::ops::Range;
+use std::time::Duration;
+
+use gpui::{Context, Task};
 
 use crate::ime::{offset_from_utf16, utf16_len};
+
+pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+
+#[derive(Default)]
+pub struct CursorBlink {
+    visible: bool,
+    active: bool,
+    generation: u64,
+    task: Option<Task<()>>,
+}
+
+impl std::fmt::Debug for CursorBlink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CursorBlink")
+            .field("visible", &self.visible)
+            .field("active", &self.active)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl CursorBlink {
+    pub fn stop(&mut self) {
+        if self.active || self.visible {
+            self.active = false;
+            self.visible = false;
+            self.generation = self.generation.wrapping_add(1);
+            self.task = None;
+        }
+    }
+
+    pub fn sync<V: 'static>(
+        view: &mut V,
+        accessor: fn(&mut V) -> &mut Self,
+        should_blink: bool,
+        cx: &mut Context<V>,
+    ) -> bool {
+        let state = accessor(view);
+        if !should_blink {
+            state.stop();
+            return false;
+        }
+        if !state.active {
+            Self::arm(view, accessor, cx);
+        }
+        accessor(view).visible
+    }
+
+    pub fn touch<V: 'static>(
+        view: &mut V,
+        accessor: fn(&mut V) -> &mut Self,
+        cx: &mut Context<V>,
+    ) {
+        if accessor(view).active {
+            Self::arm(view, accessor, cx);
+        }
+    }
+
+    fn arm<V: 'static>(
+        view: &mut V,
+        accessor: fn(&mut V) -> &mut Self,
+        cx: &mut Context<V>,
+    ) {
+        let state = accessor(view);
+        state.active = true;
+        state.visible = true;
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CURSOR_BLINK_INTERVAL).await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        let blink = accessor(view);
+                        if !blink.active || blink.generation != generation {
+                            return false;
+                        }
+                        blink.visible = !blink.visible;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        accessor(view).task = Some(task);
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComposerBuffer {

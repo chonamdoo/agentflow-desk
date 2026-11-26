@@ -33,6 +33,7 @@ public struct GlobalHaltView: View {
                         }
                         Spacer()
                     }
+                    resumeChecklistCard(palette: palette)
                     releaseSection(palette: palette)
                 } else {
                     engageSection(palette: palette)
@@ -169,6 +170,31 @@ public struct GlobalHaltView: View {
             .disabled(state.isSubmitting)
         }
         .padding(AgentFlowSpace.u4)
+        .agentFlowCard()
+    }
+
+    private func resumeChecklistCard(palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            Text("다시 켜면 재개되는 항목")
+                .font(AgentFlowFont.ui.weight(.semibold))
+                .foregroundStyle(palette.fg)
+            ForEach(["예약 루틴", "봇 복구 단계", "자동 알림 대기열"], id: \.self) { item in
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.ember)
+                    Text(item)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                }
+            }
+            Text("조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+                .padding(.top, 2)
+        }
+        .padding(AgentFlowSpace.u4)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
     }
 

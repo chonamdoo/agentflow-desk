@@ -26,12 +26,15 @@ import { type RunnerPort, toServiceError } from "../runner-port";
 import type { SessionRepo } from "../sessions/repo";
 import {
   type LoadedFiles,
+  listAgyProject,
+  listAgyUser,
   listClaudeProject,
   listClaudeUser,
   listCodexProject,
   listCodexUser,
   loadedAgentSkills,
   loadedAgy,
+  loadedAgyFiles,
   loadedClaude,
   loadedCodex,
   type ProjectRef,
@@ -99,13 +102,14 @@ export class AgentConfigService {
 
   list(query: AgentConfigListQuery): AgentConfigListResponse {
     const project = query.projectId ? this.project(query.projectId) : null;
-    const wantClaude = query.provider !== "codex";
-    const wantCodex = query.provider !== "claude";
+    const want = (p: AgentConfigProvider) => !query.provider || query.provider === p;
     const files = [
-      ...(wantClaude ? listClaudeUser(this.deps.home) : []),
-      ...(wantCodex ? listCodexUser(this.deps.home) : []),
-      ...(project && wantClaude ? listClaudeProject(project) : []),
-      ...(project && wantCodex ? listCodexProject(project) : []),
+      ...(want("claude") ? listClaudeUser(this.deps.home) : []),
+      ...(want("codex") ? listCodexUser(this.deps.home) : []),
+      ...(want("agy") ? listAgyUser(this.deps.home) : []),
+      ...(project && want("claude") ? listClaudeProject(project) : []),
+      ...(project && want("codex") ? listCodexProject(project) : []),
+      ...(project && want("agy") ? listAgyProject(project) : []),
     ].filter((f) => !query.kind || f.kind === query.kind);
     return { files, autoMemoryDir: project?.autoMemoryDir ?? null };
   }
@@ -279,7 +283,9 @@ export class AgentConfigService {
         ? loadedCodex(home, cwd, gitRoot, project)
         : provider === "claude"
           ? loadedClaude(home, cwd, gitRoot, project)
-          : { memory: [], skills: [], subagents: [] };
+          : provider === "agy"
+            ? loadedAgyFiles(home, cwd, gitRoot, project)
+            : { memory: [], skills: [], subagents: [] };
     const skills = this.skills.forSession(found.skills, cwd, gitRoot, project?.id ?? null);
     return { gitRoot, files: { ...found, skills } };
   }

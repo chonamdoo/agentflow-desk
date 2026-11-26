@@ -272,6 +272,7 @@ impl DeskApp {
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
         let sid_for_stop = session_slot.clone();
+        let backend_for_thread_decide = backend.clone();
         let thread_new_task_tx = backend.ui_tx.clone();
         let thread_diff_tx = backend.ui_tx.clone();
         let thread_pane = cx.new(|cx| {
@@ -293,6 +294,9 @@ impl DeskApp {
                     }
                 }),
             );
+            pane.set_on_decide_approval(Arc::new(move |item, approve| {
+                backend_for_thread_decide.decide_inbox(item, approve);
+            }));
             pane.set_context_callbacks(
                 Arc::new(move || {
                     let _ = thread_new_task_tx.try_send(BackendMsg::OpenNewSessionModal);
@@ -840,6 +844,19 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn sync_thread_pending_approvals(&mut self, cx: &mut Context<Self>) {
+        let matching = filter_session_pending_approvals(
+            &self.inbox_pane.read(cx).open_items,
+            self.active_session_id.as_deref(),
+        );
+        self.thread_pane.update(cx, |pane, cx| {
+            if pane.pending_approvals != matching {
+                pane.pending_approvals = matching;
+                cx.notify();
+            }
+        });
+    }
+
     fn load_session_surfaces(&mut self, sid: &str, cx: &mut Context<Self>) {
         let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -942,6 +959,7 @@ impl DeskApp {
                     self.center_mode = CenterMode::Home;
                     self.last_workspace_mode = CenterMode::Home;
                 }
+                self.sync_thread_pending_approvals(cx);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -967,6 +985,7 @@ impl DeskApp {
                         self.load_session_surfaces(&sid, cx);
                     }
                 }
+                self.sync_thread_pending_approvals(cx);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -1055,11 +1074,19 @@ impl DeskApp {
                 }
             }
             BackendMsg::InboxActionResult(result) => {
+                let err_msg = result.err();
                 self.inbox_pane.update(cx, |pane, cx| {
                     pane.busy_item_id = None;
-                    pane.error_message = result.err();
+                    pane.error_message = err_msg.clone();
                     cx.notify();
                 });
+                if let Some(err) = err_msg {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+                self.sync_thread_pending_approvals(cx);
             }
             BackendMsg::OpenNewSessionModal => {
                 self.show_new_session_modal = true;
@@ -1142,6 +1169,7 @@ impl DeskApp {
                     self.last_workspace_mode = self.center_mode;
                     self.project_tab = ProjectTab::Chat;
                     self.load_session_surfaces(&session_id, cx);
+                    self.sync_thread_pending_approvals(cx);
                     self.sync_sidebar_selection(cx);
                     cx.notify();
                 }
@@ -1733,6 +1761,7 @@ impl DeskApp {
                 self.bootstrap_terminal_tabs(Some(&sid), cx);
             }
         }
+        self.sync_thread_pending_approvals(cx);
 
         self.task_pane.update(cx, |pane, cx| {
             pane.confirm_count = actionable_confirm_count;
@@ -2207,7 +2236,6 @@ impl DeskApp {
                         this.show_sidebar = !this.show_sidebar;
                         cx.notify();
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(
                         IconName::PanelRight,
                         13.5,
@@ -2274,7 +2302,6 @@ impl DeskApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.thread_pane.read(cx).trigger_interrupt();
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child("답변 멈추기"),
             );
         }
@@ -2352,7 +2379,6 @@ impl DeskApp {
                         };
                         this.switch_session_submode(next, window, cx);
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(IconName::Terminal, 13.0, Hsla::from(term_fg)))
                     .child("터미널"),
             );
@@ -2382,7 +2408,6 @@ impl DeskApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_new_terminal_tab(window, cx);
                             }))
-                            .child(top_highlight_hairline(palette, false))
                             .child(icon_svg(
                                 IconName::Plus,
                                 12.0,
@@ -2454,7 +2479,6 @@ impl DeskApp {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_diff_pane(window, cx);
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(diff_fg)))
                     .child("Diff · PR")
                     .when(diff_count > 0, |d| {
@@ -2537,7 +2561,6 @@ impl DeskApp {
                         });
                         cx.notify();
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(
                         IconName::Search,
                         12.5,
@@ -2828,7 +2851,6 @@ impl DeskApp {
                             .ui_tx
                             .try_send(BackendMsg::SelectProject(pid.clone()));
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(
                         IconName::Folder,
                         13.0,
@@ -2904,7 +2926,6 @@ impl DeskApp {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.switch_session_submode(CenterMode::Confirm, window, cx);
                         }))
-                        .child(top_highlight_hairline(palette, false))
                         .child(format!("⚠ 확인 {confirm_count}건 →")),
                 );
             }
@@ -3449,7 +3470,6 @@ impl DeskApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_theme(cx);
                             }))
-                            .child(top_highlight_hairline(palette, false))
                             .child("테마 전환"),
                     ),
             )
@@ -4266,9 +4286,70 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn filter_session_pending_approvals(
+    items: &[InboxItemView],
+    active_session_id: Option<&str>,
+) -> Vec<InboxItemView> {
+    let Some(sid) = active_session_id else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| {
+            item.is_actionable()
+                && !item.is_af_managed()
+                && item.session_id.as_deref() == Some(sid)
+                && matches!(
+                    item.kind.trim().to_ascii_lowercase().as_str(),
+                    "approval" | "approval_request" | "spec_approval"
+                )
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_session_pending_approvals_to_active_session_only() {
+        let make = |id: &str, kind: &str, status: &str, sid: Option<&str>| InboxItemView {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            status: status.to_string(),
+            priority: "high".to_string(),
+            title: id.to_string(),
+            body: String::new(),
+            session_id: sid.map(str::to_string),
+            request_id: Some(format!("req-{id}")),
+        };
+
+        let items = vec![
+            make("a1", "approval", "open", Some("s1")),
+            make("a2", "approval_request", "open", Some("s1")),
+            make("a3", "spec_approval", "open", Some("s1")),
+            make("a4", "message", "open", Some("s1")),
+            make("a5", "approval", "resolved", Some("s1")),
+            make("af:run-1:gate", "approval", "open", Some("s1")),
+            make("a6", "approval", "open", Some("s2")),
+            make("a7", "approval", "open", None),
+        ];
+
+        assert!(filter_session_pending_approvals(&items, None).is_empty());
+
+        let s1: Vec<String> = filter_session_pending_approvals(&items, Some("s1"))
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(s1, vec!["a1", "a2", "a3"]);
+
+        let s2: Vec<String> = filter_session_pending_approvals(&items, Some("s2"))
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(s2, vec!["a6"]);
+    }
 
     #[test]
     fn context_label_hides_raw_uuids_paths_and_pids() {

@@ -631,11 +631,29 @@ fn rotate_log_if_oversized(path: &Path) {
 }
 
 fn open_server_log(path: &Path) -> Result<(File, File, u64)> {
-    let stdout_file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let stdout_file = options
         .open(path)
         .with_context(|| format!("failed to open server log {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = stdout_file.metadata()
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            stdout_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!("failed to restrict permissions on {}", path.display())
+                })?;
+        }
+    }
     let start_offset = stdout_file.metadata().map(|m| m.len()).unwrap_or(0);
     let stderr_file = stdout_file
         .try_clone()
@@ -1059,5 +1077,32 @@ mod tests {
         stubborn_server.shutdown();
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(stubborn_server.child.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_server_log_creates_and_tightens_permissions_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("log-perms");
+        let fresh_log = root.join("fresh.log");
+        let (f1, f2, offset) = open_server_log(&fresh_log).expect("create fresh log");
+        assert_eq!(offset, 0);
+        drop(f1);
+        drop(f2);
+        let fresh_mode = fs::metadata(&fresh_log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fresh_mode, 0o600);
+
+        let loose_log = root.join("loose.log");
+        fs::write(&loose_log, "existing").unwrap();
+        fs::set_permissions(&loose_log, fs::Permissions::from_mode(0o644)).unwrap();
+        let (f1, f2, offset) = open_server_log(&loose_log).expect("reopen loose log");
+        assert_eq!(offset, 8);
+        drop(f1);
+        drop(f2);
+        let tightened_mode = fs::metadata(&loose_log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(tightened_mode, 0o600);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -15,6 +15,7 @@ import {
   useState,
 } from "react";
 import { Markdown } from "@/components/thread/markdown";
+import { DsContextMenu } from "@/components/ui/context-menu";
 import {
   ANTI_LOOP_CONDITIONS,
   BOT_COMPUTER_STATES,
@@ -504,6 +505,13 @@ export function BotWorkspace({
     controlledRoomId ?? null,
   );
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [msgContextMenu, setMsgContextMenu] = useState<{
+    messageId: string;
+    sender: string;
+    content: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
@@ -1472,14 +1480,28 @@ export function BotWorkspace({
                 <ul className="flex flex-col gap-3">
                   {chronologicalMessages.map((msg) => {
                     const isUser = msg.role === "user";
+                    const isCtxOpen = msgContextMenu?.messageId === msg.messageId;
                     if (isUser) {
                       return (
                         <li
                           key={msg.messageId}
                           data-testid={`bot-chat-msg-${msg.messageId}`}
                           className="ds-card-enter flex justify-end text-xs"
+                          onContextMenu={(event) => {
+                            event.preventDefault();
+                            setMsgContextMenu({
+                              messageId: msg.messageId,
+                              sender: "나",
+                              content: msg.content,
+                              x: event.clientX,
+                              y: event.clientY,
+                            });
+                          }}
                         >
-                          <div className="keep max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed tracking-normal text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1)]">
+                          <div
+                            data-ctx-open={isCtxOpen ? "" : undefined}
+                            className="keep max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed tracking-normal text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1)]"
+                          >
                             {msg.content}
                           </div>
                         </li>
@@ -1487,11 +1509,22 @@ export function BotWorkspace({
                     }
                     const statusMeta = mapRunStateMeta(msg.statusCode ?? "completed");
                     const toolEvents = msg.toolEvents ?? [];
+                    const cleanContent = sanitizeBotSummaryDisplay(msg.content);
                     return (
                       <li
                         key={msg.messageId}
                         data-testid={`bot-chat-msg-${msg.messageId}`}
                         className="flex items-start gap-2.5 text-xs"
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          setMsgContextMenu({
+                            messageId: msg.messageId,
+                            sender: activeBot.name,
+                            content: cleanContent,
+                            x: event.clientX,
+                            y: event.clientY,
+                          });
+                        }}
                       >
                         <BotCharacter
                           seed={`${activeBot.botId}:${activeBot.name}`}
@@ -1501,7 +1534,10 @@ export function BotWorkspace({
                           showPip={false}
                           className="mt-0.5 shrink-0"
                         />
-                        <div className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5">
+                        <div
+                          data-ctx-open={isCtxOpen ? "" : undefined}
+                          className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5"
+                        >
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-[11px] font-semibold text-muted-foreground">
                               {activeBot.name}
@@ -1513,7 +1549,7 @@ export function BotWorkspace({
                             ) : null}
                           </div>
                           <div className="text-[13px] leading-relaxed text-foreground">
-                            <Markdown>{sanitizeBotSummaryDisplay(msg.content)}</Markdown>
+                            <Markdown>{cleanContent}</Markdown>
                           </div>
                           {toolEvents.length > 0 ? (
                             <details
@@ -2621,6 +2657,38 @@ export function BotWorkspace({
             ) : null}
           </div>
         </section>
+      ) : null}
+      {msgContextMenu ? (
+        <DsContextMenu
+          open
+          x={msgContextMenu.x}
+          y={msgContextMenu.y}
+          header={{ title: msgContextMenu.sender, subtitle: msgContextMenu.messageId }}
+          entries={[
+            { kind: "group", label: "복사" },
+            {
+              kind: "item",
+              id: "copy-message",
+              label: "메시지 복사",
+              onSelect: () => {
+                void navigator.clipboard?.writeText(msgContextMenu.content);
+              },
+            },
+            ...(activeBot
+              ? [
+                  {
+                    kind: "item" as const,
+                    id: "copy-bot-id",
+                    label: "봇 ID 복사",
+                    onSelect: () => {
+                      void navigator.clipboard?.writeText(activeBot.botId);
+                    },
+                  },
+                ]
+              : []),
+          ]}
+          onClose={() => setMsgContextMenu(null)}
+        />
       ) : null}
     </div>
   );

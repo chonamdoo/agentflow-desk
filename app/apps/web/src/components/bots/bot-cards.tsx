@@ -96,7 +96,7 @@ export function formatActionDescriptorSummary(descriptor: DeskActionDescriptor):
     parts.push(`산출물: ${descriptor.artifactFilename}`);
   }
   if (descriptor.wallKind) {
-    parts.push(`게이트: ${descriptor.wallKind}`);
+    parts.push(`검사: ${descriptor.wallKind}`);
   }
   return parts.join(" · ");
 }
