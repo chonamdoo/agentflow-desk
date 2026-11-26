@@ -46,6 +46,7 @@ export * from "./host-mode";
 export * from "./images-api";
 export * from "./input";
 export * from "./items";
+export * from "./mcp-marketplace";
 export * from "./mcp-status";
 export * from "./network";
 export * from "./orchestration";

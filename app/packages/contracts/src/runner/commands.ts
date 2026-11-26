@@ -421,6 +421,10 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     stdioEnv: McpStdioEnv.optional(),
     /** Default `MCP_TEST_DEFAULT_TIMEOUT_MS`. */
     timeoutMs: z.int().positive().max(MCP_TEST_MAX_TIMEOUT_MS).optional(),
+    /** Block loopback and require HTTPS for remote marketplace checks. */
+    blockLoopback: z.boolean().optional(),
+    /** Ephemeral secret values to scrub from error/stderr outputs (never persisted). */
+    redactSecrets: z.array(z.string().max(8192)).max(64).optional(),
   }),
   /** `fs.*` and `transfer.*` (`docs/remote-runners.md` §10), defined in `./workspace-fs`. */
   ...WorkspaceFsCommands,

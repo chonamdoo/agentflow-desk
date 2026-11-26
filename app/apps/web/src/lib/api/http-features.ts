@@ -17,6 +17,11 @@ import {
   ImageTestResponse,
   LoadedAgentConfig,
   LocalSttStatus,
+  McpMarketplaceCatalogResponse,
+  McpMarketplaceInstallsResponse,
+  McpMarketplaceInstallView,
+  McpMarketplacePreviewResponse,
+  McpMarketplaceRemoteRefreshResponse,
   McpServerListResponse,
   McpServerTestResult,
   McpServerWriteResponse,
@@ -26,8 +31,16 @@ import {
   SttResponse,
   VoiceListResponse,
 } from "@codeden/contracts";
+import { z } from "zod";
 import { openBrowserSocket } from "./browser-channel";
-import type { AgentConfigApi, BrowserApi, ImagesApi, SecretsApi, VoiceApi } from "./feature-apis";
+import type {
+  AgentConfigApi,
+  BrowserApi,
+  ImagesApi,
+  McpMarketplaceApi,
+  SecretsApi,
+  VoiceApi,
+} from "./feature-apis";
 import type { Fetcher } from "./http";
 
 const enc = encodeURIComponent;
@@ -121,6 +134,52 @@ export function httpAgentConfigApi(http: Fetcher): AgentConfigApi {
     switchSkill: (req) => post("/agent-config/skills", req, (v) => SkillSwitchResponse.parse(v)),
     loaded: (id) =>
       get(`/sessions/${enc(id)}/agent-config/loaded`, (v) => LoadedAgentConfig.parse(v)),
+  };
+}
+
+const McpMarketplaceInstallEnvelope = z.object({
+  install: McpMarketplaceInstallView,
+});
+
+const McpMarketplaceTestInstallEnvelope = z.object({
+  install: McpMarketplaceInstallView,
+  result: McpServerTestResult,
+});
+
+const McpMarketplaceUninstallEnvelope = z.object({
+  uninstalled: z.literal(true),
+  installId: z.string(),
+});
+
+/** `/api/mcp-marketplace/*`. */
+export function httpMcpMarketplaceApi(http: Fetcher): McpMarketplaceApi {
+  return {
+    catalog: () =>
+      http.get("/mcp-marketplace/catalog", (v) => McpMarketplaceCatalogResponse.parse(v)),
+    installs: () =>
+      http.get("/mcp-marketplace/installs", (v) => McpMarketplaceInstallsResponse.parse(v)),
+    preview: (req) =>
+      http.post("/mcp-marketplace/preview", req, (v) => McpMarketplacePreviewResponse.parse(v)),
+    previewTest: (req) =>
+      http.post("/mcp-marketplace/preview-test", req, (v) => McpServerTestResult.parse(v)),
+    install: (req) =>
+      http.post("/mcp-marketplace/install", req, (v) => McpMarketplaceInstallEnvelope.parse(v)),
+    testInstall: (installId) =>
+      http.post(`/mcp-marketplace/installs/${enc(installId)}/test`, {}, (v) =>
+        McpMarketplaceTestInstallEnvelope.parse(v),
+      ),
+    toggleInstall: (installId, patch) =>
+      http.call("PATCH", `/mcp-marketplace/installs/${enc(installId)}`, patch, (v) =>
+        McpMarketplaceInstallEnvelope.parse(v),
+      ),
+    uninstall: (installId) =>
+      http.call("DELETE", `/mcp-marketplace/installs/${enc(installId)}`, undefined, (v) =>
+        McpMarketplaceUninstallEnvelope.parse(v),
+      ),
+    refreshRemote: (req) =>
+      http.post("/mcp-marketplace/refresh-remote", req, (v) =>
+        McpMarketplaceRemoteRefreshResponse.parse(v),
+      ),
   };
 }
 

@@ -59,6 +59,8 @@ import { projectTrustedAuthors } from "./github/review-trust";
 import { ImageService } from "./images/image-service";
 import { InboxService } from "./inbox-service";
 import { RunFailedSettler } from "./inbox-settle";
+import { McpMarketplaceService } from "./mcp-marketplace/installer-service";
+import { McpVaultStore } from "./mcp-marketplace/vault-store";
 import { GithubServicePort } from "./orchestration/github-port";
 import {
   type OrchestrationOptions,
@@ -249,6 +251,8 @@ export interface AppServices {
   configFiles: ConfigFiles;
   /** Provider memory, skills, subagents and MCP servers (§12.4). */
   agentConfig: AgentConfigService;
+  /** Curated MCP Marketplace installs and encrypted Vault secret store. */
+  mcpMarketplace: McpMarketplaceService;
   /** Orchestrator and PM sessions, digests, notices, conflicts (§8). */
   orchestration: OrchestrationService;
   /** GitHub connection, issue/PR sync, PRs and evidence (§9). */
@@ -343,6 +347,7 @@ export function createServices(opts: ServicesOptions): AppServices {
   const gitBroker =
     opts.gitBroker ??
     createGitBroker({ exec, token: async () => (await github.auth.token())?.value ?? null });
+  let mcpMarketplace: McpMarketplaceService | undefined;
   const launcher = new SessionLauncher({
     repo: sessionRepo,
     projects,
@@ -361,6 +366,8 @@ export function createServices(opts: ServicesOptions): AppServices {
     sandboxes,
     tokenSaver: () => opts.settings.get().tokenSaver,
     allowFakeAfScope: opts.allowFakeAfScope,
+    resolveMarketplaceMcp: async (provider) =>
+      (await mcpMarketplace?.resolveRuntimeMcpForProvider(provider)) ?? [],
     log: opts.log,
   });
   // Before the session service: a start in a project the start-up check hasn't reached checks it.
@@ -578,6 +585,31 @@ export function createServices(opts: ServicesOptions): AppServices {
       invalidateGithubToken: (value) => github.auth.invalidate({ value }),
       log: opts.log,
     });
+  const agentConfig = new AgentConfigService({
+    home: userHome,
+    projects,
+    repo: sessionRepo,
+    backupDir: join(opts.paths.backups, "agent-config"),
+    disabledHooksFile: opts.paths.disabledHooks,
+    // The proxy the session's own runner gave its agent; MCP tests stay on the home runner.
+    mcpProxyUrl: (sessionId) => runners.forSession(sessionId).mcpProxyUrl(),
+    runner: opts.runner,
+    reportedCommands: (sessionId) => reportedCommands(opts.db, sessionId),
+    isRemote: (sessionId) => isRemoteRunner(runners.forSession(sessionId)),
+  });
+  const mcpVault = new McpVaultStore({
+    homeDir: opts.paths.home,
+    hostId: process.env.HOSTNAME?.trim() || "local-host",
+    secretStore: opts.secrets,
+  });
+  mcpMarketplace = new McpMarketplaceService({
+    db: opts.db,
+    botDb: opts.botDb,
+    vault: mcpVault,
+    runner: opts.runner,
+    settings: opts.settings,
+    agentConfig,
+  });
   const services: AppServices = {
     db: opts.db,
     botDb: opts.botDb,
@@ -714,18 +746,8 @@ export function createServices(opts: ServicesOptions): AppServices {
       home: userHome,
       backupDir: join(opts.paths.backups, "files"),
     }),
-    agentConfig: new AgentConfigService({
-      home: userHome,
-      projects,
-      repo: sessionRepo,
-      backupDir: join(opts.paths.backups, "agent-config"),
-      disabledHooksFile: opts.paths.disabledHooks,
-      // The proxy the session's own runner gave its agent; MCP tests stay on the home runner.
-      mcpProxyUrl: (sessionId) => runners.forSession(sessionId).mcpProxyUrl(),
-      runner: opts.runner,
-      reportedCommands: (sessionId) => reportedCommands(opts.db, sessionId),
-      isRemote: (sessionId) => isRemoteRunner(runners.forSession(sessionId)),
-    }),
+    agentConfig,
+    mcpMarketplace,
     github,
     orchestration,
     automations,

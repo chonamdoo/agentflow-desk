@@ -12,6 +12,8 @@ mod genui_view;
 mod icons;
 mod ime;
 mod inbox_pane;
+mod mcp_install_modal;
+mod mcp_marketplace_pane;
 mod new_session_modal;
 mod qa_pane;
 mod qa_state;
@@ -61,6 +63,10 @@ use crate::cli::{Args, CliDiffScope};
 use crate::diff_pane::{DiffPane, DiffScopeChoice};
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
+use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallPaste, McpInstallStep};
+use crate::mcp_marketplace_pane::{
+    McpMarketplaceCallbacks, McpMarketplacePane, McpMarketplaceSearchPaste,
+};
 use crate::new_session_modal::{
     NewSessionModal, NewSessionPaste, ProjectOption, format_conflict_feedback,
 };
@@ -184,6 +190,11 @@ struct DeskApp {
     show_add_bot_modal: bool,
     pending_add_bot_focus: bool,
     pending_bot_focus: bool,
+    mcp_marketplace_pane: Entity<McpMarketplacePane>,
+    mcp_install_modal: Entity<McpInstallModal>,
+    show_mcp_install_modal: bool,
+    pending_mcp_install_focus: bool,
+    bot_options: Vec<(String, String)>,
     terminal_tabs: Vec<TerminalTabEntry>,
     active_tab_id: Option<u64>,
     next_tab_id: u64,
@@ -372,6 +383,7 @@ impl DeskApp {
         let backend_for_bot_refresh = backend.clone();
         let backend_for_bot_resync = backend.clone();
         let backend_for_bot_genui = backend.clone();
+        let backend_for_bot_mcp = backend.ui_tx.clone();
         let bot_add_modal_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
         let bot_new_session_tx = backend.ui_tx.clone();
@@ -413,6 +425,9 @@ impl DeskApp {
                     }),
                     on_submit_genui: Arc::new(move |bot_id, block_id, values| {
                         backend_for_bot_genui.submit_bot_genui(bot_id, block_id, values);
+                    }),
+                    on_open_mcp_settings: Arc::new(move || {
+                        let _ = backend_for_bot_mcp.try_send(BackendMsg::NavigateSettings);
                     }),
                 },
             )
@@ -503,6 +518,59 @@ impl DeskApp {
                 }),
             )
         });
+        let mcp_refresh_backend = backend.clone();
+        let mcp_open_tx = backend.ui_tx.clone();
+        let mcp_test_backend = backend.clone();
+        let mcp_toggle_backend = backend.clone();
+        let mcp_uninstall_backend = backend.clone();
+        let mcp_marketplace_pane = cx.new(|cx| {
+            McpMarketplacePane::new(
+                cx,
+                McpMarketplaceCallbacks {
+                    on_refresh: Arc::new(move || {
+                        mcp_refresh_backend.refresh_mcp_marketplace();
+                    }),
+                    on_open_install: Arc::new(move |entry, existing| {
+                        let _ = mcp_open_tx.try_send(BackendMsg::OpenMcpMarketplaceInstall {
+                            entry: Box::new(entry),
+                            existing: existing.map(Box::new),
+                        });
+                    }),
+                    on_test_install: Arc::new(move |install_id| {
+                        mcp_test_backend.test_mcp_marketplace_install(install_id);
+                    }),
+                    on_toggle_install: Arc::new(move |install_id, enabled| {
+                        mcp_toggle_backend.toggle_mcp_marketplace_install(install_id, enabled);
+                    }),
+                    on_uninstall: Arc::new(move |install_id| {
+                        mcp_uninstall_backend.uninstall_mcp_marketplace(install_id);
+                    }),
+                },
+            )
+        });
+        let mcp_preview_backend = backend.clone();
+        let mcp_preview_test_backend = backend.clone();
+        let mcp_confirm_backend = backend.clone();
+        let mcp_close_tx = backend.ui_tx.clone();
+        let mcp_install_modal = cx.new(|cx| {
+            McpInstallModal::new(
+                cx,
+                McpInstallCallbacks {
+                    on_request_preview: Arc::new(move |req| {
+                        mcp_preview_backend.preview_mcp_marketplace(req);
+                    }),
+                    on_test_preview: Arc::new(move |req| {
+                        mcp_preview_test_backend.preview_test_mcp_marketplace(req);
+                    }),
+                    on_confirm_install: Arc::new(move |req| {
+                        mcp_confirm_backend.install_mcp_marketplace(req);
+                    }),
+                    on_close: Arc::new(move || {
+                        let _ = mcp_close_tx.try_send(BackendMsg::CloseMcpMarketplaceInstall);
+                    }),
+                },
+            )
+        });
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
         } else {
@@ -534,6 +602,11 @@ impl DeskApp {
             show_add_bot_modal: false,
             pending_add_bot_focus: false,
             pending_bot_focus: false,
+            mcp_marketplace_pane,
+            mcp_install_modal,
+            show_mcp_install_modal: false,
+            pending_mcp_install_focus: false,
+            bot_options: Vec::new(),
             terminal_tabs: Vec::new(),
             active_tab_id: None,
             next_tab_id: 1,
@@ -585,6 +658,7 @@ impl DeskApp {
             app.backend.refresh_bots();
             app.backend.fetch_host_status();
             app.backend.refresh_qa_requests(None, None);
+            app.backend.refresh_mcp_marketplace();
         }
 
         if initial_server_error.is_none()
@@ -1324,6 +1398,7 @@ impl DeskApp {
             }
             BackendMsg::NavigateSettings => {
                 self.center_mode = CenterMode::Settings;
+                self.backend.refresh_mcp_marketplace();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -1712,6 +1787,10 @@ impl DeskApp {
                     pane.bots = sidebar_bots;
                     cx.notify();
                 });
+                self.bot_options = views
+                    .iter()
+                    .map(|bot| (bot.bot_id.clone(), display_bot_title(bot).to_string()))
+                    .collect();
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_estop(estop, cx);
                     pane.set_bots(views, next_selected, cx);
@@ -1791,6 +1870,118 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_busy(false, cx);
                     pane.set_error(result.err(), cx);
+                });
+            }
+            BackendMsg::OpenMcpMarketplaceInstall { entry, existing } => {
+                let bot_opts = self.bot_options.clone();
+                self.show_mcp_install_modal = true;
+                self.pending_mcp_install_focus = true;
+                self.mcp_install_modal.update(cx, |modal, cx| {
+                    modal
+                        .state
+                        .open(*entry, existing.map(|e| *e), bot_opts);
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::CloseMcpMarketplaceInstall => {
+                self.show_mcp_install_modal = false;
+                self.mcp_install_modal.update(cx, |modal, cx| {
+                    modal.state.reset();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::McpMarketplaceLoaded(result) => match result {
+                Ok((catalog, installs)) => {
+                    self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                        pane.loading = false;
+                        pane.catalog = Some(catalog);
+                        pane.installs = installs;
+                        pane.error_message = None;
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                        pane.loading = false;
+                        pane.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::McpMarketplacePreviewLoaded(result) => match result {
+                Ok(preview) => {
+                    self.mcp_install_modal.update(cx, |modal, cx| {
+                        modal.state.submitting_preview = false;
+                        modal.state.preview = Some(*preview);
+                        modal.state.step = McpInstallStep::Confirm;
+                        modal.state.confirmed_by_owner = false;
+                        modal.state.error_message = None;
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    self.mcp_install_modal.update(cx, |modal, cx| {
+                        modal.state.submitting_preview = false;
+                        modal.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::McpMarketplacePreviewTestLoaded(result) => match result {
+                Ok(res) => {
+                    self.mcp_install_modal.update(cx, |modal, cx| {
+                        modal.state.testing_connection = false;
+                        modal.state.preview_test_result = Some(*res);
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    self.mcp_install_modal.update(cx, |modal, cx| {
+                        modal.state.testing_connection = false;
+                        modal.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::McpMarketplaceInstalled(result) => match result {
+                Ok(installed) => {
+                    self.show_mcp_install_modal = false;
+                    self.mcp_install_modal.update(cx, |modal, cx| {
+                        modal.state.reset();
+                        cx.notify();
+                    });
+                    self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                        pane.status_message = Some(format!("{} 설치가 완료되었습니다.", installed.title_ko));
+                        pane.error_message = None;
+                        cx.notify();
+                    });
+                    self.backend.refresh_mcp_marketplace();
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.mcp_install_modal.update(cx, |modal, cx| {
+                        modal.state.installing = false;
+                        modal.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::McpMarketplaceActionResult { message, installs } => {
+                self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                    pane.busy_install_id = None;
+                    pane.status_message = message;
+                    match installs {
+                        Ok(list) => {
+                            pane.installs = list;
+                            pane.error_message = None;
+                        }
+                        Err(err) => {
+                            pane.error_message = Some(err);
+                        }
+                    }
+                    cx.notify();
                 });
             }
         }
@@ -2484,6 +2675,14 @@ impl DeskApp {
             cx.notify();
         });
         self.add_bot_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.mcp_marketplace_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.mcp_install_modal.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
         });
@@ -4160,6 +4359,7 @@ impl DeskApp {
             );
         }
 
+        scroll = scroll.child(self.mcp_marketplace_pane.clone());
         scroll = scroll.child(diag_card);
 
         div()
@@ -4462,6 +4662,10 @@ impl Render for DeskApp {
             self.pending_add_bot_focus = false;
             self.add_bot_modal.read(cx).focus_handle.focus(window);
         }
+        if self.pending_mcp_install_focus {
+            self.pending_mcp_install_focus = false;
+            self.mcp_install_modal.read(cx).focus_handle.focus(window);
+        }
         if self.pending_bot_focus {
             self.pending_bot_focus = false;
             self.bots_pane
@@ -4705,6 +4909,18 @@ impl Render for DeskApp {
                     .child(self.add_bot_modal.clone()),
             );
         }
+        if self.show_mcp_install_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.mcp_install_modal.clone()),
+            );
+        }
 
         if let Some(progress) = &self.remote_attach_progress {
             let ui_tx = self.backend.ui_tx.clone();
@@ -4762,6 +4978,8 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new(&primary_key("f"), BotsFindInChat, Some("BotsPane")),
         KeyBinding::new(&primary_key("v"), NewSessionPaste, Some("NewSessionModal")),
         KeyBinding::new(&primary_key("v"), AddBotPaste, Some("AddBotModal")),
+        KeyBinding::new(&primary_key("v"), McpMarketplaceSearchPaste, Some("McpMarketplacePane")),
+        KeyBinding::new(&primary_key("v"), McpInstallPaste, Some("McpInstallModal")),
         KeyBinding::new(&primary_key("v"), TaskFilterPaste, Some("TaskListPane")),
     ];
 

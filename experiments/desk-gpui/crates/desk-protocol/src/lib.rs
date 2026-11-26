@@ -26,6 +26,7 @@ pub mod genui;
 pub mod inbox;
 pub mod liveness;
 pub mod mcp;
+pub mod mcp_marketplace;
 pub mod pty;
 pub mod qa;
 pub mod realtime;
@@ -97,6 +98,17 @@ pub use mcp::{
     McpServerConfig, McpServerDiscoveryOutcome, McpToolDiscoveryReport, McpTransportConfig,
     mcp_server_signature, mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp, redact_mcp_url,
     sanitize_mcp_error_message, scoped_mcp_config_hash,
+};
+pub use mcp_marketplace::{
+    McpCatalogEntry, McpMarketplaceCatalogResponse, McpMarketplaceCategory,
+    McpMarketplaceCommandTemplate, McpMarketplaceConfigField, McpMarketplaceHostCompat,
+    McpMarketplaceHostKind, McpMarketplaceInstallEnvelope, McpMarketplaceInstallRequest,
+    McpMarketplaceInstallView, McpMarketplaceInstallsResponse, McpMarketplacePinnedPackage,
+    McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
+    McpMarketplaceProviderTarget, McpMarketplaceRequiredSecret, McpMarketplaceRiskTier,
+    McpMarketplaceTestInstallResponse, McpMarketplaceTestServerInfo, McpMarketplaceToggleRequest,
+    McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec, McpServerTestResult,
+    McpTestTool,
 };
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,

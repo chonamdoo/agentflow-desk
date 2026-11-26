@@ -76,6 +76,8 @@ export interface LauncherDeps extends RunnerDeps {
   /** The token saver settings (`Settings.tokenSaver`, #602); absent means off. */
   tokenSaver?: () => TokenSaverSettings;
   allowFakeAfScope?: boolean;
+  /** Enabled MCP Marketplace server configs resolved ephemerally for a provider. */
+  resolveMarketplaceMcp?: (provider: string) => Promise<McpServerConfig[]>;
 }
 
 /**
@@ -396,7 +398,14 @@ export class SessionLauncher {
     const turnsBefore = this.deps.repo.turnCount(effectiveSession.id);
     let requestDispatched = false;
     try {
-      const options = this.sessionOptions(effectiveSession, token, afStateRoot, proxyUrl);
+      const marketplaceMcp = await this.deps.resolveMarketplaceMcp?.(effectiveSession.provider);
+      const options = this.sessionOptions(
+        effectiveSession,
+        token,
+        afStateRoot,
+        proxyUrl,
+        marketplaceMcp,
+      );
       const lockedReadOnly =
         this.deps.repo.find(effectiveSession.id)?.startMeta?.lockedReadOnly === true;
       requestDispatched = true;
@@ -461,6 +470,7 @@ export class SessionLauncher {
     mcpToken: string | null = null,
     afStateRoot?: string,
     resolvedProxyUrl?: string | null,
+    extraMcpServers: readonly McpServerConfig[] = [],
   ): SessionOptions {
     const afScope = refreshRoleAfScope(session, afStateRoot);
     assertAfScopeSupportedProvider(
@@ -479,6 +489,15 @@ export class SessionLauncher {
         toolTimeoutSec: 600,
         trusted: true,
       });
+    }
+    for (const extra of extraMcpServers) {
+      if (extra.name === MCP_SERVER_NAME) continue;
+      if (extra.transport === "http") {
+        const { trusted: _ignoredTrusted, ...httpConfig } = extra;
+        mcpServers.push(httpConfig);
+      } else {
+        mcpServers.push(extra);
+      }
     }
     const env: Record<string, string> = {};
     if (afScope && afStateRoot && usesLockedAfProvider(session.provider)) {

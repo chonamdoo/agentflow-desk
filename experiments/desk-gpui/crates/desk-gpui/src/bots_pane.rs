@@ -191,6 +191,7 @@ pub struct BotsPaneCallbacks {
     pub on_open_confirm: Arc<dyn Fn() + Send + Sync>,
     pub on_open_new_session: Arc<dyn Fn() + Send + Sync>,
     pub on_submit_genui: Arc<dyn Fn(String, String, serde_json::Value) + Send + Sync>,
+    pub on_open_mcp_settings: Arc<dyn Fn() + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4031,6 +4032,58 @@ impl BotsPane {
                     .child("닫기"),
             );
 
+        let on_open_mcp = self.callbacks.on_open_mcp_settings.clone();
+        let mcp_link_card = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("도구 연결 (MCP)"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child("마켓플레이스에서 검증된 MCP 도구를 연결합니다."),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bots-open-mcp-marketplace")
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        on_open_mcp();
+                    })
+                    .child("연결 관리 →"),
+            );
+
         let scroll_body = div()
             .id("bots-inspector-scroll")
             .flex_1()
@@ -4043,6 +4096,7 @@ impl BotsPane {
             .p(px(14.0))
             .child(self.render_approval_mode_card(bot, palette))
             .child(render_inspector_summary_card(bot, runs, palette))
+            .child(mcp_link_card)
             .child(render_inspector_description_card(bot, pack_copy, palette))
             .child(self.render_inspector_walkthrough_card(walkthrough, palette, cx))
             .child(self.render_diagnostics_card(bot, runs, palette, cx));

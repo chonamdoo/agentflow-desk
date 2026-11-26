@@ -412,6 +412,13 @@ class BotLiveViewModel @Inject constructor(
                             BotLiveUiIntent.HistoryFailed(error.message ?: "대화 기록을 불러오지 못했습니다"),
                         ).state
                     }
+                botChat.loadMcpInstalls()
+                    .onSuccess { installs ->
+                        mutableState.value = BotLiveReducer.reduce(
+                            mutableState.value,
+                            BotLiveUiIntent.McpInstallsLoaded(installs),
+                        ).state
+                    }
             }
         } else {
             mutableState.value = current.copy(
@@ -442,6 +449,31 @@ class BotLiveViewModel @Inject constructor(
         val status = mutableState.value.streamState.connectionStatus
         if (streamJob?.isActive != true || status == AgUiConnectionStatus.FAILED || status == AgUiConnectionStatus.IDLE) {
             attach(currentBot)
+        }
+    }
+
+    fun toggleBotMcpInstall(installId: String, botId: String, enabled: Boolean) {
+        if (installId in mutableState.value.mcpBusyInstallIds) return
+        mutableState.value = BotLiveReducer.reduce(
+            mutableState.value,
+            BotLiveUiIntent.McpToggleStarted(installId),
+        ).state
+        viewModelScope.launch {
+            botChat.toggleBotMcpInstall(installId, botId, enabled)
+                .onSuccess { updated ->
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.McpToggled(updated),
+                    ).state
+                }
+                .onFailure { error ->
+                    val message = error.message ?: "MCP 연결 변경에 실패했습니다"
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.McpFailed(message),
+                    ).state
+                    effectChannel.trySend(message)
+                }
         }
     }
 

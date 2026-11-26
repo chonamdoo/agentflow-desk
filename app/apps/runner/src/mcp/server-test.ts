@@ -21,6 +21,11 @@ import { childEnv } from "../process/env";
 import type { ProcessSupervisor } from "../process/supervisor";
 import { killTreeAndOrphans } from "../process/tree";
 import { type ResolvedMcpServer, resolveMcpSpec } from "./resolve-spec";
+import {
+  scrubMcpOutputText,
+  type ValidateMcpEndpointOptions,
+  validateMcpHttpEndpoint,
+} from "./ssrf-guard";
 import { ALLOWLIST_NOTE, codexEnvVarNames, stdioServerEnv } from "./stdio-env";
 import { McpStdioTransport, type SpawnServer } from "./stdio-transport";
 
@@ -45,6 +50,12 @@ export interface McpServerTestOptions {
   spawn?: SpawnServer;
   /** Stops a stdio server's whole process tree (`killTreeAndOrphans` by default). */
   stopTree?: (pid: number) => Promise<void>;
+  /** Block loopback/http endpoints (enabled for marketplace remote checks). */
+  blockLoopback?: boolean;
+  /** Ephemeral secret values to scrub from error/stderr/tool outputs. */
+  redactSecrets?: readonly string[];
+  /** Optional DNS resolver override for SSRF tests. */
+  resolveAll?: ValidateMcpEndpointOptions["resolveAll"];
 }
 
 /** Keeps the last `limit` characters written to it. */
@@ -55,8 +66,8 @@ class TailBuffer {
     this.text = (this.text + chunk).slice(-this.limit * 2);
   }
   value(): string | undefined {
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: strips terminal colour codes
-    const clean = this.text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "").trim();
+    const ansiRe = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[A-Za-z]`, "g");
+    const clean = this.text.replace(ansiRe, "").trim();
     return clean ? clean.slice(-this.limit) : undefined;
   }
 }
@@ -67,6 +78,42 @@ class TailBuffer {
  * a server that fails is an `ok: false` result with the stage, the error and (stdio) the end
  * of its stderr.
  */
+function collectSecretsToScrub(
+  spec: McpServerSpec,
+  resolved: ResolvedMcpServer | null,
+  extraSecrets: readonly string[] | undefined,
+): string[] {
+  const out = new Set<string>();
+  for (const s of extraSecrets ?? []) {
+    if (typeof s === "string" && s.length >= 4) out.add(s);
+  }
+  if (spec.type === "stdio") {
+    for (const val of Object.values(spec.env ?? {})) {
+      if (val.length >= 4 && !val.startsWith("${")) out.add(val);
+    }
+  } else {
+    for (const val of Object.values(spec.headers ?? {})) {
+      const stripped = val.replace(/^Bearer\s+/i, "");
+      if (stripped.length >= 4 && !stripped.startsWith("${")) out.add(stripped);
+      if (val.length >= 4 && !val.startsWith("${")) out.add(val);
+    }
+  }
+  if (resolved) {
+    if (resolved.type === "stdio") {
+      for (const val of Object.values(resolved.env)) {
+        if (val.length >= 4) out.add(val);
+      }
+    } else {
+      for (const val of Object.values(resolved.headers)) {
+        const stripped = val.replace(/^Bearer\s+/i, "");
+        if (stripped.length >= 4) out.add(stripped);
+        if (val.length >= 4) out.add(val);
+      }
+    }
+  }
+  return [...out];
+}
+
 export async function testMcpServer(opts: McpServerTestOptions): Promise<McpServerTestResult> {
   const started = performance.now();
   const elapsed = () => Math.round(performance.now() - started);
@@ -77,20 +124,30 @@ export async function testMcpServer(opts: McpServerTestOptions): Promise<McpServ
   let timedOut = false;
   let protocolVersion: string | null = null;
   let stdio: McpStdioTransport | null = null;
+  let resolvedServer: ResolvedMcpServer | null = null;
 
   const stdioEnv = opts.stdioEnv ?? "inherit";
   const fail = (error: unknown): McpServerTestResult => {
-    const tail = stderr.value();
+    const secretsToScrub = collectSecretsToScrub(opts.spec, resolvedServer, opts.redactSecrets);
+    const rawTail = stderr.value();
+    const tail = rawTail
+      ? scrubMcpOutputText(rawTail, secretsToScrub).slice(-MCP_TEST_STDERR_LIMIT)
+      : undefined;
     // A server that started and then failed may have missed a variable the policy left out.
-    const note =
+    const rawNote =
       stdioEnv === "allowlist" && opts.spec.type === "stdio" && stage !== "start"
         ? ALLOWLIST_NOTE
         : undefined;
+    const note = rawNote
+      ? scrubMcpOutputText(rawNote, secretsToScrub).slice(0, MCP_TEST_ERROR_LIMIT)
+      : undefined;
+    const rawErr = describeError(error, { timedOut, timeoutMs, type: opts.spec.type });
+    const scrubbedErr = scrubMcpOutputText(rawErr, secretsToScrub).slice(0, MCP_TEST_ERROR_LIMIT);
     return {
       ok: false,
       durationMs: elapsed(),
       stage,
-      error: describeError(error, { timedOut, timeoutMs, type: opts.spec.type }),
+      error: scrubbedErr,
       timedOut,
       ...(tail ? { stderrTail: tail } : {}),
       ...(note ? { note } : {}),
@@ -100,6 +157,13 @@ export async function testMcpServer(opts: McpServerTestOptions): Promise<McpServ
   const client = new Client({ name: "codeden-mcp-test", version: opts.clientVersion });
   try {
     const server = resolveMcpSpec(opts.spec, { expandEnv: opts.expandEnv, env });
+    resolvedServer = server;
+    if (server.type !== "stdio") {
+      await validateMcpHttpEndpoint(server.url, {
+        blockLoopback: opts.blockLoopback,
+        resolveAll: opts.resolveAll,
+      });
+    }
     const cwd = (server.type === "stdio" ? server.cwd : undefined) ?? opts.cwd ?? homedir();
     const transport: Transport = createTransport(server, {
       cwd,
@@ -135,6 +199,19 @@ export async function testMcpServer(opts: McpServerTestOptions): Promise<McpServ
     const { toolCount, morePages, tools } = await withTimeout(work, timeoutMs, () => {
       timedOut = true;
     });
+    const secretsToScrub = collectSecretsToScrub(opts.spec, resolvedServer, opts.redactSecrets);
+    const scrubbedTools: McpTestTool[] = tools.map((tool) => ({
+      name: tool.name,
+      ...(tool.title ? { title: scrubMcpOutputText(tool.title, secretsToScrub) } : {}),
+      ...(tool.description
+        ? {
+            description: scrubMcpOutputText(tool.description, secretsToScrub).slice(
+              0,
+              MCP_TEST_DESCRIPTION_LIMIT,
+            ),
+          }
+        : {}),
+    }));
     const info = client.getServerVersion();
     return {
       ok: true,
@@ -147,7 +224,7 @@ export async function testMcpServer(opts: McpServerTestOptions): Promise<McpServ
       protocolVersion,
       toolCount,
       morePages,
-      tools,
+      tools: scrubbedTools,
     };
   } catch (error) {
     return fail(error);

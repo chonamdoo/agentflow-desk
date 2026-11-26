@@ -71,6 +71,13 @@ interface BotStreamRepository {
 interface BotChatRepository {
     suspend fun loadMessages(botId: String, conversationId: String? = null): Result<BotChatThread>
     suspend fun sendMessage(botId: String, prompt: String, conversationId: String? = null): Result<BotChatSendResult>
+    suspend fun loadMcpInstalls(): Result<List<com.agentflow.mobile.core.model.McpInstallSummary>> = Result.success(emptyList())
+    suspend fun toggleBotMcpInstall(
+        installId: String,
+        botId: String,
+        enabled: Boolean,
+    ): Result<com.agentflow.mobile.core.model.McpInstallSummary> =
+        Result.failure(UnsupportedOperationException("MCP toggle is not configured"))
 }
 
 /** What the host wants signed: a single-use challenge (60 s) bound to this device and a subject (ticket or E-Stop epoch). */

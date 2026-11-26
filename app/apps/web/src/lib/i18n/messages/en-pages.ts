@@ -163,6 +163,8 @@ export const enPages = {
   "agents.tab.skills": "Skills",
   "agents.tab.subagents": "Subagents",
   "agents.tab.mcp": "MCP servers",
+  "agents.mcp.subtab.marketplace": "Marketplace",
+  "agents.mcp.subtab.manual": "Installed & Manual",
   "agents.tab.hooks": "Hooks",
   "project.localFolder": "Local folder",
   "project.remoteMissingTitle": "The folder no longer has this GitHub remote on origin",

@@ -191,6 +191,7 @@ public struct RootView: View {
                 EmptyStateCard(title: "작업을 찾을 수 없습니다", detail: "목록에서 사라진 작업입니다.")
             }
         case .botThread(let botId, let botName, let runId):
+            let canToggleMcp = stores.connection.state.activeProfile?.scope == .standard
             BotLiveRunView(
                 botId: botId,
                 botName: botName,
@@ -202,6 +203,13 @@ public struct RootView: View {
                 acceptedSubmissions: stores.bots.state.acceptedSubmissions,
                 failedSubmissions: stores.bots.state.failedSubmissions,
                 pendingSubmissions: stores.bots.state.pendingSubmissions,
+                mcpInstalls: stores.bots.state.mcpInstalls,
+                canToggleMcp: canToggleMcp,
+                mcpBusyInstallIds: stores.bots.state.mcpBusyInstallIds,
+                mcpError: stores.bots.state.mcpError,
+                onToggleMcp: { installId, enabled in
+                    stores.bots.send(.toggleMcpForBot(installId: installId, botId: botId, enabled: enabled))
+                },
                 onSendPrompt: { stores.bots.send(.sendPrompt(botId: botId, prompt: $0)) },
                 onSubmitForm: { blockId, values in stores.bots.send(.submitGenUi(botId: botId, blockId: blockId, values: values)) },
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
@@ -259,6 +267,7 @@ public struct RootView: View {
         case .settings:
             SettingsView(
                 connection: stores.connection,
+                mcpInstalls: stores.bots.state.mcpInstalls,
                 onOpenQa: { router.push(.qaList) },
                 onOpenUsage: { router.push(.usage) },
                 onOpenIncidents: { router.push(.incidents) },

@@ -44,6 +44,9 @@ import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketResponseDto
+import com.agentflow.mobile.core.network.dto.McpInstallEnvelopeDto
+import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
+import com.agentflow.mobile.core.network.dto.McpInstallsResponseDto
 import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.dto.PairExchangeResponseDto
 import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
@@ -59,6 +62,7 @@ import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
+import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.Path
 import retrofit2.http.Query
@@ -282,4 +286,13 @@ interface AgentFlowApiService {
         @Path("attempt") attempt: Int,
         @Path("artifactId") artifactId: String,
     ): Response<ResponseBody>
+
+    @GET("/api/mcp-marketplace/installs")
+    suspend fun getMcpInstalls(): Response<McpInstallsResponseDto>
+
+    @PATCH("/api/mcp-marketplace/installs/{installId}")
+    suspend fun toggleMcpInstall(
+        @Path("installId") installId: String,
+        @Body request: McpInstallToggleRequestDto,
+    ): Response<McpInstallEnvelopeDto>
 }

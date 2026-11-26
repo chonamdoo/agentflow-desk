@@ -253,6 +253,14 @@ function isTailscaleDeniedPath(method: string, path: string): boolean {
   }
   if (TAILSCALE_DENIED_AF_OPS.has(path)) return true;
   if (method !== "GET" && method !== "HEAD" && path.startsWith("/api/af/incidents/")) return true;
+  if (
+    (path === "/api/mcp-marketplace" || path.startsWith("/api/mcp-marketplace/")) &&
+    method !== "GET" &&
+    method !== "HEAD" &&
+    !(method === "PATCH" && /^\/api\/mcp-marketplace\/installs\/[^/]+$/.test(path))
+  ) {
+    return true;
+  }
   return false;
 }
 

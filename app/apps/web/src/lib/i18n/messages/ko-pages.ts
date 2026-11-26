@@ -167,6 +167,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "agents.tab.skills": "스킬",
   "agents.tab.subagents": "서브에이전트",
   "agents.tab.mcp": "MCP 서버",
+  "agents.mcp.subtab.marketplace": "마켓플레이스",
+  "agents.mcp.subtab.manual": "설치됨 · 수동 설정",
   "agents.tab.hooks": "훅",
   "project.localFolder": "로컬 폴더",
   "project.remoteMissingTitle": "이 폴더의 origin에 해당 GitHub 원격 저장소가 더 이상 없습니다",

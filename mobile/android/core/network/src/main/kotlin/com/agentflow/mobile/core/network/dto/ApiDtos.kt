@@ -776,3 +776,33 @@ data class QaRequestsResponseDto(
 data class QaApproveRequestDto(
     val expectedPayloadSha256: String,
 )
+
+@Serializable
+data class McpInstallDto(
+    val installId: String,
+    val titleKo: String = "",
+    val name: String = "",
+    val transport: String = "stdio",
+    val riskTier: String = "read_only",
+    val pinnedVersion: String = "",
+    val enabled: Boolean = false,
+    val targetBotIds: List<String> = emptyList(),
+    val lastTestOk: Boolean? = null,
+    val lastToolCount: Int? = null,
+)
+
+@Serializable
+data class McpInstallsResponseDto(
+    val installs: List<McpInstallDto> = emptyList(),
+)
+
+@Serializable
+data class McpInstallEnvelopeDto(
+    val install: McpInstallDto,
+)
+
+@Serializable
+data class McpInstallToggleRequestDto(
+    val enabled: Boolean,
+    val botId: String,
+)

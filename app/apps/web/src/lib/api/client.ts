@@ -85,6 +85,7 @@ import type {
   BrowserApi,
   GithubApi,
   ImagesApi,
+  McpMarketplaceApi,
   OrchestrationApi,
   SecretsApi,
   VoiceApi,
@@ -392,6 +393,7 @@ export interface CodeDenClient {
 
   // Agent configuration (§12.4), image generation (§12.5), cloud voice (§11.3).
   readonly agentConfig: AgentConfigApi;
+  readonly mcpMarketplace: McpMarketplaceApi;
   readonly images: ImagesApi;
   readonly voice: VoiceApi;
 

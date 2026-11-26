@@ -147,6 +147,9 @@ public struct BotsState: Sendable, Equatable {
     public var promptErrors: [String: String]
     /// Rooms / deliverables / run-diff reads that failed; shown, never swallowed.
     public var detailError: String?
+    public var mcpInstalls: [McpInstallSummary]
+    public var mcpBusyInstallIds: Set<String>
+    public var mcpError: String?
     public var isLoading: Bool
     public var errorMessage: String?
 
@@ -162,6 +165,9 @@ public struct BotsState: Sendable, Equatable {
         pendingSubmissions: Set<String> = [],
         promptErrors: [String: String] = [:],
         detailError: String? = nil,
+        mcpInstalls: [McpInstallSummary] = [],
+        mcpBusyInstallIds: Set<String> = [],
+        mcpError: String? = nil,
         isLoading: Bool = false,
         errorMessage: String? = nil
     ) {
@@ -176,6 +182,9 @@ public struct BotsState: Sendable, Equatable {
         self.pendingSubmissions = pendingSubmissions
         self.promptErrors = promptErrors
         self.detailError = detailError
+        self.mcpInstalls = mcpInstalls
+        self.mcpBusyInstallIds = mcpBusyInstallIds
+        self.mcpError = mcpError
         self.isLoading = isLoading
         self.errorMessage = errorMessage
     }
@@ -196,6 +205,11 @@ public enum BotsIntent: Sendable, Equatable {
     case genUiFailed(blockId: String, message: String)
     case roomsLoaded([RoomSummary])
     case detailFailed(String)
+    case loadMcpInstalls
+    case mcpInstallsLoaded([McpInstallSummary])
+    case toggleMcpForBot(installId: String, botId: String, enabled: Bool)
+    case mcpToggled(McpInstallSummary)
+    case mcpFailed(String)
 }
 
 public enum BotsEffect: Sendable, Equatable {
@@ -205,6 +219,8 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchRunDiff(runId: String)
     case dispatchPrompt(botId: String, prompt: String)
     case submitGenUi(botId: String, blockId: String, values: [String: String])
+    case fetchMcpInstalls
+    case patchMcpInstall(installId: String, botId: String, enabled: Bool)
 }
 
 public struct BotsReducer: MviReducer {
@@ -217,7 +233,7 @@ public struct BotsReducer: MviReducer {
             next.isLoading = true
             next.errorMessage = nil
             next.detailError = nil
-            return ReduceResult(state: next, effects: [.fetchBots, .fetchRooms])
+            return ReduceResult(state: next, effects: [.fetchBots, .fetchRooms, .fetchMcpInstalls])
 
         case .loaded(let bots):
             next.isLoading = false
@@ -283,6 +299,34 @@ public struct BotsReducer: MviReducer {
 
         case .roomsLoaded(let rooms):
             next.rooms = rooms
+            return ReduceResult(state: next)
+
+        case .loadMcpInstalls:
+            next.mcpError = nil
+            return ReduceResult(state: next, effects: [.fetchMcpInstalls])
+
+        case .mcpInstallsLoaded(let installs):
+            next.mcpInstalls = installs
+            next.mcpError = nil
+            return ReduceResult(state: next)
+
+        case .toggleMcpForBot(let installId, let botId, let enabled):
+            next.mcpBusyInstallIds.insert(installId)
+            next.mcpError = nil
+            return ReduceResult(state: next, effects: [.patchMcpInstall(installId: installId, botId: botId, enabled: enabled)])
+
+        case .mcpToggled(let updated):
+            next.mcpBusyInstallIds.remove(updated.installId)
+            if let idx = next.mcpInstalls.firstIndex(where: { $0.installId == updated.installId }) {
+                next.mcpInstalls[idx] = updated
+            } else {
+                next.mcpInstalls.append(updated)
+            }
+            return ReduceResult(state: next)
+
+        case .mcpFailed(let message):
+            next.mcpBusyInstallIds.removeAll()
+            next.mcpError = message
             return ReduceResult(state: next)
         }
     }

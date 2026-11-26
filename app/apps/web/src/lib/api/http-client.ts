@@ -64,6 +64,7 @@ import {
   httpAgentConfigApi,
   httpBrowserApi,
   httpImagesApi,
+  httpMcpMarketplaceApi,
   httpSecretsApi,
   httpVoiceApi,
 } from "./http-features";
@@ -359,6 +360,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
 
     browser: httpBrowserApi(http, wsBase),
     agentConfig: httpAgentConfigApi(http),
+    mcpMarketplace: httpMcpMarketplaceApi(http),
     images: httpImagesApi(http),
     voice: httpVoiceApi(http),
     orchestration: httpOrchestrationApi(http),

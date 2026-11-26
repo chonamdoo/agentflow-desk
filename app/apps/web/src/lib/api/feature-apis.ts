@@ -36,6 +36,16 @@ import type {
   ImageTestResponse,
   LoadedAgentConfig,
   LocalSttStatus,
+  McpMarketplaceCatalogResponse,
+  McpMarketplaceInstallRequest,
+  McpMarketplaceInstallsResponse,
+  McpMarketplaceInstallView,
+  McpMarketplacePreviewRequest,
+  McpMarketplacePreviewResponse,
+  McpMarketplacePreviewTestRequest,
+  McpMarketplaceRemoteRefreshRequest,
+  McpMarketplaceRemoteRefreshResponse,
+  McpMarketplaceToggleRequest,
   McpServerDiffRequest,
   McpServerListResponse,
   McpServerTarget,
@@ -223,6 +233,25 @@ export interface OrchestrationApi {
 export type GithubState = GithubListQuery["state"];
 
 /** `/api/github/connection`, `/api/projects/:id/github/*`, `/api/prs/:id`, session GitHub. */
+export interface McpMarketplaceApi {
+  catalog(): Promise<McpMarketplaceCatalogResponse>;
+  installs(): Promise<McpMarketplaceInstallsResponse>;
+  preview(req: McpMarketplacePreviewRequest): Promise<McpMarketplacePreviewResponse>;
+  previewTest(req: McpMarketplacePreviewTestRequest): Promise<McpServerTestResult>;
+  install(req: McpMarketplaceInstallRequest): Promise<{ install: McpMarketplaceInstallView }>;
+  testInstall(
+    installId: string,
+  ): Promise<{ install: McpMarketplaceInstallView; result: McpServerTestResult }>;
+  toggleInstall(
+    installId: string,
+    patch: McpMarketplaceToggleRequest,
+  ): Promise<{ install: McpMarketplaceInstallView }>;
+  uninstall(installId: string): Promise<{ uninstalled: true; installId: string }>;
+  refreshRemote(
+    req: McpMarketplaceRemoteRefreshRequest,
+  ): Promise<McpMarketplaceRemoteRefreshResponse>;
+}
+
 export interface GithubApi {
   connection(): Promise<GithubConnection>;
   issues(projectId: string, state?: GithubState): Promise<GithubIssuesResponse>;

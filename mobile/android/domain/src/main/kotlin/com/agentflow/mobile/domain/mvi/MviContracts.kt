@@ -17,6 +17,7 @@ import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.McpInstallSummary
 import com.agentflow.mobile.core.model.PairingParseResult
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PairingUriParser
@@ -209,6 +210,9 @@ data class BotLiveUiState(
     val chatMessages: ImmutableList<BotChatMessage> = persistentListOf(),
     val isLoadingHistory: Boolean = false,
     val historyError: String? = null,
+    val mcpInstalls: ImmutableList<McpInstallSummary> = persistentListOf(),
+    val mcpBusyInstallIds: Set<String> = emptySet(),
+    val mcpError: String? = null,
 )
 
 sealed interface BotLiveUiIntent {
@@ -222,6 +226,10 @@ sealed interface BotLiveUiIntent {
         val conversationId: String?,
         val appended: List<BotChatMessage>,
     ) : BotLiveUiIntent
+    data class McpInstallsLoaded(val installs: List<McpInstallSummary>) : BotLiveUiIntent
+    data class McpToggleStarted(val installId: String) : BotLiveUiIntent
+    data class McpToggled(val install: McpInstallSummary) : BotLiveUiIntent
+    data class McpFailed(val message: String) : BotLiveUiIntent
 }
 
 sealed interface BotLiveUiEffect {
@@ -255,6 +263,33 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                     conversationId = intent.conversationId ?: state.conversationId,
                     chatMessages = mergeChatMessages(state.chatMessages, intent.appended),
                     historyError = null,
+                ),
+            )
+            is BotLiveUiIntent.McpInstallsLoaded -> Reduction(
+                state.copy(
+                    mcpInstalls = intent.installs.toImmutableList(),
+                    mcpError = null,
+                ),
+            )
+            is BotLiveUiIntent.McpToggleStarted -> Reduction(
+                state.copy(
+                    mcpBusyInstallIds = state.mcpBusyInstallIds + intent.installId,
+                    mcpError = null,
+                ),
+            )
+            is BotLiveUiIntent.McpToggled -> Reduction(
+                state.copy(
+                    mcpBusyInstallIds = state.mcpBusyInstallIds - intent.install.installId,
+                    mcpInstalls = state.mcpInstalls
+                        .map { if (it.installId == intent.install.installId) intent.install else it }
+                        .toImmutableList(),
+                    mcpError = null,
+                ),
+            )
+            is BotLiveUiIntent.McpFailed -> Reduction(
+                state.copy(
+                    mcpBusyInstallIds = emptySet(),
+                    mcpError = intent.message,
                 ),
             )
         }

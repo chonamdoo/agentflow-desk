@@ -12,6 +12,7 @@ import {
   Webhook,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { McpMarketplaceView } from "@/components/mcp-marketplace/McpMarketplaceView";
 import { Button } from "@/components/ui/button";
 import { Badge, Chip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
@@ -568,6 +569,10 @@ export function ConnectorCatalog() {
             {mcpSavedNotice}
           </div>
         ) : null}
+
+        <div className="mb-3">
+          <McpMarketplaceView />
+        </div>
 
         <div className="flex flex-col gap-2">
           <h3 className="text-xs font-semibold text-fg2">{copy.mcpConfiguredHeading}</h3>
