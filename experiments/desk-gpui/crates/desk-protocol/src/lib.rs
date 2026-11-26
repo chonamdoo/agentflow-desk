@@ -22,10 +22,12 @@ pub mod genui;
 pub mod inbox;
 pub mod pty;
 pub mod realtime;
+pub mod routine_framing;
 pub mod search;
 pub mod sessions;
 pub mod state;
 pub mod transcript;
+pub mod transcript_repair;
 pub mod types;
 
 pub use bindings::{PtyBinding, PtyBindingStore};
@@ -55,10 +57,14 @@ pub use discovery::{
 };
 pub use error::DeskError;
 pub use genui::{
-    BotGenUiWsEvent, GENUI_ACTIVITY_TYPE, GENUI_ALLOWED_KINDS, GENUI_FORBIDDEN_KINDS, GenUiBlock,
-    GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiSubmitResponse,
-    GenUiTable, GenUiToggleItem, is_forbidden_genui_kind, is_forbidden_submit_label,
-    is_forbidden_title, is_secret_field_hint, parse_bot_genui_ws_event, safe_submit_label,
+    BotGenUiWsEvent, GENUI_ACTIVITY_TYPE, GENUI_ALLOWED_KINDS, GENUI_FORBIDDEN_KINDS,
+    GENUI_NOT_ASKED_MESSAGE, GENUI_NOT_DRAWN_MESSAGE, GenUiBlock, GenUiField, GenUiKind,
+    GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall, GenUiSubmitResponse, GenUiTable,
+    GenUiToggleItem, answered_too_early, drawn_too_early, drawn_too_early_answer,
+    is_block_left_out_of_transcript, is_decision_genui_tool, is_forbidden_genui_kind,
+    is_forbidden_submit_label, is_forbidden_title, is_genui_component_call, is_secret_field_hint,
+    is_settled_tool_result, is_unsettled_value, left_out_of_transcript, parse_bot_genui_ws_event,
+    safe_submit_label, settled_args,
 };
 pub use inbox::{
     ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem, InboxItemKind,
@@ -69,6 +75,11 @@ pub use pty::{
     PtyEvent, ScrollbackTracker, TERMINAL_CONTROL_PREFIX, parse_pty_text_frame,
 };
 pub use realtime::{RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions};
+pub use routine_framing::{
+    ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,
+    allowed_image_mime, frame_firing, label_slack_mentions, open_parts, read_firing,
+    routine_parts, sanitize_attachment_mime, sanitize_user_content_parts, slack_mentions_as_names,
+};
 pub use search::{
     SnippetPart, TranscriptSearchHit, TranscriptSearchQuery, TranscriptSearchResponse,
     TranscriptSearchRole,
@@ -83,6 +94,13 @@ pub use transcript::{
     SendMessageResponse, SendMessageStatus, SessionSnapshot, TextItemFields, Thread,
     ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
     UserMessageFields, WhenBusy,
+};
+pub use transcript_repair::{
+    INTERRUPTED_TOOL_CALL_MESSAGE, TranscriptBlock, TranscriptMessage, TranscriptRole,
+    UNANSWERED_TOOL_CALL_MESSAGE, absorb_parallel_tool_results, compact_boundary_walk_back,
+    format_compact_summary, get_compact_continuation_message, is_waiting_placeholder_message,
+    merge_compact_summaries, repair_unanswered_tool_calls, unanswered_tool_calls,
+    with_stored_answers, without_waiting_placeholders,
 };
 pub use types::{
     AfAttempt, AfCard, AfHoldState, AfProjectState, AfRun, AfRunLock, AfRunWaiting, AfState,
