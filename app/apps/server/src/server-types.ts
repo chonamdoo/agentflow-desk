@@ -4,6 +4,7 @@ import type { AfLegacyRouteGuard } from "./af/legacy-guard";
 import type { AfPrObserver } from "./af/pr-observer";
 import type { AfBoardAllSnapshot, ProjectionDb } from "./af/projection-db";
 import type { Projector } from "./af/projector";
+import type { PublishCredentialConfig } from "./af/publish-credential";
 import type { AfInvokerLike } from "./af/routes-table";
 import type { AfdeskFlagOverrides } from "./afdesk-flags";
 import type { BotPlatformWiring } from "./bots/p45-wiring/adapters";
@@ -179,6 +180,7 @@ export interface StartServerOptions {
     resumeHelper?: HostResumeHelper;
     hostctlBin?: string;
   };
+  publishCredential?: PublishCredentialConfig;
   testMode?: boolean;
   log?: (message: string) => void;
 }
