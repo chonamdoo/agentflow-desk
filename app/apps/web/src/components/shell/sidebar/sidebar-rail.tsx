@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { Bot, Cpu, Inbox, MessageSquare, PanelLeftOpen, Search } from "lucide-react";
+import { CheckCircle2, Cpu, Home, PanelLeftOpen, Search } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
@@ -11,6 +11,8 @@ import { Logo } from "../logo";
 import { useIsActive } from "./nav-row";
 import { ProjectTile } from "./project-group";
 import { SidebarFooter } from "./sidebar-footer";
+
+const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
 
 function RailItem({
   label,
@@ -39,23 +41,23 @@ function RailItem({
   );
 }
 
-/** Collapsed sidebar: a 56px icon rail with the same destinations. */
 export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
   const { data } = useSnapshot();
   const { t } = useI18n();
   const toggleLayout = useLayoutStore((s) => s.toggleSidebar);
-  // On touch tablets the rail stays, and expanding opens the drawer over the page.
   const toggleSidebar = onExpand ?? toggleLayout;
   const openPalette = useUiStore((s) => s.setPaletteOpen);
-  const orchestratorActive = useIsActive("/");
+  const homeActive = useIsActive("/");
   const inboxActive = useIsActive("/inbox");
-  const botsActive = useIsActive("/bots");
-  const channelsActive = useIsActive("/channels");
-  const inboxCount = data?.inbox.filter((i) => i.status === "open").length ?? 0;
+  const botsActive = useIsActive("/bots", false);
+  const inboxCount =
+    data?.inbox.filter((i) => i.status === "open" && !NON_ACTIONABLE_INBOX_KINDS.has(i.kind))
+      .length ?? 0;
 
   return (
     <aside
       style={{ width: SIDEBAR.rail }}
+      data-testid="app-sidebar-rail"
       className="flex h-full shrink-0 flex-col items-center bg-[var(--sunk,var(--sidebar))]"
     >
       <div className="flex h-12 items-center">
@@ -72,14 +74,14 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
             <Search className="size-4" />
           </button>
         </RailItem>
-        <RailItem label={t("nav.orchestrator")} active={orchestratorActive}>
-          <Link to="/" aria-label={t("nav.orchestrator")}>
-            <Bot className="size-4 text-primary" />
+        <RailItem label={t("nav.home")} active={homeActive}>
+          <Link to="/" aria-label={t("nav.home")}>
+            <Home className="size-4" />
           </Link>
         </RailItem>
         <RailItem label={t("nav.railInbox", { count: inboxCount })} active={inboxActive}>
           <Link to="/inbox" aria-label={t("nav.inbox")}>
-            <Inbox className="size-4" />
+            <CheckCircle2 className="size-4" />
             {inboxCount > 0 && (
               <span className="absolute top-1 right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-status-waiting px-1 text-[9px] font-bold text-black/80">
                 {inboxCount}
@@ -92,17 +94,11 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
             <Cpu className="size-4" />
           </Link>
         </RailItem>
-        <RailItem label={t("nav.channels")} active={channelsActive}>
-          <Link to="/channels" aria-label={t("nav.channels")}>
-            <MessageSquare className="size-4" />
-          </Link>
-        </RailItem>
       </div>
       <div className="my-3 h-px w-6 bg-sidebar-border" />
       <div className="flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto scroll-thin">
         {data?.projects.map((p, i) => {
           const waiting = data.sessions.some((s) => s.projectId === p.id && s.status === "waiting");
-          // Same order as the sidebar; a thin rule ends the pinned group.
           const endsPinned = p.pinned && data.projects[i + 1]?.pinned === false;
           return (
             <Fragment key={p.id}>

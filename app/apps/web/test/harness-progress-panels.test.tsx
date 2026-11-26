@@ -359,7 +359,7 @@ describe("HarnessProgressPanel & QaEvidencePanel", () => {
 
     expect(screen.getByTestId("managed-run-completion-badge").textContent).toContain("미완료");
     expect(screen.getByTestId("managed-capacity-badge").textContent).toContain("관리 슬롯 1");
-    expect(screen.getByTestId("plan-not-run-done-notice").textContent).toContain("af run.done");
+    expect(screen.getByTestId("plan-not-run-done-notice").textContent).toContain("최종 완료 검증");
     expect(screen.getByText("Check gates")).toBeTruthy();
     expect(screen.queryByText("Read spec")).toBeNull();
 
@@ -395,7 +395,9 @@ describe("HarnessProgressPanel & QaEvidencePanel", () => {
   it("renders QaEvidencePanel with non-approval disclaimer, Moru framing notes, dual blocking+incomplete badges, and layer filtering", () => {
     render(<QaEvidencePanel records={makeQaRecords()} />);
 
-    expect(screen.getByTestId("qa-non-approval-disclaimer").textContent).toContain("af run.done");
+    expect(screen.getByTestId("qa-non-approval-disclaimer").textContent).toContain(
+      "최종 완료 검증",
+    );
     expect(screen.getByText("PNG 프레임 모음 (영상 아님)")).toBeTruthy();
     expect(screen.getByText("패키지 gfxinfo 집계 (GPU 전체 추적 아님)")).toBeTruthy();
     expect(screen.getByTestId("qa-coexist-qa-static-1").textContent).toContain("차단 발견");

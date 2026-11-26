@@ -14,7 +14,7 @@ const suggestionKeys: { icon: typeof ListTodo; key: MessageKey }[] = [
   { icon: Workflow, key: "pm.suggestion4" },
 ];
 
-export function PmPage({ projectId }: { projectId: string }) {
+export function PmPage({ projectId, embedded = false }: { projectId: string; embedded?: boolean }) {
   const project = useProject(projectId);
   const { t } = useI18n();
   if (!project) return null;
@@ -23,6 +23,7 @@ export function PmPage({ projectId }: { projectId: string }) {
     <RoleChat
       kind="pm"
       projectId={projectId}
+      hideHeader={embedded}
       empty={(draftKey) => (
         <div className="relative flex flex-1 flex-col items-center justify-center px-6 py-10">
           <div className="mb-5 flex size-[72px] items-center justify-center rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]">

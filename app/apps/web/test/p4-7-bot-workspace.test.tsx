@@ -222,7 +222,7 @@ function withClientWrapper(children: ReactNode) {
 const clientWrapper = ({ children }: { children: ReactNode }) => withClientWrapper(children);
 
 describe("P4-7 BotWorkspace & BotCardView", () => {
-  it("renders 4 sidebar groups with Work collapsed by default, separates Desk ActionDescriptor summary from bot prose, renders af items link-only, and exercises all 7 Inspector tabs", () => {
+  it("renders conversational BotWorkspace with zero nested aside, separates Desk ActionDescriptor summary from bot prose, renders af items link-only, keeps right settings drawer closed by default, and exercises settings tabs & live computer", () => {
     const dispatched: CardTicketDispatch[] = [];
     const unsubscribeSpy = vi.fn();
     const subscribeSpy = vi.fn((_botId: string) => unsubscribeSpy);
@@ -230,30 +230,15 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     const handBackSpy = vi.fn();
     const autonomySpy = vi.fn();
 
-    const studios = Array.from({ length: 7 }, (_, i) => ({
-      id: `st-${i}`,
-      name: `Studio ${i + 1}`,
-      kind: "studio" as const,
-      categoryLabel: "shorts",
-      updatedAt: "2026-11-24T00:00:00Z",
-    }));
-    const afProjects = Array.from({ length: 6 }, (_, i) => ({
-      id: `proj-${i}`,
-      name: `Project ${i + 1}`,
-      kind: "af_project" as const,
-      categoryLabel: "rust",
-      updatedAt: "2026-11-24T00:00:00Z",
-    }));
-
-    const { rerender } = render(
+    const { container, rerender } = render(
       <BotWorkspace
         bots={SAMPLE_BOTS}
         rooms={[
           { roomId: "rm-1", name: "Launch War Room", memberCount: 2, activeChainStatus: "idle" },
         ]}
         needsYouCards={SAMPLE_CARDS}
-        studios={studios}
-        afProjects={afProjects}
+        studios={[]}
+        afProjects={[]}
         onDispatchTicket={(t) => dispatched.push(t)}
         onTakeControl={takeControlSpy}
         onHandBackControl={handBackSpy}
@@ -263,26 +248,10 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
       { wrapper: clientWrapper },
     );
 
-    expect(screen.getByTestId("sidebar-group-needs-you")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-group-bots")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-group-rooms")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-group-work")).toBeTruthy();
-    expect(screen.getByTestId("needs-you-count").textContent).toBe("6");
-    expect(screen.queryByTestId("work-expanded-panel")).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: /Work/ }));
-    expect(screen.getByTestId("work-expanded-panel")).toBeTruthy();
-    expect(within(screen.getByTestId("work-studios-list")).getAllByRole("listitem")).toHaveLength(
-      5,
-    );
-    expect(within(screen.getByTestId("work-projects-list")).getAllByRole("listitem")).toHaveLength(
-      5,
-    );
-
-    fireEvent.change(screen.getByLabelText("Work 공간 검색"), { target: { value: "Studio 7" } });
-    expect(within(screen.getByTestId("work-studios-list")).getAllByRole("listitem")).toHaveLength(
-      1,
-    );
+    expect(container.querySelectorAll("aside")).toHaveLength(0);
+    expect(screen.getByTestId("bot-thread-view")).toBeTruthy();
+    expect(screen.getByTestId("bot-inline-approvals")).toBeTruthy();
+    expect(screen.queryByTestId("bot-inspector")).toBeNull();
 
     const deskSummary = screen.getByTestId("desk-action-summary-card-approval");
     expect(deskSummary.textContent).toContain("send:email (send) -> vendor@example.com");
@@ -331,10 +300,6 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
       selectedOption: "오후 2시",
     });
 
-    const inspector = screen.getByTestId("bot-inspector");
-    expect(within(inspector).getAllByRole("tab")).toHaveLength(3);
-
-    fireEvent.click(screen.getByRole("button", { name: /Chief of Staff/ }));
     expect(subscribeSpy).toHaveBeenCalledTimes(0);
     expect(screen.getByTestId("live-computer-banner")).toBeTruthy();
 
@@ -349,8 +314,8 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
           { roomId: "rm-1", name: "Launch War Room", memberCount: 2, activeChainStatus: "idle" },
         ]}
         needsYouCards={SAMPLE_CARDS}
-        studios={studios}
-        afProjects={afProjects}
+        studios={[]}
+        afProjects={[]}
         onDispatchTicket={(t) => dispatched.push(t)}
         onTakeControl={takeControlSpy}
         onHandBackControl={handBackSpy}
@@ -363,24 +328,18 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
 
     const livePanel = screen.getByTestId("live-computer-panel");
     expect(within(livePanel).getByTestId("live-computer-fsm-states").children).toHaveLength(6);
-    fireEvent.click(within(livePanel).getByRole("button", { name: "Take control" }));
+    fireEvent.click(within(livePanel).getByRole("button", { name: "직접 제어" }));
     expect(takeControlSpy).toHaveBeenCalledWith("bot-chief");
-    fireEvent.click(within(livePanel).getByRole("button", { name: "Hand back" }));
+    fireEvent.click(within(livePanel).getByRole("button", { name: "봇에게 돌려주기" }));
     expect(handBackSpy).toHaveBeenCalledWith("bot-chief");
 
     fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
     expect(screen.queryByTestId("live-computer-panel")).toBeNull();
     expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
-    expect(subscribeSpy).toHaveBeenCalledTimes(2);
-    fireEvent.click(screen.getByRole("button", { name: /Needs you/ }));
-    expect(unsubscribeSpy).toHaveBeenCalledTimes(2);
-
-    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
-    expect(screen.queryByTestId("bot-inspector")).toBeNull();
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     const reopenedInspector = screen.getByTestId("bot-inspector");
+    expect(within(reopenedInspector).getAllByRole("tab")).toHaveLength(3);
 
     const memoryDisclosure = within(reopenedInspector).getByTestId(
       "inspector-disclosure-memory",
@@ -412,13 +371,16 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     fireEvent.click(usageDisclosure.querySelector("summary") as HTMLElement);
     expect(usageDisclosure.textContent).toContain("polling_smell");
 
-    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Permissions" }));
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "승인 방식" }));
     expect(within(reopenedInspector).getByTestId("autonomy-level-bar")).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("Autonomy level"), { target: { value: "1" } });
+    fireEvent.click(within(reopenedInspector).getByTestId("autonomy-mode-btn-1"));
     expect(autonomySpy).toHaveBeenCalledWith("bot-chief", 1);
 
-    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "History" }));
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "기록" }));
     expect(screen.getByTestId("inspector-panel-history").textContent).toContain("unchanged_hash");
+
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    expect(screen.queryByTestId("bot-inspector")).toBeNull();
   });
 
   it("blocks unsafe af href schemes including protocol-relative URLs and keeps delegation/af cards strictly link-only even when questionOptions are present", () => {
@@ -518,7 +480,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
       ...(SAMPLE_BOTS[1] as BotRosterItem),
       computerState: "human_control",
     };
-    render(
+    const { rerender: rerenderRoom } = render(
       <BotWorkspace
         bots={[humanBot]}
         rooms={[
@@ -529,6 +491,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
             activeChainStatus: "halted_loop",
           },
         ]}
+        selectedRoomId="rm-loop"
         needsYouCards={[]}
         studios={[]}
         afProjects={[]}
@@ -537,16 +500,32 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
       { wrapper: clientWrapper },
     );
 
-    expect(screen.getByTestId("sidebar-bot-avatar-bot-chief")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /#launch-content/ }));
     const roomView = screen.getByTestId("room-thread-view");
     expect(roomView.textContent).toContain("무한 반복 방지");
     expect(roomView.textContent).toContain("보안 실행 기록");
-    expect(roomView.textContent).toContain("taint=1 전파");
+    expect(roomView.textContent).toContain("외부 입력 감지");
     expect(within(roomView).getByTestId("room-fsm-states").children).toHaveLength(7);
     expect(within(roomView).getByTestId("room-anti-loop-banner")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /Chief of Staff/ }));
+    rerenderRoom(
+      <BotWorkspace
+        bots={[humanBot]}
+        rooms={[
+          {
+            roomId: "rm-loop",
+            name: "#launch-content",
+            memberCount: 3,
+            activeChainStatus: "halted_loop",
+          },
+        ]}
+        selectedRoomId={null}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        onDispatchTicket={() => {}}
+      />,
+    );
+    expect(screen.getByTestId("bot-header-avatar-bot-chief")).toBeTruthy();
     fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
     const computerPanel = screen.getByTestId("live-computer-panel");
     expect(computerPanel.textContent).toContain("입력 소유자: 사람 — 봇 관측 완전 차단");

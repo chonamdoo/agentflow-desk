@@ -232,7 +232,7 @@ export function HarnessProgressPanel({
           )}
         >
           <ShieldCheck className="size-3" />
-          {snapshot.managedRun.runDoneVerified ? "af run.done" : "미완료 (run.done 대기)"}
+          {snapshot.managedRun.runDoneVerified ? "완료 · 검증됨" : "미완료 (검증 대기)"}
         </span>
         <span
           data-testid="managed-capacity-badge"
@@ -309,7 +309,7 @@ export function HarnessProgressPanel({
                 data-testid="plan-not-run-done-notice"
                 className="rounded-lg border border-status-waiting/30 bg-status-waiting/10 px-2.5 py-1.5 text-2xs text-status-waiting"
               >
-                하네스 TODO가 모두 끝나도 af run.done 전까지 프로젝트 카드는 미완료입니다.
+                체크리스트가 모두 끝나도 최종 완료 검증 전까지 프로젝트 작업은 미완료입니다.
               </div>
             )}
 

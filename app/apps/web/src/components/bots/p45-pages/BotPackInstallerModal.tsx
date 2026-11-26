@@ -64,7 +64,9 @@ export function BotPackInstallerModal({
 
   const handleCopyHash = (key: "bundle" | "preview", value: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(value).catch(() => undefined);
+      void navigator.clipboard.writeText(value).catch(() => {
+        setCopiedHashKey(null);
+      });
     }
     setCopiedHashKey(key);
   };

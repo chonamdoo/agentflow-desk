@@ -134,7 +134,7 @@ const CARD_KIND_META: Record<
     characterState: "READY_TO_MERGE",
   },
   delegation: {
-    label: "af 코딩 위임",
+    label: "프로젝트 작업 위임",
     tone: "human",
     glyph: "branch",
     characterState: "WORKING",
@@ -240,18 +240,18 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
       >
         <p className="mb-2 flex items-center gap-1.5 text-[10px] leading-[13px] font-bold tracking-[0.1em] text-foreground/80 uppercase">
           <StatusGlyph kind="shield" className="size-3.5 shrink-0" />
-          <span>AgentFlow 검증 요약 · ActionDescriptor 직접 생성</span>
+          <span>AgentFlow 검증 요약</span>
         </p>
         <div className="mb-2 break-keep text-[13px] leading-[19px] font-medium text-foreground">
           {verifiedSummary}
         </div>
         <dl className="kv text-[11px] leading-[15px]">
-          <dt className="font-semibold text-muted-foreground">tool (class)</dt>
+          <dt className="font-semibold text-muted-foreground">작업</dt>
           <dd className="font-mono break-all text-foreground">
             {card.descriptor.tool}{" "}
             <span className="text-muted-foreground">({card.descriptor.actionClass})</span>
           </dd>
-          <dt className="font-semibold text-muted-foreground">target</dt>
+          <dt className="font-semibold text-muted-foreground">대상</dt>
           <dd className="font-mono break-all text-foreground">
             {card.descriptor.target}
             {card.descriptor.recipientCount !== undefined
@@ -260,13 +260,13 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
           </dd>
           {card.descriptor.amountLabel ? (
             <>
-              <dt className="font-semibold text-muted-foreground">amount</dt>
+              <dt className="font-semibold text-muted-foreground">금액</dt>
               <dd className="font-mono break-all text-foreground">{card.descriptor.amountLabel}</dd>
             </>
           ) : null}
           {card.descriptor.artifactFilename ? (
             <>
-              <dt className="font-semibold text-muted-foreground">artifact</dt>
+              <dt className="font-semibold text-muted-foreground">산출물</dt>
               <dd className="font-mono break-all text-foreground">
                 {card.descriptor.artifactFilename}
               </dd>
@@ -274,17 +274,29 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
           ) : null}
           {card.descriptor.wallKind ? (
             <>
-              <dt className="font-semibold text-muted-foreground">gate</dt>
+              <dt className="font-semibold text-muted-foreground">확인 단계</dt>
               <dd className="font-mono break-all text-foreground">{card.descriptor.wallKind}</dd>
             </>
           ) : null}
-          <dt className="font-semibold text-muted-foreground">payload sha256</dt>
-          <dd className="font-mono break-all text-foreground">{card.payloadSha256.slice(0, 12)}</dd>
-          <dt className="font-semibold text-muted-foreground">policy_epoch</dt>
-          <dd className="font-mono break-all text-foreground">
-            {card.policyEpoch} · CAS single-use · 만료 {card.expiresAt}
-          </dd>
         </dl>
+        <details
+          data-diagnostics-drawer="true"
+          className="mt-2 border-t border-[var(--line,var(--border))] pt-1.5 text-[10.5px] text-muted-foreground"
+        >
+          <summary className="cursor-pointer select-none font-medium hover:text-foreground">
+            검증 세부 정보
+          </summary>
+          <dl className="kv mt-1.5 text-[10.5px]">
+            <dt className="font-semibold text-muted-foreground">payload sha256</dt>
+            <dd className="font-mono break-all text-foreground">
+              {card.payloadSha256.slice(0, 12)}
+            </dd>
+            <dt className="font-semibold text-muted-foreground">policy_epoch</dt>
+            <dd className="font-mono break-all text-foreground">
+              {card.policyEpoch} · 만료 {card.expiresAt}
+            </dd>
+          </dl>
+        </details>
       </div>
 
       {card.botExplanation ? (
@@ -364,7 +376,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
               className="inline-flex items-center gap-1 text-xs font-semibold underline underline-offset-2"
               style={{ color: TONE_VARS.human }}
             >
-              <span>af 워크플로에서 승인 열기</span>
+              <span>프로젝트에서 승인 열기</span>
             </a>
             <span className="font-mono text-[10px] text-muted-foreground">
               여기에는 승인·머지 실행 버튼이 없습니다.

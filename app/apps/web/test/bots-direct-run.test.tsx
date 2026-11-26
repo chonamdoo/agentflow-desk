@@ -143,11 +143,9 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
 
     renderWithClient(<BotsPage />);
 
-    const botButton = await screen.findByRole("button", { name: /Alpha Ops/ });
-    fireEvent.click(botButton);
-
     const threadView = await screen.findByTestId("bot-thread-view");
     expect(within(threadView).getByTestId("bot-run-form")).toBeTruthy();
+    expect(within(threadView).queryByTestId("bot-run-project-select")).toBeNull();
     expect(within(threadView).queryByTestId("bot-start-coding-panel")).toBeNull();
     expect(within(threadView).queryByRole("button", { name: "af 코딩 세션 시작" })).toBeNull();
 
@@ -188,6 +186,9 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       expect(promptInput.value).toBe("");
     });
 
+    expect(screen.queryByTestId("bot-inspector")).toBeNull();
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+
     const inspector = screen.getByTestId("bot-inspector");
     const routinesDisclosure = within(inspector).getByTestId("inspector-disclosure-routines");
     fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
@@ -223,7 +224,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
 
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: ACTIVE");
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("긴급 정지 활성");
     });
 
     fireEvent.change(screen.getByTestId("bot-run-prompt-input"), {
@@ -301,11 +302,8 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
 
     renderWithClient(<BotsPage />);
 
-    const botButton = await screen.findByRole("button", { name: /Beta Ops/ });
-    fireEvent.click(botButton);
-
     const runsList = await screen.findByTestId("bot-runs-list");
-    expect(runsList.textContent).toContain("아직 실행 기록이 없습니다.");
+    expect(runsList.textContent).toContain("아직 대화 기록이 없습니다.");
 
     const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
     fireEvent.change(promptInput, { target: { value: "Run diagnostics" } });

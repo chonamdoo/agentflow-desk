@@ -82,11 +82,11 @@ function renderTruthRow(row: WorkBoardRow, asOf: number, onSelectBot?: (botId: s
           <div className="flex flex-wrap items-center gap-1.5">
             {row.truth === "af" ? (
               <ToneBadge tone="running" glyph="branch">
-                AF 위임 · {row.cardState}
+                프로젝트 작업 · {row.cardState}
               </ToneBadge>
             ) : (
               <ToneBadge tone={row.deliverableSealed ? "done" : "idle"} glyph="done">
-                봇 실행 · {row.botRunState}
+                봇 작업 · {row.botRunState}
               </ToneBadge>
             )}
             {row.unread ? (
@@ -226,6 +226,7 @@ export function WorkBoardPanel({
 
       <details
         data-testid="work-board-fsm-summary"
+        data-diagnostics-drawer="true"
         className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-[11px]"
       >
         <summary className="cursor-pointer select-none font-semibold text-muted-foreground hover:text-foreground">

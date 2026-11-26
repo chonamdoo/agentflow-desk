@@ -97,7 +97,7 @@ export function QaEvidencePanel({
           className="ml-auto inline-flex items-center gap-1 rounded border border-border/70 bg-muted/40 px-2 py-0.5 text-3xs text-muted-foreground"
         >
           <Info className="size-3" />
-          관찰·참고 자료 전용 · af run.done 및 스토어 승인 아님
+          관찰·참고 자료 전용 · 최종 완료 검증 및 스토어 승인 아님
         </span>
       </header>
 

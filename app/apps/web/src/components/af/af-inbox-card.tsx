@@ -122,7 +122,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
             label: "Action",
             value: (
               <span className="mono">
-                af {op}
+                {op}
                 {typeof action?.op === "string" ? ` · ${action.op}` : ""}
               </span>
             ),
@@ -164,14 +164,11 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
           className="badge plain"
           style={{ "--tone": "var(--idle)" } as React.CSSProperties}
         >
-          af · read-only
+          검증됨
         </span>
       </div>
 
-      <AuthoritySummary
-        heading="AgentFlow verified summary · ActionDescriptor"
-        items={summaryItems}
-      >
+      <AuthoritySummary heading="AgentFlow 검증 요약" items={summaryItems}>
         {conflictFiles.length > 0 && (
           <div
             data-testid="af-inbox-conflict-files"

@@ -27,9 +27,11 @@ export const GENUI_FORBIDDEN_KINDS = [
 export type GenUiForbiddenKind = (typeof GENUI_FORBIDDEN_KINDS)[number];
 
 export interface GenUiFormField {
-  name: string;
+  name?: string;
+  id?: string;
   label: string;
   value?: string;
+  defaultValue?: string;
   placeholder?: string;
   required?: boolean;
 }
@@ -37,7 +39,9 @@ export interface GenUiFormField {
 export interface GenUiFormBlock {
   kind: "form";
   id?: string;
+  blockId?: string;
   title?: string;
+  subtitle?: string;
   fields: readonly GenUiFormField[];
   submitLabel?: string;
   reviewNote?: string;
@@ -45,23 +49,28 @@ export interface GenUiFormBlock {
 
 export interface GenUiChoiceItem {
   id: string;
-  label: string;
+  label?: string;
+  title?: string;
   detail?: string;
+  subtitle?: string;
   selected?: boolean;
 }
 
 export interface GenUiChoiceListBlock {
   kind: "choice_list";
   id?: string;
+  blockId?: string;
   title?: string;
-  items: readonly GenUiChoiceItem[];
+  items?: readonly GenUiChoiceItem[];
+  options?: readonly GenUiChoiceItem[];
 }
 
 export interface GenUiProgressItem {
   id: string;
   label: string;
   detail?: string;
-  percent: number;
+  percent?: number;
+  fraction?: number;
   statusLabel?: string;
   done?: boolean;
 }
@@ -69,14 +78,17 @@ export interface GenUiProgressItem {
 export interface GenUiProgressGroupBlock {
   kind: "progress_group";
   id?: string;
+  blockId?: string;
   title?: string;
   timestamp?: string;
-  items: readonly GenUiProgressItem[];
+  items?: readonly GenUiProgressItem[];
+  progress?: readonly GenUiProgressItem[];
 }
 
 export interface GenUiTableBlock {
   kind: "table";
   id?: string;
+  blockId?: string;
   title?: string;
   columns: readonly string[];
   rows: readonly (readonly string[])[];
@@ -85,32 +97,45 @@ export interface GenUiTableBlock {
 export interface GenUiPreviewCardBlock {
   kind: "preview_card";
   id?: string;
+  blockId?: string;
   title: string;
   description?: string;
+  subtitle?: string;
   url?: string;
   statusText?: string;
   live?: boolean;
+  preview?: {
+    title?: string;
+    subtitle?: string;
+    url?: string;
+    live?: boolean;
+  };
 }
 
 export interface GenUiToggleItem {
   id: string;
   label: string;
   detail?: string;
+  schedule?: string;
   enabled: boolean;
 }
 
 export interface GenUiToggleGroupBlock {
   kind: "toggle_group";
   id?: string;
+  blockId?: string;
   title?: string;
-  items: readonly GenUiToggleItem[];
+  items?: readonly GenUiToggleItem[];
+  toggles?: readonly GenUiToggleItem[];
 }
 
 export interface GenUiUnknownBlock {
   kind: string;
   id?: string;
+  blockId?: string;
   title?: string;
   text?: string;
+  fallback?: string;
   fallbackText?: string;
 }
 
@@ -126,14 +151,224 @@ export type GenUiBlock = GenUiAllowedBlock | GenUiUnknownBlock;
 
 const FORBIDDEN_APPROVAL_LABEL_RE = /(?:승인|허용|확인|approve|allow|confirm)/i;
 
+function resolveFieldKey(field: GenUiFormField, index: number): string {
+  const key = field.name?.trim() || field.id?.trim();
+  return key && key.length > 0 ? key : `field_${index}`;
+}
+
+function resolveChoiceItems(block: GenUiChoiceListBlock): readonly GenUiChoiceItem[] {
+  if (Array.isArray(block.items) && block.items.length > 0) return block.items;
+  if (Array.isArray(block.options)) return block.options;
+  return block.items ?? [];
+}
+
+function resolveProgressItems(block: GenUiProgressGroupBlock): readonly GenUiProgressItem[] {
+  if (Array.isArray(block.items) && block.items.length > 0) return block.items;
+  if (Array.isArray(block.progress)) return block.progress;
+  return block.items ?? [];
+}
+
+function resolveToggleItems(block: GenUiToggleGroupBlock): readonly GenUiToggleItem[] {
+  if (Array.isArray(block.items) && block.items.length > 0) return block.items;
+  if (Array.isArray(block.toggles)) return block.toggles;
+  return block.items ?? [];
+}
+
+function resolveProgressPercent(item: GenUiProgressItem): number {
+  if (typeof item.percent === "number" && Number.isFinite(item.percent)) {
+    return Math.max(0, Math.min(100, Math.round(item.percent)));
+  }
+  if (typeof item.fraction === "number" && Number.isFinite(item.fraction)) {
+    const scaled = item.fraction <= 1 ? item.fraction * 100 : item.fraction;
+    return Math.max(0, Math.min(100, Math.round(scaled)));
+  }
+  return 0;
+}
+
+export function normalizeServerGenUiBlock(
+  raw: Record<string, unknown>,
+  fallbackBlockId?: string,
+): GenUiBlock {
+  const kind =
+    typeof raw.kind === "string"
+      ? raw.kind
+      : typeof raw.componentType === "string"
+        ? raw.componentType
+        : "unknown";
+  const id =
+    typeof raw.blockId === "string"
+      ? raw.blockId
+      : typeof raw.id === "string"
+        ? raw.id
+        : fallbackBlockId;
+  const title = typeof raw.title === "string" ? raw.title : undefined;
+  const subtitle = typeof raw.subtitle === "string" ? raw.subtitle : undefined;
+  const payload =
+    raw.payload && typeof raw.payload === "object"
+      ? (raw.payload as Record<string, unknown>)
+      : null;
+
+  if (kind === "form") {
+    const rawFields = Array.isArray(raw.fields)
+      ? raw.fields
+      : Array.isArray(payload?.fields)
+        ? payload.fields
+        : [];
+    return {
+      kind: "form",
+      id,
+      title,
+      subtitle,
+      submitLabel: typeof raw.submitLabel === "string" ? raw.submitLabel : undefined,
+      fields: rawFields as GenUiFormField[],
+    };
+  }
+  if (kind === "choice_list") {
+    const rawItems = Array.isArray(raw.items)
+      ? raw.items
+      : Array.isArray(raw.options)
+        ? raw.options
+        : Array.isArray(payload?.options)
+          ? payload.options
+          : [];
+    return {
+      kind: "choice_list",
+      id,
+      title,
+      items: (rawItems as Array<Record<string, unknown>>).map((entry, index) => ({
+        id: typeof entry.id === "string" ? entry.id : `choice_${index}`,
+        label:
+          typeof entry.label === "string"
+            ? entry.label
+            : typeof entry.title === "string"
+              ? entry.title
+              : "",
+        detail:
+          typeof entry.detail === "string"
+            ? entry.detail
+            : typeof entry.subtitle === "string"
+              ? entry.subtitle
+              : undefined,
+      })),
+    };
+  }
+  if (kind === "progress_group") {
+    const rawItems = Array.isArray(raw.items)
+      ? raw.items
+      : Array.isArray(raw.progress)
+        ? raw.progress
+        : Array.isArray(payload?.progressItems)
+          ? payload.progressItems
+          : [];
+    return {
+      kind: "progress_group",
+      id,
+      title,
+      items: (rawItems as Array<Record<string, unknown>>).map((entry, index) => {
+        const draft: GenUiProgressItem = {
+          id: typeof entry.id === "string" ? entry.id : `progress_${index}`,
+          label: typeof entry.label === "string" ? entry.label : "",
+          detail: typeof entry.detail === "string" ? entry.detail : undefined,
+          percent: typeof entry.percent === "number" ? entry.percent : undefined,
+          fraction: typeof entry.fraction === "number" ? entry.fraction : undefined,
+        };
+        return {
+          ...draft,
+          percent: resolveProgressPercent(draft),
+        };
+      }),
+    };
+  }
+  if (kind === "table") {
+    const columns = Array.isArray(raw.columns)
+      ? (raw.columns as string[])
+      : Array.isArray(payload?.tableHeaders)
+        ? (payload.tableHeaders as string[])
+        : [];
+    const rows = Array.isArray(raw.rows)
+      ? (raw.rows as string[][])
+      : Array.isArray(payload?.tableRows)
+        ? (payload.tableRows as string[][])
+        : [];
+    return { kind: "table", id, title, columns, rows };
+  }
+  if (kind === "preview_card") {
+    const preview =
+      raw.preview && typeof raw.preview === "object"
+        ? (raw.preview as Record<string, unknown>)
+        : null;
+    return {
+      kind: "preview_card",
+      id,
+      title:
+        (typeof preview?.title === "string" ? preview.title : undefined) ??
+        (typeof payload?.previewTitle === "string" ? payload.previewTitle : undefined) ??
+        title ??
+        "",
+      description:
+        (typeof raw.description === "string" ? raw.description : undefined) ??
+        (typeof preview?.subtitle === "string" ? preview.subtitle : undefined) ??
+        (typeof payload?.previewSubtitle === "string" ? payload.previewSubtitle : undefined) ??
+        subtitle,
+      url:
+        (typeof raw.url === "string" ? raw.url : undefined) ??
+        (typeof preview?.url === "string" ? preview.url : undefined) ??
+        (typeof payload?.previewUrl === "string" ? payload.previewUrl : undefined),
+      live:
+        typeof raw.live === "boolean"
+          ? raw.live
+          : typeof preview?.live === "boolean"
+            ? preview.live
+            : typeof payload?.previewLive === "boolean"
+              ? payload.previewLive
+              : false,
+    };
+  }
+  if (kind === "toggle_group") {
+    const rawItems = Array.isArray(raw.items)
+      ? raw.items
+      : Array.isArray(raw.toggles)
+        ? raw.toggles
+        : Array.isArray(payload?.toggles)
+          ? payload.toggles
+          : [];
+    return {
+      kind: "toggle_group",
+      id,
+      title,
+      items: rawItems as GenUiToggleItem[],
+    };
+  }
+  return {
+    kind,
+    id,
+    title,
+    fallbackText:
+      (typeof raw.fallbackText === "string" ? raw.fallbackText : undefined) ??
+      (typeof raw.fallback === "string" ? raw.fallback : undefined) ??
+      (typeof payload?.fallbackText === "string" ? payload.fallbackText : undefined),
+  };
+}
+
 function isAllowedBlock(block: GenUiBlock): block is GenUiAllowedBlock {
   switch (block.kind) {
     case "form":
       return "fields" in block && Array.isArray(block.fields);
     case "choice_list":
+      return (
+        ("items" in block && Array.isArray(block.items)) ||
+        ("options" in block && Array.isArray(block.options))
+      );
     case "progress_group":
+      return (
+        ("items" in block && Array.isArray(block.items)) ||
+        ("progress" in block && Array.isArray(block.progress))
+      );
     case "toggle_group":
-      return "items" in block && Array.isArray(block.items);
+      return (
+        ("items" in block && Array.isArray(block.items)) ||
+        ("toggles" in block && Array.isArray(block.toggles))
+      );
     case "table":
       return (
         "columns" in block &&
@@ -168,7 +403,7 @@ function isSafeHttpUrl(url: string | undefined): url is string {
 }
 
 function buildFallbackText(block: GenUiUnknownBlock, locale: "ko" | "en"): string {
-  const body = block.fallbackText ?? block.text ?? block.title;
+  const body = block.fallbackText ?? block.fallback ?? block.text ?? block.title;
   if (body && body.trim().length > 0) {
     return body;
   }
@@ -237,34 +472,42 @@ function GenUiFormRenderer({
   locale: "ko" | "en";
   onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
 }) {
+  const resolvedBlockId = block.id ?? block.blockId;
   const [values, setValues] = React.useState<Record<string, string>>(() =>
-    Object.fromEntries(block.fields.map((field) => [field.name, field.value ?? ""])),
+    Object.fromEntries(
+      block.fields.map((field, index) => [
+        resolveFieldKey(field, index),
+        field.value ?? field.defaultValue ?? "",
+      ]),
+    ),
   );
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    onSubmitReview?.({ blockId: block.id, values: { ...values } });
+    onSubmitReview?.({ blockId: resolvedBlockId, values: { ...values } });
   };
 
   return (
     <form data-slot="genui-form" onSubmit={handleSubmit} className="flex flex-col gap-3">
       {block.title && <p className="t-ui text-fg">{block.title}</p>}
-      {block.fields.map((field) => (
-        <label key={field.name} className="grid gap-1.5">
-          <span className="t-3xs text-fg4">{field.label}</span>
-          <input
-            type="text"
-            name={field.name}
-            required={field.required}
-            placeholder={field.placeholder}
-            value={values[field.name] ?? ""}
-            onChange={(event) =>
-              setValues((prev) => ({ ...prev, [field.name]: event.target.value }))
-            }
-            className="in"
-          />
-        </label>
-      ))}
+      {block.subtitle && <p className="t-2xs text-fg3">{block.subtitle}</p>}
+      {block.fields.map((field, index) => {
+        const key = resolveFieldKey(field, index);
+        return (
+          <label key={key} className="grid gap-1.5">
+            <span className="t-3xs text-fg4">{field.label}</span>
+            <input
+              type="text"
+              name={key}
+              required={field.required}
+              placeholder={field.placeholder}
+              value={values[key] ?? ""}
+              onChange={(event) => setValues((prev) => ({ ...prev, [key]: event.target.value }))}
+              className="in"
+            />
+          </label>
+        );
+      })}
       <div className="mt-1 flex items-center gap-3">
         <span className="flex-1 t-3xs text-fg4">
           {block.reviewNote ??
@@ -287,15 +530,19 @@ function GenUiChoiceListRenderer({
   block: GenUiChoiceListBlock;
   onSelectChoice?: (choiceId: string, blockId?: string) => void;
 }) {
+  const items = resolveChoiceItems(block);
+  const resolvedBlockId = block.id ?? block.blockId;
   const [selectedId, setSelectedId] = React.useState<string | undefined>(
-    () => block.items.find((item) => item.selected)?.id,
+    () => items.find((item) => item.selected)?.id,
   );
 
   return (
     <div data-slot="genui-choice-list" className="flex flex-col gap-1.5">
       {block.title && <p className="mb-1.5 t-ui text-fg">{block.title}</p>}
-      {block.items.map((item) => {
+      {items.map((item) => {
         const active = selectedId === item.id;
+        const primaryLabel = item.label ?? item.title ?? item.id;
+        const detailText = item.detail ?? item.subtitle;
         return (
           <button
             key={item.id}
@@ -303,7 +550,7 @@ function GenUiChoiceListRenderer({
             aria-pressed={active}
             onClick={() => {
               setSelectedId(item.id);
-              onSelectChoice?.(item.id, block.id);
+              onSelectChoice?.(item.id, resolvedBlockId);
             }}
             className={cn(
               "flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--r-md)] border-0 px-3 py-2 text-left transition-colors",
@@ -319,8 +566,8 @@ function GenUiChoiceListRenderer({
               <DsIcon name={active ? "check" : "idle"} size={15} />
             </span>
             <span className="grid min-w-0 flex-1 gap-0.5">
-              <span className="t-2xs text-fg">{item.label}</span>
-              {item.detail && <span className="t-3xs text-fg4">{item.detail}</span>}
+              <span className="t-2xs text-fg">{primaryLabel}</span>
+              {detailText && <span className="t-3xs text-fg4">{detailText}</span>}
             </span>
           </button>
         );
@@ -338,6 +585,7 @@ function GenUiProgressGroupRenderer({
   agentName: string;
   locale: "ko" | "en";
 }) {
+  const items = resolveProgressItems(block);
   return (
     <div data-slot="genui-progress-group">
       {(block.title || block.timestamp) && (
@@ -346,8 +594,8 @@ function GenUiProgressGroupRenderer({
           {block.timestamp && <span className="t-3xs text-fg4">{block.timestamp}</span>}
         </div>
       )}
-      {block.items.map((item) => {
-        const pct = Math.max(0, Math.min(100, Math.round(item.percent)));
+      {items.map((item) => {
+        const pct = resolveProgressPercent(item);
         const done = item.done ?? pct >= 100;
         const pctText =
           item.statusLabel ?? (done ? (locale === "en" ? "Done" : "완료") : `${pct}%`);
@@ -427,7 +675,10 @@ function GenUiTableRenderer({ block }: { block: GenUiTableBlock }) {
 }
 
 function GenUiPreviewCardRenderer({ block }: { block: GenUiPreviewCardBlock }) {
-  const safeHref = isSafeHttpUrl(block.url) ? block.url : undefined;
+  const title = block.preview?.title ?? block.title;
+  const description = block.description ?? block.preview?.subtitle ?? block.subtitle;
+  const rawUrl = block.url ?? block.preview?.url;
+  const safeHref = isSafeHttpUrl(rawUrl) ? rawUrl : undefined;
   return (
     <div data-slot="genui-preview-card" className="genui-preview">
       <div className="genui-preview-media">
@@ -435,18 +686,18 @@ function GenUiPreviewCardRenderer({ block }: { block: GenUiPreviewCardBlock }) {
       </div>
       <div className="p-3">
         <div className="flex items-center gap-2">
-          <span className="flex-1 t-ui text-fg">{block.title}</span>
+          <span className="flex-1 t-ui text-fg">{title}</span>
           {block.statusText && <span className="t-3xs text-fg3">{block.statusText}</span>}
         </div>
-        {block.description && <p className="mt-1.5 t-2xs text-fg3">{block.description}</p>}
-        {block.url && (
+        {description && <p className="mt-1.5 t-2xs text-fg3">{description}</p>}
+        {rawUrl && (
           <p className="mt-2 t-2xs" style={{ color: "var(--genui-hue, var(--agent-2))" }}>
             {safeHref ? (
               <a href={safeHref} target="_blank" rel="noopener noreferrer" className="underline">
-                {block.url}
+                {rawUrl}
               </a>
             ) : (
-              block.url
+              rawUrl
             )}
           </p>
         )}
@@ -464,10 +715,12 @@ function GenUiToggleGroupRenderer({
   locale: "ko" | "en";
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
 }) {
+  const items = resolveToggleItems(block);
+  const resolvedBlockId = block.id ?? block.blockId;
   const [states, setStates] = React.useState<Record<string, boolean>>(() =>
-    Object.fromEntries(block.items.map((item) => [item.id, item.enabled])),
+    Object.fromEntries(items.map((item) => [item.id, item.enabled])),
   );
-  const enabledCount = block.items.filter((item) => states[item.id] ?? item.enabled).length;
+  const enabledCount = items.filter((item) => states[item.id] ?? item.enabled).length;
 
   return (
     <div data-slot="genui-toggle-group">
@@ -479,13 +732,14 @@ function GenUiToggleGroupRenderer({
           </span>
         </div>
       )}
-      {block.items.map((item) => {
+      {items.map((item) => {
         const checked = states[item.id] ?? item.enabled;
+        const detailText = item.detail ?? item.schedule;
         return (
           <div key={item.id} className="genui-toggle-row">
             <span className="grid min-w-0 flex-1 gap-0.5">
               <span className="t-2xs text-fg">{item.label}</span>
-              {item.detail && <span className="t-3xs text-fg4">{item.detail}</span>}
+              {detailText && <span className="t-3xs text-fg4">{detailText}</span>}
             </span>
             <button
               type="button"
@@ -496,7 +750,7 @@ function GenUiToggleGroupRenderer({
               onClick={() => {
                 const next = !checked;
                 setStates((prev) => ({ ...prev, [item.id]: next }));
-                onToggle?.(item.id, next, block.id);
+                onToggle?.(item.id, next, resolvedBlockId);
               }}
             />
           </div>
@@ -547,7 +801,7 @@ export function GenUiSurface({
     );
   }
 
-  const live = block.kind === "preview_card" && Boolean(block.live);
+  const live = block.kind === "preview_card" && Boolean(block.live ?? block.preview?.live);
 
   return (
     <GenUiFrame

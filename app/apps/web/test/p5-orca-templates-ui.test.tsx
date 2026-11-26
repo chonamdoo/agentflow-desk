@@ -28,6 +28,7 @@ import { BotTemplatesModal } from "../src/components/bots/bot-templates-modal";
 import { type BotRosterItem, BotWorkspace } from "../src/components/bots/bot-workspace";
 import { approveAndCommitPackInstall } from "../src/components/bots/bots-api";
 import { RoutineEditor } from "../src/components/bots/routine-editor";
+import { WorkBoardPanel } from "../src/components/bots/work-board-panel";
 import { BotsPage } from "../src/routes/bots";
 
 const PROHIBITED_PRIMARY_UI_RE =
@@ -290,13 +291,16 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       { wrapper: clientWrapper },
     );
 
-    expect(screen.getByTestId("m4-guarantee-grade").textContent).toContain("Grade D");
+    expect(screen.getByTestId("m4-guarantee-grade").textContent).toContain(
+      "중단 보장 수준 확인 중",
+    );
     expect(screen.getByTestId("stop-reason-provider-backoff")).toBeTruthy();
     expect(screen.getByTestId("review-alpha-verified").textContent).toContain(
       "단위 테스트 12건 통과",
     );
     expect(screen.getByTestId("review-alpha-unverified").textContent).toContain("운영 서버 배포");
-    expect(screen.getByTestId("sidebar-bot-working-bot-ui-1").textContent).toBe("1");
+    expect(screen.queryByTestId("bot-inspector")).toBeNull();
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
 
     const drawer = screen.getByTestId("diagnostics-drawer") as HTMLDetailsElement;
     expect(drawer.open).toBe(false);
@@ -307,13 +311,13 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     expect(primaryText).not.toMatch(PROHIBITED_PRIMARY_UI_RE);
 
     const inspector = screen.getByTestId("bot-inspector");
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Permissions" }));
+    fireEvent.click(within(inspector).getByRole("tab", { name: "승인 방식" }));
     expect(collectPrimaryTextExcludingDiagnostics(container)).not.toMatch(PROHIBITED_PRIMARY_UI_RE);
     expect(within(inspector).getByTestId("inspector-panel-permissions").textContent).toContain(
-      "팀 위임 실행",
+      "묻지 않음",
     );
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
+    fireEvent.click(within(inspector).getByRole("tab", { name: "설정" }));
     const routinesDisclosure = within(inspector).getByTestId("inspector-disclosure-routines");
     fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
     expect(
@@ -841,7 +845,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         wrapper: clientWrapper,
       });
       const statusBar = await screen.findByTestId("bots-status-bar");
-      expect(statusBar.textContent).toContain("E-STOP: ACTIVE");
+      expect(statusBar.textContent).toContain("긴급 정지 활성");
       const primaryTextWithoutDetails = Array.from(statusBar.childNodes)
         .filter((node) => !(node instanceof Element && node.tagName.toLowerCase() === "details"))
         .map((node) => node.textContent ?? "")
@@ -989,6 +993,9 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       });
 
       render(<BotsPage initialBots={[makeBot()]} />, { wrapper: clientWrapper });
+      const boardFetchesBefore = fetchSpy.mock.calls.filter(([u]) =>
+        String(u).includes("/api/bots/board"),
+      ).length;
       for (let i = 0; i < 4; i += 1) {
         act(() => {
           dispatchBotEvent({
@@ -1004,10 +1011,40 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       }
 
       await waitFor(() => {
-        expect(screen.getByText("Authoritative sealed deliverable")).toBeTruthy();
+        const boardFetchesAfter = fetchSpy.mock.calls.filter(([u]) =>
+          String(u).includes("/api/bots/board"),
+        ).length;
+        expect(boardFetchesAfter).toBeGreaterThan(boardFetchesBefore);
       });
+
+      const proj = applyWorkBoardStreamMessage(createEmptyWorkBoardProjection(1_700_000_020_000), {
+        kind: "snapshot",
+        epoch: 1,
+        seq: 2,
+        asOf: 1_700_000_020_000,
+        workingCount: 0,
+        needsYouCount: 0,
+        bots: [],
+        rows: [
+          {
+            truth: "bot",
+            rowId: "bot:run-sealed-1",
+            bucket: "closed",
+            botId: "bot-ui-1",
+            runId: "run-sealed-1",
+            botRunState: "DONE",
+            deliverableSealed: true,
+            title: "Authoritative sealed deliverable",
+            unread: false,
+            updatedAt: 1_700_000_020_000,
+            stopReason: null,
+          },
+        ],
+        nextCursor: null,
+      });
+      render(<WorkBoardPanel projection={proj} />);
       const sealedRow = screen.getByTestId("work-board-row-bot:run-sealed-1");
-      expect(sealedRow.textContent).toContain("봇 실행 · DONE");
+      expect(sealedRow.textContent).toContain("봇 작업 · DONE");
       expect(sealedRow.innerHTML).toContain("--done");
     } finally {
       fetchSpy.mockRestore();

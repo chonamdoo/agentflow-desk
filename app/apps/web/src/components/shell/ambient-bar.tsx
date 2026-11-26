@@ -251,8 +251,8 @@ export function AmbientTopBar({
           <div className="rounded-lg border border-border bg-[var(--sunk,var(--muted))] p-3 text-xs text-muted-foreground">
             <div className="font-medium text-foreground">{t("ambient.safetyBoundary")}</div>
             <p className="mt-1 leading-relaxed">
-              {t("ambient.safetyBoundaryBeforeAf")} <code className="font-mono">af</code>{" "}
-              {t("ambient.safetyBoundaryMid")} <code className="font-mono">af abort</code>.
+              {t("ambient.safetyBoundaryBeforeAf")} {t("ambient.safetyBoundaryMid")}{" "}
+              {t("ambient.safetyBoundaryAfter")}
             </p>
           </div>
 

@@ -1,6 +1,6 @@
 import type { UiLanguage } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { Keyboard, Languages, Moon, Settings, SlidersHorizontal, Sun } from "lucide-react";
+import { Keyboard, Languages, Moon, Settings, Sun } from "lucide-react";
 import { StatusDot } from "@/components/common/status-dot";
 import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
@@ -107,38 +107,24 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
       >
         {dark ? <Sun /> : <Moon />}
       </IconButton>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className="shrink-0 text-muted-foreground"
-            aria-label={t("footer.agentConfig")}
-            asChild
-          >
-            <Link to="/agents">
-              <SlidersHorizontal />
-            </Link>
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>{t("footer.agentConfig")}</TooltipContent>
-      </Tooltip>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className="shrink-0 text-muted-foreground"
-            aria-label={t("footer.settings")}
-            asChild
-          >
-            <Link to="/settings/$section" params={{ section: "general" }}>
-              <Settings />
-            </Link>
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>{t("footer.settings")}</TooltipContent>
-      </Tooltip>
+      {compact && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="shrink-0 text-muted-foreground"
+              aria-label={t("footer.settings")}
+              asChild
+            >
+              <Link to="/settings/$section" params={{ section: "general" }}>
+                <Settings />
+              </Link>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t("footer.settings")}</TooltipContent>
+        </Tooltip>
+      )}
     </div>
   );
 }

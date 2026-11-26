@@ -134,12 +134,14 @@ export function RoleChat({
   kind: role,
   projectId,
   empty,
+  hideHeader = false,
 }: {
   /** Which role chat: the orchestrator or a project's PM. */
   kind: OrchestrationRole;
   projectId: string | null;
   /** Empty-state content; gets the composer draft key suggestions should write to. */
   empty: (draftKey: string) => ReactNode;
+  hideHeader?: boolean;
 }) {
   const session = useRoleSession(role, projectId);
   const project = useProject(projectId);
@@ -147,19 +149,21 @@ export function RoleChat({
   if (session) return <ThreadView sessionId={session.id} empty={empty(session.id)} />;
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="role-chat-start">
-      <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-4">
-        <MobileNavButton />
-        <RoleBadge role={role} />
-        <h1 className="truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
-          {role === "orchestrator"
-            ? t("role.orchestrator")
-            : t("role.projectPmTitle", { project: project?.name ?? t("role.projectFallback") })}
-        </h1>
-        <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
-          {t("role.notStarted")}
-        </span>
-        <ReadOnlyBadge className="ml-auto" />
-      </header>
+      {!hideHeader && (
+        <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-4">
+          <MobileNavButton />
+          <RoleBadge role={role} />
+          <h1 className="truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
+            {role === "orchestrator"
+              ? t("role.orchestrator")
+              : t("role.projectPmTitle", { project: project?.name ?? t("role.projectFallback") })}
+          </h1>
+          <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
+            {t("role.notStarted")}
+          </span>
+          <ReadOnlyBadge className="ml-auto" />
+        </header>
+      )}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         {empty(roleDraftKey(role, projectId))}
       </div>

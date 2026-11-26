@@ -555,19 +555,14 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     renderWithClient(<BotsPage onTicketDispatched={onTicketDispatched} />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("needs-you-count").textContent).toBe("4");
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: OFF");
+      expect(screen.getByTestId("bot-inline-approvals")).toBeTruthy();
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("정상 동작 중");
     });
 
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).toContain(
       "AgentFlow 검증 요약",
     );
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).not.toContain("Desk");
-
-    fireEvent.click(screen.getByRole("button", { name: /Work/ }));
-    expect(screen.getByTestId("work-studios-list").textContent).toContain("Shorts Studio");
-    expect(screen.getByTestId("work-projects-list").textContent).toContain("agentflow-core");
-    expect(screen.getByTestId("sidebar-group-rooms").textContent).toContain("#launch-content");
 
     const approvalCard = screen.getByTestId("bot-card-card-appr-1");
     fireEvent.click(within(approvalCard).getByRole("button", { name: "승인" }));
@@ -635,7 +630,6 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       });
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /Chief of Staff/ }));
     fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
     await waitFor(() => {
       expect(FakeEventSource.instances).toHaveLength(1);
@@ -661,8 +655,8 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     const livePanel = screen.getByTestId("live-computer-panel");
-    fireEvent.click(within(livePanel).getByRole("button", { name: "Take control" }));
-    fireEvent.click(within(livePanel).getByRole("button", { name: "Hand back" }));
+    fireEvent.click(within(livePanel).getByRole("button", { name: "직접 제어" }));
+    fireEvent.click(within(livePanel).getByRole("button", { name: "봇에게 돌려주기" }));
     await waitFor(() => {
       const controlActions = calls
         .filter(
@@ -678,9 +672,11 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
     expect(stream.closed).toBe(true);
 
+    expect(screen.queryByTestId("bot-inspector")).toBeNull();
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     const inspector = screen.getByTestId("bot-inspector");
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Permissions" }));
-    fireEvent.change(screen.getByLabelText("Autonomy level"), { target: { value: "1" } });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "승인 방식" }));
+    fireEvent.click(within(inspector).getByTestId("autonomy-mode-btn-1"));
     await waitFor(() => {
       expect(
         calls.some(
@@ -744,11 +740,11 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: ACTIVE");
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("긴급 정지 활성");
     });
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: OFF");
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("정상 동작 중");
     });
 
     expect(onTicketDispatched).toHaveBeenCalled();
@@ -909,8 +905,8 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
       await waitFor(() => {
         expect(wsListener).not.toBeNull();
-        expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: OFF");
-        expect(screen.getByText("1 bots")).toBeTruthy();
+        expect(screen.getByTestId("bots-status-bar").textContent).toContain("정상 동작 중");
+        expect(screen.getByRole("heading", { name: "Chief of Staff" })).toBeTruthy();
       });
 
       fireEvent.click(screen.getByText("Daily Ops Report"));
@@ -926,7 +922,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         ts: "2026-11-25T12:00:00.000Z",
       });
       await waitFor(() => {
-        expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: ACTIVE");
+        expect(screen.getByTestId("bots-status-bar").textContent).toContain("긴급 정지 활성");
       });
 
       const fetchesAfterEstop = statusFetchCount;
@@ -975,7 +971,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         ts: "2026-11-25T12:00:01.000Z",
       });
       await waitFor(() => {
-        expect(screen.getByText("2 bots")).toBeTruthy();
+        expect(screen.getByText("2")).toBeTruthy();
       });
 
       liveCards = [makeSampleCards()[0] as BotCardItem];
@@ -992,7 +988,8 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         ts: "2026-11-25T12:00:02.000Z",
       });
       await waitFor(() => {
-        expect(screen.getByTestId("needs-you-count").textContent).toBe("1");
+        expect(screen.getByTestId("bot-inline-approvals")).toBeTruthy();
+        expect(screen.getByTestId("bot-card-card-appr-1")).toBeTruthy();
       });
 
       liveCards = [];
@@ -1010,7 +1007,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         ts: "2026-11-25T12:00:03.000Z",
       });
       await waitFor(() => {
-        expect(screen.getByTestId("needs-you-count").textContent).toBe("0");
+        expect(screen.queryByTestId("bot-card-card-appr-1")).toBeNull();
       });
 
       liveLibrary = [];

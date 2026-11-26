@@ -82,9 +82,9 @@ describe("RoleChat before the role session exists", () => {
       freshInstall(),
     );
     // The project name shows once the snapshot (and its settings) has loaded.
-    await screen.findByText("Storefront · Project manager");
+    await screen.findByText("Storefront · Chat");
     expect(screen.getByTestId("role-chat-start")).toBeTruthy();
-    expect(screen.getByText("The first message starts the PM.")).toBeTruthy();
+    expect(screen.getByText("Send a message to start Project.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Attach files" })).toBeTruthy();
     // "Dictate · <shortcut>" when the engine works (not "Dictation isn't available…").
     const mic = screen.getByRole("button", { name: /^Dictate · / });
@@ -118,7 +118,7 @@ describe("RoleChat before the role session exists", () => {
       <RoleChat kind="orchestrator" projectId={null} empty={() => null} />,
       freshInstall(send),
     );
-    expect(screen.getByText("The first message starts the orchestrator.")).toBeTruthy();
+    expect(screen.getByText("Send a message to start home chat.")).toBeTruthy();
     const box = screen.getByRole("textbox", { name: "Message" });
     const button = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);

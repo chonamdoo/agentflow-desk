@@ -148,16 +148,13 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
       />,
     );
 
-    const sidebarCreateBtn = screen.getByTestId("sidebar-create-bot-btn");
-    fireEvent.click(sidebarCreateBtn);
-    expect(onOpenCreateBot).toHaveBeenCalledTimes(1);
-
-    expect(screen.getByTestId("sidebar-group-bots").textContent).toContain("확인 필요");
-
     const quickDraftBtn = screen.getByTestId("bot-quick-enable-draft-btn");
-    expect(quickDraftBtn.textContent).toBe("바로 질문·초안 실행 켜기");
+    expect(quickDraftBtn.textContent).toBe("자동 검토 켜기");
     fireEvent.click(quickDraftBtn);
     expect(onAutonomyChange).toHaveBeenCalledWith("bot-ux-1", 1);
+
+    expect(screen.queryByTestId("bot-inspector")).toBeNull();
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
 
     const inspector = screen.getByTestId("bot-inspector");
     const overviewPanel = within(inspector).getByTestId("inspector-panel-overview");
@@ -165,16 +162,15 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     expect(overviewDetails).not.toBeNull();
     expect(overviewDetails?.open).toBe(false);
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Permissions" }));
+    fireEvent.click(within(inspector).getByRole("tab", { name: "승인 방식" }));
     const permissionsPanel = within(inspector).getByTestId("inspector-panel-permissions");
-    expect(permissionsPanel.textContent).toContain("항상 물어보기");
-    expect(permissionsPanel.textContent).toContain("초안만 작성 (추천)");
-    expect(permissionsPanel.textContent).toContain("허용 범위 자동");
-    expect(permissionsPanel.textContent).toContain("팀 위임 실행");
+    expect(permissionsPanel.textContent).toContain("매번 묻기");
+    expect(permissionsPanel.textContent).toContain("자동 검토");
+    expect(permissionsPanel.textContent).toContain("묻지 않음");
     expect(permissionsPanel.textContent).not.toContain("Action Guards");
     expect(permissionsPanel.textContent).not.toContain("Capabilities");
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
+    fireEvent.click(within(inspector).getByRole("tab", { name: "설정" }));
     const routinesDisclosure = within(inspector).getByTestId("inspector-disclosure-routines");
     fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
     expect(within(inspector).getByTestId("routine-test-run-daily-triage")).toBeTruthy();

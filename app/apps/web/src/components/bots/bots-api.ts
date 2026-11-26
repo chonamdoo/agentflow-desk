@@ -139,6 +139,17 @@ export interface BotRunSummaryRow {
   readonly updatedAt: number;
 }
 
+export interface BotGenUiBlockRow {
+  readonly blockId: string;
+  readonly messageId: string;
+  readonly activityType: string;
+  readonly runId: string | null;
+  readonly status: "open" | "submitted";
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly content: Record<string, unknown>;
+}
+
 export interface ComputerStreamStatusEvent {
   readonly type: "status";
   readonly botId: string;
@@ -619,6 +630,42 @@ export async function fetchBotRuns(
     signal,
   );
   return Array.isArray(payload?.runs) ? payload.runs : null;
+}
+
+export async function fetchBotGenUiBlocks(
+  botId: string,
+  signal?: AbortSignal,
+): Promise<BotGenUiBlockRow[]> {
+  const payload = await fetchJsonOptional<{ blocks?: BotGenUiBlockRow[] }>(
+    `/api/bots/${encodeURIComponent(botId)}/genui`,
+    signal,
+  );
+  return Array.isArray(payload?.blocks) ? payload.blocks : [];
+}
+
+export async function submitBotGenUiForm(
+  botId: string,
+  blockId: string,
+  values: Record<string, string>,
+): Promise<{ ok: true; approvalId: string } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/genui/${encodeURIComponent(blockId)}/submit`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ values }),
+      },
+    );
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Form submit failed") };
+    }
+    const body = (await res.json()) as { approvalId?: string };
+    return { ok: true, approvalId: body.approvalId ?? "" };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
 }
 
 export async function postBotRun(

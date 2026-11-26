@@ -63,40 +63,17 @@ describe("ProjectGroup sidebar narrow layout", () => {
       { withRouter: true },
     );
 
-    const version = await screen.findByTestId("sidebar-af-kit-version");
-    const differs = screen.getByTestId("sidebar-af-kit-differs");
-    const install = screen.getByTestId("sidebar-af-kit-install");
-
-    expect(version.textContent).toBe("v2.0.0-alpha.2");
-    expect(differs.textContent).toBe("업데이트 필요");
-    expect(install.textContent).toContain("업데이트");
-
+    await screen.findByText(project.name);
     const projectWrapper = container.querySelector(`[data-project-id="${project.id}"]`);
     expect(projectWrapper).not.toBeNull();
 
-    const toggleButton = within(projectWrapper as HTMLElement).getByRole("button", {
-      expanded: false,
-    });
-    const titleSpan = within(toggleButton).getByText(project.name);
+    const link = within(projectWrapper as HTMLElement).getByRole("link");
+    expect(link.getAttribute("href")).toBe(`/projects/${project.id}`);
+    const titleSpan = within(link).getByText(project.name);
     expect(titleSpan.className).toContain("truncate");
     expect(titleSpan.className).toContain("min-w-0");
     expect(titleSpan.className).toContain("flex-1");
-
-    const subRow = version.parentElement;
-    expect(subRow).not.toBeNull();
-    expect(subRow).not.toBe(toggleButton);
-    expect(subRow).not.toBe(titleSpan.parentElement);
-    expect(toggleButton.contains(subRow)).toBe(false);
-    expect(subRow?.className).toContain("flex-wrap");
-    expect(subRow?.contains(differs)).toBe(true);
-    expect(subRow?.contains(install)).toBe(true);
-
-    expect(version.className).toContain("whitespace-nowrap");
-    expect(version.className).toContain("shrink-0");
-    expect(differs.className).toContain("whitespace-nowrap");
-    expect(differs.className).toContain("shrink-0");
-    expect(install.className).toContain("whitespace-nowrap");
-    expect(install.className).toContain("shrink-0");
-    expect(install.querySelector("svg")?.getAttribute("class")).toContain("shrink-0");
+    expect(screen.queryByTestId("sidebar-af-kit-version")).toBeNull();
+    expect(screen.queryByTestId("sidebar-af-card")).toBeNull();
   });
 });

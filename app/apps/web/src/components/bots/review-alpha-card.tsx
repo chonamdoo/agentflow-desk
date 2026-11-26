@@ -5,6 +5,19 @@ export interface ReviewAlphaCardProps {
   readonly receipt: VerifiedScopeReceipt;
 }
 
+const HEX_SHA_RE = /^[0-9a-f]{7,64}$/i;
+
+function formatVerifiedSha(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "no_git_sha") return "";
+  if (HEX_SHA_RE.test(trimmed)) return ` · ${trimmed.slice(0, 7)}`;
+  return "";
+}
+
+function formatCheckLabel(raw: string): string {
+  return raw.replace(/^deliverable:/, "산출물 ").replace(/_/g, " ");
+}
+
 export function ReviewAlphaCard({ receipt }: ReviewAlphaCardProps) {
   return (
     <section
@@ -37,7 +50,8 @@ export function ReviewAlphaCard({ receipt }: ReviewAlphaCardProps) {
             <ul className="flex flex-col gap-1 text-foreground">
               {receipt.verifiedScope.map((item) => (
                 <li key={`${item.check}:${item.gitSha}`} className="leading-[1.45]">
-                  • {item.check} — {item.result} ({item.environment} · {item.gitSha.slice(0, 7)})
+                  • {formatCheckLabel(item.check)} — {item.result} ({item.environment}
+                  {formatVerifiedSha(item.gitSha)})
                 </li>
               ))}
             </ul>
@@ -57,7 +71,7 @@ export function ReviewAlphaCard({ receipt }: ReviewAlphaCardProps) {
             <ul className="flex flex-col gap-1 text-foreground">
               {receipt.unverifiedScope.map((item) => (
                 <li key={item.check} className="leading-[1.45]">
-                  • {item.check} — {item.reason}
+                  • {formatCheckLabel(item.check)} — {item.reason}
                 </li>
               ))}
             </ul>

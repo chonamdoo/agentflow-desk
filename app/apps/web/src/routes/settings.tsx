@@ -4,14 +4,17 @@ import {
   AppWindow,
   Bell,
   Bot,
+  ChartColumnBig,
   Cpu,
   GitPullRequest,
   ImageIcon,
   Info,
   Keyboard,
   type LucideIcon,
+  MessageSquare,
   Mic,
   Settings2,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
@@ -181,7 +184,60 @@ export function SettingsPage({ section }: { section: string }) {
           className="set-rail hidden space-y-0.5 md:block"
           data-testid="settings-rail"
         >
-          {SECTIONS.map((s) => {
+          {SECTIONS.slice(0, 2).map((s) => {
+            const current = s.id === active?.id;
+            return (
+              <Link
+                key={s.id}
+                to="/settings/$section"
+                params={{ section: s.id }}
+                aria-current={current ? "page" : undefined}
+                data-section={s.id}
+                className={cn(
+                  "set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-10",
+                  current &&
+                    "bg-[var(--s2)] font-[620] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]",
+                )}
+              >
+                <s.icon className={cn("size-4 shrink-0", current && "text-[var(--ember)]")} />
+                <span>{t(s.labelKey)}</span>
+              </Link>
+            );
+          })}
+          <Link
+            to="/channels"
+            data-testid="settings-nav-connections"
+            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
+          >
+            <MessageSquare className="size-4 shrink-0" />
+            <span>{t("settings.nav.connections")}</span>
+          </Link>
+          <Link
+            to="/agents"
+            data-testid="settings-nav-dev-config"
+            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
+          >
+            <SlidersHorizontal className="size-4 shrink-0" />
+            <span>{t("settings.nav.devConfig")}</span>
+          </Link>
+          <Link
+            to="/reports"
+            data-testid="settings-nav-usage"
+            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
+          >
+            <ChartColumnBig className="size-4 shrink-0" />
+            <span>{t("settings.nav.usage")}</span>
+          </Link>
+          <Link
+            to="/incidents"
+            data-testid="settings-nav-safety"
+            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
+          >
+            <ShieldAlert className="size-4 shrink-0" />
+            <span>{t("settings.nav.safety")}</span>
+          </Link>
+          <hr className="hr my-2.5 mx-2" />
+          {SECTIONS.slice(2).map((s) => {
             const current = s.id === active?.id;
             return (
               <Link
@@ -202,13 +258,6 @@ export function SettingsPage({ section }: { section: string }) {
             );
           })}
           <hr className="hr my-2.5 mx-2" />
-          <Link
-            to="/agents"
-            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
-          >
-            <SlidersHorizontal className="size-4 shrink-0" />
-            <span>{t("settings.nav.agentConfig")}</span>
-          </Link>
           <Link
             to="/setup"
             className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
