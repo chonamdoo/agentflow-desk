@@ -1,4 +1,55 @@
-use gpui::{Div, FontWeight, Hsla, ParentElement, Rgba, SharedString, Styled, div, rgb, rgba};
+#![allow(dead_code)]
+
+use gpui::{
+    BoxShadow, Div, FontWeight, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled, div,
+    point, px, rgb, rgba,
+};
+
+pub const BRAND_AMBER_HEX: u32 = 0xf5a93c;
+pub const BRAND_TILE_BG_HEX: u32 = 0x0b0d12;
+
+pub mod space {
+    pub const S1U: f32 = 4.0;
+    pub const S2U: f32 = 8.0;
+    pub const S3U: f32 = 12.0;
+    pub const S4U: f32 = 16.0;
+    pub const S5U: f32 = 20.0;
+    pub const S6U: f32 = 24.0;
+    pub const S7U: f32 = 32.0;
+    pub const S8U: f32 = 48.0;
+    pub const S9U: f32 = 72.0;
+}
+
+pub mod radius {
+    pub const XS: f32 = 5.0;
+    pub const SM: f32 = 7.0;
+    pub const MD: f32 = 9.0;
+    pub const LG: f32 = 12.0;
+    pub const XL: f32 = 16.0;
+    pub const XXL: f32 = 22.0;
+    pub const PILL: f32 = 999.0;
+}
+
+pub mod type_scale {
+    pub const HERO: f32 = 40.0;
+    pub const LH_HERO: f32 = 44.0;
+    pub const DISPLAY: f32 = 27.0;
+    pub const LH_DISPLAY: f32 = 34.0;
+    pub const H2: f32 = 19.0;
+    pub const LH_H2: f32 = 26.0;
+    pub const TITLE: f32 = 15.5;
+    pub const LH_TITLE: f32 = 22.0;
+    pub const BODY: f32 = 14.0;
+    pub const LH_BODY: f32 = 22.0;
+    pub const UI: f32 = 12.5;
+    pub const LH_UI: f32 = 18.0;
+    pub const XS2: f32 = 11.0;
+    pub const LH_XS2: f32 = 15.0;
+    pub const XS3: f32 = 10.0;
+    pub const LH_XS3: f32 = 13.0;
+    pub const FONT_SANS: &str = ".AppleSystemUIFont";
+    pub const FONT_MONO: &str = "SF Mono";
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
@@ -51,15 +102,35 @@ pub struct ThemePalette {
     pub s1: u32,
     pub s2: u32,
     pub s3: u32,
+    pub surface_sunk: u32,
+    pub surface_card: u32,
+    pub surface_elevated: u32,
+    pub surface_popover: u32,
     pub fg: u32,
     pub fg2: u32,
     pub fg3: u32,
     pub fg4: u32,
+    pub text_primary: u32,
+    pub text_secondary: u32,
+    pub text_tertiary: u32,
+    pub text_disabled: u32,
     pub hl: u32,
+    pub hl2: u32,
     pub line: u32,
     pub line2: u32,
+    pub border_subtle: u32,
+    pub border_strong: u32,
+    pub card_border: u32,
+    pub pill_bg: u32,
+    pub pill_border: u32,
+    pub shadow_lift1: u32,
+    pub shadow_lift2: u32,
+    pub shadow_lift3: u32,
     pub scrim: u32,
     pub ember: u32,
+    pub ember_ink: u32,
+    pub brand_amber: u32,
+    pub brand_tile_bg: u32,
     pub action_bg: u32,
     pub action_fg: u32,
     pub ring: u32,
@@ -72,6 +143,7 @@ pub struct ThemePalette {
     pub sealed: u32,
     pub human: u32,
     pub merged: u32,
+    pub taint: u32,
     pub diff_add: u32,
     pub diff_del: u32,
     pub diff_add_bg: u32,
@@ -89,15 +161,35 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     s1: 0x0e1117,
     s2: 0x151920,
     s3: 0x1e2129,
+    surface_sunk: 0x040509,
+    surface_card: 0x0e1117,
+    surface_elevated: 0x151920,
+    surface_popover: 0x1e2129,
     fg: 0xf1f2f5,
     fg2: 0xbabec5,
     fg3: 0x8d919a,
     fg4: 0x656971,
+    text_primary: 0xf1f2f5,
+    text_secondary: 0xbabec5,
+    text_tertiary: 0x8d919a,
+    text_disabled: 0x656971,
     hl: 0xffffff12,
+    hl2: 0xffffff1a,
     line: 0xffffff0f,
     line2: 0xffffff1c,
+    border_subtle: 0xffffff0f,
+    border_strong: 0xffffff1c,
+    card_border: 0xffffff0f,
+    pill_bg: 0x151920,
+    pill_border: 0xffffff14,
+    shadow_lift1: 0x00000057,
+    shadow_lift2: 0x00000085,
+    shadow_lift3: 0x000000ad,
     scrim: 0x000000aa,
     ember: 0xffaa3d,
+    ember_ink: 0x261102,
+    brand_amber: BRAND_AMBER_HEX,
+    brand_tile_bg: BRAND_TILE_BG_HEX,
     action_bg: 0xf1f2f5,
     action_fg: 0x07090f,
     ring: 0xd8deec,
@@ -110,6 +202,7 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     sealed: 0x8e96ff,
     human: 0x00c0de,
     merged: 0xbd96f6,
+    taint: 0xe273d4,
     diff_add: 0x55cb7d,
     diff_del: 0xfe6765,
     diff_add_bg: 0x55cb7d1f,
@@ -129,15 +222,35 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     s1: 0xffffff,
     s2: 0xf6f7f9,
     s3: 0xffffff,
+    surface_sunk: 0xf0f1f4,
+    surface_card: 0xffffff,
+    surface_elevated: 0xf6f7f9,
+    surface_popover: 0xffffff,
     fg: 0x12151b,
     fg2: 0x3d4149,
     fg3: 0x636870,
     fg4: 0x848890,
+    text_primary: 0x12151b,
+    text_secondary: 0x3d4149,
+    text_tertiary: 0x636870,
+    text_disabled: 0x848890,
     hl: 0xffffffe6,
+    hl2: 0xffffffff,
     line: 0x16162117,
     line2: 0x12181e2b,
+    border_subtle: 0x16162117,
+    border_strong: 0x12181e2b,
+    card_border: 0x16162117,
+    pill_bg: 0xf6f7f9,
+    pill_border: 0x1616211f,
+    shadow_lift1: 0x12162112,
+    shadow_lift2: 0x12162121,
+    shadow_lift3: 0x1216212e,
     scrim: 0x12151b66,
     ember: 0xda7000,
+    ember_ink: 0xfffbf3,
+    brand_amber: BRAND_AMBER_HEX,
+    brand_tile_bg: BRAND_TILE_BG_HEX,
     action_bg: 0x12151b,
     action_fg: 0xfafbfc,
     ring: 0x262e3d,
@@ -150,6 +263,7 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     sealed: 0x4d47cd,
     human: 0x00779a,
     merged: 0x7444b4,
+    taint: 0xb0267c,
     diff_add: 0x007736,
     diff_del: 0xc22630,
     diff_add_bg: 0x00773618,
@@ -230,8 +344,184 @@ impl ThemePalette {
             (ThemeMode::Light, StatusTone::Needs | StatusTone::Idle | StatusTone::Done) => self.fg2,
             _ => hex,
         };
-        (rgb(text_hex).into(), self.tint_bg(hex), self.tint_border(hex))
+        (
+            rgb(text_hex).into(),
+            self.tint_bg(hex),
+            self.tint_border(hex),
+        )
     }
+
+    pub fn chip_colors(&self) -> (Rgba, Rgba, Rgba) {
+        (
+            rgb(self.text_secondary),
+            rgb(self.pill_bg),
+            rgba(self.pill_border),
+        )
+    }
+
+    pub fn chip_tone_colors(&self, tone: StatusTone) -> (Hsla, Rgba, Rgba) {
+        let hex = self.tone_hex(tone);
+        let (fg, _, _) = self.badge_colors(tone);
+        let bg_alpha = match self.mode {
+            ThemeMode::Dark => 0x21,
+            ThemeMode::Light => 0x1a,
+        };
+        let border_alpha = match self.mode {
+            ThemeMode::Dark => 0x42,
+            ThemeMode::Light => 0x38,
+        };
+        (
+            fg,
+            rgba((hex << 8) | bg_alpha),
+            rgba((hex << 8) | border_alpha),
+        )
+    }
+
+    pub fn surface_highlight(&self) -> Rgba {
+        rgba(self.hl)
+    }
+
+    pub fn surface_highlight_strong(&self) -> Rgba {
+        rgba(self.hl2)
+    }
+
+    pub fn selection_bg(&self) -> Rgba {
+        rgba((self.ember << 8) | 0x4d)
+    }
+
+    pub fn agent_color(&self, index: usize) -> Rgba {
+        rgb(self.agents[index % self.agents.len()])
+    }
+
+    pub fn lift_1(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: rgba(self.shadow_lift1).into(),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+        }]
+    }
+
+    pub fn lift_2(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: rgba(self.shadow_lift2).into(),
+            offset: point(px(0.0), px(6.0)),
+            blur_radius: px(18.0),
+            spread_radius: px(-6.0),
+        }]
+    }
+
+    pub fn lift_3(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: rgba(self.shadow_lift3).into(),
+            offset: point(px(0.0), px(22.0)),
+            blur_radius: px(54.0),
+            spread_radius: px(-16.0),
+        }]
+    }
+}
+
+pub fn card_surface(palette: &ThemePalette) -> Div {
+    card_surface_flat(palette).shadow(palette.lift_1())
+}
+
+pub fn card_surface_flat(palette: &ThemePalette) -> Div {
+    div()
+        .bg(rgb(palette.surface_card))
+        .border_1()
+        .border_color(rgba(palette.card_border))
+        .rounded(px(radius::XL))
+}
+
+pub fn well_surface(palette: &ThemePalette) -> Div {
+    div()
+        .bg(rgb(palette.surface_sunk))
+        .border_1()
+        .border_color(rgba(palette.border_subtle))
+        .rounded(px(radius::LG))
+}
+
+pub fn elevated_surface(palette: &ThemePalette) -> Div {
+    div()
+        .bg(rgb(palette.surface_elevated))
+        .border_1()
+        .border_color(rgba(palette.border_strong))
+        .rounded(px(radius::LG))
+        .shadow(palette.lift_2())
+}
+
+pub fn popover_surface(palette: &ThemePalette) -> Div {
+    div()
+        .bg(rgb(palette.surface_popover))
+        .border_1()
+        .border_color(rgba(palette.border_strong))
+        .rounded(px(radius::LG))
+        .shadow(palette.lift_3())
+}
+
+pub fn neutral_chip(palette: &ThemePalette, label: impl Into<SharedString>) -> Div {
+    let (fg, bg, border) = palette.chip_colors();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(radius::PILL))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .child(label.into())
+}
+
+pub fn kbd_chip(palette: &ThemePalette, key: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .min_h(px(19.0))
+        .px(px(6.0))
+        .rounded(px(radius::XS))
+        .bg(rgb(palette.surface_elevated))
+        .border_1()
+        .border_color(rgba(palette.border_strong))
+        .text_color(rgb(palette.text_tertiary))
+        .text_size(px(type_scale::XS3))
+        .line_height(px(type_scale::LH_XS3))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .child(key.into())
+}
+
+pub fn status_pill_element(
+    palette: &ThemePalette,
+    leading: impl IntoElement,
+    label: impl Into<SharedString>,
+    tone: StatusTone,
+) -> Div {
+    let (fg, bg, border) = palette.badge_colors(tone);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .pl(px(7.0))
+        .pr(px(9.0))
+        .py(px(3.0))
+        .rounded(px(radius::PILL))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .child(leading)
+        .child(label.into())
 }
 
 pub fn status_pill(
@@ -240,23 +530,7 @@ pub fn status_pill(
     label: impl Into<SharedString>,
     tone: StatusTone,
 ) -> Div {
-    let (fg, bg, border) = palette.badge_colors(tone);
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py_0p5()
-        .rounded_full()
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .text_color(fg)
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .whitespace_nowrap()
-        .child(glyph)
-        .child(label.into())
+    status_pill_element(palette, glyph, label, tone)
 }
 
 pub fn status_badge(palette: &ThemePalette, spec: StatusBadgeSpec) -> Div {
@@ -446,6 +720,35 @@ mod tests {
         assert_eq!(light.diff_add, 0x007736);
         assert_eq!(light.agents[1], 0x00829d);
         assert_eq!(light.agents[6], 0x916a00);
+    }
+
+    #[test]
+    fn v2_surface_border_and_brand_tokens_stay_consistent() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            assert_eq!(palette.surface_sunk, palette.sunk);
+            assert_eq!(palette.surface_card, palette.s1);
+            assert_eq!(palette.surface_elevated, palette.s2);
+            assert_eq!(palette.surface_popover, palette.s3);
+            assert_eq!(palette.border_subtle, palette.line);
+            assert_eq!(palette.border_strong, palette.line2);
+            assert_eq!(palette.text_primary, palette.fg);
+            assert_eq!(palette.text_secondary, palette.fg2);
+            assert_eq!(palette.text_tertiary, palette.fg3);
+            assert_eq!(palette.text_disabled, palette.fg4);
+            assert_eq!(palette.brand_amber, 0xf5a93c);
+            assert_eq!(palette.brand_tile_bg, 0x0b0d12);
+            assert_eq!(palette.lift_1().len(), 1);
+            assert_eq!(palette.lift_2().len(), 1);
+            assert_eq!(palette.lift_3().len(), 1);
+        }
+
+        assert_eq!(space::S1U, 4.0);
+        assert_eq!(space::S4U, 16.0);
+        assert_eq!(radius::MD, 9.0);
+        assert_eq!(radius::XL, 16.0);
+        assert_eq!(type_scale::UI, 12.5);
+        assert_eq!(type_scale::BODY, 14.0);
     }
 
     #[test]
