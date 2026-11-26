@@ -25,6 +25,7 @@ public enum PairingStage: Sendable, Equatable {
     case idle
     case scanned
     case hostCheck
+    case qrSummary
     case scope
     case permissions
     case connecting
@@ -101,6 +102,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case submitPairingURI(String)
     case confirmPendingPairing
     case hostCodeMatches
+    case qrSummaryConfirmed
     case hostCodeMismatch
     case scopeAccepted
     case biometricRegistration(Bool)
@@ -215,6 +217,11 @@ public struct ConnectionReducer: MviReducer {
 
         case .hostCodeMatches:
             guard next.stage == .hostCheck else { return ReduceResult(state: next) }
+            next.stage = .qrSummary
+            return ReduceResult(state: next)
+
+        case .qrSummaryConfirmed:
+            guard next.stage == .qrSummary else { return ReduceResult(state: next) }
             next.stage = .scope
             return ReduceResult(state: next)
 

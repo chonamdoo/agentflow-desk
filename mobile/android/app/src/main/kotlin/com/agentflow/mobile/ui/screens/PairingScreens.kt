@@ -119,22 +119,23 @@ fun PairingScreen(
         when (state.pairingStep) {
             PairingStep.ENTRY -> {
                 item { ScreenTitle("기기 연결") }
-                if (pending == null) {
-                    item { QrScanner(onScanned = actions.onStage) }
-                    item {
-                        Text(
-                            "데스크톱 Desk의 모바일 연결 화면에 있는 QR을 사각형 안에 맞추세요.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = AgentFlowTokens.colors.fg2,
-                        )
-                    }
-                    state.statusMessage?.let { item { NoticeBox("연결했습니다", it, icon = DsIcons.CheckCircle) } }
-                    state.errorMessage?.let { item { NoticeBox("연결할 수 없습니다", it, tone = NoticeTone.DANGER) } }
-                    item { LinkEntry(state, actions) }
-                    item { ManualConnect(state, actions) }
-                } else {
-                    item { QrSummary(pending.payload, state, actions) }
+                item { QrScanner(onScanned = actions.onStage) }
+                item {
+                    Text(
+                        "데스크톱 Desk의 모바일 연결 화면에 있는 QR을 사각형 안에 맞추세요.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AgentFlowTokens.colors.fg2,
+                    )
                 }
+                state.statusMessage?.let { item { NoticeBox("연결했습니다", it, icon = DsIcons.CheckCircle) } }
+                state.errorMessage?.let { item { NoticeBox("연결할 수 없습니다", it, tone = NoticeTone.DANGER) } }
+                item { LinkEntry(state, actions) }
+                item { ManualConnect(state, actions) }
+            }
+
+            PairingStep.QR_SUMMARY -> {
+                item { StepHeader(state.pairingStep, "QR 읽기") }
+                pending?.let { item { QrSummary(it.payload, state, actions) } }
             }
 
             PairingStep.HOST_CONFIRM -> {

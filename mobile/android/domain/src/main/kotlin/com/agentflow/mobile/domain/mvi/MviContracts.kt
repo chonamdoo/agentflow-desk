@@ -217,6 +217,7 @@ enum class PairingStep(val indexLabel: String?) {
     /** QR / link / pasted payload not read yet. */
     ENTRY(null),
     HOST_CONFIRM("1 / 4"),
+    QR_SUMMARY("2 / 4"),
     SCOPE("3 / 4"),
     REGISTERING("3 / 4"),
     PERMISSIONS("4 / 4"),
@@ -321,7 +322,7 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                                     existingProfile = existing,
                                     activeProfile = state.activeProfile,
                                 ),
-                                pairingStep = PairingStep.ENTRY,
+                                pairingStep = PairingStep.HOST_CONFIRM,
                                 hostPreview = null,
                                 pairingFailure = null,
                                 errorMessage = null,
@@ -332,13 +333,13 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                 }
             }
             ConnectionUiIntent.ConfirmQrSummary ->
-                if (state.pendingPairingConfirmation == null) Reduction(state) else Reduction(state.copy(pairingStep = PairingStep.HOST_CONFIRM))
+                if (state.pendingPairingConfirmation == null) Reduction(state) else Reduction(state.copy(pairingStep = PairingStep.SCOPE))
             is ConnectionUiIntent.HostPreviewLoaded -> Reduction(state.copy(hostPreview = intent.preview))
             ConnectionUiIntent.CodesMatch ->
                 if (state.pendingPairingConfirmation == null) {
                     Reduction(state)
                 } else {
-                    Reduction(state.copy(pairingStep = PairingStep.SCOPE))
+                    Reduction(state.copy(pairingStep = PairingStep.QR_SUMMARY))
                 }
             ConnectionUiIntent.CodesDiffer -> Reduction(
                 state.copy(

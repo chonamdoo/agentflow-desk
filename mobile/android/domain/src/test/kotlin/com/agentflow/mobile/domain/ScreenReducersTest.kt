@@ -50,11 +50,11 @@ class ScreenReducersTest {
     }
 
     @Test
-    fun pairingWalksHostScopeRegisterPermissionsDone() {
-        var state = ConnectionUiState(pendingPairingConfirmation = pending, pairingStep = PairingStep.ENTRY)
-        state = ConnectionReducer.reduce(state, ConnectionUiIntent.ConfirmQrSummary).state
-        assertEquals(PairingStep.HOST_CONFIRM, state.pairingStep)
+    fun pairingWalksHostQrScopeRegisterPermissionsDone() {
+        var state = ConnectionUiState(pendingPairingConfirmation = pending, pairingStep = PairingStep.HOST_CONFIRM)
         state = ConnectionReducer.reduce(state, ConnectionUiIntent.CodesMatch).state
+        assertEquals(PairingStep.QR_SUMMARY, state.pairingStep)
+        state = ConnectionReducer.reduce(state, ConnectionUiIntent.ConfirmQrSummary).state
         assertEquals(PairingStep.SCOPE, state.pairingStep)
         val confirm = ConnectionReducer.reduce(state, ConnectionUiIntent.ConfirmPendingPairing)
         assertEquals(PairingStep.REGISTERING, confirm.state.pairingStep)
@@ -66,14 +66,14 @@ class ScreenReducersTest {
     }
 
     @Test
-    fun scannedPayloadStaysOnQrStepUntilTheUserConfirmsTheSummary() {
+    fun scannedPayloadOpensHostConfirmFirst() {
         val state = ConnectionReducer.reduce(
             ConnectionUiState(),
             ConnectionUiIntent.IncomingPairingDeepLink(
                 "afdesk-pair://v1?url=https://m5-studio.tail8f2.ts.net&code=7K29QDXXXX&env=e1&scope=mobile:rw",
             ),
         ).state
-        assertEquals(PairingStep.ENTRY, state.pairingStep)
+        assertEquals(PairingStep.HOST_CONFIRM, state.pairingStep)
         assertEquals("mobile:rw", state.pendingPairingConfirmation?.payload?.scope)
     }
 

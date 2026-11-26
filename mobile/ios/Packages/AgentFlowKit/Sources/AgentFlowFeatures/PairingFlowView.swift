@@ -35,6 +35,8 @@ public struct PairingFlowView: View {
                         scanStep(palette: palette)
                     case .hostCheck:
                         hostStep(palette: palette)
+                    case .qrSummary:
+                        qrSummaryStep(palette: palette)
                     case .scope:
                         scopeStep(palette: palette)
                     case .permissions:
@@ -79,10 +81,9 @@ public struct PairingFlowView: View {
         connection.send(.confirmPendingPairing)
     }
 
-    // 1 / 4
     private func scanStep(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            stepHeader("QR 읽기", counter: "1 / 4", palette: palette)
+            Text("기기 연결").font(AgentFlowFont.display).foregroundStyle(palette.fg)
             if QrScannerView.isAvailable {
                 QrScannerView { code in startPairing(code) }
                     .frame(height: 240)
@@ -118,13 +119,13 @@ public struct PairingFlowView: View {
         }
     }
 
-    // 2 / 4
+    // 1 / 4
     @ViewBuilder
     private func hostStep(palette: AgentFlowPalette) -> some View {
         if let pending = connection.state.pendingConfirmation {
             let payload = pending.payload
             let host = pending.targetHost
-            stepHeader("호스트 확인", counter: "2 / 4", palette: palette)
+            stepHeader("호스트 확인", counter: "1 / 4", palette: palette)
             KeyValueCard(rows: [
                 ("호스트", host),
                 ("네트워크", (PairingVerification.tailnetName(host: host).map { "\($0) · Tailnet" }) ?? pending.transport.rawValue),
@@ -156,6 +157,22 @@ public struct PairingFlowView: View {
                 Text("다릅니다 · 중단").foregroundStyle(palette.failed).frame(maxWidth: .infinity)
             }
             .buttonStyle(SurfaceSecondaryButtonStyle())
+        }
+    }
+
+    // 2 / 4
+    @ViewBuilder
+    private func qrSummaryStep(palette: AgentFlowPalette) -> some View {
+        if let pending = connection.state.pendingConfirmation {
+            stepHeader("QR 읽기", counter: "2 / 4", palette: palette)
+            KindTag(pending.rawURI)
+            KeyValueCard(rows: [
+                ("호스트", pending.targetHost),
+                ("환경", pending.payload.environmentId ?? "—"),
+                ("범위", pending.payload.scope.designLabel)
+            ])
+            Button("다음") { connection.send(.qrSummaryConfirmed) }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
         }
     }
 
