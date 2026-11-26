@@ -70,6 +70,7 @@ import {
 import { httpGithubApi, httpOrchestrationApi, httpSessionConflictApi } from "./http-orchestration";
 import { httpIncidentsApi } from "./incidents-api";
 import { httpAuthApi, httpNetworkApi } from "./network-api";
+import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
 import { openTerminalSocket } from "./terminal-channel";
@@ -356,6 +357,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     toggleAfDiagnostics: (enabled) =>
       post("/af/diagnostics/toggle", { enabled }, AfDiagnosticsToggle.parse),
     incidents: httpIncidentsApi(http),
+    qa: httpQaApi(http, origin),
 
     browser: httpBrowserApi(http, wsBase),
     agentConfig: httpAgentConfigApi(http),

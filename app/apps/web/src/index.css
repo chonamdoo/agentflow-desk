@@ -2085,6 +2085,193 @@
   .hero > * {
     position: relative;
   }
+
+  .qv {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: var(--r-pill);
+    font-size: var(--t-2xs);
+    line-height: var(--lh-2xs);
+    font-weight: 640;
+    white-space: nowrap;
+    color: var(--qt, var(--fg2));
+    background: color-mix(in oklch, var(--qt, var(--fg3)) 15%, transparent);
+    box-shadow:
+      inset 0 1px 0 var(--hl),
+      inset 0 0 0 1px color-mix(in oklch, var(--qt, var(--fg3)) 30%, transparent);
+  }
+  .qv[data-open] {
+    background: none;
+    color: var(--fg3);
+    box-shadow: none;
+    outline: 1px dashed color-mix(in oklch, var(--fg) 34%, transparent);
+    outline-offset: -1px;
+    font-weight: 600;
+  }
+
+  .qp {
+    border-radius: var(--r-lg);
+    background: var(--s1);
+    overflow: hidden;
+    box-shadow:
+      inset 0 1px 0 var(--hl),
+      inset 0 0 0 1px var(--line),
+      var(--lift-1);
+    transition:
+      background var(--dur-1) var(--e-out),
+      transform var(--dur-1) var(--e-spring),
+      box-shadow var(--dur-1) var(--e-out);
+  }
+  @media (hover: hover) {
+    .qp:hover {
+      box-shadow:
+        inset 0 1px 0 var(--hl-2),
+        inset 0 0 0 1px var(--line-2),
+        var(--lift-2);
+    }
+  }
+  .qp[data-open] {
+    background: none;
+    box-shadow: none;
+    outline: 1px dashed color-mix(in oklch, var(--fg) 26%, transparent);
+    outline-offset: -1px;
+  }
+  .qp > .h {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 13px 16px;
+    box-shadow: inset 0 -1px 0 var(--line);
+  }
+  .qp > .h > .pg {
+    flex: none;
+    color: var(--fg3);
+  }
+  .qp > .b {
+    padding: 13px 16px;
+    display: grid;
+    gap: 9px;
+  }
+  .qp .meta {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 4px 14px;
+    font-size: var(--t-2xs);
+    line-height: var(--lh-2xs);
+  }
+  .qp .meta > dt {
+    color: var(--fg4);
+    font-weight: 600;
+  }
+  .qp .meta > dd {
+    color: var(--fg2);
+    font-family: var(--font-mono);
+    overflow-wrap: anywhere;
+  }
+
+  .qbar {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 11px 15px;
+    border-radius: var(--r-lg);
+    background: var(--s1);
+    box-shadow:
+      inset 0 1px 0 var(--hl),
+      inset 0 0 0 1px var(--line),
+      var(--lift-1);
+  }
+  .qbar > .g {
+    flex: none;
+  }
+  .qbar[data-t="wait"] {
+    background: color-mix(in oklch, var(--needs) 10%, var(--s1));
+    box-shadow:
+      inset 0 1px 0 var(--hl),
+      inset 0 0 0 1px color-mix(in oklch, var(--needs) 28%, transparent),
+      var(--lift-1);
+  }
+  .qbar[data-t="off"] {
+    background: none;
+    box-shadow: none;
+    outline: 1px dashed color-mix(in oklch, var(--fg) 28%, transparent);
+    outline-offset: -1px;
+  }
+  .qbar[data-t="ok"] {
+    background: color-mix(in oklch, var(--done) 9%, var(--s1));
+    box-shadow:
+      inset 0 1px 0 var(--hl),
+      inset 0 0 0 1px color-mix(in oklch, var(--done) 26%, transparent),
+      var(--lift-1);
+  }
+
+  .qchain {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+  .qchain > li {
+    flex: 1 1 116px;
+    padding: 9px 11px;
+    border-radius: var(--r-md);
+    background: var(--s2);
+    box-shadow:
+      inset 0 1px 0 var(--hl),
+      inset 0 0 0 1px var(--line);
+  }
+  .qchain > li > .n {
+    font-size: 9.5px;
+    font-weight: 720;
+    letter-spacing: 0.08em;
+    color: var(--fg4);
+  }
+  .qchain > li > .t {
+    margin-top: 5px;
+    font-size: var(--t-3xs);
+    color: var(--fg2);
+    line-height: 1.5;
+  }
+  .qchain > li[data-bad] {
+    background: color-mix(in oklch, var(--refusal) 13%, transparent);
+    box-shadow:
+      inset 0 1px 0 var(--hl),
+      inset 0 0 0 1px color-mix(in oklch, var(--refusal) 34%, transparent);
+  }
+  .qchain > li[data-bad] > .t {
+    color: var(--refusal);
+  }
+
+  .qshots {
+    display: flex;
+    gap: 9px;
+    overflow-x: auto;
+  }
+  .qshot {
+    flex: none;
+    inline-size: 92px;
+  }
+  .qshot > .f {
+    block-size: 164px;
+    border-radius: var(--r-md);
+    background: var(--sunk);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  .qshot[data-fail] > .f {
+    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--failed) 52%, transparent);
+  }
+  .qshot > .c {
+    margin-top: 6px;
+    font-size: 9.5px;
+    color: var(--fg4);
+    font-family: var(--font-mono);
+  }
+  .qshot > .l {
+    font-size: var(--t-3xs);
+    color: var(--fg3);
+    line-height: 1.4;
+  }
 }
 
 @keyframes sk {
