@@ -31,9 +31,16 @@ const SAFE_ROUTE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 function defaultResolveActor(c: Context): HarnessProgressRouteActor | undefined {
   const mobile = getRequestMobileSession(c.req.raw);
   if (mobile) {
-    return mobile.scope === "mobile:readonly"
-      ? { kind: "mobile_readonly", id: mobile.id ?? "mobile-readonly" }
-      : { kind: "mobile_owner", id: mobile.id ?? "mobile-human" };
+    if (mobile.scope === "mobile:standard") {
+      return { kind: "mobile_owner", id: mobile.id ?? "mobile-human" };
+    }
+    if (mobile.scope === "mobile:readonly") {
+      return { kind: "mobile_readonly", id: mobile.id ?? "mobile-readonly" };
+    }
+    if (mobile.scope === "desktop:attach") {
+      return { kind: "desktop_owner", id: mobile.id ?? "desktop-attach" };
+    }
+    return undefined;
   }
   if (isRemoteRequest(c)) return undefined;
   return { kind: "desktop_owner", id: "local-human" };

@@ -88,7 +88,18 @@ export class FcmSender implements PushSender {
           message: {
             token,
             notification: { body: push.body },
-            data: { cardId: push.cardId },
+            data: push.data
+              ? {
+                  cardId: push.cardId,
+                  kind: push.data.kind,
+                  afRun: push.data.afRun,
+                  requestId: push.data.requestId,
+                  platform: push.data.platform,
+                  status: push.data.status,
+                  ...(push.data.failedStep !== null ? { failedStep: push.data.failedStep } : {}),
+                  evidencePath: push.data.evidencePath,
+                }
+              : { cardId: push.cardId },
             android: { priority: "HIGH" },
           },
         }),

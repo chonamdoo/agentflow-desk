@@ -1,10 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { BotRealtimeEvent } from "@codeden/contracts";
+import { type BotRealtimeEvent, QaResultEvent } from "@codeden/contracts";
+import type { EventStore } from "../events/store";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import { ApnsSender } from "./apns-sender";
 import { FcmSender } from "./fcm-sender";
 import type { PushConfig } from "./push-config";
-import { buildApprovalPush } from "./push-message";
+import {
+  type ApprovalPush,
+  buildApprovalPush,
+  buildQaResultPush,
+  isNotifiableQaResultStatus,
+} from "./push-message";
 import type { PushSender } from "./push-sender";
 import type { PushPlatform, PushTokenStore } from "./push-store";
 
@@ -43,19 +49,44 @@ export class PushDispatcher {
     });
   }
 
+  attachEventStore(store: Pick<EventStore, "subscribe">): () => void {
+    return store.subscribe((events) => {
+      for (const envelope of events) {
+        if (envelope.type !== "qa.result") continue;
+        const parsed = QaResultEvent.safeParse(envelope.payload);
+        if (!parsed.success) continue;
+        void this.notifyQaResult(parsed.data).catch((error: unknown) => {
+          this.opts.log?.(
+            `push qa.result dispatch failed: ${error instanceof Error ? error.name : "error"}`,
+          );
+        });
+      }
+    });
+  }
+
   async notifyApproval(event: ApprovalCreated): Promise<number> {
     const bot = this.opts.db
       .prepare("SELECT display_name, kind FROM bots WHERE bot_id = ?")
       .get(event.payload.botId) as { display_name: string; kind: string } | undefined;
     if (!bot || bot.kind === "ephemeral") return 0;
-    const live = this.opts.liveDeviceIds();
-    const targets = this.opts.store.list().filter((entry) => live.has(entry.deviceId));
-    if (targets.length === 0) return 0;
     const push = buildApprovalPush({
       botName: bot.display_name,
       actionClass: event.payload.actionClass,
       cardId: `apr:${event.payload.approvalId}`,
     });
+    return this.deliverToLiveDevices(push);
+  }
+
+  async notifyQaResult(event: QaResultEvent): Promise<number> {
+    if (!isNotifiableQaResultStatus(event.status)) return 0;
+    const push = buildQaResultPush({ ...event, status: event.status });
+    return this.deliverToLiveDevices(push);
+  }
+
+  private async deliverToLiveDevices(push: ApprovalPush): Promise<number> {
+    const live = this.opts.liveDeviceIds();
+    const targets = this.opts.store.list().filter((entry) => live.has(entry.deviceId));
+    if (targets.length === 0) return 0;
     let sent = 0;
     for (const target of targets) {
       const sender = this.opts.senders.find((candidate) => candidate.platform === target.platform);
