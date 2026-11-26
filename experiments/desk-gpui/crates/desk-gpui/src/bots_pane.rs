@@ -4522,6 +4522,8 @@ impl BotsPane {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .flex_shrink_0()
                             .flex()
                             .flex_wrap()
                             .gap(px(4.0))
@@ -4760,6 +4762,8 @@ impl BotsPane {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(4.0))

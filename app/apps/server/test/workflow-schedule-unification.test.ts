@@ -204,6 +204,57 @@ describe("WF-1 & WF-2: Unified Workflows, Schedules, Boot-Hold, E-Stop & PowerGa
       expect(msgBlocked.status).toBe(409);
       expect(await msgBlocked.json()).toMatchObject({ error: { code: "host_boot_hold" } });
 
+      const unpausedRoutineBlocked = await api.request(
+        "/bots/bot-bh-1/routines",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            title: "BootHold Active",
+            scheduleMode: "interval",
+            intervalMinutes: 15,
+            paused: false,
+          }),
+        },
+        localEnv,
+      );
+      expect(unpausedRoutineBlocked.status).toBe(409);
+      expect(await unpausedRoutineBlocked.json()).toMatchObject({
+        error: { code: "host_boot_hold" },
+      });
+
+      const pausedRoutineAllowed = await api.request(
+        "/bots/bot-bh-1/routines",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            title: "BootHold Paused",
+            scheduleMode: "interval",
+            intervalMinutes: 15,
+            paused: true,
+          }),
+        },
+        localEnv,
+      );
+      expect(pausedRoutineAllowed.status).toBe(201);
+      const { routine: bhRoutine } = (await pausedRoutineAllowed.json()) as {
+        routine: { routineId: string; paused: boolean };
+      };
+      expect(bhRoutine.paused).toBe(true);
+
+      const unpauseBlocked = await api.request(
+        `/bots/bot-bh-1/routines/${encodeURIComponent(bhRoutine.routineId)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ paused: false }),
+        },
+        localEnv,
+      );
+      expect(unpauseBlocked.status).toBe(409);
+      expect(await unpauseBlocked.json()).toMatchObject({ error: { code: "host_boot_hold" } });
+
       mode = "normal";
       const wfAllowed = await api.request(
         "/bots/workflows",

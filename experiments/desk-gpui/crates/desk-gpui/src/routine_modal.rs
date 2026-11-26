@@ -1324,6 +1324,8 @@ impl Render for RoutineModal {
             .child(overlap_row)
             .child(
                 div()
+                    .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_wrap()
                     .gap_2()

@@ -1795,6 +1795,24 @@ function resolvePinnedBotSkillForRun(opts: {
   };
 }
 
+function routineEnableHostBlock(
+  hostMode: HostMode | undefined,
+): { readonly code: "host_boot_hold" | "host_mode_blocked"; readonly message: string } | null {
+  if (hostMode === "boot-hold") {
+    return {
+      code: "host_boot_hold",
+      message: "Host is in boot-hold mode; resume before enabling schedules.",
+    };
+  }
+  if (isHostModeAutoTriggerBlocked(hostMode)) {
+    return {
+      code: "host_mode_blocked",
+      message: `Blocked while host is in ${hostMode}`,
+    };
+  }
+  return null;
+}
+
 export function createBotsRoutes(deps: BotsRoutesDeps) {
   const biometricChallenges = new BiometricChallenges();
   const buildCompositeModelExecutor = (
@@ -3949,24 +3967,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       if (!deps.db) {
         return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
       }
-      const hostMode = deps.hostMode?.();
-      if (hostMode === "boot-hold") {
-        return c.json(
-          {
-            error: {
-              code: "host_boot_hold",
-              message: "Host is in boot-hold mode; resume before creating active schedules.",
-            },
-          },
-          409,
-        );
-      }
-      if (isHostModeAutoTriggerBlocked(hostMode)) {
-        return c.json(
-          { error: { code: "host_mode_blocked", message: `Blocked while host is in ${hostMode}` } },
-          409,
-        );
-      }
       const rawBody = (await c.req.json().catch(() => null)) as unknown;
       const parsed = CreateBotRoutineRequestSchema.safeParse(rawBody);
       if (!parsed.success) {
@@ -3995,16 +3995,22 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         );
       }
       const paused = parsed.data.paused ?? true;
-      if (!paused && (isBotEstopFlagActive(db) || isEstopActive(db))) {
-        return c.json(
-          {
-            error: {
-              code: "E_ESTOP",
-              message: "Cannot create unpaused routine while E-Stop is active",
+      if (!paused) {
+        const hostBlock = routineEnableHostBlock(deps.hostMode?.());
+        if (hostBlock) {
+          return c.json({ error: hostBlock }, 409);
+        }
+        if (isBotEstopFlagActive(db) || isEstopActive(db)) {
+          return c.json(
+            {
+              error: {
+                code: "E_ESTOP",
+                message: "Cannot create unpaused routine while E-Stop is active",
+              },
             },
-          },
-          409,
-        );
+            409,
+          );
+        }
       }
       const resolvedTimezone = parsed.data.timezone?.trim() || machineTimezone();
       const scheduleMode =
@@ -4226,6 +4232,13 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           },
           403,
         );
+      }
+
+      if (parsed.data.paused === false) {
+        const hostBlock = routineEnableHostBlock(deps.hostMode?.());
+        if (hostBlock) {
+          return c.json({ error: hostBlock }, 409);
+        }
       }
 
       if (
