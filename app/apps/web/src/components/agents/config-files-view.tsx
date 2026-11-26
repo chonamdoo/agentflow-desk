@@ -1,4 +1,8 @@
-import type { AgentConfigFile, AgentConfigKind } from "@codeden/contracts";
+import {
+  type AgentConfigFile,
+  type AgentConfigKind,
+  AgentConfigProvider,
+} from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { FilePlus2, FileText, FolderOpen, Plus } from "lucide-react";
 import { type ReactNode, useState } from "react";
@@ -10,12 +14,10 @@ import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { ConfigFileEditor } from "./config-file-editor";
 import type { NewConfigKind } from "./config-templates";
+import { PROVIDER_LABELS } from "./hook-dialog";
 import { NewConfigFileDialog } from "./new-config-file-dialog";
 
-const PROVIDERS = [
-  { id: "claude", label: "Claude Code" },
-  { id: "codex", label: "Codex" },
-] as const;
+const PROVIDERS = AgentConfigProvider.options.map((id) => ({ id, label: PROVIDER_LABELS[id] }));
 const scopeOrder = { user: 0, project: 1, local: 2 };
 const scopeTone = { user: "text-chart-2", project: "text-primary", local: "text-chart-4" };
 const scopeLabel = { user: "user", project: "project", local: "local" };

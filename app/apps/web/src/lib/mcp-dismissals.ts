@@ -1,6 +1,6 @@
 import type { McpServerState, Session } from "@codeden/contracts";
 import { useSyncExternalStore } from "react";
-import { CODEDEN_MCP_SERVER } from "@/lib/mcp-status";
+import { isBuiltInMcpServerName } from "@/lib/mcp-status";
 
 /**
  * The MCP notice's dismissals in this browser: `{ [scope]: ["<state>:<name>", ...] }`, the
@@ -27,7 +27,7 @@ const listeners = new Set<() => void>();
  * the project, so a server dismissed once stays quiet in all of the project's sessions.
  */
 function scopeOf(session: Pick<Session, "id" | "projectId">, server: Pick<McpServerState, "name">) {
-  return server.name === CODEDEN_MCP_SERVER
+  return isBuiltInMcpServerName(server.name)
     ? `session:${session.id}`
     : `project:${session.projectId ?? ""}`;
 }

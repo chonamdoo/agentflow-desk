@@ -648,6 +648,21 @@ struct EstopToggleBody {
     active: bool,
 }
 
+/// Request payload for `POST /api/bots` to create a new workspace bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBotRequest {
+    pub slug: String,
+    pub display_name: String,
+    pub kind: String,
+    pub role: String,
+    pub autonomy_level: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions_md: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_template_id: Option<String>,
+}
+
 impl DeskClient {
     /// Calls `GET /api/bots/status` to read E-Stop, run driver, and bridge status.
     pub async fn get_bots_status(&self) -> Result<BotsStatus, DeskError> {
@@ -663,6 +678,20 @@ impl DeskClient {
             .bots_send_json(Method::GET, url, Option::<&()>::None)
             .await?;
         Ok(envelope.bots)
+    }
+
+    /// Calls `POST /api/bots` to create a new bot and return its summary record.
+    pub async fn create_bot(&self, req: &CreateBotRequest) -> Result<BotSummary, DeskError> {
+        if req.slug.trim().is_empty() || req.display_name.trim().is_empty() || req.role.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "bot slug, display_name, and role must not be empty".to_string(),
+            ));
+        }
+        let url = self.config().http_url("api/bots")?;
+        let envelope: BotSingleEnvelope = self.bots_send_json(Method::POST, url, Some(req)).await?;
+        envelope
+            .bot
+            .ok_or_else(|| DeskError::Protocol("bot record missing from response".to_string()))
     }
 
     /// Calls `GET /api/bots/:id` to load detailed bot metadata, guards, routines, and usage.
@@ -882,4 +911,28 @@ fn percent_encode_path_segment(segment: &str) -> String {
         }
     }
     encoded
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_bot_request_serializes_strict_camel_case_fields() {
+        let req = CreateBotRequest {
+            slug: "research-brief-12ab".to_string(),
+            display_name: "리서치 브리프 봇".to_string(),
+            kind: "specialist".to_string(),
+            role: "자료를 조사하고 핵심 브리프를 작성합니다.".to_string(),
+            autonomy_level: 1,
+            instructions_md: None,
+            origin_template_id: None,
+        };
+        let value = serde_json::to_value(&req).expect("serialize");
+        assert_eq!(value["slug"], "research-brief-12ab");
+        assert_eq!(value["displayName"], "리서치 브리프 봇");
+        assert_eq!(value["kind"], "specialist");
+        assert_eq!(value["autonomyLevel"], 1);
+        assert!(value.get("instructionsMd").is_none());
+        assert!(value.get("originTemplateId").is_none());
+    }
 }

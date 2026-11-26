@@ -10,17 +10,20 @@ use gpui::{
     actions, anchored, deferred, div, list, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::composer::ComposerBuffer;
+use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
+use crate::inbox_pane::{ApproveHandler, InboxItemView};
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableText, SharedChatTextSelection,
-    context_menu_divider, context_menu_item, context_menu_section_label, excerpt_for_followup,
-    make_block_id, matches_chat_search, render_copy_chip, selection_highlight_color,
+    context_menu_container, context_menu_divider, context_menu_header, context_menu_item,
+    context_menu_section_label, excerpt_for_followup, make_block_id, matches_chat_search,
+    render_copy_chip, selection_highlight_color,
 };
 use crate::task_pane::normalize_session_title;
 use crate::theme::{
-    ThemeMode, ThemePalette, badge_for_session_status, danger_pill_colors, popover_surface,
-    primary_action_style, radius, status_badge, top_highlight_hairline,
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
+    badge_for_session_status, danger_pill_colors, primary_action_style, radius, status_badge,
+    top_highlight_hairline,
 };
 
 pub const THREAD_READING_MAX_WIDTH_PX: f32 = 780.0;
@@ -256,6 +259,8 @@ pub struct ThreadPane {
     pub loading: bool,
     pub sending: bool,
     pub error_message: Option<String>,
+    pub pending_approvals: Vec<InboxItemView>,
+    cursor_blink: CursorBlink,
     list_state: ListState,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_x: Option<Pixels>,
@@ -267,6 +272,7 @@ pub struct ThreadPane {
     search_composer: ComposerBuffer,
     search_match_indices: Vec<usize>,
     context_menu: Option<ContextMenuTarget>,
+    on_decide_approval: Option<ApproveHandler>,
     on_send: SendMessageHandler,
     on_interrupt: InterruptHandler,
     on_stop_session: StopSessionHandler,
@@ -295,6 +301,8 @@ impl ThreadPane {
             loading: false,
             sending: false,
             error_message: None,
+            pending_approvals: Vec::new(),
+            cursor_blink: CursorBlink::default(),
             list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
             composer_bounds: None,
             composer_caret_x: None,
@@ -306,12 +314,17 @@ impl ThreadPane {
             search_composer: ComposerBuffer::new(),
             search_match_indices: Vec::new(),
             context_menu: None,
+            on_decide_approval: None,
             on_send,
             on_interrupt,
             on_stop_session,
             on_open_new_session: Arc::new(|| {}),
             on_toggle_diff: Arc::new(|| {}),
         }
+    }
+
+    pub fn set_on_decide_approval(&mut self, handler: ApproveHandler) {
+        self.on_decide_approval = Some(handler);
     }
 
     pub fn set_context_callbacks(
@@ -341,6 +354,7 @@ impl ThreadPane {
         if changed {
             self.displayed_session_id = None;
             self.items.clear();
+            self.pending_approvals.clear();
             self.search_match_indices.clear();
             self.list_state.reset(0);
             self.selected_item_id = None;
@@ -519,6 +533,7 @@ impl ThreadPane {
         self.context_menu = None;
         self.search_focused = false;
         self.composer.replace_text_in_range(None, &excerpt);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -670,6 +685,7 @@ impl ThreadPane {
                 }
                 if ks.modifiers.shift {
                     self.composer.insert_newline();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else {
                     self.trigger_send(cx);
                 }
@@ -681,6 +697,7 @@ impl ThreadPane {
                     return;
                 }
                 if self.composer.backspace() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -690,6 +707,7 @@ impl ThreadPane {
                     return;
                 }
                 if self.composer.delete() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -699,6 +717,7 @@ impl ThreadPane {
                     return;
                 }
                 self.composer.move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -707,6 +726,7 @@ impl ThreadPane {
                     return;
                 }
                 self.composer.move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -715,6 +735,7 @@ impl ThreadPane {
                     return;
                 }
                 self.composer.move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -723,6 +744,7 @@ impl ThreadPane {
                     return;
                 }
                 self.composer.move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -738,6 +760,7 @@ impl ThreadPane {
                 self.sync_search_list();
             } else {
                 self.composer.replace_text_in_range(None, &text);
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             }
             cx.notify();
         }
@@ -747,6 +770,7 @@ impl ThreadPane {
         self.context_menu = None;
         self.search_focused = false;
         self.text_selection.borrow_mut().clear();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -792,6 +816,9 @@ impl EntityInputHandler for ThreadPane {
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.active_composer_mut().unmark_text();
+        if !(self.search_open && self.search_focused) {
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        }
         cx.notify();
     }
 
@@ -808,6 +835,7 @@ impl EntityInputHandler for ThreadPane {
             self.sync_search_list();
         } else {
             self.composer.replace_text_in_range(range_utf16, text);
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         }
         cx.notify();
     }
@@ -830,6 +858,7 @@ impl EntityInputHandler for ThreadPane {
         } else {
             self.composer
                 .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         }
         cx.notify();
     }
@@ -868,6 +897,7 @@ struct ComposerInputHook {
     selected: Range<usize>,
     marked: Option<Range<usize>>,
     focused: bool,
+    caret_visible: bool,
 }
 
 impl IntoElement for ComposerInputHook {
@@ -1025,7 +1055,7 @@ impl gpui::Element for ComposerInputHook {
                 }
             }
             let _ = line.paint(origin, px(22.0), window, cx);
-            if self.focused {
+            if self.caret_visible {
                 let single_line_len = self.text.replace('\n', " ↵ ").len();
                 let cursor_utf8 = if self.text.is_empty() {
                     0
@@ -1563,6 +1593,13 @@ impl Render for ThreadPane {
             );
         }
 
+        let composer_caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            composer_focused && !self.sending && window.is_window_active(),
+            cx,
+        );
+
         let composer_card = div()
             .relative()
             .w_full()
@@ -1586,6 +1623,7 @@ impl Render for ThreadPane {
                 selected: self.composer.selected_range(),
                 marked: self.composer.marked_range(),
                 focused: composer_focused,
+                caret_visible: composer_caret_visible,
             }))
             .child(
                 div()
@@ -1608,8 +1646,6 @@ impl Render for ThreadPane {
                             ))
                             .child(
                                 div()
-                                    .relative()
-                                    .overflow_hidden()
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(radius::SM))
@@ -1619,13 +1655,10 @@ impl Render for ThreadPane {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg3))
-                                    .child(top_highlight_hairline(palette, false))
                                     .child("@ 멘션"),
                             )
                             .child(
                                 div()
-                                    .relative()
-                                    .overflow_hidden()
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(radius::SM))
@@ -1635,7 +1668,6 @@ impl Render for ThreadPane {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg3))
-                                    .child(top_highlight_hairline(palette, false))
                                     .child("/ 스킬"),
                             ),
                     )
@@ -1667,6 +1699,149 @@ impl Render for ThreadPane {
                     ),
             );
 
+        if !self.pending_approvals.is_empty() {
+            let (approve_bg, approve_fg) = primary_action_style(palette, true);
+            let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
+            let mut approvals_col = div().w_full().flex_shrink_0().flex().flex_col().gap(px(8.0));
+            for (ix, item) in self.pending_approvals.iter().enumerate() {
+                let approve_item = item.clone();
+                let reject_item = item.clone();
+                let approve_cb = self.on_decide_approval.clone();
+                let reject_cb = self.on_decide_approval.clone();
+                let mut card = amber_rimmed_card(palette)
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(16.0))
+                    .pt(px(14.0))
+                    .pb(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(palette.needs))
+                                            .child("◉"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(palette.needs))
+                                            .child("승인 필요"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .truncate()
+                                    .child(item.title.clone()),
+                            ),
+                    );
+                if !item.body.trim().is_empty() {
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .line_height(px(18.0))
+                            .text_color(rgb(palette.fg2))
+                            .child(item.body.clone()),
+                    );
+                }
+                card = card.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id(("thread-inline-reject", ix))
+                                .h(px(32.0))
+                                .flex_shrink_0()
+                                .px(px(14.0))
+                                .rounded(px(radius::MD))
+                                .bg(reject_bg)
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .border_1()
+                                .border_color(reject_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(reject_fg)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| {
+                                    if let Some(cb) = &reject_cb {
+                                        cb(reject_item.clone(), false);
+                                    }
+                                })
+                                .child("거절"),
+                        )
+                        .child(
+                            div()
+                                .id(("thread-inline-approve", ix))
+                                .h(px(32.0))
+                                .flex_shrink_0()
+                                .px(px(14.0))
+                                .rounded(px(radius::MD))
+                                .bg(approve_bg)
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .shadow(palette.lift_1())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(approve_fg)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| {
+                                    if let Some(cb) = &approve_cb {
+                                        cb(approve_item.clone(), true);
+                                    }
+                                })
+                                .child("승인"),
+                        ),
+                );
+                approvals_col = approvals_col.child(card);
+            }
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pt_2()
+                    .bg(rgb(palette.bg))
+                    .child(centered_reading_row(approvals_col)),
+            );
+        }
+
         let mut out = root.child(
             div()
                 .w_full()
@@ -1687,17 +1862,18 @@ impl Render for ThreadPane {
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| item_id.clone());
+            let header_title = normalize_session_title(&self.session_title);
 
-            let mut popover = popover_surface(palette)
-                .id("thread-context-menu")
-                .w(px(232.0))
-                .p(px(5.0))
-                .flex()
-                .flex_col()
+            let mut popover = context_menu_container("thread-context-menu", palette)
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.context_menu = None;
                     cx.notify();
                 }))
+                .child(context_menu_header(
+                    header_title,
+                    Some(session_or_item_id.clone()),
+                    palette,
+                ))
                 .child(context_menu_section_label("복사", palette));
 
             if has_selection {
@@ -2489,28 +2665,68 @@ fn render_other_row(
     let ctx_body = item.body.clone();
     let ctx_id = item.id.clone();
     let pane_for_ctx = pane.clone();
+    let is_approval = item.badge == "승인 요청";
+
+    let base_card = if is_approval {
+        amber_rimmed_card(palette)
+            .px(px(16.0))
+            .pt(px(12.0))
+            .pb(px(14.0))
+    } else {
+        div()
+            .px_3p5()
+            .py_2()
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s1))
+            .border_1()
+    };
+
+    let border_color = if is_selected {
+        palette.active_border()
+    } else if is_approval {
+        palette.needs_rim_border()
+    } else {
+        rgba(palette.line)
+    };
+
+    let header = if is_approval {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(icon_svg(
+                IconName::Shield,
+                13.0,
+                Hsla::from(rgb(palette.needs)),
+            ))
+            .child(status_badge(
+                palette,
+                StatusBadgeSpec {
+                    glyph: "◉",
+                    label: "승인 요청",
+                    tone: StatusTone::Needs,
+                },
+            ))
+    } else {
+        div()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(palette.fg3))
+            .child(item.badge.clone())
+    };
+
     centered_reading_row(
         div()
             .w_full()
             .py_1()
             .child(
-                div()
+                base_card
                     .id(("thread-other", ix))
                     .w_full()
                     .min_w_0()
-                    .px_3p5()
-                    .py_2()
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s1))
-                    .border_1()
-                    .border_color(if is_selected {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line)
-                    })
+                    .border_color(border_color)
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(if is_approval { 6.0 } else { 4.0 }))
                     .text_xs()
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -2539,18 +2755,17 @@ fn render_other_row(
                             cx.notify();
                         });
                     })
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg3))
-                            .child(item.badge.clone()),
-                    )
+                    .child(header)
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
                             .line_height(px(19.0))
-                            .text_color(rgb(palette.fg2))
+                            .text_color(if is_approval {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg2)
+                            })
                             .child(SelectableText::new(
                                 make_block_id(ix, 5, 0),
                                 StyledText::new(item.body.clone()),

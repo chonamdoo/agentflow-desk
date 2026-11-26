@@ -143,7 +143,7 @@ export function AfStartDialog({
             <FolderGit2 className="size-3.5 text-[var(--fg4)]" />새 워크트리
           </dd>
           <dt>권한</dt>
-          <dd className="text-[var(--fg2)]">프로젝트 기본값 · 게이트 검증 적용</dd>
+          <dd className="text-[var(--fg2)]">프로젝트 기본값 · 검사 검증 적용</dd>
         </dl>
         <div className="space-y-3 py-1 text-sm">
           <div className="space-y-1">

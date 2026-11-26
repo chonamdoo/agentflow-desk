@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod add_bot_modal;
 mod backend;
 mod banners;
 mod bench;
@@ -40,6 +41,7 @@ use gpui::{
     WindowOptions, actions, div, point, prelude::*, px, rgb, rgba, size,
 };
 
+use crate::add_bot_modal::{AddBotModal, AddBotPaste};
 use crate::backend::{
     BackendController, BackendMsg, ConnectionMode, PtyCommand, ResolvedConnection, open_in_browser,
     resolve_connection_sync,
@@ -178,6 +180,9 @@ struct DeskApp {
     active_qa_run: Option<String>,
     show_new_session_modal: bool,
     pending_modal_focus: bool,
+    add_bot_modal: Entity<AddBotModal>,
+    show_add_bot_modal: bool,
+    pending_add_bot_focus: bool,
     pending_bot_focus: bool,
     terminal_tabs: Vec<TerminalTabEntry>,
     active_tab_id: Option<u64>,
@@ -273,8 +278,7 @@ impl DeskApp {
                         let _ = task_bot_tx.try_send(BackendMsg::SelectBot(bot_id));
                     }),
                     on_add_bot: Arc::new(move || {
-                        let _ = task_add_bot_tx
-                            .try_send(BackendMsg::OpenWebUi(Some("/bots".to_string())));
+                        let _ = task_add_bot_tx.try_send(BackendMsg::OpenAddBotModal);
                     }),
                     on_select_home: Arc::new(move || {
                         let _ = task_home_tx.try_send(BackendMsg::NavigateHome);
@@ -307,6 +311,7 @@ impl DeskApp {
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
         let sid_for_stop = session_slot.clone();
+        let backend_for_thread_decide = backend.clone();
         let thread_new_task_tx = backend.ui_tx.clone();
         let thread_diff_tx = backend.ui_tx.clone();
         let thread_pane = cx.new(|cx| {
@@ -328,6 +333,9 @@ impl DeskApp {
                     }
                 }),
             );
+            pane.set_on_decide_approval(Arc::new(move |item, approve| {
+                backend_for_thread_decide.decide_inbox(item, approve);
+            }));
             pane.set_context_callbacks(
                 Arc::new(move || {
                     let _ = thread_new_task_tx.try_send(BackendMsg::OpenNewSessionModal);
@@ -362,9 +370,8 @@ impl DeskApp {
         let backend_for_bot_approval = backend.clone();
         let backend_for_bot_estop = backend.clone();
         let backend_for_bot_refresh = backend.clone();
-        let backend_for_bot_web = backend.clone();
         let backend_for_bot_genui = backend.clone();
-        let bot_web_err_tx = backend.ui_tx.clone();
+        let bot_add_modal_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
         let bot_new_session_tx = backend.ui_tx.clone();
         let bots_pane = cx.new(|cx| {
@@ -391,17 +398,7 @@ impl DeskApp {
                         backend_for_bot_refresh.refresh_bots();
                     }),
                     on_open_web_bots: Arc::new(move || {
-                        let Some(base_url) = backend_for_bot_web.current_base_url() else {
-                            let _ = bot_web_err_tx.try_send(BackendMsg::BotsError(Some(
-                                "Desk 서버에 연결되지 않았습니다".to_string(),
-                            )));
-                            return;
-                        };
-                        let url = format!("{base_url}/bots");
-                        if let Err(err) = open_in_browser(&url) {
-                            let _ = bot_web_err_tx
-                                .try_send(BackendMsg::BotsError(Some(err.to_string())));
-                        }
+                        let _ = bot_add_modal_tx.try_send(BackendMsg::OpenAddBotModal);
                     }),
                     on_open_confirm: Arc::new(move || {
                         let _ = bot_confirm_tx.try_send(BackendMsg::NavigateConfirm);
@@ -488,6 +485,19 @@ impl DeskApp {
             surface_state.set_host_mode(mode, initial_connection_mode.is_remote(), None);
         }
 
+        let backend_for_add_bot = backend.clone();
+        let add_bot_close_tx = backend.ui_tx.clone();
+        let add_bot_modal = cx.new(|cx| {
+            AddBotModal::new(
+                cx,
+                Arc::new(move |req| {
+                    backend_for_add_bot.create_bot(req);
+                }),
+                Arc::new(move || {
+                    let _ = add_bot_close_tx.try_send(BackendMsg::CloseAddBotModal);
+                }),
+            )
+        });
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
         } else {
@@ -515,6 +525,9 @@ impl DeskApp {
             active_qa_run: None,
             show_new_session_modal: false,
             pending_modal_focus: false,
+            add_bot_modal,
+            show_add_bot_modal: false,
+            pending_add_bot_focus: false,
             pending_bot_focus: false,
             terminal_tabs: Vec::new(),
             active_tab_id: None,
@@ -944,6 +957,19 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn sync_thread_pending_approvals(&mut self, cx: &mut Context<Self>) {
+        let matching = filter_session_pending_approvals(
+            &self.inbox_pane.read(cx).open_items,
+            self.active_session_id.as_deref(),
+        );
+        self.thread_pane.update(cx, |pane, cx| {
+            if pane.pending_approvals != matching {
+                pane.pending_approvals = matching;
+                cx.notify();
+            }
+        });
+    }
+
     fn load_session_surfaces(&mut self, sid: &str, cx: &mut Context<Self>) {
         let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1247,6 +1273,7 @@ impl DeskApp {
                     self.center_mode = CenterMode::Home;
                     self.last_workspace_mode = CenterMode::Home;
                 }
+                self.sync_thread_pending_approvals(cx);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -1272,6 +1299,7 @@ impl DeskApp {
                         self.load_session_surfaces(&sid, cx);
                     }
                 }
+                self.sync_thread_pending_approvals(cx);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -1360,11 +1388,19 @@ impl DeskApp {
                 }
             }
             BackendMsg::InboxActionResult(result) => {
+                let err_msg = result.err();
                 self.inbox_pane.update(cx, |pane, cx| {
                     pane.busy_item_id = None;
-                    pane.error_message = result.err();
+                    pane.error_message = err_msg.clone();
                     cx.notify();
                 });
+                if let Some(err) = err_msg {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+                self.sync_thread_pending_approvals(cx);
             }
             BackendMsg::OpenNewSessionModal => {
                 self.show_new_session_modal = true;
@@ -1376,6 +1412,49 @@ impl DeskApp {
                 });
                 cx.notify();
             }
+            BackendMsg::OpenAddBotModal => {
+                self.show_add_bot_modal = true;
+                self.pending_add_bot_focus = true;
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.state.reset();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::CloseAddBotModal => {
+                self.show_add_bot_modal = false;
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.state.submitting = false;
+                    modal.state.error_message = None;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::BotCreated(result) => match result {
+                Ok(created) => {
+                    self.show_add_bot_modal = false;
+                    self.add_bot_modal.update(cx, |modal, _| {
+                        modal.state.reset();
+                    });
+                    self.active_bot_id = Some(created.bot_id.clone());
+                    self.center_mode = CenterMode::Bots;
+                    self.last_workspace_mode = CenterMode::Bots;
+                    self.pending_bot_focus = true;
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.select_bot_external(created.bot_id.clone(), cx);
+                    });
+                    self.backend.load_bot_scope(created.bot_id);
+                    self.sync_sidebar_selection(cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.add_bot_modal.update(cx, |modal, cx| {
+                        modal.state.submitting = false;
+                        modal.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
             BackendMsg::ToggleDiffPane => {
                 let next = !self.show_diff_pane;
                 self.show_diff_pane = next;
@@ -1404,6 +1483,7 @@ impl DeskApp {
                     self.last_workspace_mode = self.center_mode;
                     self.project_tab = ProjectTab::Chat;
                     self.load_session_surfaces(&session_id, cx);
+                    self.sync_thread_pending_approvals(cx);
                     self.sync_sidebar_selection(cx);
                     cx.notify();
                 }
@@ -2018,6 +2098,7 @@ impl DeskApp {
                 self.bootstrap_terminal_tabs(Some(&sid), cx);
             }
         }
+        self.sync_thread_pending_approvals(cx);
 
         self.task_pane.update(cx, |pane, cx| {
             pane.confirm_count = actionable_confirm_count;
@@ -2393,6 +2474,10 @@ impl DeskApp {
             p.theme_mode = mode;
             cx.notify();
         });
+        self.add_bot_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
         for tab in &self.terminal_tabs {
             tab.pane.update(cx, |p, cx| {
                 p.theme_mode = mode;
@@ -2499,7 +2584,6 @@ impl DeskApp {
                         this.show_sidebar = !this.show_sidebar;
                         cx.notify();
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(
                         IconName::PanelRight,
                         13.5,
@@ -2566,7 +2650,6 @@ impl DeskApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.thread_pane.read(cx).trigger_interrupt();
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child("답변 멈추기"),
             );
         }
@@ -2644,7 +2727,6 @@ impl DeskApp {
                         };
                         this.switch_session_submode(next, window, cx);
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(IconName::Terminal, 13.0, Hsla::from(term_fg)))
                     .child("터미널"),
             );
@@ -2674,7 +2756,6 @@ impl DeskApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_new_terminal_tab(window, cx);
                             }))
-                            .child(top_highlight_hairline(palette, false))
                             .child(icon_svg(
                                 IconName::Plus,
                                 12.0,
@@ -2746,7 +2827,6 @@ impl DeskApp {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_diff_pane(window, cx);
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(diff_fg)))
                     .child("Diff · PR")
                     .when(diff_count > 0, |d| {
@@ -2829,7 +2909,6 @@ impl DeskApp {
                         });
                         cx.notify();
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(
                         IconName::Search,
                         12.5,
@@ -3131,7 +3210,6 @@ impl DeskApp {
                             .ui_tx
                             .try_send(BackendMsg::SelectProject(pid.clone()));
                     }))
-                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(
                         IconName::Folder,
                         13.0,
@@ -3207,7 +3285,6 @@ impl DeskApp {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.switch_session_submode(CenterMode::Confirm, window, cx);
                         }))
-                        .child(top_highlight_hairline(palette, false))
                         .child(format!("⚠ 확인 {confirm_count}건 →")),
                 );
             }
@@ -3900,7 +3977,6 @@ impl DeskApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_theme(cx);
                             }))
-                            .child(top_highlight_hairline(palette, false))
                             .child("테마 전환"),
                     ),
             )
@@ -4373,6 +4449,10 @@ impl Render for DeskApp {
             self.pending_modal_focus = false;
             self.new_session_modal.read(cx).focus_handle.focus(window);
         }
+        if self.pending_add_bot_focus {
+            self.pending_add_bot_focus = false;
+            self.add_bot_modal.read(cx).focus_handle.focus(window);
+        }
         if self.pending_bot_focus {
             self.pending_bot_focus = false;
             self.bots_pane
@@ -4604,6 +4684,18 @@ impl Render for DeskApp {
                     .child(self.new_session_modal.clone()),
             );
         }
+        if self.show_add_bot_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.add_bot_modal.clone()),
+            );
+        }
 
         if let Some(progress) = &self.remote_attach_progress {
             let ui_tx = self.backend.ui_tx.clone();
@@ -4660,6 +4752,7 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new(&primary_key("a"), BotsSelectAll, Some("BotsPane")),
         KeyBinding::new(&primary_key("f"), BotsFindInChat, Some("BotsPane")),
         KeyBinding::new(&primary_key("v"), NewSessionPaste, Some("NewSessionModal")),
+        KeyBinding::new(&primary_key("v"), AddBotPaste, Some("AddBotModal")),
         KeyBinding::new(&primary_key("v"), TaskFilterPaste, Some("TaskListPane")),
     ];
 
@@ -4862,9 +4955,70 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn filter_session_pending_approvals(
+    items: &[InboxItemView],
+    active_session_id: Option<&str>,
+) -> Vec<InboxItemView> {
+    let Some(sid) = active_session_id else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| {
+            item.is_actionable()
+                && !item.is_af_managed()
+                && item.session_id.as_deref() == Some(sid)
+                && matches!(
+                    item.kind.trim().to_ascii_lowercase().as_str(),
+                    "approval" | "approval_request" | "spec_approval"
+                )
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_session_pending_approvals_to_active_session_only() {
+        let make = |id: &str, kind: &str, status: &str, sid: Option<&str>| InboxItemView {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            status: status.to_string(),
+            priority: "high".to_string(),
+            title: id.to_string(),
+            body: String::new(),
+            session_id: sid.map(str::to_string),
+            request_id: Some(format!("req-{id}")),
+        };
+
+        let items = vec![
+            make("a1", "approval", "open", Some("s1")),
+            make("a2", "approval_request", "open", Some("s1")),
+            make("a3", "spec_approval", "open", Some("s1")),
+            make("a4", "message", "open", Some("s1")),
+            make("a5", "approval", "resolved", Some("s1")),
+            make("af:run-1:gate", "approval", "open", Some("s1")),
+            make("a6", "approval", "open", Some("s2")),
+            make("a7", "approval", "open", None),
+        ];
+
+        assert!(filter_session_pending_approvals(&items, None).is_empty());
+
+        let s1: Vec<String> = filter_session_pending_approvals(&items, Some("s1"))
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(s1, vec!["a1", "a2", "a3"]);
+
+        let s2: Vec<String> = filter_session_pending_approvals(&items, Some("s2"))
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(s2, vec!["a6"]);
+    }
 
     #[test]
     fn context_label_hides_raw_uuids_paths_and_pids() {

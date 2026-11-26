@@ -8,7 +8,7 @@ use gpui::{
     UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::composer::ComposerBuffer;
+use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
     radius, status_badge, top_highlight_hairline,
@@ -144,6 +144,7 @@ pub struct NewSessionModal {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub state: NewSessionState,
+    cursor_blink: CursorBlink,
     input_bounds: Option<Bounds<Pixels>>,
     input_caret_x: Option<Pixels>,
     on_submit: SubmitSessionHandler,
@@ -162,6 +163,7 @@ impl NewSessionModal {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             state,
+            cursor_blink: CursorBlink::default(),
             input_bounds: None,
             input_caret_x: None,
             on_submit,
@@ -204,6 +206,7 @@ impl NewSessionModal {
                 }
                 if ks.modifiers.shift {
                     self.state.composer.insert_newline();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else {
                     self.submit(cx);
                 }
@@ -215,6 +218,7 @@ impl NewSessionModal {
                     return;
                 }
                 if self.state.composer.backspace() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -224,6 +228,7 @@ impl NewSessionModal {
                     return;
                 }
                 if self.state.composer.delete() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -233,6 +238,7 @@ impl NewSessionModal {
                     return;
                 }
                 self.state.composer.move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -241,6 +247,7 @@ impl NewSessionModal {
                     return;
                 }
                 self.state.composer.move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -249,6 +256,7 @@ impl NewSessionModal {
                     return;
                 }
                 self.state.composer.move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -257,6 +265,7 @@ impl NewSessionModal {
                     return;
                 }
                 self.state.composer.move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -267,11 +276,13 @@ impl NewSessionModal {
     fn on_paste(&mut self, _: &NewSessionPaste, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.state.composer.replace_text_in_range(None, &text);
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
     }
 
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -329,6 +340,7 @@ impl EntityInputHandler for NewSessionModal {
         cx: &mut Context<Self>,
     ) {
         self.state.composer.replace_text_in_range(range_utf16, text);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -343,6 +355,7 @@ impl EntityInputHandler for NewSessionModal {
         self.state
             .composer
             .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -544,6 +557,13 @@ fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
 impl Render for NewSessionModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        let submitting = self.state.submitting;
+        let caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            is_focused && !submitting && window.is_window_active(),
+            cx,
+        );
         let palette = ThemePalette::for_mode(self.theme_mode);
         let project_label = self
             .state
@@ -715,7 +735,7 @@ impl Render for NewSessionModal {
                         text: self.state.composer.text().to_string(),
                         selected: self.state.composer.selected_range(),
                         marked: self.state.composer.marked_range(),
-                        focused: is_focused,
+                        focused: caret_visible,
                     }),
             );
 

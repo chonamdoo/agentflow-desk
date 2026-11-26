@@ -1839,3 +1839,25 @@ async fn pty_kill_then_drop_is_not_preempted_and_timeout_strict_attach_and_utf8_
     assert_eq!(combined, "한글 테스트");
     assert!(!combined.contains('\u{FFFD}'));
 }
+
+#[tokio::test]
+async fn probe_health_times_out_fast_on_stalled_loopback_socket() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+    });
+
+    let started = std::time::Instant::now();
+    let url = format!("http://127.0.0.1:{}", addr.port());
+    let err = DeskClient::probe_health(&url).await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    accept_task.abort();
+    assert!(matches!(err, DeskError::Transport(_)), "unexpected err: {err:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "probe_health took too long on hung socket: {elapsed:?}"
+    );
+}

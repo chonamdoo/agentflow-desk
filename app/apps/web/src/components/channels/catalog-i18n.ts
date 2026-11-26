@@ -102,7 +102,7 @@ const KO_CATALOG_COPY: CatalogCopy = {
   emailPreviewOk: "읽기 전용 트리거로 정규화됨",
   mcpTitle: "직접 구성한 앱·MCP 커넥터 카탈로그",
   mcpSubtitle:
-    "직접 등록한 MCP 서버를 조회하고, 기존 MCP 권한과 보안 게이트를 거쳐 새 HTTPS, SSE, stdio 슬롯을 추가합니다.",
+    "직접 등록한 MCP 서버를 조회하고, 기존 MCP 권한과 보안 검사를 거쳐 새 HTTPS, SSE, stdio 슬롯을 추가합니다.",
   mcpConfiguredHeading: "등록된 MCP 서버",
   mcpEmptyTitle: "등록된 MCP 서버가 없습니다",
   mcpEmptyBody:

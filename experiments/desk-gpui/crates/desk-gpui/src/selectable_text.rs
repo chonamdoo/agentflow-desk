@@ -410,17 +410,80 @@ pub fn matches_chat_search(query: &str, haystack: &str) -> bool {
     haystack.to_lowercase().contains(&q.to_lowercase())
 }
 
+pub const CONTEXT_MENU_WIDTH_PX: f32 = 248.0;
+
+pub fn context_menu_container(
+    id: impl Into<ElementId>,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .overflow_hidden()
+        .w(px(CONTEXT_MENU_WIDTH_PX))
+        .p(px(5.0))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_3())
+        .flex()
+        .flex_col()
+        .child(crate::theme::top_highlight_hairline(palette, true))
+}
+
+pub fn context_menu_header(
+    title: impl Into<SharedString>,
+    subtitle: Option<impl Into<SharedString>>,
+    palette: &'static ThemePalette,
+) -> Div {
+    let mut hd = div()
+        .px(px(9.0))
+        .pt(px(9.0))
+        .pb(px(7.0))
+        .mb(px(5.0))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .truncate()
+                .child(title.into()),
+        );
+    if let Some(sub) = subtitle {
+        hd = hd.child(
+            div()
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(10.5))
+                .text_color(rgb(palette.fg4))
+                .truncate()
+                .child(sub.into()),
+        );
+    }
+    hd
+}
+
 pub fn context_menu_divider(palette: &'static ThemePalette) -> Div {
-    div().w_full().h(px(1.0)).my(px(4.0)).bg(rgba(palette.line))
+    div()
+        .w_full()
+        .h(px(1.0))
+        .my(px(5.0))
+        .px(px(7.0))
+        .child(div().w_full().h(px(1.0)).bg(rgba(palette.line)))
 }
 
 pub fn context_menu_section_label(label: &'static str, palette: &'static ThemePalette) -> Div {
     div()
-        .px(px(10.0))
-        .pt(px(4.0))
-        .pb(px(2.0))
+        .px(px(9.0))
+        .pt(px(8.0))
+        .pb(px(5.0))
         .text_size(px(10.0))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::BOLD)
         .text_color(rgb(palette.fg4))
         .child(label)
 }
@@ -435,15 +498,15 @@ pub fn context_menu_item(
     let mut row = div()
         .id(id)
         .w_full()
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(radius::SM))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(14.0))
-        .hover(|s| s.bg(rgb(palette.s3)))
-        .active(|s| s.bg(rgb(palette.s2)))
+        .gap(px(10.0))
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .active(|s| s.bg(rgb(palette.s3)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
@@ -454,10 +517,12 @@ pub fn context_menu_item(
         })
         .child(
             div()
-                .text_size(px(12.0))
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.fg))
-                .whitespace_nowrap()
+                .text_color(rgb(palette.fg2))
+                .truncate()
                 .child(label.into()),
         );
 
@@ -473,6 +538,179 @@ pub fn context_menu_item(
     }
 
     row
+}
+
+#[allow(dead_code)]
+pub fn context_menu_toggle_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .active(|s| s.bg(rgb(palette.s3)))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .child(
+            div()
+                .w(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.ember))
+                .child(if checked { "✓" } else { "" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
+                .font_weight(if checked {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if checked {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg2)
+                })
+                .truncate()
+                .child(label.into()),
+        )
+}
+
+#[allow(dead_code)]
+pub fn context_menu_human_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .child(
+            div()
+                .w(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(rgb(palette.needs))
+                .child("●"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg2))
+                .truncate()
+                .child(label.into()),
+        )
+}
+
+#[allow(dead_code)]
+pub fn context_menu_danger_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .hover(|s| s.bg(palette.tint_bg(palette.failed)))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.failed))
+                .truncate()
+                .child(label.into()),
+        )
+}
+
+#[allow(dead_code)]
+pub fn context_menu_disabled_item(
+    label: impl Into<SharedString>,
+    reason: impl Into<SharedString>,
+    palette: &'static ThemePalette,
+) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .px(px(9.0))
+                .py(px(7.0))
+                .text_size(px(12.5))
+                .text_color(rgb(palette.fg4))
+                .truncate()
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .pl(px(26.0))
+                .pr(px(9.0))
+                .pb(px(7.0))
+                .text_size(px(10.5))
+                .text_color(rgb(palette.fg4))
+                .child(reason.into()),
+        )
 }
 
 pub fn render_copy_chip(

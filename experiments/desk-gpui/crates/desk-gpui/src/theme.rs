@@ -580,9 +580,9 @@ pub fn top_highlight_hairline(palette: &ThemePalette, strong: bool) -> Div {
     };
     div()
         .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
+        .top(px(1.0))
+        .left(px(10.0))
+        .right(px(10.0))
         .h(px(1.0))
         .bg(color)
 }
@@ -609,7 +609,6 @@ pub fn amber_rimmed_card(palette: &ThemePalette) -> Div {
     div()
         .relative()
         .flex_shrink_0()
-        .overflow_hidden()
         .bg(rgb(palette.s1))
         .border_1()
         .border_color(palette.needs_rim_border())

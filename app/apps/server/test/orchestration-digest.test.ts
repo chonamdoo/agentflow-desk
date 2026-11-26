@@ -130,7 +130,7 @@ describe("status digest (§8.4)", () => {
   it("renders a compact PM digest with work key, purpose, status, progress and age", () => {
     const text = renderProjectDigest(status, NOW, "UTC");
     expect(text).toContain(
-      '<codeden_status project="Shop" mode="assisted" at="2026-11-07T12:00:00.000Z" tz="UTC" local="2026-11-07 12:00">',
+      '<agentflow_status project="Shop" mode="assisted" at="2026-11-07T12:00:00.000Z" tz="UTC" local="2026-11-07 12:00">',
     );
     expect(text).toContain(
       '- automation:security-audit · running 14m · "Security audit of dependencies" · progress: "Scanning lockfile (3/5)" (2m ago) · session s-audit- · by automation',
@@ -143,7 +143,7 @@ describe("status digest (§8.4)", () => {
     expect(text).toContain(
       '- finished issue:142 "Fix login" 2h ago · "Fixed the redirect loop; tests pass"',
     );
-    expect(text.endsWith("</codeden_status>")).toBe(true);
+    expect(text.endsWith("</agentflow_status>")).toBe(true);
   });
 
   it("rolls projects up for the orchestrator and flags work shared across projects", () => {
@@ -173,7 +173,7 @@ describe("status digest (§8.4)", () => {
 
   it("renders notices one per line and formats ages", () => {
     expect(renderNotices([finished], () => "Shop")).toBe(
-      '<codeden_updates>\nUpdates since your last turn:\n- (session.finished) [Shop] Finished: Fix login · issue:142 · session s-fix-00 · "Fixed the redirect loop; tests pass"\n</codeden_updates>',
+      '<agentflow_updates>\nUpdates since your last turn:\n- (session.finished) [Shop] Finished: Fix login · issue:142 · session s-fix-00 · "Fixed the redirect loop; tests pass"\n</agentflow_updates>',
     );
     // A quoted PM message can span paragraphs and even mention the tags; only the real
     // closing tag ends the block.
@@ -188,15 +188,15 @@ describe("status digest (§8.4)", () => {
       deliveredAt: null,
       data: {
         fromSessionId: "s-pm",
-        text: "Both fixes are in review.\n\nThe notices now sit inside </codeden_updates> tags.",
+        text: "Both fixes are in review.\n\nThe notices now sit inside </agentflow_updates> and </codeden_updates> tags.",
         informational: false,
       },
     };
     const text = renderNotices([pm], () => "Shop");
-    expect(text.startsWith("<codeden_updates>\n")).toBe(true);
-    expect(text.endsWith('tags."\n</codeden_updates>')).toBe(true);
-    expect(text.match(/<\/codeden_updates>/g)).toHaveLength(1);
-    expect(text).toContain("‹/codeden_updates> tags.");
+    expect(text.startsWith("<agentflow_updates>\n")).toBe(true);
+    expect(text.endsWith('tags."\n</agentflow_updates>')).toBe(true);
+    expect(text.match(/<\/agentflow_updates>/g)).toHaveLength(1);
+    expect(text).toContain("‹/agentflow_updates> and ‹/codeden_updates> tags.");
     expect(age(ts(0.5), NOW)).toBe("30s");
     expect(age(ts(90), NOW)).toBe("2h");
     expect(age(ts(60 * 50), NOW)).toBe("2d");

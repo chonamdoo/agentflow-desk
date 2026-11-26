@@ -6,12 +6,13 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use desk_protocol::{
     AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotChatMessage,
-    BotPatchRequest, BotRunSummary, BotSummary, ConnectionState, CreateQaRequestBody, DeskClient,
-    DeskConfig, DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, GenUiBlock, HostMode,
-    HostResumeResponse, HostStatusResponse, Item, ItemStatus, PtyBinding, PtyBindingStore,
-    PtyClient, PtyEvent, QaPlatform, QaRequest, RealtimeClient, RealtimeHandle, RealtimeNotice,
-    RuntimeResponse, SessionSnapshot, StartSessionOutcome, StartSessionRequest, ToolCallItemFields,
-    TurnStatus, WalkthroughGraph, WhenBusy, parse_af_abort_outcome,
+    BotPatchRequest, BotRunSummary, BotSummary, ConnectionState, CreateBotRequest,
+    CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope,
+    DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse, Item, ItemStatus,
+    PtyBinding, PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RealtimeClient,
+    RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome,
+    StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy,
+    parse_af_abort_outcome,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -104,6 +105,9 @@ pub enum BackendMsg {
     },
     InboxActionResult(Result<(), String>),
     OpenNewSessionModal,
+    OpenAddBotModal,
+    CloseAddBotModal,
+    BotCreated(Result<Box<BotSummary>, String>),
     ToggleDiffPane,
     SessionStarted(Result<StartSessionOutcome, String>),
     RetryTerminalTab(u64),
@@ -810,6 +814,29 @@ impl BackendController {
         self.runtime.spawn(async move {
             if let Err(err) = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await {
                 let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
+            }
+        });
+    }
+
+    pub fn create_bot(&self, req: CreateBotRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotCreated(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            match client.create_bot(&req).await {
+                Ok(created) => {
+                    *active_bot_slot.lock().expect("active bot slot") = Some(created.bot_id.clone());
+                    let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+                    let _ = tx.send(BackendMsg::BotCreated(Ok(Box::new(created)))).await;
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendMsg::BotCreated(Err(err.to_string()))).await;
+                }
             }
         });
     }
@@ -2176,7 +2203,8 @@ fn item_to_view(rec: &desk_protocol::ItemRecord) -> Option<ThreadItemView> {
             })
         }
         Item::AssistantMessage(a) => {
-            let trimmed = a.text.trim();
+            let cleaned = desk_protocol::bot_guard::scrub_legacy_brand(a.text.trim());
+            let trimmed = cleaned.trim();
             if a.status != ItemStatus::InProgress && trimmed.is_empty() {
                 return None;
             }

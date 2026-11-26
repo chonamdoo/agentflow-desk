@@ -4,7 +4,7 @@
  * for the one-click update test (§16). Needs `apps/cli/dist` (`pnpm e2e` builds it).
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -84,10 +84,13 @@ export async function startUpdateEnv(): Promise<UpdateEnv> {
     });
   });
   const url = new URL(launchUrl);
+  const token =
+    url.searchParams.get("token") || readFileSync(join(home, "install-token"), "utf8").trim();
+  const fullLaunchUrl = url.searchParams.get("token") ? launchUrl : `${url.origin}/?token=${token}`;
   return {
-    launchUrl,
+    launchUrl: fullLaunchUrl,
     origin: url.origin,
-    token: url.searchParams.get("token") ?? "",
+    token,
     home,
     current,
     registry,

@@ -78,10 +78,14 @@ export interface FoldedMessage {
   wake: boolean;
 }
 
-const STATUS_RE = /^\s*<codeden_status\b[^>]*>[\s\S]*?<\/codeden_status>\s*/;
-const UPDATES_RE = /^<codeden_updates\b[^>]*>([\s\S]*?)<\/codeden_updates>\s*/;
-const TRAILING_UPDATES_RE = /\s*<codeden_updates\b[^>]*>([\s\S]*?)<\/codeden_updates>\s*$/;
-const TRAILING_STATUS_RE = /\s*<codeden_status\b[^>]*>[\s\S]*?<\/codeden_status>\s*$/;
+const STATUS_RE =
+  /^\s*<(?:agentflow|codeden)_status\b[^>]*>[\s\S]*?<\/(?:agentflow|codeden)_status>\s*/;
+const UPDATES_RE =
+  /^<(?:agentflow|codeden)_updates\b[^>]*>([\s\S]*?)<\/(?:agentflow|codeden)_updates>\s*/;
+const TRAILING_UPDATES_RE =
+  /\s*<(?:agentflow|codeden)_updates\b[^>]*>([\s\S]*?)<\/(?:agentflow|codeden)_updates>\s*$/;
+const TRAILING_STATUS_RE =
+  /\s*<(?:agentflow|codeden)_status\b[^>]*>[\s\S]*?<\/(?:agentflow|codeden)_status>\s*$/;
 const UPDATES_HEAD = "Updates since your last turn:";
 const WAKE_PREFIX = "Automatic wake-up for the updates above.";
 

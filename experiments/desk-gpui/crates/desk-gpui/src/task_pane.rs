@@ -9,7 +9,7 @@ use gpui::{
     prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
-use crate::composer::ComposerBuffer;
+use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::qa_state::OverallQaVerdict;
 use crate::theme::{
@@ -173,6 +173,7 @@ pub struct TaskListPane {
     pub error_message: Option<String>,
     pub filter_composer: ComposerBuffer,
     pub filter_focused: bool,
+    cursor_blink: CursorBlink,
     filter_bounds: Option<Bounds<Pixels>>,
     filter_caret_x: Option<Pixels>,
     scroll_handle: UniformListScrollHandle,
@@ -199,6 +200,7 @@ impl TaskListPane {
             error_message: None,
             filter_composer: ComposerBuffer::new(),
             filter_focused: false,
+            cursor_blink: CursorBlink::default(),
             filter_bounds: None,
             filter_caret_x: None,
             scroll_handle: UniformListScrollHandle::new(),
@@ -209,6 +211,7 @@ impl TaskListPane {
 
     pub fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_focused = true;
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -260,6 +263,7 @@ impl TaskListPane {
     fn clear_filter(&mut self, cx: &mut Context<Self>) {
         self.filter_composer = ComposerBuffer::new();
         self.clamp_selection();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -293,6 +297,7 @@ impl TaskListPane {
                     if !self.filter_composer.text().is_empty() {
                         self.filter_composer = ComposerBuffer::new();
                         self.clamp_selection();
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     } else {
                         self.filter_focused = false;
                     }
@@ -311,6 +316,7 @@ impl TaskListPane {
                     }
                     if self.filter_composer.backspace() {
                         self.clamp_selection();
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -322,6 +328,7 @@ impl TaskListPane {
                     }
                     if self.filter_composer.delete() {
                         self.clamp_selection();
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -332,6 +339,7 @@ impl TaskListPane {
                         return;
                     }
                     self.filter_composer.move_left();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -341,6 +349,7 @@ impl TaskListPane {
                         return;
                     }
                     self.filter_composer.move_right();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -350,6 +359,7 @@ impl TaskListPane {
                         return;
                     }
                     self.filter_composer.move_home();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -359,6 +369,7 @@ impl TaskListPane {
                         return;
                     }
                     self.filter_composer.move_end();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -402,6 +413,7 @@ impl TaskListPane {
             self.filter_composer
                 .replace_text_in_range(None, &text.replace('\n', " "));
             self.clamp_selection();
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
     }
@@ -453,6 +465,9 @@ impl EntityInputHandler for TaskListPane {
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.filter_composer.unmark_text();
+        if self.filter_focused {
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        }
         cx.notify();
     }
 
@@ -469,6 +484,7 @@ impl EntityInputHandler for TaskListPane {
         self.filter_composer
             .replace_text_in_range(range_utf16, &text.replace('\n', " "));
         self.clamp_selection();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -489,6 +505,7 @@ impl EntityInputHandler for TaskListPane {
             new_selected_range,
         );
         self.clamp_selection();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -524,6 +541,7 @@ struct SidebarFilterHook {
     selected: Range<usize>,
     marked: Option<Range<usize>>,
     focused: bool,
+    caret_visible: bool,
 }
 
 impl IntoElement for SidebarFilterHook {
@@ -667,7 +685,7 @@ impl gpui::Element for SidebarFilterHook {
         if let Some(line) = prepaint.take() {
             let origin = gpui::point(bounds.left() + px(4.0), bounds.top() + px(6.0));
             let _ = line.paint(origin, px(16.0), window, cx);
-            if self.focused {
+            if self.caret_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
                 } else {
@@ -806,6 +824,12 @@ impl Render for TaskListPane {
         let has_query = !query.is_empty();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let filter_active = is_focused && self.filter_focused;
+        let filter_caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            filter_active && window.is_window_active(),
+            cx,
+        );
         let on_brand_home = self.callbacks.on_select_home.clone();
 
         let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > 0.0 {
@@ -847,7 +871,6 @@ impl Render for TaskListPane {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(top_highlight_hairline(palette, false))
                             .child(icon_svg(
                                 IconName::BrandMark,
                                 14.0,
@@ -910,6 +933,7 @@ impl Render for TaskListPane {
                         selected: self.filter_composer.selected_range(),
                         marked: self.filter_composer.marked_range(),
                         focused: filter_active,
+                        caret_visible: filter_caret_visible,
                     }))
                     .child(if has_query {
                         div()
@@ -1374,7 +1398,6 @@ fn render_sidebar_footer_icon_btn(
         })
         .when(active, |d| {
             d.shadow(palette.lift_1())
-                .child(top_highlight_hairline(palette, false))
         })
         .on_click(move |_, _, _| on_click())
         .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))

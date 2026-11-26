@@ -26,7 +26,7 @@ const status: ProjectStatus = {
 describe("local time for the PM and the orchestrator (#207)", () => {
   it("stamps the PM digest with the user's timezone and local time", () => {
     expect(renderProjectDigest(status, NOW, TZ)).toContain(
-      '<codeden_status project="Shop" mode="assisted" at="2026-11-13T19:54:36.000Z" tz="Africa/Johannesburg" local="2026-11-13 21:54">',
+      '<agentflow_status project="Shop" mode="assisted" at="2026-11-13T19:54:36.000Z" tz="Africa/Johannesburg" local="2026-11-13 21:54">',
     );
   });
 
@@ -42,7 +42,7 @@ describe("local time for the PM and the orchestrator (#207)", () => {
       TZ,
     );
     expect(text).toContain(
-      '<codeden_status scope="all projects" at="2026-11-13T19:54:36.000Z" tz="Africa/Johannesburg" local="2026-11-13 21:54">',
+      '<agentflow_status scope="all projects" at="2026-11-13T19:54:36.000Z" tz="Africa/Johannesburg" local="2026-11-13 21:54">',
     );
   });
 

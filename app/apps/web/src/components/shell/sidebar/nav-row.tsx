@@ -1,5 +1,5 @@
 import { Link, type LinkProps, useRouterState } from "@tanstack/react-router";
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 export const rowBase =
@@ -35,6 +35,8 @@ export function NavRow({
   className,
   exact = true,
   title,
+  ctxOpen,
+  onContextMenu,
 }: {
   href: string;
   link: LinkProps;
@@ -42,10 +44,18 @@ export function NavRow({
   className?: string;
   exact?: boolean;
   title?: string;
+  ctxOpen?: boolean;
+  onContextMenu?: (event: MouseEvent<HTMLAnchorElement>) => void;
 }) {
   const active = useIsActive(href, exact);
   return (
-    <Link {...link} title={title} className={cn(rowBase, active && rowActive, className)}>
+    <Link
+      {...link}
+      title={title}
+      data-ctx-open={ctxOpen ? "" : undefined}
+      onContextMenu={onContextMenu}
+      className={cn(rowBase, active && rowActive, className)}
+    >
       {children}
     </Link>
   );

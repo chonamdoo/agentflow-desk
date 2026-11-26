@@ -636,7 +636,7 @@ async function startServerWithLock(
     version: CODEDEN_VERSION,
     startedAt: new Date(startedAt).toISOString(),
   };
-  writeJsonFile(paths.serverLock, lock);
+  writeJsonFile(paths.serverLock, lock, 0o600);
   void botPlatform
     .discoverBotConnectionMcpEndpoints({ log })
     .catch((error: unknown) => log(`mcp connector discovery failed: ${String(error)}`));

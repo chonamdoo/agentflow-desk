@@ -1,4 +1,8 @@
-import type { AgentConfigFileContent, AgentConfigProvider } from "@codeden/contracts";
+import {
+  type AgentConfigFileContent,
+  type AgentConfigProvider,
+  AgentConfigProvider as AgentConfigProviderSchema,
+} from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -21,6 +25,7 @@ import {
   newConfigLocation,
   newConfigTemplate,
 } from "./config-templates";
+import { PROVIDER_LABELS } from "./hook-dialog";
 
 /** Create a skill or subagent in the provider's own folder, from a small template. */
 export function NewConfigFileDialog({
@@ -78,10 +83,10 @@ export function NewConfigFileDialog({
             <Segmented
               value={provider}
               onChange={setProvider}
-              options={[
-                { value: "claude", label: "Claude Code" },
-                { value: "codex", label: "Codex" },
-              ]}
+              options={(kind === "skill"
+                ? AgentConfigProviderSchema.options
+                : (["claude", "codex"] as const)
+              ).map((value) => ({ value, label: PROVIDER_LABELS[value] }))}
             />
             <Segmented
               value={scope}
