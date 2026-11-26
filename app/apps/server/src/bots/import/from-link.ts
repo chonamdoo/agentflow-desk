@@ -38,8 +38,8 @@ const ERROR_MESSAGES_KO: Readonly<Record<FromALinkErrorCode, string>> = {
   redirect_blocked: "리다이렉트가 포함된 링크는 보안상 차단되었습니다.",
   manifest_too_large: "링크 파일 크기가 허용 한도(512 KiB)를 초과했습니다.",
   sha256_mismatch: "무결성 해시(SHA-256)가 일치하지 않습니다.",
-  unverified_digest: "스킬 파일의 커밋 또는 트리 무결성 정보가 누락되었습니다.",
-  invalid_pack: "올바른 봇 템플릿 형식이 아니거나 허용되지 않은 키가 포함되어 있습니다.",
+  unverified_digest: "커밋 SHA로 고정되지 않았거나 무결성 정보가 누락된 링크입니다.",
+  invalid_pack: "올바른 봇 템플릿 형식이 아니거나 보안 검사에서 차단되었습니다.",
 };
 
 export interface LinkFetchResponse {
@@ -64,6 +64,7 @@ export type LinkFetchFn = (
 export interface PreviewFromLinkInput {
   readonly url: string;
   readonly expectedSha256?: string;
+  readonly selectedAgentSlug?: string;
   readonly ownerId: string;
   readonly policyEpoch?: number;
   readonly importer: ScenarioImporter;
@@ -84,16 +85,93 @@ export type PreviewFromLinkOutcome =
   | {
       readonly ok: false;
       readonly result: Extract<FromALinkPreviewResult, { ok: false }>;
+      readonly installPreview?: InstallIntentPreview;
     };
 
-function failLink(code: FromALinkErrorCode): PreviewFromLinkOutcome {
+function failLink(
+  code: FromALinkErrorCode,
+  options?: {
+    readonly blockers?: readonly string[];
+    readonly installPreview?: InstallIntentPreview;
+  },
+): PreviewFromLinkOutcome {
   return {
     ok: false,
     result: FromALinkPreviewResultSchema.parse({
       ok: false,
       code,
       messageKo: ERROR_MESSAGES_KO[code],
+      ...(options?.blockers && options.blockers.length > 0
+        ? { blockers: [...options.blockers] }
+        : {}),
     }) as Extract<FromALinkPreviewResult, { ok: false }>,
+    ...(options?.installPreview ? { installPreview: options.installPreview } : {}),
+  };
+}
+
+function normalizeGitHubCommitUrl(rawUrl: string):
+  | {
+      readonly ok: true;
+      readonly fetchUrl: string;
+      readonly gitCommit?: string;
+      readonly pathHint: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: FromALinkErrorCode;
+      readonly blockers: readonly string[];
+    } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, code: "non_public_host", blockers: [] };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === "github.com") {
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (parts.length >= 5 && parts[2] === "blob") {
+      const [owner, repo, , ref, ...restPath] = parts;
+      if (!ref || !GIT_COMMIT_RE.test(ref)) {
+        return {
+          ok: false,
+          code: "unverified_digest",
+          blockers: ["unpinned_branch_url_blocked: url"],
+        };
+      }
+      const commitSha = ref.toLowerCase();
+      const rel = restPath.join("/");
+      return {
+        ok: true,
+        fetchUrl: `https://raw.githubusercontent.com/${owner}/${repo}/${commitSha}/${rel}`,
+        gitCommit: commitSha,
+        pathHint: rel,
+      };
+    }
+  }
+  if (host === "raw.githubusercontent.com") {
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (parts.length >= 4) {
+      const ref = parts[2] ?? "";
+      if (!GIT_COMMIT_RE.test(ref)) {
+        return {
+          ok: false,
+          code: "unverified_digest",
+          blockers: ["unpinned_branch_url_blocked: url"],
+        };
+      }
+      return {
+        ok: true,
+        fetchUrl: parsed.toString(),
+        gitCommit: ref.toLowerCase(),
+        pathHint: parts.slice(3).join("/"),
+      };
+    }
+  }
+  return {
+    ok: true,
+    fetchUrl: parsed.toString(),
+    pathHint: parsed.pathname,
   };
 }
 
@@ -405,7 +483,11 @@ function verifySkillsInRecipe(rawSkills: unknown): FromALinkErrorCode | null {
   return null;
 }
 
-function parseLinkPayload(rawBytes: Buffer):
+function parseLinkPayload(
+  rawBytes: Buffer,
+  pathHint = "",
+  urlGitCommit?: string,
+):
   | {
       readonly ok: true;
       readonly format: ImportFormat;
@@ -413,17 +495,84 @@ function parseLinkPayload(rawBytes: Buffer):
       readonly gitCommit?: string;
     }
   | { readonly ok: false; readonly code: FromALinkErrorCode } {
-  if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_LINK_BYTES || rawBytes.includes(0)) {
+  if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_LINK_BYTES) {
     return {
       ok: false,
       code: rawBytes.byteLength > MAX_LINK_BYTES ? "manifest_too_large" : "invalid_pack",
     };
   }
+  const lowerPath = pathHint.toLowerCase();
+  const isZipMagic =
+    rawBytes.byteLength >= 4 &&
+    rawBytes[0] === 0x50 &&
+    rawBytes[1] === 0x4b &&
+    (rawBytes[2] === 0x03 || rawBytes[2] === 0x05);
+  if (isZipMagic || lowerPath.endsWith(".zip")) {
+    return {
+      ok: true,
+      format: "bot_pack_zip_v1",
+      files: [{ relPath: "linked-pack.zip", contentBase64: rawBytes.toString("base64") }],
+      ...(urlGitCommit ? { gitCommit: urlGitCommit } : {}),
+    };
+  }
+  if (rawBytes.includes(0)) {
+    return { ok: false, code: "invalid_pack" };
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
+  } catch {
+    return { ok: false, code: "invalid_pack" };
+  }
+
+  if (lowerPath.endsWith(".yaml") || lowerPath.endsWith(".yml")) {
+    const fileName = lowerPath.split("/").pop() || "agent.yaml";
+    return {
+      ok: true,
+      format: "openbot_yaml_v1",
+      files: [{ relPath: fileName, contentUtf8: text }],
+      ...(urlGitCommit ? { gitCommit: urlGitCommit } : {}),
+    };
+  }
+  if (lowerPath.endsWith(".md")) {
+    const base = lowerPath.split("/").pop() || "BOT.md";
+    if (base === "skill.md" && urlGitCommit) {
+      return {
+        ok: true,
+        format: "agent_skill_dir",
+        files: [{ relPath: "SKILL.md", contentUtf8: text }],
+        gitCommit: urlGitCommit,
+      };
+    }
+    return {
+      ok: true,
+      format: "bot_markdown_v1",
+      files: [{ relPath: base.toUpperCase() === "BOT.MD" ? "BOT.md" : base, contentUtf8: text }],
+      ...(urlGitCommit ? { gitCommit: urlGitCommit } : {}),
+    };
+  }
+
   let parsed: unknown;
   try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
     parsed = JSON.parse(text);
   } catch {
+    const trimmed = text.trimStart();
+    if (trimmed.startsWith("---") || trimmed.startsWith("#")) {
+      return {
+        ok: true,
+        format: "bot_markdown_v1",
+        files: [{ relPath: "BOT.md", contentUtf8: text }],
+        ...(urlGitCommit ? { gitCommit: urlGitCommit } : {}),
+      };
+    }
+    if (/^[A-Za-z0-9_-]+\s*:/m.test(trimmed)) {
+      return {
+        ok: true,
+        format: "openbot_yaml_v1",
+        files: [{ relPath: "agent.yaml", contentUtf8: text }],
+        ...(urlGitCommit ? { gitCommit: urlGitCommit } : {}),
+      };
+    }
     return { ok: false, code: "invalid_pack" };
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -479,6 +628,18 @@ function parseLinkPayload(rawBytes: Buffer):
     };
   }
 
+  if (
+    typeof obj.instructions === "string" &&
+    typeof obj.title === "string" &&
+    obj.schema === undefined
+  ) {
+    return {
+      ok: true,
+      format: "grok_bot_prompt_json_v1",
+      files: [{ relPath: "grok-bot.json", contentUtf8: text }],
+    };
+  }
+
   const allowedRecipeKeys = new Set<string>(IMPORT_KEY_MAPS.native_recipe_v2);
   for (const key of Object.keys(obj)) {
     if (!allowedRecipeKeys.has(key)) {
@@ -529,6 +690,11 @@ export async function previewFromLink(
   if (preflightErr) {
     return failLink(preflightErr);
   }
+  const normalizedGh = normalizeGitHubCommitUrl(input.url);
+  if (!normalizedGh.ok) {
+    return failLink(normalizedGh.code, { blockers: normalizedGh.blockers });
+  }
+  const fetchUrl = normalizedGh.fetchUrl;
 
   const timeoutMs = Math.max(50, input.timeoutMs ?? LINK_FETCH_TIMEOUT_MS);
   const controller = new AbortController();
@@ -543,7 +709,7 @@ export async function previewFromLink(
     let guard: SafeEgressGuard;
     try {
       validatedDest = await raceWithAbort(
-        assertDestinationAllowed(input.url, input.ssrfOptions),
+        assertDestinationAllowed(fetchUrl, input.ssrfOptions),
         controller.signal,
       );
       guard = createSafeEgressGuard([validatedDest], input.ssrfOptions);
@@ -570,7 +736,7 @@ export async function previewFromLink(
             redirect: "manual",
             signal: controller.signal,
             headers: {
-              accept: "application/json",
+              accept: "application/json, text/yaml, text/markdown, text/plain, application/zip",
             },
           }),
           controller.signal,
@@ -615,7 +781,11 @@ export async function previewFromLink(
     return failLink("sha256_mismatch");
   }
 
-  const parsedPayload = parseLinkPayload(readRes.bytes);
+  const parsedPayload = parseLinkPayload(
+    readRes.bytes,
+    normalizedGh.pathHint,
+    normalizedGh.gitCommit,
+  );
   if (!parsedPayload.ok) {
     return failLink(parsedPayload.code);
   }
@@ -627,6 +797,7 @@ export async function previewFromLink(
     files: parsedPayload.files,
     gitCommit: parsedPayload.gitCommit,
     policyEpoch: serverPolicyEpoch,
+    selectedAgentSlug: input.selectedAgentSlug,
     externalEnvelope: {
       rawBytes: readRes.bytes,
       sha256: rawBytesSha256,
@@ -634,16 +805,16 @@ export async function previewFromLink(
   });
 
   if (preview.hasBlockers || !preview.pack) {
-    const blockerCodes = new Set(
-      preview.findings.filter((f) => f.severity === "blocker").map((f) => f.code),
-    );
+    const blockerFindings = preview.findings.filter((f) => f.severity === "blocker");
+    const blockerCodes = new Set(blockerFindings.map((f) => f.code));
+    const blockerLabels = blockerFindings.map((f) => `${f.code}: ${f.locator}`);
     if (blockerCodes.has("missing_git_commit_blocked")) {
-      return failLink("unverified_digest");
+      return failLink("unverified_digest", { blockers: blockerLabels, installPreview: preview });
     }
-    if (blockerCodes.has("oversize_rejected")) {
-      return failLink("manifest_too_large");
+    if (blockerCodes.has("oversize_rejected") || blockerCodes.has("zip_bomb_blocked")) {
+      return failLink("manifest_too_large", { blockers: blockerLabels, installPreview: preview });
     }
-    return failLink("invalid_pack");
+    return failLink("invalid_pack", { blockers: blockerLabels, installPreview: preview });
   }
 
   const result = FromALinkPreviewResultSchema.parse({

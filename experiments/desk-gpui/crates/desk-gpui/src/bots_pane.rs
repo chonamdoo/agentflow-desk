@@ -262,7 +262,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
         pack_id: "research_watch",
         canonical_role: "research_watch",
         title: "자료 조사·모니터링 봇",
-        summary: "허용된 피드와 문서의 변화를 LLM 호출 없이 감지하고, 출처를 밝힌 조사 보고서를 작성합니다.",
+        summary: "허용된 피드와 문서의 변화를 자동 모델 호출 없이 감지하고, 출처를 밝힌 조사 보고서를 작성합니다.",
         starters: [
             "등록된 피드에서 최근 바뀐 내용을 출처와 함께 요약해 주세요.",
             "최근 변경 사항을 정리한 조사 보고서 초안을 만들고, 확인되지 않은 항목을 따로 표시해 주세요.",
@@ -321,7 +321,7 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
     BuiltinPackCopy {
         pack_id: "tinkerbot",
         canonical_role: "tool_builder",
-        title: "TinkerBot (HTTP 도구 명세 작성)",
+        title: "도구 명세 도우미 봇",
         summary: "선언형 HTTP 도구 명세 초안을 작성합니다. 생성된 결과물은 사람이 직접 검수해 승인하기 전까지 실행되지 않는 비활성 상태로 유지됩니다.",
         starters: [
             "공개 HTTPS API를 조회하는 읽기 전용 HTTP 도구 명세 초안을 작성해 주세요.",
@@ -331,10 +331,10 @@ const BUILTIN_PACKS: [BuiltinPackCopy; 8] = [
     BuiltinPackCopy {
         pack_id: "eggbot",
         canonical_role: "ops_doctor",
-        title: "Dr. Eggbot (자동 점검 봇)",
-        summary: "LLM 호출 0회로 사용량과 루틴 실행 기록을 진단합니다. 사전 확인 추가, SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
+        title: "루틴·사용량 자동 점검 봇",
+        summary: "모델 호출 0회로 사용량과 루틴 실행 기록을 진단합니다. 사전 확인 추가, SQLite 분리, 실행 주기 조정처럼 토큰을 아낄 개선안을 제안합니다.",
         starters: [
-            "LLM 호출 0회로 루틴 실행 기록을 점검하고 불필요한 반복 호출을 찾아 주세요.",
+            "모델 호출 0회로 루틴 실행 기록을 점검하고 불필요한 반복 호출을 찾아 주세요.",
             "최근 토큰 사용량과 큰 CSV 처리 기록을 분석해 절감 방안을 정리해 주세요.",
         ],
     },
@@ -5915,8 +5915,8 @@ mod tests {
             ("ops_incident", "운영·장애 분류 봇"),
             ("data_analyst", "데이터 분석 봇"),
             ("coding_coordinator", "코딩 조정 봇"),
-            ("tinkerbot", "TinkerBot (HTTP 도구 명세 작성)"),
-            ("eggbot", "Dr. Eggbot (자동 점검 봇)"),
+            ("tinkerbot", "도구 명세 도우미 봇"),
+            ("eggbot", "루틴·사용량 자동 점검 봇"),
         ];
         for (template_id, expected_title) in cases {
             let bot = sample_bot("b1", "Custom Name", "any_role", Some(template_id), "active");

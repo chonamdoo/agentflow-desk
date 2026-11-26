@@ -6,8 +6,10 @@ import {
   BotDraftSuggestionResponseSchema,
   BringItOverSourceSchema,
   FromALinkPreviewRequestSchema,
+  ImportBundlePreviewRequestSchema,
   WorkBoardBucketSchema,
 } from "@codeden/contracts";
+import type { ImportBundleFile, ImportFormat } from "@codeden/contracts/bots";
 import { scopeTierForProvider } from "@codeden/providers";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
@@ -23,6 +25,7 @@ import {
   previewBringItOver,
 } from "../bots/import/bring-it-over";
 import { type LinkFetchFn, previewFromLink } from "../bots/import/from-link";
+import { detectFormatFromBundleFiles } from "../bots/import/zip-bundle-reader";
 import {
   BUILTIN_ROLE_PACKS,
   BUILTIN_TEMPLATE_CATALOG,
@@ -307,6 +310,7 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
       const outcome = await previewFromLink({
         url: parsed.data.url,
         expectedSha256: parsed.data.expectedSha256,
+        selectedAgentSlug: parsed.data.selectedAgentSlug,
         ownerId: actor.id,
         importer,
         db: deps.db,
@@ -314,7 +318,13 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
         ssrfOptions: deps.linkSsrfOptions,
       });
       if (!outcome.ok) {
-        return c.json(outcome.result, 400);
+        return c.json(
+          {
+            ...outcome.result,
+            ...(outcome.installPreview ? { installPreview: outcome.installPreview } : {}),
+          },
+          400,
+        );
       }
       if (outcome.installPreview?.intentId) {
         recordInstallOriginFlag(deps.db, outcome.installPreview.intentId, "external_link");
@@ -323,6 +333,120 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
         ...outcome.result,
         installPreview: outcome.installPreview,
         files: outcome.files,
+      });
+    })
+    .post("/import/bundle/preview", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = ImportBundlePreviewRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            ok: false as const,
+            code: "invalid_pack" as const,
+            messageKo: "올바른 가져오기 요청 형식이 아닙니다.",
+          },
+          400,
+        );
+      }
+
+      const files: ImportBundleFile[] = [];
+      let resolvedFormat: ImportFormat | null =
+        parsed.data.format && parsed.data.format !== "auto" ? parsed.data.format : null;
+
+      if (parsed.data.zipBase64) {
+        const cleanName = (parsed.data.fileName ?? "bundle.zip").replace(/^.*[/\\]/, "");
+        files.push({
+          relPath: cleanName.toLowerCase().endsWith(".zip") ? cleanName : "bundle.zip",
+          contentBase64: parsed.data.zipBase64,
+        });
+        resolvedFormat = "bot_pack_zip_v1";
+      } else if (parsed.data.files && parsed.data.files.length > 0) {
+        for (const f of parsed.data.files) {
+          files.push({
+            relPath: f.relPath,
+            ...(f.contentUtf8 !== undefined ? { contentUtf8: f.contentUtf8 } : {}),
+            ...(f.contentBase64 !== undefined ? { contentBase64: f.contentBase64 } : {}),
+          });
+        }
+      } else if (parsed.data.rawText && parsed.data.rawText.trim().length > 0) {
+        const rawText = parsed.data.rawText;
+        const rawName = (parsed.data.fileName ?? "").replace(/^.*[/\\]/, "");
+        const trimmed = rawText.trimStart();
+        const inferredRelPath =
+          rawName ||
+          (trimmed.startsWith("{")
+            ? "bot.json"
+            : trimmed.startsWith("---") || trimmed.startsWith("#")
+              ? "BOT.md"
+              : "agent.yaml");
+        files.push({ relPath: inferredRelPath, contentUtf8: rawText });
+      } else {
+        return c.json(
+          {
+            ok: false as const,
+            code: "invalid_pack" as const,
+            messageKo: "가져올 파일이나 본문을 입력해 주세요.",
+          },
+          400,
+        );
+      }
+
+      if (!resolvedFormat) {
+        resolvedFormat = detectFormatFromBundleFiles(files);
+      }
+      const importer = deps.buildImporter(deps.db);
+      const policyEpoch = readPolicyEpoch(deps.db);
+      const preview = importer.previewInstall({
+        ownerId: actor.id,
+        format: resolvedFormat,
+        files,
+        gitCommit: parsed.data.gitCommit,
+        policyEpoch,
+        selectedAgentSlug: parsed.data.selectedAgentSlug,
+      });
+
+      if (preview.hasBlockers || !preview.pack) {
+        const blockers = preview.findings
+          .filter((f) => f.severity === "blocker")
+          .map((f) => `${f.code}: ${f.locator}`);
+        return c.json(
+          {
+            ok: false as const,
+            code: "invalid_pack" as const,
+            messageKo: "보안 검사에서 차단 항목이 발견되어 가져올 수 없습니다.",
+            blockers,
+            installPreview: preview,
+            files,
+          },
+          400,
+        );
+      }
+
+      recordInstallOriginFlag(deps.db, preview.intentId, "external_link");
+      return c.json({
+        ok: true as const,
+        result: {
+          ok: true as const,
+          intentId: preview.intentId,
+          packId: preview.pack.packId,
+          packVersion: preview.pack.packVersion,
+          bundleSha256: preview.bundleSha256,
+          previewSha256: preview.previewSha256,
+          policyEpoch,
+          titleKo: preview.pack.title,
+          summaryKo: preview.pack.summary,
+          autonomyLevel: 0 as const,
+          routinesPaused: true as const,
+          scriptsInert: true as const,
+          warnings: preview.findings.map((f) => `${f.code}: ${f.locator}`),
+        },
+        installPreview: preview,
+        files,
       });
     })
     .post("/templates/:templateId/preview", async (c) => {

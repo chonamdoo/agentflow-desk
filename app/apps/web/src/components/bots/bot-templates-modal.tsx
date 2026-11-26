@@ -3,7 +3,7 @@ import { useState } from "react";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
 import { AF_BTN_ACTION, AF_BTN_SECONDARY, AF_INPUT_CLASS, ToneBadge } from "./bot-design-tokens";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
-import { BotTemplateLinkImport } from "./bot-template-link-import";
+import { BotImportPanel } from "./bot-import-panel";
 import {
   type BotTemplateCategory,
   type BotTemplateInstallSelection,
@@ -232,7 +232,7 @@ export function BotTemplatesModal({
           </div>
         </header>
 
-        <BotTemplateLinkImport
+        <BotImportPanel
           open={linkImportOpen}
           onPreviewReady={handleLinkPreviewReady}
           onClose={() => setLinkImportOpen(false)}

@@ -72,7 +72,8 @@ export function ensureP45ScenarioSchema(db: DatabaseSync): void {
       owner_id TEXT NOT NULL CHECK (length(trim(owner_id)) > 0),
       format TEXT NOT NULL CHECK (format IN (
         'native_recipe_v2','botmrr_markdown','grok_bot_prompt_json_v1',
-        'agent_skill_dir','agent_plugin_manifest'
+        'agent_skill_dir','agent_plugin_manifest',
+        'openbot_yaml_v1','bot_markdown_v1','bot_pack_zip_v1'
       )),
       importer_version INTEGER NOT NULL CHECK (importer_version >= 1),
       bundle_sha256 TEXT NOT NULL CHECK (length(bundle_sha256) = 64 AND bundle_sha256 NOT GLOB '*[^0-9a-f]*'),
