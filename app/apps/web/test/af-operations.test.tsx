@@ -99,7 +99,7 @@ describe("AgentFlow UI operations", () => {
         expect(ops.mock.calls).toEqual([
           ["pause", { project, run }],
           ["abort-run", { project, run: otherRun }],
-          ["abort", { project, card: "first" }],
+          ["abort-run", { project, run }],
         ]);
       });
 
@@ -172,8 +172,8 @@ describe("AgentFlow UI operations", () => {
     fireEvent.click(secondBtn);
     expect(secondBtn.disabled).toBe(true);
     expect(ops.mock.calls).toEqual([
-      ["abort", { project, card: "task" }],
-      ["abort", { project, card: "task" }],
+      ["abort-run", { project, run }],
+      ["abort-run", { project, run: run2 }],
     ]);
 
     firstAbort.resolve(Response.json(cliSuccess));
@@ -181,7 +181,7 @@ describe("AgentFlow UI operations", () => {
     await waitFor(() => expect(secondBtn.disabled).toBe(false));
   });
 
-  it("cancels a queued card by origin and retries its cleanup by request", () => {
+  it("cancels a queued card by request_id and retries its cleanup by request", () => {
     const executeAf = vi.fn(async () => true);
     const requestId = "19d80c32-a467-4f0d-9e95-3e7c287d24e4";
     const card = {
@@ -196,7 +196,7 @@ describe("AgentFlow UI operations", () => {
     fireEvent.click(screen.getByTestId("af-action-abort"));
     expect(executeAf).toHaveBeenCalledExactlyOnceWith(
       "abort",
-      { project, card: "task" },
+      { project, request_id: requestId },
       expect.any(String),
     );
 

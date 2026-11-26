@@ -17,6 +17,7 @@ import { useUiStore } from "@/stores/ui";
 import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
 import { FirstRunAfBanner } from "./first-run-af-banner";
+import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
 import { MobileNavDrawer } from "./mobile-nav";
 import { RemoteDisconnectBanner, useRemoteDisconnect } from "./remote-disconnect-banner";
@@ -110,6 +111,8 @@ export function AppShell() {
           )}
         >
           <AmbientTopBar />
+          <HostDisconnectBanner />
+          <HostModeBanner />
           <FirstRunAfBanner />
           <UpdateBanner />
           <AfHoldBanner globalOnly />

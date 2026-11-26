@@ -31,7 +31,10 @@ import type {
   GitStatusResponse,
   HandoffSessionRequest,
   HandoffSessionResponse,
+  HealthResponse,
   HideProviderHistoryResponse,
+  HostResumeResponse,
+  HostStatusResponse,
   InboxItem,
   LoginCommandResponse,
   LoginToolId,
@@ -321,6 +324,9 @@ export interface CodeDenClient {
   readonly factory: FactoryApi;
 
   afOp(op: string, body?: unknown): Promise<AfOperationResult>;
+  getHealth(): Promise<HealthResponse>;
+  getHostStatus(): Promise<HostStatusResponse>;
+  resumeHost(): Promise<HostResumeResponse>;
   getAfState(): Promise<AfState>;
   getAfDiagnostics(): Promise<AfDiagnosticsStateResponse>;
   compareAfDiagnostics(input: AfCompareDiagnosticsRequest): Promise<AfCompareDiagnosticsResponse>;

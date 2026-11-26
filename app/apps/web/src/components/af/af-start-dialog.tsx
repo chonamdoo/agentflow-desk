@@ -22,6 +22,7 @@ export function AfStartDialog({
   activeCards = [],
   refusalMessage = null,
   busy,
+  startLocked = false,
   bestEffortNotice = false,
   onOpenChange,
   executeAf,
@@ -32,6 +33,7 @@ export function AfStartDialog({
   activeCards?: AfCard[];
   refusalMessage?: string | null;
   busy: boolean;
+  startLocked?: boolean;
   bestEffortNotice?: boolean;
   onOpenChange: (open: boolean) => void;
   executeAf: ExecuteAf;
@@ -205,7 +207,7 @@ export function AfStartDialog({
             data-testid="af-start-dialog-submit"
             className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
             onClick={onStartSubmit}
-            disabled={busy}
+            disabled={busy || startLocked}
           >
             시작하기
           </Button>
