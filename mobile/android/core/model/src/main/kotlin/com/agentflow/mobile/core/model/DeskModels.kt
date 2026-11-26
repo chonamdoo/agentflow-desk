@@ -167,6 +167,7 @@ data class DeskSnapshot(
     val evidence: List<EvidenceTarget>,
     /** The orchestrator role session that receives a quick instruction; null when the host has none. */
     val orchestratorSessionId: String?,
+    val hostMode: HostMode = HostMode.NORMAL,
 )
 
 @Serializable

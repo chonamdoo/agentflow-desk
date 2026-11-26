@@ -137,13 +137,10 @@ object PrimaryUiLabels {
 
     fun mobileScopeLabelKo(scope: String): String = when (scope.trim().lowercase()) {
         "mobile:readonly", "readonly" -> "보기만"
-        "mobile:rw", "rw" -> "읽기·쓰기"
         "mobile:standard", "standard", "" -> "승인·검토"
-        else -> when {
-            scope.contains("readonly", ignoreCase = true) -> "보기만"
-            scope.contains("rw", ignoreCase = true) -> "읽기·쓰기"
-            else -> "승인·검토"
-        }
+        "qa:node" -> "QA 노드"
+        "desktop:attach" -> "데스크톱 연결"
+        else -> "보기만"
     }
 }
 
@@ -252,6 +249,7 @@ enum class AfExitCode(
     REFUSED(2, "거부 — 요청한 일은 하지 않았다", StatusTone.REFUSAL, true),
     BUSY(3, "잠시 바쁨 — 다른 작업이 진행 중입니다", StatusTone.REFUSAL, true),
     ACCEPTED_CLEANUP_PENDING(4, "접수됐으나 정리·원장 기록이 남았다", StatusTone.NEEDS, false),
+    REMOTE_UNREACHABLE(75, "접수 여부 미확인 — 원격 호스트에 닿지 못했습니다", StatusTone.NEEDS, false),
     CONFIG_ERROR(78, "설정 오류", StatusTone.FAILED, false);
 
     companion object {

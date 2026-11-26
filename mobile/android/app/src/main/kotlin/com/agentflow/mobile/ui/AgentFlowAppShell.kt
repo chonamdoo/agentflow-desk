@@ -34,6 +34,8 @@ import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.QaPlatform
+import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
@@ -46,13 +48,17 @@ import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
+import com.agentflow.mobile.ui.screens.HostModeDetailScreen
 import com.agentflow.mobile.ui.screens.IncidentsScreen
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PairingActions
 import com.agentflow.mobile.ui.screens.PairingScreen
+import com.agentflow.mobile.ui.screens.QaDetailScreen
+import com.agentflow.mobile.ui.screens.QaListScreen
 import com.agentflow.mobile.ui.screens.ReferenceScreen
 import com.agentflow.mobile.ui.screens.ScopeScreen
 import com.agentflow.mobile.ui.screens.SettingsScreen
+import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
@@ -65,6 +71,7 @@ import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
+import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
 import kotlinx.collections.immutable.toImmutableList
@@ -81,6 +88,8 @@ private val tabIcons = mapOf(
 fun AgentFlowAppShell(
     incomingPairingUri: String?,
     onPairingUriConsumed: () -> Unit,
+    incomingQaAnchor: QaResumeAnchor? = null,
+    onQaAnchorConsumed: () -> Unit = {},
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -99,6 +108,7 @@ fun AgentFlowAppShell(
     val incidentsViewModel: IncidentsViewModel = hiltViewModel()
     val settingsViewModel: SettingsViewModel = hiltViewModel()
     val devicesViewModel: DevicesViewModel = hiltViewModel()
+    val qaViewModel: QaAndHostViewModel = hiltViewModel()
 
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
     val inboxState by inboxViewModel.state.collectAsStateWithLifecycle()
@@ -114,6 +124,7 @@ fun AgentFlowAppShell(
     val incidentsState by incidentsViewModel.state.collectAsStateWithLifecycle()
     val prefs by settingsViewModel.prefs.collectAsStateWithLifecycle()
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
+    val qaState by qaViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -124,10 +135,13 @@ fun AgentFlowAppShell(
     val speak = rememberSpeaker()
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, homeViewModel) {
+    DisposableEffect(lifecycle, homeViewModel, qaViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> homeViewModel.setForeground(true)
+                Lifecycle.Event.ON_START -> {
+                    homeViewModel.setForeground(true)
+                    qaViewModel.reloadOnForegroundResume()
+                }
                 Lifecycle.Event.ON_STOP -> homeViewModel.setForeground(false)
                 else -> Unit
             }
@@ -170,6 +184,28 @@ fun AgentFlowAppShell(
             backStack.add(AppDestination.Pairing)
             onPairingUriConsumed()
         }
+    }
+
+    LaunchedEffect(incomingQaAnchor) {
+        val anchor = incomingQaAnchor ?: return@LaunchedEffect
+        qaViewModel.openDetail(
+            afRun = anchor.afRun,
+            requestId = anchor.requestId,
+            attempt = anchor.attempt,
+            platform = anchor.platform,
+        )
+        backStack.clear()
+        backStack.add(AppDestination.Home)
+        backStack.add(AppDestination.QaList)
+        backStack.add(
+            AppDestination.QaDetail(
+                afRun = anchor.afRun,
+                requestId = anchor.requestId,
+                attempt = anchor.attempt,
+                platform = anchor.platform?.wire,
+            ),
+        )
+        onQaAnchorConsumed()
     }
 
     LaunchedEffect(inboxViewModel) {
@@ -215,6 +251,9 @@ fun AgentFlowAppShell(
     }
     LaunchedEffect(settingsViewModel) {
         settingsViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
+    LaunchedEffect(qaViewModel) {
+        qaViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
 
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
@@ -264,6 +303,16 @@ fun AgentFlowAppShell(
                         onOpenHalt = { push(AppDestination.GlobalHalt) },
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpenApprovals = { selectTab(TopLevelTab.APPROVALS) },
+                        hostStatus = qaState.hostStatus,
+                        activeScope = qaState.activeScope,
+                        isResumingHost = qaState.isResumingHost,
+                        pendingQaCount = qaState.pendingApprovalCount,
+                        onResumeHost = qaViewModel::resumeHost,
+                        onOpenHostDetail = { push(AppDestination.HostModeDetail) },
+                        onOpenQaList = {
+                            qaViewModel.loadRequests()
+                            push(AppDestination.QaList)
+                        },
                     )
                 }
                 entry<AppDestination.Approvals> {
@@ -284,6 +333,16 @@ fun AgentFlowAppShell(
                         },
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
+                        hostStatus = qaState.hostStatus,
+                        activeScope = qaState.activeScope,
+                        isResumingHost = qaState.isResumingHost,
+                        pendingQaCount = qaState.pendingApprovalCount,
+                        onResumeHost = qaViewModel::resumeHost,
+                        onOpenHostDetail = { push(AppDestination.HostModeDetail) },
+                        onOpenQaList = {
+                            qaViewModel.loadRequests()
+                            push(AppDestination.QaList)
+                        },
                     )
                 }
                 entry<AppDestination.Projects> {
@@ -464,6 +523,72 @@ fun AgentFlowAppShell(
                 entry<AppDestination.Incidents> {
                     LaunchedEffect(Unit) { incidentsViewModel.load() }
                     IncidentsScreen(incidentsState, incidentsViewModel::load, ::pop)
+                }
+                entry<AppDestination.QaList> {
+                    LaunchedEffect(connected) {
+                        if (connected) qaViewModel.loadRequests()
+                    }
+                    QaListScreen(
+                        state = qaState,
+                        connected = connected,
+                        onSelectFilter = qaViewModel::selectFilter,
+                        onRefresh = { qaViewModel.loadRequests() },
+                        onResumeHost = qaViewModel::resumeHost,
+                        onOpenHostDetail = { push(AppDestination.HostModeDetail) },
+                        onOpenRequest = { req ->
+                            val latestAttempt = req.attemptNumbers().maxOrNull()
+                            qaViewModel.openDetail(req.afRun, req.requestId, latestAttempt)
+                            push(AppDestination.QaDetail(req.afRun, req.requestId, latestAttempt))
+                        },
+                        onBack = ::pop,
+                    )
+                }
+                entry<AppDestination.QaDetail> { key ->
+                    LaunchedEffect(key.requestId, key.attempt) {
+                        qaViewModel.openDetail(
+                            afRun = key.afRun,
+                            requestId = key.requestId,
+                            attempt = key.attempt,
+                            platform = QaPlatform.fromWire(key.platform),
+                        )
+                    }
+                    QaDetailScreen(
+                        state = qaState,
+                        onSelectAttempt = qaViewModel::selectAttempt,
+                        onApprove = qaViewModel::approve,
+                        onCancel = qaViewModel::cancel,
+                        onRerun = qaViewModel::rerun,
+                        onLoadArtifact = qaViewModel::loadArtifactImage,
+                        onRetry = {
+                            qaViewModel.openDetail(
+                                afRun = key.afRun,
+                                requestId = key.requestId,
+                                attempt = qaState.selectedAttempt ?: key.attempt,
+                                platform = QaPlatform.fromWire(key.platform),
+                            )
+                        },
+                        onBack = ::pop,
+                    )
+                }
+                entry<AppDestination.HostModeDetail> {
+                    LaunchedEffect(connected) {
+                        if (connected) qaViewModel.refreshHostStatus()
+                    }
+                    HostModeDetailScreen(
+                        hostName = homeState.activeHost?.displayName.orEmpty(),
+                        status = qaState.hostStatus,
+                        scope = qaState.activeScope,
+                        isResuming = qaState.isResumingHost,
+                        onResume = qaViewModel::resumeHost,
+                        onBack = ::pop,
+                    )
+                }
+                entry<AppDestination.StopHandoff> { key ->
+                    StopHandoffScreen(
+                        runId = key.runId,
+                        exitCode = key.exitCode,
+                        onBack = ::pop,
+                    )
                 }
                 entry<AppDestination.Pairing> {
                     PairingScreen(

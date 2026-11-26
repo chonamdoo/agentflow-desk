@@ -70,6 +70,13 @@ fun BriefingScreen(
     onOpenHalt: () -> Unit,
     onOpenPairing: () -> Unit,
     onOpenApprovals: () -> Unit,
+    hostStatus: com.agentflow.mobile.core.model.HostStatus? = null,
+    activeScope: String = "mobile:readonly",
+    isResumingHost: Boolean = false,
+    pendingQaCount: Int = 0,
+    onResumeHost: () -> Unit = {},
+    onOpenHostDetail: () -> Unit = {},
+    onOpenQaList: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -93,6 +100,15 @@ fun BriefingScreen(
             )
         }
         item { ScreenTitle("홈") }
+        item {
+            HostModeBanner(
+                status = hostStatus,
+                scope = activeScope,
+                isResuming = isResumingHost,
+                onResume = onResumeHost,
+                onOpenDetail = onOpenHostDetail,
+            )
+        }
 
         when (contentState) {
             HomeContentState.Unpaired -> {
@@ -181,6 +197,12 @@ fun BriefingScreen(
                             color = tokens.fg4,
                         )
                     }
+                }
+                item {
+                    QaEntryCard(
+                        pendingApprovalCount = pendingQaCount,
+                        onOpenQaList = onOpenQaList,
+                    )
                 }
             }
         }

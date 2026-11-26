@@ -426,9 +426,8 @@ fun ScopeCards(scope: String) {
     val currentLabel = PrimaryUiLabels.mobileScopeLabelKo(scope)
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         listOf(
-            Triple("승인·검토", "승인 가능", "확인 대기를 보고 승인·거절할 수 있습니다. 고위험 건은 지문 인증이 따로 붙습니다."),
-            Triple("읽기·쓰기", "대화·작업 요청", "상태 조회와 확인 결정은 물론 봇 대화와 작업 요청을 보낼 수 있습니다."),
-            Triple("보기만", "읽기 전용", "상태와 Diff를 볼 수 있고 아무것도 바꾸지 못합니다."),
+            Triple("승인·검토", "mobile:standard · 승인 가능", "확인 대기를 보고 승인·거절·QA 승인 및 호스트 재개를 할 수 있습니다. 고위험 건은 지문 인증이 따로 붙습니다."),
+            Triple("보기만", "mobile:readonly · 읽기 전용", "상태와 Diff·QA 결과를 볼 수 있고 아무것도 바꾸지 못합니다."),
         ).forEach { (title, summary, body) ->
             val current = title == currentLabel
             DsCard(selected = current) {

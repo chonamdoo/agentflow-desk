@@ -17,12 +17,25 @@ import com.agentflow.mobile.core.model.BudgetRow
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DurationLabel
 import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostResumeResult
+import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.IncidentDraftRow
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.LimitWindowRow
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.PrimaryUiLabels
+import com.agentflow.mobile.core.model.QaArtifact
+import com.agentflow.mobile.core.model.QaAttempt
+import com.agentflow.mobile.core.model.QaAttemptCause
+import com.agentflow.mobile.core.model.QaJobResult
+import com.agentflow.mobile.core.model.QaJobState
+import com.agentflow.mobile.core.model.QaPlatform
+import com.agentflow.mobile.core.model.QaRequest
+import com.agentflow.mobile.core.model.QaRequestState
+import com.agentflow.mobile.core.model.QaTestResult
+import com.agentflow.mobile.core.model.QaVerdict
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.ThreadBot
 import com.agentflow.mobile.core.model.UsageSnapshot
@@ -32,10 +45,16 @@ import com.agentflow.mobile.core.network.dto.ApprovalSummaryDto
 import com.agentflow.mobile.core.network.dto.BotApprovalDto
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
+import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
+import com.agentflow.mobile.core.network.dto.HostStatusDto
 import com.agentflow.mobile.core.network.dto.IncidentDraftDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.NeedsYouCardDto
+import com.agentflow.mobile.core.network.dto.QaAttemptDto
+import com.agentflow.mobile.core.network.dto.QaJobArtifactDto
+import com.agentflow.mobile.core.network.dto.QaJobResultDto
+import com.agentflow.mobile.core.network.dto.QaRequestDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.RoomDto
 import com.agentflow.mobile.core.network.dto.SessionDto
@@ -287,9 +306,98 @@ object DeskMappers {
             AfExitCode.BUSY -> "잠시 바쁨 · 잠시 후 다시 시도하세요"
             AfExitCode.REFUSED -> "거부 — 요청한 일은 하지 않았습니다"
             AfExitCode.IO_OR_CORRUPT -> "오류 — 입출력 또는 손상 (종료 코드 ${exit.code})"
+            AfExitCode.REMOTE_UNREACHABLE -> "접수 여부 미확인 (종료 코드 75) — 원격 호스트에 닿지 못했습니다. 연결 후 보드를 다시 확인하세요"
             AfExitCode.CONFIG_ERROR -> "설정 오류 (종료 코드 78)"
         }
         return ApprovalOutcome(approvalId, accepted, exit, awaitingSnapshot = accepted, detail = detail)
+    }
+
+    fun mapHostStatus(dto: HostStatusDto): HostStatus = HostStatus(
+        mode = HostMode.fromWire(dto.mode),
+        headlessHost = dto.headlessHost,
+        canResume = dto.canResume,
+        instanceId = dto.instanceId,
+    )
+
+    fun mapHostResume(dto: HostResumeResponseDto): HostResumeResult = HostResumeResult(
+        ok = dto.ok,
+        mode = HostMode.fromWire(dto.mode),
+        restarting = dto.restarting,
+    )
+
+    fun mapQaArtifact(dto: QaJobArtifactDto): QaArtifact = QaArtifact(
+        artifactId = dto.artifactId,
+        kind = dto.kind,
+        relPath = dto.relPath,
+        sha256 = dto.sha256,
+        bytes = dto.bytes,
+        mimeType = dto.mimeType?.takeIf { it.isNotBlank() } ?: inferArtifactMime(dto.relPath, dto.kind),
+    )
+
+    fun mapQaJobResult(dto: QaJobResultDto): QaJobResult = QaJobResult(
+        status = QaVerdict.fromWire(dto.status),
+        code = dto.code?.takeIf { it.isNotBlank() },
+        builtCommitSha = dto.builtCommitSha,
+        artifactSha256 = dto.artifactSha256,
+        installedSha256 = dto.installedSha256,
+        appQaRunId = dto.appQaRunId,
+        deviceId = dto.deviceId,
+        deviceName = dto.deviceName,
+        osVersion = dto.osVersion,
+        requiredTestIds = dto.requiredTestIds,
+        tests = dto.tests.map { test ->
+            QaTestResult(
+                testId = test.testId,
+                name = test.name.ifBlank { test.testId },
+                status = QaVerdict.fromWire(test.status),
+                durationMs = test.durationMs,
+                message = test.message?.takeIf { it.isNotBlank() },
+            )
+        },
+        failedStep = dto.failedStep?.takeIf { it.isNotBlank() },
+        resultSha256 = dto.resultSha256,
+        isAfRunDone = false,
+    )
+
+    fun mapQaAttempt(dto: QaAttemptDto, fallbackRequestId: String): QaAttempt {
+        val platform = QaPlatform.fromWire(dto.platform) ?: QaPlatform.ANDROID
+        return QaAttempt(
+            requestId = dto.requestId.ifBlank { fallbackRequestId },
+            platform = platform,
+            attempt = dto.attempt.coerceAtLeast(1),
+            state = QaJobState.fromWire(dto.state),
+            cause = QaAttemptCause.fromWire(dto.cause),
+            cancelRequestedAt = dto.cancelRequestedAt?.takeIf { it.isNotBlank() },
+            result = dto.result?.let(::mapQaJobResult),
+            artifacts = dto.artifacts.map(::mapQaArtifact),
+        )
+    }
+
+    fun mapQaRequest(dto: QaRequestDto): QaRequest = QaRequest(
+        requestId = dto.requestId,
+        projectId = dto.projectId,
+        afRun = dto.afRun,
+        cardKey = dto.cardKey.ifBlank { dto.afRun },
+        afRequestId = dto.afRequestId?.takeIf { it.isNotBlank() },
+        commitSha = dto.commitSha,
+        suiteId = dto.suiteId,
+        suiteVersion = dto.suiteVersion,
+        requiredPlatforms = dto.requiredPlatforms.mapNotNull(QaPlatform::fromWire),
+        payloadSha256 = dto.payloadSha256,
+        state = QaRequestState.fromWire(dto.state),
+        approvedBy = dto.approvedBy?.takeIf { it.isNotBlank() },
+        approvedAt = dto.approvedAt?.takeIf { it.isNotBlank() },
+        attempts = dto.attempts.map { mapQaAttempt(it, dto.requestId) },
+        botProseNote = dto.botProseNote.orEmpty(),
+        isAfRunDone = false,
+    )
+
+    private fun inferArtifactMime(relPath: String, kind: String): String = when {
+        relPath.endsWith(".jpg", ignoreCase = true) || relPath.endsWith(".jpeg", ignoreCase = true) -> "image/jpeg"
+        relPath.endsWith(".webp", ignoreCase = true) -> "image/webp"
+        relPath.endsWith(".png", ignoreCase = true) || kind.contains("screenshot", ignoreCase = true) -> "image/png"
+        relPath.endsWith(".json", ignoreCase = true) -> "application/json"
+        else -> "application/octet-stream"
     }
 
     fun mapUsage(

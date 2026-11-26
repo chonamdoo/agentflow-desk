@@ -1,0 +1,354 @@
+package com.agentflow.mobile.viewmodel
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.model.HostStatus
+import com.agentflow.mobile.core.model.QaArtifact
+import com.agentflow.mobile.core.model.QaPlatform
+import com.agentflow.mobile.core.model.QaRequest
+import com.agentflow.mobile.core.model.QaRequestState
+import com.agentflow.mobile.core.model.QaResumeAnchor
+import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostModeRepository
+import com.agentflow.mobile.domain.repository.QaRepository
+import com.agentflow.mobile.domain.repository.QaResumeStore
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class QaListFilter(val labelKo: String) {
+    ALL("전체"),
+    NEEDS_APPROVAL("내 승인 대기"),
+    UNFINISHED("안 끝남"),
+}
+
+@Immutable
+data class QaAndHostUiState(
+    val activeScope: String = "mobile:readonly",
+    val hostStatus: HostStatus? = null,
+    val isResumingHost: Boolean = false,
+    val requests: Loadable<List<QaRequest>> = Loadable.Idle,
+    val filter: QaListFilter = QaListFilter.ALL,
+    val detail: Loadable<QaRequest> = Loadable.Idle,
+    val selectedAttempt: Int? = null,
+    val isMutating: Boolean = false,
+    val resumeAnchor: QaResumeAnchor? = null,
+    val artifactImages: Map<String, EvidenceViewModel.ImageState> = emptyMap(),
+) {
+    val pendingApprovalCount: Int
+        get() = (requests as? Loadable.Loaded)?.value?.count { it.state == QaRequestState.DRAFT } ?: 0
+}
+
+@HiltViewModel
+class QaAndHostViewModel @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val hostModeRepository: HostModeRepository,
+    private val qaRepository: QaRepository,
+    private val resumeStore: QaResumeStore,
+) : ViewModel() {
+
+    private val mutableState = MutableStateFlow(
+        QaAndHostUiState(
+            activeScope = hostRepository.activeProfile.value?.scope ?: "mobile:readonly",
+            resumeAnchor = resumeStore.current.value,
+        ),
+    )
+    val state: StateFlow<QaAndHostUiState> = mutableState.asStateFlow()
+
+    private val effectChannel = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = effectChannel.receiveAsFlow()
+
+    init {
+        viewModelScope.launch {
+            hostRepository.activeProfile.collect { profile ->
+                val scope = profile?.scope ?: "mobile:readonly"
+                mutableState.value = mutableState.value.copy(activeScope = scope)
+                if (profile != null) {
+                    refreshHostStatus()
+                    loadRequests()
+                } else {
+                    mutableState.value = mutableState.value.copy(
+                        hostStatus = null,
+                        requests = Loadable.Idle,
+                        detail = Loadable.Idle,
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshHostStatus() {
+        if (hostRepository.activeProfile.value == null) return
+        viewModelScope.launch {
+            hostModeRepository.fetchStatus()
+                .onSuccess { status ->
+                    mutableState.value = mutableState.value.copy(hostStatus = status)
+                }
+        }
+    }
+
+    fun resumeHost() {
+        if (mutableState.value.isResumingHost) return
+        mutableState.value = mutableState.value.copy(isResumingHost = true)
+        viewModelScope.launch {
+            hostModeRepository.resume()
+                .onSuccess { result ->
+                    val updated = mutableState.value.hostStatus?.copy(mode = result.mode, canResume = false)
+                    mutableState.value = mutableState.value.copy(isResumingHost = false, hostStatus = updated)
+                    effectChannel.trySend("호스트를 재개했습니다 · 서버가 다시 시작됩니다")
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(isResumingHost = false)
+                    effectChannel.trySend(error.message ?: "호스트 재개에 실패했습니다")
+                }
+        }
+    }
+
+    fun selectFilter(filter: QaListFilter) {
+        mutableState.value = mutableState.value.copy(filter = filter)
+    }
+
+    fun loadRequests(projectId: String? = null, afRun: String? = null) {
+        if (hostRepository.activeProfile.value == null) return
+        mutableState.value = mutableState.value.copy(requests = Loadable.Loading)
+        viewModelScope.launch {
+            qaRepository.listRequests(projectId = projectId, afRun = afRun)
+                .onSuccess { list ->
+                    mutableState.value = mutableState.value.copy(requests = Loadable.Loaded(list))
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(
+                        requests = Loadable.Failed(error.message ?: "QA 요청 목록을 불러오지 못했습니다"),
+                    )
+                }
+        }
+    }
+
+    fun openDetail(
+        afRun: String,
+        requestId: String,
+        attempt: Int? = null,
+        platform: QaPlatform? = null,
+    ) {
+        val anchor = QaResumeAnchor(
+            afRun = afRun,
+            requestId = requestId,
+            attempt = attempt,
+            platform = platform,
+        )
+        resumeStore.save(anchor)
+        mutableState.value = mutableState.value.copy(
+            resumeAnchor = anchor,
+            selectedAttempt = attempt,
+            detail = Loadable.Loading,
+        )
+        fetchDetail(requestId = requestId, preferredAttempt = attempt)
+    }
+
+    fun selectAttempt(attemptNumber: Int) {
+        val currentDetail = (mutableState.value.detail as? Loadable.Loaded)?.value
+        val existingAnchor = mutableState.value.resumeAnchor
+        val nextAnchor = when {
+            currentDetail != null -> QaResumeAnchor(
+                afRun = currentDetail.afRun,
+                requestId = currentDetail.requestId,
+                attempt = attemptNumber,
+                platform = existingAnchor?.platform,
+            )
+            existingAnchor != null -> existingAnchor.copy(attempt = attemptNumber)
+            else -> null
+        }
+        if (nextAnchor != null) resumeStore.save(nextAnchor)
+        mutableState.value = mutableState.value.copy(
+            selectedAttempt = attemptNumber,
+            resumeAnchor = nextAnchor,
+        )
+    }
+
+    fun reloadOnForegroundResume() {
+        refreshHostStatus()
+        loadRequests()
+        val anchor = resumeStore.current.value ?: mutableState.value.resumeAnchor ?: return
+        fetchDetail(requestId = anchor.requestId, preferredAttempt = anchor.attempt)
+    }
+
+    fun approve(request: QaRequest) {
+        if (mutableState.value.isMutating) return
+        mutableState.value = mutableState.value.copy(isMutating = true)
+        viewModelScope.launch {
+            qaRepository.approveRequest(request.requestId, request.payloadSha256)
+                .onSuccess { updated ->
+                    applyUpdatedRequest(updated)
+                    effectChannel.trySend("QA 요청을 승인했습니다")
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(isMutating = false)
+                    effectChannel.trySend(error.message ?: "QA 승인에 실패했습니다")
+                }
+        }
+    }
+
+    fun cancel(requestId: String, platform: QaPlatform, attempt: Int) {
+        if (mutableState.value.isMutating) return
+        mutableState.value = mutableState.value.copy(isMutating = true)
+        viewModelScope.launch {
+            qaRepository.cancelAttempt(requestId, platform, attempt)
+                .onSuccess { updatedAttempt ->
+                    val current = (mutableState.value.detail as? Loadable.Loaded)?.value
+                    if (current != null && current.requestId == requestId) {
+                        val mergedAttempts = current.attempts
+                            .filterNot { it.platform == updatedAttempt.platform && it.attempt == updatedAttempt.attempt } + updatedAttempt
+                        applyUpdatedRequest(current.copy(attempts = mergedAttempts))
+                    } else {
+                        mutableState.value = mutableState.value.copy(isMutating = false)
+                    }
+                    effectChannel.trySend(updatedAttempt.cancelStatusLabel(nodeOnline = false) ?: "취소를 요청했습니다")
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(isMutating = false)
+                    effectChannel.trySend(error.message ?: "QA 취소에 실패했습니다")
+                }
+        }
+    }
+
+    fun rerun(requestId: String, platform: QaPlatform) {
+        if (mutableState.value.isMutating) return
+        mutableState.value = mutableState.value.copy(isMutating = true)
+        viewModelScope.launch {
+            qaRepository.rerunPlatform(requestId, platform)
+                .onSuccess { newAttempt ->
+                    val current = (mutableState.value.detail as? Loadable.Loaded)?.value
+                    if (current != null && current.requestId == requestId) {
+                        val merged = current.attempts + newAttempt
+                        applyUpdatedRequest(current.copy(attempts = merged), preferredAttempt = newAttempt.attempt)
+                    } else {
+                        mutableState.value = mutableState.value.copy(isMutating = false)
+                    }
+                    effectChannel.trySend("${platform.label} attempt ${newAttempt.attempt} 다시 실행을 요청했습니다")
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(isMutating = false)
+                    effectChannel.trySend(error.message ?: "QA 다시 실행에 실패했습니다")
+                }
+        }
+    }
+
+    fun loadArtifactImage(
+        requestId: String,
+        platform: QaPlatform,
+        attempt: Int,
+        artifact: QaArtifact,
+    ) {
+        val key = artifactImageKey(requestId, platform, attempt, artifact.artifactId)
+        if (mutableState.value.artifactImages[key] != null) return
+        setArtifactImage(key, EvidenceViewModel.ImageState.Loading)
+        viewModelScope.launch {
+            val next = qaRepository.downloadArtifact(requestId, platform, attempt, artifact).fold(
+                onSuccess = { image ->
+                    if (!image.matchesRecorded) {
+                        EvidenceViewModel.ImageState.Failed("받은 파일의 sha256이 기록된 값과 달라 표시하지 않습니다")
+                    } else {
+                        val bitmap = withContext(Dispatchers.Default) { decodeBounded(image.bytes) }
+                        if (bitmap == null) {
+                            EvidenceViewModel.ImageState.Failed("이미지를 해석하지 못했습니다")
+                        } else {
+                            EvidenceViewModel.ImageState.Loaded(bitmap.asImageBitmap(), image.sha256)
+                        }
+                    }
+                },
+                onFailure = { EvidenceViewModel.ImageState.Failed(it.message ?: "증거 이미지를 불러오지 못했습니다") },
+            )
+            setArtifactImage(key, next)
+        }
+    }
+
+    private fun fetchDetail(requestId: String, preferredAttempt: Int?) {
+        viewModelScope.launch {
+            qaRepository.getRequest(requestId)
+                .onSuccess { req ->
+                    val resolvedAttempt = preferredAttempt
+                        ?.takeIf { n -> req.attemptNumbers().contains(n) }
+                        ?: req.attemptNumbers().maxOrNull()
+                    val anchor = QaResumeAnchor(
+                        afRun = req.afRun,
+                        requestId = req.requestId,
+                        attempt = resolvedAttempt,
+                        platform = mutableState.value.resumeAnchor?.platform,
+                    )
+                    resumeStore.save(anchor)
+                    mutableState.value = mutableState.value.copy(
+                        detail = Loadable.Loaded(req),
+                        selectedAttempt = resolvedAttempt,
+                        resumeAnchor = anchor,
+                    )
+                }
+                .onFailure { error ->
+                    mutableState.value = mutableState.value.copy(
+                        detail = Loadable.Failed(error.message ?: "QA 요청 상세를 불러오지 못했습니다"),
+                    )
+                }
+        }
+    }
+
+    private fun applyUpdatedRequest(updated: QaRequest, preferredAttempt: Int? = null) {
+        val list = (mutableState.value.requests as? Loadable.Loaded)?.value.orEmpty()
+        val updatedList = if (list.any { it.requestId == updated.requestId }) {
+            list.map { if (it.requestId == updated.requestId) updated else it }
+        } else {
+            listOf(updated) + list
+        }
+        val nextAttempt = preferredAttempt ?: mutableState.value.selectedAttempt ?: updated.attemptNumbers().maxOrNull()
+        val anchor = QaResumeAnchor(
+            afRun = updated.afRun,
+            requestId = updated.requestId,
+            attempt = nextAttempt,
+            platform = mutableState.value.resumeAnchor?.platform,
+        )
+        resumeStore.save(anchor)
+        mutableState.value = mutableState.value.copy(
+            isMutating = false,
+            requests = Loadable.Loaded(updatedList),
+            detail = Loadable.Loaded(updated),
+            selectedAttempt = nextAttempt,
+            resumeAnchor = anchor,
+        )
+    }
+
+    private fun setArtifactImage(key: String, value: EvidenceViewModel.ImageState) {
+        mutableState.value = mutableState.value.copy(
+            artifactImages = mutableState.value.artifactImages + (key to value),
+        )
+    }
+
+    private fun decodeBounded(bytes: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > MAX_IMAGE_EDGE || bounds.outHeight / sample > MAX_IMAGE_EDGE) sample *= 2
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
+    companion object {
+        private const val MAX_IMAGE_EDGE = 1600
+
+        fun artifactImageKey(
+            requestId: String,
+            platform: QaPlatform,
+            attempt: Int,
+            artifactId: String,
+        ): String = "$requestId:${platform.wire}:$attempt:$artifactId"
+    }
+}

@@ -10,6 +10,8 @@ data class HealthResponseDto(
     val name: String = "",
     val version: String = "",
     val uptimeSec: Double = 0.0,
+    val instanceId: String = "",
+    val hostMode: String? = null,
 )
 
 @Serializable
@@ -346,6 +348,7 @@ data class SnapshotResponseDto(
     val inbox: List<InboxItemDto> = emptyList(),
     val roleSessions: RoleSessionsDto? = null,
     val af: AfStateDto? = null,
+    val hostMode: String? = null,
 )
 
 @Serializable
@@ -676,3 +679,99 @@ data class BotRunPromptResponseDto(
     val resolvedRunId: String?
         get() = runId?.takeIf { it.isNotBlank() } ?: run?.runId?.takeIf { it.isNotBlank() }
 }
+
+@Serializable
+class EmptyJsonBodyDto
+
+@Serializable
+data class HostStatusDto(
+    val mode: String = "normal",
+    val headlessHost: Boolean = false,
+    val canResume: Boolean = false,
+    val instanceId: String = "",
+)
+
+@Serializable
+data class HostResumeResponseDto(
+    val ok: Boolean = false,
+    val mode: String = "normal",
+    val restarting: Boolean = false,
+)
+
+@Serializable
+data class QaJobArtifactDto(
+    val artifactId: String = "",
+    val kind: String = "",
+    val relPath: String = "",
+    val sha256: String = "",
+    val bytes: Long = 0L,
+    val mimeType: String? = null,
+)
+
+@Serializable
+data class QaTestResultDto(
+    val testId: String = "",
+    val name: String = "",
+    val status: String = "unknown",
+    val durationMs: Long = 0L,
+    val message: String? = null,
+)
+
+@Serializable
+data class QaJobResultDto(
+    val status: String = "unknown",
+    val code: String? = null,
+    val builtCommitSha: String = "",
+    val artifactSha256: String = "",
+    val installedSha256: String = "",
+    val appQaRunId: String = "",
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val osVersion: String = "",
+    val requiredTestIds: List<String> = emptyList(),
+    val tests: List<QaTestResultDto> = emptyList(),
+    val failedStep: String? = null,
+    val resultSha256: String = "",
+    val isAfRunDone: Boolean = false,
+)
+
+@Serializable
+data class QaAttemptDto(
+    val requestId: String = "",
+    val platform: String = "android",
+    val attempt: Int = 1,
+    val state: String = "queued",
+    val cause: String = "initial",
+    val cancelRequestedAt: String? = null,
+    val result: QaJobResultDto? = null,
+    val artifacts: List<QaJobArtifactDto> = emptyList(),
+)
+
+@Serializable
+data class QaRequestDto(
+    val requestId: String = "",
+    val projectId: String = "",
+    val afRun: String = "",
+    val cardKey: String = "",
+    val afRequestId: String? = null,
+    val commitSha: String = "",
+    val suiteId: String = "",
+    val suiteVersion: String = "",
+    val requiredPlatforms: List<String> = emptyList(),
+    val payloadSha256: String = "",
+    val state: String = "draft",
+    val approvedBy: String? = null,
+    val approvedAt: String? = null,
+    val attempts: List<QaAttemptDto> = emptyList(),
+    val botProseNote: String? = null,
+)
+
+@Serializable
+data class QaRequestsResponseDto(
+    val requests: List<QaRequestDto> = emptyList(),
+)
+
+@Serializable
+data class QaApproveRequestDto(
+    val expectedPayloadSha256: String,
+)

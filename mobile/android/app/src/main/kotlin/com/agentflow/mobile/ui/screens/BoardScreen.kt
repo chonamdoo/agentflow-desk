@@ -134,6 +134,13 @@ fun BoardScreen(
     onOpenCard: (BoardCard) -> Unit,
     onRetry: () -> Unit,
     onOpenPairing: () -> Unit,
+    hostStatus: com.agentflow.mobile.core.model.HostStatus? = null,
+    activeScope: String = "mobile:readonly",
+    isResumingHost: Boolean = false,
+    pendingQaCount: Int = 0,
+    onResumeHost: () -> Unit = {},
+    onOpenHostDetail: () -> Unit = {},
+    onOpenQaList: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -145,6 +152,23 @@ fun BoardScreen(
             BoardHeader(unreadCount, estopActive, onOpenSettings, onOpenNotifications, onOpenHalt)
         }
         item { ScreenTitle(text = "확인 ${view?.titleCount ?: 0}") }
+        item {
+            HostModeBanner(
+                status = hostStatus,
+                scope = activeScope,
+                isResuming = isResumingHost,
+                onResume = onResumeHost,
+                onOpenDetail = onOpenHostDetail,
+            )
+        }
+        if (state.activeHost != null) {
+            item {
+                QaEntryCard(
+                    pendingApprovalCount = pendingQaCount,
+                    onOpenQaList = onOpenQaList,
+                )
+            }
+        }
 
         if (state.activeHost == null) {
             item {

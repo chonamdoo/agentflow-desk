@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
 import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
@@ -82,6 +83,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 notifications = snapBody.inbox.map(DeskMappers::mapNotification),
                 evidence = DeskMappers.mapEvidenceTargets(snapBody.af, snapBody.sessions),
                 orchestratorSessionId = snapBody.roleSessions?.orchestrator,
+                hostMode = HostMode.fromWire(snapBody.hostMode),
             )
         }
     }

@@ -55,6 +55,10 @@ class AppNavigationContractTest {
             AppDestination.EvidenceDetail(runId = "run_40a1"),
             AppDestination.Approval(approvalId = "appr-1"),
             AppDestination.GlobalHalt,
+            AppDestination.QaList,
+            AppDestination.QaDetail(afRun = "run_91c4", requestId = "req-1", attempt = 2, platform = "android"),
+            AppDestination.HostModeDetail,
+            AppDestination.StopHandoff(runId = "run_91c4", exitCode = 75),
         )
         keys.forEach { key ->
             val encoded = Json.encodeToString(AppDestination.serializer(), key)
@@ -110,7 +114,7 @@ class AppNavigationContractTest {
             listOf("worker", "coordinator", "coding_coordinator", "research", "finance", "ops").forEach {
                 add(PrimaryUiLabels.botRoleLabelKo(it))
             }
-            listOf("mobile:standard", "mobile:rw", "mobile:readonly").forEach {
+            listOf("mobile:standard", "mobile:readonly").forEach {
                 val localized = PrimaryUiLabels.mobileScopeLabelKo(it)
                 assertFalse("Raw wire scope leaked: $localized", localized.contains("mobile:"))
                 add(localized)
@@ -148,7 +152,6 @@ class AppNavigationContractTest {
         assertEquals("매번 확인 / 위험할 때만 확인 / 바로 실행", PrimaryUiLabels.APPROVAL_MODES_SUMMARY)
         assertEquals("작업 맡기기", ActionClass.AF_DELEGATE.kindLabelKo)
         assertEquals("승인·검토", PrimaryUiLabels.mobileScopeLabelKo("mobile:standard"))
-        assertEquals("읽기·쓰기", PrimaryUiLabels.mobileScopeLabelKo("mobile:rw"))
         assertEquals("보기만", PrimaryUiLabels.mobileScopeLabelKo("mobile:readonly"))
     }
 }

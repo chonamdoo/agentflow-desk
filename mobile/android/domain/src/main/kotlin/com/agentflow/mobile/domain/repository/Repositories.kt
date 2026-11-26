@@ -19,7 +19,14 @@ import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.HostResumeResult
+import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.QaArtifact
+import com.agentflow.mobile.core.model.QaAttempt
+import com.agentflow.mobile.core.model.QaPlatform
+import com.agentflow.mobile.core.model.QaRequest
+import com.agentflow.mobile.core.model.QaResumeAnchor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import com.agentflow.mobile.core.model.VpnTransportState
@@ -146,4 +153,29 @@ interface QuickInstructionRepository {
 interface NotificationReadStore {
     val lastReadEpochMs: StateFlow<Long>
     fun markAllRead(nowEpochMs: Long)
+}
+
+interface HostModeRepository {
+    suspend fun fetchStatus(): Result<HostStatus>
+    suspend fun resume(): Result<HostResumeResult>
+}
+
+interface QaRepository {
+    suspend fun listRequests(projectId: String? = null, afRun: String? = null): Result<List<QaRequest>>
+    suspend fun getRequest(requestId: String): Result<QaRequest>
+    suspend fun approveRequest(requestId: String, expectedPayloadSha256: String): Result<QaRequest>
+    suspend fun cancelAttempt(requestId: String, platform: QaPlatform, attempt: Int): Result<QaAttempt>
+    suspend fun rerunPlatform(requestId: String, platform: QaPlatform): Result<QaAttempt>
+    suspend fun downloadArtifact(
+        requestId: String,
+        platform: QaPlatform,
+        attempt: Int,
+        artifact: QaArtifact,
+    ): Result<EvidenceImage>
+}
+
+interface QaResumeStore {
+    val current: StateFlow<QaResumeAnchor?>
+    fun save(anchor: QaResumeAnchor)
+    fun clear()
 }

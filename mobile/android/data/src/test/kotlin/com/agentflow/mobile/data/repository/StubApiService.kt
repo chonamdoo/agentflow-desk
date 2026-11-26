@@ -45,6 +45,13 @@ import com.agentflow.mobile.core.network.dto.PushTokenRemovedDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
+import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
+import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
+import com.agentflow.mobile.core.network.dto.HostStatusDto
+import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
+import com.agentflow.mobile.core.network.dto.QaAttemptDto
+import com.agentflow.mobile.core.network.dto.QaRequestDto
+import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
 import okhttp3.ResponseBody
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
 import retrofit2.Response
@@ -90,6 +97,14 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun registerPushToken(request: PushTokenRequestDto): Response<PushTokenResponseDto> = unused()
     override suspend fun removePushToken(): Response<PushTokenRemovedDto> = unused()
     override suspend fun getQaEvidenceImage(evidenceId: String, artifactId: String?): Response<ResponseBody> = unused()
+    override suspend fun getHostStatus(): Response<HostStatusDto> = unused()
+    override suspend fun resumeHost(body: EmptyJsonBodyDto): Response<HostResumeResponseDto> = unused()
+    override suspend fun getQaRequests(projectId: String?, afRun: String?): Response<QaRequestsResponseDto> = unused()
+    override suspend fun getQaRequest(requestId: String): Response<QaRequestDto> = unused()
+    override suspend fun approveQaRequest(requestId: String, request: QaApproveRequestDto): Response<QaRequestDto> = unused()
+    override suspend fun cancelQaAttempt(requestId: String, platform: String, attempt: Int, body: EmptyJsonBodyDto): Response<QaAttemptDto> = unused()
+    override suspend fun rerunQaPlatform(requestId: String, platform: String, body: EmptyJsonBodyDto): Response<QaAttemptDto> = unused()
+    override suspend fun downloadQaArtifact(requestId: String, platform: String, attempt: Int, artifactId: String): Response<ResponseBody> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }
