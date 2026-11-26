@@ -6,6 +6,7 @@ import {
   getSocketIngress,
   setRequestMobileSession,
 } from "./network/ingress";
+import { isValidSshAttachHost, isValidSshAttachOrigin } from "./network/ssh-attach";
 import { tokensEqual } from "./token";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
@@ -69,6 +70,12 @@ export interface TailscaleIngressAuth {
   consumeWsTicket(ticket: string | undefined, host: string): AuthenticatedMobileSession | undefined;
 }
 
+export interface SshAttachIngressAuth {
+  enabled(): boolean;
+  cookieName(): string;
+  verifyCookieSession(token: string | undefined): AuthenticatedMobileSession | undefined;
+}
+
 export interface SecurityOptions {
   /** The per-install token. */
   token: string;
@@ -83,6 +90,7 @@ export interface SecurityOptions {
   /** Network access; omitted means loopback only. */
   remote?: RemoteAuth;
   tailscale?: TailscaleIngressAuth;
+  sshAttach?: SshAttachIngressAuth;
 }
 
 /** Hostname part of a Host header (`127.0.0.1:4317` -> `127.0.0.1`, `[::1]:80` -> `[::1]`). */
@@ -111,6 +119,16 @@ export function isTailscaleIngress(c: Context): boolean {
   return getSocketIngress(env?.incoming?.socket) === "tailscale-remote";
 }
 
+export function isSshAttachIngress(c: Context): boolean {
+  const env = c.env as { incoming?: { socket?: object } } | undefined;
+  return getSocketIngress(env?.incoming?.socket) === "ssh-attach";
+}
+
+export function isLocalIngress(c: Context): boolean {
+  const env = c.env as { incoming?: { socket?: object } } | undefined;
+  return getSocketIngress(env?.incoming?.socket) === "local" && isLoopbackAddress(peerAddress(c));
+}
+
 /** Did this request come from another device? */
 export function isRemoteRequest(c: Context): boolean {
   return isTailscaleIngress(c) || !isLoopbackAddress(peerAddress(c));
@@ -134,10 +152,28 @@ const SESSION_FILES_PATH_RE = /^\/api\/sessions\/[^/]+\/files(?:\/|$)/;
 
 function isLoopbackOnlyPath(path: string, loopbackOnlyPaths?: ReadonlySet<string>): boolean {
   if (path === "/mcp" || path.startsWith("/mcp/")) return true;
+  if (path === "/runner" || path.startsWith("/runner/")) return true;
   if (path === "/api/browser" || path.startsWith("/api/browser/")) return true;
   if (path === "/ws/browser" || path.startsWith("/ws/browser/")) return true;
   if (SESSION_BROWSER_PATH_RE.test(path)) return true;
   return Boolean(loopbackOnlyPaths?.has(path));
+}
+
+function isSshAttachDeniedPath(method: string, path: string): boolean {
+  if (path === "/mcp" || path.startsWith("/mcp/")) return true;
+  if (path === "/runner" || path.startsWith("/runner/")) return true;
+  if (path === "/api/shutdown" || path.startsWith("/api/shutdown/")) return true;
+  if (path === "/api/secrets" || path.startsWith("/api/secrets/")) return true;
+  if (method === "PUT" && path === "/api/network") return true;
+  if (path === "/api/network/password" || path.startsWith("/api/network/password/")) return true;
+  if (path === "/api/files" || path.startsWith("/api/files/")) return true;
+  if (path === "/api/directories" || path.startsWith("/api/directories/")) return true;
+  if (path === "/api/fs" || path.startsWith("/api/fs/")) return true;
+  return false;
+}
+
+function isQaNodePath(path: string): boolean {
+  return path === "/api/qa-node" || path.startsWith("/api/qa-node/");
 }
 
 function isTailscaleDeniedPath(method: string, path: string): boolean {
@@ -231,6 +267,9 @@ export function securityMiddleware(opts: SecurityOptions): MiddlewareHandler {
   return async (c, next) => {
     if (isTailscaleIngress(c)) {
       return tailscaleGate(c, next, opts);
+    }
+    if (isSshAttachIngress(c)) {
+      return sshAttachGate(c, next, opts);
     }
 
     const remote = isRemoteRequest(c);
@@ -326,6 +365,28 @@ async function tailscaleGate(
   if (isLoopbackOnlyPath(path, opts.loopbackOnlyPaths)) {
     return c.text("Not found", 404);
   }
+  if (path === "/api/auth/device/issue") {
+    return c.json(
+      {
+        error: {
+          code: "local_ingress_required",
+          message: "Device code issuance is restricted to the local ingress.",
+        },
+      },
+      403,
+    );
+  }
+  if (path === "/api/auth/device/exchange") {
+    return c.json(
+      {
+        error: {
+          code: "ssh_attach_ingress_required",
+          message: "Device code exchange is only accepted on the ssh-attach ingress.",
+        },
+      },
+      403,
+    );
+  }
   if (
     (method === "GET" && (path === "/.well-known/afdesk/environment" || path === "/api/health")) ||
     (method === "POST" && path === "/api/auth/pair/exchange")
@@ -372,6 +433,17 @@ async function tailscaleGate(
         401,
       );
     }
+    if (session.scope !== "mobile:standard" && session.scope !== "mobile:readonly") {
+      return c.json(
+        {
+          error: {
+            code: "mobile_scope_denied",
+            message: "This session scope cannot open the event WebSocket.",
+          },
+        },
+        403,
+      );
+    }
     setRequestMobileSession(c.req.raw, session);
     await next();
     return;
@@ -381,6 +453,44 @@ async function tailscaleGate(
   const session = ts.verifyBearerSession(bearer, host);
   if (!session) {
     return c.json({ error: { code: "sign_in_required", message: "Sign in to AgentFlow" } }, 401);
+  }
+  if (session.scope === "qa:node") {
+    if (!isQaNodePath(path)) {
+      return c.json(
+        {
+          error: {
+            code: "mobile_scope_denied",
+            message: "QA node session is restricted to /api/qa-node/*.",
+          },
+        },
+        403,
+      );
+    }
+    setRequestMobileSession(c.req.raw, session);
+    await next();
+    return;
+  }
+  if (session.scope !== "mobile:standard" && session.scope !== "mobile:readonly") {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "Session scope is not permitted on Tailscale ingress.",
+        },
+      },
+      403,
+    );
+  }
+  if (isQaNodePath(path)) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "Mobile sessions cannot access QA node endpoints.",
+        },
+      },
+      403,
+    );
   }
   if (
     session.scope === "mobile:readonly" &&
@@ -398,6 +508,108 @@ async function tailscaleGate(
       403,
     );
   }
+  setRequestMobileSession(c.req.raw, session);
+  await next();
+  return;
+}
+
+async function sshAttachGate(
+  c: Context,
+  next: () => Promise<void>,
+  opts: SecurityOptions,
+): Promise<Response | undefined> {
+  const attach = opts.sshAttach;
+  if (!attach?.enabled()) {
+    return c.text("SSH attach ingress is off", 403);
+  }
+  if (hasForbiddenLocalProxyHeader(c)) {
+    return c.text("Forbidden proxy header", 403);
+  }
+
+  const host = c.req.header("host")?.trim() ?? "";
+  if (!isValidSshAttachHost(host)) {
+    return c.text("Forbidden host", 403);
+  }
+
+  const path = c.req.path;
+  const method = c.req.method.toUpperCase();
+
+  if (isSshAttachDeniedPath(method, path)) {
+    return c.text("Not found", 404);
+  }
+  if (path === "/api/auth/device/issue") {
+    return c.json(
+      {
+        error: {
+          code: "local_ingress_required",
+          message: "Device code issuance is restricted to the local ingress.",
+        },
+      },
+      403,
+    );
+  }
+
+  const origin = c.req.header("origin")?.trim();
+
+  if (method === "GET" && path === "/api/health") {
+    if (origin !== undefined && !isValidSshAttachOrigin(origin)) {
+      return c.json({ error: { code: "forbidden_origin", message: "Forbidden origin" } }, 403);
+    }
+    await next();
+    return;
+  }
+
+  if (method === "POST" && path === "/api/auth/device/exchange") {
+    if (!origin || !isValidSshAttachOrigin(origin)) {
+      return c.json(
+        {
+          error: {
+            code: "forbidden_origin",
+            message: "Valid loopback Origin is required for desktop attach exchange.",
+          },
+        },
+        403,
+      );
+    }
+    await next();
+    return;
+  }
+
+  const session = attach.verifyCookieSession(getCookie(c, attach.cookieName()));
+  if (!session?.boundOrigin) {
+    return c.json(
+      { error: { code: "sign_in_required", message: "Desktop attach session required" } },
+      401,
+    );
+  }
+
+  const isWs =
+    path === "/ws" || path.startsWith("/ws/") || Boolean(c.req.header("upgrade")?.trim());
+  const isMutating = method !== "GET" && method !== "HEAD";
+  if (origin !== undefined) {
+    if (origin !== session.boundOrigin) {
+      return c.json(
+        {
+          error: {
+            code: "forbidden_origin",
+            message: "Origin does not match session bound origin.",
+          },
+        },
+        403,
+      );
+    }
+  } else if (isWs || isMutating || host !== session.boundHost) {
+    return c.json(
+      {
+        error: {
+          code: "forbidden_origin",
+          message: "Origin does not match session bound origin.",
+        },
+      },
+      403,
+    );
+  }
+
   setRequestMobileSession(c.req.raw, session);
   await next();
   return;

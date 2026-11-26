@@ -97,6 +97,18 @@ export {
 export type { NetworkAccess } from "./network/access";
 export { isLoopbackAddress, listAddresses } from "./network/addresses";
 export { generatePassphrase } from "./network/password";
+export {
+  AFDESK_SSH_ATTACH_PORT_ENV,
+  DEFAULT_SSH_ATTACH_PORT,
+  type DeviceExchangeOutcome,
+  type DeviceExchangeResponse,
+  type DeviceIssueResponse,
+  resolveSshAttachPort,
+  SSH_ATTACH_COOKIE_NAME,
+  SSH_ATTACH_SESSION_TTL_SEC,
+  SshAttachManager,
+  type SshAttachManagerOptions,
+} from "./network/ssh-attach";
 export { PasswordRuleError, RemoteAccessStore } from "./network/store";
 export { ensureHome, type HomePaths, homePaths, resolveHome } from "./paths";
 export {

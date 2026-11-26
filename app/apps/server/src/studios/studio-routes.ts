@@ -131,7 +131,7 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
       return deps.resolveVerifiedActor(c);
     }
     const mobile = resolveMobileSession(c);
-    if (mobile && mobile.scope !== "mobile:readonly") {
+    if (mobile && (mobile.scope === "mobile:standard" || mobile.scope === "desktop:attach")) {
       return { kind: "human", id: mobile.id ?? "mobile-human" };
     }
     return undefined;

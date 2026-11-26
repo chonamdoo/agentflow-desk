@@ -100,6 +100,7 @@ export class RemoteAccessStore {
     scope?: MobileScope;
     boundHost?: string;
     ttlDays?: number;
+    ttlMs?: number;
     biometricPublicKey?: string;
   }): {
     token: string;
@@ -107,7 +108,12 @@ export class RemoteAccessStore {
   } {
     const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
     const now = this.now();
-    const ttlMs = device.ttlDays !== undefined ? device.ttlDays * 24 * 60 * 60_000 : SESSION_MS;
+    const ttlMs =
+      device.ttlMs !== undefined
+        ? device.ttlMs
+        : device.ttlDays !== undefined
+          ? device.ttlDays * 24 * 60 * 60_000
+          : SESSION_MS;
     const session: RemoteSessionRecord = {
       id: randomUUID(),
       tokenHash: sha256(token),

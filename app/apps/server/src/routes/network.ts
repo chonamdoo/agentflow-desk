@@ -18,10 +18,21 @@ import { type AfdeskFlags, isAfdeskFeatureEnabled } from "../afdesk-flags";
 import { normalizeBiometricPublicKey } from "../bots/core/biometric-signing";
 import type { NetworkAccess } from "../network/access";
 import { getRequestMobileSession } from "../network/ingress";
+import {
+  SSH_ATTACH_COOKIE_NAME,
+  SSH_ATTACH_SESSION_TTL_SEC,
+  type SshAttachManager,
+} from "../network/ssh-attach";
 import { PasswordRuleError } from "../network/store";
 import { TailscaleCliError } from "../network/tailscale";
 import type { TailscaleMobileManager } from "../network/tailscale-mobile";
-import { isRemoteRequest, isTailscaleIngress, peerAddress } from "../security";
+import {
+  isLocalIngress,
+  isRemoteRequest,
+  isSshAttachIngress,
+  isTailscaleIngress,
+  peerAddress,
+} from "../security";
 import { badRequest, conflict, forbidden, notFound, ServiceError } from "../services/errors";
 import {
   buildMobilePairPayload,
@@ -42,9 +53,22 @@ const MobilePairRequestSchema = z
   })
   .strict();
 
+const DeviceIssueRequestSchema = z
+  .object({
+    scope: z.literal("desktop:attach"),
+  })
+  .strict();
+
+const DeviceExchangeRequestSchema = z.object({
+  code: z.string().min(1).max(256),
+  deviceLabel: z.string().trim().min(1).max(200).optional(),
+  instanceId: z.string().min(1).max(128).optional(),
+});
+
 export interface NetworkRouteContext {
   network: NetworkAccess;
   tailscale?: TailscaleMobileManager;
+  sshAttach?: SshAttachManager;
   probeTailscale?: () => Promise<TailscaleProbeResult>;
   /** Remote session cookie name (includes the port). */
   sessionCookie: () => string;
@@ -79,6 +103,9 @@ function resolvePairExchangePeerKey(c: Context): string {
 }
 
 function requireLocalOwnerAuth(c: Context, ctx: NetworkRouteContext): Response | null {
+  if (isSshAttachIngress(c) && getRequestMobileSession(c.req.raw)?.scope === "desktop:attach") {
+    return null;
+  }
   const authHeader = c.req.header("authorization");
   const bearer = authHeader?.toLowerCase().startsWith("bearer ")
     ? authHeader.slice(7).trim()
@@ -169,7 +196,8 @@ function anyRemoteFeatureGuard(flags: Readonly<AfdeskFlags> | undefined): Middle
   return async (c, next) => {
     if (
       !isAfdeskFeatureEnabled(flags, "remoteAccess") &&
-      !isAfdeskFeatureEnabled(flags, "tailscaleMobile")
+      !isAfdeskFeatureEnabled(flags, "tailscaleMobile") &&
+      !isAfdeskFeatureEnabled(flags, "headlessHost")
     ) {
       return featureDisabledResponse(c, "remoteAccess");
     }
@@ -258,6 +286,7 @@ export function networkRoutes(ctx: NetworkRouteContext) {
       const id = c.req.param("id");
       if (!network.revoke(id)) throw notFound("No such device");
       ctx.tailscale?.revokeSession(id);
+      ctx.sshAttach?.revokeSession(id);
       return c.json(statusFor(c));
     })
     .delete("/devices", anyGuard, (c) => {
@@ -266,6 +295,7 @@ export function networkRoutes(ctx: NetworkRouteContext) {
       }
       network.revokeAll();
       ctx.tailscale?.revokeAllSessions();
+      ctx.sshAttach?.revokeAllSessions();
       return c.json(statusFor(c));
     })
     .get("/tailscale", tailscaleGuard, async (c) => {
@@ -426,11 +456,14 @@ export function authRoutes(ctx: NetworkRouteContext) {
     .use("/sign-out", anyGuard)
     .get("/status", (c) => {
       const remote = isRemoteRequest(c);
+      const sshAttach = isSshAttachIngress(c);
       const body: AuthStatus = {
         remote,
-        signedIn: remote
-          ? remoteSessionId(c, ctx) !== null
-          : tokensEqual(getCookie(c, ctx.tokenCookie()), ctx.token),
+        signedIn: sshAttach
+          ? getRequestMobileSession(c.req.raw)?.scope === "desktop:attach"
+          : remote
+            ? remoteSessionId(c, ctx) !== null
+            : tokensEqual(getCookie(c, ctx.tokenCookie()), ctx.token),
         networkEnabled: network.enabled || (ctx.tailscale?.enabled ?? false),
       };
       return c.json(body);
@@ -539,6 +572,62 @@ export function authRoutes(ctx: NetworkRouteContext) {
       }
       return c.json(outcome.response, 200);
     })
+    .post("/device/issue", jsonBody(DeviceIssueRequestSchema), (c) => {
+      setNoStore(c);
+      if (!isLocalIngress(c)) {
+        return c.json(
+          {
+            error: {
+              code: "local_ingress_required",
+              message: "Device code issuance is restricted to the local ingress.",
+            },
+          },
+          403,
+        );
+      }
+      if (!isAfdeskFeatureEnabled(ctx.flags, "headlessHost") || !ctx.sshAttach) {
+        return featureDisabledResponse(c, "headlessHost");
+      }
+      return c.json(ctx.sshAttach.issueCode(), 200);
+    })
+    .post("/device/exchange", jsonBody(DeviceExchangeRequestSchema), (c) => {
+      setNoStore(c);
+      if (!isSshAttachIngress(c)) {
+        return c.json(
+          {
+            error: {
+              code: "ssh_attach_ingress_required",
+              message: "Device code exchange is only accepted on the ssh-attach ingress.",
+            },
+          },
+          403,
+        );
+      }
+      if (!ctx.sshAttach?.enabled) {
+        return featureDisabledResponse(c, "headlessHost");
+      }
+      const input = c.req.valid("json");
+      const outcome = ctx.sshAttach.exchangeCode({
+        code: input.code,
+        deviceLabel: input.deviceLabel,
+        instanceId: input.instanceId,
+        origin: c.req.header("origin"),
+        peerKey: resolvePairExchangePeerKey(c),
+      });
+      if (!outcome.ok) {
+        if (outcome.retryAfterSec !== undefined) {
+          c.header("Retry-After", String(outcome.retryAfterSec));
+        }
+        return c.json({ error: { code: outcome.code, message: outcome.message } }, outcome.status);
+      }
+      setCookie(c, SSH_ATTACH_COOKIE_NAME, outcome.token, {
+        httpOnly: true,
+        sameSite: "Strict",
+        path: "/",
+        maxAge: SSH_ATTACH_SESSION_TTL_SEC,
+      });
+      return c.json(outcome.response, 200);
+    })
     .post("/ws-ticket", tailscaleGuard, (c) => {
       setNoStore(c);
       const session = getRequestMobileSession(c.req.raw);
@@ -556,8 +645,12 @@ export function authRoutes(ctx: NetworkRouteContext) {
       if (id) {
         network.store.revoke(id);
         ctx.tailscale?.revokeSession(id);
+        ctx.sshAttach?.revokeSession(id);
       }
       deleteCookie(c, ctx.sessionCookie(), { path: "/" });
+      if (isSshAttachIngress(c)) {
+        deleteCookie(c, SSH_ATTACH_COOKIE_NAME, { path: "/" });
+      }
       return c.json({ ok: true as const });
     });
 }
