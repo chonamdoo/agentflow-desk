@@ -42,8 +42,8 @@ export function AfHoldBanner({
   if (!hold) return null;
 
   const isGlobal = globalOnly || !projectHold;
-  const modeLabel = hold.mode === "pause" ? "일시정지" : "취소";
-  const title = isGlobal ? `전체 보류 중 (${modeLabel})` : `저장소 보류 중 (${modeLabel})`;
+  const modeLabel = hold.mode === "pause" ? "멈춤" : "작업 끝내기";
+  const title = isGlobal ? `전체 자동 작업 잠김 (${modeLabel})` : `자동 작업 잠김 (${modeLabel})`;
 
   const onClear = async () => {
     setBusy(true);
@@ -58,10 +58,12 @@ export function AfHoldBanner({
       if (result.code === 4) {
         toast.info(afPendingMessage(isGlobal ? "hold-global" : "hold"));
       } else {
-        toast.success(isGlobal ? "전체 보류가 해제되었습니다." : "저장소 보류가 해제되었습니다.");
+        toast.success(
+          isGlobal ? "전체 자동 작업 잠김이 해제되었습니다." : "자동 작업 잠김이 해제되었습니다.",
+        );
       }
     } catch (err) {
-      toast.error("보류 해제 실패", {
+      toast.error("잠김 해제 실패", {
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -88,7 +90,7 @@ export function AfHoldBanner({
           className="border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] text-[var(--needs,var(--status-waiting))] hover:bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_16%,transparent)]"
         >
           <CheckCircle2 className="mr-1.5 size-3.5" />
-          {isGlobal ? "전체 보류 해제" : "보류 해제"}
+          {isGlobal ? "전체 잠김 해제" : "잠김 해제"}
         </Button>
       )}
     </div>
@@ -119,12 +121,12 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
       } else {
         toast.success(
           mode === "clear"
-            ? "저장소 보류가 해제되었습니다."
-            : `저장소 보류가 설정되었습니다 (${mode === "pause" ? "일시정지" : "취소"}).`,
+            ? "자동 작업 잠김이 해제되었습니다."
+            : `자동 작업 잠김이 설정되었습니다 (${mode === "pause" ? "멈춤" : "작업 끝내기"}).`,
         );
       }
     } catch (err) {
-      toast.error("보류 설정 실패", {
+      toast.error("잠김 설정 실패", {
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -139,7 +141,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
         className="flex items-center gap-1.5 rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2.5 py-1 text-xs font-medium text-[var(--needs,var(--status-waiting))]"
       >
         <ShieldAlert className="size-3.5" />
-        <span>전체 보류 중</span>
+        <span>전체 자동 작업 잠김</span>
       </div>
     );
   }
@@ -153,7 +155,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
       data-testid="af-hold-button-cancel-trigger"
     >
       <AlertOctagon className="mr-1.5 size-3.5" />
-      중단 · 보류
+      작업 끝내기 · 잠김
     </Button>
   );
 
@@ -171,7 +173,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
               className="text-amber-500 hover:bg-amber-500/10"
             >
               <CheckCircle2 className="mr-1.5 size-3.5" />
-              보류 해제
+              잠김 해제
             </Button>
             {projectHold.mode === "pause" && cancelHoldTrigger}
           </>
@@ -185,7 +187,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
               data-testid="af-hold-button-pause"
             >
               <PauseCircle className="mr-1.5 size-3.5" />
-              저장소 보류
+              자동 작업 잠금
             </Button>
             {cancelHoldTrigger}
           </>
@@ -196,10 +198,10 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
         <Dialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
           <DialogContent data-testid="af-cancel-hold-dialog">
             <DialogHeader>
-              <DialogTitle>저장소 중단 · 보류 확인</DialogTitle>
+              <DialogTitle>저장소 작업 끝내기 · 잠금 확인</DialogTitle>
               <DialogDescription>
-                저장소의 모든 작업을 취소하고 보류 상태로 전환하시겠습니까? 진행 중인 모든
-                프로세스가 중단됩니다.
+                저장소의 모든 작업을 끝내고 자동 작업 잠김 상태로 전환하시겠습니까? 진행 중인 모든
+                프로세스가 종료됩니다.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
@@ -215,7 +217,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
                 }}
                 data-testid="af-cancel-hold-confirm"
               >
-                중단 · 보류 실행
+                작업 끝내기 · 잠금 실행
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -255,12 +257,12 @@ export function AfGlobalHoldButton({
       } else {
         toast.success(
           mode === "clear"
-            ? "전체 보류가 해제되었습니다."
-            : `전체 보류가 설정되었습니다 (${mode === "pause" ? "일시정지" : "취소"}).`,
+            ? "전체 자동 작업 잠김이 해제되었습니다."
+            : `전체 자동 작업 잠김이 설정되었습니다 (${mode === "pause" ? "멈춤" : "작업 끝내기"}).`,
         );
       }
     } catch (err) {
-      toast.error("전체 보류 설정 실패", {
+      toast.error("전체 잠김 설정 실패", {
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -434,10 +436,10 @@ export function AfGlobalHoldButton({
           <Dialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
             <DialogContent data-testid="af-global-cancel-hold-dialog">
               <DialogHeader>
-                <DialogTitle>전체 중단 · 보류 확인</DialogTitle>
+                <DialogTitle>전체 작업 끝내기 · 잠금 확인</DialogTitle>
                 <DialogDescription>
-                  등록된 모든 저장소의 작업을 취소하고 전체 보류 상태로 전환하시겠습니까? 진행 중인
-                  모든 프로세스가 중단됩니다.
+                  등록된 모든 저장소의 작업을 끝내고 전체 자동 작업 잠김 상태로 전환하시겠습니까?
+                  진행 중인 모든 프로세스가 종료됩니다.
                 </DialogDescription>
               </DialogHeader>
               <DialogFooter>
@@ -457,7 +459,7 @@ export function AfGlobalHoldButton({
                   }}
                   data-testid="af-global-cancel-hold-confirm"
                 >
-                  전체 중단 · 보류 실행
+                  전체 작업 끝내기 · 잠금 실행
                 </Button>
               </DialogFooter>
             </DialogContent>
@@ -479,7 +481,7 @@ export function AfGlobalHoldButton({
       className={compact ? "h-7 px-2 text-xs" : undefined}
     >
       <AlertOctagon className="mr-1 size-3.5" />
-      전체 중단 · 보류
+      전체 작업 끝내기 · 잠김
     </Button>
   );
 
@@ -504,7 +506,7 @@ export function AfGlobalHoldButton({
               }
             >
               <CheckCircle2 className="mr-1 size-3.5" />
-              전체 보류 해제
+              전체 잠김 해제
             </Button>
             {globalHold.mode === "pause" && cancelTrigger}
           </>
@@ -519,7 +521,7 @@ export function AfGlobalHoldButton({
               className={compact ? "h-7 px-2 text-xs" : undefined}
             >
               <PauseCircle className="mr-1 size-3.5" />
-              전체 일시정지
+              전체 멈춤
             </Button>
             {cancelTrigger}
           </>
@@ -530,10 +532,10 @@ export function AfGlobalHoldButton({
         <Dialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
           <DialogContent data-testid="af-global-cancel-hold-dialog">
             <DialogHeader>
-              <DialogTitle>전체 중단 · 보류 확인</DialogTitle>
+              <DialogTitle>전체 작업 끝내기 · 잠금 확인</DialogTitle>
               <DialogDescription>
-                등록된 모든 저장소의 작업을 취소하고 전체 보류 상태로 전환하시겠습니까? 진행 중인
-                모든 프로세스가 중단됩니다.
+                등록된 모든 저장소의 작업을 끝내고 전체 자동 작업 잠김 상태로 전환하시겠습니까? 진행
+                중인 모든 프로세스가 종료됩니다.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
@@ -549,7 +551,7 @@ export function AfGlobalHoldButton({
                 }}
                 data-testid="af-global-cancel-hold-confirm"
               >
-                전체 중단 · 보류 실행
+                전체 작업 끝내기 · 잠금 실행
               </Button>
             </DialogFooter>
           </DialogContent>

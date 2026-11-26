@@ -197,7 +197,7 @@ describe("Shell and page controls", () => {
         withRouter: true,
       },
     );
-    expect(await screen.findByText("비상 정지")).toBeTruthy();
+    expect(await screen.findByText("전체 봇 멈춤")).toBeTruthy();
     bar.unmount();
 
     renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });

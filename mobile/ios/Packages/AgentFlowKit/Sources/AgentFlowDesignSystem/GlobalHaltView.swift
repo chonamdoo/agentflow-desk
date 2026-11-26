@@ -33,6 +33,7 @@ public struct GlobalHaltView: View {
                         }
                         Spacer()
                     }
+                    resumeChecklistCard(palette: palette)
                     releaseSection(palette: palette)
                 } else {
                     engageSection(palette: palette)
@@ -49,7 +50,7 @@ public struct GlobalHaltView: View {
                     tone: .failed,
                     icon: "info.circle",
                     title: "안전 경계",
-                    detail: "전체 정지는 진행 중인 코딩 작업을 직접 중단하지 않습니다. 코딩 작업은 해당 프로젝트의 작업 상세에서 직접 중단해 주세요."
+                    detail: "전체 봇 멈춤은 진행 중인 코딩 작업을 직접 끝내지 않습니다. 코딩 작업은 해당 프로젝트의 작업 상세에서 직접 끝내 주세요."
                 )
 
                 if state.statusKnown {
@@ -77,27 +78,27 @@ public struct GlobalHaltView: View {
             .padding(AgentFlowSpace.u4)
         }
         .background(palette.bg.ignoresSafeArea())
-        .navigationTitle("전체 정지")
+        .navigationTitle("전체 봇 멈춤")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .confirmationDialog("전체 정지를 해제할까요?", isPresented: $confirmingIntent, titleVisibility: .visible) {
-            Button("해제 진행") {
+        .confirmationDialog("전체 봇 멈춤을 해제할까요?", isPresented: $confirmingIntent, titleVisibility: .visible) {
+            Button("멈춤 해제 진행") {
                 onIntent(.beginReleaseStep1)
                 onIntent(.advanceReleaseStep2)
             }
             Button("취소", role: .cancel) {}
         } message: {
-            Text("해제하면 봇 대화와 예약 실행이 다시 시작됩니다.")
+            Text("해제하면 봇 대화와 예약 실행이 다시 켜집니다.")
         }
     }
 
     private func unknownSection(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("전체 정지 상태를 아직 모릅니다")
+            Text("전체 봇 멈춤 상태를 아직 모릅니다")
                 .font(AgentFlowFont.h2)
                 .foregroundStyle(palette.fg)
-            Text(state.errorMessage == nil ? "호스트에 상태를 묻는 중입니다." : "호스트가 응답하기 전에는 정지 여부를 알 수 없습니다. 연결을 확인하고 다시 시도해 주세요.")
+            Text(state.errorMessage == nil ? "호스트에 상태를 묻는 중입니다." : "호스트가 응답하기 전에는 멈춤 여부를 알 수 없습니다. 연결을 확인하고 다시 시도해 주세요.")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg2)
             Button { onIntent(.refresh) } label: {
@@ -115,14 +116,14 @@ public struct GlobalHaltView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                Text("정지 고정됨")
+                Text("멈춤 고정됨")
             }
             .font(AgentFlowFont.xxs.weight(.bold))
             .foregroundStyle(palette.failed)
-            Text("전체 정지 중")
+            Text("전체 봇 멈춤 중")
                 .font(AgentFlowFont.h2)
                 .foregroundStyle(palette.fg)
-            Text("모든 봇 대화와 예약 실행, 외부 연결이 중단됐습니다. 대기 중이던 확인 요청은 모두 취소됐습니다.")
+            Text("모든 봇 대화와 예약 실행, 외부 연결이 멈췄습니다. 대기 중이던 확인 요청은 모두 취소됐습니다.")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg2)
             if let reason = state.estop.reason, !reason.isEmpty {
@@ -139,7 +140,7 @@ public struct GlobalHaltView: View {
 
     private func engageSection(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("전체 정지는 모든 봇의 응답·예약 실행·외부 연결을 즉시 멈춥니다. 해제는 2단계 Face ID 확인을 거칩니다.")
+            Text("전체 봇 멈춤은 모든 봇의 응답·예약 실행·외부 연결을 즉시 멈춥니다. 해제는 2단계 Face ID 확인을 거칩니다.")
                 .font(AgentFlowFont.body)
                 .foregroundStyle(palette.fg2)
             Text("사유 (기록용)")
@@ -158,7 +159,7 @@ public struct GlobalHaltView: View {
             } label: {
                 HStack {
                     Image(systemName: "stop.fill")
-                    Text(state.isSubmitting ? "정지 요청 중" : "전체 정지")
+                    Text(state.isSubmitting ? "멈춤 요청 중" : "전체 봇 멈춤")
                 }
                 .font(AgentFlowFont.ui.weight(.bold))
                 .foregroundStyle(.white)
@@ -172,9 +173,34 @@ public struct GlobalHaltView: View {
         .agentFlowCard()
     }
 
+    private func resumeChecklistCard(palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            Text("다시 켜면 재개되는 항목")
+                .font(AgentFlowFont.ui.weight(.semibold))
+                .foregroundStyle(palette.fg)
+            ForEach(["예약 루틴", "봇 복구 단계", "자동 알림 대기열"], id: \.self) { item in
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.ember)
+                    Text(item)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                }
+            }
+            Text("조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+                .padding(.top, 2)
+        }
+        .padding(AgentFlowSpace.u4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+
     private func releaseSection(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("해제 2단계")
+            Text("멈춤 해제 2단계")
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(palette.fg3)
 
@@ -183,7 +209,7 @@ public struct GlobalHaltView: View {
             } label: {
                 HStack {
                     if state.releaseStep == .step2Biometric { Image(systemName: "checkmark") }
-                    Text("1단계: 해제할지 확인")
+                    Text("1단계: 멈춤 해제 확인")
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -195,7 +221,7 @@ public struct GlobalHaltView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "faceid")
-                    Text(state.isSubmitting ? "확인 중" : "2단계: Face ID로 해제")
+                    Text(state.isSubmitting ? "확인 중" : "2단계: Face ID로 전체 봇 다시 켜기")
                 }
                 .frame(maxWidth: .infinity)
             }

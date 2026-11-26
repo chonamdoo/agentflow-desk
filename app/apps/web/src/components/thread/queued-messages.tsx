@@ -277,7 +277,7 @@ function QueuedMessagesTray({
               disabled={stopPending}
               onClick={onStop}
               className="h-5 shrink-0 gap-1 px-2 text-3xs text-[var(--failed,var(--destructive))] hover:bg-[color-mix(in_oklch,var(--failed,var(--destructive))_12%,transparent)] hover:text-[var(--failed,var(--destructive))]"
-              title={lang === "ko" ? "현재 턴 중지" : "Stop current turn"}
+              title={lang === "ko" ? "답변 멈추기" : "Stop current turn"}
             >
               <Square className="size-2 fill-current" /> Stop
             </Button>

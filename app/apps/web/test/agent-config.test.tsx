@@ -181,6 +181,37 @@ describe("SkillsView", () => {
     // The cached menu is marked stale, so the composer asks again before offering the skill.
     expect(queryClient.getQueryState(menu)?.isInvalidated).toBe(true);
   });
+
+  it("renders AGY skills without a skill switch and offers AGY when creating a skill", async () => {
+    const client = createMockClient();
+    const baseFiles = await client.agentConfig.list({ projectId: "p-storefront" });
+    vi.spyOn(client.agentConfig, "list").mockResolvedValue({
+      ...baseFiles,
+      files: [
+        ...baseFiles.files,
+        {
+          root: "home",
+          path: ".gemini/antigravity-cli/skills/plan/SKILL.md",
+          provider: "agy",
+          kind: "skill",
+          scope: "user",
+          name: "plan",
+          description: "Plan tasks",
+          absolutePath: "C:\\Users\\you\\.gemini\\antigravity-cli\\skills\\plan\\SKILL.md",
+          exists: true,
+          sizeBytes: 120,
+          modifiedAt: null,
+        },
+      ],
+    });
+    renderWithClient(<SkillsView projectId="p-storefront" />, client, { withRouter: true });
+    expect(await screen.findByText("AGY")).toBeTruthy();
+    expect(screen.getByText("plan")).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: /plan:/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /New skill/ }));
+    expect(await screen.findByRole("button", { name: "AGY" })).toBeTruthy();
+  });
 });
 
 describe("ConfigFilesView on a phone", () => {

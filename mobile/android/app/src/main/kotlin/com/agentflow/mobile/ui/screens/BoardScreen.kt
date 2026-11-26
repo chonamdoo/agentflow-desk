@@ -112,7 +112,7 @@ fun BoardHeader(
         HeaderActionButton(
             icon = DsIcons.Stop,
             label = if (estopActive) "정지 중" else "정지",
-            contentDescription = "전체 정지 열기",
+            contentDescription = "전체 봇 멈춤 열기",
             onClick = onOpenHalt,
             tint = if (estopActive) tokens.fg else tokens.failed,
             container = if (estopActive) tokens.failed else tokens.failed.copy(alpha = 0.14f),
@@ -134,6 +134,13 @@ fun BoardScreen(
     onOpenCard: (BoardCard) -> Unit,
     onRetry: () -> Unit,
     onOpenPairing: () -> Unit,
+    hostStatus: com.agentflow.mobile.core.model.HostStatus? = null,
+    activeScope: String = "mobile:readonly",
+    isResumingHost: Boolean = false,
+    pendingQaCount: Int = 0,
+    onResumeHost: () -> Unit = {},
+    onOpenHostDetail: () -> Unit = {},
+    onOpenQaList: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -145,6 +152,23 @@ fun BoardScreen(
             BoardHeader(unreadCount, estopActive, onOpenSettings, onOpenNotifications, onOpenHalt)
         }
         item { ScreenTitle(text = "확인 ${view?.titleCount ?: 0}") }
+        item {
+            HostModeBanner(
+                status = hostStatus,
+                scope = activeScope,
+                isResuming = isResumingHost,
+                onResume = onResumeHost,
+                onOpenDetail = onOpenHostDetail,
+            )
+        }
+        if (state.activeHost != null) {
+            item {
+                QaEntryCard(
+                    pendingApprovalCount = pendingQaCount,
+                    onOpenQaList = onOpenQaList,
+                )
+            }
+        }
 
         if (state.activeHost == null) {
             item {
@@ -153,6 +177,20 @@ fun BoardScreen(
                     body = "같은 Tailnet의 Desk 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
                     actionLabel = "기기 연결",
                     onAction = onOpenPairing,
+                )
+            }
+            return@ScreenList
+        }
+
+        if (state.authExpired) {
+            item {
+                EmptyStateCard(
+                    title = "다시 연결이 필요합니다",
+                    body = state.errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
+                    actionLabel = "기기 다시 연결",
+                    onAction = onOpenPairing,
+                    secondaryActionLabel = "다시 시도",
+                    onSecondaryAction = onRetry,
                 )
             }
             return@ScreenList

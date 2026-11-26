@@ -11,7 +11,7 @@ import {
   type QaTestResult,
   type QaVerdict,
 } from "@codeden/contracts";
-import { and, asc, desc, eq, max } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, max } from "drizzle-orm";
 import type { ProjectionDb } from "../af/projection-db";
 import type { Db } from "../db/client";
 import { qaArtifacts, qaAttempts, qaRequests } from "../db/schema-qa";
@@ -1018,7 +1018,13 @@ export class QaService {
         attempt: qaAttempts.attempt,
       })
       .from(qaAttempts)
-      .where(eq(qaAttempts.state, "running"))
+      .where(
+        and(
+          eq(qaAttempts.state, "running"),
+          isNull(qaAttempts.leasedByNodeId),
+          isNull(qaAttempts.leaseId),
+        ),
+      )
       .all();
   }
 

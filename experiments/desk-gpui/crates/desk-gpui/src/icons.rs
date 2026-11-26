@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 
 use anyhow::Result;
-use gpui::{AssetSource, Hsla, SharedString, Styled, Svg, px, svg};
+use gpui::{
+    AssetSource, Div, Hsla, ParentElement, Rgba, SharedString, Styled, Svg, div, px, rgb, svg,
+};
 
 pub struct DeskAssets;
 
@@ -16,6 +18,14 @@ pub enum IconName {
     ArrowUp,
     Sessions,
     Bots,
+    BotCharacter,
+    BotCharacterSm,
+    BotHex,
+    BotDrop,
+    BotTri,
+    BotCloud,
+    BotShield,
+    BotEgg,
     Inbox,
     Terminal,
     Diff,
@@ -38,7 +48,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 26] = [
+    pub const ALL: [IconName; 34] = [
         IconName::BrandMark,
         IconName::Home,
         IconName::Folder,
@@ -46,6 +56,14 @@ impl IconName {
         IconName::ArrowUp,
         IconName::Sessions,
         IconName::Bots,
+        IconName::BotCharacter,
+        IconName::BotCharacterSm,
+        IconName::BotHex,
+        IconName::BotDrop,
+        IconName::BotTri,
+        IconName::BotCloud,
+        IconName::BotShield,
+        IconName::BotEgg,
         IconName::Inbox,
         IconName::Terminal,
         IconName::Diff,
@@ -67,6 +85,16 @@ impl IconName {
         IconName::Sparkles,
     ];
 
+    pub const BOT_SHAPES: [IconName; 7] = [
+        IconName::BotCharacter,
+        IconName::BotHex,
+        IconName::BotDrop,
+        IconName::BotTri,
+        IconName::BotCloud,
+        IconName::BotShield,
+        IconName::BotEgg,
+    ];
+
     pub fn path(self) -> &'static str {
         match self {
             IconName::BrandMark => "icons/brand-mark.svg",
@@ -76,6 +104,14 @@ impl IconName {
             IconName::ArrowUp => "icons/arrow-up.svg",
             IconName::Sessions => "icons/sessions.svg",
             IconName::Bots => "icons/bots.svg",
+            IconName::BotCharacter => "icons/bot-character.svg",
+            IconName::BotCharacterSm => "icons/bot-character-sm.svg",
+            IconName::BotHex => "icons/bot-hex.svg",
+            IconName::BotDrop => "icons/bot-drop.svg",
+            IconName::BotTri => "icons/bot-tri.svg",
+            IconName::BotCloud => "icons/bot-cloud.svg",
+            IconName::BotShield => "icons/bot-shield.svg",
+            IconName::BotEgg => "icons/bot-egg.svg",
             IconName::Inbox => "icons/inbox.svg",
             IconName::Terminal => "icons/terminal.svg",
             IconName::Diff => "icons/diff.svg",
@@ -107,6 +143,14 @@ impl IconName {
             IconName::ArrowUp => include_bytes!("../../../assets/icons/arrow-up.svg"),
             IconName::Sessions => include_bytes!("../../../assets/icons/sessions.svg"),
             IconName::Bots => include_bytes!("../../../assets/icons/bots.svg"),
+            IconName::BotCharacter => include_bytes!("../../../assets/icons/bot-character.svg"),
+            IconName::BotCharacterSm => include_bytes!("../../../assets/icons/bot-character-sm.svg"),
+            IconName::BotHex => include_bytes!("../../../assets/icons/bot-hex.svg"),
+            IconName::BotDrop => include_bytes!("../../../assets/icons/bot-drop.svg"),
+            IconName::BotTri => include_bytes!("../../../assets/icons/bot-tri.svg"),
+            IconName::BotCloud => include_bytes!("../../../assets/icons/bot-cloud.svg"),
+            IconName::BotShield => include_bytes!("../../../assets/icons/bot-shield.svg"),
+            IconName::BotEgg => include_bytes!("../../../assets/icons/bot-egg.svg"),
             IconName::Inbox => include_bytes!("../../../assets/icons/inbox.svg"),
             IconName::Terminal => include_bytes!("../../../assets/icons/terminal.svg"),
             IconName::Diff => include_bytes!("../../../assets/icons/diff.svg"),
@@ -128,6 +172,59 @@ impl IconName {
             IconName::Sparkles => include_bytes!("../../../assets/icons/sparkles.svg"),
         }
     }
+}
+
+pub fn bot_shape_icon(shape_index: usize, size_px: f32) -> IconName {
+    if size_px <= 22.0 {
+        IconName::BotCharacterSm
+    } else {
+        IconName::BOT_SHAPES[shape_index % IconName::BOT_SHAPES.len()]
+    }
+}
+
+pub fn bot_character_avatar(
+    shape_index: usize,
+    hue: Rgba,
+    status_pip_hex: Option<u32>,
+    size_px: f32,
+    ground_hex: u32,
+) -> Div {
+    let icon = bot_shape_icon(shape_index, size_px);
+    let mut wrap = div()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon_svg(icon, size_px, Hsla::from(hue)));
+
+    if let Some(pip_hex) = status_pip_hex {
+        let pip_size = (size_px * 0.34).clamp(6.5, 12.0);
+        let notch_size = pip_size + (size_px * 0.12).clamp(2.5, 4.0);
+        let offset = (notch_size - pip_size) * 0.5;
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .right(px(-1.0))
+                .bottom(px(-1.0))
+                .size(px(notch_size))
+                .rounded_full()
+                .bg(rgb(ground_hex))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(pip_size))
+                        .rounded_full()
+                        .bg(rgb(pip_hex)),
+                )
+                .p(px(offset)),
+        );
+    }
+
+    wrap
 }
 
 impl AssetSource for DeskAssets {
@@ -222,5 +319,30 @@ mod tests {
                 .expect("load unknown should succeed")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn bot_character_uses_small_master_under_22px_and_seven_shapes_above() {
+        assert_eq!(bot_shape_icon(0, 16.0), IconName::BotCharacterSm);
+        assert_eq!(bot_shape_icon(3, 20.0), IconName::BotCharacterSm);
+        assert_eq!(bot_shape_icon(6, 22.0), IconName::BotCharacterSm);
+
+        let large: Vec<IconName> = (0..7).map(|i| bot_shape_icon(i, 32.0)).collect();
+        let unique: HashSet<IconName> = large.iter().copied().collect();
+        assert_eq!(unique.len(), 7);
+        assert_eq!(large[0], IconName::BotCharacter);
+        assert_eq!(bot_shape_icon(7, 32.0), IconName::BotCharacter);
+
+        for icon in IconName::BOT_SHAPES
+            .iter()
+            .copied()
+            .chain(std::iter::once(IconName::BotCharacterSm))
+        {
+            let text = std::str::from_utf8(icon.bytes()).expect("utf8 bot svg");
+            assert!(
+                text.contains("fill-rule=\"evenodd\""),
+                "bot icon {icon:?} must knock out eyes with evenodd"
+            );
+        }
     }
 }

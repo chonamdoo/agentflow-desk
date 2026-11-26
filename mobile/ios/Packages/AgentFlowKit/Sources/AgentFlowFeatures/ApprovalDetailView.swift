@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct ApprovalDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let approvalId: String
     private let inbox: InboxStore
     @State private var reasonOpen = false
@@ -38,105 +39,110 @@ public struct ApprovalDetailView: View {
 
     @ViewBuilder
     private func content(_ approval: ApprovalRequest, state: InboxState, palette: AgentFlowPalette) -> some View {
-        HStack(alignment: .top) {
-            Text(approval.title)
-                .font(AgentFlowFont.h2)
-                .foregroundStyle(palette.fg)
-            Spacer(minLength: AgentFlowSpace.u2)
-            CardStateBadge(state: .needsYou)
-        }
-        HStack(spacing: AgentFlowSpace.u3) {
-            BotCharacterView(seed: approval.botId, state: .needsYou, size: 38, groundColor: palette.bg)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(approval.botName)
-                    .font(AgentFlowFont.ui.weight(.semibold))
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            HStack(alignment: .top) {
+                Text(approval.title)
+                    .font(AgentFlowFont.h2)
                     .foregroundStyle(palette.fg)
-                Text("\(approval.actionClass.localizedLabelKo) · \(Self.waitLabel(since: approval.createdAt))")
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
+                Spacer(minLength: AgentFlowSpace.u2)
+                CardStateBadge(state: .needsYou)
             }
-            Spacer(minLength: 0)
-            if approval.source == .botApproval {
-                let ttlTone = approval.requiresBiometric ? palette.failed : palette.needs
-                let ttlTextColor = palette.badgeTextColor(
-                    for: approval.requiresBiometric ? .failed : .needs,
-                    isDark: colorScheme == .dark
-                )
-                HStack(spacing: 4) {
-                    DsGlyphView(.ci, size: 12, color: ttlTone)
-                    Text(Self.ttlLabel(until: approval.expiresAt))
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(ttlTextColor)
+            HStack(spacing: AgentFlowSpace.u3) {
+                BotCharacterView(seed: approval.botId, state: .needsYou, size: 38, groundColor: palette.s1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(approval.botName)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                    Text("\(approval.actionClass.localizedLabelKo) · \(Self.waitLabel(since: approval.createdAt))")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(Capsule(style: .continuous).fill(ttlTone.opacity(0.13)))
-                .overlay(Capsule(style: .continuous).strokeBorder(ttlTone.opacity(0.26), lineWidth: 1))
+                Spacer(minLength: 0)
+                if approval.source == .botApproval {
+                    let ttlTone = approval.requiresBiometric ? palette.failed : palette.needs
+                    let ttlTextColor = palette.badgeTextColor(
+                        for: approval.requiresBiometric ? .failed : .needs,
+                        isDark: colorScheme == .dark
+                    )
+                    HStack(spacing: 4) {
+                        DsGlyphView(.ci, size: 12, color: ttlTone)
+                        Text(Self.ttlLabel(until: approval.expiresAt))
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(ttlTextColor)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule(style: .continuous).fill(ttlTone.opacity(0.13)))
+                    .overlay(Capsule(style: .continuous).strokeBorder(ttlTone.opacity(0.26), lineWidth: 1))
+                }
             }
-        }
 
-        if let amount = approval.summary?.amount {
-            Text(amount.display)
-                .font(AgentFlowFont.display)
-                .foregroundStyle(palette.fg)
-                .accessibilityLabel("금액 \(amount.display)")
-        }
+            if let amount = approval.summary?.amount {
+                Text(amount.display)
+                    .font(AgentFlowFont.display)
+                    .foregroundStyle(palette.fg)
+                    .accessibilityLabel("금액 \(amount.display)")
+            }
 
-        AuthoritySummaryCard(
-            summary: approval.source == .decisionInbox
-                ? AuthoritySummary(
-                    title: "",
-                    runId: approval.runId,
-                    sha256: "",
-                    facts: [
-                        AuthorityFact(label: "행동", value: approval.actionClass.localizedLabelKo),
-                        AuthorityFact(label: "대상", value: approval.authorityTarget),
-                        AuthorityFact(label: "영향", value: approval.reversible ? "되돌릴 수 있음" : "되돌릴 수 없음")
-                    ],
-                    diagnosticFacts: [
-                        AuthorityFact(label: "요청 ID", value: approval.id),
-                        AuthorityFact(label: "세션", value: approval.authorityTarget)
-                    ]
-                )
-                : AuthoritySummary(
-                    title: "",
-                    runId: approval.runId,
-                    sha256: approval.payloadSha256,
-                    facts: Self.verifiedFacts(approval),
-                    diagnosticFacts: Self.diagnosticFacts(approval)
-                )
-        )
-
-        if approval.tainted {
-            InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "외부 입력이 섞인 요청입니다", detail: "봇이 읽은 외부 내용이 영향을 줬을 수 있습니다.")
-        }
-
-        BotProseCard(agentName: approval.botName, text: approval.botExplanation)
-
-        if approval.requiresBiometric {
-            InlineNotice(
-                tone: .needs,
-                icon: "faceid",
-                title: "Face ID가 필요합니다",
-                detail: "결제와 영구 삭제는 Face ID로 확인한 뒤에만 보냅니다. 음성으로는 승인할 수 없습니다."
+            AuthoritySummaryCard(
+                summary: approval.source == .decisionInbox
+                    ? AuthoritySummary(
+                        title: "",
+                        runId: approval.runId,
+                        sha256: "",
+                        facts: [
+                            AuthorityFact(label: "행동", value: approval.actionClass.localizedLabelKo),
+                            AuthorityFact(label: "대상", value: approval.authorityTarget),
+                            AuthorityFact(label: "영향", value: approval.reversible ? "되돌릴 수 있음" : "되돌릴 수 없음")
+                        ],
+                        diagnosticFacts: [
+                            AuthorityFact(label: "요청 ID", value: approval.id),
+                            AuthorityFact(label: "세션", value: approval.authorityTarget)
+                        ]
+                    )
+                    : AuthoritySummary(
+                        title: "",
+                        runId: approval.runId,
+                        sha256: approval.payloadSha256,
+                        facts: Self.verifiedFacts(approval),
+                        diagnosticFacts: Self.diagnosticFacts(approval)
+                    )
             )
-        }
 
-        let phase = phase(for: approval, state: state)
-        if case .accepted = phase {
-            InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: state.acceptedMessages[approval.id] ?? "접수했습니다. 다음 상태에서 반영됩니다.")
-            ResultButton(title: "승인", phase: .awaitingSnapshot) {}
-        } else {
-            if case .refused(let code) = phase, let refusal = state.refusals[approval.id] {
-                RefusalNoticeBanner(
-                    title: "요청이 처리되지 않았습니다",
-                    detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
+            if approval.tainted {
+                InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "외부 입력이 섞인 요청입니다", detail: "봇이 읽은 외부 내용이 영향을 줬을 수 있습니다.")
+            }
+
+            BotProseCard(agentName: approval.botName, text: approval.botExplanation)
+
+            if approval.requiresBiometric {
+                InlineNotice(
+                    tone: .needs,
+                    icon: "faceid",
+                    title: "Face ID가 필요합니다",
+                    detail: "결제와 영구 삭제는 Face ID로 확인한 뒤에만 보냅니다. 음성으로는 승인할 수 없습니다."
                 )
             }
-            ForEach([ApprovalResolution.approve, .narrowScope, .deny].filter { approval.orderedActionButtons.contains($0) }, id: \.self) { resolution in
-                button(resolution, approval: approval, phase: phase, palette: palette)
+
+            let phase = phase(for: approval, state: state)
+            if case .accepted = phase {
+                InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: state.acceptedMessages[approval.id] ?? "접수했습니다. 다음 상태에서 반영됩니다.")
+                ResultButton(title: "승인", phase: .awaitingSnapshot) {}
+            } else {
+                if case .refused(let code) = phase, let refusal = state.refusals[approval.id] {
+                    RefusalNoticeBanner(
+                        title: "요청이 처리되지 않았습니다",
+                        detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
+                    )
+                }
+                ForEach([ApprovalResolution.approve, .narrowScope, .deny].filter { approval.orderedActionButtons.contains($0) }, id: \.self) { resolution in
+                    button(resolution, approval: approval, phase: phase, palette: palette)
+                }
             }
         }
+        .padding(AgentFlowSpace.u4)
+        .agentFlowCard(elevation: .lift2, borderColor: palette.needs.opacity(0.42))
+        .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: reasonOpen)
     }
 
     @ViewBuilder
@@ -146,7 +152,7 @@ public struct ApprovalDetailView: View {
         case .approve:
             ResultButton(
                 title: approval.requiresBiometric ? "Face ID로 이번만 승인" : "이번만 승인",
-                systemImage: approval.requiresBiometric ? "faceid" : nil,
+                systemImage: approval.requiresBiometric ? "faceid" : "checkmark",
                 phase: phase,
                 action: send
             )
@@ -181,7 +187,11 @@ public struct ApprovalDetailView: View {
             .disabled(isWorking(phase))
             .accessibilityIdentifier("deny-send")
         } else {
-            Button { reasonOpen = true } label: {
+            Button {
+                withAnimation(reduceMotion ? nil : AgentFlowMotion.spring) {
+                    reasonOpen = true
+                }
+            } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "xmark")
                         .font(.system(size: 13, weight: .semibold))

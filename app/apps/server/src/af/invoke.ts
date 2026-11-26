@@ -5,6 +5,12 @@ import { homedir, constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { resolveHome } from "../paths";
 import {
+  CODEDEN_GIT_CREDENTIAL_FILE_ENV,
+  PUBLISH_GIT_PASSWORD_ENV,
+  PUBLISH_GIT_USERNAME_ENV,
+  type PublishCredentialHandle,
+} from "./publish-credential";
+import {
   AfToolsError,
   assertLoginShellPathApplied,
   isLoginShellPathApplied,
@@ -50,6 +56,7 @@ export interface AfInvokerOptions {
   maxStreamingOutputBytes?: number;
   onLogError?: (error: unknown) => void;
   isLoginShellApplied?: () => boolean;
+  publishCredential?: PublishCredentialHandle;
 }
 
 export type AfStartupCheckResult =
@@ -138,19 +145,31 @@ function quotePosixArg(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+export function isPublishAfCall(call: Pick<AfCall, "argv" | "kind">): boolean {
+  return call.kind === "write" && resolveAfVerb(call.argv) === "publish";
+}
+
 function buildChildEnv(
   baseEnv: NodeJS.ProcessEnv,
   stateRoot: string,
   human: boolean,
+  publishCredential?: PublishCredentialHandle,
+  isPublish = false,
 ): NodeJS.ProcessEnv {
   const childEnv: NodeJS.ProcessEnv = {
     ...baseEnv,
     AGENT_FLOW_STATE_ROOT: stateRoot,
   };
+  delete childEnv[CODEDEN_GIT_CREDENTIAL_FILE_ENV];
+  delete childEnv[PUBLISH_GIT_USERNAME_ENV];
+  delete childEnv[PUBLISH_GIT_PASSWORD_ENV];
   if (human) {
     childEnv.AF_HUMAN_SURFACE = "1";
   } else {
     delete childEnv.AF_HUMAN_SURFACE;
+  }
+  if (isPublish && publishCredential) {
+    return publishCredential.applyToPublishEnv(childEnv);
   }
   return childEnv;
 }
@@ -378,14 +397,27 @@ function safeEmitLine(onLine: ((line: string) => void) | undefined, line: string
   if (!onLine) return;
   try {
     onLine(line);
-  } catch {}
+  } catch (error) {
+    console.warn(
+      "af line callback failed:",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
 }
 
 function sendSignal(child: ChildProcess, signal: NodeJS.Signals): void {
   if (child.exitCode !== null || child.signalCode !== null) return;
   try {
     child.kill(signal);
-  } catch {}
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== "ESRCH") {
+      console.warn(
+        `af signal ${signal} failed:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
 }
 
 function appendBounded(current: string, chunk: string, maxChars: number): string {
@@ -434,6 +466,7 @@ function spawnAfProcess(
   timeoutMs: number,
   killGraceMs: number,
   maxStreamingOutputBytes: number,
+  redact?: (text: string) => string,
 ): Promise<AfResult> {
   if (call.signal?.aborted) {
     return Promise.resolve({
@@ -445,6 +478,7 @@ function spawnAfProcess(
   }
 
   const maxChars = call.onLine ? maxStreamingOutputBytes : MAX_BUFFERED_OUTPUT_BYTES;
+  const scrub = (text: string): string => (redact ? redact(text) : text);
 
   return new Promise((resolve) => {
     let stdout = "";
@@ -512,19 +546,21 @@ function spawnAfProcess(
       if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
       call.signal?.removeEventListener("abort", onAbort);
       if (lineBuffer.length > 0) {
-        safeEmitLine(call.onLine, lineBuffer);
+        safeEmitLine(call.onLine, scrub(lineBuffer));
         lineBuffer = "";
       }
+      const cleanStdout = scrub(stdout);
+      const cleanStderr = scrub(stderr);
       if (code === 0 && stdinFailed) {
         resolve({
           code: 1,
-          stdout,
-          stderr: appendBounded(stderr, "af stdin write failed\n", maxChars),
+          stdout: cleanStdout,
+          stderr: appendBounded(cleanStderr, "af stdin write failed\n", maxChars),
           timedOut,
         });
         return;
       }
-      resolve({ code, stdout, stderr, timedOut });
+      resolve({ code, stdout: cleanStdout, stderr: cleanStderr, timedOut });
     };
 
     try {
@@ -534,7 +570,7 @@ function spawnAfProcess(
         stdio: [call.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       });
     } catch (error) {
-      stderr = error instanceof Error ? error.message : String(error);
+      stderr = scrub(error instanceof Error ? error.message : String(error));
       finish(1);
       return;
     }
@@ -558,7 +594,7 @@ function spawnAfProcess(
       const parts = lineBuffer.split(/\r?\n/);
       lineBuffer = parts.pop() ?? "";
       for (const line of parts) {
-        safeEmitLine(call.onLine, line);
+        safeEmitLine(call.onLine, scrub(line));
       }
     });
 
@@ -568,7 +604,7 @@ function spawnAfProcess(
     });
 
     child.on("error", (error) => {
-      stderr = appendBounded(stderr, error.message, maxChars);
+      stderr = appendBounded(stderr, scrub(error.message), maxChars);
       finish(1);
     });
 
@@ -733,10 +769,13 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
     try {
       mkdirSync(dirname(logPath), { recursive: true });
       const seq = peekNextSeq(logPath, reportLogError);
-      const argv =
+      const rawArgv =
         resolveAfVerb(call.argv) === "start" && isSecretStartRefusal(result)
           ? ["start", "[redacted]"]
           : [...call.argv];
+      const argv = opts.publishCredential
+        ? rawArgv.map((arg) => opts.publishCredential?.redact(arg) ?? arg)
+        : rawArgv;
       const entry = {
         seq,
         kind: call.kind,
@@ -783,7 +822,13 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
       platform,
       isLoginShellApplied: checkApplied,
     });
-    const childEnv = buildChildEnv(env, stateRoot, call.human === true);
+    const childEnv = buildChildEnv(
+      env,
+      stateRoot,
+      call.human === true,
+      opts.publishCredential,
+      isPublishAfCall(call),
+    );
     const result = await spawnAfProcess(
       exe,
       call,
@@ -791,6 +836,7 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
       timeoutMs,
       killGraceMs,
       maxStreamingOutputBytes,
+      opts.publishCredential ? (text) => opts.publishCredential?.redact(text) ?? text : undefined,
     );
     appendCallRecord(call, exe, result);
     return result;

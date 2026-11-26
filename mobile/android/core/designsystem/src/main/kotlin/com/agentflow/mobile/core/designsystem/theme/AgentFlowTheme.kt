@@ -1,5 +1,7 @@
 package com.agentflow.mobile.core.designsystem.theme
 
+import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -39,6 +41,18 @@ object AgentFlowRadius {
     val xxl = 22.dp
     val sheetTop = 28.dp
     val pill = 999.dp
+}
+
+object AgentFlowMotion {
+    const val SPRING_DAMPING_RATIO = 0.75f
+    const val SPRING_STIFFNESS = 420f
+    const val PRESS_SCALE = 0.985f
+    const val CHIP_PRESS_SCALE = 0.96f
+
+    fun <T> springSpec(): SpringSpec<T> = spring(
+        dampingRatio = SPRING_DAMPING_RATIO,
+        stiffness = SPRING_STIFFNESS,
+    )
 }
 
 @Immutable

@@ -41,7 +41,11 @@ export const draftInput = (draft: Draft): UserInputInit => ({
 
 /** Enter sends; Shift+Enter and IME composition keep typing. */
 export const isSendKey = (e: KeyboardEvent<HTMLTextAreaElement>) =>
-  e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing;
+  e.key === "Enter" &&
+  !e.shiftKey &&
+  !e.nativeEvent.isComposing &&
+  e.keyCode !== 229 &&
+  e.nativeEvent.keyCode !== 229;
 
 /**
  * The composer's input box (§13), shared by session composers and the composer of a role
@@ -144,7 +148,7 @@ export function ComposerBox({
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
           className={cn(
-            "m-0 min-w-0 p-0 border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]",
+            "m-0 min-w-0 p-0 border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]",
             pinnedBanner ? "rounded-b-[16px] border-t-0" : "rounded-[16px]",
             dragging &&
               "border-dashed border-[color-mix(in_oklch,var(--ember,var(--primary))_60%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_4%,var(--s1,var(--card)))]",
@@ -176,7 +180,7 @@ export function ComposerBox({
                   "aria-activedescendant": combobox.open ? combobox.activeId : undefined,
                 }
               : {})}
-            className="block max-h-64 min-h-[56px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[14px] leading-relaxed outline-none [field-sizing:content] placeholder:text-muted-foreground/70"
+            className="keep block max-h-64 min-h-[56px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[14px] leading-relaxed tracking-normal outline-none [field-sizing:content] placeholder:text-muted-foreground/70"
           />
           <DictationStrip dictation={dictation} />
           <div className="flex flex-wrap items-center gap-0.5 gap-y-1 px-2 pb-2">

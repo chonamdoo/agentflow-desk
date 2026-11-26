@@ -68,6 +68,7 @@ public struct ConnectionState: Sendable, Equatable {
     public var hostEnvironment: HostEnvironmentState
     public var devicesError: String?
     public var errorMessage: String?
+    public var requiresRepair: Bool
 
     public init(
         profiles: [RemoteHostProfile] = [],
@@ -91,7 +92,8 @@ public struct ConnectionState: Sendable, Equatable {
         pushRegistration: PushRegistrationStatus = .notRegistered,
         hostEnvironment: HostEnvironmentState = .idle,
         devicesError: String? = nil,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        requiresRepair: Bool = false
     ) {
         self.profiles = profiles
         self.activeProfileId = activeProfileId
@@ -110,6 +112,11 @@ public struct ConnectionState: Sendable, Equatable {
         self.hostEnvironment = hostEnvironment
         self.devicesError = devicesError
         self.errorMessage = errorMessage
+        self.requiresRepair = requiresRepair
+    }
+
+    public var shouldPollInForeground: Bool {
+        activeProfile != nil && !requiresRepair
     }
 
     /// Whether the Desk holds this phone's biometric key; nil until the server says.
@@ -154,6 +161,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case hostEnvironmentLoaded(HostEnvironment)
     case hostEnvironmentFailed(String)
     case pushRegistration(PushRegistrationStatus)
+    case sessionUnauthorized
     case disconnectThisDevice
     case disconnected(String)
 }
@@ -166,6 +174,7 @@ public enum ConnectionEffect: Sendable, Equatable {
     case probeHealth(RemoteHostProfile)
     case fetchDevices
     case fetchHostEnvironment(URL)
+    case registerPendingPush
     case disconnectCurrent(profileId: String)
 }
 
@@ -304,6 +313,8 @@ public struct ConnectionReducer: MviReducer {
             next.pairingInput = ""
             next.pendingConfirmation = nil
             next.stage = .connected
+            next.requiresRepair = false
+            next.errorMessage = nil
             if let index = next.profiles.firstIndex(where: { $0.id == profile.id }) {
                 next.profiles[index] = profile
             } else {
@@ -311,7 +322,7 @@ public struct ConnectionReducer: MviReducer {
             }
             next.activeProfileId = profile.id
             next.isCheckingHealth = true
-            return ReduceResult(state: next, effects: [.probeHealth(profile), .fetchDevices])
+            return ReduceResult(state: next, effects: [.probeHealth(profile), .fetchDevices, .registerPendingPush])
 
         case .pairingFailed(let message):
             next.isPairing = false
@@ -326,6 +337,7 @@ public struct ConnectionReducer: MviReducer {
             next.activeProfileId = id
             next.health = nil
             next.errorMessage = nil
+            next.requiresRepair = false
             return ReduceResult(state: next, effects: [.activateProfile(id)])
 
         case .deleteProfile(let id):
@@ -333,6 +345,7 @@ public struct ConnectionReducer: MviReducer {
             if next.activeProfileId == id {
                 next.activeProfileId = next.profiles.first?.id
                 next.health = nil
+                next.requiresRepair = false
             }
             return ReduceResult(state: next, effects: [.removeProfile(id)])
 
@@ -349,6 +362,7 @@ public struct ConnectionReducer: MviReducer {
             next.isCheckingHealth = false
             next.health = health
             next.errorMessage = nil
+            next.requiresRepair = false
             return ReduceResult(state: next)
 
         case .healthFailed(let message):
@@ -388,6 +402,13 @@ public struct ConnectionReducer: MviReducer {
             next.pushRegistration = status
             return ReduceResult(state: next)
 
+        case .sessionUnauthorized:
+            next.requiresRepair = true
+            next.isCheckingHealth = false
+            next.health = nil
+            next.errorMessage = "세션 인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요."
+            return ReduceResult(state: next)
+
         case .devicesFailed(let message):
             next.devicesError = message
             return ReduceResult(state: next)
@@ -404,6 +425,7 @@ public struct ConnectionReducer: MviReducer {
             next.devices = []
             next.serverPush = nil
             next.pushRegistration = .notRegistered
+            next.requiresRepair = false
             return ReduceResult(state: next)
         }
     }

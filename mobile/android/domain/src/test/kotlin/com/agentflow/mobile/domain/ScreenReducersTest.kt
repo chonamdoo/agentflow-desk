@@ -75,11 +75,11 @@ class ScreenReducersTest {
         val state = ConnectionReducer.reduce(
             ConnectionUiState(),
             ConnectionUiIntent.IncomingPairingDeepLink(
-                "afdesk-pair://v1?url=https://m5-studio.tail8f2.ts.net&code=7K29QDXXXX&env=e1&scope=mobile:rw",
+                "afdesk-pair://v1?url=https://m5-studio.tail8f2.ts.net&code=7K29QDXXXX&env=e1&scope=mobile:standard",
             ),
         ).state
         assertEquals(PairingStep.HOST_CONFIRM, state.pairingStep)
-        assertEquals("mobile:rw", state.pendingPairingConfirmation?.payload?.scope)
+        assertEquals("mobile:standard", state.pendingPairingConfirmation?.payload?.scope)
     }
 
     @Test
@@ -238,6 +238,17 @@ class ScreenReducersTest {
         assertEquals(
             HomeContentState.Loaded(snapshot),
             HomeContentState.from(HomeUiState(activeHost = host, snapshot = snapshot, errorMessage = "stale")),
+        )
+        assertEquals(
+            HomeContentState.AuthExpired("기기 인증이 만료됐습니다"),
+            HomeContentState.from(
+                HomeUiState(
+                    activeHost = host,
+                    snapshot = snapshot,
+                    errorMessage = "기기 인증이 만료됐습니다",
+                    authExpired = true,
+                ),
+            ),
         )
     }
 }

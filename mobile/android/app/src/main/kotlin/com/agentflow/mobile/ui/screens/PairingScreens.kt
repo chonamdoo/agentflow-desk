@@ -26,11 +26,15 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +52,7 @@ import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
+import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
@@ -59,6 +64,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
@@ -96,7 +102,7 @@ private val ScopeBlocked = listOf(
     "작업 넘겨받기" to "데스크톱 로컬 전용",
     "시크릿 원문 보기" to "차단",
     "백업 원본 API" to "403",
-    "승인 방식·안전 규칙 편집" to "금지",
+    "확인 기준·안전 규칙 편집" to "금지",
 )
 
 @Composable
@@ -192,6 +198,28 @@ fun PairingScreen(
     }
 }
 
+internal class QrScanDebouncer(
+    private val samePayloadCooldownMs: Long = 2_500L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private var lastPayload: String? = null
+    private var lastAcceptedAtMs: Long = 0L
+
+    fun shouldAccept(rawPayload: String?): Boolean {
+        val trimmed = rawPayload?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        val now = clockMs()
+        if (trimmed == lastPayload && (now - lastAcceptedAtMs) < samePayloadCooldownMs) {
+            return false
+        }
+        lastPayload = trimmed
+        lastAcceptedAtMs = now
+        return true
+    }
+}
+
+private const val QR_REARM_DELAY_MS = 1_000L
+
 /** Live camera view that only decodes QR codes; the decoded text goes through the same parser as a pasted link. */
 @Composable
 private fun QrScanner(onScanned: (String) -> Unit) {
@@ -213,6 +241,9 @@ private fun QrScanner(onScanned: (String) -> Unit) {
     ) {
         if (granted) {
             val lifecycle = LocalLifecycleOwner.current.lifecycle
+            val latestOnScanned by rememberUpdatedState(onScanned)
+            val debouncer = remember { QrScanDebouncer() }
+            var scanAttempt by remember { mutableIntStateOf(0) }
             val view = remember {
                 DecoratedBarcodeView(context).apply {
                     barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
@@ -229,11 +260,24 @@ private fun QrScanner(onScanned: (String) -> Unit) {
                 }
                 lifecycle.addObserver(observer)
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.resume()
-                view.decodeSingle(BarcodeCallback { result -> result.text?.let(onScanned) })
                 onDispose {
                     lifecycle.removeObserver(observer)
                     view.pause()
                 }
+            }
+            LaunchedEffect(view, scanAttempt) {
+                if (scanAttempt > 0) {
+                    delay(QR_REARM_DELAY_MS)
+                }
+                view.decodeSingle(
+                    BarcodeCallback { result ->
+                        val text = result.text
+                        if (text != null && debouncer.shouldAccept(text)) {
+                            latestOnScanned(text)
+                        }
+                        scanAttempt += 1
+                    },
+                )
             }
             AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth().aspectRatio(1f))
         } else {
@@ -296,7 +340,7 @@ private fun QrSummary(payload: PairingPayload, state: ConnectionUiState, actions
         DsCard {
             KeyValueRow("호스트", hostOf(payload))
             (state.hostPreview?.environmentId ?: payload.environmentId)?.let { KeyValueRow("환경", it) }
-            KeyValueRow("범위", payload.scope)
+            KeyValueRow("범위", PrimaryUiLabels.mobileScopeLabelKo(payload.scope))
             if (payload.isExchangeCode) KeyValueRow("티켓", "1회용 · 30초 뒤 만료")
         }
         NoticeBox(
@@ -377,23 +421,29 @@ private fun ManualConnect(state: ConnectionUiState, actions: PairingActions) {
     }
 }
 
-/** Scope shown on the pairing screen and again from 설정. The scope itself is set by the desktop QR, not chosen here. */
 @Composable
 fun ScopeCards(scope: String) {
     val tokens = AgentFlowTokens.colors
-    val readonly = scope.contains("readonly")
+    val currentLabel = PrimaryUiLabels.mobileScopeLabelKo(scope)
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         listOf(
-            Triple("승인·검토", "mobile:rw", "승인 대기를 보고 승인·거절할 수 있습니다. 고위험 건은 지문 인증이 따로 붙습니다."),
-            Triple("보기만", "mobile:readonly", "상태와 Diff를 볼 수 있고 아무것도 바꾸지 못합니다."),
-        ).forEach { (title, wire, body) ->
-            val current = (wire == "mobile:readonly") == readonly
-            DsCard {
-                Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+            Triple("승인·검토", "mobile:standard", "확인 대기를 보고 승인·거절·QA 승인 및 호스트 재개를 할 수 있습니다. 고위험 건은 지문 인증이 따로 붙습니다."),
+            Triple("보기만", "mobile:readonly", "상태와 Diff·QA 결과를 볼 수 있고 아무것도 바꾸지 못합니다."),
+        ).forEach { (title, wireScope, body) ->
+            val current = title == currentLabel
+            DsCard(selected = current) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (current) {
+                        Icon(DsIcons.CheckCircle, contentDescription = null, tint = tokens.done, modifier = Modifier.size(16.dp))
+                    }
+                    Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg, modifier = Modifier.weight(1f))
+                    MonoTag(wireScope)
                     if (current) StatusPill("현재", StatusTone.DONE)
                 }
-                Text(wire, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
                 Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             }
         }
@@ -404,7 +454,8 @@ fun ScopeCards(scope: String) {
         )
         SectionLabel("어느 쪽이든 막히는 것")
         DsCard {
-            ScopeBlocked.forEach { (item, status) ->
+            ScopeBlocked.forEachIndexed { idx, (item, status) ->
+                if (idx > 0) HorizontalDivider(color = tokens.line)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -450,7 +501,7 @@ private fun PermissionsStep(
                 }
             }
             Text(
-                "등록하지 않으면 결제와 영구 삭제 승인, 전체 정지 해제, Diff·증거 열람을 이 기기에서 할 수 없습니다. 나머지 기능은 그대로 쓸 수 있습니다.",
+                "등록하지 않으면 결제와 영구 삭제 승인, 전체 봇 멈춤 해제, Diff·증거 열람을 이 기기에서 할 수 없습니다. 나머지 기능은 그대로 쓸 수 있습니다.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg2,
             )
@@ -542,13 +593,12 @@ private fun PairedHeader(
                 false -> " · 지문 인증 미등록"
                 null -> ""
             }
-            Text("권한 ${it.scope}$biometric", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            Text("권한 ${PrimaryUiLabels.mobileScopeLabelKo(it.scope)}$biometric", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         }
     }
 }
 
-private fun hostLabel(host: HostProfile): String =
-    host.baseUrl.substringAfter("://").substringBefore(":").substringBefore(".").ifBlank { host.displayName }
+private fun hostLabel(host: HostProfile): String = UiFormat.hostLabel(host.baseUrl, host.displayName)
 
 @Composable
 private fun FailureReasons(active: PairingFailureReason, detail: String) {

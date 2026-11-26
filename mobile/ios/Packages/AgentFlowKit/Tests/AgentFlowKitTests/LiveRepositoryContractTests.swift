@@ -670,4 +670,42 @@ final class LiveRepositoryContractTests: XCTestCase {
         let payload = try PairingUriParser.parse("afdesk-pair://v1?url=https://desk.tail.ts.net&code=afp_123&env=env-1")
         _ = try await store.exchangePairing(payload: payload, deviceLabel: "iPhone", biometricPublicKey: "a2V5")
     }
+
+    func testFetchEvidenceQueriesCanonicalQaEvidenceRoute() async throws {
+        let surface = try await makeSurface()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            switch url.path {
+            case "/api/af/state":
+                return (try self.response(url), Data(#"{"projects":[],"runs":[]}"#.utf8))
+            case "/api/snapshot":
+                return (try self.response(url), Data(#"{"sessions":[]}"#.utf8))
+            case "/api/qa-evidence":
+                let runId = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "runId" }?.value
+                XCTAssertEqual(runId, "run-qa-1")
+                return (
+                    try self.response(url),
+                    Data(#"{"records":[{"evidenceId":"qa-1","artifacts":[{"artifactId":"art-1","kind":"screenshot","mimeType":"image/png","sha256":"abcd1234","capturedAt":"2026-11-26T00:00:00Z"}]}]}"#.utf8)
+                )
+            default:
+                XCTFail("Unexpected endpoint called during fetchEvidence: \(url.path)")
+                throw URLError(.fileDoesNotExist)
+            }
+        }
+
+        let evidence = try await surface.fetchEvidence(
+            project: "proj-1",
+            run: "run-qa-1",
+            state: .readyToMerge,
+            title: "QA check",
+            pullRequests: []
+        )
+        XCTAssertEqual(evidence.visualItems.count, 1)
+        XCTAssertEqual(evidence.visualItems.first?.id, "art-1")
+        XCTAssertEqual(evidence.visualItems.first?.evidenceId, "qa-1")
+
+        let paths = MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path }
+        XCTAssertTrue(paths.contains("/api/qa-evidence"))
+        XCTAssertFalse(paths.contains("/api/harness-progress/qa-evidence"))
+    }
 }

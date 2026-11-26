@@ -1,6 +1,99 @@
 use std::ops::Range;
+use std::time::Duration;
+
+use gpui::{Context, Task};
 
 use crate::ime::{offset_from_utf16, utf16_len};
+
+pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+
+#[derive(Default)]
+pub struct CursorBlink {
+    visible: bool,
+    active: bool,
+    generation: u64,
+    task: Option<Task<()>>,
+}
+
+impl std::fmt::Debug for CursorBlink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CursorBlink")
+            .field("visible", &self.visible)
+            .field("active", &self.active)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl CursorBlink {
+    pub fn stop(&mut self) {
+        if self.active || self.visible {
+            self.active = false;
+            self.visible = false;
+            self.generation = self.generation.wrapping_add(1);
+            self.task = None;
+        }
+    }
+
+    pub fn sync<V: 'static>(
+        view: &mut V,
+        accessor: fn(&mut V) -> &mut Self,
+        should_blink: bool,
+        cx: &mut Context<V>,
+    ) -> bool {
+        let state = accessor(view);
+        if !should_blink {
+            state.stop();
+            return false;
+        }
+        if !state.active {
+            Self::arm(view, accessor, cx);
+        }
+        accessor(view).visible
+    }
+
+    pub fn touch<V: 'static>(
+        view: &mut V,
+        accessor: fn(&mut V) -> &mut Self,
+        cx: &mut Context<V>,
+    ) {
+        if accessor(view).active {
+            Self::arm(view, accessor, cx);
+        }
+    }
+
+    fn arm<V: 'static>(
+        view: &mut V,
+        accessor: fn(&mut V) -> &mut Self,
+        cx: &mut Context<V>,
+    ) {
+        let state = accessor(view);
+        state.active = true;
+        state.visible = true;
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CURSOR_BLINK_INTERVAL).await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        let blink = accessor(view);
+                        if !blink.active || blink.generation != generation {
+                            return false;
+                        }
+                        blink.visible = !blink.visible;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        accessor(view).task = Some(task);
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComposerBuffer {
@@ -172,6 +265,21 @@ impl ComposerBuffer {
         self.selected_range = end..end;
     }
 
+    pub fn select_all(&mut self) {
+        self.unmark_text();
+        self.selected_range = 0..self.text.len();
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let start = self.text.floor_char_boundary(self.selected_range.start.min(self.text.len()));
+        let end = self.text.floor_char_boundary(self.selected_range.end.min(self.text.len()));
+        if start >= end {
+            None
+        } else {
+            Some(self.text[start..end].to_string())
+        }
+    }
+
     pub fn take_for_send(&mut self) -> Option<String> {
         self.unmark_text();
         if self.text.trim().is_empty() {
@@ -228,8 +336,12 @@ impl ComposerBuffer {
     }
 
     fn splice_text(&mut self, range: Range<usize>, replacement: &str) {
-        let start = range.start.min(self.text.len());
-        let end = range.end.min(self.text.len()).max(start);
+        let start = self
+            .text
+            .floor_char_boundary(range.start.min(self.text.len()));
+        let end = self
+            .text
+            .floor_char_boundary(range.end.min(self.text.len()).max(start));
         self.text.replace_range(start..end, replacement);
     }
 }
@@ -311,5 +423,35 @@ mod tests {
         buf.move_end();
         buf.replace_text_in_range(None, "!");
         assert_eq!(buf.text(), "> 한\n글!");
+    }
+
+    #[test]
+    fn select_all_and_selected_text_preserve_multibyte_korean() {
+        let mut buf = ComposerBuffer::new();
+        buf.replace_text_in_range(None, "안녕하세요 AgentFlow");
+        assert_eq!(buf.selected_text(), None);
+        buf.select_all();
+        assert_eq!(buf.selected_text().as_deref(), Some("안녕하세요 AgentFlow"));
+    }
+
+    #[test]
+    fn windows_tsf_explicit_utf16_ranges_compose_and_commit_korean_safely() {
+        let mut buf = ComposerBuffer::new();
+        buf.replace_text_in_range(None, "안녕 😀 ");
+        let base_utf16 = utf16_len(buf.text());
+        assert_eq!(base_utf16, 6);
+
+        buf.replace_and_mark_text_in_range(Some(base_utf16..base_utf16), "ㅎ", Some(1..1));
+        assert_eq!(buf.text(), "안녕 😀 ㅎ");
+        assert_eq!(buf.marked_text_range_utf16(), Some(6..7));
+
+        buf.replace_and_mark_text_in_range(Some(6..7), "한", Some(1..1));
+        assert_eq!(buf.text(), "안녕 😀 한");
+        assert_eq!(buf.marked_text_range_utf16(), Some(6..7));
+
+        buf.replace_text_in_range(Some(6..7), "한글");
+        assert_eq!(buf.text(), "안녕 😀 한글");
+        assert!(!buf.is_composing());
+        assert_eq!(buf.selected_text_range_utf16(), 8..8);
     }
 }

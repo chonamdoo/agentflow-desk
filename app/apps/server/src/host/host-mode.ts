@@ -101,18 +101,23 @@ export function createDefaultResumeHelper(opts?: {
   };
 }
 
-const SESSION_SPAWN_PATH_RE = /^\/sessions\/[^/]+\/(?:fork|handoff|review|side-chat)$/;
-const BOT_RUN_START_PATH_RE = /^\/bots\/[^/]+\/runs$/;
-const BOT_ROUTINE_RUN_PATH_RE = /^\/bots\/[^/]+\/routines\/[^/]+\/run$/;
+const SESSION_WORKER_START_PATH_RE =
+  /^\/sessions\/[^/]+\/(?:fork|handoff|review|side-chat|messages|compact|queue\/[^/]+\/send-now)$/;
+const BOT_WORKER_START_PATH_RE =
+  /^\/bots\/[^/]+\/(?:runs|messages|routines\/[^/]+\/run|approvals\/[^/]+\/execute)$/;
+const BOT_TICKET_DISPATCH_PATH = "/bots/tickets/dispatch";
+const ORCHESTRATION_START_PATH_RE =
+  /^\/orchestration\/(?:orchestrator(?:\/(?:messages|start-fresh))?|home\/project-request|projects\/[^/]+\/pm(?:\/(?:messages|start-fresh))?)$/;
 
 export function isBootHoldBlockedStartPath(method: string, path: string): boolean {
   if (method.toUpperCase() !== "POST") return false;
   const subPath = path.startsWith("/api/") ? path.slice(4) : path;
   if (subPath === "/sessions" || subPath === "/sessions/") return true;
-  if (subPath === "/af/start") return true;
-  if (SESSION_SPAWN_PATH_RE.test(subPath)) return true;
-  if (BOT_RUN_START_PATH_RE.test(subPath)) return true;
-  if (BOT_ROUTINE_RUN_PATH_RE.test(subPath)) return true;
+  if (subPath === "/af/start" || subPath === "/af/publish") return true;
+  if (subPath === BOT_TICKET_DISPATCH_PATH) return true;
+  if (SESSION_WORKER_START_PATH_RE.test(subPath)) return true;
+  if (BOT_WORKER_START_PATH_RE.test(subPath)) return true;
+  if (ORCHESTRATION_START_PATH_RE.test(subPath)) return true;
   return false;
 }
 

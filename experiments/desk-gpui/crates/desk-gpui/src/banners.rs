@@ -1,0 +1,801 @@
+use desk_protocol::{AbortTarget, HostMode};
+use gpui::{
+    Div, FontWeight, Hsla, InteractiveElement, ParentElement, Styled, div, prelude::*, px, rgb,
+    rgba,
+};
+
+use crate::icons::{IconName, icon_svg};
+use crate::remote_attach::{RemoteAttachProgress, RemoteAttachStepState};
+use crate::surface_state::{ConnectionHealth, HostModeState, PinnedAbortEntry, RequestBanner};
+use crate::theme::{
+    StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, status_pill,
+    top_highlight_hairline,
+};
+
+/// Badge copy shown whenever a Mac-local-only feature is disabled in remote VM mode.
+pub const REMOTE_LOCAL_ONLY_BADGE: &str = "원격 VM 모드에서 비활성 (로컬 전용)";
+
+/// Renders the compact pill badge for Mac-local-only features disabled in remote VM mode.
+pub fn render_remote_local_only_badge(palette: &'static ThemePalette) -> Div {
+    let (fg, bg, border) = palette.badge_colors(StatusTone::Refusal);
+    div()
+        .relative()
+        .overflow_hidden()
+        .flex_shrink_0()
+        .px(px(9.0))
+        .py(px(3.0))
+        .rounded(px(radius::PILL))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .whitespace_nowrap()
+        .child(top_highlight_hairline(palette, false))
+        .child(REMOTE_LOCAL_ONLY_BADGE)
+}
+
+/// Renders the `<=15s` disconnect banner (`"연결 끊김 — hh:mm:ss 기준"`) when offline.
+pub fn render_disconnect_banner(
+    connection: &ConnectionHealth,
+    palette: &'static ThemePalette,
+    on_reconnect: impl Fn() + 'static,
+) -> Option<Div> {
+    let headline = connection.disconnect_banner_text()?;
+    let (action_bg, action_fg) = primary_action_style(palette, true);
+    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+    let detail = connection
+        .disconnect_reason
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|r| format!("상태를 바꾸는 버튼이 잠겼습니다 · {r}"))
+        .unwrap_or_else(|| "상태를 바꾸는 버튼이 잠겼습니다 · 연결을 확인해 주세요.".to_string());
+
+    Some(
+        div()
+            .relative()
+            .overflow_hidden()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(10.0))
+            .px(px(16.0))
+            .py(px(9.0))
+            .bg(danger_bg)
+            .border_b_1()
+            .border_color(danger_border)
+            .shadow(palette.lift_1())
+            .child(top_highlight_hairline(palette, false))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(icon_svg(IconName::Alert, 15.0, Hsla::from(danger_fg)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(danger_fg)
+                                    .child(headline),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .child(detail),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("disconnect-banner-reconnect-btn")
+                    .relative()
+                    .overflow_hidden()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(radius::MD))
+                    .bg(action_bg)
+                    .hover(|s| s.shadow(palette.lift_2()))
+                    .active(|s| s.shadow(palette.lift_1()))
+                    .shadow(palette.lift_1())
+                    .text_color(action_fg)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| on_reconnect())
+                    .child("다시 붙기"),
+            ),
+    )
+}
+
+/// Renders the global Host Mode banner (`boot-hold` / `quarantine` / `adopting`).
+pub fn render_host_mode_banner(
+    host_mode: &HostModeState,
+    connected: bool,
+    palette: &'static ThemePalette,
+    on_resume: impl Fn() + 'static,
+) -> Option<Div> {
+    match host_mode.mode {
+        HostMode::Normal => None,
+        HostMode::BootHold => {
+            let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
+            let (action_bg, action_fg) =
+                primary_action_style(palette, connected && !host_mode.resume_in_flight);
+            let can_click = connected && host_mode.can_resume && !host_mode.resume_in_flight;
+            let resume_label = if host_mode.resume_in_flight {
+                "재개 요청 중…"
+            } else {
+                "▶ 재개"
+            };
+            let mut banner = div()
+                .relative()
+                .overflow_hidden()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(12.0))
+                .px(px(16.0))
+                .py(px(10.0))
+                .bg(bg)
+                .border_b_1()
+                .border_color(border)
+                .shadow(palette.lift_1())
+                .child(top_highlight_hairline(palette, false))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(fg)
+                                .child("⏸"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child("재부팅 뒤 멈춰 있습니다 — 사람이 한 번 재개해야 합니다"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette.fg2))
+                                        .child("조회·취소·QA 승인은 됩니다. 새 작업 시작·봇 복구·루틴·미디어 되묻기는 재개 전까지 멈춰 있습니다."),
+                                )
+                                .when_some(host_mode.resume_error.clone(), |d, err| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(palette.failed))
+                                            .child(format!("재개 오류: {err}")),
+                                    )
+                                }),
+                        ),
+                );
+            if host_mode.can_resume {
+                banner = banner.child(
+                    div()
+                        .id("host-mode-resume-btn")
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::MD))
+                        .bg(action_bg)
+                        .when(can_click, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                        })
+                        .shadow(palette.lift_1())
+                        .text_color(action_fg)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .on_click(move |_, _, _| {
+                            if can_click {
+                                on_resume();
+                            }
+                        })
+                        .child(resume_label),
+                );
+            }
+            Some(banner)
+        }
+        HostMode::Quarantine => {
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            let reason = host_mode
+                .reason
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("데이터 볼륨 결속이 어긋났거나 모드 파일을 읽을 수 없습니다.");
+            Some(
+                div()
+                    .relative()
+                    .overflow_hidden()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(12.0))
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .bg(danger_bg)
+                    .border_b_1()
+                    .border_color(danger_border)
+                    .shadow(palette.lift_1())
+                    .child(top_highlight_hairline(palette, false))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon_svg(IconName::Alert, 15.0, Hsla::from(danger_fg)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(danger_fg)
+                                            .child("격리 (읽기 전용) — 데이터 볼륨이 이 기계의 것이 아닙니다"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(palette.fg2))
+                                            .child(format!(
+                                                "{reason} 재개로는 풀리지 않으며 VM 터미널에서 `codeden host adopt`로만 풉니다."
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(status_pill(palette, "⊘", "읽기 전용", StatusTone::Failed)),
+            )
+        }
+        HostMode::Adopting => {
+            let (fg, bg, border) = palette.badge_colors(StatusTone::Refusal);
+            Some(
+                div()
+                    .relative()
+                    .overflow_hidden()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(12.0))
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .shadow(palette.lift_1())
+                    .child(top_highlight_hairline(palette, false))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon_svg(IconName::Shield, 15.0, fg))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child("받는 중 (adopting) — 복원 정화 완료 대기"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(palette.fg2))
+                                            .child("VM 터미널에서 `codeden host adopt --commit`을 완료하면 재개 대기로 올라옵니다."),
+                                    ),
+                            ),
+                    )
+                    .child(status_pill(palette, "●", "받는 중", StatusTone::Refusal)),
+            )
+        }
+    }
+}
+
+/// Renders one Model 12 pinned abort request banner matching `ds-remote.html`.
+pub fn render_abort_request_banner(
+    entry: &PinnedAbortEntry,
+    connected: bool,
+    palette: &'static ThemePalette,
+    on_retry: impl Fn(String, AbortTarget) + 'static,
+) -> Option<Div> {
+    let headline = entry.banner.headline()?;
+    let detail = entry.banner.detail().unwrap_or("");
+    let target = entry.pinned_target.clone();
+    let target_desc = match &target {
+        AbortTarget::Run { run, .. } => format!("겨누는 대상 {run} · {}", entry.card_key),
+        AbortTarget::Request { request_id, .. } => {
+            format!("겨누는 대상 요청 {request_id} · {}", entry.card_key)
+        }
+    };
+
+    let (tone, leading_glyph, is_unknown_unfilled) = match &entry.banner {
+        RequestBanner::Requesting { .. } => (StatusTone::Running, "◐", false),
+        RequestBanner::Accepted { .. } => (StatusTone::Done, "✓", false),
+        RequestBanner::AbortingPendingDurability { .. } => (StatusTone::Needs, "⏸", false),
+        RequestBanner::Unknown { .. } => (StatusTone::Idle, "ⓘ", true),
+        RequestBanner::Rejected { .. } => (StatusTone::Refusal, "⊘", false),
+        RequestBanner::None => return None,
+    };
+
+    let (fg, bg, border) = if is_unknown_unfilled {
+        (
+            Hsla::from(rgb(palette.fg2)),
+            rgba(0x00000000),
+            rgba(palette.line2),
+        )
+    } else {
+        palette.badge_colors(tone)
+    };
+
+    let show_retry = matches!(
+        entry.banner,
+        RequestBanner::Unknown { .. } | RequestBanner::Rejected { .. }
+    );
+    let card_key_owned = entry.card_key.clone();
+    let target_for_retry = target.clone();
+    let (action_bg, action_fg) = primary_action_style(palette, connected);
+
+    let mut row = div()
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(px(radius::LG))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .when(!is_unknown_unfilled, |d| {
+            d.shadow(palette.lift_1())
+                .child(top_highlight_hairline(palette, false))
+        })
+        .flex()
+        .items_start()
+        .justify_between()
+        .flex_wrap()
+        .gap(px(12.0))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .items_start()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .pt(px(1.0))
+                        .flex_shrink_0()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(fg)
+                        .child(leading_glyph),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child(headline),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(palette.fg2))
+                                .child(detail),
+                        )
+                        .child(
+                            div()
+                                .mt(px(2.0))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(2.5))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.sunk))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(target_desc),
+                                ),
+                        ),
+                ),
+        );
+
+    if show_retry {
+        row = row.child(
+            div()
+                .id(gpui::SharedString::from(format!(
+                    "abort-retry-{}",
+                    entry.card_key
+                )))
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(radius::MD))
+                .bg(action_bg)
+                .when(connected, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.shadow(palette.lift_2()))
+                        .active(|s| s.shadow(palette.lift_1()))
+                })
+                .shadow(palette.lift_1())
+                .text_color(action_fg)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .on_click(move |_, _, _| {
+                    if connected {
+                        on_retry(card_key_owned.clone(), target_for_retry.clone());
+                    }
+                })
+                .child("같은 대상으로 다시 누르기"),
+        );
+    }
+
+    Some(row)
+}
+
+/// Renders the 4-step Remote Attach progress/error card matching `screen-remote.html`.
+pub fn render_remote_attach_card(
+    progress: &RemoteAttachProgress,
+    palette: &'static ThemePalette,
+    on_retry: impl Fn() + 'static,
+) -> Div {
+    let (action_bg, action_fg) = primary_action_style(palette, true);
+    let port_desc = progress
+        .local_port
+        .map(|p| format!("127.0.0.1:{p} → VM 붙기 포트"))
+        .unwrap_or_else(|| "빈 로컬 포트 → VM 붙기 포트(4327)".to_string());
+
+    let steps: [(&str, &str, String, &RemoteAttachStepState); 4] = [
+        (
+            "1",
+            "목적지 확인",
+            format!("{} · tailnet 안", progress.destination),
+            &progress.step_destination,
+        ),
+        (
+            "2",
+            "일회용 코드 받기",
+            "포워드 전용 키로 한 번 · 120초 · 한 번만".to_string(),
+            &progress.step_issue_code,
+        ),
+        ("3", "포워드 올리기", port_desc, &progress.step_forward),
+        (
+            "4",
+            "같은 서버인지 확인한 뒤 코드 보내기",
+            "인스턴스 번호와 판이 2단계의 값과 같을 때만".to_string(),
+            &progress.step_verify_exchange,
+        ),
+    ];
+
+    let mut card = div()
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .max_w(px(540.0))
+        .p(px(20.0))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_3())
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(top_highlight_hairline(palette, true))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(15.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child("원격 서버에 붙기"),
+                        )
+                        .child(
+                            div()
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg3))
+                                .child(format!("{} · 포워드 전용 키", progress.destination)),
+                        ),
+                )
+                .child(status_pill(
+                    palette,
+                    "●",
+                    format!("원격 VM · {}", progress.destination),
+                    StatusTone::Running,
+                )),
+        );
+
+    for (num, title, desc, state) in steps {
+        let (badge_glyph, badge_label, tone, err_msg) = match state {
+            RemoteAttachStepState::Pending => ("○", "대기", StatusTone::Idle, None),
+            RemoteAttachStepState::Active => ("●", "진행 중", StatusTone::Running, None),
+            RemoteAttachStepState::Done => ("✓", "완료", StatusTone::Done, None),
+            RemoteAttachStepState::Failed(msg) => {
+                ("!", "실패", StatusTone::Failed, Some(msg.as_str()))
+            }
+        };
+        let (step_fg, step_bg, step_border) = palette.badge_colors(tone);
+        let step_glyph = match state {
+            RemoteAttachStepState::Failed(_) => "!",
+            _ => num,
+        };
+        card = card.child(
+            div()
+                .relative()
+                .overflow_hidden()
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .shadow(palette.lift_1())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(top_highlight_hairline(palette, false))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .size(px(22.0))
+                                .flex_shrink_0()
+                                .rounded(px(radius::PILL))
+                                .bg(step_bg)
+                                .border_1()
+                                .border_color(step_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(step_fg)
+                                .child(step_glyph),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(if err_msg.is_some() {
+                                            rgb(palette.failed)
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .child(err_msg.unwrap_or(desc.as_str()).to_string()),
+                                ),
+                        ),
+                )
+                .child(status_pill(palette, badge_glyph, badge_label, tone)),
+        );
+    }
+
+    if let Some(notice) = &progress.fallback_prevented_notice {
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        card = card.child(
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(radius::LG))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .child(icon_svg(IconName::Alert, 14.0, Hsla::from(danger_fg)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .text_color(danger_fg)
+                        .child(notice.clone()),
+                ),
+        );
+    }
+
+    card.child(
+        div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(9.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(icon_svg(
+                IconName::Shield,
+                13.5,
+                Hsla::from(rgb(palette.fg3)),
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg3))
+                    .child("설치 토큰은 VM 밖으로 나오지 않습니다. 이 기계가 받는 것은 120초짜리 일회용 코드 하나뿐이며, 세션 쿠키는 메모리에만 둡니다."),
+            ),
+    )
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .pt(px(2.0))
+            .child(
+                div()
+                    .id("remote-attach-retry-btn")
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded(px(radius::MD))
+                    .bg(action_bg)
+                    .hover(|s| s.shadow(palette.lift_2()))
+                    .active(|s| s.shadow(palette.lift_1()))
+                    .shadow(palette.lift_1())
+                    .text_color(action_fg)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| on_retry())
+                    .child("다시 시도"),
+            ),
+    )
+}
+
+/// Renders the remote VM runtime notice bar for Bots, PM, and Orchestrator views.
+pub fn render_vm_runtime_notice(
+    surface_name: &str,
+    destination: &str,
+    host_mode: HostMode,
+    palette: &'static ThemePalette,
+) -> Div {
+    let mode_detail = match host_mode {
+        HostMode::Normal => {
+            format!(
+                "{surface_name} 실행과 저장소는 원격 VM({destination})에서 돕니다. Mac 로컬 전용 기능은 비활성입니다."
+            )
+        }
+        HostMode::BootHold => {
+            format!(
+                "{surface_name} — 재개 대기(boot-hold) 중이라 새 실행·자동 복구가 잠겨 있습니다."
+            )
+        }
+        HostMode::Quarantine => {
+            format!(
+                "{surface_name} — 격리(읽기 전용) 모드입니다. VM에서 `codeden host adopt`가 필요합니다."
+            )
+        }
+        HostMode::Adopting => {
+            format!("{surface_name} — 복원 정화(adopting) 중입니다.")
+        }
+    };
+    div()
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(16.0))
+        .py(px(8.0))
+        .bg(rgb(palette.s2))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(px(10.0))
+        .child(top_highlight_hairline(palette, false))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_size(px(11.5))
+                .text_color(rgb(palette.fg2))
+                .child(mode_detail),
+        )
+        .child(render_remote_local_only_badge(palette))
+}

@@ -31,6 +31,19 @@ export {
   verifyQaReportBinding,
 } from "./binding";
 export {
+  DEFAULT_QA_LEASE_SWEEP_INTERVAL_MS,
+  DEFAULT_QA_LEASE_TTL_MS,
+  type QaLeaseSweepResult,
+  QaNodeLeaseManager,
+  type QaNodeLeaseManagerOptions,
+  type QaNodeLeaseTargetInput,
+  type QaNodeRecord,
+  type QaNodeReportInput,
+  type QaNodeStartedResponse,
+  QaNodeUnauthorizedError,
+  type QaNodeUploadArtifactInput,
+} from "./node-lease";
+export {
   type AppQaBuildBindingMetadata,
   type AppQaCliExecutorOptions,
   buildAppQaRunArgs,

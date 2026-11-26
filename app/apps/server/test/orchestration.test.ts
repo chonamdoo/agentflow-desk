@@ -346,7 +346,7 @@ describe("orchestration (§8): role sessions, digest, tools, notices, conflicts"
     });
     const user = (await items(orchestrator.id)).find((r) => r.item.kind === "user_message");
     const text = user?.item.kind === "user_message" ? user.item.input.text : "";
-    expect(text).toContain('<codeden_status scope="all projects"');
+    expect(text).toContain('<agentflow_status scope="all projects"');
     expect(text).toContain("Need a decision on the audit");
     expect(text).toContain("Audit still running");
   });

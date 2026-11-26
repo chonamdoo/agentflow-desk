@@ -7,7 +7,7 @@ const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const ISSUE_TIMEOUT_MS = 10_000;
 const DESKTOP_ATTACH_SCOPE = "desktop:attach";
 
-export const SESSION_HELP = `Usage:
+const SESSION_HELP = `Usage:
   codeden session issue --scope desktop:attach [--json] [--home <dir>] [--port <n>]
 
 Options:

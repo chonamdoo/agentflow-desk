@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 /** Read and parse a JSON file; `undefined` when missing or unparsable. */
@@ -14,6 +14,11 @@ export function readJsonFile(file: string): unknown {
 export function writeJsonFile(file: string, value: unknown, mode?: number): void {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, mode ? { mode } : undefined);
+  writeFileSync(
+    tmp,
+    `${JSON.stringify(value, null, 2)}\n`,
+    mode !== undefined ? { mode } : undefined,
+  );
+  if (mode !== undefined && process.platform !== "win32") chmodSync(tmp, mode);
   renameSync(tmp, file);
 }

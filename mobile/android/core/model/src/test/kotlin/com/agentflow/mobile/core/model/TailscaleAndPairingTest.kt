@@ -155,4 +155,63 @@ class TailscaleAndPairingTest {
         val missingToken = PairingUriParser.parse("agentflow://pair?host=https://desk.tail9f.ts.net")
         assertTrue(missingToken is PairingParseResult.Failure)
     }
+
+    @Test
+    fun validatesBracketedAndBareIpv6LoopbackWithAndWithoutPort() {
+        val bracketedWithPort = TailscaleHostValidator.validateEndpoint(
+            "[::1]:4317",
+            requiresBearerAuth = true,
+        )
+        assertTrue(bracketedWithPort is HostValidationResult.Valid)
+        bracketedWithPort as HostValidationResult.Valid
+        assertEquals("http://[::1]:4317", bracketedWithPort.normalizedBaseUrl)
+        assertEquals("[::1]", bracketedWithPort.host)
+        assertEquals(4317, bracketedWithPort.port)
+        assertEquals(TailscaleTransportKind.LAN_FALLBACK, bracketedWithPort.transportKind)
+
+        val bracketedNoPort = TailscaleHostValidator.validateEndpoint(
+            "[::1]",
+            requiresBearerAuth = true,
+        )
+        assertTrue(bracketedNoPort is HostValidationResult.Valid)
+        bracketedNoPort as HostValidationResult.Valid
+        assertEquals("http://[::1]", bracketedNoPort.normalizedBaseUrl)
+        assertEquals(80, bracketedNoPort.port)
+
+        val bareIpv6 = TailscaleHostValidator.validateEndpoint(
+            "::1",
+            requiresBearerAuth = true,
+        )
+        assertTrue(bareIpv6 is HostValidationResult.Valid)
+        bareIpv6 as HostValidationResult.Valid
+        assertEquals("http://[::1]", bareIpv6.normalizedBaseUrl)
+        assertEquals(80, bareIpv6.port)
+
+        val explicitHttpIpv6 = TailscaleHostValidator.validateEndpoint(
+            "http://[::1]:4317",
+            requiresBearerAuth = true,
+        )
+        assertTrue(explicitHttpIpv6 is HostValidationResult.Valid)
+        explicitHttpIpv6 as HostValidationResult.Valid
+        assertEquals("http://[::1]:4317", explicitHttpIpv6.normalizedBaseUrl)
+        assertEquals(4317, explicitHttpIpv6.port)
+    }
+
+    @Test
+    fun preservesValidHttpLanFallbackAlongsideHttpsTailscaleHostAndDropsPublicLanHost() {
+        val uriWithHttpLan = "agentflow://pair?tailscaleHost=https%3A%2F%2Fdesk.tail9f.ts.net&lanHost=http%3A%2F%2F192.168.1.42%3A4317&token=tok_live_123"
+        val parsed = PairingUriParser.parse(uriWithHttpLan)
+        assertTrue(parsed is PairingParseResult.Success)
+        val payload = (parsed as PairingParseResult.Success).payload
+        assertEquals("https://desk.tail9f.ts.net", payload.primaryBaseUrl)
+        assertEquals("https://desk.tail9f.ts.net", payload.tailscaleHost)
+        assertEquals("http://192.168.1.42:4317", payload.lanHost)
+
+        val uriWithPublicLan = "agentflow://pair?tailscaleHost=https%3A%2F%2Fdesk.tail9f.ts.net&lanHost=http%3A%2F%2Fevil.example.com%3A4317&token=tok_live_123"
+        val parsedPublicLan = PairingUriParser.parse(uriWithPublicLan)
+        assertTrue(parsedPublicLan is PairingParseResult.Success)
+        val publicLanPayload = (parsedPublicLan as PairingParseResult.Success).payload
+        assertEquals("https://desk.tail9f.ts.net", publicLanPayload.primaryBaseUrl)
+        assertNull(publicLanPayload.lanHost)
+    }
 }

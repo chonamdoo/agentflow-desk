@@ -149,10 +149,18 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
   return (
     <div
       data-testid={`af-inbox-entry-${item.id}`}
-      className="space-y-3 rounded-[var(--r-xl,16px)] border bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
-      style={{
-        borderColor: `color-mix(in oklch, var(--${tone}) 30%, var(--line, var(--border)))`,
-      }}
+      className={
+        tone === "needs"
+          ? "ds-amber-rim ds-card-enter space-y-3 rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))] p-4 transition-[transform,box-shadow] duration-[var(--dur-2)] ease-[var(--e-spring)] hover:-translate-y-px"
+          : "ds-lift-1 ds-card-enter space-y-3 rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))] p-4 transition-[transform,box-shadow] duration-[var(--dur-2)] ease-[var(--e-spring)] hover:-translate-y-px hover:shadow-[var(--lift-2)]"
+      }
+      style={
+        tone === "needs"
+          ? undefined
+          : {
+              boxShadow: `inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--${tone}) 30%, var(--line, var(--border))), var(--lift-1)`,
+            }
+      }
     >
       <div className="flex flex-wrap items-center gap-2">
         <Badge tone={tone}>{kindLabel(item.kind)}</Badge>

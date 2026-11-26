@@ -39,8 +39,23 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
     private let reconnectPolicy: AgUiReconnectPolicy
     private let maxFrameBytes: Int
 
+    public static func makeStreamSessionConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = .infinity
+        config.timeoutIntervalForResource = .infinity
+        return config
+    }
+
+    public static func makeStreamSession() -> URLSession {
+        URLSession(configuration: makeStreamSessionConfiguration())
+    }
+
+    public static func isFatalHTTPStatus(_ statusCode: Int) -> Bool {
+        (400..<500).contains(statusCode) && statusCode != 429
+    }
+
     public init(
-        session: URLSession = .shared,
+        session: URLSession = URLSessionAgUiStreamClient.makeStreamSession(),
         reconnectPolicy: AgUiReconnectPolicy = AgUiReconnectPolicy(),
         maxFrameBytes: Int = SseLineParser.defaultMaxFrameBytes
     ) {
@@ -56,11 +71,13 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
         return AsyncStream { continuation in
             let task = Task {
                 var attempt = 0
+                var terminatedWithFailure = false
                 while !Task.isCancelled {
                     continuation.yield(.status(attempt == 0 ? .connecting : .reconnecting(attempt: attempt)))
                     do {
                         var request = URLRequest(url: url)
                         request.httpMethod = "GET"
+                        request.timeoutInterval = .infinity
                         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                         if let bearerToken, !bearerToken.isEmpty {
@@ -68,11 +85,19 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                         }
 
                         let (bytes, response) = try await session.bytes(for: request)
-                        guard let http = response as? HTTPURLResponse,
-                              (200..<300).contains(http.statusCode) else {
-                            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+                        guard let http = response as? HTTPURLResponse else {
                             throw URLError(.badServerResponse, userInfo: [
-                                NSLocalizedDescriptionKey: "AG-UI stream returned HTTP \(statusCode)"
+                                NSLocalizedDescriptionKey: "AG-UI stream returned invalid HTTP response"
+                            ])
+                        }
+                        if Self.isFatalHTTPStatus(http.statusCode) {
+                            terminatedWithFailure = true
+                            continuation.yield(.status(.failed("AG-UI stream returned HTTP \(http.statusCode)")))
+                            break
+                        }
+                        guard (200..<300).contains(http.statusCode) else {
+                            throw URLError(.badServerResponse, userInfo: [
+                                NSLocalizedDescriptionKey: "AG-UI stream returned HTTP \(http.statusCode)"
                             ])
                         }
 
@@ -97,6 +122,7 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                         if Task.isCancelled { break }
                         attempt += 1
                         if attempt > policy.maxAttempts {
+                            terminatedWithFailure = true
                             continuation.yield(.status(.failed("Stream closed after retries")))
                             break
                         }
@@ -105,11 +131,13 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                     } catch is CancellationError {
                         break
                     } catch let parserError as SseParserError {
+                        terminatedWithFailure = true
                         continuation.yield(.status(.failed(parserError.localizedDescription)))
                         break
                     } catch {
                         attempt += 1
                         if attempt > policy.maxAttempts {
+                            terminatedWithFailure = true
                             continuation.yield(.status(.failed(error.localizedDescription)))
                             break
                         }
@@ -117,7 +145,9 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                         try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     }
                 }
-                continuation.yield(.status(.disconnected))
+                if !terminatedWithFailure {
+                    continuation.yield(.status(.disconnected))
+                }
                 continuation.finish()
             }
 

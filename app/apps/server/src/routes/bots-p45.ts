@@ -267,9 +267,11 @@ const RegisterMcpConnectorBodySchema = z
   .strict();
 
 function isReadOnlyActor(actor: BotsP45Actor): boolean {
-  return (
-    actor.kind === "mobile_readonly" || actor.readonly === true || actor.scope === "mobile:readonly"
-  );
+  if (actor.readonly === true) return true;
+  if (actor.scope && actor.scope !== "mobile:standard" && actor.scope !== "desktop:attach") {
+    return true;
+  }
+  return actor.kind !== "desktop_owner" && actor.kind !== "mobile_owner";
 }
 
 function hasTable(db: DatabaseSync, tableName: string): boolean {

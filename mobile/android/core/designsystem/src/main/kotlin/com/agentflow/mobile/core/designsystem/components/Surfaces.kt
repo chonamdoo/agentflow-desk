@@ -1,8 +1,12 @@
 package com.agentflow.mobile.core.designsystem.components
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,12 +27,18 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.SnackbarData
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.SnackbarVisuals
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -36,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -46,6 +57,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -54,6 +66,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.StatusTone
@@ -148,20 +161,59 @@ fun DsCard(
     onClick: (() -> Unit)? = null,
     selected: Boolean = false,
     contentPadding: Int = 14,
+    borderColorOverride: Color? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (onClick != null && pressed) AgentFlowMotion.PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "card-press-scale",
+    )
+    val elevationState = animateDpAsState(
+        targetValue = when {
+            onClick != null && pressed -> 1.dp
+            selected -> 6.dp
+            else -> 2.dp
+        },
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "card-elevation",
+    )
     val bgColor = if (selected) tokens.s2 else tokens.s1
     val highlight = if (selected) tokens.hl2 else tokens.hl
-    val borderColor = if (selected) tokens.fg.copy(alpha = 0.30f) else tokens.line
+    val borderColor = borderColorOverride ?: if (selected) tokens.fg.copy(alpha = 0.30f) else tokens.line
+    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF12151B).copy(alpha = 0.14f)
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                val scale = scaleState.value
+                scaleX = scale
+                scaleY = scale
+                shadowElevation = elevationState.value.toPx()
+                this.shape = shape
+                clip = false
+                ambientShadowColor = shadowColor
+                spotShadowColor = shadowColor
+            }
             .clip(shape)
             .background(bgColor, shape)
             .innerTopHighlight(highlightColor = highlight, shape = shape, borderColor = borderColor)
-            .let { if (onClick != null) it.clickable(role = Role.Button, onClick = onClick) else it }
+            .let { base ->
+                if (onClick != null) {
+                    base.clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = onClick,
+                    )
+                } else {
+                    base
+                }
+            }
             .padding(contentPadding.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         content = content,
@@ -388,7 +440,7 @@ fun DsSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, enabled: B
 fun CollapsibleDiagnosticsCard(
     entries: List<AuthorityEntry>,
     modifier: Modifier = Modifier,
-    title: String = "진단",
+    title: String = "문제 해결 정보",
     subtitle: String = "기술 식별자·원문 영수증 보기",
     footer: (@Composable () -> Unit)? = null,
 ) {
@@ -416,7 +468,7 @@ fun CollapsibleDiagnosticsCard(
             }
             Icon(
                 if (expanded) DsIcons.ChevronDown else DsIcons.Chevron,
-                contentDescription = if (expanded) "진단 접기" else "진단 펼치기",
+                contentDescription = if (expanded) "문제 해결 정보 접기" else "문제 해결 정보 펼치기",
                 tint = tokens.fg3,
                 modifier = Modifier.size(18.dp),
             )
@@ -450,13 +502,30 @@ fun HeaderActionButton(
     val tokens = AgentFlowTokens.colors
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     val horizontalPadding = if (label != null) 14.dp else 13.dp
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "header-action-scale",
+    )
     Row(
         modifier = modifier
+            .graphicsLayer {
+                val scale = scaleState.value
+                scaleX = scale
+                scaleY = scale
+            }
             .heightIn(min = 44.dp)
             .clip(pillShape)
             .background(container, pillShape)
             .innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = border)
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
             .padding(horizontal = horizontalPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -472,6 +541,7 @@ fun HeaderActionButton(
     }
 }
 
+@Immutable
 data class TabSpec(val label: String, val icon: ImageVector, val badgeCount: Int = 0)
 
 @Composable
@@ -524,30 +594,128 @@ fun AgentFlowTabBar(
     }
 }
 
-/** Snackbar drawn on the action colour, with the receipt check and an optional action such as 취소. */
-@Composable
-fun AgentFlowSnackbar(data: SnackbarData) {
-    SnackbarSurface(message = data.visuals.message, actionLabel = data.visuals.actionLabel, onAction = { data.performAction() })
+enum class SnackbarTone { SUCCESS, ERROR, INFO }
+
+class AgentFlowSnackbarVisuals(
+    override val message: String,
+    val tone: SnackbarTone = SnackbarTone.SUCCESS,
+    override val actionLabel: String? = null,
+    override val withDismissAction: Boolean = false,
+    override val duration: SnackbarDuration = SnackbarDuration.Short,
+) : SnackbarVisuals
+
+suspend fun SnackbarHostState.showAgentFlowSnackbar(
+    message: String,
+    tone: SnackbarTone = inferSnackbarTone(message),
+    actionLabel: String? = null,
+    duration: SnackbarDuration = SnackbarDuration.Short,
+): SnackbarResult = showSnackbar(
+    AgentFlowSnackbarVisuals(
+        message = message,
+        tone = tone,
+        actionLabel = actionLabel,
+        duration = duration,
+    ),
+)
+
+fun inferSnackbarTone(message: String): SnackbarTone {
+    val normalized = message.trim()
+    val errorKeywords = listOf(
+        "잘못된",
+        "실패",
+        "오류",
+        "거부",
+        "못했습니다",
+        "할 수 없습니다",
+        "불가",
+        "만료",
+        "차단",
+        "금지",
+        "찾을 수 없습니다",
+        "유효하지 않",
+        "HTTP 4",
+        "HTTP 5",
+    )
+    return if (errorKeywords.any { normalized.contains(it, ignoreCase = true) }) {
+        SnackbarTone.ERROR
+    } else {
+        SnackbarTone.SUCCESS
+    }
 }
 
-/** The snackbar itself, also used by the 버튼·결과 코드 reference screen. */
 @Composable
-fun SnackbarSurface(message: String, actionLabel: String?, onAction: () -> Unit, modifier: Modifier = Modifier) {
+fun AgentFlowSnackbar(data: SnackbarData) {
+    val tone = (data.visuals as? AgentFlowSnackbarVisuals)?.tone ?: inferSnackbarTone(data.visuals.message)
+    SnackbarSurface(
+        message = data.visuals.message,
+        actionLabel = data.visuals.actionLabel,
+        onAction = { data.performAction() },
+        tone = tone,
+    )
+}
+
+@Composable
+fun SnackbarSurface(
+    message: String,
+    actionLabel: String?,
+    onAction: () -> Unit,
+    modifier: Modifier = Modifier,
+    tone: SnackbarTone = SnackbarTone.SUCCESS,
+) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(AgentFlowRadius.md)
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val containerColor = when (tone) {
+        SnackbarTone.SUCCESS -> tokens.action
+        SnackbarTone.ERROR -> tokens.s3
+        SnackbarTone.INFO -> tokens.s3
+    }
+    val contentColor = when (tone) {
+        SnackbarTone.SUCCESS -> tokens.actionInk
+        SnackbarTone.ERROR -> tokens.fg
+        SnackbarTone.INFO -> tokens.fg
+    }
+    val iconVector = when (tone) {
+        SnackbarTone.SUCCESS -> DsIcons.Check
+        SnackbarTone.ERROR -> DsIcons.Warning
+        SnackbarTone.INFO -> DsIcons.Info
+    }
+    val iconTint = when (tone) {
+        SnackbarTone.SUCCESS -> tokens.actionInk
+        SnackbarTone.ERROR -> tokens.failed
+        SnackbarTone.INFO -> tokens.fg2
+    }
+    val borderColor = when (tone) {
+        SnackbarTone.SUCCESS -> null
+        SnackbarTone.ERROR -> tokens.failed.copy(alpha = 0.48f)
+        SnackbarTone.INFO -> tokens.line2
+    }
+    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF12151B).copy(alpha = 0.18f)
     Row(
         modifier = modifier
             .padding(horizontal = 16.dp, vertical = 8.dp)
             .fillMaxWidth()
             .heightIn(min = 52.dp)
-            .background(tokens.action, shape)
-            .padding(start = 16.dp, end = if (actionLabel != null) 4.dp else 16.dp),
+            .shadow(elevation = 8.dp, shape = shape, ambientColor = shadowColor, spotColor = shadowColor)
+            .clip(shape)
+            .background(containerColor, shape)
+            .let { base ->
+                if (borderColor != null) {
+                    base.innerTopHighlight(highlightColor = tokens.hl2, shape = shape, borderColor = borderColor)
+                } else {
+                    base
+                }
+            }
+            .padding(start = 16.dp, end = if (actionLabel != null) 4.dp else 16.dp, top = 10.dp, bottom = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(DsIcons.Check, null, tint = tokens.actionInk, modifier = Modifier.size(20.dp))
-            Text(message, style = MaterialTheme.typography.bodyMedium, color = tokens.actionInk)
+        Row(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(iconVector, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
+            Text(message, style = MaterialTheme.typography.bodyMedium, color = contentColor)
         }
         if (actionLabel != null) {
             Box(
@@ -556,7 +724,7 @@ fun SnackbarSurface(message: String, actionLabel: String?, onAction: () -> Unit,
                     .clickable(role = Role.Button, onClick = onAction)
                     .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center,
-            ) { Text(actionLabel, style = MaterialTheme.typography.titleMedium, color = tokens.actionInk) }
+            ) { Text(actionLabel, style = MaterialTheme.typography.titleMedium, color = contentColor) }
         }
     }
 }

@@ -83,6 +83,7 @@ pub fn apply_domain_event(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> Ap
         "automation.saved" => apply_value_upsert(&mut snapshot.automations, &raw.payload, "automation"),
         "automation.deleted" => apply_automation_deleted(snapshot, &raw.payload),
         "settings.updated" => apply_settings_updated(snapshot, &raw.payload),
+        "host.mode_changed" => apply_host_mode_changed(snapshot, &raw.payload),
         _ => false,
     };
 
@@ -393,6 +394,17 @@ fn apply_settings_updated(snapshot: &mut Snapshot, payload: &Value) -> bool {
         return false;
     };
     snapshot.settings = parsed.settings;
+    true
+}
+
+fn apply_host_mode_changed(snapshot: &mut Snapshot, payload: &Value) -> bool {
+    let Some(mode_val) = payload.get("mode") else {
+        return false;
+    };
+    let Ok(mode) = serde_json::from_value::<crate::types::HostMode>(mode_val.clone()) else {
+        return false;
+    };
+    snapshot.host_mode = Some(mode);
     true
 }
 

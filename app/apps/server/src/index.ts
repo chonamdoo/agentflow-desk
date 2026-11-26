@@ -10,6 +10,7 @@ export {
   checkAfStartup,
   createAfInvoker,
   defaultTimeoutMs,
+  isPublishAfCall,
   resetDefaultAfInvoker,
   runAfBootstrap,
   scopeExecArgv,
@@ -30,6 +31,25 @@ export {
   ProjectionDb,
   projectionDbPath,
 } from "./af/projection-db";
+export {
+  AFDESK_DATA_VOLUME_ROOT_ENV,
+  CODEDEN_GIT_CREDENTIAL_FILE_ENV,
+  DEFAULT_DATA_VOLUME_ROOT,
+  DEFAULT_PUBLISH_GIT_SCOPE,
+  DEFAULT_PUBLISH_GIT_USERNAME,
+  type LoadPublishCredentialOptions,
+  loadPublishCredential,
+  PUBLISH_CREDENTIAL_REDACTION,
+  PUBLISH_GIT_PASSWORD_ENV,
+  PUBLISH_GIT_USERNAME_ENV,
+  type PublishCredentialConfig,
+  PublishCredentialError,
+  type PublishCredentialErrorCode,
+  type PublishCredentialHandle,
+  resolvePublishCredentialFilePath,
+  type ValidatedPublishCredentialPath,
+  validatePublishCredentialPath,
+} from "./af/publish-credential";
 export {
   type AfToolDiagnostic,
   AfToolsError,
@@ -111,6 +131,18 @@ export {
 } from "./network/ssh-attach";
 export { PasswordRuleError, RemoteAccessStore } from "./network/store";
 export { ensureHome, type HomePaths, homePaths, resolveHome } from "./paths";
+export {
+  DEFAULT_QA_LEASE_SWEEP_INTERVAL_MS,
+  DEFAULT_QA_LEASE_TTL_MS,
+  type QaLeaseSweepResult,
+  QaNodeLeaseManager,
+  type QaNodeLeaseManagerOptions,
+  type QaNodeLeaseTargetInput,
+  type QaNodeRecord,
+  type QaNodeReportInput,
+  type QaNodeStartedResponse,
+  type QaNodeUploadArtifactInput,
+} from "./qa";
 export {
   type BotEventStoreSink,
   BotRealtimeBroadcaster,

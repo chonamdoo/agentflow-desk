@@ -125,7 +125,7 @@ public struct GlobalHaltUseCase: Sendable {
 
     public func engage(reason: String) async throws -> EstopState {
         let cleaned = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalReason = cleaned.isEmpty ? "모바일에서 전체 정지" : cleaned
+        let finalReason = cleaned.isEmpty ? "모바일에서 전체 봇 멈춤" : cleaned
         return try await repository.engageEstop(reason: finalReason)
     }
 
@@ -133,7 +133,7 @@ public struct GlobalHaltUseCase: Sendable {
     /// signature. A refused challenge never reaches the prompt; a cancelled prompt sends nothing.
     public func release() async throws -> EstopState {
         let challenge = try await repository.requestReleaseChallenge()
-        switch await signer.sign(payload: challenge.signingPayload, reason: "전체 정지를 해제합니다") {
+        switch await signer.sign(payload: challenge.signingPayload, reason: "전체 봇 멈춤을 해제합니다") {
         case .success(let signature):
             return try await repository.releaseEstop(challengeId: challenge.id, biometricSignature: signature)
         case .failure(let error):

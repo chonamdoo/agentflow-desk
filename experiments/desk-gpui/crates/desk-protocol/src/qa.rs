@@ -1,0 +1,415 @@
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::client::{DeskClient, decode_json_response};
+use crate::error::DeskError;
+
+/// Target mobile platform for a QA job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QaPlatform {
+    Android,
+    Ios,
+}
+
+impl QaPlatform {
+    /// Wire path segment for REST routes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Android => "android",
+            Self::Ios => "ios",
+        }
+    }
+
+    /// Display label for UI cards.
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Android => "Android",
+            Self::Ios => "iOS",
+        }
+    }
+}
+
+/// Lifecycle state of a QA request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QaRequestState {
+    Draft,
+    Approved,
+    Closed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Lifecycle state of a single `(requestId, platform, attempt)` QA job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QaJobState {
+    Queued,
+    Leased,
+    Running,
+    Reported,
+    Unknown,
+    Cancelled,
+}
+
+/// Reported verdict of a QA job. Always decoupled from `af` `run.done`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QaVerdict {
+    #[serde(rename = "PASS")]
+    Pass,
+    #[serde(rename = "FAIL")]
+    Fail,
+    #[serde(rename = "BLOCKED")]
+    Blocked,
+    #[serde(rename = "unknown", other)]
+    Unknown,
+}
+
+impl QaVerdict {
+    /// Always `false`: QA verdicts never satisfy or mutate `af` `run.done`.
+    pub const fn is_af_run_done(self) -> bool {
+        false
+    }
+}
+
+/// Outcome of a single test case within a QA job report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaTestOutcome {
+    pub id: String,
+    pub status: QaVerdict,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Structured binding and test result payload recorded for a QA attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaJobResult {
+    pub status: QaVerdict,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub built_commit_sha: String,
+    #[serde(default)]
+    pub artifact_sha256: String,
+    #[serde(default)]
+    pub installed_sha256: String,
+    #[serde(default)]
+    pub app_qa_run_id: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub required_test_ids: Vec<String>,
+    #[serde(default)]
+    pub tests: Vec<QaTestOutcome>,
+    #[serde(default)]
+    pub failed_step: Option<String>,
+    #[serde(default)]
+    pub result_sha256: String,
+    #[serde(default)]
+    pub is_af_run_done: bool,
+}
+
+/// Evidence artifact belonging strictly to a single `(requestId, platform, attempt)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaArtifact {
+    pub artifact_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub rel_path: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub platform: Option<QaPlatform>,
+    #[serde(default)]
+    pub attempt: Option<u32>,
+}
+
+/// Single execution attempt for one platform in a QA request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaAttempt {
+    pub platform: QaPlatform,
+    pub attempt: u32,
+    pub state: QaJobState,
+    #[serde(default)]
+    pub cause: String,
+    #[serde(default)]
+    pub cancel_requested_at: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub result: Option<QaJobResult>,
+    #[serde(default)]
+    pub artifacts: Vec<QaArtifact>,
+}
+
+/// Mobile QA request bound to a specific `af` run and PR commit SHA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaRequest {
+    pub request_id: String,
+    pub project_id: String,
+    pub af_run: String,
+    #[serde(default)]
+    pub card_key: Option<String>,
+    #[serde(default)]
+    pub af_request_id: Option<String>,
+    pub commit_sha: String,
+    pub suite_id: String,
+    #[serde(default)]
+    pub suite_version: String,
+    #[serde(default)]
+    pub required_platforms: Vec<QaPlatform>,
+    #[serde(default)]
+    pub payload_sha256: String,
+    pub state: QaRequestState,
+    #[serde(default)]
+    pub approved_by: Option<String>,
+    #[serde(default)]
+    pub approved_at: Option<String>,
+    #[serde(default)]
+    pub attempts: Vec<QaAttempt>,
+    #[serde(default)]
+    pub is_af_run_done: bool,
+}
+
+/// Request body for `POST /api/qa/requests`.
+///
+/// Server derives `commitSha` strictly from the `af` projection `prs[].sha`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateQaRequestBody {
+    pub request_id: String,
+    pub project_id: String,
+    pub af_run: String,
+    pub suite_id: String,
+    pub required_platforms: Vec<QaPlatform>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApproveQaRequestBody<'a> {
+    expected_payload_sha256: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QaRequestsEnvelope {
+    requests: Vec<QaRequest>,
+}
+
+impl DeskClient {
+    /// Calls `GET /api/qa/requests` with optional `projectId` and `afRun` filters.
+    pub async fn list_qa_requests(
+        &self,
+        project_id: Option<&str>,
+        af_run: Option<&str>,
+    ) -> Result<Vec<QaRequest>, DeskError> {
+        let mut url = self.config().http_url("api/qa/requests")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("projectId", pid);
+            }
+            if let Some(run) = af_run.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("afRun", run);
+            }
+        }
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let env: QaRequestsEnvelope = decode_json_response(response).await?;
+        Ok(env.requests)
+    }
+
+    /// Calls `GET /api/qa/requests/:requestId`.
+    pub async fn get_qa_request(&self, request_id: &str) -> Result<QaRequest, DeskError> {
+        let url = self.qa_request_url(request_id, &[])?;
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Calls `POST /api/qa/requests`.
+    pub async fn create_qa_request(
+        &self,
+        body: &CreateQaRequestBody,
+    ) -> Result<QaRequest, DeskError> {
+        if body.request_id.trim().is_empty()
+            || body.project_id.trim().is_empty()
+            || body.af_run.trim().is_empty()
+            || body.suite_id.trim().is_empty()
+        {
+            return Err(DeskError::InvalidConfig(
+                "create_qa_request requires non-empty request_id, project_id, af_run, and suite_id"
+                    .to_string(),
+            ));
+        }
+        let url = self.config().http_url("api/qa/requests")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Calls `POST /api/qa/requests/:requestId/approve` with expected `payloadSha256`.
+    pub async fn approve_qa_request(
+        &self,
+        request_id: &str,
+        expected_payload_sha256: &str,
+    ) -> Result<QaRequest, DeskError> {
+        if expected_payload_sha256.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "expected_payload_sha256 must not be empty".to_string(),
+            ));
+        }
+        let url = self.qa_request_url(request_id, &["approve"])?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&ApproveQaRequestBody {
+                expected_payload_sha256,
+            })
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Calls `POST /api/qa/requests/:requestId/jobs/:platform/:attempt/cancel`.
+    pub async fn cancel_qa_job(
+        &self,
+        request_id: &str,
+        platform: QaPlatform,
+        attempt: u32,
+    ) -> Result<QaAttempt, DeskError> {
+        let attempt_str = attempt.to_string();
+        let url = self.qa_request_url(
+            request_id,
+            &["jobs", platform.as_str(), &attempt_str, "cancel"],
+        )?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Calls `POST /api/qa/requests/:requestId/jobs/:platform/rerun`.
+    pub async fn rerun_qa_job(
+        &self,
+        request_id: &str,
+        platform: QaPlatform,
+    ) -> Result<QaAttempt, DeskError> {
+        let url = self.qa_request_url(request_id, &["jobs", platform.as_str(), "rerun"])?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    fn qa_request_url(&self, request_id: &str, tail: &[&str]) -> Result<Url, DeskError> {
+        let trimmed = request_id.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
+            return Err(DeskError::InvalidConfig(
+                "request_id must be a non-empty single path segment".to_string(),
+            ));
+        }
+        let mut url = self.config().http_url("api/qa/requests")?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?;
+            segs.push(trimmed);
+            for part in tail {
+                segs.push(part);
+            }
+        }
+        Ok(url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qa_wire_types_roundtrip_and_never_claim_af_run_done() {
+        let raw = r#"{
+            "requestId": "qa-req-1",
+            "projectId": "proj-1",
+            "afRun": "run-91c4",
+            "cardKey": "card:142",
+            "commitSha": "7c1e4d9",
+            "suiteId": "af-mobile-smoke",
+            "suiteVersion": "v4",
+            "requiredPlatforms": ["android", "ios"],
+            "payloadSha256": "c81b7f20ae44",
+            "state": "approved",
+            "approvedBy": "desktop_owner",
+            "attempts": [{
+                "platform": "android",
+                "attempt": 1,
+                "state": "reported",
+                "cause": "initial",
+                "result": {
+                    "status": "PASS",
+                    "builtCommitSha": "7c1e4d9",
+                    "artifactSha256": "aaa111",
+                    "installedSha256": "aaa111",
+                    "appQaRunId": "dq-qa-req-1-android-1",
+                    "deviceId": "pixel7_api34_afqa",
+                    "deviceName": "Pixel 7",
+                    "osVersion": "Android 14",
+                    "requiredTestIds": ["smoke.launch"],
+                    "tests": [{"id": "smoke.launch", "status": "PASS"}],
+                    "resultSha256": "res-sha"
+                },
+                "artifacts": [{
+                    "artifactId": "art-1",
+                    "kind": "summary_json",
+                    "relPath": "requests/qa-req-1/android/1/summary.json",
+                    "sha256": "art-sha",
+                    "bytes": 1024
+                }]
+            }]
+        }"#;
+        let parsed: QaRequest = serde_json::from_str(raw).expect("parse qa request");
+        assert_eq!(parsed.state, QaRequestState::Approved);
+        assert_eq!(parsed.required_platforms, vec![QaPlatform::Android, QaPlatform::Ios]);
+        assert!(!parsed.is_af_run_done);
+        let attempt = &parsed.attempts[0];
+        assert_eq!(attempt.state, QaJobState::Reported);
+        let result = attempt.result.as_ref().expect("result");
+        assert_eq!(result.status, QaVerdict::Pass);
+        assert!(!result.status.is_af_run_done());
+        assert!(!result.is_af_run_done);
+    }
+}

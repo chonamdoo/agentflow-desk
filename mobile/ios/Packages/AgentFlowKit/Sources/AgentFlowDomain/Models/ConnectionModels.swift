@@ -26,6 +26,10 @@ public enum MobileScope: String, CaseIterable, Codable, Sendable, Equatable, Has
     case standard = "mobile:standard"
     case readonly = "mobile:readonly"
 
+    public var canMutateQaAndHost: Bool {
+        self == .standard
+    }
+
     public var localizedLabelKo: String {
         switch self {
         case .standard: return "승인·검토"
@@ -89,13 +93,14 @@ public struct RemoteHostProfile: Identifiable, Codable, Sendable, Equatable, Has
     public static func canonicalProfileId(for url: URL) -> String {
         let scheme = (url.scheme ?? "https").lowercased()
         let host = (url.host ?? "unknown").lowercased()
+        let formattedHost = host.contains(":") ? "[\(host)]" : host
         if let port = url.port {
             let isDefaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
             if !isDefaultPort {
-                return "\(scheme)://\(host):\(port)"
+                return "\(scheme)://\(formattedHost):\(port)"
             }
         }
-        return "\(scheme)://\(host)"
+        return "\(scheme)://\(formattedHost)"
     }
 
     public func agUiStreamURL(botId: String, runId: String? = nil) -> URL? {
@@ -230,6 +235,10 @@ public struct PendingPairingConfirmation: Identifiable, Sendable, Equatable, Has
     public var willOverwriteExistingProfile: Bool {
         existingProfile != nil
     }
+
+    public var redactedSummaryURI: String {
+        PairingVerification.redactedSummaryURI(for: payload)
+    }
 }
 
 public enum PairingParseError: Error, Sendable, Equatable, LocalizedError {
@@ -343,9 +352,9 @@ public enum PairingUriParser {
         if raw.contains("://") {
             candidate = raw
         } else {
-            let hostOnly = raw.split(separator: ":").first.map(String.init) ?? raw
+            let (hostOnly, authority) = parseSchemeLessAuthority(raw)
             let scheme = TailscaleAddressClassifier.isTailscaleMagicDNS(hostOnly) ? "https" : "http"
-            candidate = "\(scheme)://\(raw)"
+            candidate = "\(scheme)://\(authority)"
         }
 
         guard let components = URLComponents(string: candidate),
@@ -383,6 +392,51 @@ public enum PairingUriParser {
         }
         return url
     }
+
+    private static func parseSchemeLessAuthority(_ raw: String) -> (host: String, authority: String) {
+        if raw.hasPrefix("["), let closingBracket = raw.firstIndex(of: "]") {
+            let hostStart = raw.index(after: raw.startIndex)
+            let host = String(raw[hostStart..<closingBracket])
+            return (host, raw)
+        }
+        let colonCount = raw.filter { $0 == ":" }.count
+        if colonCount > 1 {
+            return (raw, "[\(raw)]")
+        }
+        let hostOnly = raw.split(separator: ":").first.map(String.init) ?? raw
+        return (hostOnly, raw)
+    }
+
+    /// Builds and validates an `agentflow://pair` URI from manual host and credential fields.
+    public static func buildManualPairingURI(
+        host: String,
+        credential: String,
+        isBearerToken: Bool? = nil,
+        scope: MobileScope = .standard
+    ) throws -> String {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty else {
+            throw PairingParseError.missingHost
+        }
+        let trimmedCredential = credential.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCredential.isEmpty else {
+            throw PairingParseError.missingCredential
+        }
+        let treatAsToken = isBearerToken ?? trimmedCredential.hasPrefix("cds_")
+        var components = URLComponents()
+        components.scheme = "agentflow"
+        components.host = "pair"
+        components.queryItems = [
+            URLQueryItem(name: "host", value: trimmedHost),
+            URLQueryItem(name: treatAsToken ? "token" : "code", value: trimmedCredential),
+            URLQueryItem(name: "scope", value: scope.rawValue)
+        ]
+        guard let uri = components.string else {
+            throw PairingParseError.invalidURI
+        }
+        _ = try parse(uri)
+        return uri
+    }
 }
 
 public struct ServerHealth: Codable, Sendable, Equatable {
@@ -390,12 +444,23 @@ public struct ServerHealth: Codable, Sendable, Equatable {
     public let name: String
     public let version: String
     public let uptimeSec: Double
+    public let instanceId: String?
+    public let hostMode: HostMode?
 
-    public init(ok: Bool, name: String, version: String, uptimeSec: Double) {
+    public init(
+        ok: Bool,
+        name: String,
+        version: String,
+        uptimeSec: Double,
+        instanceId: String? = nil,
+        hostMode: HostMode? = nil
+    ) {
         self.ok = ok
         self.name = name
         self.version = version
         self.uptimeSec = uptimeSec
+        self.instanceId = instanceId
+        self.hostMode = hostMode
     }
 }
 

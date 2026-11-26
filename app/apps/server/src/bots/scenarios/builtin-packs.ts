@@ -187,12 +187,12 @@ const RAW_BUILTIN_PACKS: readonly ScenarioPackV1[] = [
     packVersion: 1,
     title: "Ops & Incident Triage Bot",
     summary:
-      "Correlates telemetry alerts and runbooks into grounded incident reports and hands off code fixes to af via coding_coordinator.",
+      "관측 알림과 런북을 대조해 근거 있는 장애 보고서를 작성하고, 코드 수정은 코딩 조율 봇에게 넘깁니다.",
     category: "ops_incident",
     domain: "custom",
     executionProfile: "standard",
     instructionsMd:
-      "Collect read-only incident telemetry, correlate root cause timelines, and seal structured incident reports. Escalate code changes via owner-approved af delegation.",
+      "관측 지표와 로그를 읽기 전용으로 수집해 원인 타임라인과 장애 보고서를 작성합니다. 코드 수정이 필요하면 소유자 승인 후 코딩 작업을 맡깁니다.",
     setupNoteMd: "Connect read-only metrics/logs webhook after installation.",
     sampleOutputMd: "# Incident INC-42 Timeline\n- Root cause verified from telemetry digest.",
     skills: [loadPinnedBuiltinSkill("incident-timeline")],
@@ -293,14 +293,14 @@ const RAW_BUILTIN_PACKS: readonly ScenarioPackV1[] = [
     packVersion: 1,
     title: "Coding Coordinator Bot",
     summary:
-      "Coordinates coding briefs through single-core af delegation under domain custom with zero Desk git mutations and strict af_run receipts.",
+      "저장소를 읽기 전용으로 점검하고 작업 요약과 완료 기준을 정리한 뒤, 코딩 작업을 맡기고 검증된 완료 결과만 반영합니다.",
     category: "coding",
     domain: "custom",
     executionProfile: "af_delegate_only",
     instructionsMd:
-      "Inspect repositories read-only, prepare crisp task and acceptance briefs, delegate coding execution exclusively via af_delegate, and accept completion only on verified af run.done receipts.",
-    setupNoteMd: "Authorize allowed repository IDs and af_delegate policy before enabling.",
-    sampleOutputMd: "Delegated af_run receipt verified against run.done and test-tamper-gate.",
+      "저장소를 읽기 전용으로 점검하고 작업 요약과 완료 기준을 정리한 뒤, 소유자 승인 후 코딩 작업을 맡기고 검증된 완료 결과만 반영합니다.",
+    setupNoteMd: "사용 전에 작업을 맡길 저장소와 안전 규칙을 허용해 주세요.",
+    sampleOutputMd: "작업 요청 요약과 검증된 완료 결과를 정리했습니다.",
     skills: [loadPinnedBuiltinSkill("coding-af-delegate")],
     routines: [],
     connectorSlots: [

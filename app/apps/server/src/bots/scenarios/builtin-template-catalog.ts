@@ -114,7 +114,7 @@ export const BUILTIN_SKILL_EXPECTED_TREES = Object.freeze({
   },
   "coding-af-delegate": {
     treeSha256: "9ed58ed7a0bf0d5a95f303413f55a27d874f1a9235042c72ca47b0f8cf5c2276",
-    nameKo: "af 코딩 위임 조율",
+    nameKo: "코딩 작업 맡기기 조율",
   },
   "tool-spec-draft": {
     treeSha256: "09c62fc6dc647ea15338628b09ee42833177a642fa7af6ccb0f809b987c848bd",
@@ -798,7 +798,7 @@ const RAW_TEMPLATE_SEEDS: readonly RawTemplateSeed[] = [
     titleKo: "버그 제보 접수·이슈 초안",
     summaryKo: "버그 제보에서 재현 절차·환경·기대 동작을 정리해 구조화된 이슈 초안을 작성합니다.",
     instructionsMd:
-      "제보 내용과 로그에서 증상, 재현 단계, 환경 정보, 누락된 확인 질문을 추출해 이슈 등록 초안을 작성합니다. 코드 수정이 필요하면 소유자 승인 후 af_delegate로 위임을 제안합니다.",
+      "제보 내용과 로그에서 증상, 재현 단계, 환경 정보, 누락된 확인 질문을 추출해 이슈 등록 초안을 작성합니다. 코드 수정이 필요하면 소유자 승인 후 코딩 작업 맡기기를 제안합니다.",
     sampleChatMd:
       "모바일 오프라인 전환 후 동기화 누락 제보를 4단계 재현 절차와 추가 질문 2개가 포함된 이슈 초안으로 정리했습니다.",
     firstStepsKo: [
@@ -957,7 +957,7 @@ const RAW_TEMPLATE_SEEDS: readonly RawTemplateSeed[] = [
     summaryKo:
       "README·가이드·API 설명과 실제 코드·설정을 대조해 오래된 문구와 수정 초안을 정리합니다.",
     instructionsMd:
-      "문서에 적힌 경로, CLI 옵션, 설정 키를 실제 소스 코드와 읽기 전용으로 대조해 불일치 목록과 수정 문구 초안을 작성합니다. 저장소 반영은 소유자 승인 후 af_delegate로만 위임합니다.",
+      "문서에 적힌 경로, CLI 옵션, 설정 키를 실제 소스 코드와 읽기 전용으로 대조해 불일치 목록과 수정 문구 초안을 작성합니다. 저장소 반영은 소유자 승인 후 코딩 작업 맡기기로만 진행합니다.",
     sampleChatMd:
       "README와 가이드에서 실제 CLI 플래그와 다른 설명 2건, 삭제된 파일 경로 참조 1건의 수정 초안을 정리했습니다.",
     firstStepsKo: [
@@ -1182,15 +1182,15 @@ const RAW_TEMPLATE_SEEDS: readonly RawTemplateSeed[] = [
     execTier: 1,
     titleKo: "범용 멀티태스크 코디네이터",
     summaryKo:
-      "복합 요청을 조사·초안·승인 단계로 나누고 코드 변경은 소유자 승인 후 af_delegate로만 위임합니다.",
+      "복합 요청을 조사·초안·승인 단계로 나누고 코드 변경은 소유자 승인 후 작업 맡기기로만 진행합니다.",
     instructionsMd:
-      "복합 요청을 읽기 전용 조사, 로컬 초안 작성, 소유자 승인 필요 항목으로 분해해 조율합니다. 저장소 코드 수정이 필요하면 직접 편집하지 않고 목표와 수락 조건을 정리해 소유자 승인 후 af_delegate로만 위임합니다.",
+      "복합 요청을 읽기 전용 조사, 로컬 초안 작성, 소유자 승인 필요 항목으로 분해해 조율합니다. 저장소 코드 수정이 필요하면 직접 편집하지 않고 목표와 완료 기준을 정리해 소유자 승인 후 작업 맡기기로만 진행합니다.",
     sampleChatMd:
-      "요청을 문서 요약(즉시 초안 완료), 외부 메일 회신(승인 대기), 코드 수정(af_delegate 위임 초안) 3단계로 나눠 정리했습니다.",
+      "요청을 문서 요약(즉시 초안 완료), 외부 메일 회신(승인 대기), 코드 수정(작업 맡기기 초안) 3단계로 나눠 정리했습니다.",
     firstStepsKo: [
       "먼저 처리할 전체 목표와 우선순위 기준을 확인합니다.",
       "읽기 전용 조사와 로컬 초안 산출물만 먼저 작성합니다.",
-      "외부 전송과 코드 수정(af_delegate)은 소유자 승인 없이 실행하지 않습니다.",
+      "외부 전송과 코드 수정은 소유자 승인 없이 실행하지 않습니다.",
     ],
     skillId: "general-coordination",
     trigger: { kind: "first_chat", whenKo: "복합 작업을 정리·조율할 때" },
@@ -1258,7 +1258,7 @@ export const BUILTIN_ROLE_PACKS: readonly ScenarioPackV1[] = Object.freeze(
       domain: "custom" as const,
       executionProfile: "standard" as const,
       instructionsMd:
-        "Run read-only inspections and scratch reproductions. Always separate verifiedScope and unverifiedScope; af run.done remains coding truth.",
+        "읽기 전용 점검과 재현 테스트를 수행하며, 검증된 범위와 미검증 범위를 명확히 구분해 보고합니다.",
       setupNoteMd: "Connect target repo for inspection.",
       sampleOutputMd: "QA Report (verifiedScope / unverifiedScope)",
       skills: [BUILTIN_SKILL_PINS["bug-reproduction"]],
@@ -1461,14 +1461,14 @@ export const BUILTIN_ROLE_PACKS: readonly ScenarioPackV1[] = Object.freeze(
       packVersion: 1,
       title: "Docs Helper Bot",
       summary:
-        "Drafts documentation updates in scratch and delegates repository edits exclusively via af.",
+        "문서 수정 초안을 먼저 작성하고, 실제 저장소 반영은 소유자 승인 후 코딩 작업 맡기기로 진행합니다.",
       category: "coding" as const,
       domain: "custom" as const,
       executionProfile: "af_delegate_only" as const,
       instructionsMd:
-        "Draft doc improvements and delegate repository edits exclusively via af_delegate after owner approval.",
-      setupNoteMd: "Authorize target project for af_delegate.",
-      sampleOutputMd: "Docs Draft & af Delegation Brief",
+        "문서 개선 초안을 작성하고, 저장소 수정이 필요하면 소유자 승인 후 코딩 작업 맡기기로만 반영합니다.",
+      setupNoteMd: "사용 전에 문서를 반영할 대상 프로젝트를 허용해 주세요.",
+      sampleOutputMd: "문서 수정 초안 및 작업 맡기기 요약",
       skills: [BUILTIN_SKILL_PINS["docs-upkeep-audit"]],
       routines: [],
       connectorSlots: [],

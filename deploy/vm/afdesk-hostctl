@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 0022
+
+TEST_MODE=0
+if [ "${EUID:-$(id -u)}" -ne 0 ] && [ "${AFDESK_HOSTCTL_TEST_MODE:-0}" = "1" ]; then
+  TEST_MODE=1
+fi
+
+if [ "$TEST_MODE" -eq 1 ]; then
+  if [ -z "${AFDESK_HOSTCTL_TEST_ROOT:-}" ]; then
+    echo "afdesk-hostctl: AFDESK_HOSTCTL_TEST_ROOT is required in test mode" >&2
+    exit 2
+  fi
+  ROOT="$AFDESK_HOSTCTL_TEST_ROOT"
+  RUN_DIR="$ROOT/run/afdesk"
+  BINDING_DIR="$ROOT/var/lib/afdesk"
+  MACHINE_ID_FILE="$ROOT/etc/machine-id"
+  DATA_MOUNT="$ROOT/data"
+  AFDESK_HOME="$ROOT/home/afdesk"
+  AFDESK_USER="${USER:-afdesk}"
+else
+  if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+    echo "afdesk-hostctl: must run as root" >&2
+    exit 1
+  fi
+  RUN_DIR="/run/afdesk"
+  BINDING_DIR="/var/lib/afdesk"
+  MACHINE_ID_FILE="/etc/machine-id"
+  DATA_MOUNT="/data"
+  AFDESK_HOME="/home/afdesk"
+  AFDESK_USER="afdesk"
+fi
+
+MODE_FILE="$RUN_DIR/mode"
+START_OK_FILE="$RUN_DIR/start-ok"
+RETIREMENT_FILE="$RUN_DIR/adopt-retirement.json"
+BINDING_FILE="$BINDING_DIR/binding.json"
+STATE_BIND_TARGET="$AFDESK_HOME/.local/state/agent-flow"
+DESK_HOME_BIND_TARGET="$AFDESK_HOME/.agentflow-desk"
+
+atomic_write() {
+  local target="$1"
+  local mode="$2"
+  local content="$3"
+  local dir tmp
+  dir=$(dirname "$target")
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.tmp.XXXXXX")
+  printf '%s\n' "$content" > "$tmp"
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$target"
+}
+
+read_mode() {
+  if [ ! -f "$MODE_FILE" ]; then
+    echo ""
+    return 0
+  fi
+  tr -d ' \t\r\n' < "$MODE_FILE"
+}
+
+read_machine_id() {
+  if [ ! -f "$MACHINE_ID_FILE" ]; then
+    echo ""
+    return 0
+  fi
+  tr -d ' \t\r\n' < "$MACHINE_ID_FILE"
+}
+
+read_data_volume_serial() {
+  if [ "$TEST_MODE" -eq 1 ]; then
+    if [ -f "$ROOT/mock-serial" ]; then
+      tr -d ' \t\r\n' < "$ROOT/mock-serial"
+    else
+      echo ""
+    fi
+    return 0
+  fi
+  local src dev pkname serial
+  src=$(findmnt -n -o SOURCE "$DATA_MOUNT" 2>/dev/null || true)
+  if [ -z "$src" ]; then
+    echo ""
+    return 0
+  fi
+  dev="$src"
+  pkname=$(lsblk -ndo PKNAME "$src" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
+  if [ -n "$pkname" ]; then
+    dev="/dev/$pkname"
+  fi
+  serial=$(lsblk -ndo SERIAL "$dev" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
+  if [ -z "$serial" ] && [ "$dev" != "$src" ]; then
+    serial=$(lsblk -ndo SERIAL "$src" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
+  fi
+  printf '%s' "$serial"
+}
+
+read_binding_field() {
+  local field="$1"
+  if [ ! -f "$BINDING_FILE" ]; then
+    echo ""
+    return 0
+  fi
+  python3 - "$BINDING_FILE" "$field" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    val = data.get(sys.argv[2], "")
+    if isinstance(val, str):
+        sys.stdout.write(val.strip())
+except Exception:
+    pass
+PY
+}
+
+write_binding_file() {
+  local machine_id="$1"
+  local serial="$2"
+  local payload
+  payload=$(python3 - "$machine_id" "$serial" <<'PY'
+import json, sys
+print(json.dumps({"machineId": sys.argv[1], "dataVolumeSerial": sys.argv[2]}, sort_keys=True))
+PY
+)
+  atomic_write "$BINDING_FILE" 0644 "$payload"
+}
+
+mount_data_ro() {
+  if [ "$TEST_MODE" -eq 1 ]; then
+    mkdir -p "$DATA_MOUNT"
+    atomic_write "$ROOT/mock-mount-state" 0644 "ro"
+    return 0
+  fi
+  mkdir -p "$DATA_MOUNT"
+  if mountpoint -q "$DATA_MOUNT"; then
+    mount -o remount,ro "$DATA_MOUNT"
+    return 0
+  fi
+  if grep -Eq "^[^#]+[[:space:]]+${DATA_MOUNT}[[:space:]]" /etc/fstab 2>/dev/null; then
+    mount -o ro "$DATA_MOUNT"
+    return 0
+  fi
+  return 1
+}
+
+mount_data_rw() {
+  if [ "$TEST_MODE" -eq 1 ]; then
+    mkdir -p "$DATA_MOUNT"
+    atomic_write "$ROOT/mock-mount-state" 0644 "rw"
+    return 0
+  fi
+  mount -o remount,rw "$DATA_MOUNT"
+}
+
+ensure_bind_mount() {
+  local src="$1"
+  local dst="$2"
+  local access="$3"
+  if [ "$TEST_MODE" -eq 1 ]; then
+    mkdir -p "$dst"
+    printf '%s -> %s (%s)\n' "$src" "$dst" "$access" >> "$ROOT/mock-binds.log"
+    return 0
+  fi
+  [ -d "$src" ] || return 0
+  mkdir -p "$dst"
+  if ! mountpoint -q "$dst"; then
+    mount --bind "$src" "$dst"
+  fi
+  if [ "$access" = "ro" ]; then
+    mount -o remount,ro,bind "$dst"
+  else
+    mount -o remount,rw,bind "$dst"
+  fi
+}
+
+reset_tailscale_serve() {
+  if [ "$TEST_MODE" -eq 1 ]; then
+    atomic_write "$ROOT/mock-tailscale-reset" 0644 "reset"
+    return 0
+  fi
+  if command -v tailscale >/dev/null 2>&1; then
+    tailscale serve reset >/dev/null 2>&1 || true
+  fi
+}
+
+assert_server_stopped() {
+  local lock_file="$DESK_HOME_BIND_TARGET/server.json"
+  if [ ! -f "$lock_file" ]; then
+    return 0
+  fi
+  local pid
+  pid=$(python3 - "$lock_file" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    pid = data.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        sys.stdout.write(str(pid))
+except Exception:
+    pass
+PY
+)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    echo "afdesk-hostctl: Desk server is still running (pid $pid); stop afdesk-server.service first" >&2
+    exit 1
+  fi
+}
+
+enter_quarantine() {
+  local reason="$1"
+  rm -f "$START_OK_FILE"
+  if [ "$TEST_MODE" -eq 1 ] || mountpoint -q "$DATA_MOUNT" 2>/dev/null; then
+    mount_data_ro || true
+    ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "ro"
+    ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "ro"
+  fi
+  atomic_write "$MODE_FILE" 0644 "quarantine"
+  reset_tailscale_serve
+  echo "afdesk-hostctl: entered quarantine ($reason)" >&2
+  return 0
+}
+
+cmd_boot_guard() {
+  if [ "$#" -ne 0 ]; then
+    echo "Usage: afdesk-hostctl boot-guard" >&2
+    exit 2
+  fi
+  if [ "$TEST_MODE" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+    echo "afdesk-hostctl: boot-guard may only run from system boot unit" >&2
+    exit 1
+  fi
+
+  mkdir -p "$RUN_DIR"
+  chmod 0755 "$RUN_DIR"
+  rm -f "$START_OK_FILE"
+
+  if ! mount_data_ro; then
+    enter_quarantine "data volume mount failed"
+    return 0
+  fi
+
+  local cur_mid cur_serial bound_mid bound_serial
+  cur_mid=$(read_machine_id)
+  cur_serial=$(read_data_volume_serial)
+  bound_mid=$(read_binding_field "machineId")
+  bound_serial=$(read_binding_field "dataVolumeSerial")
+
+  if [ ! -f "$BINDING_FILE" ]; then
+    enter_quarantine "binding file missing"
+    return 0
+  fi
+  if [ -z "$cur_mid" ] || [ -z "$cur_serial" ]; then
+    enter_quarantine "empty machineId or empty lsblk SERIAL"
+    return 0
+  fi
+  if [ -z "$bound_mid" ] || [ -z "$bound_serial" ]; then
+    enter_quarantine "invalid or unreadable binding file"
+    return 0
+  fi
+  if [ "$cur_mid" != "$bound_mid" ] || [ "$cur_serial" != "$bound_serial" ]; then
+    enter_quarantine "binding mismatch"
+    return 0
+  fi
+
+  mount_data_rw
+  mkdir -p "$DATA_MOUNT/repos" "$DATA_MOUNT/af-state" "$DATA_MOUNT/desk-home"
+  chmod 0755 "$DATA_MOUNT/repos" "$DATA_MOUNT/af-state" "$DATA_MOUNT/desk-home"
+  if [ "$TEST_MODE" -eq 0 ] && id -u "$AFDESK_USER" >/dev/null 2>&1; then
+    chown "$AFDESK_USER:$AFDESK_USER" "$DATA_MOUNT/repos" "$DATA_MOUNT/af-state" "$DATA_MOUNT/desk-home"
+  fi
+  ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "rw"
+  ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "rw"
+
+  atomic_write "$MODE_FILE" 0644 "boot-hold"
+  atomic_write "$START_OK_FILE" 0644 "ok"
+}
+
+cmd_status() {
+  local json_out=0
+  if [ "$#" -gt 1 ]; then
+    echo "Usage: afdesk-hostctl status [--json]" >&2
+    exit 2
+  fi
+  if [ "$#" -eq 1 ]; then
+    if [ "$1" = "--json" ]; then
+      json_out=1
+    else
+      echo "Usage: afdesk-hostctl status [--json]" >&2
+      exit 2
+    fi
+  fi
+  local mode start_ok binding_present
+  mode=$(read_mode)
+  if [ -z "$mode" ]; then
+    mode="missing"
+  fi
+  start_ok="false"
+  if [ -f "$START_OK_FILE" ]; then
+    start_ok="true"
+  fi
+  binding_present="false"
+  if [ -f "$BINDING_FILE" ]; then
+    binding_present="true"
+  fi
+
+  if [ "$json_out" -eq 1 ]; then
+    python3 - "$mode" "$start_ok" "$binding_present" "$MODE_FILE" <<'PY'
+import json, sys
+print(json.dumps({
+    "mode": sys.argv[1],
+    "startOk": sys.argv[2] == "true",
+    "bindingPresent": sys.argv[3] == "true",
+    "modeFile": sys.argv[4],
+}))
+PY
+  else
+    printf 'mode=%s\nstart_ok=%s\nbinding_present=%s\nmode_file=%s\n' \
+      "$mode" "$start_ok" "$binding_present" "$MODE_FILE"
+  fi
+}
+
+cmd_resume() {
+  if [ "$#" -ne 0 ]; then
+    echo "Usage: afdesk-hostctl resume" >&2
+    exit 2
+  fi
+  local mode
+  mode=$(read_mode)
+  if [ "$mode" != "boot-hold" ]; then
+    echo "afdesk-hostctl: resume refused in mode '${mode:-missing}' (requires boot-hold)" >&2
+    exit 1
+  fi
+  atomic_write "$MODE_FILE" 0644 "normal"
+  atomic_write "$START_OK_FILE" 0644 "ok"
+}
+
+cmd_adopt_begin() {
+  if [ "$#" -ne 2 ] || [ "$1" != "--original-retired" ]; then
+    echo "Usage: afdesk-hostctl adopt-begin --original-retired <instance-id>" >&2
+    exit 2
+  fi
+  local retired_id="$2"
+  if ! printf '%s' "$retired_id" | grep -Eq '^[A-Za-z0-9._:-]+$'; then
+    echo "afdesk-hostctl: invalid --original-retired identifier" >&2
+    exit 2
+  fi
+  local mode
+  mode=$(read_mode)
+  if [ "$mode" != "quarantine" ] && [ "$mode" != "adopting" ]; then
+    echo "afdesk-hostctl: adopt-begin refused in mode '${mode:-missing}' (requires quarantine or adopting)" >&2
+    exit 1
+  fi
+  assert_server_stopped
+  rm -f "$START_OK_FILE"
+  mount_data_rw
+  ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "rw"
+  ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "rw"
+  local meta
+  meta=$(python3 - "$retired_id" <<'PY'
+import datetime, json, sys
+print(json.dumps({
+    "originalRetired": sys.argv[1],
+    "startedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+}))
+PY
+)
+  atomic_write "$RETIREMENT_FILE" 0644 "$meta"
+  atomic_write "$MODE_FILE" 0644 "adopting"
+}
+
+cmd_adopt_commit() {
+  if [ "$#" -ne 0 ]; then
+    echo "Usage: afdesk-hostctl adopt-commit" >&2
+    exit 2
+  fi
+  local mode
+  mode=$(read_mode)
+  if [ "$mode" != "adopting" ]; then
+    echo "afdesk-hostctl: adopt-commit refused in mode '${mode:-missing}' (requires adopting)" >&2
+    exit 1
+  fi
+  assert_server_stopped
+  local cur_mid cur_serial
+  cur_mid=$(read_machine_id)
+  cur_serial=$(read_data_volume_serial)
+  if [ -z "$cur_mid" ] || [ -z "$cur_serial" ]; then
+    echo "afdesk-hostctl: adopt-commit refused (machineId or lsblk SERIAL is empty)" >&2
+    exit 1
+  fi
+  write_binding_file "$cur_mid" "$cur_serial"
+  atomic_write "$MODE_FILE" 0644 "boot-hold"
+  atomic_write "$START_OK_FILE" 0644 "ok"
+}
+
+main() {
+  if [ "$#" -lt 1 ]; then
+    echo "Usage: afdesk-hostctl <boot-guard|status|resume|adopt-begin|adopt-commit>" >&2
+    exit 2
+  fi
+  local sub="$1"
+  shift
+  case "$sub" in
+    boot-guard)   cmd_boot_guard "$@" ;;
+    status)       cmd_status "$@" ;;
+    resume)       cmd_resume "$@" ;;
+    adopt-begin)  cmd_adopt_begin "$@" ;;
+    adopt-commit) cmd_adopt_commit "$@" ;;
+    *)
+      echo "afdesk-hostctl: unknown subcommand '$sub'" >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
