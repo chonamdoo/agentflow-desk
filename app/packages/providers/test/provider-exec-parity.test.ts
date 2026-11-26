@@ -22,6 +22,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ProviderSessionError } from "../src/adapter";
 import {
   getHarnessEntry,
+  isHttpEndpointHarness,
+  isLocalEndpointHarness,
   isSpawnableHarness,
   resolveProviderIdForHarness,
 } from "../src/harness-map";
@@ -232,6 +234,8 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
       expect(resolveProviderIdForHarness(tc.input) ?? null, tc.input).toBe(tc.providerId);
       expect(entry?.kind, tc.input).toBe(tc.kind);
       expect(isSpawnableHarness(tc.input), tc.input).toBe(tc.spawnable);
+      expect(isLocalEndpointHarness(tc.input), tc.input).toBe(tc.kind === "local_endpoint");
+      expect(isHttpEndpointHarness(tc.input), tc.input).toBe(tc.kind === "http_endpoint");
     }
   });
 

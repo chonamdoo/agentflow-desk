@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   getHarnessEntry,
   HARNESS_MAPPINGS,
+  isHttpEndpointHarness,
   isLocalEndpointHarness,
   isSpawnableHarness,
   resolveHarnessForProviderId,
@@ -19,6 +20,10 @@ describe("harness-map", () => {
     expect(resolveProviderIdForHarness("acp")).toBe("generic-acp");
     expect(resolveProviderIdForHarness("ollama")).toBeUndefined();
     expect(resolveProviderIdForHarness("lmstudio")).toBeUndefined();
+    expect(resolveProviderIdForHarness("openai-compat")).toBeUndefined();
+    expect(resolveProviderIdForHarness("openai_compat")).toBeUndefined();
+    expect(resolveProviderIdForHarness("http-media")).toBeUndefined();
+    expect(resolveProviderIdForHarness("http_media")).toBeUndefined();
   });
 
   it("resolves legacy test harness ids and provider registry ids", () => {
@@ -41,6 +46,8 @@ describe("harness-map", () => {
     expect(resolveHarnessForProviderId("generic-acp")).toBe("acp");
     expect(resolveHarnessForProviderId("ollama")).toBeUndefined();
     expect(resolveHarnessForProviderId("lmstudio")).toBeUndefined();
+    expect(resolveHarnessForProviderId("openai-compat")).toBeUndefined();
+    expect(resolveHarnessForProviderId("http-media")).toBeUndefined();
   });
 
   it("separates ollama and lmstudio as non-spawnable harnesses and marks agy spawnable", () => {
@@ -68,7 +75,34 @@ describe("harness-map", () => {
     ]) {
       expect(isSpawnableHarness(harness)).toBe(true);
       expect(isLocalEndpointHarness(harness)).toBe(false);
+      expect(isHttpEndpointHarness(harness)).toBe(false);
     }
+  });
+
+  it("classifies openai-compat and http-media as non-spawnable http endpoints", () => {
+    for (const [input, expectedHarness] of [
+      ["openai-compat", "openai-compat"],
+      ["openai_compat", "openai-compat"],
+      ["  OPENAI-COMPAT ", "openai-compat"],
+      ["http-media", "http-media"],
+      ["http_media", "http-media"],
+      ["  HTTP_MEDIA\t", "http-media"],
+    ] as const) {
+      expect(isHttpEndpointHarness(input)).toBe(true);
+      expect(isLocalEndpointHarness(input)).toBe(false);
+      expect(isSpawnableHarness(input)).toBe(false);
+      expect(resolveProviderIdForHarness(input)).toBeUndefined();
+      expect(getHarnessEntry(input)).toMatchObject({
+        harness: expectedHarness,
+        kind: "http_endpoint",
+        spawnable: false,
+      });
+    }
+
+    expect(isHttpEndpointHarness("ollama")).toBe(false);
+    expect(isHttpEndpointHarness("lmstudio")).toBe(false);
+    expect(isHttpEndpointHarness("")).toBe(false);
+    expect(isHttpEndpointHarness("unknown-agent")).toBe(false);
   });
 
   it("normalizes casing and whitespace and rejects unknown or empty identifiers", () => {
@@ -92,7 +126,12 @@ describe("harness-map", () => {
     for (const entry of HARNESS_MAPPINGS) {
       if (!entry.providerId) {
         expect(entry.spawnable).toBe(false);
-        expect(entry.kind).toBe("local_endpoint");
+        expect(["local_endpoint", "http_endpoint"]).toContain(entry.kind);
+        expect(getHarnessEntry(entry.harness)).toBe(entry);
+        for (const alias of entry.aliases) {
+          expect(getHarnessEntry(alias)).toBe(entry);
+          expect(resolveProviderIdForHarness(alias)).toBeUndefined();
+        }
         continue;
       }
       const harness = resolveHarnessForProviderId(entry.providerId);

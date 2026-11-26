@@ -418,6 +418,34 @@
       "providerId": null,
       "kind": "local_endpoint",
       "spawnable": false
+    },
+    {
+      "input": "openai-compat",
+      "harness": "openai-compat",
+      "providerId": null,
+      "kind": "http_endpoint",
+      "spawnable": false
+    },
+    {
+      "input": "openai_compat",
+      "harness": "openai-compat",
+      "providerId": null,
+      "kind": "http_endpoint",
+      "spawnable": false
+    },
+    {
+      "input": "http-media",
+      "harness": "http-media",
+      "providerId": null,
+      "kind": "http_endpoint",
+      "spawnable": false
+    },
+    {
+      "input": "http_media",
+      "harness": "http-media",
+      "providerId": null,
+      "kind": "http_endpoint",
+      "spawnable": false
     }
   ],
   "skillManifestCases": [
@@ -1501,6 +1529,34 @@
       "rustErrorCode": "unknown_provider",
       "tsTier": "unscoped",
       "tsAllowed": false
+    },
+    {
+      "provider": "openai-compat",
+      "scoped": true,
+      "rustErrorCode": "unknown_provider",
+      "tsTier": "unscoped",
+      "tsAllowed": false
+    },
+    {
+      "provider": "openai-compat",
+      "scoped": false,
+      "rustErrorCode": "unknown_provider",
+      "tsTier": "unscoped",
+      "tsAllowed": true
+    },
+    {
+      "provider": "http-media",
+      "scoped": true,
+      "rustErrorCode": "unknown_provider",
+      "tsTier": "unscoped",
+      "tsAllowed": false
+    },
+    {
+      "provider": "http-media",
+      "scoped": false,
+      "rustErrorCode": "unknown_provider",
+      "tsTier": "unscoped",
+      "tsAllowed": true
     }
   ],
   "frameRpcCases": [

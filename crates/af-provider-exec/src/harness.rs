@@ -83,6 +83,20 @@ const HARNESS_TABLE: &[HarnessEntry] = &[
         kind: "local_endpoint",
         aliases: &["lmstudio"],
     },
+    HarnessEntry {
+        harness: "openai-compat",
+        provider_id: None,
+        spawnable: false,
+        kind: "http_endpoint",
+        aliases: &["openai-compat", "openai_compat"],
+    },
+    HarnessEntry {
+        harness: "http-media",
+        provider_id: None,
+        spawnable: false,
+        kind: "http_endpoint",
+        aliases: &["http-media", "http_media"],
+    },
 ];
 
 pub fn resolve_harness(name: &str) -> ExecResult<HarnessEntry> {
@@ -236,6 +250,38 @@ mod tests {
             ),
             ("ollama", "ollama", None, None, false, "local_endpoint"),
             ("lmstudio", "lmstudio", None, None, false, "local_endpoint"),
+            (
+                "openai-compat",
+                "openai-compat",
+                None,
+                None,
+                false,
+                "http_endpoint",
+            ),
+            (
+                "openai_compat",
+                "openai-compat",
+                None,
+                None,
+                false,
+                "http_endpoint",
+            ),
+            (
+                "http-media",
+                "http-media",
+                None,
+                None,
+                false,
+                "http_endpoint",
+            ),
+            (
+                "http_media",
+                "http-media",
+                None,
+                None,
+                false,
+                "http_endpoint",
+            ),
         ];
 
         for (
@@ -264,6 +310,49 @@ mod tests {
             assert_eq!(entry.kind, "local_endpoint");
             assert_eq!(entry.provider_id, None);
             assert_eq!(entry.tier(), None);
+        }
+    }
+
+    #[test]
+    fn classifies_http_endpoints_and_refuses_scope() {
+        for (input, expected_harness) in [
+            ("openai-compat", "openai-compat"),
+            ("openai_compat", "openai-compat"),
+            ("  OPENAI-COMPAT ", "openai-compat"),
+            ("http-media", "http-media"),
+            ("http_media", "http-media"),
+            ("  HTTP_MEDIA\t", "http-media"),
+        ] {
+            let entry = resolve_harness(input).expect("http endpoint");
+            assert_eq!(entry.harness, expected_harness);
+            assert!(!entry.spawnable);
+            assert_eq!(entry.kind, "http_endpoint");
+            assert_eq!(entry.provider_id, None);
+            assert_eq!(entry.tier(), None);
+
+            let formatted = format_resolution(input, &entry);
+            let obj = formatted.as_object().expect("resolution object");
+            assert_eq!(obj.get("ok"), Some(&JsonValue::Bool(true)));
+            assert_eq!(
+                obj.get("harness").and_then(JsonValue::as_str),
+                Some(expected_harness)
+            );
+            assert_eq!(obj.get("provider_id"), Some(&JsonValue::Null));
+            assert_eq!(obj.get("tier"), Some(&JsonValue::Null));
+            assert_eq!(obj.get("spawnable"), Some(&JsonValue::Bool(false)));
+            assert_eq!(
+                obj.get("kind").and_then(JsonValue::as_str),
+                Some("http_endpoint")
+            );
+        }
+
+        for provider in ["openai-compat", "http-media"] {
+            for scoped in [false, true] {
+                let err = scope::check_scope(provider, scoped)
+                    .expect_err("http endpoint must never pass check_scope");
+                assert_eq!(err.code, "unknown_provider");
+                assert_eq!(err.exit_code, 2);
+            }
         }
     }
 
