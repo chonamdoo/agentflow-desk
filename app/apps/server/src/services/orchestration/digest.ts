@@ -59,6 +59,7 @@ export function buildProjectStatus(input: ProjectStatusInput): ProjectStatus {
     }
     return [];
   });
+  const visibleWork = input.work.filter((w) => !w.workKey.startsWith("side-chat:"));
   return {
     project: {
       id: input.project.id,
@@ -66,8 +67,8 @@ export function buildProjectStatus(input: ProjectStatusInput): ProjectStatus {
       kind: input.project.kind,
       mode: input.project.autonomyMode,
     },
-    running: input.work.filter((w) => w.status !== "queued"),
-    queued: input.work.filter((w) => w.status === "queued"),
+    running: visibleWork.filter((w) => w.status !== "queued"),
+    queued: visibleWork.filter((w) => w.status === "queued"),
     scheduled: input.scheduled.slice(0, 5),
     inbox: {
       open: input.inbox.length,

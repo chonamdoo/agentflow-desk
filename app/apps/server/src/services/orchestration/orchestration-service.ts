@@ -5,6 +5,7 @@ import {
   type ConflictRecord,
   type InboxItem,
   isActiveSession,
+  isSideChatSession,
   messageFrom,
   type Notice,
   type Overview,
@@ -271,8 +272,6 @@ export class OrchestrationService {
     this.reminders.dispose();
   }
 
-  // ---------------------------------------------------------------- digest
-
   projectStatus(projectId: string): ProjectStatus {
     const project = this.deps.projects.get(projectId);
     const roleIds = this.roles.roleSessionIds();
@@ -343,8 +342,6 @@ export class OrchestrationService {
       this.loadedBotsSummary(),
     );
   }
-
-  // ---------------------------------------------------------------- messaging
 
   async wakeRole(
     role: OrchestrationRole,
@@ -496,8 +493,6 @@ export class OrchestrationService {
     return created;
   }
 
-  // ---------------------------------------------------------------- internals
-
   private postToOrchestrator(
     projectId: string | null,
     fromSessionId: string,
@@ -588,10 +583,11 @@ export class OrchestrationService {
         for (const { notice, wake } of derived) {
           if (notice.type === "session.finished" || notice.type === "session.failed") {
             const s = session(notice.data.sessionId);
-            if (s?.af_run || s?.afScope) continue;
+            if (s?.af_run || s?.afScope || isSideChatSession(s)) continue;
           }
           if (notice.type === "session.needs_input") {
             const s = session(notice.data.sessionId);
+            if (isSideChatSession(s)) continue;
             if (s?.af_run || s?.afScope) {
               this.notify(
                 {

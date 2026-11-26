@@ -6,18 +6,21 @@ import {
   Globe,
   Info,
   type LucideIcon,
+  MessageSquareText,
   SquareTerminal,
   X,
 } from "lucide-react";
 import { DiffPanel, FilesPanel, TerminalView } from "@/components/on-demand";
 import { Button } from "@/components/ui/button";
 import { useSession } from "@/lib/queries";
+import { hasRightPanel } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { BrowserPanel } from "./browser-panel";
 import { ChildThreadPanel } from "./child-thread-panel";
 import { DetailsPanel } from "./details-panel";
 import { GitHubPanel } from "./github-panel";
+import { SideChatPanel } from "./side-chat-panel";
 
 const TABS: { id: RightTab; label: string; icon: LucideIcon }[] = [
   { id: "diff", label: "Diff", icon: FileDiff },
@@ -34,9 +37,20 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const openTab = useLayoutStore((s) => s.openRightTab);
   const toggleRight = useLayoutStore((s) => s.toggleRight);
   const child = useLayoutStore((s) => s.childThread);
+  const sideChat = useLayoutStore((s) => s.sideChat);
+  const closeSideChat = useLayoutStore((s) => s.closeSideChat);
   const session = useSession(sessionId);
-  const showChild = child && child.sessionId === sessionId;
-  const active = tab === "thread" && !showChild ? "diff" : tab;
+  const hasWorkbench = hasRightPanel(session);
+  const showChild = Boolean(child && child.sessionId === sessionId);
+  const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
+  const active =
+    !hasWorkbench && showSideChat
+      ? "side-chat"
+      : tab === "thread" && !showChild
+        ? "diff"
+        : tab === "side-chat" && !showSideChat
+          ? "diff"
+          : tab;
 
   return (
     <aside
@@ -48,6 +62,15 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
           className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
           role="tablist"
         >
+          {showSideChat && (
+            <TabButton
+              active={active === "side-chat"}
+              onClick={() => openTab("side-chat")}
+              icon={MessageSquareText}
+              label="Side chat"
+              accent
+            />
+          )}
           {showChild && (
             <TabButton
               active={active === "thread"}
@@ -57,16 +80,17 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
               accent
             />
           )}
-          {TABS.map((t) => (
-            <TabButton
-              key={t.id}
-              active={active === t.id}
-              onClick={() => openTab(t.id)}
-              icon={t.icon}
-              label={t.label}
-              compact={typeof width === "number" && width < 470}
-            />
-          ))}
+          {hasWorkbench &&
+            TABS.map((t) => (
+              <TabButton
+                key={t.id}
+                active={active === t.id}
+                onClick={() => openTab(t.id)}
+                icon={t.icon}
+                label={t.label}
+                compact={typeof width === "number" && width < 470}
+              />
+            ))}
         </div>
         <Button
           variant="ghost"
@@ -79,18 +103,30 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
         </Button>
       </div>
       <div className="relative min-h-0 flex-1">
-        {active === "diff" && <DiffPanel sessionId={sessionId} />}
-        {active === "files" && <FilesPanel sessionId={sessionId} />}
-        {active === "browser" && <BrowserPanel sessionId={sessionId} />}
-        {active === "terminal" && <TerminalView key={sessionId} sessionId={sessionId} />}
-        {active === "github" && <GitHubPanel sessionId={sessionId} />}
+        {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
+        {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
+        {active === "browser" && hasWorkbench && <BrowserPanel sessionId={sessionId} />}
+        {active === "terminal" && hasWorkbench && (
+          <TerminalView key={sessionId} sessionId={sessionId} />
+        )}
+        {active === "github" && hasWorkbench && <GitHubPanel sessionId={sessionId} />}
         {active === "details" && session && <DetailsPanel session={session} />}
-        {active === "thread" && showChild && (
+        {active === "thread" && showChild && child && (
           <ChildThreadPanel
             key={`${child.threadId}:${child.focusItemId ?? ""}`}
             sessionId={sessionId}
             threadId={child.threadId}
             focusItemId={child.focusItemId}
+          />
+        )}
+        {active === "side-chat" && showSideChat && sideChat && (
+          <SideChatPanel
+            key={sideChat.sessionId}
+            sessionId={sideChat.sessionId}
+            onClose={() => {
+              closeSideChat();
+              if (!hasWorkbench) toggleRight(false);
+            }}
           />
         )}
       </div>

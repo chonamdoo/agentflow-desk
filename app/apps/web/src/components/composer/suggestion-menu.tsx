@@ -166,7 +166,7 @@ export function SuggestionMenu({
                 >
                   <div className="flex min-w-0 items-center gap-1.5">
                     {disabled ? (
-                      <Lock className="size-3.5 shrink-0 text-[var(--fg4,var(--muted-foreground))]" />
+                      <Lock className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
                     ) : (
                       <Icon
                         className={cn(
@@ -190,7 +190,12 @@ export function SuggestionMenu({
                     <span
                       id={`${optionId}-description`}
                       title={detailText}
-                      className="line-clamp-2 pl-5 text-xs leading-[1.45] text-[var(--fg3,var(--muted-foreground))]"
+                      className={cn(
+                        "line-clamp-2 pl-5 text-xs leading-[1.45]",
+                        disabled
+                          ? "text-[var(--needs,var(--status-waiting))]"
+                          : "text-[var(--fg3,var(--muted-foreground))]",
+                      )}
                     >
                       {detailText}
                     </span>

@@ -59,11 +59,12 @@ export function AppShell() {
   const sessionId = useCurrentSessionId();
   // Every agent session has the panel, in a worktree or in place (#409).
   const hasWorkbench = hasRightPanel(useSession(sessionId));
+  const hasSideChat = Boolean(sessionId && layout.sideChat?.parentSessionId === sessionId);
   useGlobalShortcuts();
   useFirstRunRedirect();
   const inlineSidebar = !viewport.drawerNav;
   const collapsed = viewport.railNav || layout.sidebarCollapsed;
-  const panel = sessionId && hasWorkbench ? sessionId : null;
+  const panel = sessionId && (hasWorkbench || hasSideChat) ? sessionId : null;
 
   return (
     <div className="flex h-dvh overflow-hidden bg-background text-foreground">

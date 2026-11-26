@@ -40,8 +40,6 @@ import { ClientSubscribe, ClientToServerMessage, ServerToClientMessage } from ".
 export const ApiError = z.object({ error: ErrorInfo });
 export type ApiError = z.infer<typeof ApiError>;
 
-// ---------------------------------------------------------------- projects
-
 export const AfProjectRegistration = z.object({
   project: z.object({
     id: z.string().min(1),
@@ -228,8 +226,6 @@ export type ReorderProjectsRequest = z.infer<typeof ReorderProjectsRequest>;
 export const ReorderProjectsResponse = z.object({ projects: z.array(Project) });
 export type ReorderProjectsResponse = z.infer<typeof ReorderProjectsResponse>;
 
-// ---------------------------------------------------------------- sessions
-
 /**
  * Where a session runs (§9): a fresh worktree, the repo root (the project folder, in place), or
  * an existing directory (`WorkspaceRequest.path`).
@@ -357,6 +353,23 @@ export type ForkSessionRequest = z.infer<typeof ForkSessionRequest>;
 /** `POST /api/sessions/:id/fork` response: the new session (it starts in the background). */
 export const ForkSessionResponse = z.object({ sessionId: Id });
 export type ForkSessionResponse = z.infer<typeof ForkSessionResponse>;
+
+/** Longest initial question for a side chat (`POST /api/sessions/:id/side-chat`). */
+export const SIDE_CHAT_QUESTION_MAX = 16_000;
+
+/**
+ * `POST /api/sessions/:id/side-chat`: a lightweight, read-only side chat beside any non-side-chat
+ * session (`agent`, `orchestrator`, `pm`, everyday, or `af`), with no git worktree mutation.
+ */
+export const StartSideChatRequest = z.object({
+  question: z.string().trim().max(SIDE_CHAT_QUESTION_MAX).optional(),
+  turnId: Id.optional(),
+});
+export type StartSideChatRequest = z.infer<typeof StartSideChatRequest>;
+
+/** `POST /api/sessions/:id/side-chat` response: the new read-only side-chat session id. */
+export const StartSideChatResponse = z.object({ sessionId: Id });
+export type StartSideChatResponse = z.infer<typeof StartSideChatResponse>;
 
 /**
  * `GET /api/sessions/:id/export`: the session's transcript as Markdown, to copy or download and
@@ -654,8 +667,6 @@ export const ToolOutputResponse = z.object({
 });
 export type ToolOutputResponse = z.infer<typeof ToolOutputResponse>;
 
-// ---------------------------------------------------------------- inbox
-
 /** `GET /api/inbox` query. Defaults to open items. */
 export const ListInboxQuery = z.object({
   status: InboxItemStatus.optional(),
@@ -751,8 +762,6 @@ export const InboxCounts = z.object({
   byKind: z.partialRecord(InboxItemKind, z.int().nonnegative()),
 });
 export type InboxCounts = z.infer<typeof InboxCounts>;
-
-// ---------------------------------------------------------------- first-run setup
 
 /**
  * A first-run check (§14): the agent CLIs (`claude`, `codex`, `opencode`, `cursor`: the Cursor
@@ -872,8 +881,6 @@ export const LoginCommandResponse = z.object({
 });
 export type LoginCommandResponse = z.infer<typeof LoginCommandResponse>;
 
-// ---------------------------------------------------------------- folder picker and files
-
 /** `GET /api/fs/list?path=`: directories only, read-only (§13 server-side folder picker). */
 export const FsListResponse = z.object({
   /** The listed directory (absolute), or null for the roots view. */
@@ -933,8 +940,6 @@ export const FileWriteRequest = z.object({
 });
 export type FileWriteRequest = z.infer<typeof FileWriteRequest>;
 
-// ---------------------------------------------------------------- secrets
-
 /** Secrets CodeDen may keep in the OS keychain (§6). Values are never returned. */
 export const SecretKey = z.enum([
   "elevenlabs.apiKey",
@@ -954,8 +959,6 @@ export type SecretsStatus = z.infer<typeof SecretsStatus>;
 
 export const SetSecretRequest = z.object({ value: z.string().min(1).max(10_000) });
 export type SetSecretRequest = z.infer<typeof SetSecretRequest>;
-
-// ---------------------------------------------------------------- UI WebSocket extensions
 
 /**
  * `subscribe` with an extra switch: `agentEvents: false` delivers only domain events

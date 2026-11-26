@@ -12,6 +12,7 @@ import {
   FolderTree,
   GitBranch,
   GitFork,
+  MessageSquareText,
   MoreHorizontal,
   PanelRight,
   RotateCcw,
@@ -38,7 +39,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { SessionCostChip } from "@/components/usage/session-cost";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
-import { forkOriginLabel, isHandoff, isReview } from "@/lib/fork-origin";
+import { forkOriginLabel, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
 import { statusLabel } from "@/lib/format";
 import { useProject, useSession } from "@/lib/queries";
 import { MARKDOWN_HINT, useSessionActions } from "@/lib/session-actions";
@@ -88,7 +89,15 @@ function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?:
         className,
       )}
     >
-      {isReview(origin) ? <ScanSearch /> : isHandoff(origin) ? <ArrowRightLeft /> : <GitFork />}
+      {isSideChat(origin) ? (
+        <MessageSquareText />
+      ) : isReview(origin) ? (
+        <ScanSearch />
+      ) : isHandoff(origin) ? (
+        <ArrowRightLeft />
+      ) : (
+        <GitFork />
+      )}
       <span className="truncate">
         {label.chip} {title}
       </span>
@@ -223,7 +232,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
             <TooltipContent>Terminal · Ctrl J</TooltipContent>
           </Tooltip>
         )}
-        {hasRightPanel(session) && (
+        {(hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
