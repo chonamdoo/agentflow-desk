@@ -89,13 +89,14 @@ public struct RemoteHostProfile: Identifiable, Codable, Sendable, Equatable, Has
     public static func canonicalProfileId(for url: URL) -> String {
         let scheme = (url.scheme ?? "https").lowercased()
         let host = (url.host ?? "unknown").lowercased()
+        let formattedHost = host.contains(":") ? "[\(host)]" : host
         if let port = url.port {
             let isDefaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
             if !isDefaultPort {
-                return "\(scheme)://\(host):\(port)"
+                return "\(scheme)://\(formattedHost):\(port)"
             }
         }
-        return "\(scheme)://\(host)"
+        return "\(scheme)://\(formattedHost)"
     }
 
     public func agUiStreamURL(botId: String, runId: String? = nil) -> URL? {
@@ -347,9 +348,9 @@ public enum PairingUriParser {
         if raw.contains("://") {
             candidate = raw
         } else {
-            let hostOnly = raw.split(separator: ":").first.map(String.init) ?? raw
+            let (hostOnly, authority) = parseSchemeLessAuthority(raw)
             let scheme = TailscaleAddressClassifier.isTailscaleMagicDNS(hostOnly) ? "https" : "http"
-            candidate = "\(scheme)://\(raw)"
+            candidate = "\(scheme)://\(authority)"
         }
 
         guard let components = URLComponents(string: candidate),
@@ -386,6 +387,20 @@ public enum PairingUriParser {
             throw PairingParseError.invalidHostURL(raw)
         }
         return url
+    }
+
+    private static func parseSchemeLessAuthority(_ raw: String) -> (host: String, authority: String) {
+        if raw.hasPrefix("["), let closingBracket = raw.firstIndex(of: "]") {
+            let hostStart = raw.index(after: raw.startIndex)
+            let host = String(raw[hostStart..<closingBracket])
+            return (host, raw)
+        }
+        let colonCount = raw.filter { $0 == ":" }.count
+        if colonCount > 1 {
+            return (raw, "[\(raw)]")
+        }
+        let hostOnly = raw.split(separator: ":").first.map(String.init) ?? raw
+        return (hostOnly, raw)
     }
 
     /// Builds and validates an `agentflow://pair` URI from manual host and credential fields.

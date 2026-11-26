@@ -1,0 +1,453 @@
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { type KeyboardEvent, useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
+import { Composer } from "@/components/composer/composer";
+import { isSendKey } from "@/components/composer/composer-box";
+import { StartComposer } from "@/components/orchestration/role-chat";
+import { createMockClient } from "@/lib/api/mock";
+import { dispatchBotEvent } from "@/lib/realtime";
+import { BotsPage } from "@/routes/bots";
+import { useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
+import { renderWithClient } from "./utils";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function makeBot(id: string, name: string): BotRosterItem {
+  return {
+    botId: id,
+    name,
+    role: "도움 봇",
+    originTemplateId: null,
+    isPrimary: false,
+    status: "idle",
+    autonomyLevel: 1,
+    soulSha256: "a".repeat(64),
+    modelLabel: "claude-sonnet-4-6",
+    harnessLabel: "claude",
+    currentRunId: null,
+    ephemeralSessions: [],
+    computerState: "idle",
+    memoryNotes: [],
+    guards: [],
+    capabilities: [],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+  };
+}
+
+function BotsPageSwitchHarness() {
+  const [routeBotId, setRouteBotId] = useState("bot-a");
+  return (
+    <div>
+      <button type="button" data-testid="switch-to-b" onClick={() => setRouteBotId("bot-b")}>
+        Switch B
+      </button>
+      <BotsPage routeBotId={routeBotId} />
+    </div>
+  );
+}
+
+function WorkspaceSwitchHarness({
+  bots,
+  onRunBot,
+}: {
+  bots: BotRosterItem[];
+  onRunBot: (botId: string, prompt: string) => unknown;
+}) {
+  const [selected, setSelected] = useState("bot-a");
+  return (
+    <div>
+      <button type="button" data-testid="select-a" onClick={() => setSelected("bot-a")}>
+        A
+      </button>
+      <button type="button" data-testid="select-b" onClick={() => setSelected("bot-b")}>
+        B
+      </button>
+      <BotWorkspace
+        bots={bots}
+        selectedBotId={selected}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        onDispatchTicket={() => {}}
+        onRunBot={onRunBot}
+      />
+    </div>
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  useComposerStore.setState({ drafts: {} });
+  useConnectionStore.setState({ socket: "connecting", auth: "unknown" });
+});
+
+describe("Bug #14: Web BotsPage per-bot runBusy, prompt clear race, and ghost streaming bubble", () => {
+  it("keys runBusy per botId so submitting Bot A does not lock Bot B", async () => {
+    const botADeferred = Promise.withResolvers<Response>();
+    const postedBotIds: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      const method = init?.method ?? "GET";
+
+      if (method === "GET" && path === "/api/bots/status") {
+        return Promise.resolve(
+          jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true }),
+        );
+      }
+      if (method === "GET" && path === "/api/bots") {
+        return Promise.resolve(
+          jsonResponse({
+            bots: [
+              {
+                botId: "bot-a",
+                slug: "bot-a",
+                displayName: "봇 A",
+                kind: "specialist",
+                role: "조사",
+                soulSha256: "a".repeat(64),
+                autonomyLevel: 1,
+                execTier: 1,
+                policyEpoch: 1,
+                state: "active",
+              },
+              {
+                botId: "bot-b",
+                slug: "bot-b",
+                displayName: "봇 B",
+                kind: "specialist",
+                role: "요약",
+                soulSha256: "b".repeat(64),
+                autonomyLevel: 1,
+                execTier: 1,
+                policyEpoch: 1,
+                state: "active",
+              },
+            ],
+          }),
+        );
+      }
+      if (method === "POST" && path === "/api/bots/bot-a/messages") {
+        postedBotIds.push("bot-a");
+        return botADeferred.promise;
+      }
+      if (method === "POST" && path === "/api/bots/bot-b/messages") {
+        postedBotIds.push("bot-b");
+        return Promise.resolve(
+          jsonResponse(
+            {
+              ok: true,
+              conversationId: "conv-b",
+              userMessage: {
+                messageId: "u-b-1",
+                conversationId: "conv-b",
+                botId: "bot-b",
+                seq: 1,
+                role: "user",
+                content: "봇 B 질문",
+                createdAt: 1000,
+              },
+              assistantMessage: {
+                messageId: "a-b-1",
+                conversationId: "conv-b",
+                botId: "bot-b",
+                seq: 2,
+                role: "assistant",
+                content: "봇 B 응답",
+                createdAt: 1100,
+              },
+            },
+            201,
+          ),
+        );
+      }
+      if (
+        method === "GET" &&
+        (path === "/api/bots/bot-a/messages" || path === "/api/bots/bot-b/messages")
+      ) {
+        return Promise.resolve(jsonResponse({ ok: true, conversationId: "conv", messages: [] }));
+      }
+      return Promise.resolve(
+        jsonResponse({ runs: [], blocks: [], rooms: [], packs: [], cards: [], library: [] }),
+      );
+    });
+
+    renderWithClient(<BotsPageSwitchHarness />);
+
+    const inputA = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    fireEvent.change(inputA, { target: { value: "봇 A 질문" } });
+    fireEvent.keyDown(inputA, { key: "Enter" });
+
+    expect(inputA.value).toBe("");
+    await waitFor(() => {
+      expect(postedBotIds).toEqual(["bot-a"]);
+      expect(inputA.disabled).toBe(true);
+    });
+
+    fireEvent.click(screen.getByTestId("switch-to-b"));
+
+    await waitFor(() => {
+      const inputB = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+      expect(inputB.disabled).toBe(false);
+    });
+
+    const inputB = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    fireEvent.change(inputB, { target: { value: "봇 B 질문" } });
+    fireEvent.keyDown(inputB, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(postedBotIds).toEqual(["bot-a", "bot-b"]);
+    });
+
+    botADeferred.resolve(
+      jsonResponse(
+        {
+          ok: true,
+          conversationId: "conv-a",
+          userMessage: {
+            messageId: "u-a-1",
+            conversationId: "conv-a",
+            botId: "bot-a",
+            seq: 1,
+            role: "user",
+            content: "봇 A 질문",
+            createdAt: 1000,
+          },
+          assistantMessage: {
+            messageId: "a-a-1",
+            conversationId: "conv-a",
+            botId: "bot-a",
+            seq: 2,
+            role: "assistant",
+            content: "봇 A 응답",
+            createdAt: 1200,
+          },
+        },
+        201,
+      ),
+    );
+  });
+
+  it("clears draft synchronously on submit without clobbering another bot's draft and restores only the failed bot's draft", async () => {
+    const submitADeferred = Promise.withResolvers<boolean>();
+    const onRunBot = vi.fn((botId: string) => {
+      if (botId === "bot-a") {
+        return submitADeferred.promise;
+      }
+      return true;
+    });
+
+    const bots = [makeBot("bot-a", "봇 A"), makeBot("bot-b", "봇 B")];
+    renderWithClient(<WorkspaceSwitchHarness bots={bots} onRunBot={onRunBot} />);
+
+    const input = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "봇 A 프롬프트" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input.value).toBe("");
+
+    fireEvent.click(screen.getByTestId("select-b"));
+    fireEvent.change(screen.getByTestId("bot-run-prompt-input"), {
+      target: { value: "봇 B 작성 중" },
+    });
+
+    await act(async () => {
+      submitADeferred.resolve(false);
+      await submitADeferred.promise;
+    });
+
+    expect((screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement).value).toBe(
+      "봇 B 작성 중",
+    );
+
+    fireEvent.click(screen.getByTestId("select-a"));
+    await waitFor(() => {
+      expect((screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement).value).toBe(
+        "봇 A 프롬프트",
+      );
+    });
+  });
+
+  it("clears ghost streaming bubble on WS reconnect and when loadBotScope hydrates a newer assistant message", async () => {
+    let messageRows: Array<Record<string, unknown>> = [
+      {
+        messageId: "m-1",
+        conversationId: "conv-1",
+        botId: "bot-stream",
+        seq: 1,
+        role: "assistant",
+        content: "기존 응답",
+        createdAt: 1000,
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        return jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true });
+      }
+      if (path === "/api/bots") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-stream",
+              slug: "bot-stream",
+              displayName: "스트림 봇",
+              kind: "specialist",
+              role: "스트리밍",
+              soulSha256: "a".repeat(64),
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (path === "/api/bots/bot-stream/messages") {
+        return jsonResponse({
+          ok: true,
+          conversationId: "conv-1",
+          messages: messageRows,
+        });
+      }
+      return jsonResponse({ runs: [], blocks: [], rooms: [], packs: [], cards: [], library: [] });
+    });
+
+    useConnectionStore.setState({ socket: "open" });
+    renderWithClient(<BotsPage routeBotId="bot-stream" />);
+
+    await screen.findByTestId("bot-chat-msg-m-1");
+
+    act(() => {
+      dispatchBotEvent({
+        type: "bot.chat.delta",
+        payload: {
+          botId: "bot-stream",
+          conversationId: "conv-1",
+          messageId: "m-ghost",
+          seq: 1,
+          delta: "끊긴 응답 조각",
+        },
+        ts: "2026-11-26T00:00:01.000Z",
+      });
+    });
+    expect(screen.getByTestId("bot-chat-streaming").textContent).toContain("끊긴 응답 조각");
+
+    messageRows = [
+      ...messageRows,
+      {
+        messageId: "m-2",
+        conversationId: "conv-1",
+        botId: "bot-stream",
+        seq: 2,
+        role: "assistant",
+        content: "완료된 서버 응답",
+        createdAt: 2000,
+      },
+    ];
+
+    act(() => {
+      useConnectionStore.getState().setSocket("closed");
+    });
+    act(() => {
+      useConnectionStore.getState().setSocket("open");
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("bot-chat-streaming")).toBeNull();
+      expect(screen.getByTestId("bot-chat-msg-m-2").textContent).toContain("완료된 서버 응답");
+    });
+  });
+});
+
+describe("Bug #15: Korean IME keyCode 229 and Enter double-submit guards", () => {
+  it("treats keyCode 229 as composing in isSendKey", () => {
+    const makeKeyEvent = (overrides: {
+      key?: string;
+      shiftKey?: boolean;
+      isComposing?: boolean;
+      keyCode?: number;
+      nativeKeyCode?: number;
+    }) =>
+      ({
+        key: overrides.key ?? "Enter",
+        shiftKey: overrides.shiftKey ?? false,
+        keyCode: overrides.keyCode ?? 13,
+        nativeEvent: {
+          isComposing: overrides.isComposing ?? false,
+          keyCode: overrides.nativeKeyCode ?? overrides.keyCode ?? 13,
+        },
+      }) as unknown as KeyboardEvent<HTMLTextAreaElement>;
+
+    expect(isSendKey(makeKeyEvent({ key: "Enter" }))).toBe(true);
+    expect(isSendKey(makeKeyEvent({ key: "Enter", shiftKey: true }))).toBe(false);
+    expect(isSendKey(makeKeyEvent({ key: "Enter", isComposing: true }))).toBe(false);
+    expect(isSendKey(makeKeyEvent({ key: "Enter", keyCode: 229 }))).toBe(false);
+    expect(isSendKey(makeKeyEvent({ key: "Enter", keyCode: 13, nativeKeyCode: 229 }))).toBe(false);
+  });
+
+  it("blocks Korean IME keyCode 229 and rapid Enter double-submit in RoleChat StartComposer", async () => {
+    const sendDeferred = Promise.withResolvers<{ sessionId: string; status: "sent" }>();
+    const sendSpy = vi.fn(() => sendDeferred.promise);
+    const baseClient = createMockClient();
+    const client = {
+      ...baseClient,
+      orchestration: {
+        ...baseClient.orchestration,
+        send: sendSpy,
+      },
+    };
+
+    renderWithClient(<StartComposer kind="orchestrator" projectId={null} />, client);
+
+    const textarea = screen.getByLabelText("Message") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "안녕하세요" } });
+    fireEvent.keyDown(textarea, { key: "Enter", keyCode: 229 });
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(textarea, { key: "Enter", keyCode: 13 });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => {
+      useComposerStore.getState().setText("role:orchestrator", "중복 전송 시도");
+    });
+    fireEvent.keyDown(textarea, { key: "Enter", keyCode: 13 });
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+
+    sendDeferred.resolve({ sessionId: "s-orch-1", status: "sent" });
+  });
+
+  it("blocks Enter submit in Composer while sending is true", () => {
+    const onSend = vi.fn();
+    useComposerStore.getState().setText("draft-1", "테스트 메시지");
+
+    renderWithClient(
+      <Composer
+        draftKey="draft-1"
+        source={{ kind: "session", sessionId: "s-1" }}
+        placeholder="Type..."
+        options={null}
+        sending={true}
+        onSend={onSend}
+      />,
+    );
+
+    const textarea = screen.getByLabelText("Message") as HTMLTextAreaElement;
+    fireEvent.keyDown(textarea, { key: "Enter", keyCode: 13 });
+    expect(onSend).not.toHaveBeenCalled();
+  });
+});

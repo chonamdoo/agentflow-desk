@@ -77,6 +77,27 @@ public struct RootView: View {
                 }
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if stores.connection.state.requiresRepair {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("세션 인증이 만료되었습니다")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                        Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
+                            .font(AgentFlowFont.xxxs)
+                            .opacity(0.85)
+                    }
+                    Spacer(minLength: 0)
+                    Button("다시 연결") {
+                        router.isPairingPresented = true
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, AgentFlowSpace.u2)
+                .background(.ultraThinMaterial)
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !keyboardVisible {
                 AgentFlowTabBar(
@@ -89,7 +110,12 @@ public struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardVisible = true }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardVisible = false }
         #endif
-        .sheet(isPresented: $router.isPairingPresented, onDismiss: { stores.connection.send(.cancelPendingPairing) }) {
+        .sheet(isPresented: $router.isPairingPresented, onDismiss: {
+            stores.connection.send(.cancelPendingPairing)
+            if stores.connection.state.activeProfile != nil {
+                stores.refreshAll()
+            }
+        }) {
             PairingFlowView(
                 connection: stores.connection,
                 hardwareSecureEnclaveAvailable: stores.isHardwareSecureEnclaveAvailable,
@@ -104,13 +130,17 @@ public struct RootView: View {
         }
         .task {
             stores.refreshAll()
+        }
+        .task(id: scenePhase == .active && stores.shouldPoll) {
+            guard scenePhase == .active, stores.shouldPoll else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(20))
+                guard !Task.isCancelled, scenePhase == .active, stores.shouldPoll else { break }
                 stores.refreshData()
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { stores.refreshData() }
+            if phase == .active, stores.shouldPoll { stores.refreshData() }
         }
         .onChange(of: stores.bots.state.acceptedSubmissions) { _, _ in
             stores.refreshData()
