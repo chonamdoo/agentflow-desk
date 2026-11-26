@@ -3,16 +3,17 @@ use std::sync::Arc;
 
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString,
     Styled, TextRun, UTF16Selection, UnderlineStyle, UniformListScrollHandle, Window, actions, div,
     prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
 use crate::composer::ComposerBuffer;
+use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state, danger_pill_colors,
-    panel_border,
+    kbd_chip, radius, top_highlight_hairline,
 };
 
 actions!(desk_tasks, [TaskFilterPaste]);
@@ -144,8 +145,12 @@ pub struct SidebarCallbacks {
     pub on_new_session: NewSessionHandler,
     pub on_select_project: ProjectSelectHandler,
     pub on_select_bot: BotSelectHandler,
+    pub on_add_bot: NavClickHandler,
     pub on_select_home: NavClickHandler,
     pub on_select_confirm: NavClickHandler,
+    pub on_select_settings: NavClickHandler,
+    pub on_open_web: NavClickHandler,
+    pub on_toggle_theme: NavClickHandler,
 }
 
 pub struct TaskListPane {
@@ -529,7 +534,7 @@ impl gpui::Element for SidebarFilterHook {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let display: SharedString = if self.text.is_empty() {
-            "프로젝트 · 봇 · 작업 검색…".into()
+            "검색".into()
         } else {
             self.text.clone().into()
         };
@@ -654,13 +659,56 @@ fn is_uuid_like(raw: &str) -> bool {
     })
 }
 
-fn display_session_title(title: &str) -> String {
-    let trimmed = title.trim();
-    if trimmed.is_empty() || is_uuid_like(trimmed) {
-        "새 작업".to_string()
-    } else {
-        trimmed.to_string()
+fn strip_pm_prefix(trimmed: &str) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || !bytes[..2].eq_ignore_ascii_case(b"pm") {
+        return None;
     }
+    let after_pm = &trimmed[2..];
+    let after_ws = after_pm.trim_start();
+    if after_ws.is_empty() {
+        return Some("");
+    }
+    let rest = after_ws
+        .strip_prefix('·')
+        .or_else(|| after_ws.strip_prefix(':'))
+        .or_else(|| after_ws.strip_prefix('-'))
+        .or_else(|| after_ws.strip_prefix('|'))
+        .or_else(|| after_ws.strip_prefix('/'))?;
+    Some(rest.trim())
+}
+
+pub fn normalize_session_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || is_uuid_like(trimmed)
+        || trimmed.starts_with('/')
+        || trimmed.contains("(pid ")
+        || trimmed == "선택된 세션 없음"
+    {
+        return "새 작업".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "orchestrator"
+        || lower == "home orchestrator"
+        || lower.starts_with("orchestrator ")
+        || lower.starts_with("orchestrator·")
+        || lower.starts_with("orchestrator:")
+        || lower.starts_with("orchestrator-")
+    {
+        return "홈".to_string();
+    }
+    if let Some(rest) = strip_pm_prefix(trimmed) {
+        if !rest.is_empty() {
+            return format!("{rest} 대화");
+        }
+        return "프로젝트 대화".to_string();
+    }
+    trimmed.to_string()
+}
+
+fn display_session_title(title: &str) -> String {
+    normalize_session_title(title)
 }
 
 fn clean_run_subtitle(run: &TaskRunItem) -> Option<String> {
@@ -723,6 +771,173 @@ impl Render for TaskListPane {
         let has_query = !query.is_empty();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let filter_active = is_focused && self.filter_focused;
+        let on_brand_home = self.callbacks.on_select_home.clone();
+
+        let brand_header = div()
+            .id("sidebar-brand-header")
+            .h(px(48.0))
+            .w_full()
+            .flex_shrink_0()
+            .pl(px(80.0))
+            .pr(px(14.0))
+            .border_b_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .id("sidebar-brand-trigger")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| on_brand_home())
+                    .child(
+                        div()
+                            .relative()
+                            .overflow_hidden()
+                            .size(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(palette.brand_tile_bg))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(top_highlight_hairline(palette, false))
+                            .child(icon_svg(
+                                IconName::BrandMark,
+                                14.0,
+                                Hsla::from(rgb(palette.brand_amber)),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
+                            .child("AgentFlow"),
+                    ),
+            );
+
+        let search_trigger = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.0))
+            .pt(px(10.0))
+            .pb(px(6.0))
+            .child(
+                div()
+                    .id("tasks-filter-box")
+                    .h(px(32.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .px(px(9.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(if filter_active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.focus_filter(window, cx);
+                        }),
+                    )
+                    .child(icon_svg(
+                        IconName::Search,
+                        13.0,
+                        Hsla::from(rgb(palette.fg4)),
+                    ))
+                    .child(div().flex_1().overflow_hidden().child(SidebarFilterHook {
+                        pane: cx.entity().clone(),
+                        palette,
+                        text: self.filter_composer.text().to_string(),
+                        selected: self.filter_composer.selected_range(),
+                        marked: self.filter_composer.marked_range(),
+                        focused: filter_active,
+                    }))
+                    .child(if has_query {
+                        div()
+                            .id("tasks-filter-clear")
+                            .size(px(18.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.clear_filter(cx);
+                                }),
+                            )
+                            .child(icon_svg(
+                                IconName::Close,
+                                11.0,
+                                Hsla::from(rgb(palette.fg3)),
+                            ))
+                    } else {
+                        kbd_chip(palette, "⌘K").id("tasks-filter-kbd")
+                    }),
+            );
+
+        let settings_active = self.active_selection == SidebarSelection::Settings;
+        let on_settings = self.callbacks.on_select_settings.clone();
+        let on_open_web = self.callbacks.on_open_web.clone();
+        let on_toggle_theme = self.callbacks.on_toggle_theme.clone();
+        let (theme_icon, theme_mode_label) = match self.theme_mode {
+            ThemeMode::Dark => (IconName::Sun, "다크"),
+            ThemeMode::Light => (IconName::Moon, "라이트"),
+        };
+
+        let footer = div()
+            .w_full()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .px(px(8.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(render_sidebar_utility_row(
+                "sidebar-footer-settings",
+                IconName::Settings,
+                "설정",
+                settings_active,
+                None,
+                palette,
+                move || on_settings(),
+            ))
+            .child(render_sidebar_utility_row(
+                "sidebar-footer-web",
+                IconName::ExternalLink,
+                "웹 열기",
+                false,
+                None,
+                palette,
+                move || on_open_web(),
+            ))
+            .child(render_sidebar_utility_row(
+                "sidebar-footer-theme",
+                theme_icon,
+                "테마",
+                false,
+                Some(theme_mode_label),
+                palette,
+                move || on_toggle_theme(),
+            ));
 
         let mut root = div()
             .id("task-list-pane")
@@ -736,82 +951,9 @@ impl Render for TaskListPane {
             .size_full()
             .bg(rgb(palette.sunk))
             .border_r_1()
-            .border_color(panel_border(palette, is_focused))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px_3()
-                    .pt_2p5()
-                    .pb_2p5()
-                    .border_b_1()
-                    .border_color(rgba(palette.line))
-                    .child(
-                        div()
-                            .id("tasks-filter-box")
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2()
-                            .rounded_lg()
-                            .bg(rgb(palette.s1))
-                            .border_1()
-                            .border_color(if filter_active {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line2)
-                            })
-                            .cursor_text()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.focus_filter(window, cx);
-                                }),
-                            )
-                            .child(div().text_xs().text_color(rgb(palette.fg4)).child("⌕"))
-                            .child(div().flex_1().overflow_hidden().child(SidebarFilterHook {
-                                pane: cx.entity().clone(),
-                                palette,
-                                text: self.filter_composer.text().to_string(),
-                                selected: self.filter_composer.selected_range(),
-                                marked: self.filter_composer.marked_range(),
-                                focused: filter_active,
-                            }))
-                            .child(if has_query {
-                                div()
-                                    .id("tasks-filter-clear")
-                                    .px_1()
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .text_color(rgb(palette.fg3))
-                                    .hover(|s| s.text_color(rgb(palette.fg)))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.clear_filter(cx);
-                                        }),
-                                    )
-                                    .child("×")
-                            } else {
-                                div()
-                                    .id("tasks-filter-kbd")
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(rgb(palette.fg4))
-                                    .child("⌘K")
-                            }),
-                    ),
-            );
+            .border_color(rgba(palette.line))
+            .child(brand_header)
+            .child(search_trigger);
 
         if let Some(err) = &self.error_message {
             root = root.child(
@@ -836,7 +978,7 @@ impl Render for TaskListPane {
             let search_body = if count == 0 {
                 render_empty_sidebar(true, palette, cx)
             } else {
-                div().flex_1().size_full().px_2().py_2().child(
+                div().flex_1().min_h_0().size_full().px_2().py_2().child(
                     uniform_list(
                         "task-list-items",
                         count,
@@ -864,7 +1006,7 @@ impl Render for TaskListPane {
                 )
             };
 
-            return root.child(search_body);
+            return root.child(search_body).child(footer);
         }
 
         let home_active = self.active_selection == SidebarSelection::Home;
@@ -873,6 +1015,7 @@ impl Render for TaskListPane {
         let on_home = self.callbacks.on_select_home.clone();
         let on_confirm = self.callbacks.on_select_confirm.clone();
         let on_new = self.callbacks.on_new_session.clone();
+        let on_add_bot = self.callbacks.on_add_bot.clone();
 
         let mut flat_nav = div()
             .id("flat-sidebar-scroll")
@@ -883,11 +1026,11 @@ impl Render for TaskListPane {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .px_2()
-            .py_2()
+            .px(px(8.0))
+            .py(px(6.0))
             .child(render_primary_sidebar_row(
                 "sidebar-nav-home",
-                "⌂",
+                IconName::Home,
                 "홈",
                 home_active,
                 None,
@@ -896,7 +1039,7 @@ impl Render for TaskListPane {
             ))
             .child(render_primary_sidebar_row(
                 "sidebar-nav-confirm",
-                "✓",
+                IconName::Check,
                 "확인",
                 confirm_active,
                 if confirm_count > 0 {
@@ -909,9 +1052,9 @@ impl Render for TaskListPane {
             ))
             .child(
                 div()
-                    .mt_3()
-                    .mb_1()
-                    .px_2()
+                    .mt(px(16.0))
+                    .mb(px(4.0))
+                    .px(px(10.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -925,29 +1068,30 @@ impl Render for TaskListPane {
                     .child(
                         div()
                             .id("tasks-new-session-btn")
-                            .size(px(20.0))
-                            .rounded_md()
+                            .size(px(22.0))
+                            .rounded(px(6.0))
                             .hover(|s| s.bg(rgb(palette.s2)))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg3))
                             .cursor_pointer()
                             .on_click(move |_, _, _| {
                                 on_new();
                             })
-                            .child("+"),
+                            .child(icon_svg(
+                                IconName::Plus,
+                                12.5,
+                                Hsla::from(rgb(palette.fg3)),
+                            )),
                     ),
             );
 
         if self.projects.is_empty() {
             flat_nav = flat_nav.child(
                 div()
-                    .px_2p5()
-                    .py_1p5()
-                    .text_xs()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_size(px(12.0))
                     .text_color(rgb(palette.fg4))
                     .child("등록된 프로젝트가 없습니다"),
             );
@@ -960,7 +1104,7 @@ impl Render for TaskListPane {
                 let on_project = self.callbacks.on_select_project.clone();
                 flat_nav = flat_nav.child(render_flat_entity_row(
                     ("sidebar-project", ix),
-                    "▪",
+                    IconName::Folder,
                     project.name.clone(),
                     is_active,
                     live_badge,
@@ -972,9 +1116,9 @@ impl Render for TaskListPane {
 
         flat_nav = flat_nav.child(
             div()
-                .mt_3p5()
-                .mb_1()
-                .px_2()
+                .mt(px(16.0))
+                .mb(px(4.0))
+                .px(px(10.0))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -985,23 +1129,33 @@ impl Render for TaskListPane {
                         .text_color(rgb(palette.fg4))
                         .child("봇"),
                 )
-                .when(!self.bots.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .font_family("Menlo")
-                            .text_size(px(10.0))
-                            .text_color(rgb(palette.fg4))
-                            .child(self.bots.len().to_string()),
-                    )
-                }),
+                .child(
+                    div()
+                        .id("sidebar-add-bot-btn")
+                        .size(px(22.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            on_add_bot();
+                        })
+                        .child(icon_svg(
+                            IconName::Plus,
+                            12.5,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
+                ),
         );
 
         if self.bots.is_empty() {
             flat_nav = flat_nav.child(
                 div()
-                    .px_2p5()
-                    .py_1p5()
-                    .text_xs()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_size(px(12.0))
                     .text_color(rgb(palette.fg4))
                     .child("등록된 봇이 없습니다"),
             );
@@ -1014,7 +1168,7 @@ impl Render for TaskListPane {
                 let on_bot = self.callbacks.on_select_bot.clone();
                 flat_nav = flat_nav.child(render_flat_entity_row(
                     ("sidebar-bot", ix),
-                    "◉",
+                    IconName::Bots,
                     bot.title.clone(),
                     is_active,
                     live_badge,
@@ -1024,62 +1178,64 @@ impl Render for TaskListPane {
             }
         }
 
-        root.child(flat_nav)
+        root.child(flat_nav).child(footer)
     }
 }
 
 fn render_primary_sidebar_row(
     id: &'static str,
-    glyph: &'static str,
+    icon: IconName,
     label: &'static str,
     active: bool,
     badge: Option<(String, StatusTone)>,
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    let icon_color = if active {
+        rgb(palette.fg)
+    } else {
+        rgb(palette.fg3)
+    };
     let mut row = div()
         .id(id)
+        .relative()
+        .overflow_hidden()
         .w_full()
-        .px_2p5()
-        .py_1p5()
-        .rounded_lg()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(radius::SM))
         .flex()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap(px(8.0))
         .cursor_pointer()
         .bg(if active {
             rgb(palette.s2)
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgb(palette.s2)))
+        .hover(|s| s.bg(rgb(palette.s1)))
         .border_1()
         .border_color(if active {
-            rgba(palette.border_strong)
+            rgba(palette.line2)
         } else {
             rgba(0x00000000)
+        })
+        .when(active, |d| {
+            d.shadow(palette.lift_1())
+                .child(top_highlight_hairline(palette, true))
         })
         .on_click(move |_, _, _| on_click())
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(8.0))
                 .min_w_0()
+                .child(icon_svg(icon, 14.5, Hsla::from(icon_color)))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(if active {
-                            rgb(palette.fg)
-                        } else {
-                            rgb(palette.fg3)
-                        })
-                        .child(glyph),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -1098,14 +1254,18 @@ fn render_primary_sidebar_row(
         let (fg, bg, border) = palette.badge_colors(tone);
         row = row.child(
             div()
-                .px_1p5()
-                .py_0p5()
+                .min_w(px(19.0))
+                .h(px(19.0))
+                .px(px(6.0))
                 .rounded_full()
                 .bg(bg)
                 .border_1()
                 .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
                 .font_family("Menlo")
-                .text_size(px(10.0))
+                .text_size(px(10.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(fg)
                 .child(count_text),
@@ -1115,37 +1275,132 @@ fn render_primary_sidebar_row(
     row
 }
 
-fn render_flat_entity_row(
-    id: (&'static str, usize),
-    glyph: &'static str,
-    label: String,
+fn render_sidebar_utility_row(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
     active: bool,
-    badge: Option<ProjectLiveBadge>,
+    trailing: Option<&'static str>,
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let mut row = div()
+    let icon_color = if active {
+        rgb(palette.fg)
+    } else {
+        rgb(palette.fg3)
+    };
+    div()
         .id(id)
+        .relative()
+        .overflow_hidden()
         .w_full()
-        .px_2p5()
-        .py_1p5()
-        .rounded_lg()
+        .px(px(10.0))
+        .py(px(6.5))
+        .rounded(px(radius::SM))
         .flex()
         .items_center()
         .justify_between()
-        .gap_1p5()
+        .gap(px(8.0))
         .cursor_pointer()
         .bg(if active {
             rgb(palette.s2)
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgb(palette.s2)))
+        .hover(|s| s.bg(rgb(palette.s1)))
         .border_1()
         .border_color(if active {
-            rgba(palette.border_strong)
+            rgba(palette.line2)
         } else {
             rgba(0x00000000)
+        })
+        .when(active, |d| {
+            d.shadow(palette.lift_1())
+                .child(top_highlight_hairline(palette, true))
+        })
+        .on_click(move |_, _, _| on_click())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .child(label),
+                ),
+        )
+        .when_some(trailing, |d, value| {
+            d.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(radius::XS))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg4))
+                    .child(value),
+            )
+        })
+}
+
+fn render_flat_entity_row(
+    id: (&'static str, usize),
+    icon: IconName,
+    label: String,
+    active: bool,
+    badge: Option<ProjectLiveBadge>,
+    palette: &'static ThemePalette,
+    on_click: impl Fn() + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let icon_color = if active {
+        rgb(palette.fg)
+    } else {
+        rgb(palette.fg3)
+    };
+    let mut row = div()
+        .id(id)
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(radius::SM))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .bg(if active {
+            rgb(palette.s2)
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(|s| s.bg(rgb(palette.s1)))
+        .border_1()
+        .border_color(if active {
+            rgba(palette.line2)
+        } else {
+            rgba(0x00000000)
+        })
+        .when(active, |d| {
+            d.shadow(palette.lift_1())
+                .child(top_highlight_hairline(palette, true))
         })
         .on_click(move |_, _, _| on_click())
         .child(
@@ -1154,25 +1409,16 @@ fn render_flat_entity_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(8.0))
                 .overflow_hidden()
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(if active {
-                            rgb(palette.ember)
-                        } else {
-                            rgb(palette.fg4)
-                        })
-                        .child(glyph),
-                )
+                .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -1192,8 +1438,8 @@ fn render_flat_entity_row(
         row = row.child(
             div()
                 .flex_shrink_0()
-                .px_1p5()
-                .py_0p5()
+                .px(px(6.0))
+                .py(px(1.5))
                 .rounded_full()
                 .bg(bg)
                 .border_1()
@@ -1214,15 +1460,15 @@ fn render_empty_sidebar(
     palette: &'static ThemePalette,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Div {
-    let (glyph, title, helper) = if has_query {
+    let (icon, title, helper) = if has_query {
         (
-            "⌕",
+            IconName::Search,
             "검색에 맞는 결과가 없습니다",
             "다른 키워드로 검색하거나 필터를 지워 보세요.",
         )
     } else {
         (
-            "○",
+            IconName::Folder,
             "열린 작업이 없습니다",
             "새 작업을 시작하면 이곳에 표시됩니다.",
         )
@@ -1246,9 +1492,7 @@ fn render_empty_sidebar(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_sm()
-                .text_color(rgb(palette.fg4))
-                .child(glyph),
+                .child(icon_svg(icon, 15.0, Hsla::from(rgb(palette.fg4)))),
         )
         .child(
             div()
@@ -1497,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn hides_raw_uuids_and_maps_korean_session_status_labels() {
+    fn hides_raw_uuids_and_scrubs_internal_server_titles() {
         assert!(is_uuid_like("73faf05a-3725-4d86-9b4a-2546bb927fdf"));
         assert!(!is_uuid_like("결제 웹훅 정리"));
         assert_eq!(
@@ -1507,6 +1751,17 @@ mod tests {
         assert_eq!(
             display_session_title("  결제 웹훅 정리  "),
             "결제 웹훅 정리"
+        );
+        assert_eq!(normalize_session_title("Orchestrator"), "홈");
+        assert_eq!(normalize_session_title("orchestrator"), "홈");
+        assert_eq!(normalize_session_title("Home Orchestrator"), "홈");
+        assert_eq!(
+            normalize_session_title("PM · agentflow-desk"),
+            "agentflow-desk 대화"
+        );
+        assert_eq!(
+            normalize_session_title("PM: mobile-app"),
+            "mobile-app 대화"
         );
 
         assert_eq!(session_status_spec("running").label, "작업 중");

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use desk_protocol::GenUiBlock;
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, prelude::*, px,
     rgb, rgba, size,
@@ -15,11 +15,12 @@ use crate::composer::ComposerBuffer;
 use crate::genui_view::{
     GenUiCallbacks, GenUiRenderContext, render_genui_block, render_genui_block_default,
 };
+use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, status_badge, status_pill,
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
+    status_badge, status_pill, top_highlight_hairline,
 };
-use crate::thread_pane::render_inline_markdown;
+use crate::thread_pane::{THREAD_READING_MAX_WIDTH_PX, render_inline_markdown};
 
 actions!(bots_pane, [BotsComposerPaste]);
 
@@ -1547,9 +1548,7 @@ impl Render for BotsPane {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(palette.bg))
-            .border_1()
-            .border_color(panel_border(palette, is_focused));
+            .bg(rgb(palette.bg));
 
         if let Some(err) = &self.error_message {
             root = root.child(
@@ -1951,38 +1950,42 @@ impl BotsPane {
         };
 
         let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px(px(20.0))
+            .w_full()
+            .px(px(24.0))
             .pt(px(12.0))
-            .pb(px(8.0))
+            .pb(px(6.0))
+            .flex()
+            .justify_center()
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child("대화"),
-            )
-            .child(
-                div()
-                    .font_family("Menlo")
-                    .text_size(px(10.5))
-                    .text_color(rgb(palette.fg4))
-                    .child(count_text),
+                    .w_full()
+                    .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child("대화"),
+                    )
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg4))
+                            .child(count_text),
+                    ),
             );
 
-        let mut feed = div()
-            .id("bots-runs-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.runs_scroll)
+        let mut feed_inner = div()
+            .w_full()
+            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .px(px(20.0))
-            .pb(px(14.0));
+            .gap(px(12.0));
 
         if !visible_genui.is_empty() {
             let accent_hex = palette.agents[bot_avatar_palette_index(bot, palette.agents.len())];
@@ -2016,13 +2019,13 @@ impl BotsPane {
                 } else {
                     render_genui_block(block, &genui_ctx)
                 };
-                feed = feed.child(block_el);
+                feed_inner = feed_inner.child(block_el);
             }
         }
 
         if total_entries == 0 && visible_genui.is_empty() {
             let state_tone = roster_status_badge(bot, runs).tone;
-            feed = feed.child(
+            feed_inner = feed_inner.child(
                 div()
                     .mt(px(12.0))
                     .flex()
@@ -2032,10 +2035,11 @@ impl BotsPane {
                     .gap(px(10.0))
                     .px(px(24.0))
                     .py(px(28.0))
-                    .rounded(px(14.0))
+                    .rounded(px(16.0))
                     .bg(rgb(palette.s1))
                     .border_1()
                     .border_color(rgba(palette.line))
+                    .shadow(palette.lift_1())
                     .text_center()
                     .child(render_bot_avatar(bot, state_tone, 40.0, palette.s1, palette))
                     .child(
@@ -2056,12 +2060,14 @@ impl BotsPane {
             );
         } else if msg_count > 0 {
             for (ix, msg) in messages.iter().enumerate() {
-                feed = feed.child(render_chat_message_bubble(ix, bot, bot_title, msg, palette));
+                feed_inner = feed_inner.child(render_chat_message_bubble(
+                    ix, bot, bot_title, msg, palette,
+                ));
             }
         } else {
             for (ix, run) in runs.iter().enumerate() {
                 let is_selected = selected_run_id == Some(run.run_id.as_str());
-                feed = feed.child(render_run_card(
+                feed_inner = feed_inner.child(render_run_card(
                     ix,
                     bot,
                     bot_title,
@@ -2072,6 +2078,18 @@ impl BotsPane {
                 ));
             }
         }
+
+        let feed = div()
+            .id("bots-runs-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.runs_scroll)
+            .px(px(24.0))
+            .pb(px(16.0))
+            .flex()
+            .justify_center()
+            .child(feed_inner);
 
         div()
             .flex_1()
@@ -2106,86 +2124,16 @@ impl BotsPane {
         } else if is_bot_paused(bot) {
             "일시정지된 봇입니다. 상단에서 재개한 뒤 말씀해 주세요.".into()
         } else {
-            format!(
-                "{}에게 바로 말해보세요… (범위 선택 없이 필요한 프로젝트를 자동 확인합니다)",
-                display_bot_title(bot)
-            )
-            .into()
+            format!("{}에게 바로 말해보세요…", display_bot_title(bot)).into()
         };
 
-        let mut header_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("메시지 · 작업 요청"),
-                    )
-                    .when(has_text, |d| {
-                        d.child(
-                            div()
-                                .id("bots-clear-prompt-btn")
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(rgb(palette.s2))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if disabled {
-                                    rgb(palette.fg4)
-                                } else {
-                                    rgb(palette.fg3)
-                                })
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_prompt(cx);
-                                }))
-                                .child("비우기"),
-                        )
-                    }),
-            );
-
-        if self.estop_active || is_bot_estopped(bot) {
-            header_row =
-                header_row.child(status_pill(palette, "⊘", "비상 정지 활성", StatusTone::Failed));
-        } else if is_bot_archived(bot) {
-            header_row = header_row.child(status_pill(palette, "▣", "보관됨", StatusTone::Refusal));
-        } else if is_bot_paused(bot) {
-            header_row = header_row.child(status_pill(
-                palette,
-                "⏸",
-                "일시 중지됨",
-                StatusTone::Refusal,
-            ));
-        }
-
-        let mut card = div()
+        let mut wrapper = div()
+            .w_full()
+            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .p(px(14.0))
-            .rounded(px(14.0))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(if is_focused && !disabled {
-                palette.active_border()
-            } else {
-                rgba(palette.line2)
-            })
-            .child(header_row);
+            .gap(px(8.0));
 
         if runs_len == 0
             && let Some(copy) = pack_copy
@@ -2201,19 +2149,19 @@ impl BotsPane {
                         .items_center()
                         .gap(px(6.0))
                         .px(px(10.0))
-                        .py(px(6.0))
+                        .py(px(5.5))
                         .rounded(px(10.0))
                         .bg(if is_active_chip {
                             rgb(palette.s3)
                         } else {
-                            rgb(palette.s2)
+                            rgb(palette.s1)
                         })
-                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .hover(|s| s.bg(rgb(palette.s2)))
                         .border_1()
                         .border_color(if is_active_chip {
                             palette.active_border()
                         } else {
-                            rgba(palette.line)
+                            rgba(palette.line2)
                         })
                         .text_size(px(11.5))
                         .font_weight(if is_active_chip {
@@ -2224,7 +2172,7 @@ impl BotsPane {
                         .text_color(if disabled {
                             rgb(palette.fg4)
                         } else {
-                            rgb(palette.fg)
+                            rgb(palette.fg2)
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2243,33 +2191,98 @@ impl BotsPane {
                 );
             }
 
-            card = card.child(
+            wrapper = wrapper.child(chips);
+        }
+
+        let mut left_hints = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg3))
-                            .child("시작 프롬프트 · 클릭하면 입력창에 채워집니다"),
-                    )
-                    .child(chips),
+                    .px(px(7.0))
+                    .py(px(2.5))
+                    .rounded(px(6.0))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg3))
+                    .child("@ 멘션"),
+            )
+            .child(
+                div()
+                    .px(px(7.0))
+                    .py(px(2.5))
+                    .rounded(px(6.0))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg3))
+                    .child("/ 스킬"),
+            );
+
+        if has_text {
+            left_hints = left_hints.child(
+                div()
+                    .id("bots-clear-prompt-btn")
+                    .px(px(7.0))
+                    .py(px(2.5))
+                    .rounded(px(6.0))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if disabled {
+                        rgb(palette.fg4)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_prompt(cx);
+                    }))
+                    .child("비우기"),
             );
         }
 
-        let input_well = div()
+        if self.estop_active || is_bot_estopped(bot) {
+            left_hints =
+                left_hints.child(status_pill(palette, "⊘", "비상 정지 활성", StatusTone::Failed));
+        } else if is_bot_archived(bot) {
+            left_hints = left_hints.child(status_pill(palette, "▣", "보관됨", StatusTone::Refusal));
+        } else if is_bot_paused(bot) {
+            left_hints = left_hints.child(status_pill(
+                palette,
+                "⏸",
+                "일시 중지됨",
+                StatusTone::Refusal,
+            ));
+        }
+
+        let card = div()
+            .relative()
             .w_full()
-            .rounded(px(10.0))
-            .bg(rgb(palette.sunk))
+            .flex()
+            .flex_col()
+            .rounded(px(18.0))
+            .bg(rgb(palette.s1))
             .border_1()
             .border_color(if is_focused && !disabled {
                 palette.active_border()
             } else {
-                rgba(palette.line)
+                rgba(palette.line2)
             })
-            .child(BotsComposerInputHook {
+            .shadow(palette.lift_2())
+            .overflow_hidden()
+            .child(top_highlight_hairline(palette, true))
+            .child(div().px(px(4.0)).pt(px(4.0)).child(BotsComposerInputHook {
                 pane: cx.entity().clone(),
                 palette,
                 text: current_text,
@@ -2278,45 +2291,51 @@ impl BotsPane {
                 marked: self.composer.marked_range(),
                 focused: is_focused,
                 disabled,
-            });
-
-        let footer_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
+            }))
             .child(
                 div()
-                    .text_size(px(10.5))
-                    .text_color(rgb(palette.fg4))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child("Enter 보내기 · Shift+Enter 줄바꿈"),
-            )
-            .child(
-                div()
-                    .id("bots-run-submit-btn")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
                     .px(px(14.0))
-                    .py(px(7.0))
-                    .rounded(px(9.0))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(submit_bg)
-                    .text_color(submit_fg)
-                    .whitespace_nowrap()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_submit(cx);
-                    }))
-                    .child(if self.busy { "전송 중…" } else { "보내기" }),
+                    .pt(px(8.0))
+                    .pb(px(10.0))
+                    .border_t_1()
+                    .border_color(rgba(palette.line))
+                    .child(left_hints)
+                    .child(
+                        div()
+                            .id("bots-run-submit-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(10.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(submit_bg)
+                            .text_color(submit_fg)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_submit(cx);
+                            }))
+                            .child(icon_svg(IconName::ArrowUp, 13.0, Hsla::from(submit_fg)))
+                            .child(if self.busy { "전송 중…" } else { "전송" }),
+                    ),
             );
 
         div()
-            .px(px(20.0))
-            .pt(px(4.0))
+            .w_full()
+            .px(px(24.0))
+            .pt(px(6.0))
             .pb(px(16.0))
-            .child(card.child(input_well).child(footer_row))
+            .flex()
+            .justify_center()
+            .child(wrapper.child(card))
     }
 
     fn render_inspector_column(

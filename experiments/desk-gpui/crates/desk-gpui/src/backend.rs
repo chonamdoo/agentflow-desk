@@ -34,6 +34,9 @@ pub enum BackendMsg {
     SelectProject(String),
     NavigateHome,
     NavigateConfirm,
+    NavigateSettings,
+    OpenWebUi(Option<String>),
+    ToggleTheme,
     SessionTranscriptChanged(String),
     ThreadLoaded {
         session_id: String,

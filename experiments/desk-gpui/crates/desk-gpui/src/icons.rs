@@ -10,6 +10,10 @@ pub struct DeskAssets;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconName {
     BrandMark,
+    Home,
+    Folder,
+    Settings,
+    ArrowUp,
     Sessions,
     Bots,
     Inbox,
@@ -34,8 +38,12 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 22] = [
+    pub const ALL: [IconName; 26] = [
         IconName::BrandMark,
+        IconName::Home,
+        IconName::Folder,
+        IconName::Settings,
+        IconName::ArrowUp,
         IconName::Sessions,
         IconName::Bots,
         IconName::Inbox,
@@ -62,6 +70,10 @@ impl IconName {
     pub fn path(self) -> &'static str {
         match self {
             IconName::BrandMark => "icons/brand-mark.svg",
+            IconName::Home => "icons/home.svg",
+            IconName::Folder => "icons/folder.svg",
+            IconName::Settings => "icons/settings.svg",
+            IconName::ArrowUp => "icons/arrow-up.svg",
             IconName::Sessions => "icons/sessions.svg",
             IconName::Bots => "icons/bots.svg",
             IconName::Inbox => "icons/inbox.svg",
@@ -89,6 +101,10 @@ impl IconName {
     pub fn bytes(self) -> &'static [u8] {
         match self {
             IconName::BrandMark => include_bytes!("../../../assets/icons/brand-mark.svg"),
+            IconName::Home => include_bytes!("../../../assets/icons/home.svg"),
+            IconName::Folder => include_bytes!("../../../assets/icons/folder.svg"),
+            IconName::Settings => include_bytes!("../../../assets/icons/settings.svg"),
+            IconName::ArrowUp => include_bytes!("../../../assets/icons/arrow-up.svg"),
             IconName::Sessions => include_bytes!("../../../assets/icons/sessions.svg"),
             IconName::Bots => include_bytes!("../../../assets/icons/bots.svg"),
             IconName::Inbox => include_bytes!("../../../assets/icons/inbox.svg"),

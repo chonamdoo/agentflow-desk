@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_inbox_kind, danger_pill_colors,
-    panel_border, primary_action_style, status_badge,
+    primary_action_style, status_badge,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,8 +208,7 @@ fn render_managed_readonly_chip(palette: &'static ThemePalette) -> gpui::Div {
 }
 
 impl Render for InboxPane {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_focused = self.focus_handle.is_focused(window);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let count = self.open_items.len();
         let actionable = self.actionable_count();
@@ -229,8 +228,6 @@ impl Render for InboxPane {
             .flex_col()
             .size_full()
             .bg(rgb(palette.bg))
-            .border_1()
-            .border_color(panel_border(palette, is_focused))
             .child(
                 div()
                     .flex()

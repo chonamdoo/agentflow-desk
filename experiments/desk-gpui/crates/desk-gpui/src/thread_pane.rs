@@ -2,18 +2,22 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Rgba,
-    SharedString, Styled, StyledText, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
-    div, list, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, Bounds, Context, Div, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Point, Rgba, SharedString, Styled, StyledText, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, list, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::ComposerBuffer;
+use crate::icons::{IconName, icon_svg};
+use crate::task_pane::normalize_session_title;
 use crate::theme::{
-    ThemeMode, ThemePalette, badge_for_session_status, danger_pill_colors, panel_border,
-    primary_action_style, status_badge,
+    ThemeMode, ThemePalette, badge_for_session_status, danger_pill_colors, primary_action_style,
+    radius, status_badge, top_highlight_hairline,
 };
+
+pub const THREAD_READING_MAX_WIDTH_PX: f32 = 780.0;
 
 actions!(desk_thread, [ComposerPaste]);
 
@@ -226,6 +230,7 @@ pub type StopSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
+    pub show_header: bool,
     pub session_id: Option<String>,
     pub displayed_session_id: Option<String>,
     pub session_title: String,
@@ -254,9 +259,10 @@ impl ThreadPane {
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
+            show_header: false,
             session_id: None,
             displayed_session_id: None,
-            session_title: "선택된 세션 없음".to_string(),
+            session_title: "홈".to_string(),
             session_status: "idle".to_string(),
             items: Vec::new(),
             selected_item_id: None,
@@ -270,6 +276,18 @@ impl ThreadPane {
             on_send,
             on_interrupt,
             on_stop_session,
+        }
+    }
+
+    pub fn trigger_interrupt(&self) {
+        if self.controls_ready() && can_interrupt_session(&self.session_status) {
+            (self.on_interrupt)();
+        }
+    }
+
+    pub fn trigger_stop(&self) {
+        if self.controls_ready() && can_stop_session(&self.session_status) {
+            (self.on_stop_session)();
         }
     }
 
@@ -534,7 +552,7 @@ impl gpui::Element for ComposerInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(34.0).into();
+        style.size.height = px(40.0).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -733,6 +751,21 @@ fn flush_prose(prose_lines: &mut Vec<&str>, blocks: &mut Vec<MessageBlock>) {
     }
 }
 
+fn centered_reading_row(content: impl IntoElement) -> Div {
+    div()
+        .w_full()
+        .px_6()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                .min_w_0()
+                .child(content),
+        )
+}
+
 impl Render for ThreadPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
@@ -745,8 +778,9 @@ impl Render for ThreadPane {
         let controls_ready = self.controls_ready();
         let show_interrupt = controls_ready && can_interrupt_session(&self.session_status);
         let show_stop = controls_ready && can_stop_session(&self.session_status);
-        let send_disabled = self.sending || !controls_ready;
-        let (send_bg, send_fg) = primary_action_style(palette, !send_disabled);
+        let has_draft = !self.composer.text().trim().is_empty();
+        let send_enabled = !self.sending && controls_ready && has_draft;
+        let (send_bg, send_fg) = primary_action_style(palette, send_enabled);
         let selected_detail = self
             .selected_item_id
             .as_deref()
@@ -762,16 +796,17 @@ impl Render for ThreadPane {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(palette.bg))
-            .border_1()
-            .border_color(panel_border(palette, is_focused))
-            .child(
+            .bg(rgb(palette.bg));
+
+        if self.show_header {
+            let display_title = normalize_session_title(&self.session_title);
+            root = root.child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .px_5()
+                    .px_6()
                     .py_2p5()
                     .bg(rgb(palette.s1))
                     .border_b_1()
@@ -791,7 +826,7 @@ impl Render for ThreadPane {
                                     .text_color(rgb(palette.fg))
                                     .whitespace_nowrap()
                                     .overflow_hidden()
-                                    .child(self.session_title.clone()),
+                                    .child(display_title),
                             )
                             .child(status_badge(palette, status_spec)),
                     )
@@ -841,19 +876,22 @@ impl Render for ThreadPane {
                             }),
                     ),
             );
+        }
 
         if let Some(err) = &self.error_message {
-            root = root.child(
+            root = root.child(centered_reading_row(
                 div()
-                    .px_5()
+                    .mt_2()
+                    .px_3p5()
                     .py_2()
+                    .rounded(px(radius::MD))
                     .bg(danger_bg)
-                    .border_b_1()
+                    .border_1()
                     .border_color(danger_border)
                     .text_xs()
                     .text_color(danger_fg)
                     .child(err.clone()),
-            );
+            ));
         }
 
         let body = if self.loading && item_count == 0 {
@@ -872,20 +910,20 @@ impl Render for ThreadPane {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_1()
+                .gap_1p5()
                 .px_6()
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
                         .child("대화 기록이 아직 없습니다"),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.5))
                         .text_color(rgb(palette.fg4))
-                        .child("아래 입력창에 지시를 입력해 세션을 시작하세요."),
+                        .child("아래 입력창에 지시를 입력해 바로 시작하세요."),
                 )
         } else {
             let pane_entity = cx.entity().clone();
@@ -906,22 +944,24 @@ impl Render for ThreadPane {
                     render_thread_item(ix, &item, is_selected, row_palette, pane_entity.clone())
                 })
                 .size_full()
-                .py_3(),
+                .py_4(),
             )
         };
 
         let mut root = root.child(body);
         if let Some(detail) = selected_detail {
-            root = root.child(
+            root = root.child(centered_reading_row(
                 div()
+                    .mb_2()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .px_5()
-                    .py_3()
+                    .p_3p5()
+                    .rounded(px(radius::LG))
                     .bg(rgb(palette.s1))
-                    .border_t_1()
+                    .border_1()
                     .border_color(rgba(palette.line2))
+                    .shadow(palette.lift_1())
                     .text_xs()
                     .child(
                         div()
@@ -966,70 +1006,117 @@ impl Render for ThreadPane {
                             .overflow_hidden()
                             .child(detail.body),
                     ),
-            );
+            ));
         }
 
-        root.child(
-            div().px_5().pb_4().pt_2().bg(rgb(palette.bg)).child(
+        let composer_card = div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(px(18.0))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(if is_focused {
+                palette.active_border()
+            } else {
+                rgba(palette.line2)
+            })
+            .shadow(palette.lift_2())
+            .overflow_hidden()
+            .child(top_highlight_hairline(palette, true))
+            .child(div().px_4().pt_3().pb_1p5().child(ComposerInputHook {
+                pane: cx.entity().clone(),
+                palette,
+                text: self.composer.text().to_string(),
+                selected: self.composer.selected_range(),
+                marked: self.composer.marked_range(),
+                focused: is_focused,
+            }))
+            .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .rounded_xl()
-                    .bg(rgb(palette.s1))
-                    .border_1()
-                    .border_color(if is_focused {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .overflow_hidden()
-                    .child(div().px_3p5().pt_2p5().pb_1p5().child(ComposerInputHook {
-                        pane: cx.entity().clone(),
-                        palette,
-                        text: self.composer.text().to_string(),
-                        selected: self.composer.selected_range(),
-                        marked: self.composer.marked_range(),
-                        focused: is_focused,
-                    }))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3p5()
+                    .pt_2()
+                    .pb_2p5()
+                    .border_t_1()
+                    .border_color(rgba(palette.line))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .px_3p5()
-                            .py_2()
-                            .bg(rgb(palette.sunk))
-                            .border_t_1()
-                            .border_color(rgba(palette.line))
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(palette.fg4))
-                                    .child("Enter 전송 · Shift+Enter 줄바꿈"),
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg3))
+                                    .child("@ 멘션"),
                             )
                             .child(
                                 div()
-                                    .id("thread-send-btn")
-                                    .px_3p5()
-                                    .py_1p5()
-                                    .rounded_lg()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(send_bg)
-                                    .text_color(send_fg)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_send(cx);
-                                    }))
-                                    .child(if self.sending {
-                                        "전송 중…"
-                                    } else {
-                                        "전송"
-                                    }),
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg3))
+                                    .child("/ 스킬"),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(4.0))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg4))
+                                    .child("Enter 전송 · Shift+Enter 줄바꿈"),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("thread-send-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(10.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(send_bg)
+                            .text_color(send_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_send(cx);
+                            }))
+                            .child(icon_svg(IconName::ArrowUp, 13.0, Hsla::from(send_fg)))
+                            .child(if self.sending {
+                                "전송 중…"
+                            } else {
+                                "전송"
+                            }),
                     ),
-            ),
+            );
+
+        root.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .pt_2()
+                .pb_4()
+                .bg(rgb(palette.bg))
+                .child(centered_reading_row(composer_card)),
         )
     }
 }
@@ -1061,25 +1148,26 @@ fn render_turn_divider(
         Some(meta) if !meta.is_empty() => format!("{} · {}", item.badge, meta),
         _ => item.badge.clone(),
     };
-    div()
-        .id(("thread-turn-divider", ix))
-        .w_full()
-        .px_6()
-        .py_3()
-        .flex()
-        .items_center()
-        .gap_3()
-        .child(div().flex_1().h(px(1.0)).bg(rgba(palette.line)))
-        .child(
-            div()
-                .font_family("Menlo")
-                .text_xs()
-                .text_color(rgb(palette.fg4))
-                .whitespace_nowrap()
-                .child(label),
-        )
-        .child(div().flex_1().h(px(1.0)).bg(rgba(palette.line)))
-        .into_any_element()
+    centered_reading_row(
+        div()
+            .id(("thread-turn-divider", ix))
+            .w_full()
+            .py_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(div().flex_1().h(px(1.0)).bg(rgba(palette.line)))
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.fg4))
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .child(div().flex_1().h(px(1.0)).bg(rgba(palette.line))),
+    )
+    .into_any_element()
 }
 
 fn render_user_message(
@@ -1095,21 +1183,26 @@ fn render_user_message(
         .collect();
 
     let mut bubble = div()
-        .max_w(px(580.0))
+        .relative()
+        .overflow_hidden()
+        .max_w(px(560.0))
         .px_4()
         .py_2p5()
-        .rounded_xl()
+        .rounded(px(18.0))
+        .rounded_br(px(5.0))
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(rgba(palette.line2))
+        .shadow(palette.lift_1())
         .flex()
         .flex_col()
         .gap_2()
-        .text_sm()
+        .text_size(px(14.0))
         .line_height(px(22.0))
-        .text_color(rgb(palette.fg));
+        .text_color(rgb(palette.fg))
+        .child(top_highlight_hairline(palette, false));
 
-    let user_code_bg = rgb(palette.s1);
+    let user_code_bg = palette.tint_bg(palette.ember);
     if paragraphs.is_empty() {
         bubble = bubble.child(
             div().w_full().min_w_0().child(render_inline_markdown(
@@ -1145,21 +1238,22 @@ fn render_user_message(
                 .mt_1()
                 .pr_1()
                 .font_family("Menlo")
-                .text_xs()
+                .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),
         );
     }
 
-    div()
-        .id(("thread-user", ix))
-        .w_full()
-        .px_6()
-        .py_2()
-        .flex()
-        .justify_end()
-        .child(col)
-        .into_any_element()
+    centered_reading_row(
+        div()
+            .id(("thread-user", ix))
+            .w_full()
+            .py_2()
+            .flex()
+            .justify_end()
+            .child(col),
+    )
+    .into_any_element()
 }
 
 fn render_assistant_message(
@@ -1168,7 +1262,7 @@ fn render_assistant_message(
     palette: &'static ThemePalette,
 ) -> AnyElement {
     let blocks = parse_message_blocks(&item.body);
-    let mut content = div().w_full().min_w_0().flex().flex_col().gap_2p5();
+    let mut content = div().w_full().min_w_0().flex().flex_col().gap_3();
 
     for block in blocks {
         match block {
@@ -1177,14 +1271,14 @@ fn render_assistant_message(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_sm()
-                        .line_height(px(23.0))
+                        .text_size(px(14.0))
+                        .line_height(px(24.0))
                         .text_color(rgb(palette.fg))
                         .child(render_inline_markdown(
                             &prose,
                             palette,
                             rgb(palette.fg),
-                            rgb(palette.s2),
+                            palette.tint_bg(palette.ember),
                         )),
                 );
             }
@@ -1195,7 +1289,7 @@ fn render_assistant_message(
                 let mut code_box = div()
                     .w_full()
                     .min_w_0()
-                    .rounded_lg()
+                    .rounded(px(radius::LG))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
@@ -1204,13 +1298,13 @@ fn render_assistant_message(
                 if let Some(language) = lang {
                     code_box = code_box.child(
                         div()
-                            .px_3()
-                            .py_1()
+                            .px_3p5()
+                            .py_1p5()
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))
                             .font_family("Menlo")
-                            .text_xs()
+                            .text_size(px(11.0))
                             .text_color(rgb(palette.fg4))
                             .child(language),
                     );
@@ -1220,13 +1314,13 @@ fn render_assistant_message(
                     .w_full()
                     .min_w_0()
                     .px_3p5()
-                    .py_2p5()
+                    .py_3()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .font_family("Menlo")
-                    .text_xs()
-                    .line_height(px(19.0))
+                    .text_size(px(12.0))
+                    .line_height(px(19.5))
                     .text_color(rgb(palette.fg2));
 
                 for line in code.lines() {
@@ -1249,19 +1343,20 @@ fn render_assistant_message(
         content = content.child(
             div()
                 .font_family("Menlo")
-                .text_xs()
+                .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),
         );
     }
 
-    div()
-        .id(("thread-assistant", ix))
-        .w_full()
-        .px_6()
-        .py_2p5()
-        .child(content)
-        .into_any_element()
+    centered_reading_row(
+        div()
+            .id(("thread-assistant", ix))
+            .w_full()
+            .py_2p5()
+            .child(content),
+    )
+    .into_any_element()
 }
 
 fn render_hook_summary(
@@ -1272,14 +1367,19 @@ fn render_hook_summary(
     let mut row = div()
         .id(("thread-hook-summary", ix))
         .w_full()
-        .px_6()
         .py_1()
         .flex()
         .items_center()
         .gap_2()
-        .text_xs()
+        .text_size(px(11.0))
         .text_color(rgb(palette.fg4))
-        .child(div().text_color(rgb(palette.fg4)).child("•"))
+        .child(
+            div()
+                .size(px(4.5))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(rgb(palette.fg4)),
+        )
         .child(div().flex_1().min_w_0().child(item.body.clone()));
 
     if let Some(meta) = &item.meta
@@ -1288,13 +1388,14 @@ fn render_hook_summary(
         row = row.child(
             div()
                 .font_family("Menlo")
+                .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .whitespace_nowrap()
                 .child(meta.clone()),
         );
     }
 
-    row.into_any_element()
+    centered_reading_row(row).into_any_element()
 }
 
 fn render_tool_row(
@@ -1311,7 +1412,7 @@ fn render_tool_row(
         .min_w_0()
         .px_3()
         .py_1p5()
-        .rounded_lg()
+        .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
         .border_1()
         .border_color(if is_selected {
@@ -1322,7 +1423,7 @@ fn render_tool_row(
         .flex()
         .items_center()
         .gap_2()
-        .text_xs()
+        .text_size(px(11.5))
         .cursor_pointer()
         .on_click(move |_, _, cx| {
             pane.update(cx, |this, cx| {
@@ -1335,7 +1436,11 @@ fn render_tool_row(
                 cx.notify();
             });
         })
-        .child(div().text_color(rgb(palette.running)).child("⚙"))
+        .child(icon_svg(
+            IconName::Terminal,
+            12.5,
+            Hsla::from(rgb(palette.running)),
+        ))
         .child(
             div()
                 .font_weight(FontWeight::MEDIUM)
@@ -1358,13 +1463,14 @@ fn render_tool_row(
         strip = strip.child(
             div()
                 .font_family("Menlo")
+                .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .whitespace_nowrap()
                 .child(meta.clone()),
         );
     }
 
-    div().w_full().px_6().py_1().child(strip).into_any_element()
+    centered_reading_row(div().w_full().py_1().child(strip)).into_any_element()
 }
 
 fn render_error_row(
@@ -1380,7 +1486,7 @@ fn render_error_row(
             .gap_1p5()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(danger_fg)
-            .child("⊘")
+            .child(icon_svg(IconName::Alert, 13.0, Hsla::from(danger_fg)))
             .child(item.badge.clone()),
     );
 
@@ -1390,41 +1496,43 @@ fn render_error_row(
         header = header.child(
             div()
                 .font_family("Menlo")
+                .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),
         );
     }
 
-    div()
-        .id(("thread-error", ix))
-        .w_full()
-        .px_6()
-        .py_1p5()
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .px_3p5()
-                .py_2p5()
-                .rounded_lg()
-                .bg(danger_bg)
-                .border_1()
-                .border_color(danger_border)
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_xs()
-                .child(header)
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .line_height(px(19.0))
-                        .text_color(rgb(palette.fg))
-                        .child(item.body.clone()),
-                ),
-        )
-        .into_any_element()
+    centered_reading_row(
+        div()
+            .id(("thread-error", ix))
+            .w_full()
+            .py_1p5()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3p5()
+                    .py_2p5()
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_xs()
+                    .child(header)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .line_height(px(19.0))
+                            .text_color(rgb(palette.fg))
+                            .child(item.body.clone()),
+                    ),
+            ),
+    )
+    .into_any_element()
 }
 
 fn render_other_row(
@@ -1435,57 +1543,58 @@ fn render_other_row(
     pane: Entity<ThreadPane>,
 ) -> AnyElement {
     let item_id = item.id.clone();
-    div()
-        .w_full()
-        .px_6()
-        .py_1()
-        .child(
-            div()
-                .id(("thread-other", ix))
-                .w_full()
-                .min_w_0()
-                .px_3p5()
-                .py_2()
-                .rounded_lg()
-                .bg(rgb(palette.s1))
-                .border_1()
-                .border_color(if is_selected {
-                    palette.active_border()
-                } else {
-                    rgba(palette.line)
-                })
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_xs()
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    pane.update(cx, |this, cx| {
-                        this.selected_item_id =
-                            if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
-                                None
-                            } else {
-                                Some(item_id.clone())
-                            };
-                        cx.notify();
-                    });
-                })
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.fg3))
-                        .child(item.badge.clone()),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .line_height(px(19.0))
-                        .text_color(rgb(palette.fg2))
-                        .child(item.body.clone()),
-                ),
-        )
-        .into_any_element()
+    centered_reading_row(
+        div()
+            .w_full()
+            .py_1()
+            .child(
+                div()
+                    .id(("thread-other", ix))
+                    .w_full()
+                    .min_w_0()
+                    .px_3p5()
+                    .py_2()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(if is_selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        pane.update(cx, |this, cx| {
+                            this.selected_item_id =
+                                if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
+                                    None
+                                } else {
+                                    Some(item_id.clone())
+                                };
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg3))
+                            .child(item.badge.clone()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .line_height(px(19.0))
+                            .text_color(rgb(palette.fg2))
+                            .child(item.body.clone()),
+                    ),
+            ),
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]

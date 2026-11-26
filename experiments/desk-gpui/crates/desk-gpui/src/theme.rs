@@ -156,15 +156,15 @@ pub struct ThemePalette {
 
 pub const DARK_PALETTE: ThemePalette = ThemePalette {
     mode: ThemeMode::Dark,
-    bg: 0x07090f,
-    sunk: 0x040509,
-    s1: 0x0e1117,
-    s2: 0x151920,
-    s3: 0x1e2129,
-    surface_sunk: 0x040509,
-    surface_card: 0x0e1117,
-    surface_elevated: 0x151920,
-    surface_popover: 0x1e2129,
+    bg: 0x090c12,
+    sunk: 0x0d1017,
+    s1: 0x131720,
+    s2: 0x191e2a,
+    s3: 0x222836,
+    surface_sunk: 0x0d1017,
+    surface_card: 0x131720,
+    surface_elevated: 0x191e2a,
+    surface_popover: 0x222836,
     fg: 0xf1f2f5,
     fg2: 0xbabec5,
     fg3: 0x8d919a,
@@ -173,25 +173,25 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     text_secondary: 0xbabec5,
     text_tertiary: 0x8d919a,
     text_disabled: 0x656971,
-    hl: 0xffffff12,
-    hl2: 0xffffff1a,
-    line: 0xffffff0f,
+    hl: 0xffffff14,
+    hl2: 0xffffff1f,
+    line: 0xffffff10,
     line2: 0xffffff1c,
-    border_subtle: 0xffffff0f,
+    border_subtle: 0xffffff10,
     border_strong: 0xffffff1c,
-    card_border: 0xffffff0f,
-    pill_bg: 0x151920,
-    pill_border: 0xffffff14,
-    shadow_lift1: 0x00000057,
-    shadow_lift2: 0x00000085,
-    shadow_lift3: 0x000000ad,
+    card_border: 0xffffff10,
+    pill_bg: 0x191e2a,
+    pill_border: 0xffffff16,
+    shadow_lift1: 0x0000005c,
+    shadow_lift2: 0x0000008a,
+    shadow_lift3: 0x000000b3,
     scrim: 0x000000aa,
     ember: 0xffaa3d,
     ember_ink: 0x261102,
     brand_amber: BRAND_AMBER_HEX,
     brand_tile_bg: BRAND_TILE_BG_HEX,
     action_bg: 0xf1f2f5,
-    action_fg: 0x07090f,
+    action_fg: 0x090c12,
     ring: 0xd8deec,
     running: 0x3cb2f9,
     needs: 0xfbad36,
@@ -419,6 +419,21 @@ impl ThemePalette {
             spread_radius: px(-16.0),
         }]
     }
+}
+
+pub fn top_highlight_hairline(palette: &ThemePalette, strong: bool) -> Div {
+    let color = if strong {
+        palette.surface_highlight_strong()
+    } else {
+        palette.surface_highlight()
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(1.0))
+        .bg(color)
 }
 
 pub fn card_surface(palette: &ThemePalette) -> Div {
@@ -700,10 +715,13 @@ mod tests {
     #[test]
     fn dark_and_light_tokens_match_v2_verification_report() {
         let dark = ThemePalette::for_mode(ThemeMode::Dark);
-        assert_eq!(dark.bg, 0x07090f);
+        assert_eq!(dark.bg, 0x090c12);
+        assert_eq!(dark.sunk, 0x0d1017);
+        assert_eq!(dark.s1, 0x131720);
+        assert_eq!(dark.s2, 0x191e2a);
         assert_eq!(dark.fg, 0xf1f2f5);
         assert_eq!(dark.action_bg, 0xf1f2f5);
-        assert_eq!(dark.action_fg, 0x07090f);
+        assert_eq!(dark.action_fg, 0x090c12);
         assert_eq!(dark.ember, 0xffaa3d);
         assert_eq!(dark.needs, 0xfbad36);
         assert_eq!(dark.running, 0x3cb2f9);

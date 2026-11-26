@@ -27,8 +27,8 @@ use desk_protocol::{
 };
 use gpui::{
     App, Application, Bounds, Context, Entity, FontWeight, Hsla, KeyBinding, ParentElement,
-    ScrollHandle, Styled, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb,
-    rgba, size,
+    ScrollHandle, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
+    point, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::backend::{
@@ -49,14 +49,19 @@ use crate::new_session_modal::{
 };
 use crate::task_pane::{
     BotSidebarItem, ProjectSidebarItem, SidebarCallbacks, SidebarSelection, TaskFilterPaste,
-    TaskListPane, TaskRunItem, TaskSessionItem,
+    TaskListPane, TaskRunItem, TaskSessionItem, normalize_session_title,
+    project_live_status_badge,
 };
 use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, badge_for_card_state, badge_for_session_status,
     danger_pill_colors, primary_action_style, radius, status_badge, status_pill,
+    top_highlight_hairline,
 };
-use crate::thread_pane::{ComposerPaste, ThreadPane};
+use crate::thread_pane::{
+    ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadPane, can_interrupt_session,
+    can_stop_session,
+};
 
 actions!(
     desk_app,
@@ -128,10 +133,9 @@ struct TerminalTabEntry {
     pane: Entity<TerminalPane>,
 }
 
-const NAV_RAIL_WIDTH_PX: f32 = 56.0;
-const TOP_HEADER_HEIGHT_PX: f32 = 44.0;
+const SIDEBAR_WIDTH_PX: f32 = 244.0;
+const TOP_HEADER_HEIGHT_PX: f32 = 48.0;
 const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
-const TASK_PANE_WIDTH_PX: f32 = 256.0;
 const DIFF_PANE_WIDTH_PX: f32 = 380.0;
 
 struct DeskApp {
@@ -206,8 +210,12 @@ impl DeskApp {
         let task_new_tx = backend.ui_tx.clone();
         let task_project_tx = backend.ui_tx.clone();
         let task_bot_tx = backend.ui_tx.clone();
+        let task_add_bot_tx = backend.ui_tx.clone();
         let task_home_tx = backend.ui_tx.clone();
         let task_confirm_tx = backend.ui_tx.clone();
+        let task_settings_tx = backend.ui_tx.clone();
+        let task_web_tx = backend.ui_tx.clone();
+        let task_theme_tx = backend.ui_tx.clone();
         let task_pane = cx.new(|cx| {
             TaskListPane::new(
                 cx,
@@ -224,11 +232,24 @@ impl DeskApp {
                     on_select_bot: Arc::new(move |bot_id| {
                         let _ = task_bot_tx.try_send(BackendMsg::SelectBot(bot_id));
                     }),
+                    on_add_bot: Arc::new(move || {
+                        let _ = task_add_bot_tx
+                            .try_send(BackendMsg::OpenWebUi(Some("/bots".to_string())));
+                    }),
                     on_select_home: Arc::new(move || {
                         let _ = task_home_tx.try_send(BackendMsg::NavigateHome);
                     }),
                     on_select_confirm: Arc::new(move || {
                         let _ = task_confirm_tx.try_send(BackendMsg::NavigateConfirm);
+                    }),
+                    on_select_settings: Arc::new(move || {
+                        let _ = task_settings_tx.try_send(BackendMsg::NavigateSettings);
+                    }),
+                    on_open_web: Arc::new(move || {
+                        let _ = task_web_tx.try_send(BackendMsg::OpenWebUi(None));
+                    }),
+                    on_toggle_theme: Arc::new(move || {
+                        let _ = task_theme_tx.try_send(BackendMsg::ToggleTheme);
                     }),
                 },
             )
@@ -923,6 +944,17 @@ impl DeskApp {
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
+            BackendMsg::NavigateSettings => {
+                self.center_mode = CenterMode::Settings;
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::OpenWebUi(path_suffix) => {
+                self.open_web_ui(path_suffix.as_deref(), cx);
+            }
+            BackendMsg::ToggleTheme => {
+                self.toggle_theme(cx);
+            }
             BackendMsg::SessionTranscriptChanged(sid) => {
                 if self.active_session_id.as_deref() == Some(sid.as_str()) {
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -941,9 +973,10 @@ impl DeskApp {
                 }
                 match result {
                     Ok((title, status, items, raw_count)) => {
+                        let clean_title = normalize_session_title(&title);
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.session_id = Some(session_id.clone());
-                            pane.session_title = title;
+                            pane.session_title = clean_title;
                             pane.session_status = status;
                             pane.set_items(session_id, items);
                             pane.error_message = None;
@@ -1365,18 +1398,19 @@ impl DeskApp {
                 }
             }
             for s in &snap.sessions {
-                let title = s
+                let raw_title = s
                     .title
                     .clone()
                     .filter(|t| !t.trim().is_empty())
                     .unwrap_or_else(|| s.purpose.clone());
+                let title = if raw_title.trim().is_empty() {
+                    "새 작업".to_string()
+                } else {
+                    normalize_session_title(&raw_title)
+                };
                 sessions.push(TaskSessionItem {
                     id: s.id.clone(),
-                    title: if title.is_empty() {
-                        s.id.clone()
-                    } else {
-                        title
-                    },
+                    title,
                     status: format!("{:?}", s.status).to_lowercase(),
                     project_id: s.project_id.clone(),
                 });
@@ -1491,14 +1525,15 @@ impl DeskApp {
                         .title
                         .clone()
                         .filter(|t| is_human_readable_title(t, Some(&s.id)))
+                        .map(|t| normalize_session_title(&t))
                         .or_else(|| {
                             if is_human_readable_title(&s.purpose, Some(&s.id)) {
-                                Some(s.purpose.clone())
+                                Some(normalize_session_title(&s.purpose))
                             } else {
                                 None
                             }
                         })
-                        .unwrap_or_else(|| format!("{} 작업", p.name));
+                        .unwrap_or_else(|| format!("{} 대화", p.name));
                     tasks.push(ProjectTaskItem {
                         id: s.id.clone(),
                         session_id: Some(s.id.clone()),
@@ -1853,22 +1888,6 @@ impl DeskApp {
         });
     }
 
-    fn activate_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.center_mode = CenterMode::Home;
-        self.last_workspace_mode = CenterMode::Home;
-        self.sync_sidebar_selection(cx);
-        self.thread_pane.read(cx).focus_handle.focus(window);
-        cx.notify();
-    }
-
-    fn activate_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.center_mode = CenterMode::Project;
-        self.last_workspace_mode = CenterMode::Project;
-        self.sync_sidebar_selection(cx);
-        self.thread_pane.read(cx).focus_handle.focus(window);
-        cx.notify();
-    }
-
     fn switch_session_submode(
         &mut self,
         target: CenterMode,
@@ -2001,7 +2020,7 @@ impl DeskApp {
     }
 
     fn active_session_title(&self, cx: &App) -> Option<String> {
-        let thread_title = self.thread_pane.read(cx).session_title.clone();
+        let thread_title = normalize_session_title(&self.thread_pane.read(cx).session_title);
         if is_human_readable_title(&thread_title, self.active_session_id.as_deref()) {
             return Some(thread_title);
         }
@@ -2011,177 +2030,8 @@ impl DeskApp {
             .sessions
             .iter()
             .find(|s| s.id == sid)
-            .map(|s| s.title.clone())
+            .map(|s| normalize_session_title(&s.title))
             .filter(|title| is_human_readable_title(title, Some(sid)))
-    }
-
-    fn render_nav_rail(
-        &self,
-        palette: &'static ThemePalette,
-        confirm_count: usize,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let home_active = self.center_mode == CenterMode::Home;
-        let confirm_active = self.center_mode == CenterMode::Confirm;
-        let project_active = matches!(self.center_mode, CenterMode::Project | CenterMode::Terminal);
-        let bots_active = self.center_mode == CenterMode::Bots;
-        let settings_active = self.center_mode == CenterMode::Settings;
-        let theme_icon = match self.theme_mode {
-            ThemeMode::Dark => IconName::Sun,
-            ThemeMode::Light => IconName::Moon,
-        };
-
-        let brand_tile = div()
-            .id("nav-brand-tile")
-            .size(px(34.0))
-            .rounded(px(radius::MD))
-            .bg(rgb(palette.brand_tile_bg))
-            .border_1()
-            .border_color(rgba(palette.border_strong))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.activate_home(window, cx);
-            }))
-            .child(icon_svg(
-                IconName::BrandMark,
-                22.0,
-                Hsla::from(rgb(palette.brand_amber)),
-            ));
-
-        let home_btn = render_rail_nav_button(
-            "nav-rail-home",
-            IconName::Sparkles,
-            "홈",
-            home_active,
-            None,
-            palette,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.activate_home(window, cx);
-        }));
-
-        let confirm_badge = inbox_rail_badge(confirm_count, palette);
-        let confirm_btn = render_rail_nav_button(
-            "nav-rail-confirm",
-            IconName::Inbox,
-            "확인",
-            confirm_active,
-            confirm_badge,
-            palette,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.switch_session_submode(CenterMode::Confirm, window, cx);
-        }));
-
-        let project_btn = render_rail_nav_button(
-            "nav-rail-projects",
-            IconName::Sessions,
-            "프로젝트",
-            project_active,
-            None,
-            palette,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.activate_project(window, cx);
-        }));
-
-        let bots_badge = bots_rail_badge(self.bots_estop, self.bots_count, palette);
-        let bots_btn = render_rail_nav_button(
-            "nav-rail-bots",
-            IconName::Bots,
-            "봇",
-            bots_active,
-            bots_badge,
-            palette,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.focus_bots(window, cx);
-        }));
-
-        let search_btn =
-            render_rail_utility_button("nav-rail-search", IconName::Search, "검색", false, palette)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.task_pane.update(cx, |p, cx| {
-                        p.focus_filter(window, cx);
-                    });
-                    cx.notify();
-                }));
-
-        let settings_btn = render_rail_utility_button(
-            "nav-rail-settings",
-            IconName::Shield,
-            "설정",
-            settings_active,
-            palette,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.switch_session_submode(CenterMode::Settings, window, cx);
-        }));
-
-        let web_btn = render_rail_utility_button(
-            "nav-rail-web",
-            IconName::ExternalLink,
-            "웹 열기",
-            false,
-            palette,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.open_web_ui(None, cx);
-        }));
-
-        let theme_btn =
-            render_rail_utility_button("nav-rail-theme", theme_icon, "테마", false, palette)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_theme(cx);
-                }));
-
-        div()
-            .w(px(NAV_RAIL_WIDTH_PX))
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_between()
-            .py(px(10.0))
-            .bg(rgb(palette.surface_sunk))
-            .border_r_1()
-            .border_color(rgba(palette.border_subtle))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(brand_tile)
-                    .child(
-                        div()
-                            .w(px(28.0))
-                            .h(px(1.0))
-                            .my(px(2.0))
-                            .bg(rgba(palette.border_subtle)),
-                    )
-                    .child(home_btn)
-                    .child(confirm_btn)
-                    .child(project_btn)
-                    .child(bots_btn),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(search_btn)
-                    .child(settings_btn)
-                    .child(web_btn)
-                    .child(theme_btn),
-            )
     }
 
     fn render_top_header(
@@ -2191,7 +2041,9 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let session_title = self.active_session_title(cx);
-        let project_name = self.active_project().map(|p| p.name.as_str());
+        let active_proj = self.active_project();
+        let project_name = active_proj.map(|p| p.name.as_str());
+        let project_branch = active_proj.and_then(|p| p.branch.clone());
         let bot_title = self.bots_pane.read(cx).active_bot_title();
         let context_label = resolve_context_label(
             self.center_mode,
@@ -2201,50 +2053,131 @@ impl DeskApp {
             self.active_session_id.as_deref(),
             confirm_count,
         );
-        let in_project_or_home = matches!(
-            self.center_mode,
-            CenterMode::Home | CenterMode::Project | CenterMode::Terminal
-        );
+        let in_home = self.center_mode == CenterMode::Home;
+        let in_project = self.center_mode == CenterMode::Project;
         let in_terminal = self.center_mode == CenterMode::Terminal;
+        let in_workspace = in_home || in_project || in_terminal;
+        let show_diff_btn = in_project || in_terminal || self.show_diff_pane;
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let (action_bg, action_fg) = primary_action_style(palette, true);
 
-        let left = div()
+        let (thread_ready, thread_status) = {
+            let pane = self.thread_pane.read(cx);
+            (pane.controls_ready(), pane.session_status.clone())
+        };
+        let show_interrupt = (in_home || in_project)
+            && thread_ready
+            && can_interrupt_session(&thread_status);
+        let show_stop =
+            (in_home || in_project) && thread_ready && can_stop_session(&thread_status);
+        let status_dot_color = if self.server_error.is_some() {
+            rgb(palette.needs)
+        } else if show_interrupt {
+            rgb(palette.running)
+        } else {
+            rgb(palette.done)
+        };
+
+        let mut left = div()
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(9.0))
             .min_w_0()
             .flex_1()
             .overflow_hidden()
             .child(
                 div()
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(14.5))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.text_primary))
                     .whitespace_nowrap()
-                    .child("AgentFlow"),
-            )
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(14.0))
-                    .flex_shrink_0()
-                    .bg(rgba(palette.border_strong)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_secondary))
                     .child(context_label),
+            )
+            .child(
+                div()
+                    .size(px(6.5))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(status_dot_color),
             );
 
-        let mut right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
+        if in_home {
+            left = left.child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .text_color(rgb(palette.text_disabled))
+                    .child("바로 말하기 · 필요한 프로젝트에 자동 위임"),
+            );
+        } else if in_project
+            && let Some(branch) = project_branch
+        {
+            left = left.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(radius::XS))
+                    .bg(rgb(palette.surface_elevated))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .font_family("Menlo")
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(branch),
+            );
+        }
 
-        if in_project_or_home {
+        let mut right = div().flex().items_center().gap(px(7.0)).flex_shrink_0();
+
+        if show_interrupt {
+            right = right.child(
+                div()
+                    .id("header-interrupt-btn")
+                    .relative()
+                    .overflow_hidden()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.surface_elevated))
+                    .hover(|s| s.bg(rgb(palette.surface_popover)))
+                    .border_1()
+                    .border_color(rgba(palette.border_strong))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.text_secondary))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.thread_pane.read(cx).trigger_interrupt();
+                    }))
+                    .child(top_highlight_hairline(palette, false))
+                    .child("일시 중단"),
+            );
+        }
+
+        if show_stop {
+            right = right.child(
+                div()
+                    .id("header-stop-session-btn")
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::SM))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(danger_fg)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.thread_pane.read(cx).trigger_stop();
+                    }))
+                    .child("중단"),
+            );
+        }
+
+        if in_workspace {
             let term_active = in_terminal;
             let term_fg = if term_active {
                 rgb(palette.text_primary)
@@ -2254,10 +2187,12 @@ impl DeskApp {
             right = right.child(
                 div()
                     .id("header-mode-terminal")
+                    .relative()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .px(px(9.0))
+                    .px(px(10.0))
                     .py(px(5.0))
                     .rounded(px(radius::SM))
                     .cursor_pointer()
@@ -2273,6 +2208,7 @@ impl DeskApp {
                     } else {
                         rgba(palette.border_strong)
                     })
+                    .shadow(palette.lift_1())
                     .text_size(px(11.5))
                     .font_weight(if term_active {
                         FontWeight::SEMIBOLD
@@ -2293,6 +2229,7 @@ impl DeskApp {
                         };
                         this.switch_session_submode(next, window, cx);
                     }))
+                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(IconName::Terminal, 13.0, Hsla::from(term_fg)))
                     .child("터미널"),
             );
@@ -2302,10 +2239,12 @@ impl DeskApp {
                     .child(
                         div()
                             .id("new-terminal-btn")
+                            .relative()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .px(px(9.0))
+                            .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.surface_elevated))
@@ -2320,6 +2259,7 @@ impl DeskApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_new_terminal_tab(window, cx);
                             }))
+                            .child(top_highlight_hairline(palette, false))
                             .child(icon_svg(
                                 IconName::Plus,
                                 12.0,
@@ -2330,7 +2270,7 @@ impl DeskApp {
                     .child(
                         div()
                             .id("kill-pty-btn")
-                            .px(px(8.0))
+                            .px(px(9.0))
                             .py(px(5.0))
                             .rounded(px(radius::SM))
                             .bg(danger_bg)
@@ -2348,62 +2288,104 @@ impl DeskApp {
                     );
             }
 
-            let diff_open = self.show_diff_pane;
-            let diff_count = self.diff_file_count;
-            let diff_fg = if diff_open {
-                rgb(palette.text_primary)
+            if show_diff_btn {
+                let diff_open = self.show_diff_pane;
+                let diff_count = self.diff_file_count;
+                let diff_fg = if diff_open {
+                    rgb(palette.text_primary)
+                } else {
+                    rgb(palette.text_secondary)
+                };
+                let diff_toggle = div()
+                    .id("header-toggle-diff-btn")
+                    .relative()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::SM))
+                    .bg(if diff_open {
+                        rgb(palette.surface_popover)
+                    } else {
+                        rgb(palette.surface_elevated)
+                    })
+                    .hover(|s| s.bg(rgb(palette.surface_popover)))
+                    .border_1()
+                    .border_color(if diff_open {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.border_strong)
+                    })
+                    .shadow(palette.lift_1())
+                    .text_size(px(11.5))
+                    .font_weight(if diff_open {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(diff_fg)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_diff_pane(window, cx);
+                    }))
+                    .child(top_highlight_hairline(palette, false))
+                    .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(diff_fg)))
+                    .child("Diff · PR")
+                    .when(diff_count > 0, |d| {
+                        d.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(0.5))
+                                .rounded_full()
+                                .bg(palette.tint_bg(palette.running))
+                                .font_family("Menlo")
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.running))
+                                .child(diff_count.to_string()),
+                        )
+                    });
+                right = right.child(diff_toggle);
+            }
+
+            if in_home {
+                right = right.child(
+                    div()
+                        .id("home-new-task-btn")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(action_bg)
+                        .text_color(action_fg)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_new_session_modal(window, cx);
+                        }))
+                        .child(icon_svg(IconName::Plus, 11.5, Hsla::from(action_fg)))
+                        .child("새 작업"),
+                );
+            }
+        } else if self.center_mode == CenterMode::Confirm {
+            right = right.child(if confirm_count > 0 {
+                status_pill(
+                    palette,
+                    "●",
+                    format!("대기 {confirm_count}건"),
+                    StatusTone::Needs,
+                )
             } else {
-                rgb(palette.text_secondary)
-            };
-            let diff_toggle = div()
-                .id("header-toggle-diff-btn")
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(9.0))
-                .py(px(5.0))
-                .rounded(px(radius::SM))
-                .bg(if diff_open {
-                    rgb(palette.surface_popover)
-                } else {
-                    rgb(palette.surface_elevated)
-                })
-                .hover(|s| s.bg(rgb(palette.surface_popover)))
-                .border_1()
-                .border_color(if diff_open {
-                    palette.active_border()
-                } else {
-                    rgba(palette.border_strong)
-                })
-                .text_size(px(11.5))
-                .font_weight(if diff_open {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(diff_fg)
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_diff_pane(window, cx);
-                }))
-                .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(diff_fg)))
-                .child("Diff · PR")
-                .when(diff_count > 0, |d| {
-                    d.child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(0.5))
-                            .rounded_full()
-                            .bg(palette.tint_bg(palette.running))
-                            .font_family("Menlo")
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.running))
-                            .child(diff_count.to_string()),
-                    )
-                });
-            right = right.child(diff_toggle);
+                status_pill(palette, "✓", "모두 처리됨", StatusTone::Done)
+            });
         }
 
         div()
@@ -2414,8 +2396,8 @@ impl DeskApp {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .px(px(14.0))
-            .bg(rgb(palette.surface_card))
+            .px(px(20.0))
+            .bg(rgb(palette.bg))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
             .child(left)
@@ -2575,223 +2557,164 @@ impl DeskApp {
         confirm_count: usize,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let project_count = self.projects.len();
-        let working_total: usize = self.projects.iter().map(|p| p.working_count).sum();
-        let merge_ready_total: usize = self.projects.iter().map(|p| p.merge_ready_count).sum();
-        let recent_tasks: Vec<&ProjectTaskItem> = self
-            .projects
-            .iter()
-            .flat_map(|p| p.tasks.iter())
-            .take(4)
-            .collect();
-        let (action_bg, action_fg) = primary_action_style(palette, true);
-
-        let mut summary_strip = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .bg(rgb(palette.surface_card))
-            .border_b_1()
-            .border_color(rgba(palette.border_subtle))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.text_primary))
-                                    .child("작업 요약"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(rgb(palette.surface_elevated))
-                                    .border_1()
-                                    .border_color(rgba(palette.border_subtle))
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(palette.text_secondary))
-                                    .child(format!("프로젝트 {project_count}")),
-                            )
-                            .when(working_total > 0, |d| {
-                                d.child(
-                                    div()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(palette.tint_bg(palette.running))
-                                        .border_1()
-                                        .border_color(palette.tint_border(palette.running))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.running))
-                                        .child(format!("● 작업 중 {working_total}")),
-                                )
-                            })
-                            .when(merge_ready_total > 0, |d| {
-                                d.child(
-                                    div()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(palette.tint_bg(palette.done))
-                                        .border_1()
-                                        .border_color(palette.tint_border(palette.done))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.done))
-                                        .child(format!("✓ 머지 준비 {merge_ready_total}")),
-                                )
-                            })
-                            .when(confirm_count > 0, |d| {
-                                d.child(
-                                    div()
-                                        .id("home-summary-confirm-pill")
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(palette.tint_bg(palette.needs))
-                                        .border_1()
-                                        .border_color(palette.tint_border(palette.needs))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.needs))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.switch_session_submode(
-                                                CenterMode::Confirm,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(format!("⚠ 확인 {confirm_count}건 →")),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("home-new-task-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(radius::SM))
-                            .bg(action_bg)
-                            .text_color(action_fg)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_session_modal(window, cx);
-                            }))
-                            .child(icon_svg(IconName::Plus, 11.0, Hsla::from(action_fg)))
-                            .child("새 작업"),
-                    ),
-            );
-
-        if !recent_tasks.is_empty() {
-            let mut cards_row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .overflow_hidden();
-
-            for (ix, task) in recent_tasks.into_iter().enumerate() {
-                let badge = if task.is_card_state {
-                    badge_for_card_state(&task.status_key)
-                } else {
-                    badge_for_session_status(&task.status_key)
-                };
-                let pid = task.project_id.clone();
-                let sid = task.session_id.clone();
-                cards_row = cards_row.child(
-                    div()
-                        .id(("home-work-card", ix))
-                        .flex_1()
-                        .min_w(px(140.0))
-                        .px(px(9.0))
-                        .py(px(7.0))
-                        .rounded(px(radius::MD))
-                        .bg(rgb(palette.surface_elevated))
-                        .hover(|s| s.bg(rgb(palette.surface_popover)))
-                        .border_1()
-                        .border_color(rgba(palette.border_subtle))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_task_in_project_drawer(
-                                pid.clone(),
-                                sid.clone(),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(palette.text_tertiary))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(task.project_name.clone()),
-                                )
-                                .child(status_badge(palette, badge)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.text_primary))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(task.title.clone()),
-                        ),
-                );
-            }
-            summary_strip = summary_strip.child(cards_row);
-        }
-
-        div()
+        let mut col = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(summary_strip)
-            .child(
+            .bg(rgb(palette.bg));
+
+        if !self.projects.is_empty() || confirm_count > 0 {
+            let mut pills = div()
+                .w_full()
+                .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0));
+
+            for (ix, project) in self.projects.iter().take(4).enumerate() {
+                let pid = project.id.clone();
+                let sidebar_item = ProjectSidebarItem {
+                    id: project.id.clone(),
+                    name: project.name.clone(),
+                    branch: project.branch.clone(),
+                    working_count: project.working_count,
+                    merge_ready_count: project.merge_ready_count,
+                    pending_confirm_count: project.pending_confirm_count,
+                    held: project.held,
+                };
+                let live_badge = project_live_status_badge(&sidebar_item);
+                let (dot_color, status_text, status_tone) = match live_badge {
+                    Some(b) => (rgb(palette.tone_hex(b.tone)), b.label, Some(b.tone)),
+                    None => (rgb(palette.idle), "대기".to_string(), None),
+                };
+
+                let mut card = div()
+                    .id(("home-project-pill", ix))
+                    .relative()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(11.0))
+                    .py(px(6.5))
+                    .rounded(px(11.0))
+                    .bg(rgb(palette.s1))
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .shadow(palette.lift_1())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        let _ = this
+                            .backend
+                            .ui_tx
+                            .try_send(BackendMsg::SelectProject(pid.clone()));
+                    }))
+                    .child(top_highlight_hairline(palette, false))
+                    .child(icon_svg(
+                        IconName::Folder,
+                        13.0,
+                        Hsla::from(rgb(palette.fg3)),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg))
+                            .whitespace_nowrap()
+                            .child(project.name.clone()),
+                    );
+
+                card = if let Some(tone) = status_tone {
+                    let (fg, bg, border) = palette.badge_colors(tone);
+                    card.child(
+                        div()
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .whitespace_nowrap()
+                            .child(status_text),
+                    )
+                } else {
+                    card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.5))
+                            .pl(px(2.0))
+                            .child(div().size(px(5.5)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg4))
+                                    .whitespace_nowrap()
+                                    .child(status_text),
+                            ),
+                    )
+                };
+
+                pills = pills.child(card);
+            }
+
+            if confirm_count > 0 {
+                let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
+                pills = pills.child(
+                    div()
+                        .id("home-summary-confirm-pill")
+                        .relative()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(11.0))
+                        .py(px(6.5))
+                        .rounded(px(11.0))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow(palette.lift_1())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_session_submode(CenterMode::Confirm, window, cx);
+                        }))
+                        .child(top_highlight_hairline(palette, false))
+                        .child(format!("⚠ 확인 {confirm_count}건 →")),
+                );
+            }
+
+            col = col.child(
                 div()
-                    .flex_1()
-                    .min_h_0()
                     .w_full()
-                    .child(self.thread_pane.clone()),
-            )
+                    .flex_shrink_0()
+                    .px_6()
+                    .pt(px(14.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .justify_center()
+                    .child(pills),
+            );
+        }
+
+        col.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.thread_pane.clone()),
+        )
     }
 
     fn render_project_body(
@@ -3479,13 +3402,6 @@ impl DeskApp {
             .flex()
             .flex_row()
             .overflow_hidden()
-            .child(
-                div()
-                    .w(px(TASK_PANE_WIDTH_PX))
-                    .h_full()
-                    .flex_shrink_0()
-                    .child(self.task_pane.clone()),
-            )
             .child(center);
 
         if show_diff_drawer {
@@ -3514,7 +3430,7 @@ impl DeskApp {
             .h(px(STATUS_BAR_HEIGHT_PX))
             .w_full()
             .flex_shrink_0()
-            .px(px(12.0))
+            .px(px(14.0))
             .bg(rgb(palette.surface_sunk))
             .border_t_1()
             .border_color(rgba(palette.border_subtle))
@@ -3554,210 +3470,9 @@ impl DeskApp {
                     .text_size(px(10.0))
                     .text_color(rgb(palette.text_disabled))
                     .whitespace_nowrap()
-                    .child("⌘K 검색 · ⌘N 새 작업 · ⌘6 봇"),
+                    .child("⌘K 검색 · ⌘N 새 작업"),
             )
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct RailNavBadge {
-    bg: gpui::Rgba,
-    fg: gpui::Rgba,
-    border: Option<gpui::Rgba>,
-    text: Option<String>,
-}
-
-fn bots_rail_badge(
-    estop: bool,
-    count: usize,
-    palette: &'static ThemePalette,
-) -> Option<RailNavBadge> {
-    if estop {
-        return Some(RailNavBadge {
-            bg: rgb(palette.failed),
-            fg: rgb(palette.bg),
-            border: None,
-            text: None,
-        });
-    }
-    if count > 0 {
-        return Some(RailNavBadge {
-            bg: rgb(palette.s3),
-            fg: rgb(palette.text_primary),
-            border: Some(rgba(palette.border_strong)),
-            text: Some(count.min(99).to_string()),
-        });
-    }
-    None
-}
-
-fn inbox_rail_badge(count: usize, palette: &'static ThemePalette) -> Option<RailNavBadge> {
-    if count == 0 {
-        return None;
-    }
-    Some(RailNavBadge {
-        bg: rgb(palette.needs),
-        fg: rgb(palette.ember_ink),
-        border: None,
-        text: Some(count.min(99).to_string()),
-    })
-}
-
-fn render_rail_nav_button(
-    id: &'static str,
-    icon: IconName,
-    label: &'static str,
-    active: bool,
-    badge: Option<RailNavBadge>,
-    palette: &'static ThemePalette,
-) -> gpui::Stateful<gpui::Div> {
-    let icon_color = if active {
-        rgb(palette.text_primary)
-    } else {
-        rgb(palette.text_tertiary)
-    };
-    let text_color = if active {
-        rgb(palette.text_primary)
-    } else {
-        rgb(palette.text_disabled)
-    };
-
-    let mut btn = div()
-        .id(id)
-        .relative()
-        .w(px(44.0))
-        .py(px(6.0))
-        .rounded(px(radius::MD))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(3.0))
-        .cursor_pointer()
-        .bg(if active {
-            rgb(palette.surface_elevated)
-        } else {
-            rgb(palette.surface_sunk)
-        })
-        .hover(|s| s.bg(rgb(palette.surface_elevated)))
-        .border_1()
-        .border_color(if active {
-            rgba(palette.border_strong)
-        } else {
-            rgba(0x00000000)
-        })
-        .when(active, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .left(px(-6.0))
-                    .top(px(9.0))
-                    .bottom(px(9.0))
-                    .w(px(3.0))
-                    .rounded_full()
-                    .bg(rgb(palette.brand_amber)),
-            )
-        })
-        .child(icon_svg(icon, 17.0, Hsla::from(icon_color)))
-        .child(
-            div()
-                .text_size(px(9.5))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(text_color)
-                .whitespace_nowrap()
-                .child(label),
-        );
-
-    if let Some(badge) = badge {
-        btn = btn.child(match badge.text {
-            Some(text) => div()
-                .absolute()
-                .top(px(2.0))
-                .right(px(2.0))
-                .min_w(px(14.0))
-                .h(px(14.0))
-                .px(px(3.0))
-                .rounded_full()
-                .bg(badge.bg)
-                .when_some(badge.border, |d, b| d.border_1().border_color(b))
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family("Menlo")
-                .text_size(px(8.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(badge.fg)
-                .child(text),
-            None => div()
-                .absolute()
-                .top(px(4.0))
-                .right(px(5.0))
-                .size(px(7.0))
-                .rounded_full()
-                .bg(badge.bg),
-        });
-    }
-
-    btn
-}
-
-fn render_rail_utility_button(
-    id: &'static str,
-    icon: IconName,
-    label: &'static str,
-    active: bool,
-    palette: &'static ThemePalette,
-) -> gpui::Stateful<gpui::Div> {
-    let icon_color = if active {
-        rgb(palette.text_primary)
-    } else {
-        rgb(palette.text_tertiary)
-    };
-    let text_color = if active {
-        rgb(palette.text_primary)
-    } else {
-        rgb(palette.text_disabled)
-    };
-    div()
-        .id(id)
-        .w(px(44.0))
-        .py(px(5.0))
-        .rounded(px(radius::MD))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(2.0))
-        .cursor_pointer()
-        .bg(if active {
-            rgb(palette.surface_elevated)
-        } else {
-            rgb(palette.surface_sunk)
-        })
-        .hover(|s| s.bg(rgb(palette.surface_elevated)))
-        .border_1()
-        .border_color(if active {
-            rgba(palette.border_strong)
-        } else {
-            rgba(0x00000000)
-        })
-        .child(icon_svg(icon, 15.0, Hsla::from(icon_color)))
-        .child(
-            div()
-                .text_size(px(9.0))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(text_color)
-                .whitespace_nowrap()
-                .child(label),
-        )
 }
 
 fn looks_like_uuid(raw: &str) -> bool {
@@ -3984,7 +3699,13 @@ impl Render for DeskApp {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .child(self.render_nav_rail(palette, confirm_count, cx))
+                    .child(
+                        div()
+                            .w(px(SIDEBAR_WIDTH_PX))
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(self.task_pane.clone()),
+                    )
                     .child(workspace_col),
             )
             .child(self.render_status_bar(palette));
@@ -4090,6 +3811,11 @@ fn main() -> Result<()> {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: None,
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(14.0), px(18.0))),
+                    }),
                     ..Default::default()
                 },
                 move |window, cx| {
@@ -4249,29 +3975,12 @@ mod tests {
     }
 
     #[test]
-    fn rail_badges_use_high_contrast_foreground_in_dark_and_light_modes() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-
-            assert_eq!(bots_rail_badge(false, 0, palette), None);
-
-            let bots = bots_rail_badge(false, 4, palette).expect("bots count badge");
-            assert_eq!(bots.bg, rgb(palette.s3));
-            assert_eq!(bots.fg, rgb(palette.text_primary));
-            assert_eq!(bots.border, Some(rgba(palette.border_strong)));
-            assert_eq!(bots.text.as_deref(), Some("4"));
-            assert_ne!(bots.fg, bots.bg);
-
-            let estop = bots_rail_badge(true, 4, palette).expect("estop dot");
-            assert_eq!(estop.bg, rgb(palette.failed));
-            assert_eq!(estop.text, None);
-
-            assert_eq!(inbox_rail_badge(0, palette), None);
-            let inbox = inbox_rail_badge(12, palette).expect("inbox badge");
-            assert_eq!(inbox.bg, rgb(palette.needs));
-            assert_eq!(inbox.fg, rgb(palette.ember_ink));
-            assert_eq!(inbox.text.as_deref(), Some("12"));
-            assert_ne!(inbox.fg, inbox.bg);
-        }
+    fn normalizes_dynamic_server_session_titles_for_display() {
+        assert_eq!(normalize_session_title("Orchestrator"), "홈");
+        assert_eq!(normalize_session_title("PM · agentflow-desk"), "agentflow-desk 대화");
+        assert_eq!(normalize_session_title("PM: mobile"), "mobile 대화");
+        assert_eq!(normalize_session_title("결제 오류 수정"), "결제 오류 수정");
+        assert_eq!(SIDEBAR_WIDTH_PX, 244.0);
+        assert_eq!(TOP_HEADER_HEIGHT_PX, 48.0);
     }
 }
