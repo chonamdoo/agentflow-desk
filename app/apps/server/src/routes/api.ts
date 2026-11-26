@@ -5,6 +5,8 @@ import {
   type ActivitySummary,
   CODEDEN_VERSION,
   type HealthResponse,
+  type HostMode,
+  type HostResumeResponse,
   type ProviderSecretKey,
   type Session,
   SessionSnapshotQuery,
@@ -36,6 +38,7 @@ import { ChannelPairingStore, type PairingCodeDeliverySink } from "../channels/p
 import type { SignedWebhookIngress } from "../channels/webhook-ingress";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
+import { isBootHoldBlockedStartPath } from "../host/host-mode";
 import { getRequestMobileSession } from "../network/ingress";
 import type { PushDispatcher } from "../push/push-dispatcher";
 import type { PushTokenStore } from "../push/push-store";
@@ -56,6 +59,7 @@ import type { RunnerPort } from "../services/runner-port";
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
 import { sessionSnapshot } from "../services/sessions/snapshot";
 import { createStudioRoutes } from "../studios/studio-routes";
+import { generateToken } from "../token";
 import { type AfRouteDeps, afRoutes } from "./af";
 import { afDiagnosticsRoutes } from "./af-diagnostics";
 import { afIncidentsRoutes } from "./af-incidents";
@@ -72,6 +76,7 @@ import { executionRoutes } from "./execution";
 import { factoryRoutes, projectFactoryRoutes } from "./factory";
 import { githubRoutes, projectGithubRoutes, prRoutes, sessionGithubRoutes } from "./github";
 import { createHarnessProgressRoutes } from "./harness-progress";
+import { createHostRoutes } from "./host";
 import { imageRoutes } from "./images";
 import { inboxRoutes } from "./inbox";
 import { mobileRoutes } from "./mobile";
@@ -142,6 +147,10 @@ export interface ApiContext {
   qaService?: QaService;
   qaArtifactStore?: QaArtifactStore;
   qaDispatchEnabled?: boolean | (() => boolean);
+  hostMode?: HostMode | (() => HostMode);
+  headlessHost?: boolean;
+  instanceId?: string;
+  hostResume?: () => Promise<HostResumeResponse>;
   runner?: RunnerPort;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
@@ -290,19 +299,68 @@ export function createApi(ctx: ApiContext) {
     log: ctx.log,
   };
 
+  const instanceId = ctx.instanceId ?? generateToken(16);
+  const currentHostMode = (): HostMode =>
+    typeof ctx.hostMode === "function" ? ctx.hostMode() : (ctx.hostMode ?? "normal");
+  const headlessHost = ctx.headlessHost ?? isAfdeskFeatureEnabled(s.flags, "headlessHost");
+
   return (
     new Hono()
       .onError((error, c) => errorResponse(error, c, ctx.log))
       .use("*", apiBodyLimitMiddleware())
+      .use("*", async (c, next) => {
+        if (
+          currentHostMode() === "boot-hold" &&
+          isBootHoldBlockedStartPath(c.req.method, c.req.path)
+        ) {
+          return c.json(
+            {
+              error: {
+                code: "host_boot_hold",
+                message: "Host is in boot-hold mode; resume the host before starting new work.",
+              },
+            },
+            409,
+          );
+        }
+        await next();
+      })
       .get("/health", (c) => {
         const body: HealthResponse = {
           ok: true,
           name: "agentflow",
           version: CODEDEN_VERSION,
           uptimeSec: (Date.now() - ctx.startedAt) / 1000,
+          instanceId,
+          hostMode: currentHostMode(),
         };
         return c.json(body);
       })
+      .route(
+        "/host",
+        createHostRoutes({
+          getStatus: () => {
+            const mode = currentHostMode();
+            return {
+              mode,
+              headlessHost,
+              canResume: mode === "boot-hold",
+              instanceId,
+            };
+          },
+          resume: async () => {
+            if (!ctx.hostResume) {
+              throw new ServiceError(
+                500,
+                "host_resume_unavailable",
+                "Host resume handler is not configured",
+              );
+            }
+            return ctx.hostResume();
+          },
+          log: ctx.log,
+        }),
+      )
       .get("/snapshot", async (c) => {
         const projection = getProjectionDb();
         const showStateRoot =
@@ -317,6 +375,7 @@ export function createApi(ctx: ApiContext) {
             machineStateRoot,
             ctx.getContainment?.(),
             inboxProjectionDb,
+            currentHostMode(),
             ctx.getDoctorScope?.(),
           ),
         );
@@ -600,6 +659,7 @@ function buildSnapshot(
   machineStateRoot: string | null,
   containment: string | undefined,
   inboxProjectionDb: () => ProjectionDb | null | undefined,
+  hostMode: HostMode,
   doctorScope?: DoctorScopeSnapshot,
 ): Snapshot {
   const s = ctx.services;
@@ -653,6 +713,7 @@ function buildSnapshot(
             s.paths.home,
           )
         : undefined,
+    hostMode,
     ...ctx.runnerStatus(),
   };
 }
