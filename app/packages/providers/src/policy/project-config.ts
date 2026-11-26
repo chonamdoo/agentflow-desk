@@ -44,9 +44,9 @@ export function isProjectConfigPath(target: string, ctx: PathContext): boolean {
 
 const REASONS: Record<CodedenFile, (target: string) => string> = {
   config: (target) =>
-    `Changes CodeDen's project config (${target}): its setup and check commands run in later sessions`,
+    `Changes AgentFlow's project config (${target}): its setup and check commands run in later sessions`,
   automation: (target) =>
-    `Changes a CodeDen automation file (${target}): what an automation runs, with which permissions and when`,
+    `Changes an AgentFlow automation file (${target}): what an automation runs, with which permissions and when`,
   vision: (target) =>
     `Changes the project's vision (${target}): it sets what the factory builds and its protected areas`,
 };

@@ -88,7 +88,7 @@ describe("detect (docker version)", () => {
     const stdout = JSON.stringify({ Server: { Version: "19.03.15", ApiVersion: "1.40" } });
     const status = parseVersion({ ...ok, stdout });
     expect(status).toMatchObject({ available: false, code: "too_old", version: "19.03.15" });
-    expect(status.reason).toBe("Docker 19.03.15 is too old; CodeDen needs 20.10 or newer");
+    expect(status.reason).toBe("Docker 19.03.15 is too old; AgentFlow needs 20.10 or newer");
     expect(
       parseVersion({
         ...ok,

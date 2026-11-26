@@ -281,7 +281,7 @@ describe("MCP over the runner link", () => {
     const over = await agent({ body: "{}" });
     expect(over.status).toBe(429);
     expect(await over.json()).toMatchObject({
-      error: { message: expect.stringMatching(/Too many CodeDen MCP requests/) },
+      error: { message: expect.stringMatching(/Too many AgentFlow MCP requests/) },
     });
   });
 

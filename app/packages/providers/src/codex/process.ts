@@ -69,7 +69,7 @@ export async function startAppServer(
     else opts.signal.addEventListener("abort", onAbort, { once: true });
   }
   const params: InitializeParams = {
-    clientInfo: { name: "codeden", title: "CodeDen", version: CODEDEN_VERSION },
+    clientInfo: { name: "agentflow", title: "AgentFlow", version: CODEDEN_VERSION },
     capabilities: {
       experimentalApi: false,
       requestAttestation: false,

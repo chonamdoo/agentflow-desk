@@ -198,7 +198,7 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
       const worktrees = registeredWorktrees();
       if (candidates.some((candidate) => containsWorktreePath(worktrees, candidate))) {
         throw conflict(
-          "Cannot create a CodeDen session inside a registered af run worktree",
+          "Cannot create an AgentFlow session inside a registered af run worktree",
           "af_worktree_forbidden",
         );
       }
@@ -221,7 +221,7 @@ export function createAfLegacyRouteGuard(backing: AfLegacyGuardBacking = {}): Af
     assertNotAfSession(session: Session, action: AfGuardedSessionAction): void {
       if (sessionRun(session)) {
         throw conflict(
-          `Cannot ${action} an af session through legacy CodeDen routes`,
+          `Cannot ${action} an af session through legacy AgentFlow routes`,
           "af_session_unsupported",
         );
       }

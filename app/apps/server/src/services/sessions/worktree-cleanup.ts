@@ -374,7 +374,7 @@ export class WorktreeCleanup {
   private reportFailure(session: Session, message: string): void {
     this.putCleanupItem(session, {
       title: `Couldn't remove the worktree: ${session.title ?? session.purpose}`,
-      body: `${message}\n\nCodeDen tries again every hour; archive the session again to retry now.`,
+      body: `${message}\n\nAgentFlow tries again every hour; archive the session again to retry now.`,
       notify: "failure",
     });
   }

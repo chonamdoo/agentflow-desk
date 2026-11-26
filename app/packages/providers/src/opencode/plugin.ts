@@ -15,7 +15,7 @@ export const HIDDEN_ENV_VARS = [
 
 /** The plugin's server entry: an OpenCode v2 server plugin with a shell `create.before` hook. */
 export function guardPluginSource(hidden: readonly string[] = HIDDEN_ENV_VARS): string {
-  return `// Written by CodeDen: keeps this OpenCode server's secrets out of the agent's shell commands.
+  return `// Written by AgentFlow: keeps this OpenCode server's secrets out of the agent's shell commands.
 const HIDDEN = new Set(${JSON.stringify(hidden.map((name) => name.toUpperCase()))});
 export default {
   id: "codeden-env-guard",

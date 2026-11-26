@@ -129,7 +129,7 @@ export function decideLaunch(input: {
     return {
       kind: "self",
       warning:
-        `CodeDen ${pinned} in ${join(input.home, "app", pinned)} can't start (${problem}); ` +
+        `AgentFlow ${pinned} in ${join(input.home, "app", pinned)} can't start (${problem}); ` +
         `running ${input.selfVersion} instead. Run \`codeden update\` to reinstall it.`,
     };
   }

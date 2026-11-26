@@ -93,7 +93,7 @@ export async function doctor(
   ]);
   const runner = readLiveRunnerLock(paths.runnerLock);
   const rows: Array<[string, string, string]> = [
-    ["ok", "CodeDen", CODEDEN_VERSION],
+    ["ok", "AgentFlow", CODEDEN_VERSION],
     ...versionRows(home, opts.launch),
     [existsSync(home) ? "ok" : "--", "Data directory", home],
     [

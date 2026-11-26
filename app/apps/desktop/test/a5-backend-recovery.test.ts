@@ -299,7 +299,7 @@ describe("A5 live process recovery and connect integration (t3code#41401)", () =
         res.end(
           JSON.stringify({
             ok: true,
-            name: "codeden",
+            name: "agentflow",
             version: "0.1.0",
             uptimeSec: 1,
           }),

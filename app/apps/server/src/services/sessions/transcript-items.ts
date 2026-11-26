@@ -51,7 +51,7 @@ const SENDERS: Readonly<Record<MessageSender, string>> = {
   orchestrator: "Orchestrator",
   factory: "Software factory",
   automation: "Automation",
-  codeden: "CodeDen",
+  codeden: "AgentFlow",
 };
 
 const DECISIONS: Readonly<Record<ApprovalDecision, string>> = {
@@ -62,7 +62,7 @@ const DECISIONS: Readonly<Record<ApprovalDecision, string>> = {
 
 const DECIDERS: Readonly<Record<ApprovalDecider, string>> = {
   user: "the user",
-  policy: "CodeDen's permission policy",
+  policy: "AgentFlow's permission policy",
   pm: "the project manager",
 };
 
@@ -93,8 +93,6 @@ export function userMessage(item: ItemOf<"user_message">): string {
   if (names.length > 0) parts.push(`_Attached:_ ${names.map(inlineCode).join(", ")}`);
   return parts.join("\n\n");
 }
-
-// ---------------------------------------------------------------- tool calls
 
 function fileChange(change: FileChange, root: string | null): string {
   const path = inlineCode(relativeTo(change.path, root));
@@ -219,8 +217,6 @@ export function hookLine(item: ItemOf<"hook_run">, ctx: ItemContext): string {
   );
 }
 
-// ---------------------------------------------------------------- questions and approvals
-
 function unanswered(status: ItemStatus): string {
   if (status === "in_progress") return "_waiting for an answer_";
   if (status === "declined") return "_declined_";
@@ -271,8 +267,6 @@ function approvalBlock(item: ItemOf<"approval_request">, ctx: ItemContext): stri
     facts.map((f) => `- ${f}`).join("\n"),
   ].join("\n\n");
 }
-
-// ---------------------------------------------------------------- everything else
 
 /**
  * Markdown for an item that isn't a tool call or a subagent, or null when it shows nothing in

@@ -63,7 +63,7 @@ export async function revertBlocked(
       .comment(
         project.id,
         item.pr.number,
-        `\`${branch}\` is red and the CodeDen factory can't merge this revert: ${reason}. Its loop stays paused until a person gets \`${branch}\` green and resumes it.`,
+        `\`${branch}\` is red and the AgentFlow factory can't merge this revert: ${reason}. Its loop stays paused until a person gets \`${branch}\` green and resumes it.`,
       )
       .catch((error: unknown) => ctx.log?.(`factory: comment: ${errorMessage(error)}`));
   }

@@ -90,8 +90,6 @@ export class AgentConfigSkills {
     return { file: plan.file.file, backupPath, skills: this.list(req.listProjectId) };
   }
 
-  // ------------------------------------------------------------------- helpers
-
   private withState(skills: DiscoveredSkill[], context: ClaudeContext): AgentSkill[] {
     // Listing is tolerant: a file that can't be read safely sets nothing (`readOverrides`).
     const claude = highestFirst(context.map((f) => readOverrides(f)));
@@ -143,7 +141,7 @@ export class AgentConfigSkills {
    */
   private plan(req: SkillSwitchRequest): Plan {
     if (!agentConfigFeatures[req.provider].skillSwitches) {
-      throw badRequest(`CodeDen does not switch ${req.provider} skills`, "skills_unsupported");
+      throw badRequest(`AgentFlow does not switch ${req.provider} skills`, "skills_unsupported");
     }
     const project = req.listProjectId ? this.deps.project(req.listProjectId) : null;
     const { provider, enabled, listProjectId: _, ...locator } = req;

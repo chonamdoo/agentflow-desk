@@ -47,7 +47,7 @@ describe("localOutgoingFile", () => {
     // Only meaningful when the checkout itself isn't under the temp folder.
     if (isInside(realpathSync.native(tmpdir()), outside)) return;
     expect(() => localOutgoingFile(outside, opts)).toThrow(
-      /Only files inside your working directory, the temp folder or your own CodeDen artifacts can be uploaded/,
+      /Only files inside your working directory, the temp folder or your own AgentFlow artifacts can be uploaded/,
     );
   });
 

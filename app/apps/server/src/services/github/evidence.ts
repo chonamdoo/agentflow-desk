@@ -175,7 +175,15 @@ async function currentHead(
 const TEST_OUTPUT_LIMIT = 50_000;
 
 /** First line of every evidence comment (the factory's merge checks look for it). */
-export const EVIDENCE_HEADING = "### Evidence from CodeDen";
+export const EVIDENCE_HEADING = "### Evidence from AgentFlow";
+
+/** Heading used by prior versions, accepted when reading existing PR/issue comments. */
+export const LEGACY_EVIDENCE_HEADING = "### Evidence from CodeDen";
+
+/** True when a comment body starts with current or legacy evidence headings. */
+export function isEvidenceComment(body: string): boolean {
+  return body.startsWith(EVIDENCE_HEADING) || body.startsWith(LEGACY_EVIDENCE_HEADING);
+}
 
 /** The Markdown comment for published evidence, a summary and optional test output. */
 export function evidenceComment(opts: {

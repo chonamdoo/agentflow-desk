@@ -122,7 +122,7 @@ function readLocalEvidence(
     file = real;
     if (!roots.some((root) => isInside(root, file))) {
       throw forbidden(
-        "Only files inside your working directory, the temp folder or your own CodeDen artifacts can be attached (or pass an artifactId)",
+        "Only files inside your working directory, the temp folder or your own AgentFlow artifacts can be attached (or pass an artifactId)",
       );
     }
     name = source.name ?? basename(file);
@@ -179,8 +179,8 @@ export async function attachEvidence(
     summary: input.summary,
     testOutput: input.testOutput,
     sessionLabel: session.title
-      ? `CodeDen session ${session.title} (\`${session.id}\`)`
-      : `CodeDen session \`${session.id}\``,
+      ? `AgentFlow session ${session.title} (\`${session.id}\`)`
+      : `AgentFlow session \`${session.id}\``,
   });
   const comment = await commentOnIssue({ client }, repo, target.number, body);
   return {

@@ -68,7 +68,7 @@ describe("workspace.prepare for a fork", () => {
 
     // The branch is the source's real history: no checkpoint commits.
     expect(sh(fork.cwd, "rev-parse", "HEAD")).toBe(sh(repo, "rev-parse", source.branch));
-    expect(sh(fork.cwd, "log", "--format=%s")).not.toMatch(/CodeDen checkpoint/);
+    expect(sh(fork.cwd, "log", "--format=%s")).not.toMatch(/AgentFlow checkpoint/);
 
     // The checkpoint's files, as uncommitted changes on top of it.
     const read = (path: string) => readFileSync(join(fork.cwd, path), "utf8");

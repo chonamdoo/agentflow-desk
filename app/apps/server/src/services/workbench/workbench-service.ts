@@ -64,7 +64,7 @@ export class WorkbenchService {
     const project = this.inProjectFolder(session);
     if (project && !project.isGitRepo) {
       return conflict(
-        `${workdir(session)} is not a git repository, so CodeDen keeps no checkpoints of this session`,
+        `${workdir(session)} is not a git repository, so AgentFlow keeps no checkpoints of this session`,
         "not_a_repo",
       );
     }

@@ -158,7 +158,7 @@ async function download(
       res = await doFetch(url, {
         redirect: "manual",
         signal,
-        headers: { "user-agent": "codeden", ...headers },
+        headers: { "user-agent": "agentflow", ...headers },
       });
     } catch (error) {
       if (isPrivateAddressError(error)) throw privateLink(`${url.host} leads to`);
@@ -263,7 +263,7 @@ async function downloadGist(
   try {
     gist = GistAnswer.parse(JSON.parse(new TextDecoder().decode(got.bytes)));
   } catch {
-    throw fetchFailed("GitHub sent a gist CodeDen couldn't read");
+    throw fetchFailed("GitHub sent a gist AgentFlow couldn't read");
   }
   return Object.values(gist.files).flatMap((file) => {
     if (!file || !/\.md$/i.test(file.filename)) return [];

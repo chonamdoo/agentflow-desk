@@ -392,7 +392,7 @@ describe("bots CLI subcommands", () => {
         res.end(
           JSON.stringify({
             ok: true,
-            name: "codeden",
+            name: "agentflow",
             version: CODEDEN_VERSION,
             uptimeSec: 10,
           }),

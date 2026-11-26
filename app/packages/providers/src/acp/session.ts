@@ -446,7 +446,7 @@ export class AcpSession implements ProviderSession {
       this.host(sessionIdOf(message.params)),
     );
     if (handled) return handled;
-    throw new AcpRpcError(METHOD_NOT_FOUND, `CodeDen does not support ${message.method}`);
+    throw new AcpRpcError(METHOD_NOT_FOUND, `AgentFlow does not support ${message.method}`);
   }
 
   private addNotice(message: string | undefined, code = "provider_notice"): void {

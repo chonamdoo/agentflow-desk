@@ -139,10 +139,10 @@ export function NotificationSettings() {
           variant="outline"
           onClick={() => {
             toast(t("settings.notifications.testTitle"), {
-              description: "Force push to codeden/fix-checkout-flake",
+              description: "Force push to agentflow/fix-checkout-flake",
             });
             platform.notify(t("settings.notifications.testTitle"), {
-              body: "Force push to codeden/fix-checkout-flake",
+              body: "Force push to agentflow/fix-checkout-flake",
             });
           }}
         >

@@ -213,7 +213,7 @@ export class AgentConfigHooks {
    */
   private target(provider: AgentConfigProvider, scope: AgentConfigScope, projectId?: string) {
     if (!agentConfigFeatures[provider].hooks) {
-      throw badRequest(`CodeDen does not edit ${provider} hooks`, "hooks_unsupported");
+      throw badRequest(`AgentFlow does not edit ${provider} hooks`, "hooks_unsupported");
     }
     if (scope !== "user" && !projectId) {
       throw badRequest("projectId is required for this scope", "project_required");
@@ -242,7 +242,7 @@ export function guard(f: Pick<HookFile, "root" | "file">): void {
     resolveInside(f.root, f.file);
   } catch {
     throw forbidden(
-      `${f.file} resolves outside ${f.root} through a link; CodeDen won't read or write it`,
+      `${f.file} resolves outside ${f.root} through a link; AgentFlow won't read or write it`,
       "path_outside_root",
     );
   }

@@ -57,7 +57,7 @@ export function readSettingsFile(file: string): SettingsFile {
 }
 
 /** What a warning says about a settings file it can't read safely (a device, too large, ...). */
-export const UNREADABLE = "CodeDen couldn't read it safely";
+export const UNREADABLE = "AgentFlow couldn't read it safely";
 
 /** `value[key]` when `value` is an object. */
 export function field(value: unknown, key: string): unknown {
@@ -84,4 +84,4 @@ export function listRules(rules: readonly string[]): string {
 
 /** The closing advice of every allow-list warning. */
 export const CHECK_RULES =
-  "Check them before relying on CodeDen's permission levels: they may have come in with a merged change. Remove them to have every call asked again.";
+  "Check them before relying on AgentFlow's permission levels: they may have come in with a merged change. Remove them to have every call asked again.";

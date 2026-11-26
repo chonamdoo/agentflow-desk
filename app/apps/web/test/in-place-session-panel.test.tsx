@@ -232,7 +232,7 @@ describe("the right panel of a session without a worktree (#409)", () => {
         throw new ApiRequestError(
           409,
           "not_a_repo",
-          `${IN_PLACE.cwd} is not a git repository, so CodeDen keeps no checkpoints of this session`,
+          `${IN_PLACE.cwd} is not a git repository, so AgentFlow keeps no checkpoints of this session`,
         );
       },
     });

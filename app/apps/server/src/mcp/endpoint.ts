@@ -181,7 +181,7 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
     const claims = verified && (opts.accept?.(verified) ?? true) ? verified : undefined;
     if (!claims) {
       return jsonRpcError(401, "Missing or invalid AgentFlow session token", {
-        "www-authenticate": 'Bearer realm="codeden"',
+        "www-authenticate": 'Bearer realm="agentflow"',
       });
     }
     if (request.method !== "POST") {

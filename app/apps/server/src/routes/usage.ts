@@ -46,7 +46,7 @@ export function usageRoutes(s: AppServices) {
       const q = c.req.valid("query");
       return c.body(s.usage.csv(q), 200, {
         "content-type": "text/csv; charset=utf-8",
-        "content-disposition": `attachment; filename="codeden-usage-${q.from}-to-${q.to}.csv"`,
+        "content-disposition": `attachment; filename="agentflow-usage-${q.from}-to-${q.to}.csv"`,
       });
     })
     .get("/sessions/:id", async (c) => c.json(await s.usage.sessionUsage(c.req.param("id"))))

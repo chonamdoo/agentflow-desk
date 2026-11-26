@@ -130,7 +130,7 @@ describe("transcript export: header", () => {
     );
     expect(md).toContain("- **Pull request:** [#9](https://github.com/acme/app/pull/9) (open)");
     expect(md).toContain("- **Status:** Done");
-    expect(md).toContain("_Exported from CodeDen 1.2.3 on 2026-11-14 12:00 UTC.");
+    expect(md).toContain("_Exported from AgentFlow 1.2.3 on 2026-11-14 12:00 UTC.");
     expect(md).not.toContain("**Role:**");
   });
 

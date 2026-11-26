@@ -56,7 +56,7 @@ export function assertSpecAllowsPr(ctx: FactoryContext, session: Session): void 
   if (!item || !specHeld(item)) return;
   throw conflict(
     specPending(item)
-      ? "Your spec waits for a person's approval: a pull request is opened only after they approve it. End your turn now; CodeDen sends you the next step once they decide."
+      ? "Your spec waits for a person's approval: a pull request is opened only after they approve it. End your turn now; AgentFlow sends you the next step once they decide."
       : "A person asked for changes to your spec: submit the revised spec with `factory_submit_analysis` first. A pull request is opened only after they approve it.",
     "spec_not_approved",
   );
@@ -168,7 +168,7 @@ export async function decideSpec(
       note: "Spec approved: the builder implements it next",
     }));
     closeSpecInbox(ctx, item.id, "Spec approved");
-    await comment(ctx, item, "**CodeDen software factory**: spec approved.\n\nNext: Implement.");
+    await comment(ctx, item, "**AgentFlow software factory**: spec approved.\n\nNext: Implement.");
     return updated;
   }
   const updated = ctx.store.updateItem(item.id, (i) => ({
@@ -189,7 +189,7 @@ export async function decideSpec(
   await comment(
     ctx,
     item,
-    `**CodeDen software factory**: changes requested to the spec before it is built:\n\n${quoted}\n\nNext: the agent revises its analysis.`,
+    `**AgentFlow software factory**: changes requested to the spec before it is built:\n\n${quoted}\n\nNext: the agent revises its analysis.`,
   );
   return updated;
 }
@@ -230,7 +230,7 @@ export async function advanceSpec(
     await comment(
       ctx,
       item,
-      `**CodeDen software factory**: Spec approved automatically (${why}).\n\nNext: Implement.`,
+      `**AgentFlow software factory**: Spec approved automatically (${why}).\n\nNext: Implement.`,
     );
   }
   if (!builder) return null;

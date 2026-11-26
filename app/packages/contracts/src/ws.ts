@@ -341,7 +341,7 @@ export type ServerToClientMessage = z.infer<typeof ServerToClientMessage>;
 /** `GET /api/health` response (unauthenticated, used by the CLI to find a running server). */
 export const HealthResponse = z.object({
   ok: z.literal(true),
-  name: z.literal("codeden"),
+  name: z.enum(["agentflow", "codeden"]),
   version: z.string(),
   uptimeSec: z.number().nonnegative(),
 });

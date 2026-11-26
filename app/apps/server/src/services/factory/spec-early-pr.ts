@@ -58,7 +58,7 @@ export async function holdEarlyPr(
       .comment(
         item.projectId,
         pr.number,
-        `**CodeDen software factory**: Waiting for spec approval on ${on}; this PR won't be reviewed or merged until then.`,
+        `**AgentFlow software factory**: Waiting for spec approval on ${on}; this PR won't be reviewed or merged until then.`,
       )
       .then(
         () => true,
@@ -86,11 +86,11 @@ const STOPPED: ReadonlySet<FactoryItemStage> = new Set(["rejected", "merged", "r
 
 function closing(item: FactoryItem, by: GitHubPrRef | null): string {
   if (by) {
-    return `Superseded by #${by.number} (${by.url}), which carries on this work after its spec was approved. Closed by the CodeDen factory.`;
+    return `Superseded by #${by.number} (${by.url}), which carries on this work after its spec was approved. Closed by the AgentFlow factory.`;
   }
   const on = item.issue ? ` on #${item.issue.number}` : "";
   const why = item.reason ? `: ${item.reason}` : "";
-  return `**CodeDen software factory**: closing this pull request. It was opened before the spec${on} was approved, and that work stopped${why}.`;
+  return `**AgentFlow software factory**: closing this pull request. It was opened before the spec${on} was approved, and that work stopped${why}.`;
 }
 
 /**

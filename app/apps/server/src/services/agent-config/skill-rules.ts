@@ -238,6 +238,6 @@ export function renderRuleSwitch(file: string, skill: RuleSkill, byPath: boolean
   throw new ServiceError(
     422,
     "config_edit_unsafe",
-    `CodeDen can't change the skill settings in ${file} without losing other settings or comments; edit it by hand`,
+    `AgentFlow can't change the skill settings in ${file} without losing other settings or comments; edit it by hand`,
   );
 }

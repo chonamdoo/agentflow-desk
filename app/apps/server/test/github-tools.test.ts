@@ -1,7 +1,12 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { EVIDENCE_BRANCH } from "../src/services/github/evidence";
+import {
+  EVIDENCE_BRANCH,
+  EVIDENCE_HEADING,
+  isEvidenceComment,
+  LEGACY_EVIDENCE_HEADING,
+} from "../src/services/github/evidence";
 import { pullRequestBody } from "../src/services/github/pull-requests";
 import { createGithubEnv, type GithubEnv } from "./support/github-env";
 
@@ -192,5 +197,15 @@ describe("issues", () => {
     expect(env.gh.requests.find((r) => r.method === "PATCH")?.body).toMatchObject({
       state_reason: "not_planned",
     });
+  });
+
+  it("recognizes current AgentFlow and legacy CodeDen evidence headings only", () => {
+    expect(isEvidenceComment(`${EVIDENCE_HEADING}\n\n![shot](https://example.com/a.png)`)).toBe(
+      true,
+    );
+    expect(
+      isEvidenceComment(`${LEGACY_EVIDENCE_HEADING}\n\n<details><summary>Test output</summary>`),
+    ).toBe(true);
+    expect(isEvidenceComment("### Someone else's comment\n\nLooks good")).toBe(false);
   });
 });

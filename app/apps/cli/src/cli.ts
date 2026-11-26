@@ -67,7 +67,7 @@ async function run(): Promise<void> {
       } catch (error) {
         // It failed before starting anything: run this copy and say why.
         const reason = error instanceof Error ? error.message.split(/\r?\n/)[0] : String(error);
-        warning = `CodeDen ${decision.version} failed to load (${reason}); running ${selfVersion} instead.`;
+        warning = `AgentFlow ${decision.version} failed to load (${reason}); running ${selfVersion} instead.`;
       }
     } else {
       warning = decision.warning;

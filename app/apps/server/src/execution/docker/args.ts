@@ -120,7 +120,7 @@ export function parseVersion(run: VersionRun): BackendStatus {
       version: server.Version,
       available: false,
       code: "too_old",
-      reason: `Docker ${server.Version} is too old; CodeDen needs ${MIN_DOCKER_VERSION} or newer`,
+      reason: `Docker ${server.Version} is too old; AgentFlow needs ${MIN_DOCKER_VERSION} or newer`,
       fix: "Update Docker, then check again",
     };
   }

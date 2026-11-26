@@ -35,14 +35,14 @@ describe("Cursor's allow-list", () => {
     };
     expect(cursorAllowListNotice(worktree(denyOnly))).toBeUndefined();
     const broken = worktree({ ".cursor/cli.json": '{ "permissions": { "allow": ["Shell(*)"' });
-    expect(cursorAllowListNotice(broken)).toContain("CodeDen couldn't read its rules");
+    expect(cursorAllowListNotice(broken)).toContain("AgentFlow couldn't read its rules");
   });
 
   it("never opens what isn't a small regular file, and says it couldn't read it", () => {
     const dir = worktree({});
     mkdirSync(join(dir, ".cursor", "cli.json"), { recursive: true });
     expect(cursorAllowListNotice(dir)).toContain(
-      "`.cursor/cli.json` (CodeDen couldn't read it safely)",
+      "`.cursor/cli.json` (AgentFlow couldn't read it safely)",
     );
   });
 
@@ -52,7 +52,7 @@ describe("Cursor's allow-list", () => {
     mkdirSync(join(dir, ".cursor"));
     symlinkSync("/dev/zero", join(dir, ".cursor", "cli.json"));
     expect(readSmallFile(join(dir, ".cursor", "cli.json"))).toBeNull();
-    expect(cursorAllowListNotice(dir)).toContain("CodeDen couldn't read it safely");
+    expect(cursorAllowListNotice(dir)).toContain("AgentFlow couldn't read it safely");
     // A symlink to a regular file is read as the file.
     rmSync(join(dir, ".cursor", "cli.json"));
     symlinkSync(join(dir, "real.json"), join(dir, ".cursor", "cli.json"));

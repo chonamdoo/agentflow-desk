@@ -35,7 +35,7 @@ export async function revertMerge(
     const revert = await o.rest.git.createCommit({
       owner,
       repo: name,
-      message: `Revert "${merge.title}" (#${merge.prNumber})\n\nAutomatic revert by the CodeDen factory: CI on ${defaultBranch} failed after the merge.`,
+      message: `Revert "${merge.title}" (#${merge.prNumber})\n\nAutomatic revert by the AgentFlow factory: CI on ${defaultBranch} failed after the merge.`,
       tree: parentTree,
       parents: [merge.sha],
     });
@@ -52,7 +52,7 @@ export async function revertMerge(
       head: branch,
       base: defaultBranch,
       title: `Revert "${merge.title}"`,
-      body: `Reverts #${merge.prNumber} (${merge.sha}).\n\nCI on \`${defaultBranch}\` failed after the merge, so the CodeDen factory opened this revert and paused its loop. It merges first, once its own CI is green; the loop resumes when \`${defaultBranch}\` is green again.\n\n${revertTestResults(defaultBranch, merge.prNumber)}`,
+      body: `Reverts #${merge.prNumber} (${merge.sha}).\n\nCI on \`${defaultBranch}\` failed after the merge, so the AgentFlow factory opened this revert and paused its loop. It merges first, once its own CI is green; the loop resumes when \`${defaultBranch}\` is green again.\n\n${revertTestResults(defaultBranch, merge.prNumber)}`,
     });
     github.sync.soon(projectId);
     return { number: pr.data.number, url: pr.data.html_url, state: "open", title: pr.data.title };

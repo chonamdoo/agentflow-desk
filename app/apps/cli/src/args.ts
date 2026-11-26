@@ -6,12 +6,12 @@ export const DEFAULT_PORT = 4317;
 export const HELP = `codeden ${CODEDEN_VERSION}: a local-first harness for coding agents
 
 Usage:
-  codeden [options]      Start CodeDen and open it in the browser
+  codeden [options]      Start AgentFlow and open it in the browser
   codeden doctor         Check the installation (--install: add Claude Code support now)
   codeden update         Install the latest version and switch to it (--rollback: go back)
   codeden stop           Stop the server and the runner
   codeden password       Set the network access password (--generate: make one up)
-  codeden network on|off Let phones on your network open CodeDen, or stop it
+  codeden network on|off Let phones on your network open AgentFlow, or stop it
   codeden bots <cmd>     Inspect and control bots (status, list, inspect, packs, approvals, estop, workflows, watches)
   codeden runner-link    Connect stdin/stdout to the runner in --home (run by the server
                          inside a sandbox; stdout carries only protocol frames)

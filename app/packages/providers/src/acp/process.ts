@@ -97,8 +97,8 @@ export async function startAgent(
         protocolVersion: requestedVersion,
         clientCapabilities: clientCapabilities(opts.clientCapabilities),
         clientInfo: opts.clientInfo ?? {
-          name: "codeden",
-          title: "CodeDen",
+          name: "agentflow",
+          title: "AgentFlow",
           version: CODEDEN_VERSION,
         },
       }),

@@ -166,7 +166,7 @@ export async function announceType(
     model: `${classification.confidence} confidence`,
     heuristic: "from its wording",
     scout: "by the scout",
-    system: "by CodeDen",
+    system: "by AgentFlow",
     user: "by a maintainer",
     pm: "by the project manager",
   };
@@ -175,7 +175,7 @@ export async function announceType(
       projectId,
       item.issue.number,
       [
-        `**CodeDen software factory**: classified as a **${type}** (${why[classification.by]}). ${classification.rationale}`,
+        `**AgentFlow software factory**: classified as a **${type}** (${why[classification.by]}). ${classification.rationale}`,
         "",
         `Next: ${NEXT_STEPS[type]}.${item.trust === "admitted" ? " This issue was let in by hand, so a person merges the result." : ""}`,
       ].join("\n"),
@@ -200,7 +200,7 @@ async function createIssueFor(
           ? ["", "## Acceptance criteria", ...criteria.map((c) => `- [ ] ${c}`)]
           : []),
         "",
-        `_Filed by the CodeDen factory (${item.source}). Pipeline: ${NEXT_STEPS[type]}._`,
+        `_Filed by the AgentFlow factory (${item.source}). Pipeline: ${NEXT_STEPS[type]}._`,
         `<!-- codeden:factory item=${item.id} -->`,
       ].join("\n"),
       labels: [FACTORY_LABEL, TYPE_LABEL[type]],
@@ -235,7 +235,7 @@ export async function intakeFailedChecks(
         "## Acceptance criteria",
         ...criteria.map((c) => `- [ ] ${c}`),
         "",
-        `_Found by the CodeDen factory. Pipeline: ${NEXT_STEPS.bug}._`,
+        `_Found by the AgentFlow factory. Pipeline: ${NEXT_STEPS.bug}._`,
       ].join("\n"),
       labels: [FACTORY_LABEL, TYPE_LABEL.bug],
     })

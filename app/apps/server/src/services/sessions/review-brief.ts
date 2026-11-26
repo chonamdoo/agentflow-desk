@@ -72,7 +72,7 @@ function intro(src: ReviewSource): string {
     ? ` Its own folder is \`${s.worktreePath}\`: don't work there.`
     : "";
   const lines = [
-    `You are an independent reviewer. Review the changes another CodeDen session made, "${oneLine(title)}" (${providerName}${model}). You didn't write this code and you don't have its conversation: judge the change on its own merits, not on what the author says about it.`,
+    `You are an independent reviewer. Review the changes another AgentFlow session made, "${oneLine(title)}" (${providerName}${model}). You didn't write this code and you don't have its conversation: judge the change on its own merits, not on what the author says about it.`,
     s.branch
       ? `Its code is in this worktree: your branch starts from its branch \`${s.branch}\`${changes}, and its base branch is \`${src.baseBranch}\`.${folder}`
       : "",

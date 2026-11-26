@@ -125,7 +125,7 @@ export class SandboxService {
         code: "detect_failed",
         version: null,
         reason: this.dockerEnabled
-          ? "Docker sandboxes are not available in this copy of CodeDen"
+          ? "Docker sandboxes are not available in this copy of AgentFlow"
           : "Docker backend is disabled",
         fix: null,
       };

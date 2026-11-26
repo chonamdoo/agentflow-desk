@@ -126,7 +126,7 @@ export class GithubClient {
         token: token.value,
         octokit: new Octokit({
           auth: token.value,
-          userAgent: `codeden/${CODEDEN_VERSION}`,
+          userAgent: `agentflow/${CODEDEN_VERSION}`,
           baseUrl: this.deps.baseUrl,
           log: silentLog,
           // `request.log` silences @octokit/request's deprecation warnings too.

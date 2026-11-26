@@ -72,7 +72,7 @@ export async function rebuild(
     .comment(
       project.id,
       old.number,
-      `This pull request ${why}, so the CodeDen factory is redoing the work from the latest default branch. It closes this pull request once the new one is open.`,
+      `This pull request ${why}, so the AgentFlow factory is redoing the work from the latest default branch. It closes this pull request once the new one is open.`,
     )
     .catch((error: unknown) => ctx.log?.(`factory: comment: ${errorMessage(error)}`));
   factoryNotice(ctx, {
@@ -202,7 +202,7 @@ export async function closeReplacedPrs(ctx: FactoryContext, project: Project): P
           await ctx.github.closePr(
             project.id,
             old.number,
-            `Superseded by #${current.number} (${current.url}), ${why}. Closed by the CodeDen factory.`,
+            `Superseded by #${current.number} (${current.url}), ${why}. Closed by the AgentFlow factory.`,
           );
         } catch (error) {
           ctx.log?.(`factory: closing #${old.number}: ${errorMessage(error)}`);

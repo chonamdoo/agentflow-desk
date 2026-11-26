@@ -129,7 +129,7 @@ export function mockSharingApi(deps: {
     },
     async exportAll(projectId) {
       const list = deps.all(projectId);
-      return { fileName: "codeden-automations.zip", zipBase64: "", count: list.length };
+      return { fileName: "agentflow-automations.zip", zipBase64: "", count: list.length };
     },
     async previewImport(source) {
       return { items: files(source).map(mockPreview) };

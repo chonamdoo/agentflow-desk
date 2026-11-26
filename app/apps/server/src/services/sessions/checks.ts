@@ -126,7 +126,7 @@ function ending(c: CheckResult): string {
 export function checksMessage(data: CheckRunData, round: number): string {
   const failed = failingChecks(data);
   const lines = [
-    `CodeDen ran the project's checks after your last turn and ${failed.length} of ${data.checks.length} failed (round ${round} of ${data.maxRounds}). Fix what they report, then end your turn: CodeDen runs the checks again.`,
+    `AgentFlow ran the project's checks after your last turn and ${failed.length} of ${data.checks.length} failed (round ${round} of ${data.maxRounds}). Fix what they report, then end your turn: AgentFlow runs the checks again.`,
   ];
   let budget = CHECK_MESSAGE_LIMIT;
   for (const c of failed) {
@@ -165,7 +165,7 @@ export function cardMessage(data: CheckRunData, outcome?: CheckRunOutcome): stri
     case "continuing":
       return `${failed} of ${total} ${noun} failed; sent to the agent (round ${data.round + 1} of ${data.maxRounds})`;
     case "cap_reached":
-      return `${failed} of ${total} ${noun} still fail after ${data.maxRounds} ${data.maxRounds === 1 ? "round" : "rounds"}; CodeDen stopped`;
+      return `${failed} of ${total} ${noun} still fail after ${data.maxRounds} ${data.maxRounds === 1 ? "round" : "rounds"}; AgentFlow stopped`;
     case "stopped":
       return "Checks stopped";
     case "superseded":

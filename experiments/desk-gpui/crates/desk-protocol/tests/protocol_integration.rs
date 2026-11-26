@@ -178,7 +178,7 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
             200,
             &json!({
                 "ok": true,
-                "name": "codeden",
+                "name": "agentflow",
                 "version": "0.7.7-test",
                 "uptimeSec": 12.5
             }),

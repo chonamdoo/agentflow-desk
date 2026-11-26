@@ -57,7 +57,7 @@ async function main(): Promise<number> {
   }
   const nodeMajor = Number(process.versions.node.split(".")[0]);
   if (nodeMajor < 24) {
-    console.error(`CodeDen needs Node.js 24 or newer (found ${process.versions.node}).`);
+    console.error(`AgentFlow needs Node.js 24 or newer (found ${process.versions.node}).`);
     return 1;
   }
   if (positionals[0] === "runner-link") {

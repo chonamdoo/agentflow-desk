@@ -1,6 +1,6 @@
 ---
 name: Stale PR follow-up
-description: Weekday morning check of open pull requests with no activity for 5 days; rebases, fixes failing checks or answers review comments on CodeDen PRs, and nudges or summarises the rest.
+description: Weekday morning check of open pull requests with no activity for 5 days; rebases, fixes failing checks or answers review comments on AgentFlow PRs, and nudges or summarises the rest.
 trigger:
   type: cron
   expression: "0 8 * * 1-5"
@@ -30,8 +30,8 @@ Use `get_pr_status` and `gh pr view <n> --comments` to find out why it is stuck:
 - **Abandoned:** the author's last message says they stopped, or the branch is far behind and the approach is obsolete.
 
 ## 3. Act
-- **PRs opened by CodeDen** (branch starts with `codeden/` or the body links a CodeDen session): you may push to them. Check out the branch in your worktree (`gh pr checkout <n>`), rebase or merge the base branch, fix failing checks and address review comments with minimal changes, run the tests, and push. Then comment with `comment_on_issue` on the PR summarising what you changed and the test results.
-- **PRs by people:** never push to them. Leave one polite comment with `comment_on_issue` that states what is blocking (conflict, failing check with the error, unanswered question) and the smallest next step. Do not comment again if CodeDen already commented in the last 7 days.
+- **PRs opened by AgentFlow** (branch starts with `codeden/` or the body links an AgentFlow or legacy CodeDen session): you may push to them. Check out the branch in your worktree (`gh pr checkout <n>`), rebase or merge the base branch, fix failing checks and address review comments with minimal changes, run the tests, and push. Then comment with `comment_on_issue` on the PR summarising what you changed and the test results.
+- **PRs by people:** never push to them. Leave one polite comment with `comment_on_issue` that states what is blocking (conflict, failing check with the error, unanswered question) and the smallest next step. Do not comment again if AgentFlow already commented in the last 7 days.
 - **Green and waiting on review:** comment once asking for a review only if the repository's conventions allow pinging; otherwise just include it in your summary.
 - Never merge, close or approve a pull request.
 

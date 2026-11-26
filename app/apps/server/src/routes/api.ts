@@ -268,7 +268,7 @@ export function createApi(ctx: ApiContext) {
       .get("/health", (c) => {
         const body: HealthResponse = {
           ok: true,
-          name: "codeden",
+          name: "agentflow",
           version: CODEDEN_VERSION,
           uptimeSec: (Date.now() - ctx.startedAt) / 1000,
         };

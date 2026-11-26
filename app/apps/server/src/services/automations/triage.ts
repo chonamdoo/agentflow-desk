@@ -72,8 +72,8 @@ function policyOf(automation: Automation | undefined): TriagePolicy {
 function untrustedNote({ author, checked }: AuthorTrust): string {
   const who = author ? `@${author}` : "an unknown author";
   return checked
-    ? `Opened by ${who}, who has no write access to the repository and is not a trusted author, so CodeDen won't start work on it without you.`
-    : `Opened by ${who}, who is not a trusted author. CodeDen couldn't check their write access on GitHub, so it won't start work on it without you.`;
+    ? `Opened by ${who}, who has no write access to the repository and is not a trusted author, so AgentFlow won't start work on it without you.`
+    : `Opened by ${who}, who is not a trusted author. AgentFlow couldn't check their write access on GitHub, so it won't start work on it without you.`;
 }
 
 /**

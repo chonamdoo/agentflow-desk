@@ -133,7 +133,7 @@ export async function readyForYou(
       .comment(
         project.id,
         item.pr.number,
-        `Every CodeDen software factory check passed (${passed}). Ready for a maintainer to review and merge.`,
+        `Every AgentFlow software factory check passed (${passed}). Ready for a maintainer to review and merge.`,
       )
       .catch((error: unknown) => ctx.log?.(`factory: comment: ${errorMessage(error)}`));
   }
@@ -258,7 +258,7 @@ export async function autoMerge(
       .comment(
         project.id,
         current.issue.number,
-        `Merged automatically by the CodeDen factory in #${pr.ref.number} after every merge check passed (${passed}).`,
+        `Merged automatically by the AgentFlow factory in #${pr.ref.number} after every merge check passed (${passed}).`,
       )
       .catch((error: unknown) => ctx.log?.(`factory: comment: ${errorMessage(error)}`));
   }

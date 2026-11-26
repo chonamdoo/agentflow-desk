@@ -21,7 +21,7 @@ FROM node:24-bookworm-slim
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git ca-certificates \
   && rm -rf /var/lib/apt/lists/* \
-  && git config --system user.name "CodeDen" \
+  && git config --system user.name "AgentFlow" \
   && git config --system user.email "codeden@localhost" \
   && git config --system init.defaultBranch main
 COPY --from=deps /opt/codeden/node_modules /opt/codeden/node_modules

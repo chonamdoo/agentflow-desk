@@ -14,6 +14,7 @@ import {
   defaultSettings,
   ErrorInfo,
   EventEnvelope,
+  HealthResponse,
   InboxItem,
   InboxSettlement,
   Item,
@@ -703,6 +704,20 @@ describe("claude sdk status", () => {
         progress: null,
         error: null,
       }).success,
+    ).toBe(false);
+  });
+});
+
+describe("health response", () => {
+  it("accepts agentflow and legacy codeden names and rejects unknown names", () => {
+    for (const name of ["agentflow", "codeden"] as const) {
+      expect(
+        HealthResponse.safeParse({ ok: true, name, version: "0.7.10", uptimeSec: 12 }).success,
+      ).toBe(true);
+    }
+    expect(
+      HealthResponse.safeParse({ ok: true, name: "other", version: "0.7.10", uptimeSec: 12 })
+        .success,
     ).toBe(false);
   });
 });

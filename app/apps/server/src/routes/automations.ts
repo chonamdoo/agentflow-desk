@@ -78,7 +78,7 @@ export function automationRoutes(s: AppServices) {
       const { projectId } = c.req.valid("query");
       const list = a.list(projectId).automations.map((i) => i.automation);
       const body: ExportAutomationsResponse = {
-        fileName: "codeden-automations.zip",
+        fileName: "agentflow-automations.zip",
         zipBase64: zipAutomations(list),
         count: list.length,
       };

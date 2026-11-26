@@ -44,7 +44,7 @@ describe("security", () => {
   it("serves health without a token", async () => {
     const res = await fetch(`${server.url}/api/health`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: true, name: "codeden" });
+    expect(await res.json()).toMatchObject({ ok: true, name: "agentflow" });
   });
 
   it("requires a token everywhere else", async () => {
