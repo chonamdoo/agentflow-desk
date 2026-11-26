@@ -781,7 +781,48 @@ fn scrub_legacy_bot_jargon(input: &str) -> String {
         text = strip_standalone_ascii_token(&text, token);
     }
 
-    text
+    strip_empty_inline_backticks(&text)
+}
+
+fn strip_empty_inline_backticks(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            if ticks >= 3 {
+                out.push_str(&input[i..i + ticks]);
+                i += ticks;
+                continue;
+            }
+            if ticks == 2 {
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j < bytes.len()
+                && bytes[j] == b'`'
+                && (j + 1 >= bytes.len() || bytes[j + 1] != b'`')
+            {
+                i = j + 1;
+                continue;
+            }
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("valid utf8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn is_ascii_ident_char(b: u8) -> bool {
@@ -3191,7 +3232,6 @@ impl BotsPane {
                     .id(("bots-inline-confirm", ix))
                     .flex_shrink_0()
                     .w_full()
-                    .max_w(px(540.0))
                     .px(px(16.0))
                     .pt(px(14.0))
                     .pb(px(16.0))
@@ -3216,7 +3256,6 @@ impl BotsPane {
                             .child(
                                 div()
                                     .flex_1()
-                                    .w_full()
                                     .min_w_0()
                                     .text_size(px(12.5))
                                     .line_height(px(19.0))
@@ -4780,7 +4819,6 @@ fn render_run_card(
                 .child(
                     div()
                         .flex_1()
-                        .w_full()
                         .min_w_0()
                         .text_size(px(13.0))
                         .line_height(px(21.0))
@@ -4820,7 +4858,6 @@ fn render_run_card(
                 .child(
                     div()
                         .flex_1()
-                        .w_full()
                         .min_w_0()
                         .flex()
                         .flex_col()
@@ -5737,6 +5774,16 @@ mod tests {
         assert_eq!(
             humanize_bot_summary("safe after craft L1 af_delegate run.done 확인"),
             "safe after craft 확인"
+        );
+        assert_eq!(
+            humanize_bot_summary(
+                "실제 코딩은 `af`로 위임하고, `run.done` 영수증으로 완료를 확인합니다"
+            ),
+            "실제 코딩은 로 위임하고, 영수증으로 완료를 확인합니다"
+        );
+        assert_eq!(
+            humanize_bot_summary("실제 코딩은 ` `로 위임하고, `cargo test`와 ```\ncode\n```는 유지합니다"),
+            "실제 코딩은 로 위임하고, `cargo test`와 ```\ncode\n```는 유지합니다"
         );
         assert_eq!(humanize_bot_summary("   "), "");
     }
