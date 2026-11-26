@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AfScope, Project, Session } from "@codeden/contracts";
-import { conflict } from "../services/errors";
+import { badRequest, conflict } from "../services/errors";
 import { canonicalPath } from "./legacy-guard";
+import { resolveStartProvider } from "./presets";
 import type { ProjectionDb, ProjectionProjectRecord } from "./projection-db";
 import { AF_PM_ROUTES, type AfInvokerLike, invokeAf } from "./routes-table";
 import { AfToolsError, isLoginShellPathApplied, readToolsLock } from "./tools";
@@ -266,9 +267,16 @@ export async function startAfPmCard(opts: {
     spec?: string;
     profile?: string;
     model?: string;
+    effort?: string;
     request_id?: string;
   };
 }) {
+  if (opts.input.model !== undefined || opts.input.effort !== undefined) {
+    throw badRequest(
+      "Direct model and effort overrides are not supported on af-managed projects; configure a preset in presets.json and pass its name as provider instead.",
+      "af_preset_required",
+    );
+  }
   const origin = resolvePmOrigin(opts.input);
   if (isOriginCancelledInProjection(opts.projectionDb, opts.afProject.id, origin)) {
     return {
@@ -296,7 +304,10 @@ export async function startAfPmCard(opts: {
   const provider =
     opts.input.provider && opts.input.provider !== "auto"
       ? opts.input.provider
-      : (opts.project.defaultProvider ?? "claude");
+      : opts.project.defaultProvider && opts.project.defaultProvider !== "auto"
+        ? opts.project.defaultProvider
+        : "claude";
+  resolveStartProvider(provider, opts.homeDir);
   const getHostId = async () => {
     if (opts.afHostId) return opts.afHostId();
     const hostRes = await invokeAf(opts.afInvoker, {
@@ -319,7 +330,6 @@ export async function startAfPmCard(opts: {
     ...(opts.input.reason ? { reason: opts.input.reason } : {}),
     ...(opts.input.spec ? { spec: opts.input.spec } : {}),
     ...(opts.input.profile ? { profile: opts.input.profile } : {}),
-    ...(opts.input.model ? { model: opts.input.model } : {}),
   };
   const call = await AF_PM_ROUTES.start.buildCall(AF_PM_ROUTES.start.schema.parse(startPayload), {
     cwd: opts.afProject.path,

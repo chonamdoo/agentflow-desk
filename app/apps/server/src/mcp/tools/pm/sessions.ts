@@ -10,7 +10,7 @@ import {
 } from "@codeden/contracts";
 import { z } from "zod";
 import { findAfProject, isSessionCardCancelled, startAfPmCard } from "../../../af/pm-af";
-import { conflict } from "../../../services/errors";
+import { badRequest, conflict } from "../../../services/errors";
 import { defineTool } from "../../define";
 import { agentSessionOf, compactSession, compactWork, projectFor } from "../shared/helpers";
 import { describeProviderParam, fallbackProvider } from "../shared/provider-choices";
@@ -97,6 +97,12 @@ export const startSession = defineTool({
     await assertMayStartOnIssues(services, { caller, sessionId }, project, issuesNamed(input));
     const afProject = findAfProject(services.projectionDb, project);
     if (afProject) {
+      if (input.model !== undefined || input.effort !== undefined) {
+        throw badRequest(
+          "Direct model and effort overrides are not supported on af-managed projects; configure a preset in presets.json and pass its name as provider instead.",
+          "af_preset_required",
+        );
+      }
       const afHostId = services.afHostId;
       return startAfPmCard({
         projectionDb: services.projectionDb,

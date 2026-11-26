@@ -177,8 +177,15 @@ export class SessionService {
       }
     }
     if (req.autonomy !== undefined || req.planMode !== undefined) {
-      const session = this.deps.repo.get(id);
+      const found = this.deps.repo.find(id);
+      const session = found?.session ?? this.deps.repo.get(id);
       if (req.autonomy !== undefined) {
+        if (found?.startMeta?.lockedReadOnly === true && req.autonomy !== "read_only") {
+          throw conflict(
+            "Cannot raise autonomy on a permanently read-only session",
+            "read_only_locked",
+          );
+        }
         this.assertAutonomySupported(session.provider, req.autonomy);
       }
       if (req.autonomy === "read_only") {
@@ -228,8 +235,18 @@ export class SessionService {
     };
   }
 
-  async start(req: StartSessionRequest): Promise<StartSessionResponse> {
+  async start(
+    req: StartSessionRequest,
+    opts?: { readonly lockedReadOnly?: boolean },
+  ): Promise<StartSessionResponse> {
     const { repo, projects } = this.deps;
+    const lockedReadOnly = opts?.lockedReadOnly === true;
+    if (lockedReadOnly && (req.af_run !== undefined || req.afScope !== undefined)) {
+      throw badRequest(
+        "Locked read-only proposal sessions cannot attach to an af run or scope",
+        "invalid_session_mode",
+      );
+    }
     validateEverydayStartRequest(req);
     const isEveryday =
       req.projectId === null && req.role === "agent" && isEverydaySessionMode(req.sessionMode);
@@ -244,7 +261,9 @@ export class SessionService {
     // Refused before the conflict check: a worktree that can't be made is never queued either.
     const workspace: WorkspaceRequest = isEveryday
       ? { mode: "none" }
-      : startWorkspace(req.workspace, project);
+      : lockedReadOnly
+        ? { mode: "repo_root" }
+        : startWorkspace(req.workspace, project);
     const purpose = derivePurpose(req.purpose, req.input?.text);
     const workKey = deriveWorkKey({
       workKey: req.workKey,
@@ -253,9 +272,10 @@ export class SessionService {
     });
     const scope = { projectId: req.projectId, ...req.scope };
 
-    const conflicts = isEveryday
-      ? []
-      : findConflicts({ workKey, scope }, repo.activeWork(req.projectId));
+    const conflicts =
+      isEveryday || lockedReadOnly
+        ? []
+        : findConflicts({ workKey, scope }, repo.activeWork(req.projectId));
     let queuedBehind: string[] = [];
     let forced: StoredStartMeta["forced"] = null;
     if (conflicts.length > 0) {
@@ -285,7 +305,13 @@ export class SessionService {
     }
 
     const queued = queuedBehind.length > 0;
-    const session = this.buildSession(req, project, { purpose, workKey, scope, queued });
+    const session = this.buildSession(req, project, {
+      purpose,
+      workKey,
+      scope,
+      queued,
+      lockedReadOnly,
+    });
     const { artifacts } = this.deps;
     const prepared =
       req.input &&
@@ -305,6 +331,7 @@ export class SessionService {
         forced,
         queuedBehind,
         pending: queued ? { input: prepared?.input, workspace } : null,
+        ...(lockedReadOnly ? { lockedReadOnly: true } : {}),
         ...(req.role !== "agent" && {
           roleProvider: this.deps.settings.get().providers[req.role].provider,
         }),
@@ -977,7 +1004,13 @@ export class SessionService {
   private buildSession(
     req: StartSessionRequest,
     project: ReturnType<ProjectService["get"]> | null,
-    work: { purpose: string; workKey: string; scope: Session["scope"]; queued: boolean },
+    work: {
+      purpose: string;
+      workKey: string;
+      scope: Session["scope"];
+      queued: boolean;
+      lockedReadOnly: boolean;
+    },
   ): Session {
     const settings = this.deps.settings.get();
     const now = new Date().toISOString();
@@ -989,7 +1022,7 @@ export class SessionService {
     );
     const isEveryday =
       req.projectId === null && req.role === "agent" && isEverydaySessionMode(req.sessionMode);
-    if (req.autonomy !== undefined) {
+    if (!work.lockedReadOnly && req.autonomy !== undefined) {
       this.assertAutonomySupported(provider, req.autonomy);
     }
     const defaultAutonomy: AutonomyLevel = isEveryday
@@ -997,7 +1030,9 @@ export class SessionService {
         ? "read_only"
         : "supervised"
       : clampAutonomyForProvider(provider, project?.autonomy ?? settings.autonomy.default);
-    const autonomy = req.autonomy ?? defaultAutonomy;
+    const autonomy: AutonomyLevel = work.lockedReadOnly
+      ? "read_only"
+      : (req.autonomy ?? defaultAutonomy);
     // A `docker` project's sessions run in containers, which no provider credentials reach yet.
     this.deps.sandboxes?.assertStartable(req.role, project, this.provider(provider));
     this.assertReadOnlySupported(req.role, provider, autonomy);
@@ -1023,12 +1058,13 @@ export class SessionService {
       autonomy,
       planMode: req.planMode ?? false,
       // Frozen now, from the project's own folder (§9 Project checks).
-      checks: isEveryday
-        ? null
-        : freezeChecks(project?.path, req.role, {
-            untilPass: req.untilChecksPass,
-            maxRounds: req.checkRounds,
-          }),
+      checks:
+        isEveryday || work.lockedReadOnly
+          ? null
+          : freezeChecks(project?.path, req.role, {
+              untilPass: req.untilChecksPass,
+              maxRounds: req.checkRounds,
+            }),
       status: work.queued ? "queued" : "starting",
       cwd: everydayCwd ?? project?.path ?? ".",
       worktreePath: null,

@@ -12,7 +12,7 @@ export const SafeNonFlagTextSchema = z
   .string()
   .refine((v) => v.trim().length > 0 && !v.trimStart().startsWith("-") && !v.includes("\0"));
 
-export const ProviderSchema = z.enum(["claude", "codex", "agy"]);
+export const ProviderSchema = z.enum(["claude", "codex"]);
 
 export const ProviderOrPresetSchema = SafeNonFlagTextSchema;
 export const HoldModeSchema = z.enum(["pause", "cancel", "clear"]);

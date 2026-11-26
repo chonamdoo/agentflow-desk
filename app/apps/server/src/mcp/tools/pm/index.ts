@@ -3,6 +3,7 @@ import { createAutomation, updateAutomation } from "./automation-edit";
 import { listAutomations, reportTriage, runAutomation } from "./automations";
 import { createIssue, getIssue, listIssues, triageIssue } from "./github";
 import { messageOrchestrator, readProjectNotes, updateProjectNotes } from "./notes";
+import { proposeCode } from "./propose";
 import { answerQuestion } from "./questions";
 import { getSession } from "./session-detail";
 import { listSessions, messageSession, startSession } from "./sessions";
@@ -24,6 +25,7 @@ export const pmTools: AnyServerTool[] = [
   listSessions,
   getSession,
   startSession,
+  proposeCode,
   messageSession,
   answerQuestion,
   listScheduledRuns,

@@ -177,13 +177,13 @@ describe("Bot Platform realtime WS event contracts", () => {
     ).toBe(false);
   });
 
-  it("accepts agy alongside claude and codex in AfPresetSummarySchema", () => {
+  it("accepts only scoped providers claude and codex in AfPresetSummarySchema", () => {
     expect(AfPresetSummarySchema.parse({ name: "fast", provider: "claude" }).provider).toBe(
       "claude",
     );
     expect(AfPresetSummarySchema.parse({ name: "deep", provider: "codex" }).provider).toBe("codex");
-    expect(AfPresetSummarySchema.parse({ name: "agy-default", provider: "agy" }).provider).toBe(
-      "agy",
+    expect(AfPresetSummarySchema.safeParse({ name: "agy-default", provider: "agy" }).success).toBe(
+      false,
     );
     expect(
       AfPresetSummarySchema.safeParse({ name: "bad", provider: "unknown-provider" }).success,

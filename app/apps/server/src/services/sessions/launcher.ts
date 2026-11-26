@@ -397,6 +397,8 @@ export class SessionLauncher {
     let requestDispatched = false;
     try {
       const options = this.sessionOptions(effectiveSession, token, afStateRoot, proxyUrl);
+      const lockedReadOnly =
+        this.deps.repo.find(effectiveSession.id)?.startMeta?.lockedReadOnly === true;
       requestDispatched = true;
       const result = await runner.request(
         {
@@ -405,7 +407,9 @@ export class SessionLauncher {
           providerId: effectiveSession.provider,
           options,
           input,
-          ...(isEverydaySession(effectiveSession) || isSideChatSession(effectiveSession)
+          ...(isEverydaySession(effectiveSession) ||
+          isSideChatSession(effectiveSession) ||
+          lockedReadOnly
             ? { checkpoints: false }
             : {}),
         },
@@ -483,19 +487,22 @@ export class SessionLauncher {
     if (isEverydaySession(session)) {
       env.GIT_CEILING_DIRECTORIES = this.deps.home;
     }
+    const lockedReadOnly = this.deps.repo.find(session.id)?.startMeta?.lockedReadOnly === true;
     return SessionOptions.parse({
       sessionId: session.id,
       role: session.role,
       cwd: session.cwd,
       model: session.model ?? undefined,
       effort: session.effort ?? undefined,
-      autonomy: clampAutonomyForProvider(session.provider, session.autonomy),
+      autonomy: lockedReadOnly
+        ? "read_only"
+        : clampAutonomyForProvider(session.provider, session.autonomy),
       planMode: session.planMode ?? false,
       resumeToken: session.resumeToken ?? undefined,
       systemPrompt: this.systemPrompt(session, project),
       // The orchestrator and PMs never write project code (§11.2). Agent sessions at the
-      // `read_only` level carry it in `autonomy`, so it can change live.
-      readOnly: session.role !== "agent" || isSideChatSession(session),
+      // `read_only` level carry it in `autonomy`, so it can change live unless lockedReadOnly.
+      readOnly: session.role !== "agent" || isSideChatSession(session) || lockedReadOnly,
       codedenHome: this.deps.home,
       artifactsDir: this.deps.artifacts?.sessionDir(session.id),
       mcpServers,
