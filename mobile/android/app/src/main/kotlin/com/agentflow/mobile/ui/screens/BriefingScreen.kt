@@ -70,6 +70,13 @@ fun BriefingScreen(
     onOpenHalt: () -> Unit,
     onOpenPairing: () -> Unit,
     onOpenApprovals: () -> Unit,
+    hostStatus: com.agentflow.mobile.core.model.HostStatus? = null,
+    activeScope: String = "mobile:readonly",
+    isResumingHost: Boolean = false,
+    pendingQaCount: Int = 0,
+    onResumeHost: () -> Unit = {},
+    onOpenHostDetail: () -> Unit = {},
+    onOpenQaList: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -93,6 +100,15 @@ fun BriefingScreen(
             )
         }
         item { ScreenTitle("홈") }
+        item {
+            HostModeBanner(
+                status = hostStatus,
+                scope = activeScope,
+                isResuming = isResumingHost,
+                onResume = onResumeHost,
+                onOpenDetail = onOpenHostDetail,
+            )
+        }
 
         when (contentState) {
             HomeContentState.Unpaired -> {
@@ -102,6 +118,18 @@ fun BriefingScreen(
                         body = "기기를 연결하면 오늘의 요약과 최근 작업이 여기에 표시됩니다.",
                         actionLabel = "기기 연결",
                         onAction = onOpenPairing,
+                    )
+                }
+            }
+            is HomeContentState.AuthExpired -> {
+                item {
+                    EmptyStateCard(
+                        title = "다시 연결이 필요합니다",
+                        body = contentState.message,
+                        actionLabel = "기기 다시 연결",
+                        onAction = onOpenPairing,
+                        secondaryActionLabel = "다시 시도",
+                        onSecondaryAction = onRetry,
                     )
                 }
             }
@@ -169,6 +197,12 @@ fun BriefingScreen(
                             color = tokens.fg4,
                         )
                     }
+                }
+                item {
+                    QaEntryCard(
+                        pendingApprovalCount = pendingQaCount,
+                        onOpenQaList = onOpenQaList,
+                    )
                 }
             }
         }

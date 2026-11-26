@@ -197,13 +197,13 @@ describe("P4.5-2 WorktreeCockpitPanel & WalkthroughSvgGraph", () => {
 
     const disclosure = screen.getByTestId("walkthrough-disclosure") as HTMLDetailsElement;
     expect(disclosure.open).toBe(false);
-    expect(disclosure.textContent).toContain("봇 구조 그래프 (1 / 1 노드)");
+    expect(disclosure.textContent).toContain("작업 진행 단계 (1 / 1 노드)");
     expect(disclosure.textContent).toContain("그래프 펼치기");
     const legend = screen.getByTestId("walkthrough-stage-legend");
     expect(legend.textContent).toContain("본체");
     expect(legend.textContent).toContain("1개 활성");
-    expect(legend.textContent).toContain("가드");
-    expect(legend.textContent).toContain("권한 탭에서 설정");
+    expect(legend.textContent).toContain("안전 규칙");
+    expect(legend.textContent).toContain("확인 기준 탭에서 설정");
     expect(legend.textContent).toContain("실행");
     expect(legend.textContent).toContain("작업 실행 시 생성");
     expect(legend.textContent).toContain("산출물");
@@ -240,7 +240,7 @@ describe("P4.5-2 WorktreeCockpitPanel & WalkthroughSvgGraph", () => {
     );
 
     expect(screen.queryByTestId("walkthrough-disclosure")).toBeNull();
-    expect(screen.getByText("봇 구조 그래프 (3 / 3 노드)")).toBeTruthy();
+    expect(screen.getByText("작업 진행 단계 (3 / 3 노드)")).toBeTruthy();
   });
 
   it("wires BotsPage WorktreeCockpitPanel human steer to POST /api/sessions/:id/messages with whenBusy=steer (D-07)", async () => {

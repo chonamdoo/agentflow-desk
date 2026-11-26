@@ -80,7 +80,7 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
     </>
   );
   const cls =
-    "block w-full px-4 py-3.5 text-left transition-colors [box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none] hover:bg-[var(--s2)]/70";
+    "block w-full px-4 py-3.5 text-left transition-[background-color,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] [box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none] hover:bg-[var(--s2)]/70 active:scale-[0.995]";
   if (!work.sessionId)
     return (
       <div className={cls} data-testid="now-card">

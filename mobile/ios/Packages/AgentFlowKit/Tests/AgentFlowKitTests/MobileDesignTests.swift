@@ -47,7 +47,7 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(WaitingKind.providerBackoff.labelKo, "프로바이더 한도")
         XCTAssertEqual(WaitingKind.providerBackoff.filterLabelKo, "프로바이더")
         XCTAssertEqual(WaitingKind.controller.labelKo, "컨트롤러")
-        XCTAssertEqual(MobileScope.standard.designLabel, "mobile:rw")
+        XCTAssertEqual(MobileScope.standard.designLabel, "mobile:standard")
         XCTAssertEqual(MobileScope.standard.localizedLabelKo, "승인·검토")
         XCTAssertEqual(MobileScope.standard.rawValue, "mobile:standard")
     }
@@ -223,7 +223,7 @@ final class MobileDesignTests: XCTestCase {
     }
 
     func testResultCodeLegendCoversEveryAfExitCode() {
-        XCTAssertEqual(AfExitCode.allCases.map(\.rawValue), [0, 1, 2, 3, 4, 78])
+        XCTAssertEqual(AfExitCode.allCases.map(\.rawValue), [0, 1, 2, 3, 4, 75, 78])
         for code in AfExitCode.allCases {
             XCTAssertFalse(code.summaryKo.isEmpty)
         }
@@ -427,5 +427,19 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .needs, isDark: true), AgentFlowPalette.dark.needs)
         XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .done, isDark: true), AgentFlowPalette.dark.done)
         XCTAssertFalse(BrandMonogramShape().path(in: CGRect(x: 0, y: 0, width: 100, height: 100)).isEmpty)
+        XCTAssertEqual(AgentFlowRadius.xl, 16)
+        XCTAssertEqual(AgentFlowRadius.xl2, 22)
+        XCTAssertEqual(AgentFlowMotion.pressScale, 0.985)
+
+        func hex(_ color: Color) -> String {
+            let c = srgb(color)
+            return String(format: "#%02x%02x%02x", Int((c.0 * 255).rounded()), Int((c.1 * 255).rounded()), Int((c.2 * 255).rounded()))
+        }
+        XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#07090f")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.sunk), "#040509")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#0e1117")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#151920")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.needs), "#fbad35")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.idle), "#71747d")
     }
 }

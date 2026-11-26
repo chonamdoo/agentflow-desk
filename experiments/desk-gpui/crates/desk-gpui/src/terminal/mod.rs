@@ -184,7 +184,7 @@ impl TerminalPane {
         on_resize: ResizeSender,
         on_retry: RetryHandler,
     ) -> Self {
-        let mut mono = font("Menlo");
+        let mut mono = font(crate::theme::MONO_FONT_FAMILY);
         mono.features = FontFeatures::disable_ligatures();
         Self {
             focus_handle: cx.focus_handle(),
@@ -923,19 +923,19 @@ impl Render for TerminalPane {
                             .child(
                                 div()
                                     .text_color(rgb(palette.fg3))
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
                                     .child(format!("ptyId:{pty_id_label}")),
                             )
                             .child(
                                 div()
                                     .text_color(rgb(palette.fg3))
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
                                     .child(format!("pid:{pid_label}")),
                             )
                             .child(
                                 div()
                                     .text_color(rgb(palette.fg4))
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
                                     .child(format!("attached:{attached_label}")),
                             )
                             .when(is_alt, |d| {

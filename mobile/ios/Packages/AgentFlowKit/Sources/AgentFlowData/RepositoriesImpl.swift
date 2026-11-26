@@ -656,6 +656,24 @@ public extension Container {
         self { self.surfaceRepository() }.singleton
     }
 
+    var hostModeRepository: Factory<any HostModeRepository> {
+        self {
+            LiveHostModeRepository(
+                apiClient: self.apiClient(),
+                profileStore: self.remoteProfileStore()
+            )
+        }.singleton
+    }
+
+    var qaRepository: Factory<any QaRepository> {
+        self {
+            LiveQaRepository(
+                apiClient: self.apiClient(),
+                profileStore: self.remoteProfileStore()
+            )
+        }.singleton
+    }
+
     var agUiStreamClient: Factory<any AgUiStreamingClient> {
         self { URLSessionAgUiStreamClient() }.singleton
     }

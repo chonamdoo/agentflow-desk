@@ -354,7 +354,7 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
     expect(scopedSessionOpts?.mcpServers).toEqual([
       {
         transport: "http",
-        name: "codeden",
+        name: "agentflow",
         url: "http://127.0.0.1:4555/mcp",
         trusted: false,
       },
@@ -630,7 +630,7 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
     const serverEntry = capturedOpts?.mcpServers?.[0];
     expect(serverEntry).toEqual({
       transport: "http",
-      name: "codeden",
+      name: "agentflow",
       url: "http://127.0.0.1:4555/mcp",
       headers: { Authorization: "Bearer cdm_scoped_bot_token_1234567890" },
       trusted: false,
@@ -773,7 +773,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       nextCall = {
         toolCallId: "listed-1",
         kind: "other",
-        title: "codeden: docs.read",
+        title: "agentflow: docs.read",
       };
       const ok = await executeCommand(core, {
         name: "provider.oneShot",
@@ -784,7 +784,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       expect(ok).toEqual({ text: "tool-ran", model: "auto" });
 
       for (const blockedCall of [
-        { toolCallId: "unlisted-1", kind: "other", title: "codeden: shell.exec" },
+        { toolCallId: "unlisted-1", kind: "other", title: "agentflow: shell.exec" },
         { toolCallId: "edit-1", kind: "edit", locations: [{ path: join(dir, "x.txt") }] },
         { toolCallId: "write-1", kind: "execute", rawInput: { command: "rm -rf src" } },
       ]) {

@@ -389,4 +389,47 @@ describe("CD-4 Tailscale Serve desired-state persistence and auto-restore (§3.4
     expect(server2.tailscale.enabled).toBe(false);
     expect(server2.tailscale.tsIngressPort).toBeNull();
   });
+
+  it("serializes desired=false with disable() when called while enable() is awaiting preflight/probe", async () => {
+    const dir = makeTempDir("afdesk-cd4-race-");
+    const homeDir = join(dir, "home");
+    const modeFile = writeModeFile(dir, "normal");
+    const baseHarness = createFakeTailscaleHarness();
+    let releaseProbe!: () => void;
+    const probeEntered = new Promise<void>((resolve) => {
+      const origProbe = baseHarness.adapter.probeEnvironment;
+      baseHarness.adapter.probeEnvironment = async (url, probeOpts) => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseProbe = done;
+        });
+        return origProbe(url, probeOpts);
+      };
+    });
+
+    const server1 = await bootHeadlessServer({ homeDir, modeFile, harness: baseHarness });
+    const enablePromise = server1.tailscale.enable();
+    await probeEntered;
+
+    const disablePromise = server1.tailscale.disable();
+    expect(existsSync(server1.paths.tailscaleServeDesired)).toBe(false);
+
+    releaseProbe();
+    await enablePromise;
+    await disablePromise;
+
+    expect(JSON.parse(readFileSync(server1.paths.tailscaleServeDesired, "utf8"))).toMatchObject({
+      desired: false,
+    });
+    await server1.close();
+    activeServers.pop();
+
+    const server2 = await bootHeadlessServer({
+      homeDir,
+      modeFile,
+      harness: createFakeTailscaleHarness(),
+    });
+    expect(server2.tailscale.enabled).toBe(false);
+    expect(server2.tailscale.tsIngressPort).toBeNull();
+  });
 });

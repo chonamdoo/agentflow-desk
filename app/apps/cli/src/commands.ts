@@ -81,8 +81,9 @@ export async function runCommand(args: string[], parsed: ParsedCli): Promise<num
   const token = ensureInstallToken(paths.token);
   const running = await findRunningServer(paths.serverLock);
   if (running) {
-    const url = `http://127.0.0.1:${running.port}/?token=${token}`;
-    console.log(`AgentFlow is already running: ${url}`);
+    const cleanUrl = `http://127.0.0.1:${running.port}/`;
+    const url = `${cleanUrl}?token=${token}`;
+    console.log(`AgentFlow is already running: ${values["no-open"] ? cleanUrl : url}`);
     if (!values["no-open"]) openBrowser(url);
     return 0;
   }
@@ -146,7 +147,8 @@ export async function runCommand(args: string[], parsed: ParsedCli): Promise<num
   }
 
   console.log(`AgentFlow ${CODEDEN_VERSION} is running at ${server.url}`);
-  console.log(`Open: ${server.launchUrl}`);
+  const cleanUrl = server.url ? `${server.url.replace(/\/$/, "")}/` : undefined;
+  console.log(`Open: ${values["no-open"] ? cleanUrl : server.launchUrl}`);
   if (server.network.enabled) {
     console.log("Network access is on. Open AgentFlow on your phone or tablet at:");
     for (const a of server.network.addresses()) console.log(`  ${a.label.padEnd(16)} ${a.url}`);

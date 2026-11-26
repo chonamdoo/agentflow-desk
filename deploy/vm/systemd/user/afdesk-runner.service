@@ -1,0 +1,20 @@
+[Unit]
+Description=AgentFlow Desk Runner (isolated from server unit)
+ConditionUser=afdesk
+ConditionPathExists=/run/afdesk/start-ok
+After=afdesk-root.service
+Wants=afdesk-root.service
+
+[Service]
+Type=simple
+UMask=0022
+WorkingDirectory=/home/afdesk
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=AFDESK_HEADLESS_HOST=1
+Environment=AFDESK_HOST_MODE_FILE=/run/afdesk/mode
+ExecStart=/usr/bin/node /opt/afdesk/app/apps/cli/dist/runner.js --home /home/afdesk/.agentflow-desk
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

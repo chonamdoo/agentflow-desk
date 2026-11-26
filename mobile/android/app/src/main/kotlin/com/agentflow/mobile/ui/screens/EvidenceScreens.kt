@@ -69,6 +69,7 @@ private const val MAX_RENDERED_LINES = 400
 fun EvidenceListScreen(
     targets: List<EvidenceTarget>,
     connected: Boolean,
+    authExpired: Boolean = false,
     errorMessage: String? = null,
     onRetry: () -> Unit = {},
     onOpenPairing: () -> Unit = {},
@@ -86,6 +87,19 @@ fun EvidenceListScreen(
                     body = "기기를 연결하면 등록된 프로젝트와 작업 · PR 변경 내용을 볼 수 있습니다.",
                     actionLabel = "기기 연결",
                     onAction = onOpenPairing,
+                )
+            }
+            return@ScreenList
+        }
+        if (authExpired) {
+            item {
+                EmptyStateCard(
+                    title = "다시 연결이 필요합니다",
+                    body = errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
+                    actionLabel = "기기 다시 연결",
+                    onAction = onOpenPairing,
+                    secondaryActionLabel = "다시 시도",
+                    onSecondaryAction = onRetry,
                 )
             }
             return@ScreenList
@@ -291,7 +305,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
                 add(AuthorityEntry("projectId", detail.target.projectId))
                 add(AuthorityEntry("runId", facts?.afRunId ?: detail.target.runId))
                 detail.target.sessionId?.let { add(AuthorityEntry("sessionId", it)) }
-                add(AuthorityEntry("run.done", if (facts?.verified == true) "verified" else "pending"))
+                add(AuthorityEntry("완료 검증", if (facts?.verified == true) "완료 검증됨" else "검증 대기 중"))
                 add(AuthorityEntry("card_state", facts?.cardState ?: detail.target.cardState.name))
                 (facts?.headCommitSha ?: detail.target.headSha)?.let { add(AuthorityEntry("headCommitSha", it.take(12))) }
                 detail.visual.forEachIndexed { idx, v ->

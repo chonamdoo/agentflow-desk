@@ -458,6 +458,7 @@ export function agUiRoutes(deps: AgUiRoutesDeps) {
       deps.maxBackpressureDrops ?? DEFAULT_AG_UI_MAX_BACKPRESSURE_DROPS,
     );
     let currentState = initialState;
+    const startedTextMessageIds = new Set<string>();
     let closed = false;
     let backpressureDrops = 0;
     let unsubscribe: (() => void) | null = null;
@@ -467,6 +468,7 @@ export function agUiRoutes(deps: AgUiRoutesDeps) {
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      startedTextMessageIds.clear();
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
@@ -559,6 +561,7 @@ export function agUiRoutes(deps: AgUiRoutesDeps) {
               runId: runIdFilter,
               prevState: currentState,
               reviewAlpha,
+              startedTextMessageIds,
             });
             let deliveredAll = true;
             for (const agUiEvent of agUiEvents) {

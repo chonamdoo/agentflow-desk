@@ -44,6 +44,69 @@ pub struct Snapshot {
     pub runners: Vec<RunnerRecord>,
     #[serde(default)]
     pub af: Option<AfState>,
+    #[serde(default)]
+    pub host_mode: Option<HostMode>,
+}
+
+/// Operating mode of a headless cloud Desk host (`§7.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostMode {
+    Normal,
+    BootHold,
+    Quarantine,
+    Adopting,
+}
+
+/// Response from `GET /api/host/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStatusResponse {
+    pub mode: HostMode,
+    #[serde(default)]
+    pub headless_host: bool,
+    #[serde(default)]
+    pub can_resume: bool,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Response from `POST /api/host/resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostResumeResponse {
+    pub ok: bool,
+    pub mode: HostMode,
+    #[serde(default)]
+    pub restarting: bool,
+}
+
+/// Authenticated session scope mirroring `MobileScope` in `@codeden/contracts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionScope {
+    #[serde(rename = "mobile:standard")]
+    MobileStandard,
+    #[serde(rename = "mobile:readonly")]
+    MobileReadonly,
+    #[serde(rename = "qa:node")]
+    QaNode,
+    #[serde(rename = "desktop:attach")]
+    DesktopAttach,
+    #[serde(other)]
+    Unknown,
+}
+
+/// HTTP listener ingress kind mirroring `network/ingress.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IngressKind {
+    #[serde(rename = "local")]
+    Local,
+    #[serde(rename = "tailscale-remote")]
+    TailscaleRemote,
+    #[serde(rename = "ssh-attach")]
+    SshAttach,
 }
 
 /// GitHub coordinates attached to a `github` project.
@@ -334,6 +397,30 @@ pub struct AfRun {
     pub waiting: Option<AfRunWaiting>,
 }
 
+/// AgentFlow start request row projected from `af status --board`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfRequestRow {
+    pub request_id: String,
+    pub state: String,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub run: Option<String>,
+}
+
+/// AgentFlow PR row projected from `af status --board` (`prs[].sha` for QA requests).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfPrRow {
+    #[serde(default)]
+    pub run: Option<String>,
+    #[serde(default)]
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
 /// Per-project AgentFlow state (`af.projects`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AfProjectState {
@@ -345,6 +432,8 @@ pub struct AfProjectState {
     pub cards: Vec<AfCard>,
     #[serde(default)]
     pub runs: Vec<AfRun>,
+    #[serde(default)]
+    pub requests: Vec<AfRequestRow>,
     #[serde(default)]
     pub prs: Option<Vec<Value>>,
     #[serde(default)]
@@ -359,6 +448,21 @@ pub struct AfProjectState {
     pub state_root: Option<String>,
     #[serde(default)]
     pub state_root_mismatch: Option<bool>,
+}
+
+impl AfProjectState {
+    /// Parses projected PR rows (`prs[].{run, sha, number, url}`) from the `af` snapshot.
+    pub fn pr_rows(&self) -> Vec<AfPrRow> {
+        self.prs
+            .as_ref()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| serde_json::from_value::<AfPrRow>(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Server-projected AgentFlow state (`Snapshot.af`).
@@ -388,6 +492,24 @@ pub struct AfState {
     pub cards: Vec<AfCard>,
     #[serde(default)]
     pub runs: Vec<AfRun>,
+    #[serde(default)]
+    pub requests: Vec<AfRequestRow>,
+}
+
+impl AfState {
+    /// Looks up the PR head commit SHA for a given `af` run strictly from the `af` projection.
+    pub fn pr_sha_for_run(&self, run_id: &str) -> Option<String> {
+        for proj in &self.projects {
+            for pr in proj.pr_rows() {
+                if pr.run.as_deref() == Some(run_id)
+                    && let Some(sha) = pr.sha.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    return Some(sha.to_string());
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Raw persisted event envelope from `/ws` `events` batches.
@@ -498,6 +620,10 @@ pub struct HealthResponse {
     pub name: String,
     pub version: String,
     pub uptime_sec: f64,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub host_mode: Option<HostMode>,
 }
 
 /// Scope selector sent to `POST /api/sessions/:id/diff`.

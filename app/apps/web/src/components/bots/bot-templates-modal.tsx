@@ -100,8 +100,7 @@ export function BotTemplatesModal({
               봇 템플릿 갤러리 ({data.templates.length})
             </h2>
             <p className="text-xs text-muted-foreground">
-              모든 템플릿은 항상 확인 모드로 안전하게 추가되며 예약 작업은 일시정지 상태로
-              시작합니다.
+              모든 템플릿은 항상 확인 모드로 안전하게 추가되며 예약 작업은 멈춤 상태로 시작합니다.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -274,7 +273,7 @@ export function BotTemplatesModal({
                         함께 설치됩니다 · Comes with
                       </span>
                       <span className="font-mono text-[10px] text-muted-foreground">
-                        예약 작업은 일시정지 상태로 추가
+                        예약 작업은 멈춤 상태로 추가
                       </span>
                     </div>
                     <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
@@ -298,7 +297,7 @@ export function BotTemplatesModal({
                       ))}
                       {activeTemplate.defaultTriggers.map((tr) => (
                         <ToneBadge key={`${tr.label}:${tr.whenKo}`} tone="idle" glyph="paused">
-                          {tr.whenKo} (일시정지)
+                          {tr.whenKo} (멈춤)
                         </ToneBadge>
                       ))}
                     </div>

@@ -368,9 +368,11 @@ describe("AgentFlow UI operations", () => {
 
     await waitFor(() => expect(fetchSnapshot).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByTestId("af-hold-button-pause"));
-    expect((await screen.findByTestId("af-hold-banner")).textContent).toContain("저장소 보류 중");
+    expect((await screen.findByTestId("af-hold-banner")).textContent).toContain("자동 작업 잠김");
     await waitFor(() => expect(fetchSnapshot).toHaveBeenCalledTimes(2));
-    expect(info).toHaveBeenCalledExactlyOnceWith("보류 변경이 접수되었습니다 (조정 대기 중)");
+    expect(info).toHaveBeenCalledExactlyOnceWith(
+      "자동 작업 잠김 변경이 접수되었습니다 (조정 대기 중)",
+    );
     expect(error).not.toHaveBeenCalled();
   });
 

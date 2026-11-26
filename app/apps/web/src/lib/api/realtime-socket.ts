@@ -3,6 +3,12 @@ import type { TranscriptWatchMessage } from "./client";
 
 export type ConnectionState = "connecting" | "open" | "closed";
 
+const WS_CLOSE_SESSION_REVOKED = 4001;
+
+export interface RealtimeSocketOptions {
+  readonly onAuthRevoked?: (reason: string) => void;
+}
+
 interface Subscription {
   seq: number;
   listener: (msg: UiServerMessage) => void;
@@ -27,7 +33,10 @@ export class RealtimeSocket {
   private delay = 500;
   private timer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(private readonly url: string) {}
+  constructor(
+    private readonly url: string,
+    private readonly options: RealtimeSocketOptions = {},
+  ) {}
 
   subscribe(fromSeq: number, listener: (msg: UiServerMessage) => void): () => void {
     const sub: Subscription = { seq: fromSeq, listener };
@@ -99,10 +108,14 @@ export class RealtimeSocket {
       }
     };
     ws.onmessage = (event) => this.onMessage(event.data);
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (this.ws !== ws) return;
       this.ws = undefined;
       this.setState("closed");
+      if (event.code === WS_CLOSE_SESSION_REVOKED) {
+        this.options.onAuthRevoked?.(event.reason || "session_revoked");
+        return;
+      }
       if (!this.subscription && this.watches.size === 0) return;
       this.timer = setTimeout(() => this.connect(), this.delay);
       this.delay = Math.min(this.delay * 2, 10_000);

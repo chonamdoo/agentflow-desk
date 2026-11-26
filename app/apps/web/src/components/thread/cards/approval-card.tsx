@@ -88,13 +88,13 @@ function ActionApprovalCard({
   const busy = decide.isPending || decide.isSuccess;
   const args = toolArguments(item);
   return (
-    <div className="overflow-hidden rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] animate-rise">
+    <div className="ds-amber-rim ds-card-enter overflow-hidden rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))]">
       <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3.5 py-2">
         <ShieldAlert className="size-4 text-[var(--needs,var(--status-waiting))]" />
         <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
           Approval needed
         </span>
-        <span className="ml-auto rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_32%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2 py-px text-3xs font-medium text-[var(--needs,var(--status-waiting))]">
+        <span className="ml-auto rounded-full bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] px-2 py-px text-3xs font-medium text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]">
           {actionLabel[item.action]}
         </span>
       </div>

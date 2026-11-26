@@ -16,9 +16,13 @@ export function newConfigLocation(
     const dir =
       provider === "claude"
         ? ".claude/skills"
-        : scope === "user"
-          ? ".codex/skills"
-          : ".agents/skills";
+        : provider === "agy"
+          ? scope === "user"
+            ? ".gemini/antigravity-cli/skills"
+            : ".agents/skills"
+          : scope === "user"
+            ? ".codex/skills"
+            : ".agents/skills";
     return { root, ...projectPart, path: `${dir}/${name}/SKILL.md` };
   }
   const dir = provider === "claude" ? ".claude/agents" : ".codex/agents";

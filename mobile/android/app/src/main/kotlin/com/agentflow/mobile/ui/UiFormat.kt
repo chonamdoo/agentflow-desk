@@ -55,4 +55,32 @@ object UiFormat {
         val parts = host.substringBefore(":").split(".")
         return if (parts.size >= 4 && parts[parts.size - 2] == "ts") parts[parts.size - 3] else null
     }
+
+    fun hostLabel(baseUrl: String, displayName: String = ""): String {
+        val authority = baseUrl.trim().substringAfter("://", baseUrl.trim()).substringBefore("/").trim()
+        if (authority.isEmpty()) return displayName.trim()
+        val hostPart = if (authority.startsWith("[")) {
+            authority.substringAfter("[").substringBefore("]")
+        } else {
+            authority.substringBefore(":")
+        }
+        val normalizedHost = hostPart.lowercase(Locale.ROOT)
+        if (normalizedHost == "127.0.0.1" || normalizedHost == "10.0.2.2" || normalizedHost == "::1" || normalizedHost == "localhost") {
+            return "로컬 Desk ($authority)"
+        }
+        if (isIpLiteral(hostPart)) {
+            return authority
+        }
+        return hostPart.substringBefore(".").ifBlank { displayName.trim().ifBlank { authority } }
+    }
+
+    private fun isIpLiteral(host: String): Boolean {
+        if (host.contains(":")) return true
+        val octets = host.split(".")
+        if (octets.size != 4) return false
+        return octets.all { part ->
+            val value = part.toIntOrNull()
+            value != null && value in 0..255
+        }
+    }
 }

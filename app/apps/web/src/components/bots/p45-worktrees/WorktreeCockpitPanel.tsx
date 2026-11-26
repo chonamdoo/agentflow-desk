@@ -27,7 +27,7 @@ const AF_STATUS_LABELS: Record<WorktreeCockpitSnapshot["afCompletionStatus"], st
   running: "작업 중",
   run_done_verified: "완료 · 검증됨",
   failed: "실패",
-  aborted: "중단됨",
+  aborted: "종료됨",
 };
 
 const AF_STATUS_TONES: Record<WorktreeCockpitSnapshot["afCompletionStatus"], ToneKey> = {

@@ -10,6 +10,7 @@ import {
   toneSurfaceStyle,
 } from "../bot-design-tokens";
 import { resolveLocalizedPackCopy } from "../bot-pack-copy";
+import { sanitizeBotSummaryDisplay } from "../bot-summary-format";
 
 export interface BotPackInstallerModalProps {
   preview: PackInstallPreview;
@@ -50,8 +51,8 @@ export function BotPackInstallerModal({
   );
   const resolvedPackName =
     displayPackName?.trim() || (fallbackCopy.packId ? fallbackCopy.title : preview.packName);
-  const resolvedPackSummary =
-    packSummary?.trim() || (fallbackCopy.packId ? fallbackCopy.summary : "");
+  const rawPackSummary = packSummary?.trim() || (fallbackCopy.packId ? fallbackCopy.summary : "");
+  const resolvedPackSummary = rawPackSummary ? sanitizeBotSummaryDisplay(rawPackSummary) : "";
   const previewKey = `${preview.intentId}:${preview.previewSha256}`;
   const [confirmedPreviewKey, setConfirmedPreviewKey] = useState<string | null>(null);
   const [showFullHashes, setShowFullHashes] = useState(false);
@@ -235,7 +236,7 @@ export function BotPackInstallerModal({
             disabled={hasBlockers}
             onChange={(e) => setConfirmedPreviewKey(e.target.checked ? previewKey : null)}
           />
-          <span>실행 전 항상 확인하고 예약 작업은 일시정지 상태로 추가합니다</span>
+          <span>실행 전 항상 확인하고 예약 작업은 멈춤 상태로 추가합니다</span>
         </label>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

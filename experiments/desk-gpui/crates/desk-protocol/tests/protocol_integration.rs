@@ -979,6 +979,7 @@ async fn realtime_catchup_reconnect_and_resync_without_drops_or_dupes() {
             initial_backoff: Duration::from_millis(20),
             max_backoff: Duration::from_millis(50),
             agent_events: None,
+            ..RealtimeOptions::default()
         },
     );
 
@@ -1330,13 +1331,50 @@ async fn unauthorized_requests_fail_explicitly() {
     assert!(matches!(pty_err, DeskError::PtyAttachFailed { .. }));
 }
 
+#[cfg(unix)]
+fn format_utc_iso_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.000Z")
+}
+
+#[cfg(unix)]
+struct ChildKillGuard(Option<std::process::Child>);
+
+#[cfg(unix)]
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[tokio::test]
 async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
     let state = Arc::new(Mutex::new(MockServerState::default()));
     let (url, _) = spawn_mock_server(state.clone()).await;
     let parsed = url::Url::parse(&url).unwrap();
     let live_port = parsed.port().unwrap();
-    let live_pid = std::process::id();
 
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1344,6 +1382,34 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
         .as_nanos();
     let home = std::env::temp_dir().join(format!("desk-discovery-{unique}"));
     std::fs::create_dir_all(&home).unwrap();
+
+    #[cfg(unix)]
+    let (_fake_cli_guard, live_pid, started_at) = {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let script = home.join("cli.js");
+        std::fs::write(&script, "#!/bin/sh\nread _unused\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let child = Command::new(&script)
+            .args([
+                "--no-open",
+                "--home",
+                &home.to_string_lossy(),
+                "--port",
+                &live_port.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        (ChildKillGuard(Some(child)), pid, format_utc_iso_now())
+    };
+    #[cfg(not(unix))]
+    let (live_pid, started_at) = (std::process::id(), "2026-11-26T09:00:00.000Z".to_string());
 
     let missing_err = discover_local_desk(Some(&home)).await.unwrap_err();
     assert!(matches!(missing_err, DeskError::Transport(_)));
@@ -1354,7 +1420,7 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
             "pid": live_pid,
             "port": live_port,
             "version": "0.7.7",
-            "startedAt": "2026-11-26T09:00:00.000Z"
+            "startedAt": started_at
         })
         .to_string(),
     )
@@ -1388,13 +1454,88 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
         "GET /api/health must not send Authorization header"
     );
 
+    #[cfg(unix)]
+    {
+        // Unrelated command line owned by self UID must fail before probing /api/health.
+        std::fs::write(
+            home.join("server.json"),
+            json!({
+                "pid": std::process::id(),
+                "port": live_port,
+                "version": "0.7.7",
+                "startedAt": started_at
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let unrelated_err = discover_local_desk(Some(&home)).await.unwrap_err();
+        assert!(matches!(unrelated_err, DeskError::Transport(_)));
+        assert_eq!(
+            state.lock().await.health_auth_headers.len(),
+            health_calls_before_pid_reject
+        );
+
+        // Stale startedAt simulating PID reuse must fail before probing /api/health.
+        std::fs::write(
+            home.join("server.json"),
+            json!({
+                "pid": live_pid,
+                "port": live_port,
+                "version": "0.7.7",
+                "startedAt": "2020-01-01T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let reused_err = discover_local_desk(Some(&home)).await.unwrap_err();
+        assert!(matches!(reused_err, DeskError::Transport(_)));
+        assert_eq!(
+            state.lock().await.health_auth_headers.len(),
+            health_calls_before_pid_reject
+        );
+
+        // Mismatched desktop/backend.json identity must fail before probing /api/health.
+        std::fs::create_dir_all(home.join("desktop")).unwrap();
+        std::fs::write(
+            home.join("desktop/backend.json"),
+            json!({
+                "pid": live_pid,
+                "start_time": "Thu Jan  1 00:00:00 1970",
+                "port": live_port,
+                "home": home,
+                "entry": home.join("cli.js"),
+                "recorded_at": started_at
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("server.json"),
+            json!({
+                "pid": live_pid,
+                "port": live_port,
+                "version": "0.7.7",
+                "startedAt": started_at
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let backend_mismatch_err = discover_local_desk(Some(&home)).await.unwrap_err();
+        assert!(matches!(backend_mismatch_err, DeskError::Transport(_)));
+        assert_eq!(
+            state.lock().await.health_auth_headers.len(),
+            health_calls_before_pid_reject
+        );
+        let _ = std::fs::remove_dir_all(home.join("desktop"));
+    }
+
     std::fs::write(
         home.join("server.json"),
         json!({
             "pid": 999_999_999u32,
             "port": live_port,
             "version": "0.7.7",
-            "startedAt": "2026-11-26T09:00:00.000Z"
+            "startedAt": started_at
         })
         .to_string(),
     )
@@ -1420,7 +1561,7 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
                     "pid": 1u32,
                     "port": live_port,
                     "version": "0.7.7",
-                    "startedAt": "2026-11-26T09:00:00.000Z"
+                    "startedAt": started_at
                 })
                 .to_string(),
             )
@@ -1444,7 +1585,7 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
             "pid": live_pid,
             "port": stale_port,
             "version": "0.7.7",
-            "startedAt": "2026-11-26T09:00:00.000Z"
+            "startedAt": started_at
         })
         .to_string(),
     )
@@ -1837,4 +1978,26 @@ async fn pty_kill_then_drop_is_not_preempted_and_timeout_strict_attach_and_utf8_
     }
     assert_eq!(combined, "한글 테스트");
     assert!(!combined.contains('\u{FFFD}'));
+}
+
+#[tokio::test]
+async fn probe_health_times_out_fast_on_stalled_loopback_socket() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+    });
+
+    let started = std::time::Instant::now();
+    let url = format!("http://127.0.0.1:{}", addr.port());
+    let err = DeskClient::probe_health(&url).await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    accept_task.abort();
+    assert!(matches!(err, DeskError::Transport(_)), "unexpected err: {err:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "probe_health took too long on hung socket: {elapsed:?}"
+    );
 }

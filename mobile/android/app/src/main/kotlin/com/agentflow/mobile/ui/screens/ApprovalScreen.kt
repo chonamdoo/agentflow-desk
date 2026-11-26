@@ -1,5 +1,10 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,13 +29,15 @@ import com.agentflow.mobile.core.designsystem.components.BotProseCard
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
+import com.agentflow.mobile.core.designsystem.components.DangerActionButton
+import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
-import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
@@ -60,7 +67,11 @@ fun ApprovalPanel(
     var rejecting by rememberSaveable(item.approvalId) { mutableStateOf(false) }
     val refusal = inbox.lastOutcome?.takeIf { it.approvalId == item.approvalId && !it.accepted }
 
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    DsCard(
+        modifier = modifier,
+        contentPadding = 16,
+        borderColorOverride = tokens.needs.copy(alpha = 0.42f),
+    ) {
         AuthoritySummaryCard(
             entries = buildList {
                 add(AuthorityEntry("행동", descriptor.toolName))
@@ -96,31 +107,40 @@ fun ApprovalPanel(
             modifier = Modifier.fillMaxWidth(),
             icon = if (descriptor.actionClass.requiresBiometric) DsIcons.Fingerprint else DsIcons.Check,
         )
-        if (rejecting) {
-            OutlinedTextField(
-                value = inbox.rejectDraftById[item.approvalId].orEmpty(),
-                onValueChange = { dispatch(InboxUiIntent.UpdateRejectDraft(item.approvalId, it)) },
-                label = { Text("거절 이유") },
-                keyboardOptions = KeyboardOptions.Default,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text(
-                "거절 이유는 재작업 지시로 전달됩니다.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = tokens.fg3,
-            )
-            SecondaryActionButton(
-                label = "거절 보내기",
-                onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)) },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !busy,
-            )
-        } else {
-            SecondaryActionButton(
+        AnimatedVisibility(
+            visible = rejecting,
+            enter = fadeIn(AgentFlowMotion.springSpec()) + expandVertically(AgentFlowMotion.springSpec()),
+            exit = fadeOut(AgentFlowMotion.springSpec()) + shrinkVertically(AgentFlowMotion.springSpec()),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = inbox.rejectDraftById[item.approvalId].orEmpty(),
+                    onValueChange = { dispatch(InboxUiIntent.UpdateRejectDraft(item.approvalId, it)) },
+                    label = { Text("거절 이유") },
+                    keyboardOptions = KeyboardOptions.Default,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "거절 이유는 재작업 지시로 전달됩니다.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
+                DangerActionButton(
+                    label = "거절 보내기",
+                    onClick = { dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.REJECT)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                    icon = DsIcons.Close,
+                )
+            }
+        }
+        if (!rejecting) {
+            DangerActionButton(
                 label = "거절하고 이유 적기",
                 onClick = { rejecting = true },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !busy,
+                icon = DsIcons.Close,
             )
         }
         if (phase == ButtonPhase.WAITING_SNAPSHOT) {
@@ -181,7 +201,7 @@ fun ApprovalScreen(
         item { ApprovalPanel(item, inbox, nowMs, dispatch) }
         item {
             CollapsibleDiagnosticsCard(
-                title = "진단 · 종료 코드 안내",
+                title = "문제 해결 정보 · 종료 코드 안내",
                 subtitle = "서버 응답 코드 원문 보기",
                 entries = emptyList(),
                 footer = {

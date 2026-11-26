@@ -288,7 +288,7 @@ impl Render for DiffPane {
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line))
-                                        .font_family("Menlo")
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
                                         .text_color(rgb(palette.fg3))
                                         .whitespace_nowrap()
                                         .child(format!("{file_count}")),
@@ -299,7 +299,7 @@ impl Render for DiffPane {
                                         .py_0p5()
                                         .rounded_full()
                                         .bg(rgba(palette.diff_add_bg))
-                                        .font_family("Menlo")
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.diff_add))
                                         .whitespace_nowrap()
@@ -311,7 +311,7 @@ impl Render for DiffPane {
                                         .py_0p5()
                                         .rounded_full()
                                         .bg(rgba(palette.diff_del_bg))
-                                        .font_family("Menlo")
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.diff_del))
                                         .whitespace_nowrap()
@@ -526,7 +526,7 @@ fn render_empty_diff(palette: &'static ThemePalette) -> gpui::Div {
                 .flex()
                 .items_center()
                 .justify_center()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_sm()
                 .text_color(rgb(palette.fg4))
                 .child("±"),
@@ -595,7 +595,7 @@ fn render_file_row(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family("Menlo")
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(tone_hex))
                         .child(change_badge(file.change)),
@@ -623,7 +623,7 @@ fn render_file_row(
                                 div()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
                                     .text_color(rgb(palette.fg4))
                                     .child(dir_path.to_string()),
                             )
@@ -635,7 +635,7 @@ fn render_file_row(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .child(
                     div()
                         .text_color(rgb(palette.diff_add))
@@ -692,7 +692,7 @@ fn render_virtual_row(
                         .overflow_hidden()
                         .child(
                             div()
-                                .font_family("Menlo")
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(tone_hex))
                                 .child(change_badge(*change)),
@@ -702,7 +702,7 @@ fn render_virtual_row(
                                 .flex_1()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .font_family("Menlo")
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .text_color(rgb(palette.fg))
                                 .child(display_path),
                         ),
@@ -711,7 +711,7 @@ fn render_virtual_row(
                     div()
                         .flex()
                         .gap_1p5()
-                        .font_family("Menlo")
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
                         .child(
                             div()
                                 .text_color(rgb(palette.diff_add))
@@ -746,7 +746,7 @@ fn render_virtual_row(
             .border_b_1()
             .border_color(rgba(palette.line))
             .text_xs()
-            .font_family("Menlo")
+            .font_family(crate::theme::MONO_FONT_FAMILY)
             .text_color(rgb(palette.running))
             .whitespace_nowrap()
             .child(header.clone()),
@@ -792,7 +792,7 @@ fn render_virtual_row(
                 .items_center()
                 .bg(bg)
                 .text_xs()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .child(
                     div()
                         .flex()

@@ -197,7 +197,7 @@ function projectLines(s: ProjectStatus, now: number, indent = ""): string[] {
  * quoted PM message) get a look-alike bracket, so only CodeDen's real tags open and close a
  * block and the UI can fold exactly the injected part away.
  */
-const OWN_TAG = /<(\/?codeden_(?:status|updates))/gi;
+const OWN_TAG = /<(\/?(?:agentflow|codeden)_(?:status|updates))/gi;
 const neutralizeTags = (line: string) => line.replace(OWN_TAG, "‹$1");
 
 /** A tagged block: the opening tag, the escaped lines, the closing tag. */
@@ -221,8 +221,8 @@ export function renderProjectDigest(
   timeZone = machineTimezone(),
 ): string {
   return block(
-    `<codeden_status project=${quote(neutralizeTags(s.project.name))} mode="${s.project.mode}" ${clock(now, timeZone)}>`,
-    "</codeden_status>",
+    `<agentflow_status project=${quote(neutralizeTags(s.project.name))} mode="${s.project.mode}" ${clock(now, timeZone)}>`,
+    "</agentflow_status>",
     projectLines(s, now),
   );
 }
@@ -267,15 +267,15 @@ export function renderOverviewDigest(
     }
   }
   return block(
-    `<codeden_status scope="all projects" ${clock(now, timeZone)}>`,
-    "</codeden_status>",
+    `<agentflow_status scope="all projects" ${clock(now, timeZone)}>`,
+    "</agentflow_status>",
     lines,
   );
 }
 
 /**
  * "Updates since your last turn": one entry per notice, for the model, inside
- * `<codeden_updates>`. A notice can quote several paragraphs (a PM message), so the tags,
+ * `<agentflow_updates>`. A notice can quote several paragraphs (a PM message), so the tags,
  * not a blank line, mark where the injected part ends and the sender's own text begins.
  */
 export function renderNotices(list: Notice[], projectName?: (id: string) => string): string {
@@ -284,7 +284,7 @@ export function renderNotices(list: Notice[], projectName?: (id: string) => stri
     const where = n.projectId && projectName ? ` [${projectName(n.projectId)}]` : "";
     lines.push(`- (${n.type})${where} ${n.title}${noticeDetail(n)}`);
   }
-  return block("<codeden_updates>", "</codeden_updates>", lines);
+  return block("<agentflow_updates>", "</agentflow_updates>", lines);
 }
 
 function noticeDetail(n: Notice): string {

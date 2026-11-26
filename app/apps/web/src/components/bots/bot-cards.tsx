@@ -10,6 +10,7 @@ import {
   ToneBadge,
   type ToneKey,
 } from "./bot-design-tokens";
+import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 
 export type BotCardKind =
   | "approval"
@@ -95,7 +96,7 @@ export function formatActionDescriptorSummary(descriptor: DeskActionDescriptor):
     parts.push(`산출물: ${descriptor.artifactFilename}`);
   }
   if (descriptor.wallKind) {
-    parts.push(`게이트: ${descriptor.wallKind}`);
+    parts.push(`검사: ${descriptor.wallKind}`);
   }
   return parts.join(" · ");
 }
@@ -110,7 +111,7 @@ const CARD_KIND_META: Record<
   }
 > = {
   approval: {
-    label: "승인 요청",
+    label: "확인 필요",
     tone: "needs",
     glyph: "needs",
     characterState: "NEEDS_YOU",
@@ -134,7 +135,7 @@ const CARD_KIND_META: Record<
     characterState: "READY_TO_MERGE",
   },
   delegation: {
-    label: "프로젝트 작업 위임",
+    label: "작업 맡기기",
     tone: "human",
     glyph: "branch",
     characterState: "WORKING",
@@ -197,12 +198,18 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
     <article
       data-testid={`bot-card-${card.cardId}`}
       data-card-kind={card.kind}
-      className="flex flex-col gap-3 rounded-[16px] bg-[var(--s1,var(--card))] p-4"
-      style={{
-        boxShadow: needsHighlight
-          ? `inset 0 1px 0 var(--hl-2, oklch(1 0 0 / 10%)), inset 0 0 0 1px color-mix(in oklch, ${TONE_VARS[meta.tone]} 32%, transparent), var(--lift-2, 0 6px 18px -6px oklch(0 0 0 / 45%))`
-          : "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px var(--line, var(--border)), var(--lift-1, 0 1px 2px oklch(0 0 0 / 28%))",
-      }}
+      className={`ds-card-enter flex flex-col gap-3 rounded-[16px] bg-[var(--s1,var(--card))] p-4 ${
+        needsHighlight && meta.tone === "needs" ? "ds-amber-rim" : ""
+      }`}
+      style={
+        needsHighlight && meta.tone === "needs"
+          ? undefined
+          : {
+              boxShadow: needsHighlight
+                ? `inset 0 1px 0 var(--hl-2, oklch(1 0 0 / 10%)), inset 0 0 0 1px color-mix(in oklch, ${TONE_VARS[meta.tone]} 38%, transparent), var(--lift-2)`
+                : "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px var(--line, var(--border)), var(--lift-1)",
+            }
+      }
     >
       <header className="flex flex-wrap items-center gap-2.5">
         <BotCharacter
@@ -307,7 +314,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
           <span className="mb-1.5 block font-sans text-[10px] leading-[13px] font-bold tracking-[0.1em] text-muted-foreground/80 uppercase">
             봇이 쓴 글 (참고용, 판정 입력 아님)
           </span>
-          {card.botExplanation}
+          {sanitizeBotSummaryDisplay(card.botExplanation)}
         </div>
       ) : null}
 
@@ -317,7 +324,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
           style={{ color: TONE_VARS.failed }}
         >
           <StatusGlyph kind="lock" className="size-3.5 shrink-0" />
-          <span>생체 인증 필수 — financial / destructive (일일 허용 한도 전환 불가)</span>
+          <span>생체 인증 필수 — financial / destructive (자동 실행 불가 (매번 확인 필수))</span>
         </p>
       ) : null}
 
@@ -335,9 +342,9 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
               return (
                 <label
                   key={`${card.cardId}-opt-${opt}-${count}`}
-                  className={`flex cursor-pointer items-center gap-1.5 rounded-[9px] border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  className={`ds-press flex cursor-pointer items-center gap-1.5 rounded-[9px] border px-2.5 py-1.5 text-xs font-medium ${
                     checked
-                      ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground"
+                      ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground shadow-[var(--lift-1)]"
                       : "border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] text-muted-foreground hover:text-foreground"
                   }`}
                 >
