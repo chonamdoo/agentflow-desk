@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    ApprovalDecider, ApprovalDecision, BotPatchRequest, BotRunSummary, BotSummary, DeskClient,
-    DeskConfig, DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, Item, ItemStatus,
-    PtyBinding, PtyBindingStore, PtyClient, PtyEvent, RealtimeClient, RealtimeHandle,
-    RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome, StartSessionRequest,
-    ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy,
+    ApprovalDecider, ApprovalDecision, BotPatchRequest, BotRunSummary, BotSummary, ConnectionState,
+    DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk,
+    GenUiBlock, Item, ItemStatus, PtyBinding, PtyBindingStore, PtyClient, PtyEvent, RealtimeClient,
+    RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome,
+    StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -23,7 +23,7 @@ use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
 pub enum BackendMsg {
     ServerReady {
         auto_discovered: bool,
-        home_label: String,
+        is_standalone: bool,
     },
     ServerDiscoveryFailed(String),
     StateUpdated(Box<DeskState>),
@@ -77,7 +77,9 @@ pub enum BackendMsg {
         bot_id: String,
         runs: Vec<BotRunSummary>,
         walkthrough: Option<WalkthroughGraph>,
+        genui_blocks: Vec<GenUiBlock>,
     },
+    BotGenUiBlockChanged(String),
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
@@ -136,7 +138,7 @@ pub struct ConnectedDesk {
     pub client: DeskClient,
     pub auto_discovered: bool,
     pub state_file: Option<PathBuf>,
-    pub home_label: String,
+    pub managed_pid: Option<u32>,
     pub managed_server: Option<ManagedDeskServer>,
 }
 
@@ -154,6 +156,7 @@ fn launch_options_from_args(args: &Args) -> ServerLaunchOptions {
     }
 }
 
+#[cfg(test)]
 fn format_discovered_server_label(home_dir: &Path, managed_pid: Option<u32>) -> String {
     match managed_pid {
         Some(pid) => format!("standalone: {} (pid {pid})", home_dir.display()),
@@ -170,7 +173,7 @@ pub fn resolve_connection_sync(runtime: &Runtime, args: &Args) -> Result<Resolve
             client,
             auto_discovered: false,
             state_file: args.state_file.clone(),
-            home_label: url.clone(),
+            managed_pid: None,
             managed_server: None,
         })));
     }
@@ -207,15 +210,12 @@ fn build_from_discovered(
         .clone()
         .or(Some(discovered.default_state_file));
     let client = DeskClient::new(config)?;
-    let home_label = format_discovered_server_label(
-        &discovered.home_dir,
-        managed_server.as_ref().map(ManagedDeskServer::pid),
-    );
+    let managed_pid = managed_server.as_ref().map(ManagedDeskServer::pid);
     Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
         client,
         auto_discovered: true,
         state_file,
-        home_label,
+        managed_pid,
         managed_server,
     })))
 }
@@ -341,7 +341,7 @@ impl BackendController {
                             client,
                             auto_discovered: false,
                             state_file: args.state_file.clone(),
-                            home_label: url.clone(),
+                            managed_pid: None,
                             managed_server: None,
                         }))
                     })
@@ -361,9 +361,10 @@ impl BackendController {
                         client,
                         auto_discovered,
                         state_file,
-                        home_label,
+                        managed_pid,
                         managed_server,
                     } = *conn;
+                    let is_standalone = managed_pid.is_some();
                     let prev_managed = {
                         let mut guard = managed_slot.lock().expect("managed server slot");
                         std::mem::replace(&mut *guard, managed_server)
@@ -384,7 +385,7 @@ impl BackendController {
                     let _ = tx
                         .send(BackendMsg::ServerReady {
                             auto_discovered,
-                            home_label,
+                            is_standalone,
                         })
                         .await;
                     start_realtime_on(client, rt_slot, tx).await;
@@ -605,6 +606,10 @@ impl BackendController {
 
     pub fn load_bot_scope(&self, bot_id: String) {
         *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
+        self.refresh_bot_scope(bot_id);
+    }
+
+    pub fn refresh_bot_scope(&self, bot_id: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
@@ -613,6 +618,49 @@ impl BackendController {
             if let Err(err) = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await {
                 let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
             }
+        });
+    }
+
+    pub fn submit_bot_genui(&self, bot_id: String, block_id: String, values: serde_json::Value) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client.submit_bot_genui(&bot_id, &block_id, values).await {
+                Ok(_) => {
+                    let scope_res = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    if let Ok(snap) = client.get_snapshot().await {
+                        let base_state = rt_slot
+                            .lock()
+                            .expect("realtime slot")
+                            .as_ref()
+                            .map(|h| h.state().borrow().clone());
+                        let mut next_state = base_state.unwrap_or_else(|| DeskState {
+                            snapshot: None,
+                            inbox: Vec::new(),
+                            last_seq: 0,
+                            connection: ConnectionState::Open,
+                            resync_count: 0,
+                            last_error: None,
+                        });
+                        next_state.last_seq = next_state.last_seq.max(snap.seq);
+                        next_state.inbox = snap.inbox.clone();
+                        next_state.snapshot = Some(snap);
+                        let _ = tx
+                            .send(BackendMsg::StateUpdated(Box::new(next_state)))
+                            .await;
+                    }
+                    scope_res
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
         });
     }
 
@@ -737,17 +785,20 @@ async fn fetch_and_emit_bot_scope(
     bot_id: &str,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
-    let (runs_res, walkthrough_res) = tokio::join!(
+    let (runs_res, walkthrough_res, genui_res) = tokio::join!(
         client.list_bot_runs(bot_id),
-        client.get_bot_walkthrough(bot_id)
+        client.get_bot_walkthrough(bot_id),
+        client.list_bot_genui(bot_id),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
     let walkthrough = walkthrough_res.ok();
+    let genui_blocks = genui_res.unwrap_or_default();
     let _ = tx
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
             runs,
             walkthrough,
+            genui_blocks,
         })
         .await;
     Ok(())
@@ -818,6 +869,11 @@ async fn start_realtime_on(
                         Ok(RealtimeNotice::SessionTranscriptChanged { session_id }) => {
                             let _ = tx_notices
                                 .send(BackendMsg::SessionTranscriptChanged(session_id))
+                                .await;
+                        }
+                        Ok(RealtimeNotice::BotGenUiBlock { bot_id, .. }) => {
+                            let _ = tx_notices
+                                .send(BackendMsg::BotGenUiBlockChanged(bot_id))
                                 .await;
                         }
                         Ok(RealtimeNotice::Resynced { .. }) => {

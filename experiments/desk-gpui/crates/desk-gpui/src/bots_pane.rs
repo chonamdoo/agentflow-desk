@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use desk_protocol::GenUiBlock;
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
@@ -11,6 +12,9 @@ use gpui::{
 };
 
 use crate::composer::ComposerBuffer;
+use crate::genui_view::{
+    GenUiCallbacks, GenUiRenderContext, render_genui_block, render_genui_block_default,
+};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, status_badge, status_pill,
@@ -70,6 +74,7 @@ pub struct BotsPaneCallbacks {
     pub on_toggle_estop: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_refresh: Arc<dyn Fn() + Send + Sync>,
     pub on_open_web_bots: Arc<dyn Fn() + Send + Sync>,
+    pub on_submit_genui: Arc<dyn Fn(String, String, serde_json::Value) + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -633,6 +638,7 @@ pub struct BotsPane {
     selected_bot_id: Option<String>,
     runs_by_bot: HashMap<String, Vec<BotRunItemView>>,
     walkthrough_by_bot: HashMap<String, BotWalkthroughView>,
+    genui_blocks_by_bot: HashMap<String, Vec<GenUiBlock>>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
     inspector_open: bool,
@@ -658,6 +664,7 @@ impl BotsPane {
             selected_bot_id: None,
             runs_by_bot: HashMap::new(),
             walkthrough_by_bot: HashMap::new(),
+            genui_blocks_by_bot: HashMap::new(),
             selected_run_id: None,
             selected_node_id: None,
             inspector_open: true,
@@ -751,6 +758,16 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn set_genui_blocks(
+        &mut self,
+        bot_id: &str,
+        blocks: Vec<GenUiBlock>,
+        cx: &mut Context<Self>,
+    ) {
+        self.genui_blocks_by_bot.insert(bot_id.to_string(), blocks);
+        cx.notify();
+    }
+
     pub fn set_estop(&mut self, active: bool, cx: &mut Context<Self>) {
         self.estop_active = active;
         self.sync_auto_fill();
@@ -801,6 +818,14 @@ impl BotsPane {
         self.selected_bot_id
             .as_deref()
             .and_then(|id| self.walkthrough_by_bot.get(id))
+    }
+
+    fn active_genui_blocks(&self) -> &[GenUiBlock] {
+        self.selected_bot_id
+            .as_deref()
+            .and_then(|id| self.genui_blocks_by_bot.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     fn is_input_disabled(&self) -> bool {
@@ -1354,6 +1379,7 @@ impl Render for BotsPane {
         let active_bot = self.active_bot().cloned();
         let active_runs = self.active_runs().to_vec();
         let active_walkthrough = self.active_walkthrough().cloned();
+        let active_genui_blocks = self.active_genui_blocks().to_vec();
 
         let mut root = div()
             .id("bots-pane")
@@ -1397,6 +1423,7 @@ impl Render for BotsPane {
             .child(self.render_center_column(
                 active_bot.as_ref(),
                 &active_runs,
+                &active_genui_blocks,
                 is_focused,
                 palette,
                 cx,
@@ -1645,6 +1672,7 @@ impl BotsPane {
         &self,
         active_bot: Option<&BotListItemView>,
         runs: &[BotRunItemView],
+        genui_blocks: &[GenUiBlock],
         is_focused: bool,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
@@ -1691,7 +1719,7 @@ impl BotsPane {
             col = col.child(render_safety_banner(palette));
         }
 
-        col.child(self.render_runs_section(bot, runs, palette, cx))
+        col.child(self.render_runs_section(bot, runs, genui_blocks, palette, cx))
             .child(self.render_composer_section(
                 bot,
                 runs.len(),
@@ -1869,11 +1897,20 @@ impl BotsPane {
         &self,
         bot: &BotListItemView,
         runs: &[BotRunItemView],
+        genui_blocks: &[GenUiBlock],
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let count = runs.len();
+        let visible_genui = visible_genui_blocks(genui_blocks);
         let selected_run_id = self.selected_run_id.as_deref();
+        let bot_title = display_bot_title(bot);
+
+        let count_text = if visible_genui.is_empty() {
+            format!("{count}건")
+        } else {
+            format!("UI {}개 · 실행 {count}건", visible_genui.len())
+        };
 
         let header = div()
             .flex()
@@ -1894,7 +1931,7 @@ impl BotsPane {
                     .font_family("Menlo")
                     .text_size(px(10.5))
                     .text_color(rgb(palette.fg4))
-                    .child(format!("{count}건")),
+                    .child(count_text),
             );
 
         let mut feed = div()
@@ -1909,7 +1946,43 @@ impl BotsPane {
             .px(px(20.0))
             .pb(px(14.0));
 
-        if count == 0 {
+        if !visible_genui.is_empty() {
+            let accent_hex = palette.agents[bot_avatar_palette_index(bot, palette.agents.len())];
+            let submit_enabled = !self.estop_active && !self.busy && !is_bot_paused(bot);
+            let on_submit_form = if submit_enabled {
+                let on_submit_genui = self.callbacks.on_submit_genui.clone();
+                let bot_id_owned = bot.bot_id.clone();
+                Some(
+                    Arc::new(move |block_id: String, values: HashMap<String, String>| {
+                        on_submit_genui(
+                            bot_id_owned.clone(),
+                            block_id,
+                            genui_form_values_to_json(values),
+                        );
+                    }) as crate::genui_view::GenUiFormSubmitHandler,
+                )
+            } else {
+                None
+            };
+            let genui_callbacks = GenUiCallbacks {
+                on_submit_form,
+                on_select_choice: None,
+                on_toggle: None,
+            };
+            let mut genui_ctx = GenUiRenderContext::new(bot_title, palette, &genui_callbacks);
+            genui_ctx.accent_hex = accent_hex;
+
+            for block in &visible_genui {
+                let block_el = if accent_hex == palette.agents[1] {
+                    render_genui_block_default(block, bot_title, palette, &genui_callbacks)
+                } else {
+                    render_genui_block(block, &genui_ctx)
+                };
+                feed = feed.child(block_el);
+            }
+        }
+
+        if count == 0 && visible_genui.is_empty() {
             let state_tone = roster_status_badge(bot, runs).tone;
             feed = feed.child(
                 div()
@@ -1944,7 +2017,6 @@ impl BotsPane {
                     ),
             );
         } else {
-            let bot_title = display_bot_title(bot);
             for (ix, run) in runs.iter().enumerate() {
                 let is_selected = selected_run_id == Some(run.run_id.as_str());
                 feed = feed.child(render_run_card(
@@ -2525,6 +2597,26 @@ impl BotsPane {
 
         card
     }
+}
+
+fn visible_genui_blocks(blocks: &[GenUiBlock]) -> Vec<&GenUiBlock> {
+    blocks
+        .iter()
+        .filter(|block| {
+            !matches!(
+                block.status.trim().to_ascii_lowercase().as_str(),
+                "dismissed" | "closed" | "expired" | "cancelled"
+            )
+        })
+        .collect()
+}
+
+fn genui_form_values_to_json(values: HashMap<String, String>) -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(values.len());
+    for (key, value) in values {
+        map.insert(key, serde_json::Value::String(value));
+    }
+    serde_json::Value::Object(map)
 }
 
 fn render_bot_avatar(
@@ -3603,5 +3695,41 @@ mod tests {
         let idx = bot_avatar_palette_index(&bot, 7);
         assert!(idx < 7);
         assert_eq!(idx, bot_avatar_palette_index(&bot, 7));
+    }
+
+    #[test]
+    fn genui_helpers_filter_closed_blocks_and_serialize_form_values() {
+        let open_block: GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "b-open",
+            "status": "open",
+            "kind": "form",
+            "title": "입력"
+        }))
+        .unwrap();
+        let submitted_block: GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "b-sub",
+            "status": "submitted",
+            "kind": "form",
+            "title": "제출됨"
+        }))
+        .unwrap();
+        let closed_block: GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "b-closed",
+            "status": "dismissed",
+            "kind": "form",
+            "title": "닫힘"
+        }))
+        .unwrap();
+
+        let blocks = vec![open_block, submitted_block, closed_block];
+        let visible = visible_genui_blocks(&blocks);
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].block_id, "b-open");
+        assert_eq!(visible[1].block_id, "b-sub");
+
+        let mut values = HashMap::new();
+        values.insert("shop".to_string(), "써니 베이커리".to_string());
+        let json = genui_form_values_to_json(values);
+        assert_eq!(json, serde_json::json!({ "shop": "써니 베이커리" }));
     }
 }
