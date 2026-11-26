@@ -23,6 +23,15 @@ pub struct Args {
     #[arg(long)]
     pub home: Option<PathBuf>,
 
+    #[arg(long, default_value_t = false)]
+    pub no_autostart: bool,
+
+    #[arg(long)]
+    pub server_entry: Option<PathBuf>,
+
+    #[arg(long)]
+    pub node_bin: Option<PathBuf>,
+
     #[arg(long)]
     pub session_id: Option<String>,
 
@@ -84,5 +93,32 @@ mod tests {
         let help = test_cmd.render_help().to_string();
         assert!(help.contains("[env: DESK_TOKEN]"));
         assert!(!help.contains("DESK_TOKEN="));
+    }
+
+    #[test]
+    fn parses_server_autostart_flags() {
+        let defaults = Args::try_parse_from(["desk-gpui"]).expect("parse defaults");
+        assert!(!defaults.no_autostart);
+        assert!(defaults.server_entry.is_none());
+        assert!(defaults.node_bin.is_none());
+
+        let parsed = Args::try_parse_from([
+            "desk-gpui",
+            "--no-autostart",
+            "--server-entry",
+            "/tmp/desk-server/cli.js",
+            "--node-bin",
+            "/opt/homebrew/bin/node",
+        ])
+        .expect("parse server flags");
+        assert!(parsed.no_autostart);
+        assert_eq!(
+            parsed.server_entry,
+            Some(PathBuf::from("/tmp/desk-server/cli.js"))
+        );
+        assert_eq!(
+            parsed.node_bin,
+            Some(PathBuf::from("/opt/homebrew/bin/node"))
+        );
     }
 }
