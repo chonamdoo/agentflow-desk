@@ -185,6 +185,8 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
     case "bot.workflow_updated":
     case "bot.page_updated":
     case "bot.genui_block":
+    case "bot.chat.delta":
+    case "bot.chat.done":
       return [];
     default: {
       const mutations = reduceAgentEvent(new DbProjectionReader(tx), e.sessionId, e.payload, e.ts);

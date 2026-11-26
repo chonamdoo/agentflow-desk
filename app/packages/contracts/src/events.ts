@@ -155,6 +155,47 @@ export const BotGenUiBlockPayload = z
   .strict();
 export type BotGenUiBlockPayload = z.infer<typeof BotGenUiBlockPayload>;
 
+export const BotChatToolEventPayload = z
+  .object({
+    tool: z.string().min(1).max(128),
+    actionClass: ActionClassSchema.optional(),
+    status: z.enum(["allowed", "awaiting_approval", "denied", "failed"]),
+    summary: z.string().max(512).optional(),
+    approvalId: z.string().min(1).max(128).nullable().optional(),
+  })
+  .strict();
+export type BotChatToolEventPayload = z.infer<typeof BotChatToolEventPayload>;
+
+export const BotChatDeltaPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    conversationId: z.string().min(1).max(128),
+    messageId: z.string().min(1).max(128),
+    seq: z.int().positive(),
+    delta: z.string(),
+    runId: z.string().min(1).max(128).nullable().optional(),
+  })
+  .strict();
+export type BotChatDeltaPayload = z.infer<typeof BotChatDeltaPayload>;
+
+export const BotChatDonePayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    conversationId: z.string().min(1).max(128),
+    messageId: z.string().min(1).max(128),
+    seq: z.int().positive(),
+    role: z.enum(["assistant", "system"]).default("assistant"),
+    content: z.string(),
+    statusCode: z.string().min(1).max(64).default("completed"),
+    reasonCode: z.string().min(1).max(128).nullable().optional(),
+    linkedRunId: z.string().min(1).max(128).nullable().optional(),
+    linkedApprovalId: z.string().min(1).max(128).nullable().optional(),
+    linkedProjectId: z.string().min(1).max(128).nullable().optional(),
+    toolEvents: z.array(BotChatToolEventPayload).optional(),
+  })
+  .strict();
+export type BotChatDonePayload = z.infer<typeof BotChatDonePayload>;
+
 export const BOT_EVENT_PAYLOADS = {
   "bot.updated": BotUpdatedPayload,
   "bot.status_changed": BotStatusChangedPayload,
@@ -165,6 +206,8 @@ export const BOT_EVENT_PAYLOADS = {
   "bot.workflow_updated": BotWorkflowUpdatedPayload,
   "bot.page_updated": BotPageUpdatedPayload,
   "bot.genui_block": BotGenUiBlockPayload,
+  "bot.chat.delta": BotChatDeltaPayload,
+  "bot.chat.done": BotChatDonePayload,
 } as const;
 
 export const BOT_EVENT_TYPES = [
@@ -177,6 +220,8 @@ export const BOT_EVENT_TYPES = [
   "bot.workflow_updated",
   "bot.page_updated",
   "bot.genui_block",
+  "bot.chat.delta",
+  "bot.chat.done",
 ] as const;
 
 export type BotEventType = (typeof BOT_EVENT_TYPES)[number];
@@ -244,6 +289,20 @@ export const BotRealtimeEvent = z.discriminatedUnion("type", [
     .object({
       type: z.literal("bot.genui_block"),
       payload: BotGenUiBlockPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.chat.delta"),
+      payload: BotChatDeltaPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.chat.done"),
+      payload: BotChatDonePayload,
       ts: Timestamp,
     })
     .strict(),
@@ -420,6 +479,8 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("bot.workflow_updated", BOT_EVENT_PAYLOADS["bot.workflow_updated"]),
   globalEvent("bot.page_updated", BOT_EVENT_PAYLOADS["bot.page_updated"]),
   globalEvent("bot.genui_block", BOT_EVENT_PAYLOADS["bot.genui_block"]),
+  globalEvent("bot.chat.delta", BOT_EVENT_PAYLOADS["bot.chat.delta"]),
+  globalEvent("bot.chat.done", BOT_EVENT_PAYLOADS["bot.chat.done"]),
 ]);
 export type EventEnvelope = z.infer<typeof EventEnvelope>;
 export type EventType = EventEnvelope["type"];

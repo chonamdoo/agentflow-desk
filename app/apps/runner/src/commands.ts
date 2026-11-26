@@ -6,6 +6,7 @@ import type {
   RunnerCommand,
   RunnerCommandResult,
   RunnerEvent,
+  RunnerStream,
 } from "@codeden/contracts";
 import {
   FORK_POINT_MISSING,
@@ -55,6 +56,7 @@ export interface RunnerCore {
   checks: CheckRunner;
   startedAt: string;
   emit: (event: RunnerEvent) => void;
+  stream?: (data: RunnerStream) => void;
   /** The runner's log (background work such as emptying the worktree trash). */
   log?: (message: string) => void;
   isDraining: () => boolean;

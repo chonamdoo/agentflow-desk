@@ -11,7 +11,6 @@ import {
   createBotRunRuntime,
   type ExecuteBotRunOptions,
   type ExecuteBotRunResult,
-  executeL0NeedsYouGate,
   hasSqliteTable,
   sha256Hex,
   startBotRunWithStep,
@@ -679,21 +678,6 @@ export function executeBotRun(opts: ExecuteBotRunOptions): ExecuteBotRunResult {
   const chainId = `chain_${randomUUID().replaceAll("-", "")}`;
   const preview = buildPromptPreview(prompt);
 
-  if (bot.autonomyLevel === 0) {
-    return executeL0NeedsYouGate({
-      db,
-      runtime,
-      bot,
-      runId,
-      chainId,
-      actorId,
-      prompt,
-      preview,
-      projectId,
-      broadcaster: opts.broadcaster,
-    });
-  }
-
   const stepId = `step_${randomUUID().replaceAll("-", "")}`;
   const outcome = runInSavepointTx(db, () => {
     startBotRunWithStep({
@@ -710,7 +694,7 @@ export function executeBotRun(opts: ExecuteBotRunOptions): ExecuteBotRunResult {
       reasonCode: "direct_run_started",
     });
 
-    const summary = `Completed (${bot.displayName}, L${bot.autonomyLevel}): ${preview}${projectId ? ` [project: ${projectId}]` : ""}`;
+    const summary = `Completed (${bot.displayName}): ${preview}${projectId ? ` [project: ${projectId}]` : ""}`;
     const sourceText = prompt;
     const sourceSha256 = sha256Hex(sourceText);
     const quote = sourceText.slice(0, Math.min(sourceText.length, 160));

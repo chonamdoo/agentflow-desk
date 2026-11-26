@@ -93,10 +93,31 @@ const VALID_PAYLOADS = {
     content: { kind: "form", title: "Shop info", fields: [] },
     updatedAt: NOW_ISO,
   },
+  "bot.chat.delta": {
+    botId: "bot-research-1",
+    conversationId: "conv_bot-research-1",
+    messageId: "msg-1",
+    seq: 1,
+    delta: "Hello",
+    runId: null,
+  },
+  "bot.chat.done": {
+    botId: "bot-research-1",
+    conversationId: "conv_bot-research-1",
+    messageId: "msg-1",
+    seq: 2,
+    role: "assistant" as const,
+    content: "Hello world",
+    statusCode: "completed",
+    reasonCode: null,
+    linkedRunId: null,
+    linkedApprovalId: null,
+    linkedProjectId: null,
+  },
 } as const;
 
 describe("Bot Platform realtime WS event contracts", () => {
-  it("validates all 9 bot event types across payloads, BotRealtimeEvent, EventEnvelope, and WS messages", () => {
+  it("validates all 11 bot event types across payloads, BotRealtimeEvent, EventEnvelope, and WS messages", () => {
     expect(BOT_EVENT_TYPES).toEqual([
       "bot.updated",
       "bot.status_changed",
@@ -107,6 +128,8 @@ describe("Bot Platform realtime WS event contracts", () => {
       "bot.workflow_updated",
       "bot.page_updated",
       "bot.genui_block",
+      "bot.chat.delta",
+      "bot.chat.done",
     ]);
 
     for (const type of BOT_EVENT_TYPES) {

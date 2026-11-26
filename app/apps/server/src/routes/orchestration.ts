@@ -1,4 +1,6 @@
 import {
+  HomeProjectRequest,
+  type HomeProjectResponse,
   ListConflictsQuery,
   ListNoticesQuery,
   ResolveConflictRequest,
@@ -39,8 +41,28 @@ export function orchestrationRoutes(s: AppServices) {
       c.json<RoleSessionResponse>({ session: await o.roles.ensure("orchestrator", null) }),
     )
     .post("/orchestrator/messages", jsonBody(RoleMessageRequest), async (c) => {
-      const { input, whenBusy } = c.req.valid("json");
+      const { input, whenBusy, targetProjectId, requestId } = c.req.valid("json");
+      if (targetProjectId) {
+        const { workCard } = await o.sendDirectUserProjectRequest(targetProjectId, input, {
+          whenBusy,
+          requestId,
+        });
+        const body: RoleMessageResponse = {
+          sessionId: workCard.sessionId,
+          status: workCard.status,
+          workCard,
+        };
+        return c.json(body);
+      }
       const body: RoleMessageResponse = await o.sendToRole("orchestrator", null, input, whenBusy);
+      return c.json(body);
+    })
+    .post("/home/project-request", jsonBody(HomeProjectRequest), async (c) => {
+      const { projectId, input, whenBusy, requestId } = c.req.valid("json");
+      const body: HomeProjectResponse = await o.sendDirectUserProjectRequest(projectId, input, {
+        whenBusy,
+        requestId,
+      });
       return c.json(body);
     })
     .post("/orchestrator/start-fresh", jsonBody(StartFreshRoleRequest), async (c) =>

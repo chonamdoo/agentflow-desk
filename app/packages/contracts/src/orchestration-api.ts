@@ -15,10 +15,22 @@ import { ConflictDecision } from "./work";
 export const RoleSessionResponse = z.object({ session: Session.nullable() });
 export type RoleSessionResponse = z.infer<typeof RoleSessionResponse>;
 
+export const HomeWorkCardRef = z.object({
+  requestId: z.string().min(1).max(128),
+  projectId: Id,
+  projectName: z.string().min(1).max(200),
+  sessionId: Id,
+  status: z.enum(["sent", "queued", "steered"]),
+  title: z.string().min(1).max(200),
+});
+export type HomeWorkCardRef = z.infer<typeof HomeWorkCardRef>;
+
 /** `POST .../orchestrator/messages` and `.../projects/:id/pm/messages`. */
 export const RoleMessageRequest = z.object({
   input: UserInput,
   whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
+  targetProjectId: Id.optional(),
+  requestId: z.string().min(1).max(128).optional(),
 });
 export type RoleMessageRequest = z.infer<typeof RoleMessageRequest>;
 export type RoleMessageRequestInit = z.input<typeof RoleMessageRequest>;
@@ -26,8 +38,22 @@ export type RoleMessageRequestInit = z.input<typeof RoleMessageRequest>;
 export const RoleMessageResponse = z.object({
   sessionId: Id,
   status: z.enum(["sent", "queued", "steered"]),
+  workCard: HomeWorkCardRef.optional(),
 });
 export type RoleMessageResponse = z.infer<typeof RoleMessageResponse>;
+
+export const HomeProjectRequest = z.object({
+  projectId: Id,
+  input: UserInput,
+  whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
+  requestId: z.string().min(1).max(128).optional(),
+});
+export type HomeProjectRequest = z.infer<typeof HomeProjectRequest>;
+
+export const HomeProjectResponse = z.object({
+  workCard: HomeWorkCardRef,
+});
+export type HomeProjectResponse = z.infer<typeof HomeProjectResponse>;
 
 /**
  * `POST /api/orchestration/orchestrator/start-fresh` and `.../projects/:id/pm/start-fresh`

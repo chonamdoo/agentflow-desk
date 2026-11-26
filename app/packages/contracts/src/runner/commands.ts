@@ -88,6 +88,15 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     providerId: ProviderId,
     prompt: z.string().min(1),
     system: z.string().optional(),
+    messages: z
+      .array(
+        z.object({
+          role: z.enum(["user", "assistant", "system"]),
+          content: z.string(),
+        }),
+      )
+      .optional(),
+    stream: z.boolean().optional(),
     /** Provider model id; the provider's small default when omitted. */
     model: z.string().optional(),
     timeoutMs: z.int().positive().max(300_000).optional(),

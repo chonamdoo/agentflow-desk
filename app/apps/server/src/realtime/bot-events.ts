@@ -116,6 +116,14 @@ export class BotRealtimeBroadcaster {
   emitGenUiBlock(payload: BotEventPayloadInputMap["bot.genui_block"]): BotRealtimeEvent {
     return this.emit("bot.genui_block", payload);
   }
+
+  emitChatDelta(payload: BotEventPayloadInputMap["bot.chat.delta"]): BotRealtimeEvent {
+    return this.emit("bot.chat.delta", payload);
+  }
+
+  emitChatDone(payload: BotEventPayloadInputMap["bot.chat.done"]): BotRealtimeEvent {
+    return this.emit("bot.chat.done", payload);
+  }
 }
 
 export function createBotRealtimeBroadcaster(

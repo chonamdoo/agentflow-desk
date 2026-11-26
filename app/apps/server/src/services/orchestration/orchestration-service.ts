@@ -3,12 +3,14 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   type AfScope,
   type ConflictRecord,
+  type HomeWorkCardRef,
   type InboxItem,
   isActiveSession,
   isSideChatSession,
   messageFrom,
   type Notice,
   type Overview,
+  type Project,
   type ProjectStatus,
   type QueueSender,
   type RawEventEnvelope,
@@ -35,6 +37,7 @@ import { isValidTimezone, machineTimezone } from "../automations/cron";
 import { errorMessage } from "../errors";
 import type { TrustedAuthors } from "../github/review-trust";
 import type { InboxService } from "../inbox-service";
+import { afProjectView } from "../projects/af-projects";
 import type { ProjectService } from "../projects/project-service";
 import type { RunnerPort } from "../runner-port";
 import { inArchivedProject } from "../sessions/archived-project";
@@ -272,8 +275,37 @@ export class OrchestrationService {
     this.reminders.dispose();
   }
 
+  private listVisibleProjects(): Project[] {
+    const pdb = this.deps.projectionDb;
+    if (pdb?.isInitialized()) {
+      const view = afProjectView(
+        this.deps.projects.list({ includeArchived: true }),
+        pdb,
+        this.deps.db,
+        this.deps.store,
+      );
+      if (view.active) return view.list();
+    }
+    return this.deps.projects.list();
+  }
+
+  private resolveVisibleProject(projectId: string): Project {
+    const pdb = this.deps.projectionDb;
+    if (pdb?.isInitialized()) {
+      const view = afProjectView(
+        this.deps.projects.list({ includeArchived: true }),
+        pdb,
+        this.deps.db,
+        this.deps.store,
+      );
+      const projected = view.get(projectId);
+      if (projected) return projected;
+    }
+    return this.deps.projects.get(projectId);
+  }
+
   projectStatus(projectId: string): ProjectStatus {
-    const project = this.deps.projects.get(projectId);
+    const project = this.resolveVisibleProject(projectId);
     const roleIds = this.roles.roleSessionIds();
     return buildProjectStatus({
       project,
@@ -288,7 +320,7 @@ export class OrchestrationService {
   }
 
   overview(): Overview {
-    const projects = this.deps.projects.list().map((p) => this.projectStatus(p.id));
+    const projects = this.listVisibleProjects().map((p) => this.projectStatus(p.id));
     const pmMessages = this.notices
       .undelivered("orchestrator", null)
       .flatMap((n) =>
@@ -301,6 +333,35 @@ export class OrchestrationService {
       projects,
       sharedWork: sharedWork(projects),
       pmMessages,
+    };
+  }
+
+  async sendDirectUserProjectRequest(
+    projectId: string,
+    input: UserInput,
+    opts?: { readonly whenBusy?: "queue" | "steer" | "reject"; readonly requestId?: string },
+  ): Promise<{ readonly workCard: HomeWorkCardRef }> {
+    const project = this.resolveVisibleProject(projectId);
+    const res = await this.sendToRole(
+      "pm",
+      project.id,
+      input,
+      opts?.whenBusy ?? "queue",
+      "user",
+      null,
+    );
+    const requestId = opts?.requestId?.trim() || `req_${randomUUID().replaceAll("-", "")}`;
+    const trimmed = input.text.replace(/\s+/g, " ").trim();
+    const title = trimmed.length > 0 ? trimmed.slice(0, 140) : project.name;
+    return {
+      workCard: {
+        requestId,
+        projectId: project.id,
+        projectName: project.name,
+        sessionId: res.sessionId,
+        status: res.status,
+        title,
+      },
     };
   }
 

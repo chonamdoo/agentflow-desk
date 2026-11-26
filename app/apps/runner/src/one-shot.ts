@@ -130,6 +130,20 @@ function resolveScopedDeskMcpServers(
   ];
 }
 
+function formatPromptWithHistory(
+  prompt: string,
+  messages: RunnerCommandOf<"provider.oneShot">["messages"],
+): string {
+  if (!messages || messages.length === 0) return prompt;
+  const transcript = messages
+    .map((m) => {
+      const label = m.role === "user" ? "User" : m.role === "assistant" ? "Assistant" : "System";
+      return `${label}: ${m.content}`;
+    })
+    .join("\n\n");
+  return `Conversation history (ordered oldest to newest):\n\n${transcript}\n\nCurrent user message:\n${prompt}`;
+}
+
 async function runEphemeralSessionOneShot(
   core: RunnerCore,
   adapter: ProviderAdapter,
@@ -137,8 +151,9 @@ async function runEphemeralSessionOneShot(
   model: string,
   callerSignal: AbortSignal,
 ): Promise<string> {
+  const effectivePrompt = formatPromptWithHistory(command.prompt, command.messages);
   const { signal, dispose } = oneShotSignal({
-    prompt: command.prompt,
+    prompt: effectivePrompt,
     timeoutMs: command.timeoutMs,
     signal: callerSignal,
   });
@@ -255,6 +270,13 @@ async function runEphemeralSessionOneShot(
           if (messages.has(event.itemId)) {
             messages.set(event.itemId, `${messages.get(event.itemId) ?? ""}${event.delta.text}`);
           }
+          if (command.oneShotRequestId && event.delta.text.length > 0) {
+            core.stream?.({
+              kind: "oneShot.delta",
+              oneShotRequestId: command.oneShotRequestId,
+              text: event.delta.text,
+            });
+          }
           continue;
         }
         if (event.type === "item.updated" || event.type === "item.completed") {
@@ -303,7 +325,7 @@ async function runEphemeralSessionOneShot(
         .trim();
     })();
 
-    const sendPromise = session.send({ text: command.prompt, attachments: [] });
+    const sendPromise = session.send({ text: effectivePrompt, attachments: [] });
     const [text] = await Promise.race([Promise.all([turnPromise, sendPromise]), abortPromise]);
     return text;
   } finally {
@@ -343,11 +365,13 @@ export async function runAdapterOneShot(
   }
 
   const hasAllowedMcpTools = Boolean(command.allowedMcpTools && command.allowedMcpTools.length > 0);
+  const wantsStream = command.stream === true;
+  const effectivePrompt = formatPromptWithHistory(command.prompt, command.messages);
   try {
     const text =
-      utility && !hasAllowedMcpTools
+      utility && !hasAllowedMcpTools && !wantsStream
         ? await utility.runOneShot({
-            prompt: command.prompt,
+            prompt: effectivePrompt,
             system: command.system,
             model,
             timeoutMs: command.timeoutMs,

@@ -30,6 +30,7 @@ import {
   createRunnerBotModelExecutorForBot,
 } from "./bots/runtime/bot-live-run";
 import { createHttpTextBotModelExecutor } from "./bots/runtime/http-text-executor";
+import { publishOneShotDelta } from "./bots/runtime/one-shot-delta-bus";
 import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
@@ -164,7 +165,9 @@ async function startServerWithLock(
     onStatus: () => hub.broadcastRunner(runners.status()),
     onStream: (stream) => {
       if (stream.kind === "pty.output") terminals.onStream(stream);
-      else browserBridge.onStream(stream);
+      else if (stream.kind === "oneShot.delta") {
+        publishOneShotDelta(stream.oneShotRequestId, stream.text);
+      } else browserBridge.onStream(stream);
     },
     onHomeProcessEvent: (event, ts) => {
       services.afRuntime?.attachLoop.handleProcessEvent(event, Date.parse(ts));

@@ -61,7 +61,6 @@ import {
   buildPromptPreview,
   createBotRunRuntime,
   type ExecuteBotRunOptions,
-  executeL0NeedsYouGate,
   hasSqliteTable,
   mapRoleToRunDomain,
   sha256Hex,
@@ -70,6 +69,7 @@ import {
   validateRunnableBot,
 } from "./bot-run-shared";
 import { HttpTextExecutionError } from "./http-text-executor";
+import { subscribeOneShotDelta } from "./one-shot-delta-bus";
 import {
   collectPendingOwnerMessages,
   composeTurnPrompt,
@@ -164,10 +164,16 @@ export interface ExpectedBotBindingSpec {
   readonly providerId?: string;
 }
 
+export interface BotChatHistoryMessage {
+  readonly role: "user" | "assistant" | "system";
+  readonly content: string;
+}
+
 export interface BotModelExecutionRequest {
   readonly bot: BotRecord;
   readonly binding: BotModelBindingInfo | null;
   readonly prompt: string;
+  readonly history?: readonly BotChatHistoryMessage[];
   /** Owner input (deny reasons, form submissions) for this turn, kept out of `prompt`'s digest. */
   readonly ownerMessages?: readonly string[];
   readonly instructionsMd?: string;
@@ -177,6 +183,8 @@ export interface BotModelExecutionRequest {
   readonly projectId?: string;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+  readonly stream?: boolean;
+  readonly onDelta?: (delta: string) => void;
 }
 
 export interface BotModelExecutor {
@@ -243,6 +251,7 @@ export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
   readonly modelExecutor?: BotModelExecutor;
   readonly maxConcurrentRuns?: number;
   readonly instructionsMd?: string;
+  readonly history?: readonly BotChatHistoryMessage[];
   readonly allowedMcpTools?: readonly string[];
   readonly expectedBinding?: ExpectedBotBindingSpec;
   readonly requiredCapabilities?: readonly string[];
@@ -605,11 +614,20 @@ export function createRunnerBotModelExecutor(
               projectId: req.projectId ?? null,
             })
           : undefined;
+      let streamedAnyDelta = false;
+      const unsubscribeDelta = req.onDelta
+        ? subscribeOneShotDelta(oneShotRequestId, (chunk) => {
+            streamedAnyDelta = true;
+            req.onDelta?.(chunk);
+          })
+        : undefined;
       try {
         response = await awaitWithAbort(
           oneShot.oneShot(target.providerId, {
             prompt: composeTurnPrompt(req.prompt, req.ownerMessages),
             system: req.instructionsMd ?? req.bot.role,
+            ...(req.history && req.history.length > 0 ? { messages: req.history } : {}),
+            ...(req.stream ? { stream: true } : {}),
             ...(model ? { model } : {}),
             allowedMcpTools,
             ...(mintedMcpToken ? { mcpToken: mintedMcpToken } : {}),
@@ -619,6 +637,7 @@ export function createRunnerBotModelExecutor(
           req.signal,
         );
       } finally {
+        unsubscribeDelta?.();
         if (mintedMcpToken) {
           options?.mcpTokens?.revoke(mintedMcpToken);
         }
@@ -630,6 +649,9 @@ export function createRunnerBotModelExecutor(
           "empty_model_response",
           `Provider '${target.providerId}' returned an empty response`,
         );
+      }
+      if (req.onDelta && !streamedAnyDelta) {
+        req.onDelta(trimmed);
       }
       return trimmed;
     },
@@ -1161,10 +1183,11 @@ export function resolveBotAllowedMcpTools(
     const skillRows = db
       .prepare("SELECT allowed_tools_json FROM bot_skill_catalog WHERE bot_id = ?")
       .all(botId) as Array<{ allowed_tools_json: string }>;
-    if (skillRows.length > 0) {
-      hasSkillToolScope = true;
-      for (const r of skillRows) {
-        for (const item of parseJsonStringArray(r.allowed_tools_json)) {
+    for (const r of skillRows) {
+      const parsedTools = parseJsonStringArray(r.allowed_tools_json);
+      if (parsedTools.length > 0) {
+        hasSkillToolScope = true;
+        for (const item of parsedTools) {
           skillToolPatterns.add(item.trim());
         }
       }
@@ -2324,7 +2347,6 @@ export async function executeBotRunLive(
     opts.chainId?.trim() ||
     existingRunBeforeStart?.chainId ||
     `chain_${randomUUID().replaceAll("-", "")}`;
-  const preview = buildPromptPreview(effectivePrompt);
   const runTaint =
     opts.taint !== undefined
       ? opts.taint === true || opts.taint === 1
@@ -2456,21 +2478,6 @@ export async function executeBotRunLive(
         message: `Run '${runId}' already has an active media effect (${activeEffect.state})`,
       };
     }
-  }
-
-  if (bot.autonomyLevel === 0) {
-    return executeL0NeedsYouGate({
-      db,
-      runtime,
-      bot,
-      runId,
-      chainId,
-      actorId,
-      prompt,
-      preview,
-      projectId,
-      broadcaster: opts.broadcaster,
-    });
   }
 
   const maxConcurrent = Math.max(1, opts.maxConcurrentRuns ?? DEFAULT_MAX_CONCURRENT_LIVE_BOT_RUNS);
@@ -3861,6 +3868,9 @@ export async function executeBotRunLive(
           bot,
           binding,
           prompt: activeStepPrompt,
+          ...(stepIdx === 0 && opts.history && opts.history.length > 0
+            ? { history: opts.history }
+            : {}),
           ...(ownerInput && ownerInput.messages.length > 0
             ? { ownerMessages: ownerInput.messages }
             : {}),
@@ -4251,17 +4261,25 @@ export async function executeBotRunLive(
       nowMs: nowFn(),
     });
 
+    const finalReasonCode =
+      outcome.run.state === "WAITING_APPROVAL"
+        ? "genui_awaiting_owner"
+        : outcome.run.state === "AWAITING_SIGNOFF"
+          ? "deliverable_signoff_required"
+          : "live_run_completed";
+    const finalStatusCode =
+      outcome.run.state === "WAITING_APPROVAL"
+        ? "awaiting_approval"
+        : outcome.run.state === "AWAITING_SIGNOFF"
+          ? "awaiting_signoff"
+          : "completed";
+
     opts.broadcaster?.emitBotStatusChanged({
       botId: bot.botId,
       runId: outcome.run.runId,
       previousState: "RUNNING",
       state: outcome.run.state,
-      reason:
-        outcome.run.state === "WAITING_APPROVAL"
-          ? "genui_awaiting_owner"
-          : outcome.run.state === "AWAITING_SIGNOFF"
-            ? "deliverable_signoff_required"
-            : "live_run_completed",
+      reason: finalReasonCode,
     });
 
     return {
@@ -4273,6 +4291,8 @@ export async function executeBotRunLive(
         state: outcome.run.state,
         prompt,
         summary: outcome.summary,
+        statusCode: finalStatusCode,
+        reasonCode: finalReasonCode,
         createdAt: outcome.run.createdAt,
         updatedAt: outcome.run.updatedAt,
       },

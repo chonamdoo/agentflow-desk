@@ -461,6 +461,8 @@ export function applyBotEventToAgUiState(
       }) as Record<string, unknown>;
     }
     case "bot.genui_block":
+    case "bot.chat.delta":
+    case "bot.chat.done":
       return base;
     case "bot.page_updated": {
       const p = event.payload;
@@ -720,6 +722,27 @@ export function mapBotEventToAgUiEvents(
           activityType: GENUI_ACTIVITY_TYPE,
           content: scrubAgUiValue(p.content) as Record<string, unknown>,
           replace: true,
+          timestamp,
+        }),
+      ];
+    }
+    case "bot.chat.delta": {
+      const p = event.payload;
+      return [
+        validatedEvent({
+          type: "TEXT_MESSAGE_CONTENT",
+          messageId: p.messageId,
+          delta: p.delta,
+          timestamp,
+        }),
+      ];
+    }
+    case "bot.chat.done": {
+      const p = event.payload;
+      return [
+        validatedEvent({
+          type: "TEXT_MESSAGE_END",
+          messageId: p.messageId,
           timestamp,
         }),
       ];
