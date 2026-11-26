@@ -91,6 +91,7 @@ import type {
 } from "./feature-apis";
 import type { IncidentsApi } from "./incidents-api";
 import type { AuthApi, NetworkApi } from "./network-api";
+import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
 import type { MentionCandidate, OpenTerminalOptions, TerminalChannel } from "./types";
 import type { UpdatesApi } from "./updates-api";
@@ -326,6 +327,7 @@ export interface CodeDenClient {
   reportAfRender(input: AfRecordUiRenderRequest): Promise<void>;
   toggleAfDiagnostics(enabled: boolean): Promise<AfDiagnosticsToggle>;
   readonly incidents: IncidentsApi;
+  readonly qa: QaApi;
 
   // Settings.
   updateSettings(patch: SettingsPatch): Promise<Settings>;

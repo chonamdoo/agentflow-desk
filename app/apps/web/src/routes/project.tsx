@@ -366,6 +366,8 @@ export function ProjectPage({
               {selectedRun ? (
                 <AfRunPanel
                   run={selectedRun}
+                  projectId={effectiveAfProjId}
+                  prs={afProject?.prs}
                   onClose={() => {
                     setSelectedRunId(null);
                     setDrawerOpen(false);

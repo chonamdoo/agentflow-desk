@@ -12,6 +12,7 @@ import { providerAvailability } from "@/components/composer/model-picker/logic";
 import type { CodeDenClient } from "../client";
 import { ApiRequestError } from "../http";
 import { mockIncidentsApi } from "../incidents-api";
+import { mockQaApi } from "../qa-api";
 import { startAmbient } from "./ambient";
 import { mockArchivedPage } from "./archived";
 import { mockAutomationsApi } from "./automations";
@@ -661,6 +662,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       return { enabled };
     },
     incidents: mockIncidentsApi(),
+    qa: mockQaApi(),
     ...workbenchApi(world),
     ...mockFeatureApis(world),
     ...mockOrchestration(world, {
