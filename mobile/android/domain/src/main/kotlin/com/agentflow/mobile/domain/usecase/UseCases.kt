@@ -123,8 +123,9 @@ class ConnectRemoteHostUseCase @Inject constructor(
             is HostValidationResult.Valid -> result
             is HostValidationResult.Invalid -> return Result.failure(IllegalArgumentException(result.reason))
         }
+        val normalizedHostId = validated.host.trim('[', ']').replace(".", "-").replace(":", "-")
         val profile = HostProfile(
-            id = "host-${validated.host.replace(".", "-")}",
+            id = "host-$normalizedHostId-${validated.port}",
             displayName = displayName.trim().ifEmpty { validated.host },
             baseUrl = validated.normalizedBaseUrl,
             tailscaleHost = if (validated.transportKind.name.startsWith("TAILSCALE")) validated.normalizedBaseUrl else null,

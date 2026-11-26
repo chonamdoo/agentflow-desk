@@ -26,11 +26,15 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -193,6 +197,28 @@ fun PairingScreen(
     }
 }
 
+internal class QrScanDebouncer(
+    private val samePayloadCooldownMs: Long = 2_500L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private var lastPayload: String? = null
+    private var lastAcceptedAtMs: Long = 0L
+
+    fun shouldAccept(rawPayload: String?): Boolean {
+        val trimmed = rawPayload?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        val now = clockMs()
+        if (trimmed == lastPayload && (now - lastAcceptedAtMs) < samePayloadCooldownMs) {
+            return false
+        }
+        lastPayload = trimmed
+        lastAcceptedAtMs = now
+        return true
+    }
+}
+
+private const val QR_REARM_DELAY_MS = 1_000L
+
 /** Live camera view that only decodes QR codes; the decoded text goes through the same parser as a pasted link. */
 @Composable
 private fun QrScanner(onScanned: (String) -> Unit) {
@@ -214,6 +240,9 @@ private fun QrScanner(onScanned: (String) -> Unit) {
     ) {
         if (granted) {
             val lifecycle = LocalLifecycleOwner.current.lifecycle
+            val latestOnScanned by rememberUpdatedState(onScanned)
+            val debouncer = remember { QrScanDebouncer() }
+            var scanAttempt by remember { mutableIntStateOf(0) }
             val view = remember {
                 DecoratedBarcodeView(context).apply {
                     barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
@@ -230,11 +259,24 @@ private fun QrScanner(onScanned: (String) -> Unit) {
                 }
                 lifecycle.addObserver(observer)
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.resume()
-                view.decodeSingle(BarcodeCallback { result -> result.text?.let(onScanned) })
                 onDispose {
                     lifecycle.removeObserver(observer)
                     view.pause()
                 }
+            }
+            LaunchedEffect(view, scanAttempt) {
+                if (scanAttempt > 0) {
+                    delay(QR_REARM_DELAY_MS)
+                }
+                view.decodeSingle(
+                    BarcodeCallback { result ->
+                        val text = result.text
+                        if (text != null && debouncer.shouldAccept(text)) {
+                            latestOnScanned(text)
+                        }
+                        scanAttempt += 1
+                    },
+                )
             }
             AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth().aspectRatio(1f))
         } else {

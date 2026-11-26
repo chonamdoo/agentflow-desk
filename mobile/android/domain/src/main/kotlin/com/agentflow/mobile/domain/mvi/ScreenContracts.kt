@@ -58,6 +58,8 @@ sealed interface HomeContentState {
     @Immutable
     data object Unpaired : HomeContentState
     @Immutable
+    data class AuthExpired(val message: String) : HomeContentState
+    @Immutable
     data class Unreachable(val message: String) : HomeContentState
     @Immutable
     data object Loading : HomeContentState
@@ -67,6 +69,12 @@ sealed interface HomeContentState {
     companion object {
         fun from(home: HomeUiState): HomeContentState {
             if (home.activeHost == null) return Unpaired
+            if (home.authExpired) {
+                return AuthExpired(
+                    home.errorMessage?.takeIf { it.isNotBlank() }
+                        ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
+                )
+            }
             val snapshot = home.snapshot
             if (snapshot != null) return Loaded(snapshot)
             val error = home.errorMessage

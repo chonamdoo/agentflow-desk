@@ -158,6 +158,20 @@ fun BoardScreen(
             return@ScreenList
         }
 
+        if (state.authExpired) {
+            item {
+                EmptyStateCard(
+                    title = "다시 연결이 필요합니다",
+                    body = state.errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
+                    actionLabel = "기기 다시 연결",
+                    onAction = onOpenPairing,
+                    secondaryActionLabel = "다시 시도",
+                    onSecondaryAction = onRetry,
+                )
+            }
+            return@ScreenList
+        }
+
         if (state.errorMessage != null && snapshot == null) {
             item {
                 EmptyStateCard(

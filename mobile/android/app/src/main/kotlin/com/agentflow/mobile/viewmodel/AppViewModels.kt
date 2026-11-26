@@ -57,10 +57,16 @@ import com.agentflow.mobile.prefs.DevicePrefsState
 import java.time.LocalTime
 import kotlinx.coroutines.delay
 import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import kotlinx.coroutines.isActive
 import com.agentflow.mobile.domain.mvi.BotLiveReducer
 import com.agentflow.mobile.domain.mvi.BotLiveUiIntent
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
@@ -100,14 +106,37 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
 @HiltViewModel
-class HomeViewModel @Inject constructor(
+class HomeViewModel internal constructor(
     private val loadHomeDashboard: LoadHomeDashboardUseCase,
     private val hostRepository: HostConnectionRepository,
-    private val notifier: OngoingStatusNotifier,
-    private val approvalNotifier: ApprovalNotifier,
-    private val devicePrefs: DevicePrefs,
-    private val pushRegistrar: PushRegistrar,
+    private val onSnapshotAlerts: (DeskSnapshot) -> Unit,
+    private val onClearAlerts: () -> Unit,
+    private val onSyncPush: suspend () -> Unit,
+    private val pollIntervalMs: Long = POLL_INTERVAL_MS,
 ) : ViewModel() {
+
+    @Inject
+    constructor(
+        loadHomeDashboard: LoadHomeDashboardUseCase,
+        hostRepository: HostConnectionRepository,
+        notifier: OngoingStatusNotifier,
+        approvalNotifier: ApprovalNotifier,
+        devicePrefs: DevicePrefs,
+        pushRegistrar: PushRegistrar,
+    ) : this(
+        loadHomeDashboard = loadHomeDashboard,
+        hostRepository = hostRepository,
+        onSnapshotAlerts = { snapshot ->
+            val prefs = devicePrefs.state.value
+            val quiet = prefs.quietHours && DevicePrefs.isQuietNow(LocalTime.now())
+            val allowAlerts = prefs.notificationsEnabled && !quiet
+            if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
+            alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+        },
+        onClearAlerts = notifier::clear,
+        onSyncPush = { pushRegistrar.sync() },
+        pollIntervalMs = POLL_INTERVAL_MS,
+    )
 
     private val mutableState = MutableStateFlow(HomeUiState())
     val state: StateFlow<HomeUiState> = mutableState.asStateFlow()
@@ -115,29 +144,65 @@ class HomeViewModel @Inject constructor(
     private val effectChannel = Channel<HomeUiEffect>(Channel.BUFFERED)
     val effects: Flow<HomeUiEffect> = effectChannel.receiveAsFlow()
 
+    private val isForeground = MutableStateFlow(true)
+    private val authHalted = MutableStateFlow(false)
     private var pollJob: Job? = null
+    private var lastSyncedHost: HostProfile? = null
 
     init {
         viewModelScope.launch {
-            combine(hostRepository.activeProfile, hostRepository.vpnState) { host, vpn ->
-                host to vpn
-            }.collect { (host, vpn) ->
+            combine(
+                hostRepository.activeProfile,
+                hostRepository.vpnState,
+                isForeground,
+                authHalted,
+            ) { host, vpn, foreground, halted ->
+                PollingInputs(host, vpn, foreground, halted)
+            }.collect { (host, vpn, foreground, halted) ->
+                val hostChanged = host != lastSyncedHost
+                if (hostChanged) {
+                    lastSyncedHost = host
+                    if (authHalted.value) {
+                        authHalted.value = false
+                        dispatch(HomeUiIntent.HostChanged(host, vpn))
+                        if (host != null) {
+                            viewModelScope.launch { onSyncPush() }
+                        }
+                        return@collect
+                    }
+                }
                 dispatch(HomeUiIntent.HostChanged(host, vpn))
                 pollJob?.cancel()
+                pollJob = null
                 if (host == null) {
-                    mutableState.value = mutableState.value.copy(snapshot = null, isLoading = false, errorMessage = null)
-                    notifier.clear()
-                } else {
-                    viewModelScope.launch { pushRegistrar.sync() }
-                    pollJob = viewModelScope.launch {
-                        while (true) {
-                            refreshNow()
-                            delay(POLL_INTERVAL_MS)
-                        }
+                    mutableState.value = mutableState.value.copy(
+                        snapshot = null,
+                        isLoading = false,
+                        errorMessage = null,
+                        authExpired = false,
+                    )
+                    onClearAlerts()
+                    return@collect
+                }
+                if (hostChanged) {
+                    viewModelScope.launch { onSyncPush() }
+                }
+                if (!foreground || halted) {
+                    return@collect
+                }
+                pollJob = viewModelScope.launch {
+                    while (isActive && !authHalted.value) {
+                        refreshNow()
+                        if (authHalted.value) break
+                        delay(pollIntervalMs)
                     }
                 }
             }
         }
+    }
+
+    fun setForeground(inForeground: Boolean) {
+        isForeground.value = inForeground
     }
 
     fun dispatch(intent: HomeUiIntent) {
@@ -152,6 +217,10 @@ class HomeViewModel @Inject constructor(
     fun selectFilter(filter: BoardFilter) = dispatch(HomeUiIntent.SelectFilter(filter))
 
     fun refresh() {
+        if (authHalted.value) {
+            authHalted.value = false
+            return
+        }
         viewModelScope.launch { refreshNow() }
     }
 
@@ -164,36 +233,54 @@ class HomeViewModel @Inject constructor(
                     mutableState.value,
                     HomeUiIntent.SnapshotLoaded(snapshot),
                 ).state
-                val prefs = devicePrefs.state.value
-                val quiet = prefs.quietHours && DevicePrefs.isQuietNow(LocalTime.now())
-                val allowAlerts = prefs.notificationsEnabled && !quiet
-                if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
-                alertNewApprovals(snapshot.approvals, allowAlerts)
+                onSnapshotAlerts(snapshot)
             }
             .onFailure { error ->
+                val isUnauthorized = error is UnauthorizedSessionException
+                if (isUnauthorized) {
+                    authHalted.value = true
+                    pollJob?.cancel()
+                    pollJob = null
+                    onClearAlerts()
+                }
                 mutableState.value = HomeReducer.reduce(
                     mutableState.value,
-                    HomeUiIntent.LoadFailed(error.message ?: "상태를 불러오지 못했습니다"),
+                    HomeUiIntent.LoadFailed(
+                        message = error.message ?: "상태를 불러오지 못했습니다",
+                        authExpired = isUnauthorized,
+                    ),
                 ).state
             }
     }
 
-    /** Alerts once per approval that starts waiting; ids that are no longer pending are forgotten and their alert removed. */
-    private fun alertNewApprovals(approvals: List<BotApprovalItem>, allowAlerts: Boolean) {
-        val notified = devicePrefs.notifiedApprovalIds()
-        val stillPending = ApprovalAlertPolicy.retain(approvals, notified)
-        (notified - stillPending).forEach(approvalNotifier::cancel)
-        if (!allowAlerts) {
-            devicePrefs.setNotifiedApprovalIds(stillPending)
-            return
-        }
-        val fresh = ApprovalAlertPolicy.newApprovals(approvals, stillPending)
-        fresh.forEach(approvalNotifier::post)
-        devicePrefs.setNotifiedApprovalIds(stillPending + fresh.map { it.approvalId })
-    }
+    private data class PollingInputs(
+        val host: HostProfile?,
+        val vpn: VpnTransportState,
+        val foreground: Boolean,
+        val halted: Boolean,
+    )
 
     private companion object {
         const val POLL_INTERVAL_MS = 15_000L
+
+        /** Alerts once per approval that starts waiting; ids that are no longer pending are forgotten and their alert removed. */
+        fun alertNewApprovals(
+            approvals: List<BotApprovalItem>,
+            allowAlerts: Boolean,
+            devicePrefs: DevicePrefs,
+            approvalNotifier: ApprovalNotifier,
+        ) {
+            val notified = devicePrefs.notifiedApprovalIds()
+            val stillPending = ApprovalAlertPolicy.retain(approvals, notified)
+            (notified - stillPending).forEach(approvalNotifier::cancel)
+            if (!allowAlerts) {
+                devicePrefs.setNotifiedApprovalIds(stillPending)
+                return
+            }
+            val fresh = ApprovalAlertPolicy.newApprovals(approvals, stillPending)
+            fresh.forEach(approvalNotifier::post)
+            devicePrefs.setNotifiedApprovalIds(stillPending + fresh.map { it.approvalId })
+        }
     }
 }
 
@@ -290,29 +377,48 @@ class BotLiveViewModel @Inject constructor(
 
     private var streamJob: Job? = null
     private var historyJob: Job? = null
+    private var attachedRunId: String? = null
 
     fun attach(bot: BotSummary) {
-        if (mutableState.value.bot?.botId == bot.botId && streamJob?.isActive == true) {
-            mutableState.value = BotLiveReducer.reduce(mutableState.value, BotLiveUiIntent.BotLoaded(bot)).state
+        val current = mutableState.value
+        val sameBot = current.bot?.botId == bot.botId
+        val sameRun = attachedRunId == bot.activeRunId
+        val streamStatus = current.streamState.connectionStatus
+        val streamDisconnected = streamJob?.isActive != true ||
+            streamStatus == AgUiConnectionStatus.FAILED ||
+            (current.isLiveAttached && streamStatus == AgUiConnectionStatus.IDLE)
+
+        if (sameBot && sameRun && !streamDisconnected) {
+            mutableState.value = BotLiveReducer.reduce(current, BotLiveUiIntent.BotLoaded(bot)).state
             return
         }
-        mutableState.value = BotLiveUiState(bot = bot, isLoadingHistory = true)
-        mutableComposerState.value = BotChatComposerState()
-        historyJob?.cancel()
-        historyJob = viewModelScope.launch {
-            botChat.loadMessages(bot.botId)
-                .onSuccess { thread ->
-                    mutableState.value = BotLiveReducer.reduce(
-                        mutableState.value,
-                        BotLiveUiIntent.HistoryLoaded(thread.conversationId, thread.messages),
-                    ).state
-                }
-                .onFailure { error ->
-                    mutableState.value = BotLiveReducer.reduce(
-                        mutableState.value,
-                        BotLiveUiIntent.HistoryFailed(error.message ?: "대화 기록을 불러오지 못했습니다"),
-                    ).state
-                }
+
+        attachedRunId = bot.activeRunId
+        if (!sameBot) {
+            mutableState.value = BotLiveUiState(bot = bot, isLoadingHistory = true)
+            mutableComposerState.value = BotChatComposerState()
+            historyJob?.cancel()
+            historyJob = viewModelScope.launch {
+                botChat.loadMessages(bot.botId)
+                    .onSuccess { thread ->
+                        mutableState.value = BotLiveReducer.reduce(
+                            mutableState.value,
+                            BotLiveUiIntent.HistoryLoaded(thread.conversationId, thread.messages),
+                        ).state
+                    }
+                    .onFailure { error ->
+                        mutableState.value = BotLiveReducer.reduce(
+                            mutableState.value,
+                            BotLiveUiIntent.HistoryFailed(error.message ?: "대화 기록을 불러오지 못했습니다"),
+                        ).state
+                    }
+            }
+        } else {
+            mutableState.value = current.copy(
+                bot = bot,
+                streamState = AgUiStreamState(),
+                isLiveAttached = false,
+            )
         }
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
@@ -328,6 +434,14 @@ class BotLiveViewModel @Inject constructor(
                     ),
                 ).state
             }
+        }
+    }
+
+    fun reconnectIfDisconnected() {
+        val currentBot = mutableState.value.bot ?: return
+        val status = mutableState.value.streamState.connectionStatus
+        if (streamJob?.isActive != true || status == AgUiConnectionStatus.FAILED || status == AgUiConnectionStatus.IDLE) {
+            attach(currentBot)
         }
     }
 

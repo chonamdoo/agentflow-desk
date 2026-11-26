@@ -73,4 +73,44 @@ class AgUiEventParserAndReducerTest {
         assertNull(resumed.lastError)
         assertNull(resumed.activeInterrupt)
     }
+
+    @Test
+    fun stateSnapshotClearsStaleActivitiesInterruptActiveStepsAndLastErrorAcrossReconnects() {
+        val frames = listOf(
+            """{"type":"RUN_STARTED","threadId":"bot-1","runId":"run-1","timestamp":10}""",
+            """{"type":"STEP_STARTED","threadId":"bot-1","runId":"run-1","stepName":"deploy","timestamp":11}""",
+            """{"type":"ACTIVITY_SNAPSHOT","messageId":"approval:old-1","activityType":"NEEDS_YOU","content":{"approvalId":"old-1","status":"pending"},"replace":true,"timestamp":12}""",
+            """{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:old-form","activityType":"GENUI","content":{"blockId":"old-form","status":"open"},"replace":true,"timestamp":13}""",
+            """{"type":"RUN_FINISHED","threadId":"bot-1","runId":"run-1","outcome":"interrupt","interrupt":{"id":"old-1","reason":"approval_required"},"timestamp":14}""",
+            """{"type":"RUN_ERROR","threadId":"bot-1","runId":"run-1","code":"stream_drop","message":"Disconnected","timestamp":15}""",
+        )
+        var state = AgUiStreamState()
+        for (raw in frames) {
+            state = AgUiStateReducer.reduce(state, AgUiEventParser.parse(raw))
+        }
+        assertEquals(2, state.activities.size)
+        assertNotNull(state.activeInterrupt)
+        assertEquals(listOf("deploy"), state.activeSteps)
+        assertEquals("stream_drop: Disconnected", state.lastError)
+
+        val reconnected = AgUiStateReducer.reduce(
+            state,
+            AgUiEventParser.parse(
+                """{"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"IDLE"},"pendingApprovalCount":0},"timestamp":20}""",
+            ),
+        )
+        assertTrue(reconnected.activities.isEmpty())
+        assertNull(reconnected.activeInterrupt)
+        assertTrue(reconnected.activeSteps.isEmpty())
+        assertNull(reconnected.lastError)
+        assertEquals("IDLE", reconnected.sharedState["bot"]!!.jsonObject["state"]!!.jsonPrimitive.content)
+
+        val freshActivity = AgUiStateReducer.reduce(
+            reconnected,
+            AgUiEventParser.parse(
+                """{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:fresh-1","activityType":"GENUI","content":{"blockId":"fresh-1","status":"open"},"replace":true,"timestamp":21}""",
+            ),
+        )
+        assertEquals(setOf("genui:fresh-1"), freshActivity.activities.keys)
+    }
 }

@@ -1,5 +1,7 @@
 package com.agentflow.mobile.core.agui
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -16,16 +18,22 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okio.BufferedSource
 
+@Stable
 sealed interface AgUiStreamSignal {
+    @Immutable
     data class ConnectionChanged(val status: AgUiConnectionStatus) : AgUiStreamSignal
+    @Immutable
     data class EventReceived(val event: AgUiEvent) : AgUiStreamSignal
+    @Immutable
     data class StreamError(val message: String, val willRetry: Boolean) : AgUiStreamSignal
 }
 
+@Immutable
 data class AgUiReconnectPolicy(
     val initialDelayMs: Long = 500L,
     val maxDelayMs: Long = 15_000L,
     val maxRetries: Int = 8,
+    val quickEofThresholdMs: Long = 5_000L,
 ) {
     fun delayForAttempt(attempt: Int): Long {
         if (attempt <= 0) return initialDelayMs
@@ -39,6 +47,8 @@ class AgUiSseClient(
     private val httpClient: OkHttpClient,
     private val reconnectPolicy: AgUiReconnectPolicy = AgUiReconnectPolicy(),
     private val maxFrameBytes: Int = MAX_SSE_FRAME_BYTES,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val delayFn: suspend (Long) -> Unit = { delay(it) },
 ) {
     fun streamBot(
         baseUrl: String,
@@ -77,10 +87,12 @@ class AgUiSseClient(
             .build()
 
         var attempt = 0
+        var consecutiveQuickEofs = 0
+        var everConnected = false
         while (currentCoroutineContext().isActive) {
             send(
                 AgUiStreamSignal.ConnectionChanged(
-                    if (attempt == 0) AgUiConnectionStatus.CONNECTING else AgUiConnectionStatus.RECONNECTING,
+                    if (!everConnected && attempt == 0) AgUiConnectionStatus.CONNECTING else AgUiConnectionStatus.RECONNECTING,
                 ),
             )
 
@@ -93,6 +105,8 @@ class AgUiSseClient(
             }
 
             val call = sseClient.newCall(requestBuilder.build())
+            var streamStartedAtMs = 0L
+            var receivedEventCount = 0
             val outcome = try {
                 withContext(Dispatchers.IO) {
                     call.execute().use { response ->
@@ -104,13 +118,15 @@ class AgUiSseClient(
                         val body = response.body
                             ?: return@withContext StreamTermination.Failed("Empty SSE response body", fatal = false)
 
-                        attempt = 0
+                        everConnected = true
+                        streamStartedAtMs = clockMs()
                         send(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
                         readSseStream(
                             source = body.source(),
                             onEventPayload = { payload ->
                                 runCatching { AgUiEventParser.parse(payload) }
                                     .onSuccess { event ->
+                                        receivedEventCount += 1
                                         send(AgUiStreamSignal.EventReceived(event))
                                     }
                                     .onFailure { error ->
@@ -134,11 +150,39 @@ class AgUiSseClient(
                 call.cancel()
             }
 
-            when (outcome) {
+            val streamDurationMs = if (streamStartedAtMs > 0L) (clockMs() - streamStartedAtMs).coerceAtLeast(0L) else 0L
+            val wasHealthyStream = streamStartedAtMs > 0L &&
+                streamDurationMs >= reconnectPolicy.quickEofThresholdMs &&
+                receivedEventCount > 0
+            if (wasHealthyStream) {
+                attempt = 0
+                consecutiveQuickEofs = 0
+            }
+
+            val backoffMs: Long = when (outcome) {
                 StreamTermination.Completed -> {
                     if (once) {
                         send(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.IDLE))
                         break
+                    }
+                    if (!wasHealthyStream) {
+                        val canRetry = consecutiveQuickEofs < reconnectPolicy.maxRetries
+                        if (!canRetry) {
+                            send(
+                                AgUiStreamSignal.StreamError(
+                                    message = "SSE stream closed repeatedly before stabilizing",
+                                    willRetry = false,
+                                ),
+                            )
+                            send(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
+                            break
+                        }
+                        val delayMs = reconnectPolicy.delayForAttempt(consecutiveQuickEofs)
+                        consecutiveQuickEofs += 1
+                        attempt = maxOf(attempt + 1, consecutiveQuickEofs)
+                        delayMs
+                    } else {
+                        reconnectPolicy.delayForAttempt(0)
                     }
                 }
 
@@ -149,12 +193,13 @@ class AgUiSseClient(
                         send(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
                         break
                     }
+                    val delayMs = reconnectPolicy.delayForAttempt(attempt)
+                    attempt += 1
+                    delayMs
                 }
             }
 
-            val backoffMs = reconnectPolicy.delayForAttempt(attempt)
-            attempt += 1
-            delay(backoffMs)
+            delayFn(backoffMs)
         }
     }
 

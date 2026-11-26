@@ -80,31 +80,39 @@ class KeystoreTokenCipher @Inject constructor() {
     }
 }
 
+interface HostProfileStore {
+    val profilesFlow: Flow<List<HostProfile>>
+    suspend fun readProfiles(): List<HostProfile>
+    suspend fun saveProfiles(profiles: List<HostProfile>)
+    suspend fun saveToken(profileId: String, token: String?)
+    suspend fun readToken(profileId: String): String?
+}
+
 @Singleton
 class EncryptedHostProfileStore @Inject constructor(
     @ApplicationContext private val context: Context,
     private val cipher: KeystoreTokenCipher,
     private val json: Json,
-) {
+) : HostProfileStore {
     private val profilesKey = stringPreferencesKey("profiles_json")
     private val tokensKey = stringPreferencesKey("encrypted_tokens_json")
 
-    val profilesFlow: Flow<List<HostProfile>> = context.agentFlowHostStore.data.map { prefs ->
+    override val profilesFlow: Flow<List<HostProfile>> = context.agentFlowHostStore.data.map { prefs ->
         val raw = prefs[profilesKey] ?: return@map emptyList()
         runCatching { json.decodeFromString(ListSerializer(HostProfile.serializer()), raw) }
             .getOrDefault(emptyList())
     }
 
-    suspend fun readProfiles(): List<HostProfile> = profilesFlow.first()
+    override suspend fun readProfiles(): List<HostProfile> = profilesFlow.first()
 
-    suspend fun saveProfiles(profiles: List<HostProfile>) {
+    override suspend fun saveProfiles(profiles: List<HostProfile>) {
         val encoded = json.encodeToString(ListSerializer(HostProfile.serializer()), profiles)
         context.agentFlowHostStore.edit { prefs ->
             prefs[profilesKey] = encoded
         }
     }
 
-    suspend fun saveToken(profileId: String, token: String?) {
+    override suspend fun saveToken(profileId: String, token: String?) {
         val currentMap = readEncryptedTokenMap().toMutableMap()
         if (token.isNullOrBlank()) {
             currentMap.remove(profileId)
@@ -117,7 +125,7 @@ class EncryptedHostProfileStore @Inject constructor(
         }
     }
 
-    suspend fun readToken(profileId: String): String? {
+    override suspend fun readToken(profileId: String): String? {
         val encrypted = readEncryptedTokenMap()[profileId] ?: return null
         return cipher.decrypt(encrypted)
     }

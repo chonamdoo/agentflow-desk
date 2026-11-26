@@ -132,6 +132,7 @@ fun ThreadsScreen(
     bots: ImmutableList<ThreadBot>,
     rooms: ImmutableList<RoomSummary>,
     connected: Boolean,
+    authExpired: Boolean = false,
     errorMessage: String? = null,
     onRetry: () -> Unit = {},
     onOpenPairing: () -> Unit = {},
@@ -150,6 +151,19 @@ fun ThreadsScreen(
                     body = "기기를 연결하면 봇 대화와 그룹 대화가 여기에 표시됩니다.",
                     actionLabel = "기기 연결",
                     onAction = onOpenPairing,
+                )
+            }
+            return@ScreenList
+        }
+        if (authExpired) {
+            item(key = "auth-expired", contentType = "empty") {
+                EmptyStateCard(
+                    title = "다시 연결이 필요합니다",
+                    body = errorMessage ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
+                    actionLabel = "기기 다시 연결",
+                    onAction = onOpenPairing,
+                    secondaryActionLabel = "다시 시도",
+                    onSecondaryAction = onRetry,
                 )
             }
             return@ScreenList

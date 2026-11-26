@@ -24,6 +24,7 @@ import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
@@ -42,16 +43,18 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
         }
         return runCatching {
             val snapRes = apiService.getSnapshot()
-            val botsRes = runCatching { apiService.getBots() }.getOrNull()
-            val approvalsRes = runCatching { apiService.getBotApprovals() }.getOrNull()
-            val statusRes = runCatching { apiService.getBotsStatus() }.getOrNull()
-            val roomsRes = runCatching { apiService.getRooms() }.getOrNull()
-
+            if (snapRes.code() == 401) {
+                throw UnauthorizedSessionException()
+            }
             if (!snapRes.isSuccessful) {
                 throw IllegalStateException("스냅샷 조회 실패 (HTTP ${snapRes.code()})")
             }
             val snapBody = snapRes.body()
                 ?: throw IllegalStateException("스냅샷 본문이 비어 있습니다")
+            val botsRes = runCatching { apiService.getBots() }.getOrNull()
+            val approvalsRes = runCatching { apiService.getBotApprovals() }.getOrNull()
+            val statusRes = runCatching { apiService.getBotsStatus() }.getOrNull()
+            val roomsRes = runCatching { apiService.getRooms() }.getOrNull()
             val cardsById = approvalsRes?.body()?.cards.orEmpty().associateBy { it.approvalId }
             val approvals = approvalsRes?.body()?.approvals.orEmpty()
                 .filter { it.status == "pending" }
