@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServerConfig, RunnerCommandOf } from "@codeden/contracts";
-import { oneShotSignal, type ProviderAdapter } from "@codeden/providers";
+import { oneShotSignal, type ProviderAdapter, ProviderSessionError } from "@codeden/providers";
+import { buildAccountCallEnv, scrubAccountSecrets } from "./account-env";
 import type { RunnerCore } from "./commands";
 import { CommandError } from "./errors";
 import { readLock } from "./lock";
@@ -156,6 +157,8 @@ async function runEphemeralSessionOneShot(
   command: RunnerCommandOf<"provider.oneShot">,
   model: string,
   callerSignal: AbortSignal,
+  accountEnv: Record<string, string> | undefined,
+  secretValues: readonly string[],
 ): Promise<string> {
   const effectivePrompt = formatPromptWithHistory(command.prompt, command.messages);
   const { signal, dispose } = oneShotSignal({
@@ -178,6 +181,7 @@ async function runEphemeralSessionOneShot(
     ...(command.model ? { model: command.model } : {}),
     autonomy: hasAllowedMcpTools ? "supervised" : "read_only",
     ...(command.system ? { systemPrompt: command.system } : {}),
+    ...(accountEnv ? { env: accountEnv } : {}),
     mcpServers,
     ...(command.allowedMcpTools !== undefined
       ? { allowedMcpTools: [...command.allowedMcpTools] }
@@ -308,7 +312,16 @@ async function runEphemeralSessionOneShot(
           continue;
         }
         if (event.type === "turn.failed") {
-          throw new Error(event.error.message || `One-shot failed on ${adapter.id} (${model})`);
+          const msg = scrubAccountSecrets(
+            event.error.message || `One-shot failed on ${adapter.id} (${model})`,
+            secretValues,
+          );
+          throw new CommandError(
+            event.error.code ?? "one_shot_failed",
+            msg,
+            event.error.kind,
+            event.error.retryAt,
+          );
         }
         if (event.type === "turn.interrupted") {
           throw new Error("One-shot interrupted");
@@ -373,6 +386,11 @@ export async function runAdapterOneShot(
   const hasAllowedMcpTools = Boolean(command.allowedMcpTools && command.allowedMcpTools.length > 0);
   const wantsStream = command.stream === true;
   const effectivePrompt = formatPromptWithHistory(command.prompt, command.messages);
+  const accountBundle = buildAccountCallEnv(
+    command.providerId,
+    command.profileEnv,
+    command.secretEnv,
+  );
   try {
     const text =
       utility && !hasAllowedMcpTools && !wantsStream
@@ -382,12 +400,40 @@ export async function runAdapterOneShot(
             model,
             timeoutMs: command.timeoutMs,
             signal: controller.signal,
+            ...(accountBundle.env ? { env: accountBundle.env } : {}),
             ...(command.allowedMcpTools !== undefined
               ? { allowedMcpTools: [...command.allowedMcpTools] }
               : {}),
           })
-        : await runEphemeralSessionOneShot(core, adapter, command, model, controller.signal);
+        : await runEphemeralSessionOneShot(
+            core,
+            adapter,
+            command,
+            model,
+            controller.signal,
+            accountBundle.env,
+            accountBundle.secretValues,
+          );
     return { text, model };
+  } catch (error) {
+    if (error instanceof CommandError) {
+      throw new CommandError(
+        error.code,
+        scrubAccountSecrets(error.message, accountBundle.secretValues),
+        error.kind,
+        error.retryAt,
+      );
+    }
+    if (error instanceof ProviderSessionError) {
+      throw new CommandError(
+        error.code,
+        scrubAccountSecrets(error.message, accountBundle.secretValues),
+        error.kind,
+        error.retryAt,
+      );
+    }
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    throw new Error(scrubAccountSecrets(rawMsg, accountBundle.secretValues));
   } finally {
     if (command.oneShotRequestId && activeMap?.get(command.oneShotRequestId) === controller) {
       activeMap.delete(command.oneShotRequestId);

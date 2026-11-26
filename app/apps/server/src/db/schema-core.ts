@@ -105,6 +105,7 @@ export const sessions = sqliteTable(
     progress: json<WorkProgress>("progress"),
     title: text("title"),
     provider: text("provider").notNull(),
+    accountId: text("account_id"),
     model: text("model"),
     effort: text("effort"),
     autonomy: text("autonomy").notNull(),

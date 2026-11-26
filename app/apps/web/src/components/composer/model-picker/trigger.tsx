@@ -13,6 +13,7 @@ export const TRIGGER_CLASS =
 /** The picker's button: provider mark, model, and the effort as bars plus its name. */
 export function PickerTrigger({
   providerId,
+  accountLabel,
   provider,
   resolved,
   modelId,
@@ -24,6 +25,7 @@ export function PickerTrigger({
   ...props
 }: ComponentProps<"button"> & {
   providerId: string | null;
+  accountLabel?: string | null;
   provider: ProviderInfo | undefined;
   resolved: ResolvedModel;
   /** Shown when the provider (and so the model) isn't known to the runner. */
@@ -73,6 +75,11 @@ export function PickerTrigger({
         <Sparkles className="size-3.5 shrink-0" aria-hidden />
       )}
       <span className="min-w-0 max-w-44 truncate text-foreground/85">{text}</span>
+      {accountLabel && (
+        <span className="shrink-0 rounded bg-muted px-1.5 py-px font-mono text-[10px] text-muted-foreground">
+          {accountLabel}
+        </span>
+      )}
       {effort && (
         <span className="flex shrink-0 items-center gap-1.5 pl-0.5">
           <EffortGlyph level={levels.indexOf(effort) + 1} of={levels.length} />

@@ -79,6 +79,7 @@ export function attribution(tx: Tx, sessionId: string) {
   return {
     projectId: s.projectId,
     provider: s.provider,
+    accountId: s.accountId ?? `default:${s.provider}`,
     model: s.model ?? "default",
     role: s.role as Session["role"],
     source: sourceOf(startedBy, (project?.mode as AutonomyMode | undefined) ?? null),
@@ -115,15 +116,18 @@ export function applyUsageReport(tx: Tx, report: UsageReport): void {
     }
   }
   if (usage.rateLimits?.length) {
-    const provider = tx
-      .select({ provider: sessions.provider })
+    const sess = tx
+      .select({ provider: sessions.provider, accountId: sessions.accountId })
       .from(sessions)
       .where(eq(sessions.id, report.sessionId))
-      .get()?.provider;
-    if (!provider) return;
+      .get();
+    if (!sess) return;
+    const provider = sess.provider;
+    const accountId = sess.accountId ?? `default:${provider}`;
     for (const w of usage.rateLimits) {
-      const prev = storedWindow(tx, provider, w.id);
+      const prev = storedWindow(tx, accountId, w.id);
       const row = {
+        accountId,
         provider,
         windowId: w.id,
         status: w.status,
@@ -138,7 +142,7 @@ export function applyUsageReport(tx: Tx, report: UsageReport): void {
       tx.insert(rateLimitWindows)
         .values(row)
         .onConflictDoUpdate({
-          target: [rateLimitWindows.provider, rateLimitWindows.windowId],
+          target: [rateLimitWindows.accountId, rateLimitWindows.windowId],
           set: row,
         })
         .run();
@@ -147,7 +151,7 @@ export function applyUsageReport(tx: Tx, report: UsageReport): void {
 }
 
 /** The stored reading of a window, if any. */
-function storedWindow(tx: Tx, provider: string, windowId: string) {
+function storedWindow(tx: Tx, accountId: string, windowId: string) {
   return tx
     .select({
       usedPercent: rateLimitWindows.usedPercent,
@@ -156,7 +160,7 @@ function storedWindow(tx: Tx, provider: string, windowId: string) {
       resetsAt: rateLimitWindows.resetsAt,
     })
     .from(rateLimitWindows)
-    .where(and(eq(rateLimitWindows.provider, provider), eq(rateLimitWindows.windowId, windowId)))
+    .where(and(eq(rateLimitWindows.accountId, accountId), eq(rateLimitWindows.windowId, windowId)))
     .get();
 }
 

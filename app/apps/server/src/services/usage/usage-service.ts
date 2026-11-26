@@ -15,7 +15,14 @@ import {
 } from "@codeden/contracts";
 import { and, eq, gte, inArray, lt } from "drizzle-orm";
 import type { Db } from "../../db/client";
-import { automations, githubPrs, inboxItems, projects, sessions } from "../../db/schema";
+import {
+  automations,
+  githubPrs,
+  inboxItems,
+  projects,
+  providerAccounts,
+  sessions,
+} from "../../db/schema";
 import { rateLimitWindows, usageLedger } from "../../db/schema-usage";
 import type { EventStore } from "../../events/store";
 import { writeJsonFile } from "../../json-file";
@@ -79,7 +86,7 @@ export class UsageService {
     if (this.alertTimer) clearTimeout(this.alertTimer);
   }
 
-  // ---------------------------------------------------------------- settings
+  // Settings
 
   settings(): UsageSettings {
     if (!this.cachedSettings) {
@@ -116,7 +123,7 @@ export class UsageService {
     return dayKey(this.now(), this.timezone());
   }
 
-  // ---------------------------------------------------------------- reports
+  // Reports
 
   async report(q: UsageQuery): Promise<UsageReport> {
     if (q.from > q.to) throw badRequest("`from` must not be after `to`");
@@ -245,12 +252,32 @@ export class UsageService {
   /** The latest reading of every provider's rate-limit windows (the factory's availability). */
   rateLimitWindows(): RateLimitWindow[] {
     const now = this.now();
+    const labels = new Map(
+      this.opts.db
+        .select({ id: providerAccounts.id, label: providerAccounts.label })
+        .from(providerAccounts)
+        .all()
+        .map((a) => [a.id, a.label]),
+    );
     return this.opts.db
       .select()
       .from(rateLimitWindows)
       .all()
-      .map((r) => toWindow(r, now))
-      .sort((a, b) => a.provider.localeCompare(b.provider) || a.windowId.localeCompare(b.windowId));
+      .map((r) =>
+        toWindow(
+          {
+            ...r,
+            accountLabel: labels.get(r.accountId),
+          },
+          now,
+        ),
+      )
+      .sort(
+        (a, b) =>
+          a.provider.localeCompare(b.provider) ||
+          (a.accountId ?? "").localeCompare(b.accountId ?? "") ||
+          a.windowId.localeCompare(b.windowId),
+      );
   }
 
   async limits(): Promise<RateLimitsResponse> {
@@ -281,7 +308,7 @@ export class UsageService {
     return this.raise(specs);
   }
 
-  // ---------------------------------------------------------------- internals
+  // Internals
 
   private budgetStatuses(): BudgetStatus[] {
     const today = this.today();

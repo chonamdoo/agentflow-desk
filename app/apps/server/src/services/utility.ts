@@ -8,6 +8,7 @@ import {
   type SpeechSummaryResponse,
   speechExcerpt,
 } from "@codeden/contracts";
+import { isUsageLimitError, type QuotaFailoverCoordinator } from "./routing/quota-failover";
 import type { RunnerPort } from "./runner-port";
 
 /** Context handed to utility jobs about a finished turn. */
@@ -105,6 +106,9 @@ export interface OneShotPort {
       oneShotRequestId?: string;
       allowedMcpTools?: readonly string[];
       mcpToken?: string;
+      accountId?: string;
+      profileEnv?: Record<string, string>;
+      secretEnv?: Record<string, string>;
     },
   ): Promise<string>;
   abort?(oneShotRequestId: string): Promise<void>;
@@ -175,6 +179,11 @@ export class ProviderUtilityService implements UtilityService {
     private readonly deps: {
       settings: () => Settings;
       oneShot: OneShotPort;
+      quotaFailover?: QuotaFailoverCoordinator;
+      resolveAccountEnv?: (accountId: string) => Promise<{
+        readonly profileEnv: Record<string, string>;
+        readonly secretEnv: Record<string, string>;
+      } | null>;
       /** Utility failures: always visible (the server log), since they change what users get. */
       warn?: (message: string) => void;
     },
@@ -281,21 +290,61 @@ export class ProviderUtilityService implements UtilityService {
     }
     this.reportedNoProvider = false;
     for (const providerId of order) {
-      try {
-        const model = providerId === chosen ? (utilityModel.model ?? undefined) : undefined;
-        const text = await this.deps.oneShot.oneShot(providerId, {
-          prompt,
-          system,
-          model,
-          timeoutMs: opts.timeoutMs ?? TIMEOUT_MS,
-          ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
-        });
-        if (text.trim()) return text.trim();
-        this.warn(`utility: ${job} on ${providerId} returned nothing`);
-      } catch (error) {
-        this.warn(
-          `utility: ${job} on ${providerId} failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
+      const candidates = this.deps.quotaFailover
+        ? this.deps.quotaFailover
+            .orderedCandidates({
+              scope: "bot",
+              preferredPrimary: {
+                providerId,
+                model: providerId === chosen ? (utilityModel.model ?? undefined) : undefined,
+              },
+              requireOneShot: true,
+            })
+            .filter(
+              (c) =>
+                c.providerId === providerId &&
+                this.deps.quotaFailover?.isCandidateHealthy(c.accountId, c.providerId),
+            )
+        : [
+            {
+              providerId,
+              accountId: `default:${providerId}`,
+              model: providerId === chosen ? (utilityModel.model ?? undefined) : undefined,
+            },
+          ];
+      for (const candidate of candidates) {
+        try {
+          const acctEnv = candidate.accountId.startsWith("default:")
+            ? null
+            : await this.deps.resolveAccountEnv?.(candidate.accountId);
+          const model =
+            candidate.model ??
+            (providerId === chosen ? (utilityModel.model ?? undefined) : undefined);
+          const text = await this.deps.oneShot.oneShot(providerId, {
+            prompt,
+            system,
+            model,
+            timeoutMs: opts.timeoutMs ?? TIMEOUT_MS,
+            ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+            ...(acctEnv
+              ? {
+                  accountId: candidate.accountId,
+                  profileEnv: acctEnv.profileEnv,
+                  secretEnv: acctEnv.secretEnv,
+                }
+              : {}),
+          });
+          if (text.trim()) return text.trim();
+          this.warn(`utility: ${job} on ${providerId} returned nothing`);
+        } catch (error) {
+          const limit = isUsageLimitError(error);
+          if (limit.isLimit && this.deps.quotaFailover) {
+            this.deps.quotaFailover.recordExhausted(candidate.accountId, providerId, limit.retryAt);
+          }
+          this.warn(
+            `utility: ${job} on ${providerId} failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
     }
     return null;

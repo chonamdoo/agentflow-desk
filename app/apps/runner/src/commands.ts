@@ -14,6 +14,7 @@ import {
   refreshProcessPath,
   withSession,
 } from "@codeden/providers";
+import { buildAccountCallEnv, scrubAccountSecrets } from "./account-env";
 import type { BrowserCommandHandlers } from "./browser";
 import { CommandError } from "./errors";
 import {
@@ -113,7 +114,32 @@ async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Pr
       const adapters = command.providerId
         ? registry.list().filter((a) => a.id === command.providerId)
         : registry.list();
-      const statuses = await Promise.all(adapters.map((a) => a.detect()));
+      const accountBundle =
+        command.profileEnv || command.secretEnv
+          ? buildAccountCallEnv(command.providerId, command.profileEnv, command.secretEnv)
+          : undefined;
+      const statuses = await Promise.all(
+        adapters.map(async (a) => {
+          const perAdapterBundle =
+            command.providerId || !(command.profileEnv || command.secretEnv)
+              ? accountBundle
+              : buildAccountCallEnv(a.id, command.profileEnv, command.secretEnv);
+          const status = await a.detect(
+            perAdapterBundle?.env ? { env: perAdapterBundle.env } : undefined,
+          );
+          if (!perAdapterBundle?.secretValues.length || status.issues.length === 0) return status;
+          return {
+            ...status,
+            issues: status.issues.map((issue) => ({
+              ...issue,
+              message: scrubAccountSecrets(issue.message, perAdapterBundle.secretValues),
+            })),
+          };
+        }),
+      );
+      if (command.accountId || command.profileEnv || command.secretEnv) {
+        return { statuses };
+      }
       // A periodic availability check (the factory) only wants to know who is signed in.
       if (command.refreshModels === false) return { statuses };
       // A re-detect (after an install or a login, or "Refresh models") also refreshes model
@@ -133,10 +159,12 @@ async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Pr
       if (!adapter?.capabilities().fork || !adapter.forkConversation) {
         throw new CommandError("unsupported", `Provider ${command.providerId} cannot fork`);
       }
+      const bundle = buildAccountCallEnv(command.providerId, command.profileEnv, command.secretEnv);
       try {
         const resumeToken = await adapter.forkConversation(command.resumeToken, {
           cwd: command.cwd,
           ...(command.upTo ? { upTo: command.upTo } : {}),
+          ...(bundle.env ? { env: bundle.env } : {}),
         });
         return { resumeToken };
       } catch (error) {
@@ -144,7 +172,7 @@ async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Pr
         const missing = (error as { code?: unknown }).code === FORK_POINT_MISSING;
         throw new CommandError(
           missing ? FORK_POINT_MISSING : "fork_failed",
-          (error as Error).message,
+          scrubAccountSecrets((error as Error).message, bundle.secretValues),
         );
       }
     }

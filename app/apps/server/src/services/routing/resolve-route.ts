@@ -100,7 +100,7 @@ function toNormalizedSpec(
   const provider = normalizeOptionalString(raw.provider ?? undefined) as ProviderChoice | undefined;
   const model = normalizeOptionalString(raw.model ?? undefined);
   const effort = raw.effort ?? undefined;
-  const fallback = raw.fallback && raw.fallback.length > 0 ? raw.fallback.slice(0, 2) : undefined;
+  const fallback = raw.fallback && raw.fallback.length > 0 ? raw.fallback.slice(0, 6) : undefined;
   const timeoutMs = raw.timeoutMs;
   if (
     provider === undefined &&

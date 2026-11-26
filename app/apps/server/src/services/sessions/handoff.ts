@@ -172,7 +172,9 @@ export function handoffPlan(
   brief: string,
   req: HandoffSessionRequest,
 ): HandoffPlan {
-  const same = target.id === source.provider;
+  const same =
+    target.id === source.provider &&
+    (req.accountId ?? source.accountId ?? null) === (source.accountId ?? null);
   const now = new Date().toISOString();
   const session: Session = {
     id: randomUUID(),
@@ -186,6 +188,7 @@ export function handoffPlan(
     progress: null,
     title: req.title ?? handoffTitle(source, target.displayName),
     provider: target.id,
+    ...(req.accountId ? { accountId: req.accountId } : {}),
     model: req.model ?? (same ? source.model : null),
     effort: req.effort ?? (same ? source.effort : null),
     autonomy: clampAutonomyForProvider(target.id, source.autonomy),

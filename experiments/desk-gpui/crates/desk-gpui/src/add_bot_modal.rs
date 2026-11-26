@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{BotCapabilityInput, CreateBotRequest};
+use desk_protocol::{BotCapabilityInput, CreateBotRequest, ProviderAccountWithStatus};
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
@@ -773,6 +773,8 @@ pub struct AddBotModalState {
     pub resolve_host_id: Option<String>,
     pub browser_enabled: bool,
     pub browser_interact: bool,
+    pub accounts: Vec<ProviderAccountWithStatus>,
+    pub selected_account_id: Option<String>,
     pub submitting: bool,
     pub error_message: Option<String>,
 }
@@ -803,6 +805,8 @@ impl Default for AddBotModalState {
             resolve_host_id: None,
             browser_enabled: false,
             browser_interact: false,
+            accounts: Vec::new(),
+            selected_account_id: None,
             submitting: false,
             error_message: None,
         }
@@ -1066,9 +1070,54 @@ impl AddBotModalState {
         self.resolve_host_id = None;
         self.browser_enabled = false;
         self.browser_interact = false;
+        self.selected_account_id = None;
         self.submitting = false;
         self.error_message = None;
         self.ensure_valid_picker_selection();
+    }
+
+    pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
+        self.accounts = accounts;
+        if let Some(aid) = &self.selected_account_id
+            && !self
+                .accounts
+                .iter()
+                .any(|a| a.account.enabled && a.account.archived_at.is_none() && &a.account.id == aid)
+        {
+            self.selected_account_id = None;
+        }
+    }
+
+    pub fn cycle_account(&mut self) {
+        let active: Vec<String> = self
+            .accounts
+            .iter()
+            .filter(|a| a.account.enabled && a.account.archived_at.is_none())
+            .map(|a| a.account.id.clone())
+            .collect();
+        if active.is_empty() {
+            self.selected_account_id = None;
+            return;
+        }
+        match &self.selected_account_id {
+            None => self.selected_account_id = Some(active[0].clone()),
+            Some(cur) => {
+                let pos = active.iter().position(|id| id == cur);
+                self.selected_account_id = pos.and_then(|i| active.get(i + 1).cloned());
+            }
+        }
+    }
+
+    pub fn selected_account_label(&self) -> String {
+        self.selected_account_id
+            .as_deref()
+            .and_then(|aid| {
+                self.accounts
+                    .iter()
+                    .find(|a| a.account.id == aid)
+                    .map(|a| a.account.label.clone())
+            })
+            .unwrap_or_else(|| "기본 자동 전환 체인".to_string())
     }
 
     pub fn build_request(&mut self) -> Result<CreateBotRequest, String> {
@@ -3669,7 +3718,42 @@ impl AddBotModal {
                                     }),
                             ),
                     ),
-            );
+            )
+            .when(!self.state.accounts.is_empty(), |card| {
+                let acct_label = self.state.selected_account_label();
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("기본 실행 계정"),
+                        )
+                        .child(
+                            div()
+                                .id("add-bot-cycle-account")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_xs()
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.cycle_account();
+                                    cx.notify();
+                                }))
+                                .child(acct_label),
+                        ),
+                )
+            });
 
         if !self.state.selected_template_badge_chips.is_empty() {
             let mut chips = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();

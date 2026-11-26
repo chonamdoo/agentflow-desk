@@ -39,7 +39,11 @@ export class OpenCodeUtilityModel implements UtilityModel {
     const { signal, dispose } = oneShotSignal(request);
     let server: OpenCodeServer | undefined;
     try {
-      server = await OpenCodeServer.start(exe, { cwd: tmpdir(), signal });
+      server = await OpenCodeServer.start(exe, {
+        cwd: tmpdir(),
+        ...(request.env ? { env: request.env } : {}),
+        signal,
+      });
       const model = explicitModel(request.model)
         ? modelRef(request.model)
         : await cheapModel(server.client, signal, this.catalog);

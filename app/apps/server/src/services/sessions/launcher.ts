@@ -78,6 +78,10 @@ export interface LauncherDeps extends RunnerDeps {
   allowFakeAfScope?: boolean;
   /** Enabled MCP Marketplace server configs resolved ephemerally for a provider. */
   resolveMarketplaceMcp?: (provider: string) => Promise<McpServerConfig[]>;
+  resolveAccountEnv?: (accountId: string) => Promise<{
+    readonly profileEnv: Record<string, string>;
+    readonly secretEnv: Record<string, string>;
+  } | null>;
 }
 
 /**
@@ -399,13 +403,23 @@ export class SessionLauncher {
     let requestDispatched = false;
     try {
       const marketplaceMcp = await this.deps.resolveMarketplaceMcp?.(effectiveSession.provider);
-      const options = this.sessionOptions(
+      const baseOptions = this.sessionOptions(
         effectiveSession,
         token,
         afStateRoot,
         proxyUrl,
         marketplaceMcp,
       );
+      const acctEnv = effectiveSession.accountId
+        ? await this.deps.resolveAccountEnv?.(effectiveSession.accountId)
+        : null;
+      const options: SessionOptions =
+        acctEnv && Object.keys(acctEnv.profileEnv).length > 0
+          ? {
+              ...baseOptions,
+              env: { ...baseOptions.env, ...acctEnv.profileEnv },
+            }
+          : baseOptions;
       const lockedReadOnly =
         this.deps.repo.find(effectiveSession.id)?.startMeta?.lockedReadOnly === true;
       requestDispatched = true;
@@ -414,6 +428,10 @@ export class SessionLauncher {
           name: "session.start",
           sessionId: effectiveSession.id,
           providerId: effectiveSession.provider,
+          ...(effectiveSession.accountId ? { accountId: effectiveSession.accountId } : {}),
+          ...(acctEnv && Object.keys(acctEnv.secretEnv).length > 0
+            ? { secretEnv: acctEnv.secretEnv }
+            : {}),
           options,
           input,
           ...(isEverydaySession(effectiveSession) ||

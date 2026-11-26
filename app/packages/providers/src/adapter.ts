@@ -24,6 +24,10 @@ export interface WorkerExecution {
 
 export type WorkerStarted = (execution: WorkerExecution) => void;
 
+export interface DetectOptions {
+  readonly env?: Record<string, string>;
+}
+
 /**
  * A provider adapter (§7.1), loaded by the runner. One instance per provider; it opens any
  * number of sessions. Adapters translate provider-native protocols into `AgentEvent`s and
@@ -34,7 +38,7 @@ export interface ProviderAdapter {
   readonly id: string;
   readonly displayName: string;
   /** Installed? Version? Logged in? (§14). Must not throw; report problems as issues. */
-  detect(): Promise<ProviderStatus>;
+  detect(opts?: DetectOptions): Promise<ProviderStatus>;
   /** Honest capability flags (Principle 5). */
   capabilities(): ProviderCapabilities;
   /** Models the provider offers (the last known list; see `refreshModels`). */
@@ -72,18 +76,11 @@ export interface ProviderAdapter {
   utilityModel?(): UtilityModel;
 }
 
-/** Options for `ProviderAdapter.forkConversation`. */
 export interface ForkConversationOptions {
   /** An existing folder of the project, for providers that run a process to fork. */
   cwd: string;
-  /**
-   * Copy only through the turn that reported this fork point (`forkPoint` on a root turn's
-   * end event); later turns are left out. When the conversation no longer holds that point
-   * (it was replaced or deleted), throws a `ProviderSessionError` with code
-   * `FORK_POINT_MISSING`, never falling back to a whole copy. Only adapters that report fork
-   * points get one.
-   */
   upTo?: string;
+  readonly env?: Record<string, string>;
 }
 
 /** `ProviderSessionError` code: the conversation doesn't hold the fork point it was asked for. */
@@ -191,6 +188,7 @@ export class ProviderSessionError extends Error {
     readonly code: string,
     message: string,
     readonly kind?: ErrorKind,
+    readonly retryAt?: string,
   ) {
     super(message);
     this.name = "ProviderSessionError";

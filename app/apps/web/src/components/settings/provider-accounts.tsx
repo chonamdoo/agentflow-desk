@@ -1,0 +1,324 @@
+import type { AccountLoginCommandResponse, ProviderAccountWithStatus } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
+import { ArrowDown, ArrowUp, KeyRound, Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+import { ProviderMark } from "@/components/common/bits";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Switch } from "@/components/ui/switch";
+import { useClient } from "@/lib/api";
+import { providerAccountsKey, useProviderAccountsList } from "@/lib/api/provider-accounts-api";
+import { AddAccountDialog } from "./add-account-dialog";
+import { SettingsSection } from "./settings-ui";
+
+function authStateLabel(state: ProviderAccountWithStatus["status"]["authState"]): string {
+  switch (state) {
+    case "ready":
+      return "준비됨";
+    case "needs_login":
+      return "로그인 필요";
+    case "missing_key":
+      return "API 키 없음";
+    case "expiring":
+      return "만료 임박";
+    case "error":
+      return "오류";
+    default:
+      return "확인 필요";
+  }
+}
+
+function authModeLabel(mode: ProviderAccountWithStatus["account"]["authMode"]): string {
+  switch (mode) {
+    case "api_key":
+      return "API 키";
+    case "local_none":
+      return "로컬";
+    default:
+      return "CLI 로그인";
+  }
+}
+
+export function ProviderAccountsSettings() {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const { data, isLoading } = useProviderAccountsList();
+  const [addOpen, setAddOpen] = useState(false);
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [loginInfo, setLoginInfo] = useState<AccountLoginCommandResponse | null>(null);
+
+  const accounts = data?.accounts ?? [];
+  const hostKind = data?.hostKind ?? "local_other";
+
+  const refresh = () => void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
+
+  const handleToggle = async (item: ProviderAccountWithStatus, enabled: boolean) => {
+    try {
+      await client.providerAccounts.update(item.account.id, { enabled });
+      refresh();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "계정 상태를 바꾸지 못했습니다.");
+    }
+  };
+
+  const handleReorder = async (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= accounts.length) return;
+    const ids = accounts.map((a) => a.account.id);
+    const [moved] = ids.splice(index, 1);
+    if (!moved) return;
+    ids.splice(target, 0, moved);
+    try {
+      await client.providerAccounts.reorder(ids);
+      refresh();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "계정 우선순위를 바꾸지 못했습니다.");
+    }
+  };
+
+  const handleProbe = async (id: string) => {
+    setProbingId(id);
+    try {
+      await client.providerAccounts.probe(id);
+      refresh();
+      toast.success("계정 상태를 확인했습니다.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "상태를 확인하지 못했습니다.");
+    } finally {
+      setProbingId(null);
+    }
+  };
+
+  const handleLoginCommand = async (id: string) => {
+    try {
+      const info = await client.providerAccounts.loginCommand(id);
+      setLoginInfo(info);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "로그인 안내를 가져오지 못했습니다.");
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    try {
+      await client.providerAccounts.remove(id);
+      refresh();
+      toast.success("계정이 보관 처리되었습니다.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "계정을 삭제하지 못했습니다.");
+    }
+  };
+
+  return (
+    <>
+      <SettingsSection
+        testId="provider-accounts-section"
+        title="프로바이더 계정 프로필"
+        description="같은 프로바이더에 개인·회사 계정을 여러 개 연결하고, 각 계정의 격리된 로그인 폴더와 사용량 한도를 따로 추적합니다."
+      >
+        <div className="space-y-3 p-[17px]">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs text-muted-foreground">
+              {hostKind === "cloud_vm"
+                ? "원격/클라우드 호스트: API 키 기반 계정을 우선 권장합니다."
+                : "격리된 프로필 폴더(0700)를 사용하여 기존 CLI 로그인과 충돌하지 않습니다."}
+            </p>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="add-provider-account-btn"
+              onClick={() => setAddOpen(true)}
+            >
+              <Plus className="mr-1.5 size-3.5" />
+              계정 추가
+            </Button>
+          </div>
+          {isLoading ? (
+            <p className="text-xs text-muted-foreground">계정 목록 불러오는 중…</p>
+          ) : accounts.length === 0 ? (
+            <p className="text-xs text-muted-foreground">등록된 프로바이더 계정이 없습니다.</p>
+          ) : (
+            <ul className="space-y-2" data-testid="provider-accounts-list">
+              {accounts.map((item, idx) => {
+                const { account, status } = item;
+                const remaining = status.quotaSnapshot.worstRemainingPercent;
+                return (
+                  <li
+                    key={account.id}
+                    data-testid={`provider-account-row-${account.id}`}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-3.5 py-2.5"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <ProviderMark provider={account.providerKind} className="size-5 shrink-0" />
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {account.label}
+                          </span>
+                          <span className="rounded border border-border px-1.5 py-px font-mono text-[10px] text-muted-foreground">
+                            {authModeLabel(account.authMode)}
+                          </span>
+                          <span
+                            className="rounded px-1.5 py-px font-mono text-[10px]"
+                            style={{
+                              background:
+                                status.authState === "ready"
+                                  ? "color-mix(in oklch, var(--done) 14%, transparent)"
+                                  : "color-mix(in oklch, var(--needs) 14%, transparent)",
+                              color: status.authState === "ready" ? "var(--done)" : "var(--needs)",
+                            }}
+                          >
+                            {authStateLabel(status.authState)}
+                          </span>
+                          {account.profileIsolation === "isolated_dir" && (
+                            <span className="rounded bg-muted px-1.5 py-px font-mono text-[10px] text-muted-foreground">
+                              격리 프로필
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                          {status.accountEmail && <span>{status.accountEmail}</span>}
+                          {remaining !== null && (
+                            <span className="tabular-nums">잔여 한도 {remaining}%</span>
+                          )}
+                          {status.cooldownUntil && (
+                            <span className="text-[var(--needs)]">
+                              쿨다운 (~{new Date(status.cooldownUntil).toLocaleTimeString()})
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-7"
+                        disabled={idx === 0}
+                        aria-label={`우선순위 올리기: ${account.label}`}
+                        onClick={() => void handleReorder(idx, -1)}
+                      >
+                        <ArrowUp className="size-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-7"
+                        disabled={idx === accounts.length - 1}
+                        aria-label={`우선순위 내리기: ${account.label}`}
+                        onClick={() => void handleReorder(idx, 1)}
+                      >
+                        <ArrowDown className="size-3.5" />
+                      </Button>
+                      {account.authMode === "subscription_cli" && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void handleLoginCommand(account.id)}
+                        >
+                          <Terminal className="mr-1 size-3.5" />
+                          로그인
+                        </Button>
+                      )}
+                      {account.authMode === "api_key" && (
+                        <span
+                          className="inline-flex items-center px-1.5 text-xs text-muted-foreground"
+                          title="암호화 금고 저장"
+                        >
+                          <KeyRound className="size-3.5" />
+                        </span>
+                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-7"
+                        disabled={probingId === account.id}
+                        aria-label={`상태 확인: ${account.label}`}
+                        onClick={() => void handleProbe(account.id)}
+                      >
+                        <RefreshCw
+                          className={`size-3.5 ${probingId === account.id ? "animate-spin" : ""}`}
+                        />
+                      </Button>
+                      <Switch
+                        checked={account.enabled}
+                        onCheckedChange={(checked) => void handleToggle(item, checked)}
+                        aria-label={`계정 활성화: ${account.label}`}
+                      />
+                      {!account.id.startsWith("default:") && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="size-7 text-muted-foreground hover:text-destructive"
+                          aria-label={`계정 삭제: ${account.label}`}
+                          onClick={() => void handleDelete(account.id)}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </SettingsSection>
+
+      <AddAccountDialog
+        open={addOpen}
+        onOpenChange={setAddOpen}
+        hostKind={hostKind}
+        onCreated={refresh}
+      />
+
+      <Dialog open={loginInfo !== null} onOpenChange={(open) => !open && setLoginInfo(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>격리 프로필 로그인 명령</DialogTitle>
+            <DialogDescription>
+              아래 명령을 터미널에서 실행하면 이 계정의 격리된 폴더에만 로그인됩니다.
+            </DialogDescription>
+          </DialogHeader>
+          {loginInfo && (
+            <div className="space-y-2 text-xs">
+              <pre className="overflow-x-auto rounded-md border border-border bg-muted/50 p-3 font-mono text-xs text-foreground">
+                {loginInfo.command}
+              </pre>
+              <p className="text-muted-foreground">프로필 경로: {loginInfo.profileDir}</p>
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                if (loginInfo) {
+                  void navigator.clipboard?.writeText(loginInfo.command);
+                  toast.success("명령어가 복사되었습니다.");
+                }
+              }}
+            >
+              명령 복사
+            </Button>
+            <Button type="button" onClick={() => setLoginInfo(null)}>
+              닫기
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}

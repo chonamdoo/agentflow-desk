@@ -1,8 +1,10 @@
 import { tmpdir } from "node:os";
+import { ProviderSessionError } from "../adapter";
 import type { ResolvedCommand } from "../util/exec";
 import { explicitModel } from "../util/model";
 import { str } from "../util/text";
 import { type OneShotRequest, oneShotSignal, type UtilityModel } from "../utility";
+import { rejectedResetsAt, resultError, type TurnErrorSignals } from "./errors";
 import { claudeEnv, executableOptions } from "./options";
 import { loadClaudeSdk } from "./sdk";
 
@@ -51,20 +53,37 @@ export class ClaudeUtilityModel implements UtilityModel {
           permissionMode: "dontAsk",
           thinking: { type: "disabled" },
           ...(request.system ? { systemPrompt: request.system } : {}),
-          env: claudeEnv(undefined),
+          env: claudeEnv(request.env),
           abortController,
         },
       });
       let text = "";
+      let signals: TurnErrorSignals = {};
       for await (const message of q) {
-        if (message.type === "assistant" && !message.parent_tool_use_id) {
-          for (const block of message.message.content) {
-            if (block.type === "text") text += block.text;
+        const raw = message as unknown as Record<string, unknown>;
+        if (message.type === "rate_limit_event") {
+          const resetsAt = rejectedResetsAt(raw);
+          if (resetsAt) signals = { ...signals, rejectedResetsAt: resetsAt };
+        }
+        if (message.type === "assistant") {
+          if (typeof raw.error === "string") {
+            signals = { ...signals, assistantError: raw.error };
+          }
+          if (!message.parent_tool_use_id) {
+            for (const block of message.message.content) {
+              if (block.type === "text") text += block.text;
+            }
           }
         }
         if (message.type === "result") {
           if (message.subtype !== "success" || message.is_error) {
-            throw new Error(`Utility model failed: ${message.subtype}`);
+            const info = resultError(raw, signals);
+            throw new ProviderSessionError(
+              info.code ?? "utility_model_failed",
+              info.message,
+              info.kind,
+              info.retryAt,
+            );
           }
           return (str(message, "result") ?? text).trim();
         }

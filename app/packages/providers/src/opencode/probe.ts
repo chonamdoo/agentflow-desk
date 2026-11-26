@@ -19,6 +19,7 @@ export interface OpenCodeProbeOptions {
   modelWaitMs?: number;
   modelPollIntervalMs?: number;
   catalog?: CatalogPolling;
+  env?: Record<string, string>;
 }
 
 /** What a short-lived OpenCode server reports: version, providers, credentials and models. */
@@ -69,6 +70,7 @@ async function run(
 ): Promise<OpenCodeProbe> {
   const server = await OpenCodeServer.start(exe, {
     cwd: tmpdir(),
+    ...(opts.env ? { env: opts.env } : {}),
     signal,
     startTimeoutMs: timeoutMs,
     requestTimeoutMs: timeoutMs,

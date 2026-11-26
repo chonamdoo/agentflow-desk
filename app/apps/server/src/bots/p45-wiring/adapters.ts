@@ -3082,6 +3082,8 @@ export function createBotPlatformWiring(opts: {
   readonly mcpServers?: readonly BotPlatformMcpEndpointInput[];
   readonly onTriggerRunQueued?: (runId: string) => void | Promise<void>;
   readonly onExtensionLog?: (record: McpLogRedactedRecord) => void;
+  readonly getLimitedProviders?: () => Record<string, string>;
+  readonly getReadyProviders?: () => string[];
 }): BotPlatformWiring {
   const ports = createP45PortAdapters({ db: opts.db, homeDir: opts.homeDir });
   const connectorVault = new ConnectorSecretVault({
@@ -3128,11 +3130,15 @@ export function createBotPlatformWiring(opts: {
               ? (repoId) => {
                   const providers = opts.runners.home().providers();
                   if (providers.length === 0) return undefined;
+                  const limited = opts.getLimitedProviders?.();
+                  const ready = opts.getReadyProviders?.();
                   return {
                     provenance: "bot",
                     projectId: repoId,
                     settings: opts.settings?.().providers,
                     providers,
+                    ...(limited ? { limited } : {}),
+                    ...(ready ? { ready } : {}),
                   };
                 }
               : undefined),

@@ -3,7 +3,15 @@ import path from "node:path";
 import type { RiskAssessment } from "./assessment";
 import { binName, unwrap } from "./command-words";
 import { isLoginFileName, isLoginInProviderFolder, LOGIN_FILE_NAMES } from "./login-names";
-import { homeOf, isWin, type PathContext, pathApi, resolveAgainst, samePath } from "./paths";
+import {
+  homeOf,
+  isInside,
+  isWin,
+  type PathContext,
+  pathApi,
+  resolveAgainst,
+  samePath,
+} from "./paths";
 import { secretArgument } from "./secrets";
 import { type SimpleCommand, wordPaths } from "./shell";
 import { WILDCARD, wildcardPattern } from "./wildcard";
@@ -49,6 +57,7 @@ function locations(ctx: PathContext, home: string): Record<string, string[]> {
   return {
     CODEX_HOME: set("CODEX_HOME", p.join(home, ".codex")),
     CLAUDE_CONFIG_DIR: set("CLAUDE_CONFIG_DIR", p.join(home, ".claude")),
+    AGY_HOME: set("AGY_HOME", p.join(home, ".gemini", "antigravity-cli")),
     GEMINI_CLI_HOME: set("GEMINI_CLI_HOME", home),
     GROK_HOME: set("GROK_HOME", p.join(home, ".grok")),
     XAI_HOME: set("XAI_HOME", p.join(home, ".grok")),
@@ -74,6 +83,7 @@ export function providerLoginFolders(ctx: PathContext): string[] {
   const folders = [
     ...under("CODEX_HOME"),
     ...under("CLAUDE_CONFIG_DIR"),
+    ...under("AGY_HOME"),
     ...under("GEMINI_CLI_HOME", ".gemini"),
     ...under("GROK_HOME"),
     ...under("XAI_HOME"),
@@ -83,6 +93,7 @@ export function providerLoginFolders(ctx: PathContext): string[] {
     ...under("APPDATA", "GitHub CLI"),
     ...under("CURSOR_CONFIG_DIR"),
     ...under("XDG_CONFIG_HOME", "cursor"),
+    ...(ctx.codedenHome ? [p.join(ctx.codedenHome, "provider-profiles")] : []),
   ];
   return folders.map((dir) => resolveAgainst(dir, ctx));
 }
@@ -136,6 +147,10 @@ export function touchesProviderLogin(target: string, ctx: PathContext): boolean 
     if (isLoginFileName(slashes(abs))) return true;
     if (WILDCARD.test(value)) return wildcardReaches(abs, folders, ctx);
     if (folders.some((folder) => samePath(folder, abs, ctx))) return true;
+    const profilesRoot = ctx.codedenHome
+      ? resolveAgainst(pathApi(ctx).join(ctx.codedenHome, "provider-profiles"), ctx)
+      : undefined;
+    if (profilesRoot && isInside(abs, profilesRoot, ctx)) return true;
     const p = pathApi(ctx);
     return (
       isLoginInProviderFolder(p.basename(abs).toLowerCase()) &&

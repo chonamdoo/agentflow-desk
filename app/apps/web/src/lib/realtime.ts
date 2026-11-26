@@ -8,11 +8,13 @@ import {
   type Snapshot,
 } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
+import { usageKeys } from "@/components/usage/api";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { recordAfSnapshotCards } from "./af-diagnostics";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError } from "./api/http";
+import { providerAccountsKey } from "./api/provider-accounts-api";
 import { syncSessionQueries } from "./archived-sessions";
 import { invalidateAutomations } from "./automations";
 import { invalidateFactory } from "./factory";
@@ -136,6 +138,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       invalidateWorkbench(queryClient, env);
       invalidateAutomations(queryClient, env);
       invalidateFactory(queryClient, env);
+      if (env.type === "provider.failover") {
+        void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
+        void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
+      }
     }
     if (env.seq > conn().seq) conn().setSeq(env.seq);
     for (const l of listeners) l(env);

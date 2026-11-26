@@ -1,4 +1,5 @@
 import type { ProviderIssue, ProviderStatus } from "@codeden/contracts";
+import { agentEnv } from "../util/agent-env";
 import {
   brokenInstallMessage,
   type DetectExeOptions,
@@ -13,7 +14,9 @@ export const CLAUDE_MIN_VERSION = "2.1.290";
 const LOGIN_EXPIRY_WARNING_MS = 3 * 24 * 60 * 60 * 1000;
 const INSTALL = { kind: "install", command: "npm install -g @anthropic-ai/claude-code" } as const;
 
-export type ClaudeDetectOptions = DetectExeOptions;
+export interface ClaudeDetectOptions extends DetectExeOptions {
+  readonly env?: Record<string, string>;
+}
 
 /**
  * Find a working `claude` (PATH, then the native installer's folders; a copy older than
@@ -44,13 +47,17 @@ function parseJsonCandidates(text: string): Record<string, unknown> | null {
     fallback ??= obj;
     return null;
   };
+  const tryAcceptSlice = (raw: string): Record<string, unknown> | null => {
+    try {
+      return accept(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  };
   let cursor = text.indexOf("{");
   while (cursor >= 0) {
-    const tail = text.slice(cursor);
-    try {
-      const hit = accept(JSON.parse(tail));
-      if (hit) return hit;
-    } catch {}
+    const tailHit = tryAcceptSlice(text.slice(cursor));
+    if (tailHit) return tailHit;
     let depth = 0;
     let inString = false;
     let escaped = false;
@@ -67,10 +74,8 @@ function parseJsonCandidates(text: string): Record<string, unknown> | null {
       else if (ch === "}") {
         depth -= 1;
         if (depth === 0) {
-          try {
-            const hit = accept(JSON.parse(text.slice(cursor, i + 1)));
-            if (hit) return hit;
-          } catch {}
+          const hit = tryAcceptSlice(text.slice(cursor, i + 1));
+          if (hit) return hit;
           break;
         }
       }
@@ -133,14 +138,25 @@ export async function detectClaude(opts: ClaudeDetectOptions = {}): Promise<Prov
     });
     return { ...status, installed: true, version, executablePath, ...broken, issues };
   }
-  const authRun = await runCommand(exe, ["auth", "status"], { timeoutMs });
+  const childEnv = opts.env
+    ? agentEnv(opts.env, process.env, { allowKeys: Object.keys(opts.env) })
+    : undefined;
+  const authRun = await runCommand(exe, ["auth", "status"], {
+    timeoutMs,
+    ...(childEnv ? { env: childEnv } : {}),
+  });
   const parsedAuth = parseClaudeAuthStatus(authRun.stdout, authRun.stderr);
   const stderrSummary = summarizeProbeStderr(authRun.stderr);
   const transientAuthFailure =
     parsedAuth.loggedIn === false &&
     authRun.code !== 0 &&
     TRANSIENT_AUTH_PROBE_RE.test(authRun.stderr);
-  const auth = transientAuthFailure ? { ...parsedAuth, loggedIn: null } : parsedAuth;
+  const explicitApiKey = Boolean(opts.env?.ANTHROPIC_API_KEY?.trim());
+  const rawAuth = transientAuthFailure ? { ...parsedAuth, loggedIn: null } : parsedAuth;
+  const auth =
+    explicitApiKey && rawAuth.loggedIn !== true
+      ? { ...rawAuth, loggedIn: true, authMethod: rawAuth.authMethod ?? "api_key" }
+      : rawAuth;
   if (auth.loggedIn === false) {
     issues.push({
       code: "not_logged_in",

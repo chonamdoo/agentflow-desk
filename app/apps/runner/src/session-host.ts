@@ -12,6 +12,7 @@ import {
   ProviderSessionError,
   type WorkerExecution,
 } from "@codeden/providers";
+import { buildAccountCallEnv, scrubAccountSecrets } from "./account-env";
 import { CommandError } from "./errors";
 import { createCheckpoint, nextCheckpointIndex } from "./git/checkpoints";
 import { cwdMissing, isWorkTree } from "./git/exec";
@@ -142,7 +143,11 @@ export class SessionHost {
       if (cmd.options.afScope.statusFile && existsSync(cmd.options.afScope.statusFile)) {
         try {
           unlinkSync(cmd.options.afScope.statusFile);
-        } catch {}
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+            console.warn("[runner] failed to remove stale af status file:", err);
+          }
+        }
       }
     }
     // A folder that isn't there (a host path sent to a sandbox, a removed worktree) is named as
@@ -155,6 +160,10 @@ export class SessionHost {
     try {
       this.emit({ kind: "session.process", sessionId: cmd.sessionId, state: "starting" });
       const worker: Hosted["worker"] = {};
+      const accountBundle = buildAccountCallEnv(cmd.providerId, cmd.options.env, cmd.secretEnv);
+      const launchOptions: SessionOptions = accountBundle.env
+        ? { ...cmd.options, env: { ...cmd.options.env, ...accountBundle.env } }
+        : cmd.options;
       let opened: ProviderSession;
       try {
         const onWorkerStarted = cmd.options.afScope
@@ -169,9 +178,12 @@ export class SessionHost {
               });
             }
           : undefined;
-        opened = await adapter.openSession(agentSessionOptions(cmd.options), onWorkerStarted);
+        opened = await adapter.openSession(agentSessionOptions(launchOptions), onWorkerStarted);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = scrubAccountSecrets(
+          error instanceof Error ? error.message : String(error),
+          accountBundle.secretValues,
+        );
         const isRefused =
           (error instanceof CommandError && error.code === "scope_refused") ||
           (error as { code?: string }).code === "scope_refused" ||
@@ -189,6 +201,7 @@ export class SessionHost {
         // How the provider classified it (a CLI too old, not signed in): the server keeps new
         // work off the provider instead of trying it again.
         const kind = error instanceof ProviderSessionError ? error.kind : undefined;
+        const retryAt = error instanceof ProviderSessionError ? error.retryAt : undefined;
         const processExit = (error as Pick<ProviderSession, "processExit">).processExit;
         this.emit({
           kind: "session.process",
@@ -200,10 +213,20 @@ export class SessionHost {
             code: "open_failed",
             message,
             ...(kind ? { kind } : {}),
-            ...(processExit?.error.detail ? { detail: processExit.error.detail } : {}),
+            ...(retryAt ? { retryAt } : {}),
+            ...(processExit?.error.detail
+              ? {
+                  detail: scrubAccountSecrets(processExit.error.detail, accountBundle.secretValues),
+                }
+              : {}),
           },
         });
-        throw new CommandError("open_failed", `Could not open the session: ${message}`);
+        throw new CommandError(
+          "open_failed",
+          `Could not open the session: ${message}`,
+          kind,
+          retryAt,
+        );
       }
       if (this.closing) {
         await opened.close().catch(() => undefined);

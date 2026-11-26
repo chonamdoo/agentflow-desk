@@ -15,6 +15,7 @@ import { aliasFor, DEFAULT_MODEL_ID } from "./alias";
 /** What the picker edits. `model: null` and `effort: null` mean "use the default". */
 export interface ModelChoice {
   provider: string;
+  accountId?: string | null;
   model: string | null;
   effort: ReasoningEffort | null;
 }
@@ -153,7 +154,7 @@ export function chooseModel(
   };
 }
 
-// ---------------------------------------------------------------- availability
+// Availability
 
 /** Whether a provider can start sessions on this machine, and why not. */
 export interface Availability {
@@ -216,7 +217,7 @@ export function roleSwitchHint(role: "orchestrator" | "pm"): string {
   return `${who} runs on its role's provider: change it in ${ROLE_PROVIDER_SETTING}, and the next message starts a fresh conversation there.`;
 }
 
-// ---------------------------------------------------------------- tabs and search
+// Tabs and search
 
 /** Id of the Favourites tab; provider ids can't clash with it (they never contain a colon). */
 export const FAVORITES_TAB = ":favorites";

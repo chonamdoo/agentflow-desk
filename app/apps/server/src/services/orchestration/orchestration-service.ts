@@ -12,7 +12,9 @@ import {
   type Overview,
   type Project,
   type ProjectStatus,
+  type ProviderAccount,
   type QueueSender,
+  type RateLimitWindow,
   type RawEventEnvelope,
   type RoleMessageResponse,
   type Session,
@@ -39,6 +41,7 @@ import type { TrustedAuthors } from "../github/review-trust";
 import type { InboxService } from "../inbox-service";
 import { afProjectView } from "../projects/af-projects";
 import type { ProjectService } from "../projects/project-service";
+import type { QuotaCooldownRegistry } from "../routing/quota-cooldown";
 import type { RunnerPort } from "../runner-port";
 import { inArchivedProject } from "../sessions/archived-project";
 import { mayHaveStarted } from "../sessions/input-decorator";
@@ -108,6 +111,9 @@ export interface OrchestrationDeps {
   timezone?: () => string;
   /** Ids of the providers ready for new work (installed, signed in), for a role's fallback. */
   readyProviders?: () => Promise<string[]>;
+  rateLimitWindows?: () => readonly RateLimitWindow[];
+  cooldowns?: QuotaCooldownRegistry;
+  accounts?: () => readonly ProviderAccount[];
   /** The factory loop of a project, for the status digest (null outside the factory modes). */
   factoryLoop?: (projectId: string) => ProjectStatus["factory"];
   projectionDb?: ProjectionDb | null;
@@ -153,6 +159,7 @@ export class OrchestrationService {
   constructor(private readonly deps: OrchestrationDeps) {
     this.roles = new RoleSessions({
       ...deps,
+      rateLimitWindows: deps.rateLimitWindows,
       resolveAfScope: deps.resolveAfScope,
       // An `ask_pm` whose question moved with the queue gets its answer from the new session.
       onMoved: (from, to, why) => {
@@ -165,6 +172,9 @@ export class OrchestrationService {
       ...deps,
       roles: this.roles,
       ready: deps.readyProviders,
+      rateLimitWindows: deps.rateLimitWindows,
+      cooldowns: deps.cooldowns,
+      accounts: deps.accounts,
       timezone: () => this.timezone(),
     });
     this.dispatchWake = createWakeRoleHandler({

@@ -7,6 +7,7 @@ import {
   afActionKey,
 } from "@codeden/contracts";
 import type { z } from "zod";
+import { isAfdeskBOff } from "../afdesk-flags";
 import { badRequest, conflict, ServiceError } from "../services/errors";
 import type { DiagnosticTargetRef } from "./diagnostics";
 import { resolveStartProvider } from "./presets";
@@ -118,6 +119,7 @@ export interface AfBuildContext {
   getHostId: () => Promise<string>;
   resolveStartTarget: (candidate: unknown, card: string | undefined) => AfStartTarget;
   readRunActions: (project: string, run: string) => Promise<readonly BoardAction[]>;
+  resolvePreStartProvider?: (requested: string, cwd: string) => Promise<string>;
 }
 
 export interface AfRouteEntry<TInput = unknown> {
@@ -328,7 +330,14 @@ async function buildStartCall(
   ctx: AfBuildContext,
   human?: boolean,
 ): Promise<AfCall> {
-  const resolved = resolveStartProvider(input.provider, ctx.homeDir);
+  const initial = resolveStartProvider(input.provider, ctx.homeDir);
+  let resolved = initial;
+  if (!isAfdeskBOff() && ctx.resolvePreStartProvider) {
+    const candidate = await ctx.resolvePreStartProvider(initial.provider, ctx.cwd);
+    if (candidate !== initial.provider && (candidate === "claude" || candidate === "codex")) {
+      resolved = resolveStartProvider(candidate, ctx.homeDir);
+    }
+  }
   const { requestId, origin } = ctx.resolveStartTarget(input.request_id, input.card);
   const hostId = await ctx.getHostId();
   if (!hostId || hostId.startsWith("-") || /[\s\0\p{Cc}]/u.test(hostId)) {

@@ -1,4 +1,4 @@
-import type { ProjectCheck, ProviderInfo } from "@codeden/contracts";
+import type { ProjectCheck, ProviderAccountWithStatus, ProviderInfo } from "@codeden/contracts";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { type DraftChoice, pickModel, type ResolvedDraft } from "@/lib/new-session";
 import { ChecksToggle } from "./checks-toggle";
@@ -18,6 +18,7 @@ import { WorkspacePicker } from "./workspace-picker";
  */
 export function DraftOptions({
   providers,
+  accounts,
   choice,
   resolved,
   checks,
@@ -25,6 +26,7 @@ export function DraftOptions({
   onChange,
 }: {
   providers: ProviderInfo[];
+  accounts?: readonly ProviderAccountWithStatus[];
   /** The project's checks a new session would freeze. */
   checks: ProjectCheck[];
   choice: DraftChoice;
@@ -48,8 +50,14 @@ export function DraftOptions({
       {workspace}
       <ModelPicker
         providers={providers}
+        accounts={accounts}
         // The resolved choice, defaults included: what the first send starts.
-        value={{ provider: provider.id, model: resolved.model, effort: resolved.effort }}
+        value={{
+          provider: provider.id,
+          ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
+          model: resolved.model,
+          effort: resolved.effort,
+        }}
         shortcut
         onChange={(next) => onChange(pickModel(choice, next))}
       />

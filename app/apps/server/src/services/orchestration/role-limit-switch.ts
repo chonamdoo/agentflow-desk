@@ -3,21 +3,25 @@ import {
   agentEventToNewEvent,
   type InboxItem,
   PROVIDER_SWITCH_CODE,
+  type ProviderAccount,
   type ProviderSwitchData,
   type QueuedMessage,
+  type RateLimitWindow,
   type RawEventEnvelope,
   type Session,
   type UserInput,
 } from "@codeden/contracts";
+import { isAfdeskBOff } from "../../afdesk-flags";
 import type { EventStore } from "../../events/store";
 import type { SettingsStore } from "../../settings-store";
 import { errorMessage } from "../errors";
 import type { InboxService } from "../inbox-service";
 import { projectDefaultProvider } from "../projects/project-config";
 import type { ProjectService } from "../projects/project-service";
+import { isWindowExhausted, type QuotaCooldownRegistry } from "../routing/quota-cooldown";
 import type { RunnerPort } from "../runner-port";
 import type { SessionRepo } from "../sessions/repo";
-import { afterLimit, pickFallback, roleName, switchText } from "./role-fallback";
+import { afterLimit, pickFallbackTarget, roleName, switchText } from "./role-fallback";
 import type { ReplaceReason, RoleSessions } from "./role-sessions";
 
 export interface RoleLimitSwitchDeps {
@@ -34,6 +38,9 @@ export interface RoleLimitSwitchDeps {
    * when it fails, every loaded provider counts as ready.
    */
   ready?: () => Promise<string[]>;
+  rateLimitWindows?: () => readonly RateLimitWindow[];
+  cooldowns?: QuotaCooldownRegistry;
+  accounts?: () => readonly ProviderAccount[];
   /** The user's IANA timezone, for the reset time in the notice. */
   timezone: () => string;
   now?: () => number;
@@ -94,7 +101,9 @@ export class RoleLimitSwitch {
         if (!session || session.role === "agent" || session.archivedAt) continue;
         if (session.rootThreadId && session.rootThreadId !== event.threadId) continue;
         if (event.error.kind !== "usage_limit") continue;
-        if (!this.deps.settings.get().providers.autoSwitchOnLimit) continue;
+        if (isAfdeskBOff()) continue;
+        const providersCfg = this.deps.settings.get().providers;
+        if (!providersCfg.autoSwitchOnLimit || !providersCfg.autoFailoverScopes.roles) continue;
         this.work = this.work
           .then(() => this.switch(session, event))
           .catch((error) => this.deps.log?.(`provider switch: ${errorMessage(error)}`));
@@ -108,45 +117,86 @@ export class RoleLimitSwitch {
   }
 
   private async switch(session: Session, event: AgentEventOf<"turn.failed">): Promise<void> {
-    if (session.role === "agent") return;
+    if (session.role === "agent" || isAfdeskBOff()) return;
     const roleSlot = session.role;
     const now = this.deps.now?.() ?? Date.now();
     const retryAt = event.error.retryAt ?? null;
     const earlier = this.deps.repo.find(session.id)?.startMeta?.fallback ?? null;
     const fallback = afterLimit(earlier, session.provider, retryAt, now);
     const settings = this.deps.settings.get().providers;
+    const mergedLimited: Record<string, string> = { ...fallback.limited };
+    const windows = this.deps.rateLimitWindows?.() ?? [];
+    for (const w of windows) {
+      if (!isWindowExhausted(w)) continue;
+      const until = w.resetsAt ?? new Date(now + settings.failoverCooldownMs).toISOString();
+      const key = w.accountId ?? w.provider;
+      if (!mergedLimited[key] || Date.parse(mergedLimited[key]) < Date.parse(until)) {
+        mergedLimited[key] = until;
+      }
+      if (!w.accountId || w.accountId === `default:${w.provider}`) {
+        const existing = mergedLimited[w.provider];
+        if (!existing || Date.parse(existing) < Date.parse(until)) {
+          mergedLimited[w.provider] = until;
+        }
+      }
+    }
     const project = session.projectId ? this.deps.projects.get(session.projectId) : null;
     const disabled = new Set(settings.disabled);
     const projectSlotFallbacks =
       session.projectId && settings.projects?.[session.projectId]?.[roleSlot]?.fallback
-        ? (settings.projects[session.projectId]?.[roleSlot]?.fallback ?? []).map(
-            (ref) => ref.provider,
-          )
+        ? (settings.projects[session.projectId]?.[roleSlot]?.fallback ?? [])
         : [];
-    const configuredFallbacks = (settings.fallbacks?.[roleSlot] ?? []).map((ref) => ref.provider);
-    const to = pickFallback({
+    const configuredFallbacks = settings.fallbacks?.[roleSlot] ?? [];
+    const target = pickFallbackTarget({
       preferred: [
         ...projectSlotFallbacks,
         ...configuredFallbacks,
+        ...settings.failoverChain,
         settings[roleSlot].provider,
         project && projectDefaultProvider(project),
         settings.agent.provider,
       ],
       providers: this.deps.runner.providers().filter((p) => !disabled.has(p.id)),
       ready: await this.readyProviders(),
-      limited: fallback.limited,
+      limited: mergedLimited,
       now,
     });
     const at = { threadId: event.threadId, turnId: event.turnId };
-    if (!to) {
+    if (!target) {
       const data = { reason: "no_fallback", from: session.provider, to: null, retryAt } as const;
       this.notice(session.id, at, data, this.text(data));
+      this.deps.store.append([
+        {
+          type: "provider.failover",
+          sessionId: null,
+          payload: {
+            scope: "role",
+            reason: "all_exhausted",
+            from: {
+              provider: session.provider,
+              ...(session.accountId ? { accountId: session.accountId } : {}),
+              ...(session.model ? { model: session.model } : {}),
+            },
+            to: null,
+            resetsAt: retryAt,
+            targetId: session.id,
+            projectId: session.projectId,
+          },
+        },
+      ]);
       return;
     }
     this.hits.set(session.id, { retryAt, at });
     try {
       const first = this.lastSent.get(session.id);
-      const created = await this.deps.roles.fallBack(session, { provider: to, fallback, first });
+      const created = await this.deps.roles.fallBack(session, {
+        provider: target.provider,
+        ...(target.model ? { model: target.model } : {}),
+        ...(target.effort ? { effort: target.effort } : {}),
+        ...(target.accountId ? { accountId: target.accountId } : {}),
+        fallback,
+        first,
+      });
       if (created) this.lastSent.delete(session.id);
     } finally {
       this.hits.delete(session.id);
@@ -182,6 +232,29 @@ export class RoleLimitSwitch {
     if (why === "limit" && hit) this.notice(from.id, hit.at, data, message);
     this.pending.set(to.id, { data, message });
     this.deps.inbox.put(this.inboxItem(to, message));
+    this.deps.store.append([
+      {
+        type: "provider.failover",
+        sessionId: null,
+        payload: {
+          scope: "role",
+          reason: why === "limit" ? "usage_limit" : "limit_reset",
+          from: {
+            provider: from.provider,
+            ...(from.accountId ? { accountId: from.accountId } : {}),
+            ...(from.model ? { model: from.model } : {}),
+          },
+          to: {
+            provider: to.provider,
+            ...(to.accountId ? { accountId: to.accountId } : {}),
+            ...(to.model ? { model: to.model } : {}),
+          },
+          resetsAt: why === "limit" ? (hit?.retryAt ?? null) : null,
+          targetId: to.id,
+          projectId: to.projectId,
+        },
+      },
+    ]);
   }
 
   private name(provider: string): string {

@@ -74,6 +74,7 @@ import {
 import { httpGithubApi, httpOrchestrationApi, httpSessionConflictApi } from "./http-orchestration";
 import { httpIncidentsApi } from "./incidents-api";
 import { httpAuthApi, httpNetworkApi } from "./network-api";
+import { createHttpProviderAccountsApi } from "./provider-accounts-api";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
@@ -418,6 +419,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         body,
         (v) => BotRouteStepsResponse.parse(v).steps,
       ),
+    providerAccounts: createHttpProviderAccountsApi(http),
   };
 }
 

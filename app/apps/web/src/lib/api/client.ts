@@ -95,6 +95,7 @@ import type {
 } from "./feature-apis";
 import type { IncidentsApi } from "./incidents-api";
 import type { AuthApi, NetworkApi } from "./network-api";
+import type { ProviderAccountsApi } from "./provider-accounts-api";
 import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
 import type { MentionCandidate, OpenTerminalOptions, TerminalChannel } from "./types";
@@ -416,4 +417,5 @@ export interface CodeDenClient {
   ): Promise<ProviderBinding>;
   listBotRouteSteps(botId: string, routineKey?: string): Promise<BotRouteStepRecord[]>;
   setBotRouteSteps(botId: string, body: SetBotRouteStepsBody): Promise<BotRouteStepRecord[]>;
+  readonly providerAccounts: ProviderAccountsApi;
 }

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod add_account_modal;
 mod add_bot_modal;
 mod backend;
 mod banners;
@@ -11,6 +12,7 @@ mod composer;
 mod connect_wizard_modal;
 mod connections_pane;
 mod diff_pane;
+mod failover_toast;
 mod genui_view;
 mod icons;
 mod ime;
@@ -18,6 +20,7 @@ mod inbox_pane;
 mod mcp_install_modal;
 mod mcp_marketplace_pane;
 mod new_session_modal;
+mod provider_accounts_view;
 mod qa_pane;
 mod qa_state;
 mod remote_attach;
@@ -49,11 +52,16 @@ use gpui::{
     WindowOptions, actions, div, point, prelude::*, px, rgb, rgba, size,
 };
 
+use crate::add_account_modal::{AddAccountModal, AddAccountPaste};
 use crate::add_bot_modal::{AddBotModal, AddBotPaste};
 use crate::bot_import_views::AddBotImportHandlers;
 use crate::backend::{
     BackendController, BackendMsg, ConnectionMode, PtyCommand, ResolvedConnection, open_in_browser,
     resolve_connection_sync,
+};
+use crate::failover_toast::{FailoverToastState, render_failover_toast};
+use crate::provider_accounts_view::{
+    ProviderAccountsViewState, ProviderSettingsAction, render_provider_accounts_settings,
 };
 use crate::banners::{
     REMOTE_LOCAL_ONLY_BADGE, render_abort_request_banner, render_disconnect_banner,
@@ -212,6 +220,11 @@ struct DeskApp {
     workflow_modal: Entity<WorkflowModal>,
     show_workflow_modal: bool,
     pending_workflow_focus: bool,
+    add_account_modal: Entity<AddAccountModal>,
+    show_add_account_modal: bool,
+    pending_add_account_focus: bool,
+    provider_accounts_state: ProviderAccountsViewState,
+    failover_toast: Option<FailoverToastState>,
     pending_bot_focus: bool,
     mcp_marketplace_pane: Entity<McpMarketplacePane>,
     mcp_install_modal: Entity<McpInstallModal>,
@@ -834,6 +847,19 @@ impl DeskApp {
                 },
             )
         });
+        let backend_for_add_account = backend.clone();
+        let add_account_close_tx = backend.ui_tx.clone();
+        let add_account_modal = cx.new(|cx| {
+            AddAccountModal::new(
+                cx,
+                Arc::new(move |req| {
+                    backend_for_add_account.create_provider_account(req);
+                }),
+                Arc::new(move || {
+                    let _ = add_account_close_tx.try_send(BackendMsg::CloseAddAccountModal);
+                }),
+            )
+        });
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
         } else {
@@ -876,6 +902,11 @@ impl DeskApp {
             workflow_modal,
             show_workflow_modal: false,
             pending_workflow_focus: false,
+            add_account_modal,
+            show_add_account_modal: false,
+            pending_add_account_focus: false,
+            provider_accounts_state: ProviderAccountsViewState::default(),
+            failover_toast: None,
             pending_bot_focus: false,
             mcp_marketplace_pane,
             mcp_install_modal,
@@ -1385,6 +1416,8 @@ impl DeskApp {
                 self.bootstrap_terminal_tabs(sid_copy.as_deref(), cx);
                 self.backend.refresh_bots();
                 self.backend.refresh_connectors();
+                self.backend.refresh_provider_accounts();
+                self.backend.refresh_usage_limits();
                 self.backend.fetch_host_status();
                 self.backend.refresh_qa_requests(None, None);
                 cx.notify();
@@ -1683,6 +1716,8 @@ impl DeskApp {
             BackendMsg::NavigateSettings => {
                 self.center_mode = CenterMode::Settings;
                 self.backend.refresh_mcp_marketplace();
+                self.backend.refresh_provider_accounts();
+                self.backend.refresh_usage_limits();
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -2606,6 +2641,105 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::ProviderAccountsLoaded(res) => match res {
+                Ok(list) => {
+                    self.provider_accounts_state.host_kind = list.host_kind;
+                    self.provider_accounts_state.is_b_off = list.is_b_off;
+                    self.provider_accounts_state.accounts = list.accounts.clone();
+                    self.provider_accounts_state.probing_account_id = None;
+                    self.provider_accounts_state.error_message = None;
+                    self.new_session_modal.update(cx, |modal, _| {
+                        modal.state.sync_accounts(list.accounts.clone());
+                    });
+                    self.add_bot_modal.update(cx, |modal, _| {
+                        modal.state.sync_accounts(list.accounts);
+                    });
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.provider_accounts_state.probing_account_id = None;
+                    self.provider_accounts_state.error_message = Some(err);
+                    cx.notify();
+                }
+            },
+            BackendMsg::UsageLimitsLoaded(res) => {
+                if let Ok(limits) = res {
+                    self.provider_accounts_state.windows = limits.windows;
+                    cx.notify();
+                }
+            }
+            BackendMsg::ProviderFailoverToast(event) => {
+                self.failover_toast = Some(FailoverToastState::from_event(event, now_epoch_ms()));
+                self.backend.refresh_provider_accounts();
+                self.backend.refresh_usage_limits();
+                cx.notify();
+            }
+            BackendMsg::ProviderAccountCreated(res) => match res {
+                Ok(()) => {
+                    self.show_add_account_modal = false;
+                    let host_kind = self.provider_accounts_state.host_kind;
+                    self.add_account_modal.update(cx, |m, _| {
+                        m.state.reset(host_kind);
+                    });
+                    self.backend.refresh_usage_limits();
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.add_account_modal.update(cx, |m, cx| {
+                        m.state.submitting = false;
+                        m.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::ProviderAccountActionResult(res) => {
+                self.provider_accounts_state.probing_account_id = None;
+                self.provider_accounts_state.error_message = res.err();
+                cx.notify();
+            }
+            BackendMsg::AccountLoginCommandLoaded(res) => match res {
+                Ok(cmd) => {
+                    self.provider_accounts_state.login_command = Some(cmd);
+                    self.provider_accounts_state.error_message = None;
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.provider_accounts_state.error_message = Some(err);
+                    cx.notify();
+                }
+            },
+            BackendMsg::OpenAddAccountModal => {
+                let host_kind = self.provider_accounts_state.host_kind;
+                self.show_add_account_modal = true;
+                self.pending_add_account_focus = true;
+                self.add_account_modal.update(cx, |m, cx| {
+                    m.state.reset(host_kind);
+                    m.theme_mode = self.theme_mode;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::CloseAddAccountModal => {
+                self.show_add_account_modal = false;
+                let host_kind = self.provider_accounts_state.host_kind;
+                self.add_account_modal.update(cx, |m, cx| {
+                    m.state.reset(host_kind);
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::OpenSettingsFromToast => {
+                self.failover_toast = None;
+                self.center_mode = CenterMode::Settings;
+                self.backend.refresh_provider_accounts();
+                self.backend.refresh_usage_limits();
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::DismissFailoverToast => {
+                self.failover_toast = None;
+                cx.notify();
+            }
         }
     }
 
@@ -2635,6 +2769,8 @@ impl DeskApp {
         let mut project_overviews = Vec::new();
 
         if let Some(snap) = &state.snapshot {
+            self.provider_accounts_state
+                .sync_from_settings(&snap.settings);
             if let Some(mode) = snap.host_mode {
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
@@ -4801,6 +4937,41 @@ impl DeskApp {
             );
         }
 
+        let provider_accounts_section = {
+            let backend = self.backend.clone();
+            let ui_tx = self.backend.ui_tx.clone();
+            render_provider_accounts_settings(&self.provider_accounts_state, palette, move |action| {
+                match action {
+                    ProviderSettingsAction::OpenAddAccount => {
+                        let _ = ui_tx.try_send(BackendMsg::OpenAddAccountModal);
+                    }
+                    ProviderSettingsAction::ToggleAccountEnabled { id, enabled } => {
+                        backend.toggle_provider_account(id, enabled);
+                    }
+                    ProviderSettingsAction::ReorderAccounts(ids) => {
+                        backend.reorder_provider_accounts(ids);
+                    }
+                    ProviderSettingsAction::ProbeAccount(id) => {
+                        backend.probe_provider_account(id);
+                    }
+                    ProviderSettingsAction::ShowLoginCommand(id) => {
+                        backend.fetch_account_login_command(id);
+                    }
+                    ProviderSettingsAction::DeleteAccount(id) => {
+                        backend.delete_provider_account(id);
+                    }
+                    ProviderSettingsAction::DismissLoginCommand => {
+                        let _ = ui_tx.try_send(BackendMsg::AccountLoginCommandLoaded(Err(
+                            String::new(),
+                        )));
+                    }
+                    ProviderSettingsAction::PatchFailoverSettings(patch) => {
+                        backend.patch_provider_settings(patch);
+                    }
+                }
+            })
+        };
+
         let mut scroll = div()
             .id("settings-body-scroll")
             .flex_1()
@@ -4812,6 +4983,7 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .child(provider_accounts_section)
             .child(
                 div()
                     .relative()
@@ -5167,6 +5339,48 @@ impl DeskApp {
             status_bar_connection_copy(has_error, self.is_standalone_server).to_string()
         };
         let working_count = self.total_working_count();
+        let meters = self.provider_accounts_state.status_bar_meters();
+        let mut meters_strip = div().flex().items_center().gap(px(10.0)).overflow_hidden();
+        for (idx, meter) in meters.into_iter().take(4).enumerate() {
+            let pct_color = if meter.is_limited {
+                palette.failed
+            } else if meter.is_warning {
+                palette.needs
+            } else {
+                palette.done
+            };
+            let pct_text = meter
+                .remaining_percent
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "—".to_string());
+            let fill_ratio = meter.remaining_percent.unwrap_or(0) as f32 / 100.0;
+            meters_strip = meters_strip.child(
+                div()
+                    .id(("status-quota-meter", idx))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_size(px(10.0))
+                    .text_color(rgb(palette.text_secondary))
+                    .child(meter.label)
+                    .child(
+                        div()
+                            .w(px(32.0))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(rgb(palette.sunk))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(32.0 * fill_ratio))
+                                    .bg(rgb(pct_color)),
+                            ),
+                    )
+                    .child(div().text_color(rgb(pct_color)).child(pct_text)),
+            );
+        }
 
         div()
             .h(px(STATUS_BAR_HEIGHT_PX))
@@ -5184,17 +5398,25 @@ impl DeskApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
-                    .flex_shrink_0()
-                    .child(div().size(px(6.5)).rounded_full().bg(dot_color))
+                    .gap(px(10.0))
+                    .min_w_0()
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.text_secondary))
-                            .whitespace_nowrap()
-                            .child(status_copy),
-                    ),
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .flex_shrink_0()
+                            .child(div().size(px(6.5)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_secondary))
+                                    .whitespace_nowrap()
+                                    .child(status_copy),
+                            ),
+                    )
+                    .child(meters_strip),
             )
             .child(
                 div()
@@ -5371,6 +5593,10 @@ impl Render for DeskApp {
         if self.pending_wizard_focus {
             self.pending_wizard_focus = false;
             self.connect_wizard_modal.read(cx).focus_handle.focus(window);
+        }
+        if self.pending_add_account_focus {
+            self.pending_add_account_focus = false;
+            self.add_account_modal.read(cx).focus_handle.focus(window);
         }
         if self.pending_bot_focus {
             self.pending_bot_focus = false;
@@ -5665,6 +5891,40 @@ impl Render for DeskApp {
                     .child(self.connect_wizard_modal.clone()),
             );
         }
+        if self.show_add_account_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.add_account_modal.clone()),
+            );
+        }
+        if let Some(toast) = &self.failover_toast
+            && !toast.is_expired(now_epoch_ms())
+        {
+            let open_tx = self.backend.ui_tx.clone();
+            let dismiss_tx = self.backend.ui_tx.clone();
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(STATUS_BAR_HEIGHT_PX + 12.0))
+                    .right(px(16.0))
+                    .child(render_failover_toast(
+                        toast,
+                        palette,
+                        move || {
+                            let _ = open_tx.try_send(BackendMsg::OpenSettingsFromToast);
+                        },
+                        move || {
+                            let _ = dismiss_tx.try_send(BackendMsg::DismissFailoverToast);
+                        },
+                    )),
+            );
+        }
 
         if let Some(progress) = &self.remote_attach_progress {
             let ui_tx = self.backend.ui_tx.clone();
@@ -5731,6 +5991,7 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new(&primary_key("v"), RoutineModalPaste, Some("RoutineModal")),
         KeyBinding::new(&primary_key("v"), WorkflowModalPaste, Some("WorkflowModal")),
         KeyBinding::new(&primary_key("v"), WizardPaste, Some("ConnectWizardModal")),
+        KeyBinding::new(&primary_key("v"), AddAccountPaste, Some("AddAccountModal")),
         KeyBinding::new(&primary_key("v"), TaskFilterPaste, Some("TaskListPane")),
     ];
 

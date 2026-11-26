@@ -1,12 +1,14 @@
 import {
   agentEventToNewEvent,
   type ErrorInfo,
+  type HandoffSessionRequest,
   type RawEventEnvelope,
   type Session,
   type Settings,
   type UserInput,
 } from "@codeden/contracts";
 import { and, eq } from "drizzle-orm";
+import { isAfdeskBOff } from "../../afdesk-flags";
 import type { Db } from "../../db/client";
 import { rowToTurnRecord } from "../../db/rows";
 import { turns } from "../../db/schema";
@@ -16,7 +18,8 @@ import type { TurnRecord } from "../../events/reducer/types";
 import type { EventStore } from "../../events/store";
 import { errorMessage } from "../errors";
 import type { InboxService } from "../inbox-service";
-import type { SessionRepo } from "./repo";
+import type { QuotaFailoverCoordinator } from "../routing/quota-failover";
+import type { SessionRepo, StoredStartMeta } from "./repo";
 
 /** Waits before the 1st, 2nd and 3rd automatic retry after a transient failure. */
 export const RETRY_DELAYS_MS: readonly number[] = [20_000, 90_000, 5 * 60_000];
@@ -113,6 +116,9 @@ export interface AutoRetryDeps {
   settings: () => Settings;
   /** Send a message from CodeDen to an idle session. */
   send: (sessionId: string, input: UserInput) => Promise<unknown>;
+  handoff?: (sessionId: string, req: HandoffSessionRequest) => Promise<{ sessionId: string }>;
+  quotaFailover?: QuotaFailoverCoordinator;
+  resolveAccountLabel?: (accountId: string) => string | undefined;
   now?: () => number;
   delaysMs?: readonly number[];
   usageMarginMs?: number;
@@ -132,6 +138,7 @@ export interface AutoRetryDeps {
  */
 export class AutoRetry {
   private readonly timers = new Map<string, { turnId: string; timer: NodeJS.Timeout }>();
+  private readonly handoffInFlight = new Set<string>();
   private unsubscribe: (() => void) | undefined;
   private stopped = false;
 
@@ -183,10 +190,133 @@ export class AutoRetry {
   evaluate(sessionId: string): void {
     try {
       const decision = this.decide(sessionId);
-      if (decision.action === "retry") this.schedule(sessionId, decision);
-      else if (decision.action === "give_up") this.giveUp(sessionId, decision);
+      if (decision.action === "retry") {
+        if (
+          decision.error.kind === "usage_limit" &&
+          !isAfdeskBOff() &&
+          this.deps.handoff &&
+          this.deps.quotaFailover?.isEnabledFor("session") &&
+          !this.handoffInFlight.has(sessionId)
+        ) {
+          this.handoffInFlight.add(sessionId);
+          void this.tryFailoverHandoff(sessionId, decision).finally(() => {
+            this.handoffInFlight.delete(sessionId);
+          });
+          return;
+        }
+        this.schedule(sessionId, decision);
+      } else if (decision.action === "give_up") {
+        this.giveUp(sessionId, decision);
+      }
     } catch (error) {
       this.deps.log?.(`auto-retry for ${sessionId}: ${errorMessage(error)}`);
+    }
+  }
+
+  private async tryFailoverHandoff(
+    sessionId: string,
+    decision: Extract<RetryDecision, { action: "retry" }>,
+  ): Promise<void> {
+    if (this.stopped) return;
+    const failover = this.deps.quotaFailover;
+    const handoffFn = this.deps.handoff;
+    const found = this.deps.repo.find(sessionId);
+    const session = found?.session;
+    if (
+      !failover ||
+      !handoffFn ||
+      !session?.rootThreadId ||
+      session.af_run ||
+      session.afScope ||
+      session.role !== "agent" ||
+      session.projectId === null ||
+      !session.branch
+    ) {
+      this.schedule(sessionId, decision);
+      return;
+    }
+
+    const currentAccountId = session.accountId ?? `default:${session.provider}`;
+    const untilIso = failover.recordExhausted(
+      currentAccountId,
+      session.provider,
+      decision.error.retryAt,
+    );
+    const visited = new Set<string>(found?.startMeta?.failoverVisited ?? []);
+    visited.add(currentAccountId);
+
+    const next =
+      visited.size > 4
+        ? null
+        : failover.pickNextHealthy({ scope: "session", visitedAccountIds: visited });
+    if (!next) {
+      failover.emitFailoverEvent({
+        scope: "session",
+        reason: "all_exhausted",
+        from: {
+          provider: session.provider,
+          accountId: currentAccountId,
+          accountLabel: this.deps.resolveAccountLabel?.(currentAccountId),
+          ...(session.model ? { model: session.model } : {}),
+        },
+        to: null,
+        resetsAt: decision.error.retryAt ?? untilIso,
+        targetId: sessionId,
+        projectId: session.projectId,
+      });
+      this.schedule(sessionId, decision);
+      return;
+    }
+
+    try {
+      const created = await handoffFn(sessionId, {
+        provider: next.providerId,
+        ...(next.accountId.startsWith("default:") ? {} : { accountId: next.accountId }),
+        ...(next.model ? { model: next.model } : {}),
+        ...(next.effort ? { effort: next.effort } : {}),
+      });
+      this.deps.repo.setStartMeta(created.sessionId, (meta) => {
+        const base: StoredStartMeta = meta ?? {
+          workspaceMode: "worktree",
+          workspaceFallback: null,
+          forced: null,
+          queuedBehind: [],
+        };
+        return {
+          ...base,
+          failoverVisited: [...visited, next.accountId],
+        };
+      });
+      this.notice(sessionId, decision.turn, {
+        message: `Usage limit reached. Handed off automatically to ${next.accountLabel} (${next.providerId}).`,
+        data: {
+          handoffSessionId: created.sessionId,
+          provider: next.providerId,
+          accountId: next.accountId,
+        },
+      });
+      failover.emitFailoverEvent({
+        scope: "session",
+        reason: "usage_limit",
+        from: {
+          provider: session.provider,
+          accountId: currentAccountId,
+          accountLabel: this.deps.resolveAccountLabel?.(currentAccountId),
+          ...(session.model ? { model: session.model } : {}),
+        },
+        to: {
+          provider: next.providerId,
+          accountId: next.accountId,
+          accountLabel: next.accountLabel,
+          ...(next.model ? { model: next.model } : {}),
+        },
+        resetsAt: decision.error.retryAt ?? untilIso,
+        targetId: created.sessionId,
+        projectId: session.projectId,
+      });
+    } catch (error) {
+      this.deps.log?.(`session failover handoff for ${sessionId} failed: ${errorMessage(error)}`);
+      this.schedule(sessionId, decision);
     }
   }
 

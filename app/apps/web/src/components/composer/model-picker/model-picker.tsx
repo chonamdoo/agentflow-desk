@@ -1,4 +1,4 @@
-import type { ProviderInfo, ReasoningEffort } from "@codeden/contracts";
+import type { ProviderAccountWithStatus, ProviderInfo, ReasoningEffort } from "@codeden/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import {
   type KeyboardEvent,
@@ -42,6 +42,7 @@ import { useRefreshModels } from "./use-refresh-models";
 
 export interface ModelPickerProps {
   providers: ProviderInfo[];
+  accounts?: readonly ProviderAccountWithStatus[];
   /** The current choice; `null` shows `placeholder` (e.g. "Auto"). */
   value: ModelChoice | null;
   onChange: (next: ModelChoice) => void;
@@ -69,7 +70,8 @@ export interface ModelPickerProps {
   align?: "start" | "end";
 }
 
-const valueKey = (v: ModelChoice | null) => (v ? `${v.provider}|${v.model}|${v.effort}` : "");
+const valueKey = (v: ModelChoice | null) =>
+  v ? `${v.provider}|${v.accountId ?? ""}|${v.model}|${v.effort}` : "";
 
 /**
  * Provider, model and effort in one control. The trigger names all three; the popover has a
@@ -78,6 +80,7 @@ const valueKey = (v: ModelChoice | null) => (v ? `${v.provider}|${v.model}|${v.e
  */
 export function ModelPicker({
   providers: listed,
+  accounts,
   value,
   onChange,
   lockedProvider,
@@ -258,11 +261,20 @@ export function ModelPicker({
     return () => window.removeEventListener("keydown", onKey);
   }, [listen, disabled]);
 
+  const providerAccounts = (accounts ?? []).filter(
+    (entry) =>
+      entry.account.enabled &&
+      entry.account.archivedAt === null &&
+      entry.account.providerKind === (tab?.kind === "provider" ? tab.id : shown?.provider),
+  );
+  const selectedAccount = accounts?.find((entry) => entry.account.id === shown?.accountId);
+
   return (
     <Popover open={open} onOpenChange={openPicker}>
       <PopoverTrigger asChild disabled={disabled}>
         <PickerTrigger
           providerId={shown?.provider ?? null}
+          accountLabel={selectedAccount?.account.label ?? null}
           provider={provider}
           resolved={resolved}
           modelId={shown?.model ?? null}
@@ -370,6 +382,34 @@ export function ModelPicker({
                 onBack={() => inputRef.current?.focus()}
               />
             )}
+          </div>
+        )}
+        {providerAccounts.length > 1 && (
+          <div className="flex items-center gap-2 border-t border-border bg-muted/20 px-3 py-1.5 text-xs">
+            <span className="shrink-0 text-muted-foreground">계정</span>
+            <select
+              aria-label="프로바이더 계정 선택"
+              value={shown?.accountId ?? ""}
+              onChange={(e) => {
+                const nextAccountId = e.target.value || null;
+                if (shown) {
+                  commit({ ...shown, accountId: nextAccountId });
+                } else if (tab?.kind === "provider") {
+                  commit({ provider: tab.id, accountId: nextAccountId, model: null, effort: null });
+                }
+              }}
+              className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs text-foreground"
+            >
+              <option value="">자동 (우선순위)</option>
+              {providerAccounts.map((entry) => (
+                <option key={entry.account.id} value={entry.account.id}>
+                  {entry.account.label}
+                  {entry.status.quotaSnapshot.worstRemainingPercent !== null
+                    ? ` (${entry.status.quotaSnapshot.worstRemainingPercent}%)`
+                    : ""}
+                </option>
+              ))}
+            </select>
           </div>
         )}
         {footer && (

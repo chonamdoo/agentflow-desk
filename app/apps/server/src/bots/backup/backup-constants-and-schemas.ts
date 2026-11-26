@@ -68,6 +68,8 @@ export const FORBIDDEN_BACKUP_SEGMENTS = new Set([
   "browser-profiles",
   "bot-profiles",
   "bot-browser-artifacts",
+  "provider-profiles",
+  ".host-master.key",
 ]);
 
 export const SQLITE_SIDECAR_RE = /\.(?:db|sqlite|sqlite3)-(?:wal|shm|journal)$/i;

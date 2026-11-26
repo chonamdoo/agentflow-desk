@@ -8,6 +8,7 @@ use crate::types::Session;
 pub struct StartSessionRequest {
     pub project_id: Option<String>,
     pub provider: Option<String>,
+    pub account_id: Option<String>,
     pub purpose: Option<String>,
     pub title: Option<String>,
     pub text: Option<String>,
@@ -33,6 +34,8 @@ struct StartSessionWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    account_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     purpose: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<&'a str>,
@@ -50,6 +53,11 @@ impl Serialize for StartSessionRequest {
             .filter(|s| !s.is_empty());
         let provider = self
             .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let account_id = self
+            .account_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -82,6 +90,7 @@ impl Serialize for StartSessionRequest {
         let wire = StartSessionWire {
             project_id,
             provider,
+            account_id,
             purpose,
             title,
             input,

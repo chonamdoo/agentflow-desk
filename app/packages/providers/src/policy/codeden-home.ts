@@ -63,7 +63,8 @@ export function codedenCredentialCopies(ctx: PathContext): string[] {
 export function codedenSecretFolders(ctx: PathContext): string[] {
   const home = ctx.codedenHome;
   if (!home) return [];
-  return [pathApi(ctx).join(home, CODEDEN_MCP_CONFIG_DIR)];
+  const p = pathApi(ctx);
+  return [p.join(home, CODEDEN_MCP_CONFIG_DIR), p.join(home, "provider-profiles")];
 }
 
 /** The credential files, then the folders that hold them. */
@@ -161,8 +162,19 @@ export function touchesCodedenCredentials(target: string, ctx: PathContext): boo
   const win = isWin(ctx);
   // A wildcard reaches a secret folder's files when it matches a session folder or file in it.
   const inFolder = (f: string) => {
-    const start = `${slashes(f, ctx)}/${PRIVATE_MCP_FOLDER_PREFIX}`;
-    return wildcardMatchesSessionFile(glob, start, PRIVATE_MCP_CONFIG_NAME, win, literal);
+    const norm = slashes(f, ctx);
+    if (norm.endsWith(`/${CODEDEN_MCP_CONFIG_DIR}`)) {
+      const start = `${norm}/${PRIVATE_MCP_FOLDER_PREFIX}`;
+      return wildcardMatchesSessionFile(glob, start, PRIVATE_MCP_CONFIG_NAME, win, literal);
+    }
+    return (
+      pattern.test(norm) ||
+      pattern.test(`${norm}/acct_sample`) ||
+      pattern.test(`${norm}/acct_sample/auth.json`) ||
+      pattern.test(`${norm}/acct_sample/credentials.json`) ||
+      pattern.test(`${norm}/acct_sample/.credentials.json`) ||
+      pattern.test(`${norm}/acct_sample/oauth_creds.json`)
+    );
   };
   if (folders.some((f) => inFolder(f) === true)) return true;
   // Copies are numbered: a wildcard reaches them when it matches the start and some number.

@@ -15,8 +15,10 @@ import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { AgentEnvironmentSettings } from "./agent-environment";
 import { CustomModelSettings } from "./custom-models";
+import { FailoverChainEditor } from "./failover-chain-editor";
 import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-endpoint-settings";
 import { ModelVisibilitySettings } from "./model-visibility";
+import { ProviderAccountsSettings } from "./provider-accounts";
 import { ProviderHistorySettings } from "./provider-history";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 import { TokenSaverSettingsSection } from "./token-saver";
@@ -320,6 +322,8 @@ export function ProviderSettings() {
           />
         </SettingRow>
       </SettingsSection>
+      <ProviderAccountsSettings />
+      <FailoverChainEditor />
       <ModelVisibilitySettings />
       <CustomModelSettings />
       <HttpEndpointHostsSettings />

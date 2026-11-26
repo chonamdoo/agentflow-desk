@@ -26,7 +26,7 @@ import {
   P45DeliverableTypeSchema,
   Sha256HexSchema,
 } from "./bots/schemas";
-import { Id, Timestamp } from "./common";
+import { Id, ProviderId, Timestamp } from "./common";
 import { Artifact } from "./entities/artifact";
 import { Automation, AutomationRun } from "./entities/automation";
 import { InboxItem } from "./entities/inbox";
@@ -37,6 +37,7 @@ import { GITHUB_EVENT_PAYLOADS } from "./github";
 import { HostModeChangedPayload } from "./host-mode";
 import { ConflictRecord, Notice } from "./orchestration";
 import { PageVisibilitySchema } from "./p45-pages";
+import { ProviderAccountId } from "./provider-accounts";
 import { QaResultEvent } from "./qa";
 import { PtyId } from "./runner/commands";
 import { RunnerDeletedPayload, RunnerRecordRef, RunnerRegisteredPayload } from "./runners";
@@ -377,6 +378,25 @@ export const AGENT_EVENT_PREFIX = "agent.";
  * normalized `AgentEvent` as payload; the rest are domain events written by the server
  * in the same transaction as the projections they update.
  */
+export const ProviderFailoverEndpoint = z.object({
+  provider: ProviderId,
+  accountId: ProviderAccountId.optional(),
+  accountLabel: z.string().optional(),
+  model: z.string().optional(),
+});
+export type ProviderFailoverEndpoint = z.infer<typeof ProviderFailoverEndpoint>;
+
+export const ProviderFailoverPayload = z.object({
+  scope: z.enum(["role", "bot", "session", "af_prestart"]),
+  reason: z.enum(["usage_limit", "proactive_quota", "limit_reset", "all_exhausted"]),
+  from: ProviderFailoverEndpoint,
+  to: ProviderFailoverEndpoint.nullable(),
+  resetsAt: Timestamp.nullable(),
+  targetId: z.string().min(1),
+  projectId: Id.nullable(),
+});
+export type ProviderFailoverPayload = z.infer<typeof ProviderFailoverPayload>;
+
 export const EventEnvelope = z.discriminatedUnion("type", [
   // Agent events, from runners.
   agentEvent("session.updated", SessionUpdatedEvent),
@@ -520,6 +540,7 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("bot.browser.wall", BOT_EVENT_PAYLOADS["bot.browser.wall"]),
   globalEvent("host.mode_changed", HostModeChangedPayload),
   globalEvent("qa.result", QaResultEvent),
+  globalEvent("provider.failover", ProviderFailoverPayload),
 ]);
 export type EventEnvelope = z.infer<typeof EventEnvelope>;
 export type EventType = EventEnvelope["type"];

@@ -63,7 +63,7 @@ function scratchDir(): string {
 
 export async function probeAgy(
   exe: ResolvedCommand,
-  opts: { timeoutMs?: number; version?: string | null } = {},
+  opts: { timeoutMs?: number; version?: string | null; env?: Record<string, string> } = {},
 ): Promise<AgyProbe> {
   let stderr = "";
   try {
@@ -83,7 +83,7 @@ export async function probeAgy(
         args: AGY_ACP_ARGS,
         label: "Antigravity (agy)",
         clientInfo: agyClientInfo(opts.version),
-        env: { ...AGY_ENV_DEFAULTS },
+        env: { ...AGY_ENV_DEFAULTS, ...opts.env },
         envStripKeys: AGY_STRIP_ENV_KEYS,
         cwd: scratchDir(),
         timeoutMs: opts.timeoutMs ?? 20_000,

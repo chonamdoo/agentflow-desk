@@ -70,7 +70,10 @@ import type { AutomationPort, GithubPort } from "./orchestration/ports";
 import { afProjectView } from "./projects/af-projects";
 import { ProjectService } from "./projects/project-service";
 import { ProjectRedetector } from "./projects/redetector";
+import { ProviderAccountService } from "./providers/account-service";
 import { ProviderHistoryService } from "./providers/history";
+import { QuotaCooldownRegistry } from "./routing/quota-cooldown";
+import { QuotaFailoverCoordinator } from "./routing/quota-failover";
 import {
   isRemoteRunner,
   type RunnerPort,
@@ -186,6 +189,7 @@ export interface ServicesOptions {
   powerStateProvider?: PowerStateProvider;
   hostMode?: () => HostMode;
   extensionHost?: ExtensionHost;
+  getHostMode?: () => HostMode;
   log?: (message: string) => void;
 }
 
@@ -278,6 +282,8 @@ export interface AppServices {
   checksLoop: ChecksLoop;
   /** Hides CodeDen's conversations from providers' own apps (Settings → Providers). */
   providerHistory: ProviderHistoryService;
+  providerAccounts: ProviderAccountService;
+  quotaFailover: QuotaFailoverCoordinator;
   userHome: string;
   /** A session's files, on the server's disk or its runner's (`docs/remote-runners.md` §10). */
   workspaceFs(session: Session): WorkspaceFs;
@@ -290,11 +296,39 @@ export function createServices(opts: ServicesOptions): AppServices {
   const userHome = opts.userHome ?? homedir();
   const runners = opts.runners ?? singleRunner(opts.runner);
   const sandboxes = opts.sandboxes ?? noSandboxes(opts.db, opts.runner);
+  let setup: SetupService | undefined;
+  const cooldowns = new QuotaCooldownRegistry();
+  const usage = new UsageService({
+    db: opts.db,
+    store: opts.store,
+    settingsFile: join(opts.paths.home, "usage-settings.json"),
+    billing: async () => (setup?.lastStatus ? billingFromSetup(setup.lastStatus) : {}),
+    log: opts.log,
+  });
+  const providerAccounts = new ProviderAccountService({
+    db: opts.db,
+    home: opts.paths.home,
+    secrets: opts.secrets,
+    runner: opts.runner,
+    usage,
+    getHostMode: opts.getHostMode,
+    getCooldownUntil: (accountId) => cooldowns.cooldownUntil(accountId),
+  });
+  const quotaFailover = new QuotaFailoverCoordinator({
+    settings: () => opts.settings.get(),
+    accounts: () => providerAccounts.store.list(),
+    loadedProviders: () => opts.runner.providers(),
+    rateLimitWindows: () => usage.rateLimitWindows(),
+    cooldowns,
+    store: opts.store,
+  });
   const utility =
     opts.utility ??
     new ProviderUtilityService({
       settings: () => opts.settings.get(),
       oneShot: runnerOneShot(opts.runner),
+      quotaFailover,
+      resolveAccountEnv: (accountId) => providerAccounts.resolveAccountEnvForExecution(accountId),
     });
   const baseProjects = new ProjectService({
     db: opts.db,
@@ -369,6 +403,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     allowFakeAfScope: opts.allowFakeAfScope,
     resolveMarketplaceMcp: async (provider) =>
       (await mcpMarketplace?.resolveRuntimeMcpForProvider(provider)) ?? [],
+    resolveAccountEnv: (accountId) => providerAccounts.resolveAccountEnvForExecution(accountId),
     log: opts.log,
   });
   // Before the session service: a start in a project the start-up check hasn't reached checks it.
@@ -396,6 +431,14 @@ export function createServices(opts: ServicesOptions): AppServices {
     projectChecks: redetector,
     legacyGuard: opts.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD,
     home: opts.paths.home,
+    resolveDefaultAccountId: (providerId) => {
+      const list = providerAccounts.store
+        .list()
+        .filter((a) => a.enabled && !a.archivedAt && a.providerKind === providerId);
+      if (list.length === 0) return undefined;
+      list.sort((a, b) => a.priority - b.priority);
+      return list[0]?.id;
+    },
   });
   const checksLoop = new ChecksLoop({
     db: opts.db,
@@ -455,7 +498,7 @@ export function createServices(opts: ServicesOptions): AppServices {
   // The factory and issue triage share it, so both trust the same issue authors.
   const factoryGithub = opts.factory?.github ?? new GithubFactoryPort(github);
   const trustedAuthors = projectTrustedAuthors(projects);
-  const setup = new SetupService({
+  setup = new SetupService({
     exec,
     settings: opts.settings,
     // Tests that bring their own `exec` fake every CLI; the look-up goes through it too.
@@ -506,13 +549,6 @@ export function createServices(opts: ServicesOptions): AppServices {
     ...(opts.powerStateProvider === undefined ? { checkPowerWake: undefined } : {}),
     log: opts.log,
   });
-  const usage = new UsageService({
-    db: opts.db,
-    store: opts.store,
-    settingsFile: join(opts.paths.home, "usage-settings.json"),
-    billing: async () => (setup.lastStatus ? billingFromSetup(setup.lastStatus) : {}),
-    log: opts.log,
-  });
   const resolveAfStateRoot =
     opts.afRuntime?.invoker.resolveStateRoot ??
     (typeof afInvoker === "object" ? afInvoker.resolveStateRoot : undefined);
@@ -537,6 +573,9 @@ export function createServices(opts: ServicesOptions): AppServices {
     // The factory is created below; a role's fallback and the digest ask it when needed.
     readyProviders: async () =>
       (await factory.providerChoices()).flatMap((c) => (c.runnable ? [c.id] : [])),
+    rateLimitWindows: () => usage.rateLimitWindows(),
+    cooldowns,
+    accounts: () => providerAccounts.store.list(),
     factoryLoop: (projectId) => factory.loopSummary(projectId),
     projectionDb,
     resolveAfScope: (role, projectId) =>
@@ -659,6 +698,33 @@ export function createServices(opts: ServicesOptions): AppServices {
                 void opts.refreshBoard?.(new AbortController().signal).catch(() => undefined);
               }
             : undefined,
+          onProviderBackoffHint: ({ projectId, run, retryAtSec }) => {
+            const retryIso = retryAtSec > 0 ? new Date(retryAtSec * 1000).toISOString() : null;
+            const nowIso = new Date().toISOString();
+            inbox.put({
+              id: `af:backoff-hint:${projectId}:${run}`,
+              kind: "message",
+              status: "open",
+              priority: "low",
+              notify: "factory",
+              title: `실행 ${run} 프로바이더 사용량 한도 대기 중`,
+              body: retryIso
+                ? `예상 재개 시각(${retryIso})까지 대기 중입니다. 다른 계정으로 전환하려면 새 실행 시 자동 선택됩니다.`
+                : "프로바이더 사용량 한도로 대기 중입니다.",
+              projectId,
+              sessionId: null,
+              threadId: null,
+              itemId: null,
+              requestId: null,
+              issue: null,
+              pr: null,
+              automationRunId: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              resolvedAt: null,
+              resolution: null,
+            });
+          },
           exec,
           log: opts.log,
         })
@@ -755,6 +821,10 @@ export function createServices(opts: ServicesOptions): AppServices {
       inbox,
       settings: () => opts.settings.get(),
       send: (id, input) => sessions.send(id, { input, whenBusy: "queue" }, "codeden"),
+      handoff: (id, req) => (sessions as SessionService).handoff(id, req),
+      quotaFailover,
+      resolveAccountLabel: (accountId) =>
+        providerAccounts.store.list().find((a) => a.id === accountId)?.label,
       ...opts.autoRetry,
       log: opts.log,
     }),
@@ -768,6 +838,8 @@ export function createServices(opts: ServicesOptions): AppServices {
     github,
     orchestration,
     automations,
+    providerAccounts,
+    quotaFailover,
     userHome,
     questions,
     mcpTokens,

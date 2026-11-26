@@ -192,6 +192,7 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
     case "bot.browser.wall":
     case "host.mode_changed":
     case "qa.result":
+    case "provider.failover":
       return [];
     default: {
       const mutations = reduceAgentEvent(new DbProjectionReader(tx), e.sessionId, e.payload, e.ts);

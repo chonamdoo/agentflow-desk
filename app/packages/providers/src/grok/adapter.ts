@@ -8,7 +8,7 @@ import type { AcpModel } from "../acp/config";
 import { classifyAcpError } from "../acp/errors";
 import type { AcpAgentSpec } from "../acp/extensions";
 import { AcpFlavorAdapter, type AcpSessionLaunch } from "../acp/flavor-adapter";
-import { ProviderSessionError } from "../adapter";
+import { type DetectOptions, ProviderSessionError } from "../adapter";
 import type { ResolvedCommand } from "../util/exec";
 import { findExecutable, type LocateOptions } from "../util/locate";
 import { detectGrok, GROK_LOGIN_COMMAND, resolveGrokAuthMethod, XAI_API_KEY_ENV } from "./detect";
@@ -87,13 +87,15 @@ export class GrokAdapter extends AcpFlavorAdapter {
     return this.found;
   }
 
-  async detect(): Promise<ProviderStatus> {
+  async detect(opts?: DetectOptions): Promise<ProviderStatus> {
     this.found = undefined;
+    const xaiApiKey = opts?.env?.[XAI_API_KEY_ENV] ?? this.options.xaiApiKey;
     return detectGrok({
       ...(this.options.executable ? { executable: this.options.executable } : {}),
       ...(this.options.locate ? { locate: this.options.locate } : {}),
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
-      ...(this.options.xaiApiKey ? { xaiApiKey: this.options.xaiApiKey } : {}),
+      ...(xaiApiKey ? { xaiApiKey } : {}),
+      ...(opts?.env ? { env: { ...process.env, ...opts.env } } : {}),
       probe: (exe) => {
         this.found = exe;
         return this.probe(exe);

@@ -146,7 +146,19 @@ export class ServerConnection implements McpLinkChannel {
         } catch (error) {
           const code = error instanceof CommandError ? error.code : "command_failed";
           const message = error instanceof Error ? error.message : String(error);
-          this.send({ type: "result", id: msg.id, ok: false, error: { code, message } });
+          const kind = error instanceof CommandError ? error.kind : undefined;
+          const retryAt = error instanceof CommandError ? error.retryAt : undefined;
+          this.send({
+            type: "result",
+            id: msg.id,
+            ok: false,
+            error: {
+              code,
+              message,
+              ...(kind ? { kind } : {}),
+              ...(retryAt ? { retryAt } : {}),
+            },
+          });
         }
         return;
       case "mcp.response":

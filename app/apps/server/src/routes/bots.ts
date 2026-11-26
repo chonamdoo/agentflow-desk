@@ -92,6 +92,7 @@ import {
   type BotMediaExecutionOptions,
   BotModelExecutionError,
   type BotModelExecutor,
+  type CreateRunnerBotModelExecutorOptions,
   createCompositeBotModelExecutor,
   createRunnerBotModelExecutor,
   executeBotRunLive,
@@ -206,6 +207,8 @@ export interface BotsRoutesDeps {
   readonly resolveHostRunner?: (hostId: string) => RunnerPort | null | undefined;
   readonly onRoutineScheduleUpdated?: (entry: RoutineScheduleEntry) => void;
   readonly settings?: Pick<SettingsStore, "get">;
+  readonly quotaFailover?: CreateRunnerBotModelExecutorOptions["quotaFailover"];
+  readonly resolveAccountEnv?: CreateRunnerBotModelExecutorOptions["resolveAccountEnv"];
   readonly projectionDb?: ProjectionDb | null | (() => ProjectionDb | null | undefined);
   readonly projectCatalog?: ProjectCatalogPort;
   readonly actionExecutor?: BotActionExecutor;
@@ -1825,6 +1828,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
     const runnerExecutor = createRunnerBotModelExecutor(runner, {
       ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
       ...(deps.mcpTokens ? { mcpTokens: deps.mcpTokens } : {}),
+      ...(deps.quotaFailover ? { quotaFailover: deps.quotaFailover } : {}),
+      ...(deps.resolveAccountEnv ? { resolveAccountEnv: deps.resolveAccountEnv } : {}),
     });
     const httpTextExecutor = deps.secrets
       ? createHttpTextBotModelExecutor({

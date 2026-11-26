@@ -29,6 +29,7 @@ pub mod inbox;
 pub mod liveness;
 pub mod mcp;
 pub mod mcp_marketplace;
+pub mod provider_accounts;
 pub mod pty;
 pub mod qa;
 pub mod realtime;
@@ -132,6 +133,14 @@ pub use mcp_marketplace::{
     McpMarketplaceTestInstallResponse, McpMarketplaceTestServerInfo, McpMarketplaceToggleRequest,
     McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec, McpServerTestResult,
     McpTestTool,
+};
+pub use provider_accounts::{
+    AccountAuthState, AccountLoginCommandResponse, AccountQuotaSnapshot, AutoFailoverScopes,
+    CreateProviderAccountRequest, FailoverModelRef, HostCompatibility, HostDeploymentKind,
+    ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
+    ProviderAccountWithStatus, ProviderAccountsListResponse, ProviderFailoverEndpoint,
+    ProviderFailoverEvent, RateLimitWindow, RateLimitsResponse, UpdateProviderAccountRequest,
+    parse_provider_failover_event,
 };
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,

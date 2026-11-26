@@ -2,22 +2,26 @@ import {
   type AfScope,
   isActiveSession,
   type QueuedMessage,
+  type RateLimitWindow,
+  type ReasoningEffort,
   type RoleSessionsRef,
   type Session,
   type Settings,
   StartSessionRequest,
 } from "@codeden/contracts";
+import { isAfdeskBOff } from "../../afdesk-flags";
 import type { Db } from "../../db/client";
 import type { SettingsStore } from "../../settings-store";
 import { conflict, ServiceError } from "../errors";
 import type { InboxService } from "../inbox-service";
 import { projectDefaultProvider } from "../projects/project-config";
 import type { ProjectService } from "../projects/project-service";
+import { isWindowExhausted } from "../routing/quota-cooldown";
 import type { RunnerPort } from "../runner-port";
 import { assertProjectActive } from "../sessions/archived-project";
 import type { SessionRepo, StoredStartMeta } from "../sessions/repo";
 import type { SessionService } from "../sessions/session-service";
-import { limitReset, type RoleFallback } from "./role-fallback";
+import { afterLimit, limitReset, pickFallbackTarget, type RoleFallback } from "./role-fallback";
 import { freshRefusal, isOpenRequest } from "./role-fresh";
 import { allRoleSessionIds, findRoleSession, roleSessionRefs } from "./role-queries";
 
@@ -32,6 +36,9 @@ export type ReplaceReason = "moved" | "fresh" | "limit" | "reset";
 /** A fallback after a usage limit: the provider that takes over, and the message to send again. */
 export interface FallbackPlan {
   provider: string;
+  model?: string;
+  effort?: ReasoningEffort;
+  accountId?: string;
   fallback: RoleFallback;
   /** The message of the turn that failed, sent first on the new session. */
   first?: Pick<QueuedMessage, "input" | "from">;
@@ -97,6 +104,7 @@ export class RoleSessions {
         role: OrchestrationRole,
         projectId: string | null,
       ) => Promise<AfScope | undefined>;
+      rateLimitWindows?: () => readonly RateLimitWindow[];
       now?: () => number;
       log?: (message: string) => void;
     },
@@ -207,10 +215,76 @@ export class RoleSessions {
     if (isActiveSession(session) || this.deps.sessions.isDelivering(session.id)) return null;
     if (this.moveTarget(session) !== null) return MOVED;
     const fallback = this.deps.repo.find(session.id)?.startMeta?.fallback;
-    if (!fallback || !this.deps.runner.isConnected()) return null;
-    if (this.deps.settings.get().providers.disabled.includes(fallback.home)) return null;
-    if (!limitReset(fallback, this.deps.now?.() ?? Date.now())) return null;
+    if (!fallback || !this.deps.runner.isConnected()) return this.proactiveSwitchPlan(session);
+    const providerSettings = this.deps.settings.get().providers;
+    if (providerSettings.returnOnReset === false) return null;
+    if (providerSettings.disabled.includes(fallback.home)) return null;
+    if (!limitReset(fallback, this.deps.now?.() ?? Date.now())) {
+      return this.proactiveSwitchPlan(session);
+    }
     return { why: "reset", provider: fallback.home };
+  }
+
+  private proactiveSwitchPlan(session: Session): Replacement | null {
+    if (isAfdeskBOff() || !this.deps.runner.isConnected()) return null;
+    const settings = this.deps.settings.get().providers;
+    if (!settings.autoSwitchOnLimit || !settings.autoFailoverScopes.roles) return null;
+    const windows = this.deps.rateLimitWindows?.() ?? [];
+    if (windows.length === 0) return null;
+    const now = this.deps.now?.() ?? Date.now();
+    const limitedMap: Record<string, string> = {};
+    let currentExhaustedReset: string | null = null;
+    for (const w of windows) {
+      if (!isWindowExhausted(w)) continue;
+      const until = w.resetsAt ?? new Date(now + settings.failoverCooldownMs).toISOString();
+      const key = w.accountId ?? w.provider;
+      limitedMap[key] = until;
+      if (!w.accountId || w.accountId === `default:${w.provider}`) {
+        limitedMap[w.provider] = until;
+      }
+      const matchesSession = session.accountId
+        ? key === session.accountId
+        : w.provider === session.provider;
+      if (matchesSession) {
+        currentExhaustedReset = w.resetsAt ?? until;
+      }
+    }
+    if (!currentExhaustedReset) return null;
+    const roleSlot = session.role as OrchestrationRole;
+    const disabled = new Set(settings.disabled);
+    const project = session.projectId ? this.deps.projects.get(session.projectId) : null;
+    const target = pickFallbackTarget({
+      preferred: [
+        ...(session.projectId
+          ? (settings.projects?.[session.projectId]?.[roleSlot]?.fallback ?? [])
+          : []),
+        ...(settings.fallbacks?.[roleSlot] ?? []),
+        ...settings.failoverChain,
+        settings[roleSlot].provider,
+        project && projectDefaultProvider(project),
+        settings.agent.provider,
+      ],
+      providers: this.deps.runner.providers().filter((p) => !disabled.has(p.id)),
+      ready: null,
+      limited: limitedMap,
+      now,
+    });
+    if (
+      !target ||
+      (target.provider === session.provider &&
+        (target.accountId ?? null) === (session.accountId ?? null))
+    ) {
+      return null;
+    }
+    const earlier = this.deps.repo.find(session.id)?.startMeta?.fallback ?? null;
+    return {
+      why: "limit",
+      provider: target.provider,
+      ...(target.model ? { model: target.model } : {}),
+      ...(target.effort ? { effort: target.effort } : {}),
+      ...(target.accountId ? { accountId: target.accountId } : {}),
+      fallback: afterLimit(earlier, session.provider, currentExhaustedReset, now),
+    };
   }
 
   /**
@@ -438,6 +512,9 @@ export class RoleSessions {
         !this.deps.settings.get().providers.disabled.includes(plan.provider) && {
           provider: plan.provider,
         }),
+      ...(plan.accountId ? { accountId: plan.accountId } : {}),
+      ...(plan.model ? { model: plan.model } : {}),
+      ...(plan.effort ? { effort: plan.effort } : {}),
       ...(afScope ? { afScope } : {}),
     });
     const result = await this.deps.sessions.start(request);

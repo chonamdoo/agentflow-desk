@@ -4,7 +4,12 @@ import type {
   ProviderStatus,
   SessionOptions,
 } from "@codeden/contracts";
-import type { ProviderAdapter, ProviderSession, RefreshModelsOptions } from "../adapter";
+import type {
+  DetectOptions,
+  ProviderAdapter,
+  ProviderSession,
+  RefreshModelsOptions,
+} from "../adapter";
 import { executableFingerprint, ModelFreshness } from "../freshness";
 import { ModelCatalog } from "../models";
 import type { ResolvedCommand } from "../util/exec";
@@ -87,10 +92,10 @@ export class OpenCodeAdapter implements ProviderAdapter {
    * Finds a working copy (validating each one, so a broken shim never wins), then probes it
    * for providers; the probe also refreshes the models.
    */
-  detect(): Promise<ProviderStatus> {
+  detect(opts?: DetectOptions): Promise<ProviderStatus> {
     return detectOpenCode({
       ...(this.options.executable ? { executable: this.options.executable } : {}),
-      probe: (exe) => this.probe(exe),
+      probe: (exe) => this.probe(exe, opts?.env),
     });
   }
 
@@ -160,17 +165,21 @@ export class OpenCodeAdapter implements ProviderAdapter {
     return new OpenCodeUtilityModel(() => this.executable(), this.options.catalog);
   }
 
-  private probeOptions() {
+  private probeOptions(env?: Record<string, string>) {
     return {
       timeoutMs: this.options.probeTimeoutMs,
       modelWaitMs: this.options.modelWaitMs,
       modelPollIntervalMs: this.options.modelPollIntervalMs,
       ...(this.options.catalog ? { catalog: this.options.catalog } : {}),
+      ...(env ? { env } : {}),
     };
   }
 
   /** One probe at a time; its models replace the catalog. Rejects on failure. */
-  private probe(exe: ResolvedCommand): Promise<OpenCodeProbe> {
+  private probe(exe: ResolvedCommand, env?: Record<string, string>): Promise<OpenCodeProbe> {
+    if (env) {
+      return probeOpenCode(exe, this.probeOptions(env));
+    }
     this.probing ??= probeOpenCode(exe, this.probeOptions())
       .then(
         (result) => {

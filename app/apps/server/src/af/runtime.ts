@@ -2,7 +2,11 @@ import { type Exec, runTool } from "../services/exec";
 import type { SettingsStore } from "../settings-store";
 import { AfAttachLoop, type AfAttachLoopDeps, type AfAttachLoopOptions } from "./attach-loop";
 import { AfConflictTracker } from "./conflict";
-import { AfProgressLoop, type AfProgressLoopOptions } from "./progress-loop";
+import {
+  AfProgressLoop,
+  type AfProgressLoopDeps,
+  type AfProgressLoopOptions,
+} from "./progress-loop";
 import { AfQueueLoop } from "./queue-loop";
 
 export type CreateAfRuntimeOptions = AfAttachLoopDeps &
@@ -20,6 +24,7 @@ export type CreateAfRuntimeOptions = AfAttachLoopDeps &
     readonly getRunningWorkerTurnStartedAt?: (project: string, run: string) => number | null;
     readonly onProgressCompleted?: () => void;
     readonly onDeadlineChanged?: () => void;
+    readonly onProviderBackoffHint?: AfProgressLoopDeps["onProviderBackoffHint"];
     readonly conflictIntervalMs?: number;
     readonly onConflictsUpdated?: () => void;
     readonly userHome?: string;
@@ -36,6 +41,7 @@ export function createAfRuntime(options: CreateAfRuntimeOptions) {
     getRunningWorkerTurnStartedAt,
     onProgressCompleted,
     onDeadlineChanged,
+    onProviderBackoffHint,
     conflictIntervalMs,
     onConflictsUpdated,
     localHostId,
@@ -64,6 +70,7 @@ export function createAfRuntime(options: CreateAfRuntimeOptions) {
       getRunningWorkerTurnStartedAt,
       onProgressCompleted,
       onDeadlineChanged: onDeadlineChanged ?? options.onBackoffChanged,
+      onProviderBackoffHint,
       log: options.log,
     },
     {

@@ -16,6 +16,7 @@ import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { startReadAloud } from "@/lib/voice/read-aloud";
 import { useLocaleStore } from "@/stores/locale";
+import { describeProviderFailover } from "./failover-toast";
 import { useAttention } from "./use-attention";
 
 const blockingVerb: Partial<Record<InboxItem["kind"], string>> = {
@@ -54,6 +55,17 @@ export function LiveEffects() {
 
   useEffect(() => {
     return onLiveEvent((env) => {
+      if (env.type === "provider.failover") {
+        const view = describeProviderFailover(env.payload);
+        const show = view.tone === "warning" ? toast.warning : toast.info;
+        show(view.title, {
+          id: view.id,
+          description: view.description,
+          duration: UPDATE_TOAST_MS,
+          action: { label: "설정 열기", onClick: () => void navigate({ to: "/settings" }) },
+        });
+        return;
+      }
       if (env.type !== "inbox.created") return;
       const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
       if (!snap) return;

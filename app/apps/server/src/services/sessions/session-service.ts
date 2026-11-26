@@ -101,6 +101,7 @@ export interface SessionServiceDeps extends RunnerDeps {
   projectChecks?: Pick<ProjectRedetector, "current">;
   legacyGuard?: AfLegacyRouteGuard;
   home?: string;
+  resolveDefaultAccountId?: (providerId: string) => string | undefined;
 }
 
 /** What the session service needs from the checks loop (`ChecksLoop`). */
@@ -1054,6 +1055,7 @@ export class SessionService {
     if (req.planMode !== undefined) this.assertPlanModeSupported(req.role, provider);
     const afRun = req.af_run ?? req.afScope?.run;
     const everydayCwd = isEveryday ? ensureEverydayWorkspace(this.deps.home ?? homedir()) : null;
+    const resolvedAccountId = req.accountId ?? this.deps.resolveDefaultAccountId?.(provider);
     return {
       id: randomUUID(),
       projectId: req.projectId,
@@ -1067,6 +1069,7 @@ export class SessionService {
       progress: null,
       title: req.title ?? null,
       provider,
+      ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
       model: req.model ?? defaults.model,
       effort: req.effort ?? defaults.effort,
       autonomy,

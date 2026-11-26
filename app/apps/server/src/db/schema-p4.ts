@@ -10,6 +10,7 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/sqlite-core";
+import { providerAccounts } from "./schema-provider-accounts";
 
 const GENESIS_EVENT_SHA256 = "0".repeat(64);
 
@@ -23,6 +24,7 @@ export const providerBindings = sqliteTable(
     vaultRef: text("vault_ref"),
     endpoint: text("endpoint"),
     adapter: text("adapter"),
+    accountId: text("account_id").references(() => providerAccounts.id),
   },
   (t) => [
     check(
