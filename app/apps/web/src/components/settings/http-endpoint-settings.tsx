@@ -1,41 +1,69 @@
-import { HttpEndpointHostSchema, ProviderSecretKey } from "@codeden/contracts";
+import { HttpEndpointHostSchema, ProviderSecretKey, type Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plus, X } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { snapshotKey } from "@/lib/queries";
 import { SecretField, secretsKey, useSecrets } from "./secret-field";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 export function HttpEndpointHostsSettings() {
-  const { settings, update } = useSettings();
+  const { settings, updateAsync, isPending } = useSettings();
+  const queryClient = useQueryClient();
   const { t } = useI18n();
   const hosts = settings.providers.httpEndpointHosts;
   const [hostInput, setHostInput] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [mutating, setMutating] = useState(false);
+  const mutatingRef = useRef(false);
+  const isMutating = isPending || mutating;
+
+  const getCommittedHosts = (): readonly string[] =>
+    queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.providers.httpEndpointHosts ?? hosts;
+
+  const commitHosts = async (nextHosts: string[], onSuccess?: () => void) => {
+    if (mutatingRef.current || isPending) return;
+    mutatingRef.current = true;
+    setMutating(true);
+    try {
+      await updateAsync({ providers: { httpEndpointHosts: nextHosts } });
+      onSuccess?.();
+    } catch {
+      // useSettings surfaces error toasts via its mutation onError handler.
+    } finally {
+      mutatingRef.current = false;
+      setMutating(false);
+    }
+  };
 
   const handleAdd = (event: FormEvent) => {
     event.preventDefault();
+    if (mutatingRef.current || isPending) return;
     const candidate = hostInput.trim();
     const parsed = HttpEndpointHostSchema.safeParse(candidate);
     if (!parsed.success) {
       setError(t("settings.httpHosts.invalidError"));
       return;
     }
-    if (hosts.includes(parsed.data)) {
+    const committedHosts = getCommittedHosts();
+    if (committedHosts.includes(parsed.data)) {
       setError(t("settings.httpHosts.duplicateError", { host: parsed.data }));
       return;
     }
-    update({ providers: { httpEndpointHosts: [...hosts, parsed.data] } });
-    setHostInput("");
     setError(null);
+    void commitHosts([...committedHosts, parsed.data], () => {
+      setHostInput("");
+    });
   };
 
   const handleRemove = (host: string) => {
-    update({ providers: { httpEndpointHosts: hosts.filter((entry) => entry !== host) } });
+    if (mutatingRef.current || isPending) return;
+    const committedHosts = getCommittedHosts();
+    void commitHosts(committedHosts.filter((entry) => entry !== host));
   };
 
   return (
@@ -65,9 +93,10 @@ export function HttpEndpointHostsSettings() {
                   <span>{host}</span>
                   <button
                     type="button"
+                    disabled={isMutating}
                     aria-label={t("settings.httpHosts.removeAria", { host })}
                     onClick={() => handleRemove(host)}
-                    className="rounded text-muted-foreground hover:text-foreground"
+                    className="rounded text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <X className="size-3" aria-hidden />
                   </button>
@@ -92,6 +121,7 @@ export function HttpEndpointHostsSettings() {
               type="submit"
               variant="outline"
               size="sm"
+              disabled={isMutating}
               data-testid="http-endpoint-host-add"
               className="h-8 gap-1 text-xs"
             >
@@ -135,12 +165,13 @@ export function ProviderSecretKeysSettings() {
   const [slug, setSlug] = useState("");
   const [secretValue, setSecretValue] = useState("");
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [lastSavedKey, setLastSavedKey] = useState<ProviderSecretKey | null>(null);
 
   const handleAddKey = async (event: FormEvent) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || savingRef.current) return;
     const candidateKey = `provider.${slug.trim()}.apiKey`;
     const parsedKey = ProviderSecretKey.safeParse(candidateKey);
     if (!parsedKey.success) {
@@ -152,6 +183,7 @@ export function ProviderSecretKeysSettings() {
       setError(t("settings.providerKeys.emptyValue"));
       return;
     }
+    savingRef.current = true;
     setError(null);
     setLastSavedKey(null);
     setSecretValue("");
@@ -173,6 +205,7 @@ export function ProviderSecretKeysSettings() {
       setError(description);
       toast.error(t("settings.providerKeys.saveError"), { description });
     } finally {
+      savingRef.current = false;
       setSecretValue("");
       setSaving(false);
     }
@@ -220,6 +253,7 @@ export function ProviderSecretKeysSettings() {
           <form onSubmit={handleAddKey} className="flex flex-wrap items-center gap-2">
             <Input
               value={slug}
+              disabled={saving}
               onChange={(event) => {
                 setSlug(event.target.value);
                 setError(null);
@@ -235,6 +269,7 @@ export function ProviderSecretKeysSettings() {
               type="password"
               autoComplete="off"
               value={secretValue}
+              disabled={saving}
               onChange={(event) => {
                 setSecretValue(event.target.value);
                 setError(null);
