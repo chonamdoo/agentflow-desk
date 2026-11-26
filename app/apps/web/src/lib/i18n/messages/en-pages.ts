@@ -396,7 +396,7 @@ export const enPages = {
   "bots.routing.err.saveStepsFailed": "Failed to save route steps.",
   "bots.gallery.title": "Recommended bot packs ({count})",
   "bots.gallery.subtitle": "Added in safe mode with scheduled routines paused at start.",
-  "bots.gallery.templatesBtn": "17 template gallery",
+  "bots.gallery.templatesBtn": "{count} template gallery",
   "bots.gallery.loading": "Loading…",
   "bots.gallery.safeModeBadge": "Safe mode install",
   "bots.gallery.addBtn": "Add",

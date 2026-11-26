@@ -13,6 +13,7 @@ import {
   computeAfRunArtifactSha256,
   computeAfRunCompositeSha256,
 } from "../bots/af-delegation/af-delegation";
+import { resolveDelegationHostCapabilities } from "../bots/af-delegation/delegation-capabilities";
 import { DESK_SERVER_LOCK_FILENAME } from "../bots/backup/backup-constants-and-schemas";
 import { restoreEncryptedBackup } from "../bots/backup/encrypted-backup";
 import { createApprovalRequestRecord } from "../bots/core/bot-approvals-store";
@@ -132,6 +133,7 @@ describe("bots HTTP routes & actor boundaries", () => {
 
       const roGetPaths = [
         "/status",
+        "/delegation/capabilities",
         "/",
         "/packs",
         "/approvals",
@@ -2631,6 +2633,90 @@ describe("bots HTTP routes & actor boundaries", () => {
       expect(capturedCommands[1]?.mcpToken).toBeUndefined();
     } finally {
       h.close();
+    }
+  });
+
+  it("GET /delegation/capabilities exposes separated managed vs reviewer availability and ADR-0002 C-2 providers", async () => {
+    const opened = openDatabase(":memory:");
+    try {
+      const macRoutes = createBotsRoutes({
+        db: opened.client,
+        resolveActor: resolveBotRouteActor,
+        probeDelegationCapabilities: () =>
+          resolveDelegationHostCapabilities({
+            platform: "darwin",
+            seatbeltAvailable: true,
+          }),
+      });
+
+      const unauth = await macRoutes.request("/delegation/capabilities", undefined, REMOTE_ENV);
+      expect(unauth.status).toBe(401);
+
+      const macRes = await macRoutes.request("/delegation/capabilities", undefined, LOOPBACK_ENV);
+      expect(macRes.status).toBe(200);
+      const macBody = (await macRes.json()) as {
+        managed: { supported: boolean; requiredMechanism: string; reasonCode: string };
+        reviewer: { supported: boolean; mechanism: string; reasonCode: string };
+        allowedCodingProviders: string[];
+        defaultComposition: string;
+      };
+      expect(macBody.managed).toMatchObject({
+        supported: false,
+        requiredMechanism: "landlock",
+        reasonCode: "unsupported_platform",
+      });
+      expect(macBody.reviewer).toMatchObject({
+        supported: true,
+        mechanism: "seatbelt",
+        reasonCode: "supported",
+      });
+      expect(macBody.allowedCodingProviders).toEqual(["claude", "codex"]);
+      expect(macBody.defaultComposition).toBe("core-stage1@1");
+
+      const linuxRoutes = createBotsRoutes({
+        db: opened.client,
+        resolveActor: resolveBotRouteActor,
+        probeDelegationCapabilities: () =>
+          resolveDelegationHostCapabilities({
+            platform: "linux",
+            landlockAbi: 6,
+            doctorContainment: "landlock",
+          }),
+      });
+      const roReq = new Request("http://127.0.0.1/delegation/capabilities", { method: "GET" });
+      setRequestMobileSession(roReq, { id: "mob-ro-cap", scope: "mobile:readonly" });
+      const linuxRes = await linuxRoutes.request(roReq, undefined, REMOTE_ENV);
+      expect(linuxRes.status).toBe(200);
+      const linuxBody = (await linuxRes.json()) as typeof macBody;
+      expect(linuxBody.managed).toMatchObject({
+        supported: true,
+        requiredMechanism: "landlock",
+        reasonCode: "supported",
+      });
+      expect(linuxBody.reviewer).toMatchObject({
+        supported: true,
+        mechanism: "landlock",
+        reasonCode: "supported",
+      });
+      expect(linuxBody.allowedCodingProviders).toEqual(["claude", "codex"]);
+
+      const reservedRes = await macRoutes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            botId: "delegation",
+            slug: "delegation-bot",
+            displayName: "Reserved Check",
+            role: "coding",
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(reservedRes.status).toBe(400);
+    } finally {
+      opened.close();
     }
   });
 });

@@ -26,6 +26,8 @@ export interface BotPackGalleryProps {
   readonly initialTemplatesData?: BotTemplatesResponse | null;
 }
 
+const DEFAULT_BUILTIN_TEMPLATE_COUNT = 25;
+
 export function BotPackGallery({
   packs,
   selectedBotId = null,
@@ -113,6 +115,8 @@ export function BotPackGallery({
 
   if (packs.length === 0 && !initialTemplatesData) return null;
 
+  const templateCount = templatesData?.templates.length || DEFAULT_BUILTIN_TEMPLATE_COUNT;
+
   return (
     <section
       data-testid="bot-pack-gallery"
@@ -135,7 +139,9 @@ export function BotPackGallery({
             }}
             className={AF_BTN_ACTION}
           >
-            {loadingTemplates ? t("bots.gallery.loading") : t("bots.gallery.templatesBtn")}
+            {loadingTemplates
+              ? t("bots.gallery.loading")
+              : t("bots.gallery.templatesBtn", { count: templateCount })}
           </button>
           <ToneBadge tone="needs" glyph="shield">
             {t("bots.gallery.safeModeBadge")}

@@ -135,6 +135,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     const gallery = screen.getByTestId("bot-pack-gallery");
     expect(gallery.textContent).toContain("추천 봇 팩 (8)");
     expect(gallery.textContent).toContain("안전 모드 추가");
+    expect(screen.getByTestId("open-templates-gallery-btn").textContent).toBe("25개 템플릿 갤러리");
 
     for (const id of BUILTIN_BOT_PACK_IDS) {
       const card = screen.getByTestId(`scenario-pack-card-${id}`);
@@ -148,6 +149,9 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
 
     expect(gallery.textContent).toContain("Recommended bot packs (8)");
     expect(gallery.textContent).toContain("Safe mode install");
+    expect(screen.getByTestId("open-templates-gallery-btn").textContent).toBe(
+      "25 template gallery",
+    );
     for (const id of BUILTIN_BOT_PACK_IDS) {
       const card = screen.getByTestId(`scenario-pack-card-${id}`);
       expect(card.textContent).toContain(ORIGINAL_BUILTIN_EN_TITLES[id]);

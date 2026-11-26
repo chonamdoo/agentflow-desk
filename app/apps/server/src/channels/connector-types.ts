@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { checkEgressIp, EgressIpError } from "@codeden/providers";
 import { z } from "zod";
 import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import {
@@ -9,6 +10,7 @@ import {
   assertLexicalDestinationAllowed,
   createSafeEgressGuard,
   type DnsResolveAll,
+  SsrfBlockedError,
 } from "../security/ssrf-policy";
 import type { ChannelActionTicket } from "./action-tickets";
 import type { RawInboundChannelPayload } from "./command-gate";
@@ -401,6 +403,14 @@ export function createDefaultMessengerTransport(
         "invalid_connector_endpoint",
         "Messenger API URL must use https:",
       );
+    }
+    for (const addr of validated.addresses) {
+      try {
+        checkEgressIp(addr.address, false);
+      } catch (err) {
+        const reason = err instanceof EgressIpError ? err.code : "invalid_ip";
+        throw new SsrfBlockedError(reason);
+      }
     }
     const guard = createSafeEgressGuard([validated], ssrfOpts);
     if (opts.fetchImpl) {

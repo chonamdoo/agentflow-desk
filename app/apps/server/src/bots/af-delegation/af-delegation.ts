@@ -20,7 +20,7 @@ function assertVitestOnly(): void {
   }
 }
 
-const AF_SCOPED_WORKER_PROVIDERS = ["claude", "codex"] as const;
+export const AF_SCOPED_WORKER_PROVIDERS = ["claude", "codex"] as const;
 export type AfScopedWorkerProvider = (typeof AF_SCOPED_WORKER_PROVIDERS)[number];
 export const DEFAULT_AF_DELEGATION_COMPOSITION = "core-stage1@1";
 

@@ -419,6 +419,7 @@ async function startServerWithLock(
   }
   botRunDriver.reconcileUncertainMediaRuns();
   botPlatform.setTriggerRunQueuedHandler(() => {
+    if (!botRunDriver.isRunning()) return;
     void botRunDriver.drainOnce();
   });
   const afStarted = af.start();

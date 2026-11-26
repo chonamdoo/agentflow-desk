@@ -25,6 +25,15 @@ import { scopeTierForProvider } from "@codeden/providers";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import type { ProjectionDb } from "../af/projection-db";
+import {
+  AF_SCOPED_WORKER_PROVIDERS,
+  DEFAULT_AF_DELEGATION_COMPOSITION,
+} from "../bots/af-delegation/af-delegation";
+import {
+  type AfDelegationHostCapabilities,
+  type HostContainmentMechanism,
+  probeDelegationHostCapabilities,
+} from "../bots/af-delegation/delegation-capabilities";
 import { isNonExternalAgentProvider } from "../bots/board/work-board-service";
 import { SqliteEstopStore } from "../bots/box/harness-gate";
 import { TakeoverTransitionError } from "../bots/computer/takeover-fsm";
@@ -169,8 +178,14 @@ export interface BotsRoutesDeps {
   readonly projectionDb?: ProjectionDb | null | (() => ProjectionDb | null | undefined);
   readonly homeDir?: string;
   readonly getDoctorScope?: () =>
-    | { readonly grade?: string; readonly containment?: string }
+    | {
+        readonly grade?: string;
+        readonly containment?: string;
+        readonly landlockAbi?: number | null;
+        readonly landlock_abi?: number | null;
+      }
     | undefined;
+  readonly probeDelegationCapabilities?: () => AfDelegationHostCapabilities;
   readonly dryRunPrecheck?: (input: {
     readonly botId: string;
     readonly routineId: string;
@@ -206,6 +221,7 @@ const RESERVED_BOT_SUBPATHS = new Set<string>([
   "approvals",
   "estop",
   "tickets",
+  "delegation",
   "delegations",
   "workspace",
   "library",
@@ -1853,6 +1869,35 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         takeoverState: deps.botPlatform?.takeover.getState() ?? null,
         activeBrokerGrants: deps.botPlatform?.credentialBroker.activeGrantCount() ?? 0,
         afBridgeReady: Boolean(deps.botPlatform?.afBridge),
+      });
+    })
+    .get("/delegation/capabilities", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      const doctor = deps.getDoctorScope?.();
+      const doctorContainment: HostContainmentMechanism | null =
+        doctor?.containment === "landlock" ||
+        doctor?.containment === "seatbelt" ||
+        doctor?.containment === "none"
+          ? doctor.containment
+          : null;
+      const doctorLandlockAbi =
+        typeof doctor?.landlockAbi === "number"
+          ? doctor.landlockAbi
+          : typeof doctor?.landlock_abi === "number"
+            ? doctor.landlock_abi
+            : null;
+      const capabilities = deps.probeDelegationCapabilities
+        ? deps.probeDelegationCapabilities()
+        : probeDelegationHostCapabilities({
+            doctorContainment,
+            ...(doctorLandlockAbi !== null ? { readLandlockAbi: () => doctorLandlockAbi } : {}),
+          });
+      return c.json({
+        managed: capabilities.managed,
+        reviewer: capabilities.reviewer,
+        allowedCodingProviders: [...AF_SCOPED_WORKER_PROVIDERS],
+        defaultComposition: DEFAULT_AF_DELEGATION_COMPOSITION,
       });
     })
     .route(

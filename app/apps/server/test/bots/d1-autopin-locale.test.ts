@@ -317,7 +317,7 @@ describe("D1 Server: Builtin Skill Auto-Pin & Korean UI Locale Instructions", ()
       expect(botStore.getBot(depBotId)?.autonomyLevel).toBe(0);
       expect(botStore.getBot(depBotId)?.bindingId).toBeNull();
       expect(catalogStore.listSkillsForBot(depBotId).map((s) => s.skillId)).toEqual([
-        "status-brief",
+        "dependency-upgrade",
       ]);
       const routineRows = db
         .prepare("SELECT state FROM trigger_routine_state WHERE bot_id = ?")
@@ -473,7 +473,7 @@ describe("D1 Server: Builtin Skill Auto-Pin & Korean UI Locale Instructions", ()
       const botId = ((await res.commitRes.json()) as { botId: string }).botId;
       const catalogStore = new SkillCatalogStore(db, { skipSchemaInit: true });
       expect(catalogStore.listSkillsForBot(botId).map((s) => s.skillId)).toEqual([
-        "pr-review-checklist",
+        "coding-af-delegate",
       ]);
     } finally {
       opened.close();
