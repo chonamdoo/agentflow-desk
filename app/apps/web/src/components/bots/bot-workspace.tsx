@@ -1704,9 +1704,9 @@ export function BotWorkspace({
             <form
               data-testid="bot-run-form"
               onSubmit={handleDirectRunSubmit}
-              className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+              className="flex flex-col rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]"
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
                 <div className="flex items-center gap-2">
                   <p className="text-xs font-semibold text-foreground">메시지 · 작업 요청</p>
                   <button
@@ -1729,61 +1729,63 @@ export function BotWorkspace({
                   </ToneBadge>
                 ) : null}
               </div>
-              <div className="relative">
-                {slashMenuOpen && (
-                  <SuggestionMenu
-                    id={slashListId}
-                    title="명령어 및 스킬"
-                    items={slashSuggestions}
-                    active={clampedSlashActive}
-                    onHover={setSlashActive}
-                    onPick={handlePickSlashSuggestion}
+              <div className="px-3.5">
+                <div className="relative w-full">
+                  {slashMenuOpen && (
+                    <SuggestionMenu
+                      id={slashListId}
+                      title="명령어 및 스킬"
+                      items={slashSuggestions}
+                      active={clampedSlashActive}
+                      onHover={setSlashActive}
+                      onPick={handlePickSlashSuggestion}
+                    />
+                  )}
+                  <span role="status" className="sr-only">
+                    {suggestionStatus(slashMenuOpen, false, slashSuggestions.length, slashTrigger)}
+                  </span>
+                  <textarea
+                    ref={runPromptRef}
+                    aria-label="봇 실행 프롬프트"
+                    data-testid="bot-run-prompt-input"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded={slashMenuOpen}
+                    aria-controls={slashMenuOpen ? slashListId : undefined}
+                    aria-activedescendant={
+                      slashMenuOpen && activeSlashItem
+                        ? suggestionOptionId(slashListId, activeSlashItem)
+                        : undefined
+                    }
+                    rows={4}
+                    value={runPrompt}
+                    onChange={(event) => {
+                      if (selectionRafRef.current !== null) {
+                        cancelAnimationFrame(selectionRafRef.current);
+                        selectionRafRef.current = null;
+                      }
+                      const nextValue = event.target.value;
+                      setRunPrompt(nextValue);
+                      setRunPromptCaret(event.target.selectionStart ?? nextValue.length);
+                      if (!nextValue.startsWith("/") || (nextValue === "/" && runPrompt !== "/")) {
+                        setSlashDismissedAt(null);
+                      }
+                    }}
+                    onSelect={(event) =>
+                      setRunPromptCaret(event.currentTarget.selectionStart ?? runPrompt.length)
+                    }
+                    onKeyDown={handleRunPromptKeyDown}
+                    disabled={runPromptInputDisabled}
+                    placeholder={
+                      activeBot.status === "paused"
+                        ? "봇이 일시 중지되었습니다. /resume 으로 다시 활성화할 수 있습니다."
+                        : "봇에게 지시할 작업이나 질문을 입력하세요... (/ 로 명령·스킬 호출)"
+                    }
+                    className="block min-h-[104px] max-h-64 w-full resize-y rounded-[11px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-45"
                   />
-                )}
-                <span role="status" className="sr-only">
-                  {suggestionStatus(slashMenuOpen, false, slashSuggestions.length, slashTrigger)}
-                </span>
-                <textarea
-                  ref={runPromptRef}
-                  aria-label="봇 실행 프롬프트"
-                  data-testid="bot-run-prompt-input"
-                  role="combobox"
-                  aria-autocomplete="list"
-                  aria-expanded={slashMenuOpen}
-                  aria-controls={slashMenuOpen ? slashListId : undefined}
-                  aria-activedescendant={
-                    slashMenuOpen && activeSlashItem
-                      ? suggestionOptionId(slashListId, activeSlashItem)
-                      : undefined
-                  }
-                  rows={2}
-                  value={runPrompt}
-                  onChange={(event) => {
-                    if (selectionRafRef.current !== null) {
-                      cancelAnimationFrame(selectionRafRef.current);
-                      selectionRafRef.current = null;
-                    }
-                    const nextValue = event.target.value;
-                    setRunPrompt(nextValue);
-                    setRunPromptCaret(event.target.selectionStart ?? nextValue.length);
-                    if (!nextValue.startsWith("/") || (nextValue === "/" && runPrompt !== "/")) {
-                      setSlashDismissedAt(null);
-                    }
-                  }}
-                  onSelect={(event) =>
-                    setRunPromptCaret(event.currentTarget.selectionStart ?? runPrompt.length)
-                  }
-                  onKeyDown={handleRunPromptKeyDown}
-                  disabled={runPromptInputDisabled}
-                  placeholder={
-                    activeBot.status === "paused"
-                      ? "봇이 일시 중지되었습니다. /resume 으로 다시 활성화할 수 있습니다."
-                      : "봇에게 지시할 작업이나 질문을 입력하세요... (/ 로 명령·스킬 호출)"
-                  }
-                  className={AF_INPUT_CLASS}
-                />
+                </div>
               </div>
-              <div className="flex flex-wrap items-center justify-end gap-2">
+              <div className="mt-2.5 flex flex-wrap items-center justify-end gap-2 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/35 px-3.5 py-2.5">
                 {afProjects.length > 0 ? (
                   <select
                     aria-label="실행 연결 af 프로젝트 (선택)"

@@ -277,7 +277,7 @@ export function RoutineEditor({
                     rows={3}
                     value={promptDraft}
                     onChange={(e) => setPromptDraft(e.target.value)}
-                    className={AF_INPUT_CLASS}
+                    className={`${AF_INPUT_CLASS} block min-h-[84px] w-full resize-y leading-relaxed`}
                   />
                 </label>
                 <div className="flex justify-end gap-2">

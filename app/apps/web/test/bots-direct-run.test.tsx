@@ -158,6 +158,13 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     const promptInput = within(threadView).getByTestId(
       "bot-run-prompt-input",
     ) as HTMLTextAreaElement;
+    expect(promptInput.rows).toBeGreaterThanOrEqual(4);
+    expect(promptInput.className).toContain("block");
+    expect(promptInput.className).toContain("w-full");
+    expect(promptInput.className).toContain("min-h-[104px]");
+    expect(promptInput.className).toContain("resize-y");
+    expect(promptInput.parentElement?.className).toContain("relative");
+    expect(promptInput.parentElement?.className).toContain("w-full");
     const submitBtn = within(threadView).getByTestId("bot-run-submit-btn") as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);
 
