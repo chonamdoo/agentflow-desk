@@ -432,7 +432,7 @@ export class SessionService {
     id: string,
     req: SendMessageRequest,
     from: QueueSender = "user",
-  ): Promise<SendMessageResponse & { queuedMessageId?: string }> {
+  ): Promise<SendMessageResponse & { queuedMessageId?: string; deduplicated?: boolean }> {
     return this.dispatchSend(id, req, from);
   }
 
@@ -454,7 +454,7 @@ export class SessionService {
     id: string,
     req: SendMessageRequest,
     from: QueueSender = "user",
-  ): Promise<SendMessageResponse & { queuedMessageId?: string }> {
+  ): Promise<SendMessageResponse & { queuedMessageId?: string; deduplicated?: boolean }> {
     const session = this.deps.repo.get(id);
     // A newer session holds the role: this one stays archived (§8.1).
     if (isArchivedRoleSession(session)) throw archivedRoleRefusal(session);
@@ -829,7 +829,7 @@ export class SessionService {
     const runner = this.runnerOf(session.id);
     await applyPendingConfig(this.deps.repo, runner, session);
     const previous = session.status;
-    const turnsBefore = this.deps.repo.turnCount(session.id);
+    const turnsBefore = this.deps.repo.rootTurnCount(session.id);
     // Messaging an archived agent session brings it back; an archived role session never gets
     // here (`send` refuses it) and would stay archived.
     this.deps.repo.update(session.id, (s) => ({
@@ -858,7 +858,7 @@ export class SessionService {
         await this.deps.launcher.resume(this.deps.repo.get(session.id), input);
       }
     } catch (error) {
-      if (mayHaveStarted(error) && this.deps.repo.turnCount(session.id) > turnsBefore) return;
+      if (mayHaveStarted(error) && this.deps.repo.rootTurnCount(session.id) > turnsBefore) return;
       // Refused because the provider is running a turn: the session is running, so it stays so
       // and that turn's end delivers what waits. Anything else: back to how it was.
       if (!isTurnRunningError(error)) {
@@ -876,7 +876,7 @@ export class SessionService {
     input: UserInput,
     from: QueueSender,
     at?: string,
-  ): SendMessageResponse & { queuedMessageId?: string } {
+  ): SendMessageResponse & { queuedMessageId?: string; deduplicated?: boolean } {
     const session = this.deps.repo.get(id);
     const stored = this.externalize(session, input);
     const existing =
@@ -886,7 +886,11 @@ export class SessionService {
             .find((m) => m.from === from && isDeepStrictEqual(m.input, stored))
         : undefined;
     const queued = existing ?? this.deps.outbox.push(id, stored, from, at);
-    return { status: "queued", queuedMessageId: queued.id };
+    return {
+      status: "queued",
+      queuedMessageId: queued.id,
+      ...(existing ? { deduplicated: true } : {}),
+    };
   }
 
   /** Pasted images and files saved as artifacts: the form CodeDen stores (queued messages). */

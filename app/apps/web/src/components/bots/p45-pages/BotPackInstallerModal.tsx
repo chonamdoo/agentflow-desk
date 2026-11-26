@@ -39,7 +39,13 @@ export function BotPackInstallerModal({
   onCancel,
 }: BotPackInstallerModalProps) {
   const { lang, t } = useI18n();
-  const fallbackCopy = resolveLocalizedPackCopy({ title: preview.packName }, lang);
+  const fallbackCopy = resolveLocalizedPackCopy(
+    {
+      title: preview.packName,
+      allowTitleAliasFallback: preview.sourceFormat.startsWith("native"),
+    },
+    lang,
+  );
   const resolvedPackName =
     displayPackName?.trim() || (fallbackCopy.packId ? fallbackCopy.title : preview.packName);
   const resolvedPackSummary =

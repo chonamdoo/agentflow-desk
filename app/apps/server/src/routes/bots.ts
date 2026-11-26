@@ -101,14 +101,16 @@ import {
   runInSavepointTx,
 } from "../bots/runtime/run-fsm";
 import { resumeRunWithOwnerInput } from "../bots/runtime/run-resume";
-import { BUILTIN_SCENARIO_PACKS } from "../bots/scenarios/builtin-packs";
+import { BUILTIN_SCENARIO_PACK_IDS, BUILTIN_SCENARIO_PACKS } from "../bots/scenarios/builtin-packs";
 import {
   autoPinBuiltinPackSkills,
   BuiltinSkillAutoPinError,
   readVerifiedBuiltinSkillMd,
 } from "../bots/scenarios/builtin-skill-autopin";
 import {
+  BUILTIN_SKILL_GIT_COMMIT,
   CONNECTOR_REQUIRED_CAPABILITIES,
+  getBuiltinTemplate,
   getFirstChatOnboardingProposal,
 } from "../bots/scenarios/builtin-template-catalog";
 import { ProgressiveSkillLoader } from "../bots/scenarios/progressive-skill-loader";
@@ -1264,12 +1266,30 @@ const WorkspaceScanBodySchema = z.object({
   maxDepth: z.number().int().min(1).max(32).optional(),
 });
 
+const RunBotCodingDelegationSchema = z
+  .object({
+    repoId: z.string().trim().min(1).max(128),
+    allowedRepoIds: z.array(z.string().trim().min(1).max(128)).optional(),
+    task: z.string().trim().min(1).max(10_000).optional(),
+    acceptance: z.string().trim().max(10_000).optional(),
+    composition: z.string().trim().min(1).max(128).optional(),
+    workerProvider: z.enum(["claude", "codex"]).optional(),
+    workerModel: z.string().trim().min(1).max(160).optional(),
+    workerEffort: z.string().trim().min(1).max(64).optional(),
+    managed: z.boolean().optional(),
+    ownerApprovalId: z.string().trim().min(1).max(128).optional(),
+    runId: z.string().trim().min(1).max(128).optional(),
+    stepId: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+
 const RunBotBodySchema = z.object({
   prompt: z.string().trim().min(1).max(10_000),
   projectId: z.string().trim().min(1).max(128).optional(),
   skillName: z.string().trim().min(1).max(128).optional(),
   dryRun: z.boolean().optional(),
   timeoutMs: BotOneShotTimeoutMs.optional(),
+  codingDelegation: RunBotCodingDelegationSchema.optional(),
 });
 
 const PatchRoutineBodySchema = z
@@ -1754,12 +1774,37 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             bindingId: null,
           });
           const nowMs = Date.now();
-          autoPinBuiltinPackSkills({
-            db,
-            botId: created.bot.botId,
-            skills: packRec.pack.skills,
-            nowMs,
-          });
+          const installOriginRow = hasTable(db, "desk_flags")
+            ? (db
+                .prepare("SELECT value FROM desk_flags WHERE key = ?")
+                .get(`install_origin:${req.idempotencyKey}`) as
+                | { readonly value?: string }
+                | undefined)
+            : undefined;
+          const intentFormatRow = hasTable(db, "p45_install_intents")
+            ? (db
+                .prepare("SELECT format FROM p45_install_intents WHERE intent_id = ?")
+                .get(req.idempotencyKey) as { readonly format?: string } | undefined)
+            : undefined;
+          const isKnownBuiltinPackId =
+            (BUILTIN_SCENARIO_PACK_IDS as readonly string[]).includes(packRec.pack.packId) ||
+            getBuiltinTemplate(packRec.pack.packId) !== null;
+          const claimsBuiltinCommit = packRec.pack.skills.some(
+            (skill) => skill.gitCommit === BUILTIN_SKILL_GIT_COMMIT,
+          );
+          const shouldAutoPinBuiltin =
+            installOriginRow?.value === "builtin_catalog" ||
+            (installOriginRow?.value !== "external_link" &&
+              intentFormatRow?.format === "native_recipe_v2" &&
+              (isKnownBuiltinPackId || claimsBuiltinCommit));
+          if (shouldAutoPinBuiltin) {
+            autoPinBuiltinPackSkills({
+              db,
+              botId: created.bot.botId,
+              skills: packRec.pack.skills,
+              nowMs,
+            });
+          }
           if (hasTableColumn(db, "bots", "origin_template_id")) {
             db.prepare("UPDATE bots SET origin_template_id = ? WHERE bot_id = ?").run(
               packRec.pack.packId,
@@ -3232,6 +3277,45 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             : resolvedSkill.catalog.allowedTools
           : undefined;
       const mediaOptions = buildMediaExecutionOptions();
+      const delegationPayload = parsed.data.codingDelegation;
+      if (delegationPayload && !deps.botPlatform?.delegationManager) {
+        return c.json(
+          { error: { code: "af_bridge_unavailable", message: "AF delegation bridge unavailable" } },
+          503,
+        );
+      }
+      const codingDelegationArg =
+        delegationPayload && deps.botPlatform?.delegationManager
+          ? {
+              manager: deps.botPlatform.delegationManager,
+              repoId: delegationPayload.repoId,
+              allowedRepoIds: delegationPayload.allowedRepoIds ?? [delegationPayload.repoId],
+              task: delegationPayload.task ?? workingPrompt,
+              acceptance: delegationPayload.acceptance ?? "",
+              ...(delegationPayload.composition !== undefined
+                ? { composition: delegationPayload.composition }
+                : {}),
+              ...(delegationPayload.workerProvider !== undefined
+                ? { workerProvider: delegationPayload.workerProvider }
+                : {}),
+              ...(delegationPayload.workerModel !== undefined
+                ? { workerModel: delegationPayload.workerModel }
+                : {}),
+              ...(delegationPayload.workerEffort !== undefined
+                ? { workerEffort: delegationPayload.workerEffort }
+                : {}),
+              ...(delegationPayload.managed !== undefined
+                ? { managed: delegationPayload.managed }
+                : {}),
+              ...(delegationPayload.ownerApprovalId !== undefined
+                ? { ownerApprovalId: delegationPayload.ownerApprovalId }
+                : {}),
+              ...(delegationPayload.runId !== undefined ? { runId: delegationPayload.runId } : {}),
+              ...(delegationPayload.stepId !== undefined
+                ? { stepId: delegationPayload.stepId }
+                : {}),
+            }
+          : undefined;
       const result = await executeBotRunLive({
         db: deps.db,
         botId,
@@ -3243,12 +3327,41 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         modelExecutor,
         ...(isDryRun ? { dryRun: true } : {}),
         ...(mediaOptions ? { media: mediaOptions } : {}),
+        ...(codingDelegationArg ? { codingDelegation: codingDelegationArg } : {}),
         ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
         ...(instructionsMd !== undefined ? { instructionsMd } : {}),
         ...(allowedMcpTools !== undefined ? { allowedMcpTools } : {}),
       });
       if (!result.ok) {
         return c.json({ error: { code: result.code, message: result.message } }, result.status);
+      }
+      if (delegationPayload && result.run.state === "WAITING_APPROVAL") {
+        writeBotDeskFlagValue(
+          deps.db,
+          `coding_delegation_req:${result.run.runId}`,
+          JSON.stringify({
+            prompt: effectivePrompt,
+            repoId: delegationPayload.repoId,
+            allowedRepoIds: delegationPayload.allowedRepoIds ?? [delegationPayload.repoId],
+            task: delegationPayload.task ?? workingPrompt,
+            acceptance: delegationPayload.acceptance ?? "",
+            ...(delegationPayload.composition !== undefined
+              ? { composition: delegationPayload.composition }
+              : {}),
+            ...(delegationPayload.workerProvider !== undefined
+              ? { workerProvider: delegationPayload.workerProvider }
+              : {}),
+            ...(delegationPayload.workerModel !== undefined
+              ? { workerModel: delegationPayload.workerModel }
+              : {}),
+            ...(delegationPayload.workerEffort !== undefined
+              ? { workerEffort: delegationPayload.workerEffort }
+              : {}),
+            ...(delegationPayload.managed !== undefined
+              ? { managed: delegationPayload.managed }
+              : {}),
+          }),
+        );
       }
       if (resolvedSkill && hasTable(deps.db, "bot_run_skill_activations")) {
         const catalogStore = new SkillCatalogStore(deps.db, { skipSchemaInit: true });
@@ -5440,6 +5553,12 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             resolvedRunId: null as string | null,
             resolvedPolicyEpoch: null as number | null,
             mediaApprovedRun: null as { readonly botId: string; readonly runId: string } | null,
+            delegationApprovedRun: null as {
+              readonly botId: string;
+              readonly runId: string;
+              readonly stepId: string;
+              readonly approvalId: string;
+            } | null,
           };
         }
         const approvalId = consumed.approvalId ?? ticket.approvalId;
@@ -5450,6 +5569,12 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         let resolvedRunId: string | null = null;
         let resolvedPolicyEpoch: number | null = null;
         let mediaApprovedRun: { readonly botId: string; readonly runId: string } | null = null;
+        let delegationApprovedRun: {
+          readonly botId: string;
+          readonly runId: string;
+          readonly stepId: string;
+          readonly approvalId: string;
+        } | null = null;
         if (deps.db) {
           const db = deps.db;
           const isEstopTicket =
@@ -5618,6 +5743,19 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                     };
                   }
                 }
+                if (approvalRow.action_class === "af_delegate" && hasTable(db, "bot_runs")) {
+                  const waitingRunRow = db
+                    .prepare("SELECT state FROM bot_runs WHERE run_id = ? LIMIT 1")
+                    .get(approvalRow.run_id) as { readonly state?: string } | undefined;
+                  if (waitingRunRow?.state === "WAITING_APPROVAL") {
+                    delegationApprovedRun = {
+                      botId: approvalRow.bot_id,
+                      runId: approvalRow.run_id,
+                      stepId: approvalRow.action_id,
+                      approvalId,
+                    };
+                  }
+                }
               } else {
                 domainEffect = "approval_unchanged";
               }
@@ -5739,7 +5877,14 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             domainEffect = "routine_paused";
           }
         }
-        return { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch, mediaApprovedRun };
+        return {
+          consumed,
+          domainEffect,
+          resolvedRunId,
+          resolvedPolicyEpoch,
+          mediaApprovedRun,
+          delegationApprovedRun,
+        };
       };
 
       let dispatchOutcome: ReturnType<typeof executeTicketDispatch>;
@@ -5753,8 +5898,14 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         }
         throw err;
       }
-      const { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch, mediaApprovedRun } =
-        dispatchOutcome;
+      const {
+        consumed,
+        domainEffect,
+        resolvedRunId,
+        resolvedPolicyEpoch,
+        mediaApprovedRun,
+        delegationApprovedRun,
+      } = dispatchOutcome;
       if (domainEffect === "estop_engaged") {
         await (deps.runDriver
           ? deps.runDriver.handleEstop()
@@ -5890,6 +6041,64 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           });
         } catch (err) {
           console.error("media-approval resume failed", err instanceof Error ? err.name : "error");
+        }
+      }
+      if (
+        delegationApprovedRun !== null &&
+        deps.db &&
+        deps.botPlatform?.delegationManager &&
+        hasTable(deps.db, "desk_flags")
+      ) {
+        const flagKey = `coding_delegation_req:${delegationApprovedRun.runId}`;
+        const savedRow = deps.db
+          .prepare("SELECT value FROM desk_flags WHERE key = ?")
+          .get(flagKey) as { readonly value?: string } | undefined;
+        if (savedRow?.value) {
+          try {
+            const saved = JSON.parse(savedRow.value) as {
+              readonly prompt?: string;
+              readonly repoId: string;
+              readonly allowedRepoIds?: readonly string[];
+              readonly task: string;
+              readonly acceptance?: string;
+              readonly composition?: string;
+              readonly workerProvider?: "claude" | "codex";
+              readonly workerModel?: string;
+              readonly workerEffort?: string;
+              readonly managed?: boolean;
+            };
+            await executeBotRunLive({
+              db: deps.db,
+              botId: delegationApprovedRun.botId,
+              prompt: saved.prompt ?? saved.task,
+              actorId: actor.id,
+              vault: deps.botPlatform.ports.vault,
+              broadcaster: deps.broadcaster,
+              codingDelegation: {
+                manager: deps.botPlatform.delegationManager,
+                repoId: saved.repoId,
+                allowedRepoIds: saved.allowedRepoIds ?? [saved.repoId],
+                task: saved.task,
+                acceptance: saved.acceptance ?? "",
+                runId: delegationApprovedRun.runId,
+                stepId: delegationApprovedRun.stepId,
+                ownerApprovalId: delegationApprovedRun.approvalId,
+                ...(saved.composition !== undefined ? { composition: saved.composition } : {}),
+                ...(saved.workerProvider !== undefined
+                  ? { workerProvider: saved.workerProvider }
+                  : {}),
+                ...(saved.workerModel !== undefined ? { workerModel: saved.workerModel } : {}),
+                ...(saved.workerEffort !== undefined ? { workerEffort: saved.workerEffort } : {}),
+                ...(saved.managed !== undefined ? { managed: saved.managed } : {}),
+              },
+            });
+            deps.db.prepare("DELETE FROM desk_flags WHERE key = ?").run(flagKey);
+          } catch (err) {
+            console.error(
+              "coding-delegation-approval resume failed",
+              err instanceof Error ? err.name : "error",
+            );
+          }
         }
       }
       const answeredRunId = genUiDeliveredRunId ?? (reworkInstructionRecorded ? reworkRunId : null);

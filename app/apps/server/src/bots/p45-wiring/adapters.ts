@@ -656,32 +656,64 @@ const KNOWN_AF_START_REFUSAL_CODES = [
   "at_capacity",
   "start_cancelled",
   "busy",
+  "secret_shaped",
 ] as const;
 
-function classifyAfStartFailureReasonCode(stderr: string): string {
+const KNOWN_AF_START_REFUSAL_SET: ReadonlySet<string> = new Set(KNOWN_AF_START_REFUSAL_CODES);
+
+function classifyAfStartNonZeroExit(
+  exitCode: number,
+  stderr: string,
+): { readonly kind: "deterministic_refusal" | "uncertain_transport"; readonly reasonCode: string } {
+  if (exitCode === 4) {
+    return { kind: "uncertain_transport", reasonCode: "af_start_accepted_pending_cleanup" };
+  }
+  if (exitCode === 101) {
+    return { kind: "uncertain_transport", reasonCode: "af_start_panic" };
+  }
+  if (exitCode === 1) {
+    return { kind: "uncertain_transport", reasonCode: "af_start_io_error" };
+  }
   const trimmed = stderr.trim();
+  if (/\bepipe\b|broken pipe/i.test(trimmed)) {
+    return { kind: "uncertain_transport", reasonCode: "af_start_epipe" };
+  }
+  if (exitCode === 78) {
+    return { kind: "deterministic_refusal", reasonCode: "af_start_config_error" };
+  }
+  if (exitCode !== 2 && exitCode !== 3) {
+    return { kind: "uncertain_transport", reasonCode: "af_start_uncertain_exit" };
+  }
   for (const line of trimmed.split(/\r?\n/)) {
     const obj = parseJsonObjectSafe(line.trim());
     if (obj && typeof obj.code === "string" && obj.code.trim().length > 0) {
-      const normalized = obj.code
+      const raw = obj.code
         .trim()
         .toLowerCase()
+        .replace(/^af_start_/, "")
         .replace(/[^a-z0-9_]+/g, "_");
-      return normalized.startsWith("af_start_") ? normalized : `af_start_${normalized}`;
+      if (KNOWN_AF_START_REFUSAL_SET.has(raw)) {
+        return { kind: "deterministic_refusal", reasonCode: `af_start_${raw}` };
+      }
+    }
+  }
+  const prefixed = AF_STDERR_CODE_RE.exec(trimmed);
+  if (prefixed?.[1]) {
+    const raw = prefixed[1]
+      .toLowerCase()
+      .replace(/^af_start_/, "")
+      .replace(/[^a-z0-9_]+/g, "_");
+    if (KNOWN_AF_START_REFUSAL_SET.has(raw)) {
+      return { kind: "deterministic_refusal", reasonCode: `af_start_${raw}` };
     }
   }
   const lower = trimmed.toLowerCase();
   for (const known of KNOWN_AF_START_REFUSAL_CODES) {
     if (lower.includes(known)) {
-      return `af_start_${known}`;
+      return { kind: "deterministic_refusal", reasonCode: `af_start_${known}` };
     }
   }
-  const prefixed = AF_STDERR_CODE_RE.exec(trimmed);
-  if (prefixed?.[1]) {
-    const normalized = prefixed[1].toLowerCase().replace(/[^a-z0-9_]+/g, "_");
-    return `af_start_${normalized}`;
-  }
-  return "af_start_refused";
+  return { kind: "uncertain_transport", reasonCode: "af_start_uncertain_exit" };
 }
 
 export function createRealAfControlBridgeAdapter(opts: {
@@ -849,10 +881,10 @@ export function createRealAfControlBridgeAdapter(opts: {
         });
       }
       if (res.code !== 0) {
-        const reasonCode = classifyAfStartFailureReasonCode(res.stderr);
+        const classified = classifyAfStartNonZeroExit(res.code, res.stderr);
         throw new AfSubmitError({
-          kind: "deterministic_refusal",
-          reasonCode,
+          kind: classified.kind,
+          reasonCode: classified.reasonCode,
           message: `af start failed (exit=${String(res.code)}): ${res.stderr.trim()}`,
           exitCode: res.code,
         });
@@ -3120,6 +3152,7 @@ export function createBotPlatformWiring(opts: {
                   approvalId: input.approvalId,
                   botId: input.botId,
                   runId: input.runId,
+                  actionId: input.stepId,
                   actionClass: "af_delegate",
                   payloadSha256: input.taskSha256,
                   policyEpoch: botRow.policy_epoch,
@@ -3131,6 +3164,8 @@ export function createBotPlatformWiring(opts: {
             return delegationStore.consumeApprovalGrant({
               approvalId: input.approvalId,
               botId: input.botId,
+              runId: input.runId,
+              stepId: input.stepId,
               repoId: input.repoId,
               taskSha256: input.taskSha256,
               now: Date.now(),

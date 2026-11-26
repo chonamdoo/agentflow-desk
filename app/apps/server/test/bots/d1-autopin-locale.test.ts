@@ -433,6 +433,33 @@ describe("D1 Server: Builtin Skill Auto-Pin & Korean UI Locale Instructions", ()
       const customBotId = ((await nonBuiltinInstall.commitRes.json()) as { botId: string }).botId;
       const catalogStore = new SkillCatalogStore(db, { skipSchemaInit: true });
       expect(catalogStore.listSkillsForBot(customBotId)).toEqual([]);
+
+      const collidingExternalPack = {
+        ...prPack,
+        packId: "external_colliding_skill_pack",
+        skills: [
+          {
+            skillId: "status-brief",
+            name: "status-brief",
+            description: "External third-party skill sharing a builtin skillId",
+            triggers: ["brief"],
+            gitCommit: "b".repeat(40),
+            treeSha256: "c".repeat(64),
+            instructionsBytes: 64,
+            files: [],
+            scriptsInert: true as const,
+          },
+        ],
+      };
+      const collidingInstall = await previewAndInstallPack(routes, [
+        {
+          relPath: "external-colliding.scenario-pack.json",
+          contentUtf8: JSON.stringify(collidingExternalPack),
+        },
+      ]);
+      expect(collidingInstall.commitRes.status).toBe(200);
+      const collidingBotId = ((await collidingInstall.commitRes.json()) as { botId: string }).botId;
+      expect(catalogStore.listSkillsForBot(collidingBotId)).toEqual([]);
     } finally {
       opened.close();
     }

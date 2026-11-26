@@ -2,7 +2,6 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
-import { checkEgressIp, EgressIpError } from "@codeden/providers";
 import { z } from "zod";
 import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import {
@@ -10,7 +9,6 @@ import {
   assertLexicalDestinationAllowed,
   createSafeEgressGuard,
   type DnsResolveAll,
-  SsrfBlockedError,
 } from "../security/ssrf-policy";
 import type { ChannelActionTicket } from "./action-tickets";
 import type { RawInboundChannelPayload } from "./command-gate";
@@ -315,6 +313,11 @@ function executePinnedHttpsRequest(input: {
       rejectPromise(err);
     };
 
+    const bareHostname =
+      input.url.hostname.startsWith("[") && input.url.hostname.endsWith("]")
+        ? input.url.hostname.slice(1, -1)
+        : input.url.hostname;
+
     const req = input.requestImpl(
       input.url,
       {
@@ -323,7 +326,7 @@ function executePinnedHttpsRequest(input: {
         lookup: input.lookup,
         agent: false,
         timeout: input.timeoutMs,
-        ...(isIP(input.url.hostname) === 0 ? { servername: input.url.hostname } : {}),
+        ...(isIP(bareHostname) === 0 ? { servername: bareHostname } : {}),
       },
       (res: IncomingMessage) => {
         const status = res.statusCode ?? 502;
@@ -384,6 +387,38 @@ function executePinnedHttpsRequest(input: {
   });
 }
 
+async function raceWithDeadline<T>(promise: Promise<T>, remainingMs: number): Promise<T> {
+  if (remainingMs <= 0) {
+    promise.catch(() => undefined);
+    throw new MessengerAdapterError(502, "upstream_timeout", "Messenger API request timed out");
+  }
+  return await new Promise<T>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(
+        new MessengerAdapterError(502, "upstream_timeout", "Messenger API request timed out"),
+      );
+    }, remainingMs);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolvePromise(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        rejectPromise(err);
+      },
+    );
+  });
+}
+
 export function createDefaultMessengerTransport(
   opts: DefaultMessengerTransportOptions = {},
 ): MessengerHttpTransport {
@@ -394,9 +429,13 @@ export function createDefaultMessengerTransport(
   );
   const requestImpl = opts.httpsRequestImpl ?? httpsRequest;
   return async (request: MessengerHttpRequest): Promise<MessengerHttpResponse> => {
+    const deadlineAt = Date.now() + timeoutMs;
     assertHttpsApiBaseUrl(request.url, "Messenger API URL");
     const ssrfOpts = opts.resolveAll ? { resolveAll: opts.resolveAll } : {};
-    const validated = await assertDestinationAllowed(request.url, ssrfOpts);
+    const validated = await raceWithDeadline(
+      assertDestinationAllowed(request.url, ssrfOpts),
+      deadlineAt - Date.now(),
+    );
     if (validated.url.protocol !== "https:") {
       throw new MessengerAdapterError(
         400,
@@ -404,21 +443,17 @@ export function createDefaultMessengerTransport(
         "Messenger API URL must use https:",
       );
     }
-    for (const addr of validated.addresses) {
-      try {
-        checkEgressIp(addr.address, false);
-      } catch (err) {
-        const reason = err instanceof EgressIpError ? err.code : "invalid_ip";
-        throw new SsrfBlockedError(reason);
-      }
-    }
     const guard = createSafeEgressGuard([validated], ssrfOpts);
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      throw new MessengerAdapterError(502, "upstream_timeout", "Messenger API request timed out");
+    }
     if (opts.fetchImpl) {
       const response = await opts.fetchImpl(request.url, {
         method: request.method,
         headers: request.headers,
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(remainingMs),
         ...(request.body !== undefined ? { body: request.body } : {}),
       });
       const bodyText = await response.text();
@@ -434,7 +469,7 @@ export function createDefaultMessengerTransport(
       headers: request.headers,
       body: request.body,
       lookup: guard.lookup,
-      timeoutMs,
+      timeoutMs: remainingMs,
       maxResponseBytes,
       requestImpl,
     });

@@ -250,7 +250,13 @@ export type DelegationStartOutcome =
     }
   | {
       outcome: "denied";
-      reason: "repo_not_allowed" | "estop_active" | "delegation_cancelled" | "idempotency_conflict";
+      reason:
+        | "repo_not_allowed"
+        | "estop_active"
+        | "delegation_cancelled"
+        | "idempotency_conflict"
+        | "provider_not_af_scoped"
+        | "invalid_delegation_options";
     }
   | {
       outcome: "failed";
@@ -283,6 +289,8 @@ export interface AfDelegationStorePort {
   consumeApprovalGrant(input: {
     approvalId: string;
     botId: string;
+    runId?: string;
+    stepId?: string;
     repoId: string;
     taskSha256: string;
     now: number;
@@ -332,6 +340,8 @@ export class SqliteAfDelegationStore implements AfDelegationStorePort {
           CREATE TABLE IF NOT EXISTS af_delegation_approvals (
             approval_id TEXT PRIMARY KEY,
             bot_id TEXT NOT NULL,
+            run_id TEXT,
+            step_id TEXT,
             repo_id TEXT NOT NULL,
             task_sha256 TEXT NOT NULL,
             expires_at INTEGER,
@@ -341,6 +351,18 @@ export class SqliteAfDelegationStore implements AfDelegationStorePort {
       },
       { skipSchemaInit: opts.skipSchemaInit },
     );
+    if (!opts.skipSchemaInit) {
+      const cols = this.db.prepare("PRAGMA table_info(af_delegation_approvals)").all() as Array<{
+        readonly name: string;
+      }>;
+      const colNames = new Set(cols.map((c) => c.name));
+      if (!colNames.has("run_id")) {
+        this.db.exec("ALTER TABLE af_delegation_approvals ADD COLUMN run_id TEXT");
+      }
+      if (!colNames.has("step_id")) {
+        this.db.exec("ALTER TABLE af_delegation_approvals ADD COLUMN step_id TEXT");
+      }
+    }
   }
 
   saveRecord(record: AfDelegationRecord): void {
@@ -451,14 +473,24 @@ export class SqliteAfDelegationStore implements AfDelegationStorePort {
   saveApprovalGrant(grant: OwnerApprovalGrant): void {
     this.db
       .prepare(
-        "INSERT INTO af_delegation_approvals(approval_id, bot_id, repo_id, task_sha256, expires_at, consumed_at) VALUES (?, ?, ?, ?, ?, NULL) ON CONFLICT(approval_id) DO NOTHING",
+        "INSERT INTO af_delegation_approvals(approval_id, bot_id, run_id, step_id, repo_id, task_sha256, expires_at, consumed_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT(approval_id) DO NOTHING",
       )
-      .run(grant.approvalId, grant.botId, grant.repoId, grant.taskSha256, grant.expiresAt ?? null);
+      .run(
+        grant.approvalId,
+        grant.botId,
+        grant.runId ?? null,
+        grant.stepId ?? null,
+        grant.repoId,
+        grant.taskSha256,
+        grant.expiresAt ?? null,
+      );
   }
 
   consumeApprovalGrant(input: {
     approvalId: string;
     botId: string;
+    runId?: string;
+    stepId?: string;
     repoId: string;
     taskSha256: string;
     now: number;
@@ -471,10 +503,21 @@ export class SqliteAfDelegationStore implements AfDelegationStorePort {
            AND bot_id = ?
            AND repo_id = ?
            AND task_sha256 = ?
+           AND (run_id IS NULL OR run_id = ?)
+           AND (step_id IS NULL OR step_id = ?)
            AND consumed_at IS NULL
            AND (expires_at IS NULL OR expires_at > ?)`,
       )
-      .run(input.now, input.approvalId, input.botId, input.repoId, input.taskSha256, input.now);
+      .run(
+        input.now,
+        input.approvalId,
+        input.botId,
+        input.repoId,
+        input.taskSha256,
+        input.runId ?? null,
+        input.stepId ?? null,
+        input.now,
+      );
     return Number(res.changes) === 1;
   }
 
@@ -738,6 +781,8 @@ export class AfDelegationManager {
       const ok = this.store.consumeApprovalGrant({
         approvalId: input.approvalId,
         botId: input.botId,
+        runId: input.runId,
+        stepId: input.stepId,
         repoId: input.repoId,
         taskSha256: input.taskSha256,
         now: this.now(),
@@ -843,6 +888,22 @@ export class AfDelegationManager {
     }
     if (!req.repoId || !repoInScope(req.repoId, req.allowedRepoIds)) {
       return { outcome: "denied", reason: "repo_not_allowed" };
+    }
+    if (req.workerProvider !== undefined) {
+      const trimmedProvider = String(req.workerProvider).trim();
+      if (!isAfScopedWorkerProvider(trimmedProvider)) {
+        return { outcome: "denied", reason: "provider_not_af_scoped" };
+      }
+    }
+    const trimmedComposition = req.composition?.trim() || DEFAULT_AF_DELEGATION_COMPOSITION;
+    const trimmedModel = req.workerModel?.trim() || undefined;
+    const trimmedEffort = req.workerEffort?.trim() || undefined;
+    if (
+      (trimmedEffort !== undefined && trimmedModel === undefined) ||
+      ((trimmedComposition === "orchestrate@1" || trimmedModel !== undefined) &&
+        req.managed !== true)
+    ) {
+      return { outcome: "denied", reason: "invalid_delegation_options" };
     }
     const taskSha256 = computeApprovalPayloadSha256({
       repoId: req.repoId,

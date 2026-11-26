@@ -112,7 +112,8 @@ const KO_CATALOG_COPY: CatalogCopy = {
   mcpTestOk: "연결됨",
   mcpTestFail: "연결 실패",
   mcpPresetsHeading: "MCP 슬롯 빠른 추가",
-  mcpPresetsSubtitle: "모든 연결은 기존 MCP 설정 파일과 보안 게이트를 거쳐 저장됩니다.",
+  mcpPresetsSubtitle:
+    "기존 프로바이더 MCP 설정 파일에 HTTPS, SSE(Claude), stdio 서버를 저장합니다.",
   mcpPresetAddButton: "슬롯 구성",
   mcpFormTitle: "MCP 서버 등록",
   mcpFormNameLabel: "서버 이름",
@@ -129,11 +130,12 @@ const KO_CATALOG_COPY: CatalogCopy = {
   presetHttpsTitle: "원격 HTTPS MCP 서버",
   presetHttpsDesc: "직접 운영하는 Streamable HTTP MCP 엔드포인트를 연결합니다.",
   presetSseTitle: "원격 SSE MCP 서버",
-  presetSseDesc: "직접 운영하는 Server-Sent Events 기반 HTTPS MCP 서버를 연결합니다.",
+  presetSseDesc: "직접 운영하는 Server-Sent Events 기반 HTTPS MCP 서버를 Claude에 연결합니다.",
   presetStdioTitle: "로컬 stdio MCP 서버",
   presetStdioDesc: "호스트에 설치된 로컬 CLI MCP 도구를 표준 입출력으로 연결합니다.",
-  presetDocsTitle: "읽기 전용 문서·지식 MCP 슬롯",
-  presetDocsDesc: "사내 문서나 지식 검색용 HTTPS MCP 서버를 읽기 전용 슬롯으로 추가합니다.",
+  presetDocsTitle: "문서·지식 HTTPS MCP 서버",
+  presetDocsDesc:
+    "사내 문서나 지식 검색용 HTTPS MCP 엔드포인트를 프로바이더 MCP 설정에 추가합니다.",
 };
 
 const EN_CATALOG_COPY: CatalogCopy = {
@@ -182,7 +184,8 @@ const EN_CATALOG_COPY: CatalogCopy = {
   mcpTestOk: "Reachable",
   mcpTestFail: "Failed",
   mcpPresetsHeading: "Quick-Add Owner MCP Slots",
-  mcpPresetsSubtitle: "Saved through existing MCP configuration and egress validation gates.",
+  mcpPresetsSubtitle:
+    "Saves owner-managed HTTPS, SSE (Claude), or stdio entries into the provider MCP config file.",
   mcpPresetAddButton: "Configure Slot",
   mcpFormTitle: "Register MCP Server",
   mcpFormNameLabel: "Server Name",
@@ -199,11 +202,12 @@ const EN_CATALOG_COPY: CatalogCopy = {
   presetHttpsTitle: "Remote HTTPS MCP Server",
   presetHttpsDesc: "Connect an owner-operated Streamable HTTP MCP endpoint.",
   presetSseTitle: "Remote SSE MCP Server",
-  presetSseDesc: "Connect an owner-operated Server-Sent Events HTTPS MCP endpoint.",
+  presetSseDesc: "Connect an owner-operated Server-Sent Events HTTPS MCP endpoint for Claude.",
   presetStdioTitle: "Local stdio MCP Server",
   presetStdioDesc: "Attach a local CLI MCP tool installed on this host over stdio.",
-  presetDocsTitle: "Read-Only Docs & Knowledge MCP Slot",
-  presetDocsDesc: "Register an owner-operated HTTPS MCP endpoint for document lookup.",
+  presetDocsTitle: "Docs & Knowledge HTTPS MCP Server",
+  presetDocsDesc:
+    "Register an owner-operated HTTPS MCP endpoint for document lookup in provider MCP settings.",
 };
 
 export function getCatalogCopy(lang: UiLanguage): CatalogCopy {

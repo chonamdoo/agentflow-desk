@@ -205,6 +205,9 @@ export function ConnectorCatalog() {
 
   const openPresetForm = (preset: McpSlotPreset) => {
     setSelectedPreset(preset);
+    if (preset.transport === "sse") {
+      setMcpProvider("claude");
+    }
     setMcpName(preset.defaultName);
     setMcpUrl(preset.defaultUrl);
     setMcpCommand(preset.defaultCommand);
@@ -253,9 +256,10 @@ export function ConnectorCatalog() {
       setMcpFormError(copy.mcpFormInvalidUrl);
       return;
     }
+    const effectiveProvider = selectedPreset.transport === "sse" ? "claude" : mcpProvider;
     upsertMutation.mutate({
       name: trimmedName,
-      provider: mcpProvider,
+      provider: effectiveProvider,
       spec: {
         type: selectedPreset.transport,
         url: trimmedUrl,
@@ -707,14 +711,16 @@ export function ConnectorCatalog() {
                   <select
                     id="catalog-mcp-provider"
                     data-testid="catalog-mcp-provider-select"
-                    value={mcpProvider}
+                    value={selectedPreset.transport === "sse" ? "claude" : mcpProvider}
                     onChange={(e) =>
                       setMcpProvider(e.target.value === "codex" ? "codex" : "claude")
                     }
                     className="h-9 rounded-md border border-line bg-bg px-2.5 text-xs text-fg"
                   >
                     <option value="claude">claude</option>
-                    <option value="codex">codex</option>
+                    {selectedPreset.transport !== "sse" ? (
+                      <option value="codex">codex</option>
+                    ) : null}
                   </select>
                 </div>
               </div>

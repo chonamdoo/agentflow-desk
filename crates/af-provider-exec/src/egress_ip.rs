@@ -260,7 +260,10 @@ pub fn is_blocked_ipv6(bytes: &[u8; 16]) -> bool {
         return is_blocked_ipv4(tail_ipv4(bytes));
     }
     (b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b)
-        || (b0 == 0x01 && b1 == 0x00 && bytes[2..8].iter().all(|&b| b == 0))
+        || (b0 == 0x01
+            && b1 == 0x00
+            && bytes[2..7].iter().all(|&b| b == 0)
+            && (bytes[7] == 0x00 || bytes[7] == 0x01))
         || (b0 == 0x20 && b1 == 0x01 && b2 == 0x0d && b3 == 0xb8)
         || (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00)
         || (b0 == 0x20
@@ -308,7 +311,7 @@ pub fn check_egress_ip_write_json(
     allow_loopback: bool,
     out: &mut String,
 ) -> ExecResult<()> {
-    let trimmed = raw_ip.trim();
+    let trimmed = raw_ip.trim_ascii();
     if trimmed.is_empty() || trimmed.len() > MAX_EGRESS_IP_BYTES {
         return Err(egress_err("invalid_ip", "invalid egress ip address"));
     }
@@ -353,7 +356,7 @@ pub fn check_egress_ip_write_json(
 }
 
 pub fn check_egress_ip(raw_ip: &str, allow_loopback: bool) -> ExecResult<EgressIpVerdict> {
-    let trimmed = raw_ip.trim();
+    let trimmed = raw_ip.trim_ascii();
     if trimmed.is_empty() || trimmed.len() > MAX_EGRESS_IP_BYTES {
         return Err(egress_err("invalid_ip", "invalid egress ip address"));
     }
@@ -449,6 +452,7 @@ mod tests {
             "fe80::1",
             "ff02::1",
             "2001:db8::1",
+            "100:0:0:1::1",
         ] {
             assert_eq!(
                 check_egress_ip(blocked_v6, false)
@@ -457,6 +461,13 @@ mod tests {
                 "private_ipv6"
             );
         }
+
+        assert_eq!(
+            check_egress_ip("\u{feff}93.184.216.34", false)
+                .expect_err("bom rejected")
+                .code,
+            "invalid_ip"
+        );
 
         assert_eq!(
             check_egress_ip("fe80::1%en0", false)

@@ -63,7 +63,7 @@ const ROUTING_COPY: Readonly<Record<UiLanguage, BotRoutingCopyCatalog>> = {
     presetsHeading: "빠른 역할 프리셋",
     saveBotCopyButton: "이 봇 전용 복사본 만들기",
     sharedBindingWarning: (bindingId) =>
-      `기존 바인딩(${bindingId})을 같은 ID로 저장하면 이 바인딩을 쓰는 모든 봇에 바로 반영되고, 대기 중인 사람 승인이 초기화됩니다. 이 봇만 바꾸려면 전용 복사본으로 저장하세요.`,
+      `기존 바인딩(${bindingId})을 같은 ID로 저장하면 이 바인딩을 쓰는 모든 봇에 바로 반영되고, 대기 중인 승인 요청이 무효가 됩니다. 이 봇만 바꾸려면 전용 복사본으로 저장하세요.`,
     botCopySavedNotice: (bindingId) => `이 봇 전용 바인딩(${bindingId})을 저장했습니다.`,
   },
   en: {

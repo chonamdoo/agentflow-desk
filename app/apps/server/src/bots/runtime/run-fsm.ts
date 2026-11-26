@@ -2032,9 +2032,24 @@ export class BotRunRuntime {
 
   recoverAfterCrash(runIdFilter?: string): CrashRecoveryReport {
     return this.runInTransaction(() => {
+      const hasDelegationsTable = Boolean(
+        this.db
+          .prepare(
+            "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'af_delegations'",
+          )
+          .get(),
+      );
+      const delegationClause = hasDelegationsTable
+        ? ` OR (s.kind = 'af_delegate' AND s.state IN ('planned', 'gated') AND EXISTS (
+             SELECT 1 FROM af_delegations d
+              WHERE d.run_id = s.run_id
+                AND d.step_id = s.step_id
+                AND d.status IN ('PENDING', 'SUBMITTED', 'RUNNING')
+           ))`
+        : "";
       const execQuery = runIdFilter
-        ? "SELECT s.* FROM bot_run_steps s WHERE s.state = 'executing' AND s.run_id = ? ORDER BY s.run_id, s.seq ASC"
-        : "SELECT s.* FROM bot_run_steps s WHERE s.state = 'executing' ORDER BY s.run_id, s.seq ASC";
+        ? `SELECT s.* FROM bot_run_steps s WHERE (s.state = 'executing'${delegationClause}) AND s.run_id = ? ORDER BY s.run_id, s.seq ASC`
+        : `SELECT s.* FROM bot_run_steps s WHERE s.state = 'executing'${delegationClause} ORDER BY s.run_id, s.seq ASC`;
       const executingRows = (runIdFilter
         ? this.db.prepare(execQuery).all(runIdFilter)
         : this.db.prepare(execQuery).all()) as unknown as RawStepRow[];
@@ -2055,6 +2070,13 @@ export class BotRunRuntime {
             step.kind === "af_delegate" &&
             this.hasSubmittedAfDelegation(step.runId, step.stepId)
           ) {
+            if (step.state !== "executing") {
+              this.db
+                .prepare(
+                  "UPDATE bot_run_steps SET state = 'executing', started_at = COALESCE(started_at, ?) WHERE step_id = ?",
+                )
+                .run(ts, step.stepId);
+            }
             if (run.state !== "WAITING_DELEGATION") {
               this.db
                 .prepare(

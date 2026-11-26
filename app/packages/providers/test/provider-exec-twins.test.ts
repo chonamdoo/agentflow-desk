@@ -302,6 +302,22 @@ describe("Phase-5 TS twins and Rust af-provider-exec CLI integration", () => {
       code: "private_ipv6",
     });
     expect(() => checkEgressIp("::ffff:169.254.169.254")).toThrow(EgressIpError);
+
+    const rustIanaReserved = runRustCli(["check-egress-ip", "--ip", "100:0:0:1::1"]);
+    expect(rustIanaReserved.status).toBe(2);
+    expect(JSON.parse(rustIanaReserved.stderr)).toMatchObject({
+      ok: false,
+      code: "private_ipv6",
+    });
+    expect(() => checkEgressIp("100:0:0:1::1")).toThrow(EgressIpError);
+
+    const rustBomIp = runRustCli(["check-egress-ip", "--ip", "\uFEFF93.184.216.34"]);
+    expect(rustBomIp.status).toBe(2);
+    expect(JSON.parse(rustBomIp.stderr)).toMatchObject({
+      ok: false,
+      code: "invalid_ip",
+    });
+    expect(() => checkEgressIp("\uFEFF93.184.216.34")).toThrow(EgressIpError);
   });
 
   it("resolves packaged dist/bin/af-provider-exec across all packaged layouts without source fallback", async () => {

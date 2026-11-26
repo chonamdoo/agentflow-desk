@@ -18,16 +18,22 @@ const DoctorCheckSchema = z.object({
   message: z.string().optional(),
 });
 
-const ContainmentSchema = z.enum(["landlock", "none"]);
+const ContainmentSchema = z.enum(["landlock", "seatbelt", "none"]);
+
+const PositiveIntNullableSchema = z.number().int().positive().nullable().optional();
 
 const DoctorDiagnosticsSchema = z.object({
   doctor: z
     .object({
+      landlock_abi: PositiveIntNullableSchema,
+      landlockAbi: PositiveIntNullableSchema,
       scope: z
         .object({
           grade: z.string().optional(),
           containment: ContainmentSchema.optional(),
           root: z.string().nullable().optional(),
+          landlock_abi: PositiveIntNullableSchema,
+          landlockAbi: PositiveIntNullableSchema,
         })
         .optional(),
       recovery: z.object({ timer: z.boolean() }).optional(),
@@ -52,6 +58,7 @@ export interface DoctorScopeSnapshot {
   grade?: string;
   containment?: Containment;
   root?: string | null;
+  landlockAbi?: number | null;
   timer?: boolean;
   unregistered_scopes?: AfUnregisteredScope[];
 }
@@ -142,10 +149,13 @@ async function readDoctorDiagnostics(
       ...(global?.unregistered ?? []),
       ...(global?.unregistered_live_scopes ?? []).map(normalizeCoreLiveScope),
     ]);
+    const landlockAbi =
+      scope?.landlock_abi ?? scope?.landlockAbi ?? doctor?.landlock_abi ?? doctor?.landlockAbi;
     return {
       ...(scope?.grade !== undefined ? { grade: scope.grade } : {}),
       ...(scope?.containment !== undefined ? { containment: scope.containment } : {}),
       ...(scope?.root !== undefined ? { root: scope.root } : {}),
+      ...(landlockAbi !== undefined ? { landlockAbi } : {}),
       ...(recovery?.timer !== undefined ? { timer: recovery.timer } : {}),
       ...(unregisteredScopes.length > 0 ? { unregistered_scopes: unregisteredScopes } : {}),
     };

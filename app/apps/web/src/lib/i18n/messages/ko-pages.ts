@@ -430,7 +430,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.pack.content_studio.starter1":
     "새 기능 안내용 5장 카드뉴스 구성안과 본문 초안을 만들어 주세요.",
   "bots.pack.content_studio.starter2": "검수용 PDF 발표 자료 초안을 정리해 주세요.",
-  "bots.pack.inbox_triage.title": "받은함·일정 초안 봇",
+  "bots.pack.inbox_triage.title": "받은편지함·일정 초안 봇",
   "bots.pack.inbox_triage.summary":
     "확인된 메일 스레드를 읽고 사람이 검토할 회신 초안만 작성합니다. 외부 전송 권한이 없어 메일을 직접 보낼 수 없습니다.",
   "bots.pack.inbox_triage.starter1":
@@ -456,7 +456,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.pack.coding_coordinator.starter1":
     "저장소를 읽기 전용으로 점검하고 af에 위임할 작업 요약과 수락 기준을 작성해 주세요.",
   "bots.pack.coding_coordinator.starter2":
-    "열린 PR과 CI 상태를 확인하고 run.done이 완료된 작업만 정리해 주세요.",
+    "열린 PR과 CI 상태를 확인하고 run.done 이벤트가 기록된 작업만 정리해 주세요.",
   "bots.pack.tinkerbot.title": "TinkerBot (HTTP 도구 명세 작성)",
   "bots.pack.tinkerbot.summary":
     "선언형 HTTP 도구 명세 초안을 작성합니다. 생성된 결과물은 사람이 직접 검수해 승인하기 전까지 실행되지 않는 비활성 상태로 유지됩니다.",

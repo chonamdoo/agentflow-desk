@@ -28,6 +28,7 @@ export interface PackCopyLookupInput {
   readonly name?: string | null;
   readonly role?: string | null;
   readonly summary?: string | null;
+  readonly allowTitleAliasFallback?: boolean;
 }
 
 interface PackMessageKeys {
@@ -37,86 +38,102 @@ interface PackMessageKeys {
   readonly starter2: MessageKey;
 }
 
-const PACK_KEYS: Readonly<Record<BuiltinBotPackId, PackMessageKeys>> = {
-  research_watch: {
-    title: "bots.pack.research_watch.title",
-    summary: "bots.pack.research_watch.summary",
-    starter1: "bots.pack.research_watch.starter1",
-    starter2: "bots.pack.research_watch.starter2",
-  },
-  content_studio: {
-    title: "bots.pack.content_studio.title",
-    summary: "bots.pack.content_studio.summary",
-    starter1: "bots.pack.content_studio.starter1",
-    starter2: "bots.pack.content_studio.starter2",
-  },
-  inbox_triage: {
-    title: "bots.pack.inbox_triage.title",
-    summary: "bots.pack.inbox_triage.summary",
-    starter1: "bots.pack.inbox_triage.starter1",
-    starter2: "bots.pack.inbox_triage.starter2",
-  },
-  ops_incident: {
-    title: "bots.pack.ops_incident.title",
-    summary: "bots.pack.ops_incident.summary",
-    starter1: "bots.pack.ops_incident.starter1",
-    starter2: "bots.pack.ops_incident.starter2",
-  },
-  data_analyst: {
-    title: "bots.pack.data_analyst.title",
-    summary: "bots.pack.data_analyst.summary",
-    starter1: "bots.pack.data_analyst.starter1",
-    starter2: "bots.pack.data_analyst.starter2",
-  },
-  coding_coordinator: {
-    title: "bots.pack.coding_coordinator.title",
-    summary: "bots.pack.coding_coordinator.summary",
-    starter1: "bots.pack.coding_coordinator.starter1",
-    starter2: "bots.pack.coding_coordinator.starter2",
-  },
-  tinkerbot: {
-    title: "bots.pack.tinkerbot.title",
-    summary: "bots.pack.tinkerbot.summary",
-    starter1: "bots.pack.tinkerbot.starter1",
-    starter2: "bots.pack.tinkerbot.starter2",
-  },
-  eggbot: {
-    title: "bots.pack.eggbot.title",
-    summary: "bots.pack.eggbot.summary",
-    starter1: "bots.pack.eggbot.starter1",
-    starter2: "bots.pack.eggbot.starter2",
-  },
-};
+const PACK_KEYS = new Map<BuiltinBotPackId, PackMessageKeys>([
+  [
+    "research_watch",
+    {
+      title: "bots.pack.research_watch.title",
+      summary: "bots.pack.research_watch.summary",
+      starter1: "bots.pack.research_watch.starter1",
+      starter2: "bots.pack.research_watch.starter2",
+    },
+  ],
+  [
+    "content_studio",
+    {
+      title: "bots.pack.content_studio.title",
+      summary: "bots.pack.content_studio.summary",
+      starter1: "bots.pack.content_studio.starter1",
+      starter2: "bots.pack.content_studio.starter2",
+    },
+  ],
+  [
+    "inbox_triage",
+    {
+      title: "bots.pack.inbox_triage.title",
+      summary: "bots.pack.inbox_triage.summary",
+      starter1: "bots.pack.inbox_triage.starter1",
+      starter2: "bots.pack.inbox_triage.starter2",
+    },
+  ],
+  [
+    "ops_incident",
+    {
+      title: "bots.pack.ops_incident.title",
+      summary: "bots.pack.ops_incident.summary",
+      starter1: "bots.pack.ops_incident.starter1",
+      starter2: "bots.pack.ops_incident.starter2",
+    },
+  ],
+  [
+    "data_analyst",
+    {
+      title: "bots.pack.data_analyst.title",
+      summary: "bots.pack.data_analyst.summary",
+      starter1: "bots.pack.data_analyst.starter1",
+      starter2: "bots.pack.data_analyst.starter2",
+    },
+  ],
+  [
+    "coding_coordinator",
+    {
+      title: "bots.pack.coding_coordinator.title",
+      summary: "bots.pack.coding_coordinator.summary",
+      starter1: "bots.pack.coding_coordinator.starter1",
+      starter2: "bots.pack.coding_coordinator.starter2",
+    },
+  ],
+  [
+    "tinkerbot",
+    {
+      title: "bots.pack.tinkerbot.title",
+      summary: "bots.pack.tinkerbot.summary",
+      starter1: "bots.pack.tinkerbot.starter1",
+      starter2: "bots.pack.tinkerbot.starter2",
+    },
+  ],
+  [
+    "eggbot",
+    {
+      title: "bots.pack.eggbot.title",
+      summary: "bots.pack.eggbot.summary",
+      starter1: "bots.pack.eggbot.starter1",
+      starter2: "bots.pack.eggbot.starter2",
+    },
+  ],
+]);
 
 const BUILTIN_ID_SET: ReadonlySet<string> = new Set(BUILTIN_BOT_PACK_IDS);
 
-const FALLBACK_ALIASES: Readonly<Record<string, BuiltinBotPackId>> = {
-  "research & watch bot": "research_watch",
-  "research watch": "research_watch",
-  "자료 조사·모니터링 봇": "research_watch",
-  "content studio bot": "content_studio",
-  "content studio": "content_studio",
-  "콘텐츠 스튜디오 봇": "content_studio",
-  "inbox & calendar read-and-draft bot": "inbox_triage",
-  inbox_calendar_draft: "inbox_triage",
-  "받은함·일정 초안 봇": "inbox_triage",
-  "ops & incident triage bot": "ops_incident",
-  "운영·장애 분류 봇": "ops_incident",
-  "data analyst bot": "data_analyst",
-  data_analysis: "data_analyst",
-  "데이터 분석 봇": "data_analyst",
-  "coding coordinator bot": "coding_coordinator",
-  "coding coordinator": "coding_coordinator",
-  "코딩 조정 봇": "coding_coordinator",
-  "tinkerbot (inert tool spec builder)": "tinkerbot",
-  tinkerbot: "tinkerbot",
-  tool_builder: "tinkerbot",
-  "tinkerbot (http 도구 명세 작성)": "tinkerbot",
-  "dr. eggbot (0-llm routine doctor)": "eggbot",
-  "dr. eggbot": "eggbot",
-  ops_doctor: "eggbot",
-  "dr. eggbot (0-llm 루틴 진단)": "eggbot",
-};
+const FALLBACK_ALIASES = new Map<string, BuiltinBotPackId>([
+  ["research & watch bot", "research_watch"],
+  ["자료 조사·모니터링 봇", "research_watch"],
+  ["content studio bot", "content_studio"],
+  ["콘텐츠 스튜디오 봇", "content_studio"],
+  ["inbox & calendar read-and-draft bot", "inbox_triage"],
+  ["받은편지함·일정 초안 봇", "inbox_triage"],
+  ["받은함·일정 초안 봇", "inbox_triage"],
+  ["ops & incident triage bot", "ops_incident"],
+  ["운영·장애 분류 봇", "ops_incident"],
+  ["data analyst bot", "data_analyst"],
+  ["데이터 분석 봇", "data_analyst"],
+  ["coding coordinator bot", "coding_coordinator"],
+  ["코딩 조정 봇", "coding_coordinator"],
+  ["tinkerbot (inert tool spec builder)", "tinkerbot"],
+  ["tinkerbot (http 도구 명세 작성)", "tinkerbot"],
+  ["dr. eggbot (0-llm routine doctor)", "eggbot"],
+  ["dr. eggbot (0-llm 루틴 진단)", "eggbot"],
+]);
 
 function normalizeIdCandidate(raw: string | null | undefined): BuiltinBotPackId | null {
   if (!raw) return null;
@@ -131,7 +148,7 @@ function matchAlias(raw: string | null | undefined): BuiltinBotPackId | null {
   if (!normalized) return null;
   const direct = normalizeIdCandidate(normalized);
   if (direct) return direct;
-  return FALLBACK_ALIASES[normalized] ?? null;
+  return FALLBACK_ALIASES.get(normalized) ?? null;
 }
 
 export function resolveBuiltinPackId(input: PackCopyLookupInput): BuiltinBotPackId | null {
@@ -140,10 +157,9 @@ export function resolveBuiltinPackId(input: PackCopyLookupInput): BuiltinBotPack
   }
   const fromOrigin = normalizeIdCandidate(input.originTemplateId);
   if (fromOrigin) return fromOrigin;
-  const fromTitle = matchAlias(input.title) ?? matchAlias(input.name);
-  if (fromTitle) return fromTitle;
-  const fromRole = matchAlias(input.role);
-  if (fromRole) return fromRole;
+  if (input.allowTitleAliasFallback === true) {
+    return matchAlias(input.title) ?? matchAlias(input.name);
+  }
   return null;
 }
 
@@ -152,8 +168,8 @@ export function resolveLocalizedPackCopy(
   lang: UiLanguage,
 ): LocalizedPackCopy {
   const packId = resolveBuiltinPackId(input);
-  if (packId) {
-    const keys = PACK_KEYS[packId];
+  const keys = packId ? PACK_KEYS.get(packId) : undefined;
+  if (packId && keys) {
     return {
       packId,
       title: translate(lang, keys.title),

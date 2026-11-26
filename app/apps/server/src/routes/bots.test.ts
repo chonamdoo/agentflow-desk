@@ -9,6 +9,8 @@ import {
 } from "@codeden/contracts";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createContainmentReader } from "../af/containment";
+import type { ProjectionDb } from "../af/projection-db";
 import {
   computeAfRunArtifactSha256,
   computeAfRunCompositeSha256,
@@ -2715,6 +2717,150 @@ describe("bots HTTP routes & actor boundaries", () => {
         LOOPBACK_ENV,
       );
       expect(reservedRes.status).toBe(400);
+
+      const doctorDir = makeTempDir("afdesk-doctor-abi-");
+      const containmentReader = createContainmentReader(
+        async () => ({
+          code: 0,
+          stdout: JSON.stringify({
+            doctor: {
+              scope: {
+                grade: "A",
+                containment: "landlock",
+                landlock_abi: 6,
+                root: doctorDir,
+              },
+            },
+          }),
+          stderr: "",
+          timedOut: false,
+        }),
+        { fallbackCwd: doctorDir },
+      );
+      await containmentReader.refresh({
+        isInitialized: () => true,
+        getProjects: () => [{ path: doctorDir }],
+      } as unknown as ProjectionDb);
+      expect(containmentReader.diagnostics()).toMatchObject({
+        grade: "A",
+        containment: "landlock",
+        landlockAbi: 6,
+      });
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("executes HTTP coding delegation start -> WAITING_APPROVAL -> single ticket approve -> single af start", async () => {
+    const homeDir = makeTempDir("afdesk-http-delegation-");
+    const opened = openDatabase(":memory:");
+    const db = opened.client;
+    const afCalls: Array<{ kind: string; argv: string[] }> = [];
+    try {
+      const botPlatform = createBotPlatformWiring({
+        db,
+        homeDir,
+        afInvoker: async (call) => {
+          afCalls.push({ kind: call.kind, argv: [...call.argv] });
+          if (call.argv[0] === "start") {
+            return { code: 0, stdout: `${JSON.stringify({ run: "af-http-1" })}\n`, stderr: "" };
+          }
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              project: { id: "repo-http" },
+              runs: [{ run: "af-http-1", desired: "running" }],
+            }),
+            stderr: "",
+          };
+        },
+        resolveRepoPath: () => homeDir,
+        runners: singleRunner(runnerPort(() => undefined)),
+      });
+      const routes = createBotsRoutes({
+        db,
+        botPlatform,
+        resolveActor: resolveBotRouteActor,
+      });
+      const botStore = new BotStore(db, { skipSchemaInit: true });
+      const created = botStore.createBot({
+        botId: "bot-http-del",
+        slug: "bot-http-del",
+        displayName: "HTTP Coding Bot",
+        kind: "specialist",
+        role: "coding_coordinator",
+        soulSha256: sha256Hex("soul-http-del"),
+        autonomyLevel: 1,
+        execTier: 2,
+      });
+
+      const runRes = await routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Fix router bug",
+            codingDelegation: {
+              repoId: "repo-http",
+              allowedRepoIds: ["repo-http"],
+              task: "Fix router bug",
+              acceptance: "vitest passes",
+              workerProvider: "codex",
+            },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(runRes.status).toBe(201);
+      const runJson = (await runRes.json()) as { run: { runId: string; state: string } };
+      expect(runJson.run.state).toBe("WAITING_APPROVAL");
+      expect(afCalls.filter((c) => c.argv[0] === "start")).toHaveLength(0);
+
+      const approvalRow = db
+        .prepare(
+          "SELECT approval_id, payload_sha256, policy_epoch FROM bot_approvals WHERE run_id = ?",
+        )
+        .get(runJson.run.runId) as {
+        approval_id: string;
+        payload_sha256: string;
+        policy_epoch: number;
+      };
+      expect(approvalRow).toBeDefined();
+
+      const issueRes = await routes.request(
+        "/tickets/issue",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: approvalRow.approval_id,
+            action: "approve",
+            payloadSha256: approvalRow.payload_sha256,
+            policyEpoch: approvalRow.policy_epoch,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(issueRes.status).toBe(201);
+      const { ticket } = (await issueRes.json()) as { ticket: Record<string, unknown> };
+
+      const dispatchRes = await routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ticket", ticket }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dispatchRes.status).toBe(200);
+      expect(afCalls.filter((c) => c.argv[0] === "start")).toHaveLength(1);
+
+      const runAfter = db
+        .prepare("SELECT state FROM bot_runs WHERE run_id = ?")
+        .get(runJson.run.runId) as { state: string };
+      expect(runAfter.state).toBe("WAITING_DELEGATION");
     } finally {
       opened.close();
     }

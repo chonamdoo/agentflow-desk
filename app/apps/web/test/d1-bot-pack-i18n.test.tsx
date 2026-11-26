@@ -213,12 +213,18 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     );
   });
 
-  it("toggles Coding Coordinator Bot descriptions in BotWorkspace thread header and Inspector Overview across ko -> en -> ko", () => {
+  it("toggles Coding Coordinator Bot descriptions in BotWorkspace across ko -> en -> ko without crashing on Constructor or hijacking colliding custom bots", () => {
     const botWithOrigin = makeBot();
-    const botByFallback = makeBot({
-      botId: "bot-cc-legacy",
+    const customConstructorBot = makeBot({
+      botId: "bot-constructor",
+      name: "Constructor",
+      role: "constructor",
+      originTemplateId: null,
+    });
+    const customCollidingBot = makeBot({
+      botId: "bot-custom-collide",
       name: "Coding Coordinator Bot",
-      role: "Coding Coordinator",
+      role: "data_analysis",
       originTemplateId: null,
     });
 
@@ -265,22 +271,36 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
 
     rerender(
       <BotWorkspace
-        bots={[botByFallback]}
+        bots={[customConstructorBot]}
         rooms={[]}
         needsYouCards={[]}
         studios={[]}
         afProjects={[]}
+        botRuns={[]}
         focusBotTrigger={1}
         onDispatchTicket={() => {}}
       />,
     );
 
-    expect(screen.getByTestId("bot-thread-description").textContent).toBe(
-      translate("ko", "bots.pack.coding_coordinator.summary"),
+    expect(screen.queryByTestId("bot-thread-localized-title")).toBeNull();
+    expect(screen.queryByTestId("bot-starter-chips")).toBeNull();
+
+    rerender(
+      <BotWorkspace
+        bots={[customCollidingBot]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        botRuns={[]}
+        focusBotTrigger={1}
+        onDispatchTicket={() => {}}
+      />,
     );
-    expect(screen.getByTestId("inspector-bot-description").textContent).toContain(
-      translate("ko", "bots.pack.coding_coordinator.summary"),
-    );
+
+    expect(screen.queryByTestId("bot-thread-localized-title")).toBeNull();
+    expect(screen.queryByTestId("bot-starter-chips")).toBeNull();
+    expect(screen.queryByTestId("bot-thread-description")).toBeNull();
   });
 
   it("fills composer textarea when clicking a starter prompt chip without calling onRunBot, and hides chips when runs exist", () => {

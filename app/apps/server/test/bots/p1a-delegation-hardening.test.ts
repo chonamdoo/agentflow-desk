@@ -1071,4 +1071,297 @@ describe("Phase 1a delegation hardening + D3-B / D4-Phase-1 bridge", () => {
       }),
     ).toEqual({ allowed: true });
   });
+
+  it("recovers crash windows during executeBotCodingDelegation (both pre-af_run_id PENDING and post-af_run_id RUNNING) without dropping active runs", async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), "p1a-crash-window-"));
+    const opened = openDatabase(":memory:");
+    const db = opened.client;
+    try {
+      const bot = createCodingBot(db, {
+        botId: "bot-crash-win",
+        slug: "coder-crash-win",
+        autonomyLevel: 0,
+      });
+
+      const store = new SqliteAfDelegationStore(db);
+      const task = "Patch parser crash window";
+      const acceptance = "pnpm test";
+      const taskSha = computeApprovalPayloadSha256({ repoId: "repo-cw", task, acceptance });
+
+      store.saveApprovalGrant({
+        approvalId: "apr-pre-runid",
+        botId: bot.botId,
+        runId: "run-cw-1",
+        stepId: "step-cw-1",
+        repoId: "repo-cw",
+        taskSha256: taskSha,
+      });
+      expect(
+        store.consumeApprovalGrant({
+          approvalId: "apr-pre-runid",
+          botId: bot.botId,
+          runId: "run-other",
+          stepId: "step-cw-1",
+          repoId: "repo-cw",
+          taskSha256: taskSha,
+          now: Date.now(),
+        }),
+      ).toBe(false);
+
+      const crashBeforeRunIdManager = new AfDelegationManager({
+        store,
+        controlBridge: {
+          submitRun: async () => {
+            throw new Error("simulated process crash before af_run_id");
+          },
+          readRunStatus: async (afRunId) => ({
+            afRunId,
+            repoId: "repo-cw",
+            fresh: true,
+            state: "running",
+          }),
+        },
+        tamperGate: {
+          evaluate: async ({ headCommit }) => ({
+            passed: true,
+            baseCommit: "1".repeat(40),
+            headCommit,
+            ruleVersion: "v1",
+            resultSha256: sha256Hex("ok"),
+          }),
+        },
+      });
+      const runtime = new BotRunRuntime(db, {
+        vault: { get: () => null },
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      runtime.createRun({
+        runId: "run-cw-1",
+        botId: bot.botId,
+        domain: "custom",
+        chainId: "chain-cw-1",
+        rootPrincipal: "owner-1",
+        policyEpoch: bot.policyEpoch,
+      });
+      runtime.transitionRun("run-cw-1", "RUNNING", { reasonCode: "start" });
+      runtime.planStep({
+        stepId: "step-cw-1",
+        runId: "run-cw-1",
+        kind: "af_delegate",
+        actionClass: "af_delegate",
+        sideEffect: true,
+        inputSha256: sha256Hex("cw-1"),
+      });
+      await expect(
+        crashBeforeRunIdManager.delegate({
+          botId: bot.botId,
+          runId: "run-cw-1",
+          stepId: "step-cw-1",
+          repoId: "repo-cw",
+          allowedRepoIds: ["repo-cw"],
+          task,
+          acceptance,
+          taint: 0,
+          autonomyLevel: 0,
+          ownerApprovalId: "apr-pre-runid",
+        }),
+      ).rejects.toThrow(/simulated process crash/);
+      expect(runtime.getStep("step-cw-1")?.state).toBe("planned");
+      const recPre = runtime.recoverAfterCrash("run-cw-1");
+      expect(recPre.markedUncertainStepIds).toContain("step-cw-1");
+      expect(runtime.requireRun("run-cw-1").state).toBe("NEEDS_YOU");
+
+      store.saveApprovalGrant({
+        approvalId: "apr-post-runid",
+        botId: bot.botId,
+        runId: "run-cw-2",
+        stepId: "step-cw-2",
+        repoId: "repo-cw",
+        taskSha256: taskSha,
+      });
+      const crashAfterRunIdManager = new AfDelegationManager({
+        store,
+        controlBridge: {
+          submitRun: async () => ({ afRunId: "af-live-after-crash" }),
+          readRunStatus: async (afRunId) => ({
+            afRunId,
+            repoId: "repo-cw",
+            fresh: true,
+            state: "running",
+          }),
+        },
+        tamperGate: {
+          evaluate: async ({ headCommit }) => ({
+            passed: true,
+            baseCommit: "1".repeat(40),
+            headCommit,
+            ruleVersion: "v1",
+            resultSha256: sha256Hex("ok"),
+          }),
+        },
+      });
+      runtime.createRun({
+        runId: "run-cw-2",
+        botId: bot.botId,
+        domain: "custom",
+        chainId: "chain-cw-2",
+        rootPrincipal: "owner-1",
+        policyEpoch: bot.policyEpoch,
+      });
+      runtime.transitionRun("run-cw-2", "RUNNING", { reasonCode: "start" });
+      runtime.planStep({
+        stepId: "step-cw-2",
+        runId: "run-cw-2",
+        kind: "af_delegate",
+        actionClass: "af_delegate",
+        sideEffect: true,
+        inputSha256: sha256Hex("cw-2"),
+      });
+      const submittedBeforeCrash = await crashAfterRunIdManager.delegate({
+        botId: bot.botId,
+        runId: "run-cw-2",
+        stepId: "step-cw-2",
+        repoId: "repo-cw",
+        allowedRepoIds: ["repo-cw"],
+        task,
+        acceptance,
+        taint: 0,
+        autonomyLevel: 0,
+        ownerApprovalId: "apr-post-runid",
+      });
+      expect(submittedBeforeCrash.outcome).toBe("submitted");
+      expect(runtime.getStep("step-cw-2")?.state).toBe("planned");
+      expect(runtime.requireRun("run-cw-2").state).toBe("RUNNING");
+
+      const recPost = runtime.recoverAfterCrash("run-cw-2");
+      expect(recPost.markedUncertainStepIds).toEqual([]);
+      expect(runtime.getStep("step-cw-2")?.state).toBe("executing");
+      expect(runtime.requireRun("run-cw-2").state).toBe("WAITING_DELEGATION");
+    } finally {
+      opened.close();
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies exit 1, 4, 101, EPIPE, and unknown non-zero af start exits as uncertain_transport and validates workerProvider before consuming approvals", async () => {
+    const uncertainCases: Array<{ code: number; stderr: string; expectedReason: string }> = [
+      { code: 1, stderr: "i/o failure", expectedReason: "af_start_io_error" },
+      {
+        code: 4,
+        stderr: '{"run":"af-accepted-pending"}',
+        expectedReason: "af_start_accepted_pending_cleanup",
+      },
+      { code: 101, stderr: "thread 'main' panicked", expectedReason: "af_start_panic" },
+      { code: 2, stderr: "write EPIPE", expectedReason: "af_start_epipe" },
+      { code: 2, stderr: "unrecognized failure text", expectedReason: "af_start_uncertain_exit" },
+    ];
+    for (const tc of uncertainCases) {
+      const { controlBridge } = createRealAfControlBridgeAdapter({
+        invoker: async () => ({ code: tc.code, stdout: "", stderr: tc.stderr }),
+        resolveRepoPath: () => "/tmp/repo-exit",
+      });
+      await expect(
+        controlBridge.submitRun({
+          requestId: computeDelegationRequestId("run-ex", `step-${tc.code}`),
+          stepId: `step-${tc.code}`,
+          repoId: "repo-exit",
+          task: "Test exit",
+          acceptance: "ok",
+          taskSha256: sha256Hex("t"),
+        }),
+      ).rejects.toMatchObject({
+        name: "AfSubmitError",
+        kind: "uncertain_transport",
+        reasonCode: tc.expectedReason,
+      });
+    }
+
+    const { controlBridge: refusalBridge } = createRealAfControlBridgeAdapter({
+      invoker: async () => ({
+        code: 2,
+        stdout: "",
+        stderr: "af: composition_required: missing composition",
+      }),
+      resolveRepoPath: () => "/tmp/repo-exit",
+    });
+    await expect(
+      refusalBridge.submitRun({
+        requestId: computeDelegationRequestId("run-ref", "step-ref"),
+        stepId: "step-ref",
+        repoId: "repo-exit",
+        task: "Test refusal",
+        acceptance: "ok",
+        taskSha256: sha256Hex("t"),
+      }),
+    ).rejects.toMatchObject({
+      name: "AfSubmitError",
+      kind: "deterministic_refusal",
+      reasonCode: "af_start_composition_required",
+    });
+
+    const opened = openDatabase(":memory:");
+    try {
+      const store = new SqliteAfDelegationStore(opened.client);
+      const taskSha = computeApprovalPayloadSha256({
+        repoId: "repo-preval",
+        task: "Invalid provider check",
+        acceptance: "ok",
+      });
+      store.saveApprovalGrant({
+        approvalId: "apr-preval",
+        botId: "bot-preval",
+        runId: "run-preval",
+        stepId: "step-preval",
+        repoId: "repo-preval",
+        taskSha256: taskSha,
+      });
+      let submitCalled = 0;
+      const manager = new AfDelegationManager({
+        store,
+        controlBridge: {
+          submitRun: async () => {
+            submitCalled += 1;
+            return { afRunId: "af-should-not-run" };
+          },
+          readRunStatus: async (afRunId) => ({
+            afRunId,
+            repoId: "repo-preval",
+            fresh: true,
+            state: "running",
+          }),
+        },
+        tamperGate: {
+          evaluate: async ({ headCommit }) => ({
+            passed: true,
+            baseCommit: "1".repeat(40),
+            headCommit,
+            ruleVersion: "v1",
+            resultSha256: sha256Hex("ok"),
+          }),
+        },
+      });
+      const denied = await manager.delegate({
+        botId: "bot-preval",
+        runId: "run-preval",
+        stepId: "step-preval",
+        repoId: "repo-preval",
+        allowedRepoIds: ["repo-preval"],
+        task: "Invalid provider check",
+        acceptance: "ok",
+        taint: 0,
+        autonomyLevel: 0,
+        ownerApprovalId: "apr-preval",
+        workerProvider: "grok" as AfScopedWorkerProvider,
+      });
+      expect(denied).toEqual({ outcome: "denied", reason: "provider_not_af_scoped" });
+      expect(submitCalled).toBe(0);
+      expect(store.listRecords()).toHaveLength(0);
+      const approvalRow = opened.client
+        .prepare("SELECT consumed_at FROM af_delegation_approvals WHERE approval_id = ?")
+        .get("apr-preval") as { consumed_at: number | null };
+      expect(approvalRow.consumed_at).toBeNull();
+    } finally {
+      opened.close();
+    }
+  });
 });

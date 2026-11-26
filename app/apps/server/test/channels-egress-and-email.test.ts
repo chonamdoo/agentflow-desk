@@ -420,4 +420,72 @@ describe("Channel Ingress & Webhook Status Routes", () => {
     const rejectedJson = (await rejectedPreviewRes.json()) as { error: { code: string } };
     expect(rejectedJson.error.code).toBe("email_approval_channel_forbidden");
   });
+
+  it("rejects nested/indented quoted email approval commands without ticket IDs and hardens IPv6/DNS-timeout egress", async () => {
+    const quotedPayloads = [
+      { subject: "Re: status", bodyText: "> > /approve" },
+      { subject: "Re: status", bodyText: "  > approve" },
+      { subject: "> > approve", bodyText: "Please check logs." },
+      { subject: "  > > /resume", bodyText: "Regular update." },
+    ];
+    for (const [idx, payload] of quotedPayloads.entries()) {
+      expect(() =>
+        normalizeInboundEmailTrigger({
+          messageId: `nested-quote-${idx}`,
+          from: "sender@example.com",
+          to: "inbox@agentflow.example",
+          subject: payload.subject,
+          bodyText: payload.bodyText,
+        }),
+      ).toThrow(/cannot carry approval|forbidden/i);
+    }
+
+    let capturedIpv6Opts: RequestOptions | undefined;
+    const ipv6HttpsSpy = makeFakeHttpsRequest({
+      statusCode: 200,
+      bodyText: '{"ok":true}',
+      onOptions: (_url, options) => {
+        capturedIpv6Opts = options;
+      },
+    });
+    const ipv6Transport = createDefaultMessengerTransport({
+      httpsRequestImpl: ipv6HttpsSpy as unknown as typeof import("node:https").request,
+    });
+    const ipv6Res = await ipv6Transport({
+      url: "https://[2606:4700:4700::1111]/send",
+      method: "POST",
+      headers: {},
+      body: "{}",
+    });
+    expect(ipv6Res.ok).toBe(true);
+    expect(capturedIpv6Opts?.servername).toBeUndefined();
+
+    const blockedIanaTransport = createDefaultMessengerTransport({
+      resolveAll: async () => [{ address: "100:0:0:1::1", family: 6 }],
+      httpsRequestImpl: ipv6HttpsSpy as unknown as typeof import("node:https").request,
+    });
+    await expect(
+      blockedIanaTransport({
+        url: "https://iana-reserved.example.com/send",
+        method: "POST",
+        headers: {},
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "destination_blocked" });
+
+    const slowDnsTransport = createDefaultMessengerTransport({
+      timeoutMs: 120,
+      resolveAll: () =>
+        new Promise((resolveDns) => {
+          setTimeout(() => resolveDns([{ address: "93.184.216.34", family: 4 }]), 500);
+        }),
+      httpsRequestImpl: ipv6HttpsSpy as unknown as typeof import("node:https").request,
+    });
+    await expect(
+      slowDnsTransport({
+        url: "https://slow-dns.example.com/send",
+        method: "POST",
+        headers: {},
+      }),
+    ).rejects.toMatchObject({ status: 502, code: "upstream_timeout" });
+  });
 });

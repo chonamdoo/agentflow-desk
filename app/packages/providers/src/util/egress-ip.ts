@@ -189,7 +189,10 @@ export function isBlockedIpv6Bytes(bytes: Uint8Array): boolean {
   }
   return (
     (b0 === 0x00 && b1 === 0x64 && b2 === 0xff && b3 === 0x9b) ||
-    (b0 === 0x01 && b1 === 0x00 && bytes.slice(2, 8).every((v) => v === 0)) ||
+    (b0 === 0x01 &&
+      b1 === 0x00 &&
+      bytes.slice(2, 7).every((v) => v === 0) &&
+      (bytes[7] === 0x00 || bytes[7] === 0x01)) ||
     (b0 === 0x20 && b1 === 0x01 && b2 === 0x0d && b3 === 0xb8) ||
     (b0 === 0x20 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) ||
     (b0 === 0x20 &&
@@ -210,8 +213,12 @@ export function isBlockedIpv6Bytes(bytes: Uint8Array): boolean {
   );
 }
 
+function trimAscii(raw: string): string {
+  return raw.replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/g, "");
+}
+
 export function checkEgressIp(rawIp: string, allowLoopback = false): EgressIpResult {
-  const trimmed = rawIp.trim();
+  const trimmed = trimAscii(rawIp);
   if (trimmed.length === 0 || Buffer.byteLength(trimmed, "utf8") > MAX_EGRESS_IP_BYTES) {
     throw new EgressIpError("invalid_ip", "invalid egress ip address");
   }

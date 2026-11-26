@@ -134,8 +134,12 @@ function stripZeroWidthAndControl(text: string): string {
   return text.normalize("NFKC").replace(/[\p{Cf}]/gu, "");
 }
 
+function stripQuotePrefixes(text: string): string {
+  return text.replace(/^\s*(?:>\s*)+/, "").trim();
+}
+
 function containsForbiddenEmailControlCommand(subject: string, bodyText: string): string | null {
-  const normalizedSubject = stripZeroWidthAndControl(subject).trim();
+  const normalizedSubject = stripQuotePrefixes(stripZeroWidthAndControl(subject));
   if (
     SLASH_CONTROL_CMD_RE.test(normalizedSubject) ||
     PREFIX_CONTROL_CMD_RE.test(normalizedSubject) ||
@@ -153,7 +157,7 @@ function containsForbiddenEmailControlCommand(subject: string, bodyText: string)
 
   const lines = normalizedBody.split(/\r?\n/);
   for (const rawLine of lines) {
-    const line = rawLine.replace(/^>+\s*/, "").trim();
+    const line = stripQuotePrefixes(rawLine);
     if (line.length === 0) continue;
     if (
       SLASH_CONTROL_CMD_RE.test(line) ||

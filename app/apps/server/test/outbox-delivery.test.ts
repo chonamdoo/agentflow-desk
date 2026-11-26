@@ -1,8 +1,14 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentEventToNewEvent, type Session, type UserInput } from "@codeden/contracts";
+import {
+  agentEventToNewEvent,
+  type QueueSender,
+  type Session,
+  type UserInput,
+} from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WakeProvenanceRecorder, wakeRole } from "../src/af/wake";
 import { type Database, openDatabase } from "../src/db/client";
 import { EventStore } from "../src/events/store";
 import { RunnerCommandError } from "../src/runner/client";
@@ -273,8 +279,39 @@ describe("repeated requests while a turn runs (#657)", () => {
     expect(duplicateRole).toEqual({
       status: "queued",
       queuedMessageId: firstRole.queuedMessageId,
+      deduplicated: true,
     });
     expect(outbox.list("s1")).toHaveLength(1);
+
+    const recorder = new WakeProvenanceRecorder();
+    const wakeSession = repo.get("s1");
+    const wakeDeps = {
+      ensureRole: async () => wakeSession,
+      sendRoleInput: (
+        sessionId: string,
+        req: { input: UserInput; whenBusy: "queue" | "steer" | "reject" },
+        from: QueueSender,
+      ) => sessions.sendRoleInput(sessionId, req, from),
+      recorder,
+    };
+    await wakeRole(wakeDeps, "orchestrator", null, {
+      kind: "relay",
+      provenance: "schedule",
+      input: input("deduped-wake"),
+      from: "automation",
+      whenBusy: "queue",
+    });
+    await wakeRole(wakeDeps, "orchestrator", null, {
+      kind: "relay",
+      provenance: "schedule",
+      input: input("deduped-wake"),
+      from: "automation",
+      whenBusy: "queue",
+    });
+    const dedupedMsg = outbox.list("s1").find((m) => m.input.text === "deduped-wake");
+    expect(dedupedMsg).toBeDefined();
+    expect(recorder.promoteQueuedTurn("s1", dedupedMsg?.id)).toBeDefined();
+    expect(recorder.promoteQueuedTurn("s1", dedupedMsg?.id)).toBeUndefined();
 
     const firstUser = await sessions.sendRoleInput(
       "s1",
@@ -289,7 +326,38 @@ describe("repeated requests while a turn runs (#657)", () => {
     expect(firstUser.queuedMessageId).toBeTruthy();
     expect(secondUser.queuedMessageId).toBeTruthy();
     expect(secondUser.queuedMessageId).not.toBe(firstUser.queuedMessageId);
-    expect(outbox.list("s1")).toHaveLength(3);
+    expect(outbox.list("s1")).toHaveLength(4);
+  });
+
+  it("re-queues on send timeout when only a child subagent turn started during the timeout", async () => {
+    store.append([
+      agentEventToNewEvent("s1", {
+        type: "thread.started",
+        thread: { id: "t-root" },
+      }),
+      agentEventToNewEvent("s1", {
+        type: "thread.started",
+        thread: { id: "t-child", parentThreadId: "t-root", title: "subagent" },
+      }),
+    ]);
+    const { sessions } = service({
+      status: "idle",
+      send: async () => {
+        store.append([
+          agentEventToNewEvent("s1", {
+            type: "turn.started",
+            threadId: "t-child",
+            turnId: "turn-child-1",
+          }),
+        ]);
+        throw new RunnerCommandError("timeout", "Runner timed out");
+      },
+    });
+    outbox.push("s1", input("keep me queued"), "orchestrator");
+
+    await sessions.flushOutbox("s1");
+    expect(texts()).toEqual(["keep me queued"]);
+    expect(repo.get("s1").status).toBe("idle");
   });
 });
 

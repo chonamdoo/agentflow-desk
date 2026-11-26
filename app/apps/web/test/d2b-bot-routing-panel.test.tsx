@@ -114,7 +114,7 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
 
     const warning = within(panel).getByTestId("binding-shared-warning");
     expect(warning.textContent).toContain("default-claude");
-    expect(warning.textContent).toContain("사람 승인");
+    expect(warning.textContent).toContain("승인 요청이 무효가 됩니다");
     expect(within(panel).getByTestId("binding-save-bot-copy-btn").textContent).toBe(
       "이 봇 전용 복사본 만들기",
     );

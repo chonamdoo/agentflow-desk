@@ -10,6 +10,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { attachmentGallery } from "@/lib/attachments";
 import { ageShort } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
 import { cn } from "@/lib/utils";
@@ -209,26 +210,23 @@ function QueuedRow({
   );
 }
 
-/**
- * Messages waiting for the running turn to end, just above the composer: each with its
- * position, sender, text and thumbnails, and edit, delete and send-now actions. Send-now
- * steers the running turn, so it shows only while a turn runs on a provider that can steer.
- * A delivered message leaves the tray and shows in the transcript.
- */
-export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
-  const client = useClient();
-  const { data: messages = [] } = useQueuedMessages(session.id);
-  const providerCanSteer = useSnapshotData(
-    (s) => s.runner.providers.find((p) => p.id === session.provider)?.capabilities.steer ?? false,
-    false,
-  );
-  const stop = useMutation({
-    mutationFn: () => client.interrupt(session.id),
-    onSuccess: () => toast("Turn stopped"),
-  });
-  const canSteer = running && providerCanSteer;
+function QueuedMessagesTray({
+  session,
+  running,
+  messages,
+  canSteer,
+  stopPending,
+  onStop,
+}: {
+  session: Session;
+  running: boolean;
+  messages: readonly QueuedMessage[];
+  canSteer: boolean;
+  stopPending: boolean;
+  onStop: () => void;
+}) {
+  const { lang } = useI18n();
   const now = useNow();
-  if (messages.length === 0) return null;
   const next = messages[0]?.createdAt;
   const waited = next ? now - Date.parse(next) : 0;
   const preview = messages
@@ -236,6 +234,16 @@ export function QueuedMessages({ session, running }: { session: Session; running
     .map((m) => m.input.text.trim())
     .filter(Boolean)
     .join(" · ");
+  const waitText = next
+    ? lang === "ko"
+      ? `다음 대기 ${ageShort(next, now)}`
+      : `next waiting ${ageShort(next, now)}`
+    : "";
+  const waitTitle = next
+    ? lang === "ko"
+      ? `다음 메시지가 대기열에 들어간 시각: ${new Date(next).toLocaleString()}`
+      : `The next message was queued ${new Date(next).toLocaleString()}`
+    : "";
   return (
     <section
       aria-label="Queued messages"
@@ -257,17 +265,17 @@ export function QueuedMessages({ session, running }: { session: Session; running
                 "shrink-0 tabular-nums",
                 waited >= LONG_WAIT_MS && "font-medium text-status-waiting",
               )}
-              title={`The next message was queued ${new Date(next).toLocaleString()}`}
+              title={waitTitle}
             >
-              next waiting {ageShort(next, now)}
+              {waitText}
             </span>
           )}
           {running && (
             <Button
               size="xs"
               variant="ghost"
-              disabled={stop.isPending}
-              onClick={() => stop.mutate()}
+              disabled={stopPending}
+              onClick={onStop}
               className="h-5 shrink-0 gap-1 px-2 text-3xs text-[var(--failed,var(--destructive))] hover:bg-[color-mix(in_oklch,var(--failed,var(--destructive))_12%,transparent)] hover:text-[var(--failed,var(--destructive))]"
               title="Stop current turn"
             >
@@ -282,5 +290,36 @@ export function QueuedMessages({ session, running }: { session: Session; running
         </ul>
       </div>
     </section>
+  );
+}
+
+/**
+ * Messages waiting for the running turn to end, just above the composer: each with its
+ * position, sender, text and thumbnails, and edit, delete and send-now actions. Send-now
+ * steers the running turn, so it shows only while a turn runs on a provider that can steer.
+ * A delivered message leaves the tray and shows in the transcript.
+ */
+export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
+  const client = useClient();
+  const { data: messages = [] } = useQueuedMessages(session.id);
+  const providerCanSteer = useSnapshotData(
+    (s) => s.runner.providers.find((p) => p.id === session.provider)?.capabilities.steer ?? false,
+    false,
+  );
+  const stop = useMutation({
+    mutationFn: () => client.interrupt(session.id),
+    onSuccess: () => toast("Turn stopped"),
+  });
+  const canSteer = running && providerCanSteer;
+  if (messages.length === 0) return null;
+  return (
+    <QueuedMessagesTray
+      session={session}
+      running={running}
+      messages={messages}
+      canSteer={canSteer}
+      stopPending={stop.isPending}
+      onStop={() => stop.mutate()}
+    />
   );
 }
