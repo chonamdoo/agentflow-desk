@@ -286,10 +286,15 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
       .listRunEvents("run-video-cleanup-err")
       .filter((ev) => ev.type === "media.cleanup_failed");
     expect(cleanupEvents).toHaveLength(1);
-    expect(JSON.parse(cleanupEvents[0]?.payloadJson ?? "{}")).toMatchObject({
+    const cleanupPayload = JSON.parse(cleanupEvents[0]?.payloadJson ?? "{}") as Record<
+      string,
+      unknown
+    >;
+    expect(cleanupPayload).toMatchObject({
       effectId: effect.effectId,
-      error: "remote_cleanup_503",
+      code: "media_cleanup_failed",
     });
+    expect(cleanupPayload.error).toBeUndefined();
   });
 
   it("marks effect uncertain and transitions WAITING_DELEGATION -> NEEDS_YOU when 30-min deadline is exceeded with zero auto-retry", async () => {

@@ -259,7 +259,7 @@ async function submitVeniceImage(
   if (res.kind === "file") {
     if (!res.contentType.startsWith("image/")) {
       removeTempBestEffort(res.tmpPath);
-      throw new Error(`Unexpected binary content-type for Venice image: ${res.contentType}`);
+      throw new Error("Unexpected binary content-type for Venice image");
     }
     const stored = await sink.commitTempFile({
       kind: "image",
@@ -376,7 +376,7 @@ async function pollVeniceVideo(
   if (res.kind === "file") {
     if (res.contentType !== "video/mp4" && res.contentType !== "application/octet-stream") {
       removeTempBestEffort(res.tmpPath);
-      throw new Error(`Unexpected binary content-type for Venice video: ${res.contentType}`);
+      throw new Error("Unexpected binary content-type for Venice video");
     }
     const stored = await sink.commitTempFile({
       kind: "video",

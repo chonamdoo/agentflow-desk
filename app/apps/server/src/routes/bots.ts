@@ -5359,6 +5359,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             domainEffect: null as string | null,
             resolvedRunId: null as string | null,
             resolvedPolicyEpoch: null as number | null,
+            mediaApprovedRun: null as { readonly botId: string; readonly runId: string } | null,
           };
         }
         const approvalId = consumed.approvalId ?? ticket.approvalId;
@@ -5368,6 +5369,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         let domainEffect = "none";
         let resolvedRunId: string | null = null;
         let resolvedPolicyEpoch: number | null = null;
+        let mediaApprovedRun: { readonly botId: string; readonly runId: string } | null = null;
         if (deps.db) {
           const db = deps.db;
           const isEstopTicket =
@@ -5525,6 +5527,17 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 else if (genUi.reason !== "not_a_genui_approval") {
                   console.error("genui submission not delivered", genUi.reason);
                 }
+                if (approvalRow.action_id.startsWith("media:") && hasTable(db, "bot_runs")) {
+                  const waitingRunRow = db
+                    .prepare("SELECT state FROM bot_runs WHERE run_id = ? LIMIT 1")
+                    .get(approvalRow.run_id) as { readonly state?: string } | undefined;
+                  if (waitingRunRow?.state === "WAITING_APPROVAL") {
+                    mediaApprovedRun = {
+                      botId: approvalRow.bot_id,
+                      runId: approvalRow.run_id,
+                    };
+                  }
+                }
               } else {
                 domainEffect = "approval_unchanged";
               }
@@ -5646,7 +5659,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             domainEffect = "routine_paused";
           }
         }
-        return { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch };
+        return { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch, mediaApprovedRun };
       };
 
       let dispatchOutcome: ReturnType<typeof executeTicketDispatch>;
@@ -5660,7 +5673,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         }
         throw err;
       }
-      const { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch } = dispatchOutcome;
+      const { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch, mediaApprovedRun } =
+        dispatchOutcome;
       if (domainEffect === "estop_engaged") {
         await (deps.runDriver
           ? deps.runDriver.handleEstop()
@@ -5772,6 +5786,30 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
               reason: "deliverable_signed_off",
             });
           }
+        }
+      }
+      if (mediaApprovedRun !== null && deps.db) {
+        const host = resolveBotExecRunner(deps.db, mediaApprovedRun.botId, deps);
+        const modelExecutor = host.ok
+          ? (deps.ownerInputExecutor ?? buildCompositeModelExecutor(deps.db, host.runner))
+          : deps.ownerInputExecutor;
+        const instructionsMd = resolveSavedBotInstructionsMd(deps.db, mediaApprovedRun.botId);
+        const mediaOptions = buildMediaExecutionOptions();
+        try {
+          await executeBotRunLive({
+            db: deps.db,
+            botId: mediaApprovedRun.botId,
+            resumeRunId: mediaApprovedRun.runId,
+            prompt: "",
+            actorId: actor.id,
+            vault: deps.botPlatform?.ports.vault,
+            broadcaster: deps.broadcaster,
+            ...(modelExecutor ? { modelExecutor } : {}),
+            ...(mediaOptions ? { media: mediaOptions } : {}),
+            ...(instructionsMd !== undefined ? { instructionsMd } : {}),
+          });
+        } catch (err) {
+          console.error("media-approval resume failed", err instanceof Error ? err.name : "error");
         }
       }
       const answeredRunId = genUiDeliveredRunId ?? (reworkInstructionRecorded ? reworkRunId : null);

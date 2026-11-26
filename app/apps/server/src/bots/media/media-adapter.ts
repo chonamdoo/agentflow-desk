@@ -240,7 +240,9 @@ function removeTempBestEffort(filePath: string): void {
 }
 
 const MAX_JPEG_HEADER_SEGMENTS = 1024;
-const JPEG_SOF_MARKERS = new Set([0xc0, 0xc1, 0xc2, 0xc3]);
+const JPEG_SOF_MARKERS = new Set([
+  0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
+]);
 
 interface ImageHeaderInfo {
   readonly contentType: string;

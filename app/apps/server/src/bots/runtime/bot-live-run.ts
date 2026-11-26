@@ -222,6 +222,7 @@ export interface BotCodingDelegationOptions {
 
 export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
   readonly runId?: string;
+  readonly resumeRunId?: string;
   readonly chainId?: string;
   readonly routineId?: string;
   readonly routineKey?: string;
@@ -1961,6 +1962,58 @@ export async function executeBotCodingDelegation(opts: {
   return finalized;
 }
 
+async function raceMediaLookupWithDeadlineAndSignal<T>(
+  promise: Promise<T>,
+  deadlineAt: number,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    throw new BotModelExecutionError("E_ESTOP", "Bot execution halted while E-Stop is active");
+  }
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= 0) {
+    promise.catch(() => undefined);
+    throw new BotModelExecutionError("model_timeout", "Provider secret lookup timed out");
+  }
+  return await new Promise<T>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectPromise(
+        new BotModelExecutionError("E_ESTOP", "Bot execution halted while E-Stop is active"),
+      );
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      rejectPromise(
+        new BotModelExecutionError("model_timeout", "Provider secret lookup timed out"),
+      );
+    }, remainingMs);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        resolvePromise(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        rejectPromise(err);
+      },
+    );
+  });
+}
+
 export async function executeBotRunLive(
   opts: ExecuteBotRunLiveOptions,
 ): Promise<ExecuteBotRunLiveResult> {
@@ -1977,7 +2030,7 @@ export async function executeBotRunLive(
     });
   }
   const { db, botId, actorId } = opts;
-  const prompt = opts.prompt.trim();
+  let prompt = opts.prompt.trim();
   const projectId = opts.projectId?.trim() || undefined;
   const nowFn = opts.now ?? Date.now;
 
@@ -2032,7 +2085,35 @@ export async function executeBotRunLive(
     readonly emitRouteEvent: boolean;
   }
 
-  const routeSteps = botStore.resolveBotRouteSteps(bot.botId, opts.routineKey ?? opts.routineId);
+  const vault: ArtifactVault = opts.vault ?? new MemoryArtifactVault();
+  const runtime = createBotRunRuntime(db, vault, nowFn);
+  const resumeRunId = opts.resumeRunId?.trim() || undefined;
+  const runId = resumeRunId || opts.runId?.trim() || `run_${randomUUID().replaceAll("-", "")}`;
+  const existingRunBeforeStart = runtime.getRun(runId);
+  const isResumingWaitingApproval = existingRunBeforeStart?.state === "WAITING_APPROVAL";
+  const persistedPromptOnResume = isResumingWaitingApproval
+    ? reconstructPersistedPrompt(runtime, runId).trim()
+    : "";
+  const effectivePrompt = prompt.length > 0 ? prompt : persistedPromptOnResume;
+  prompt = effectivePrompt;
+  const chainId =
+    opts.chainId?.trim() ||
+    existingRunBeforeStart?.chainId ||
+    `chain_${randomUUID().replaceAll("-", "")}`;
+  const preview = buildPromptPreview(effectivePrompt);
+  const runTaint =
+    opts.taint !== undefined
+      ? opts.taint === true || opts.taint === 1
+      : (existingRunBeforeStart?.taint ?? false);
+  const effectiveAuthorityCeiling =
+    opts.authorityCeiling ??
+    existingRunBeforeStart?.authorityCeiling ??
+    (runTaint ? Math.min(bot.autonomyLevel, 1) : bot.autonomyLevel);
+
+  const routeSteps = botStore.resolveBotRouteSteps(
+    bot.botId,
+    opts.routineKey ?? opts.routineId ?? existingRunBeforeStart?.routineId ?? undefined,
+  );
   const firstDraftStepIndex = routeSteps.findIndex((step) => step.slot === "bot_draft");
   const plannedSteps: readonly PlannedBotStep[] = bindingIdOverride
     ? routeSteps.length > 0 && firstDraftStepIndex !== -1
@@ -2096,14 +2177,43 @@ export async function executeBotRunLive(
     };
   }
 
-  const vault: ArtifactVault = opts.vault ?? new MemoryArtifactVault();
-  const runtime = createBotRunRuntime(db, vault, nowFn);
-  const runId = opts.runId?.trim() || `run_${randomUUID().replaceAll("-", "")}`;
-  const chainId = opts.chainId?.trim() || `chain_${randomUUID().replaceAll("-", "")}`;
-  const preview = buildPromptPreview(prompt);
-  const runTaint = opts.taint === true || opts.taint === 1;
-  const effectiveAuthorityCeiling =
-    opts.authorityCeiling ?? (runTaint ? Math.min(bot.autonomyLevel, 1) : bot.autonomyLevel);
+  let resumeStartStepIdx = 0;
+  let resumePreviousOutput: string | null = null;
+  let resumePreviousStepKey: string | null = null;
+  let resumePausedStepId: string | null = null;
+  if (isResumingWaitingApproval) {
+    const existingSteps = runtime.listSteps(runId);
+    for (const step of existingSteps) {
+      if (step.state === "succeeded" && resumeStartStepIdx < plannedSteps.length) {
+        const planned = plannedSteps[resumeStartStepIdx];
+        if (planned && planned.slot !== "bot_media" && step.outputRef) {
+          const blob = vault.get(step.outputRef);
+          if (blob) {
+            try {
+              const parsed = JSON.parse(blob.bytes.toString("utf8")) as {
+                readonly stepKey?: unknown;
+                readonly slot?: unknown;
+                readonly output?: unknown;
+              };
+              if (
+                parsed.stepKey === planned.stepKey &&
+                parsed.slot === planned.slot &&
+                typeof parsed.output === "string"
+              ) {
+                resumePreviousOutput = parsed.output;
+                resumePreviousStepKey = planned.stepKey;
+                resumeStartStepIdx += 1;
+              }
+            } catch {
+              // ignore unparseable prior step blob
+            }
+          }
+        }
+      } else if (step.state === "executing") {
+        resumePausedStepId = step.stepId;
+      }
+    }
+  }
 
   if (hasSqliteTable(db, "bot_external_effects")) {
     const activeEffect = db
@@ -2167,7 +2277,9 @@ export async function executeBotRunLive(
   globalActiveRunCount += 1;
 
   try {
-    const needsModelExecutor = plannedSteps.some((step) => step.slot !== "bot_media");
+    const needsModelExecutor = plannedSteps
+      .slice(resumeStartStepIdx)
+      .some((step) => step.slot !== "bot_media");
     if (needsModelExecutor && !opts.modelExecutor) {
       const noProviderMessage = "No live model provider is available for bot execution";
       const failedRun = runInSavepointTx(db, () => {
@@ -2181,7 +2293,7 @@ export async function executeBotRunLive(
           authorityCeiling: bot.autonomyLevel,
           policyEpoch: bot.policyEpoch,
         });
-        appendPromptChunks(runtime, runId, prompt, projectId);
+        appendPromptChunks(runtime, runId, effectivePrompt, projectId);
         const terminal = runtime.transitionRun(runId, "FAILED", {
           reasonCode: "no_provider_available",
           metadata: { projectId: projectId ?? null, summary: noProviderMessage },
@@ -2210,8 +2322,9 @@ export async function executeBotRunLive(
     }
 
     const modelExecutor = opts.modelExecutor;
-    const stepId = `step_${randomUUID().replaceAll("-", "")}`;
-    const firstIsMedia = plannedSteps[0]?.slot === "bot_media";
+    const startPlanStep = plannedSteps[resumeStartStepIdx];
+    const stepId = resumePausedStepId ?? `step_${randomUUID().replaceAll("-", "")}`;
+    const firstIsMedia = startPlanStep?.slot === "bot_media";
     const firstStepKind = firstIsMedia ? "tool" : "llm_turn";
     const firstStepActionClass = firstIsMedia ? "write_external" : "read_local";
     const firstStepSideEffect = firstIsMedia;
@@ -2233,7 +2346,7 @@ export async function executeBotRunLive(
         actionClass: firstStepActionClass,
         sideEffect: firstStepSideEffect,
         actorId,
-        prompt,
+        prompt: effectivePrompt,
         projectId,
         reasonCode: "live_run_started",
       });
@@ -2253,8 +2366,8 @@ export async function executeBotRunLive(
           });
         }
         const persistedPromptText = reconstructPersistedPrompt(runtime, runId);
-        if (persistedPromptText.length === 0) {
-          appendPromptChunks(runtime, runId, prompt, projectId);
+        if (persistedPromptText.length === 0 && effectivePrompt.length > 0) {
+          appendPromptChunks(runtime, runId, effectivePrompt, projectId);
         }
         if (existingRun?.state === "RUNNING") {
           for (const step of runtime.listSteps(runId)) {
@@ -2263,32 +2376,45 @@ export async function executeBotRunLive(
             }
           }
         } else {
-          runtime.transitionRun(runId, "RUNNING", { reasonCode: "live_run_started" });
+          runtime.transitionRun(runId, "RUNNING", {
+            reasonCode: isResumingWaitingApproval ? "approval_resumed" : "live_run_started",
+          });
         }
-        const effectivePrompt = reconstructPersistedPrompt(runtime, runId) || prompt;
-        runtime.planStep({
-          stepId,
-          runId,
-          kind: firstStepKind,
-          actionClass: firstStepActionClass,
-          sideEffect: firstStepSideEffect,
-          inputSha256: sha256Hex(effectivePrompt),
-        });
-        runtime.startStep(stepId);
+        if (!resumePausedStepId) {
+          const stepInputPrompt = reconstructPersistedPrompt(runtime, runId) || effectivePrompt;
+          runtime.planStep({
+            stepId,
+            runId,
+            kind: firstStepKind,
+            actionClass: firstStepActionClass,
+            sideEffect: firstStepSideEffect,
+            inputSha256: sha256Hex(stepInputPrompt),
+          });
+          runtime.startStep(stepId);
+        }
       });
     }
 
     opts.broadcaster?.emitBotStatusChanged({
       botId: bot.botId,
       runId,
-      previousState: bot.state,
+      previousState: existingRun?.state ?? bot.state,
       state: "RUNNING",
-      reason: "live_run_started",
+      reason: isResumingWaitingApproval ? "approval_resumed" : "live_run_started",
     });
 
     const firstStepId = stepId;
     let activeStepId = stepId;
-    let activeStepPrompt = prompt;
+    let activeStepPrompt =
+      resumeStartStepIdx > 0 && resumePreviousOutput !== null && startPlanStep
+        ? formatNextStepPrompt({
+            originalPrompt: effectivePrompt,
+            previousStepKey: resumePreviousStepKey ?? `step_${resumeStartStepIdx}`,
+            previousOutput: resumePreviousOutput,
+            nextStepKey: startPlanStep.stepKey,
+            nextSlot: startPlanStep.slot,
+          })
+        : effectivePrompt;
     let modelOutput = "";
     let awaitsOwnerForm = false;
 
@@ -2396,22 +2522,22 @@ export async function executeBotRunLive(
 
     const instructionsMd = resolveBotInstructionsMd(db, bot.botId, opts.instructionsMd);
     const allowedMcpTools = resolveBotAllowedMcpTools(db, bot.botId, opts.allowedMcpTools);
-    let previousOutput: string | null = null;
-    let previousStepKey: string | null = null;
+    let previousOutput: string | null = resumePreviousOutput;
+    let previousStepKey: string | null = resumePreviousStepKey;
     let mediaSlotIndex = 0;
 
-    for (let stepIdx = 0; stepIdx < plannedSteps.length; stepIdx += 1) {
+    for (let stepIdx = resumeStartStepIdx; stepIdx < plannedSteps.length; stepIdx += 1) {
       const stepPlan = plannedSteps[stepIdx];
       if (!stepPlan) break;
 
-      if (stepIdx > 0) {
+      if (stepIdx > resumeStartStepIdx) {
         if (isEstopFlagActive(db) || abortController.signal.aborted) {
           return failStepExecution(
             new BotModelExecutionError("E_ESTOP", "Bot execution halted while E-Stop is active"),
           );
         }
         activeStepPrompt = formatNextStepPrompt({
-          originalPrompt: prompt,
+          originalPrompt: effectivePrompt,
           previousStepKey: previousStepKey ?? `step_${stepIdx}`,
           previousOutput: previousOutput ?? "",
           nextStepKey: stepPlan.stepKey,
@@ -2614,14 +2740,13 @@ export async function executeBotRunLive(
           const mediaPolicyPayloadSha256 = sha256Hex(
             stableStringify([
               bot.botId,
-              runId,
               stepPlan.seq,
-              adapter.id,
+              stepPlan.stepKey,
+              stepPlan.paramsJson,
               bindingRecord.bindingId,
-              bindingRecord.model,
               bindingRecord.endpoint,
-              mediaParams,
-              activeStepPrompt,
+              bindingRecord.model,
+              effectivePrompt,
             ]),
           );
           const policySnapshot = botStore.buildPolicySnapshot(bot.botId, {
@@ -2930,15 +3055,28 @@ export async function executeBotRunLive(
           const parsedUrl = new URL(bindingRecord.endpoint);
           const isLoopback = isLoopbackEndpointHost(parsedUrl.hostname);
           const requiresApiKey = !isLoopback || bindingRecord.authMode === "vault_ref";
+          const mediaStepTimeoutMs = effectiveTimeoutMs ?? LIVE_BOT_ONESHOT_TIMEOUT_MS;
+          const mediaStepDeadlineAt = Date.now() + mediaStepTimeoutMs;
           let apiKey: string | null = null;
           if (opts.media?.secrets) {
-            apiKey = await resolveProviderApiKey(opts.media.secrets, bindingRecord.vaultRef, {
-              required: requiresApiKey,
-            });
+            apiKey = await raceMediaLookupWithDeadlineAndSignal(
+              resolveProviderApiKey(opts.media.secrets, bindingRecord.vaultRef, {
+                required: requiresApiKey,
+              }),
+              mediaStepDeadlineAt,
+              abortController.signal,
+            );
           } else if (requiresApiKey) {
             throw new ProviderSecretError(
               "secret_not_configured",
               "Provider secret store is unavailable for media execution",
+            );
+          }
+          const remainingMediaTimeoutMs = mediaStepDeadlineAt - Date.now();
+          if (remainingMediaTimeoutMs <= 0) {
+            throw new BotModelExecutionError(
+              "model_timeout",
+              "Media step timed out before provider request",
             );
           }
           const allowedHosts = opts.media?.settings?.().providers?.httpEndpointHosts ?? [];
@@ -2950,7 +3088,7 @@ export async function executeBotRunLive(
             allowedHosts,
             allowLoopback: opts.media?.allowLoopback ?? isLoopback,
             downloadAllowLoopback: opts.media?.downloadAllowLoopback ?? false,
-            ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
+            timeoutMs: remainingMediaTimeoutMs,
             signal: abortController.signal,
             tmpDir: opts.media?.tmpDir,
             knownSecrets,
@@ -2975,7 +3113,7 @@ export async function executeBotRunLive(
           });
           const ledger = opts.media?.ledger ?? new MediaSlotLedger({ db, nowMs: nowFn });
           const approvedIntentSha256 = sha256Hex(
-            JSON.stringify([bot.botId, runId, stepPlan.seq, stepPlan.stepKey, prompt]),
+            JSON.stringify([bot.botId, runId, stepPlan.seq, stepPlan.stepKey, effectivePrompt]),
           );
           const currentSlotIndex = mediaSlotIndex;
           mediaSlotIndex += 1;

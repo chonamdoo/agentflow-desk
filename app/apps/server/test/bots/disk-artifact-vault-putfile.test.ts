@@ -13,6 +13,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createDiskArtifactVault } from "../../src/bots/p45-wiring/adapters";
+import {
+  type ArtifactVault,
+  computeSealedSha256,
+  sha256Hex,
+} from "../../src/bots/receipts/receipt-validators";
+import {
+  type BotDeliverableRecord,
+  type BotRunStepRecord,
+  evaluateDoneGuard,
+} from "../../src/bots/runtime/run-fsm";
 
 const tempDirs: string[] = [];
 
@@ -164,5 +174,131 @@ describe("DiskArtifactVault putFile", () => {
     expect(headerOnly?.sha256).toBe(stored.sha256);
     expect(headerOnly?.bytes).toBe(oversizedBytes);
     expect(headerOnly?.headerBytes.length).toBe(64);
+  });
+
+  it("evaluateDoneGuard validates >32 MiB media artifacts via readHeaderBytes without calling get() on the large binary", async () => {
+    const homeDir = makeTempDir("af-vault-done-guard-");
+    const stageDir = makeTempDir("af-vault-done-stage-");
+    const realVault = createDiskArtifactVault(homeDir);
+
+    const oversizedBytes = 33 * 1024 * 1024;
+    const tmpPath = join(stageDir, "oversized-signoff.mp4");
+    writeFileSync(tmpPath, Buffer.from("\x00\x00\x00\x18ftypisom0000", "latin1"));
+    truncateSync(tmpPath, oversizedBytes);
+
+    const storedMedia = await realVault.putFile(tmpPath);
+    expect(() => realVault.get(storedMedia.vaultRef)).toThrow(/artifact_too_large_for_memory_read/);
+
+    const probeJson = JSON.stringify({
+      mediaVaultRef: storedMedia.vaultRef,
+      mediaSha256: storedMedia.sha256,
+      durationSec: 5,
+      width: 1280,
+      height: 720,
+      videoCodec: "avc1",
+      fps: 24,
+      hasAudioTrack: false,
+    });
+    const storedProbe = realVault.put(probeJson);
+    const validatorsSha256 = sha256Hex("validator.media:1.0.0:pass");
+    const sealedSha256 = computeSealedSha256({
+      artifactSha256: storedProbe.sha256,
+      validatorsSha256,
+      signoffApprovalId: "appr-large-video-1",
+      externalEffectRef: null,
+    });
+    const deliverable: BotDeliverableRecord = {
+      deliverableId: "deliv-large-video-1",
+      runId: "run-large-video-1",
+      botId: "bot-large-video-1",
+      stepId: null,
+      issuer: "bot",
+      type: "media",
+      bytes: Buffer.byteLength(probeJson, "utf8"),
+      vaultRef: storedProbe.vaultRef,
+      artifactSha256: storedProbe.sha256,
+      validatorsJson: null,
+      validatorsSha256,
+      receiptState: "SEALED",
+      required: true,
+      signoffRequired: true,
+      signoffApprovalId: "appr-large-video-1",
+      externalEffectRef: null,
+      sealedSha256,
+      supersededBy: null,
+      sealedAt: 2,
+    };
+    const steps: BotRunStepRecord[] = [];
+
+    // 1) Real DiskArtifactVault (>32 MiB file on disk) passes evaluateDoneGuard
+    const realGuard = evaluateDoneGuard([deliverable], steps, realVault);
+    expect(realGuard).toEqual({ allowed: true, reasons: [] });
+
+    // 2) Simulated vault throwing artifact_too_large_for_memory_read on get() for the media binary
+    //    while passing readHeaderBytes() also passes evaluateDoneGuard
+    const simulatedVault: ArtifactVault = {
+      get(ref) {
+        if (ref === storedMedia.vaultRef) {
+          throw new Error("artifact_too_large_for_memory_read");
+        }
+        return realVault.get(ref);
+      },
+      readHeaderBytes(ref) {
+        return realVault.readHeaderBytes(ref);
+      },
+    };
+    expect(evaluateDoneGuard([deliverable], steps, simulatedVault)).toEqual({
+      allowed: true,
+      reasons: [],
+    });
+
+    // 3) Tampered mediaSha256 still fails closed
+    const tamperedDeliverable: BotDeliverableRecord = {
+      ...deliverable,
+      artifactSha256: realVault.put(
+        JSON.stringify({
+          mediaVaultRef: storedMedia.vaultRef,
+          mediaSha256: "f".repeat(64),
+          durationSec: 5,
+          width: 1280,
+          height: 720,
+          videoCodec: "avc1",
+          fps: 24,
+          hasAudioTrack: false,
+        }),
+      ).sha256,
+    };
+    const tamperedProbe = realVault.put(
+      JSON.stringify({
+        mediaVaultRef: storedMedia.vaultRef,
+        mediaSha256: "f".repeat(64),
+        durationSec: 5,
+        width: 1280,
+        height: 720,
+        videoCodec: "avc1",
+        fps: 24,
+        hasAudioTrack: false,
+      }),
+    );
+    const tamperedSealed = computeSealedSha256({
+      artifactSha256: tamperedProbe.sha256,
+      validatorsSha256,
+      signoffApprovalId: "appr-large-video-1",
+      externalEffectRef: null,
+    });
+    const failedGuard = evaluateDoneGuard(
+      [
+        {
+          ...tamperedDeliverable,
+          vaultRef: tamperedProbe.vaultRef,
+          artifactSha256: tamperedProbe.sha256,
+          sealedSha256: tamperedSealed,
+        },
+      ],
+      steps,
+      realVault,
+    );
+    expect(failedGuard.allowed).toBe(false);
+    expect(failedGuard.reasons[0]).toContain("media binary blob tampered or missing");
   });
 });

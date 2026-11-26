@@ -18,6 +18,7 @@ import {
   MediaProbePayloadSchema,
   type ReceiptState,
   ReceiptTamperError,
+  resolveMediaVaultHeaderAndSha,
   sha256Hex,
   type ValidatorResult,
 } from "../receipts/receipt-validators";
@@ -606,8 +607,8 @@ function verifyDeliverableVaultIntegrity(
   if (d.type === "media") {
     try {
       const parsed = MediaProbePayloadSchema.parse(JSON.parse(blob.bytes.toString("utf8")));
-      const mediaBlob = vault.get(parsed.mediaVaultRef);
-      if (!mediaBlob || mediaBlob.sha256 !== parsed.mediaSha256.toLowerCase()) {
+      const mediaEntry = resolveMediaVaultHeaderAndSha(vault, parsed.mediaVaultRef);
+      if (!mediaEntry || mediaEntry.sha256 !== parsed.mediaSha256.toLowerCase()) {
         return `Deliverable '${d.deliverableId}' media binary blob tampered or missing`;
       }
     } catch {

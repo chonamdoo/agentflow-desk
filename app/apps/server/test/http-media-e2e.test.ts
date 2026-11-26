@@ -56,7 +56,7 @@ import type {
 import type { DnsResolveAll } from "../src/security/ssrf-policy";
 import type { AppServices } from "../src/services/container";
 import type { RunnerRouter } from "../src/services/runner-port";
-import { MemorySecretStore } from "../src/services/secrets";
+import { MemorySecretStore, type SecretStore } from "../src/services/secrets";
 
 const PUBLIC_DNS: DnsResolveAll = async () => [{ address: "93.184.216.34", family: 4 }];
 const MOCK_VENICE_HOST = "api.venice.test";
@@ -1925,5 +1925,284 @@ describe("HTTP text + media end-to-end wiring", () => {
     });
     expect(dryRunHarnessCalls).toBe(0);
     expect(providerHits).toBe(hitsBeforeMissingRef);
+  });
+
+  it("resumes WAITING_APPROVAL L1 media run on owner ticket approval via POST /api/bots/tickets/dispatch and bounds live-run keychain lookup by timeout", async () => {
+    const homeDir = createTempDir("af-http-media-e2e-approval-resume-");
+    const opened = openDatabase(":memory:");
+    activeClosers.push(() => opened.close());
+    const db = opened.client;
+
+    let draftLlmCalls = 0;
+    let videoQuoteCalls = 0;
+    let videoQueueCalls = 0;
+    let lastQueuedPrompt = "";
+    const mockServer = await startLoopbackServer((req, res, bodyText) => {
+      const parsed = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+      if (req.url === "/v1/chat/completions") {
+        draftLlmCalls += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            model: "draft-model-v1",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: `Drafted storyboard #${draftLlmCalls}: neon rain over rooftop garden`,
+                },
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/v1/video/quote") {
+        videoQuoteCalls += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ quote: 0.25 }));
+        return;
+      }
+      if (req.url === "/api/v1/video/queue") {
+        videoQueueCalls += 1;
+        lastQueuedPrompt = typeof parsed.prompt === "string" ? parsed.prompt : "";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ queue_id: "q-ticket-resumed-1" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const recorded: PinnedTransportRequest[] = [];
+    const transport = createLoopbackHostRouterTransport(
+      {
+        [MOCK_OPENAI_HOST]: mockServer.port,
+        [MOCK_VENICE_HOST]: mockServer.port,
+      },
+      recorded,
+    );
+    const ssrfOptions = { resolveAll: PUBLIC_DNS };
+    const secrets = new MemorySecretStore();
+    await secrets.set("provider.openai-text.apiKey", "text-secret-resume");
+    await secrets.set("provider.venice.apiKey", "venice-secret-resume");
+    const settingsObj = makeMinimalSettings([MOCK_OPENAI_HOST, MOCK_VENICE_HOST]);
+    const botPlatform = createBotPlatformWiring({
+      db,
+      homeDir,
+      runners: createEmptyRunnerRouter(),
+      settings: () => settingsObj,
+      secrets,
+      mediaSsrfOptions: ssrfOptions,
+      mediaTransport: transport,
+    });
+    const botStore = new BotStore(db, {
+      skipSchemaInit: true,
+      allowedEndpointHosts: [MOCK_OPENAI_HOST, MOCK_VENICE_HOST],
+    });
+    botStore.upsertProviderBinding({
+      bindingId: "bind-draft-resume",
+      harness: "openai-compat",
+      model: "draft-model-v1",
+      authMode: "vault_ref",
+      vaultRef: "vault:provider.openai-text.apiKey",
+      endpoint: MOCK_OPENAI_ENDPOINT,
+    });
+    botStore.upsertProviderBinding({
+      bindingId: "bind-venice-resume",
+      harness: "http-media",
+      model: "wan-2.1-t2v",
+      authMode: "vault_ref",
+      vaultRef: "vault:provider.venice.apiKey",
+      endpoint: MOCK_VENICE_ENDPOINT,
+      adapter: "venice",
+    });
+
+    const l1Bot = botStore.createBot({
+      botId: "bot-l1-ticket-resume",
+      slug: "l1-ticket-resume-bot",
+      displayName: "L1 Ticket Resume Bot",
+      kind: "specialist",
+      role: "studio",
+      soulSha256: sha256Hex("soul-l1-ticket-resume"),
+      autonomyLevel: 1,
+      execTier: 1,
+    }).bot;
+    botStore.setBotRouteSteps(l1Bot.botId, [
+      {
+        seq: 1,
+        stepKey: "draft_prompt",
+        slot: "bot_draft",
+        bindingId: "bind-draft-resume",
+      },
+      {
+        seq: 2,
+        stepKey: "render_video",
+        slot: "bot_media",
+        bindingId: "bind-venice-resume",
+        paramsJson: JSON.stringify({ kind: "video", duration: "5s", audio: false }),
+      },
+    ]);
+
+    const app = new Hono();
+    app.route(
+      "/api/bots",
+      createBotsRoutes({
+        db,
+        botPlatform,
+        secrets,
+        settings: { get: () => settingsObj },
+        ssrfOptions,
+        transport,
+        resolveActor: () => ({ kind: "desktop_owner", id: "local-human" }),
+      }),
+    );
+
+    const runRes = await app.request(
+      `/api/bots/${l1Bot.botId}/runs`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "Make a rooftop rain promo video" }),
+      },
+      LOOPBACK_ENV,
+    );
+    expect(runRes.status).toBe(201);
+    const runBody = (await runRes.json()) as { run: { runId: string; state: string } };
+    const runId = runBody.run.runId;
+    expect(runBody.run.state).toBe("WAITING_APPROVAL");
+    expect(draftLlmCalls).toBe(1);
+    expect(videoQuoteCalls).toBe(0);
+    expect(videoQueueCalls).toBe(0);
+
+    const approvalsRes = await app.request(
+      `/api/bots/approvals?botId=${l1Bot.botId}`,
+      undefined,
+      LOOPBACK_ENV,
+    );
+    expect(approvalsRes.status).toBe(200);
+    const approvalsBody = (await approvalsRes.json()) as {
+      cards: Array<{
+        approvalId: string;
+        payloadSha256: string;
+        policyEpoch: number;
+        runId: string;
+      }>;
+    };
+    const mediaApprovalCard = approvalsBody.cards.find((card) => card.runId === runId);
+    expect(mediaApprovalCard).toBeDefined();
+
+    const issueRes = await app.request(
+      "/api/bots/tickets/issue",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          approvalId: mediaApprovalCard?.approvalId,
+          action: "approve",
+          payloadSha256: mediaApprovalCard?.payloadSha256,
+          policyEpoch: mediaApprovalCard?.policyEpoch,
+        }),
+      },
+      LOOPBACK_ENV,
+    );
+    expect(issueRes.status).toBe(201);
+    const { ticket } = (await issueRes.json()) as { ticket: unknown };
+
+    const dispatchRes = await app.request(
+      "/api/bots/tickets/dispatch",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "ticket", ticket }),
+      },
+      LOOPBACK_ENV,
+    );
+    expect(dispatchRes.status).toBe(200);
+
+    const runtime = new BotRunRuntime(db, {
+      vault: botPlatform.ports.vault,
+      skipSchemaInit: true,
+      approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+    });
+    expect(runtime.getRun(runId)?.state).toBe("WAITING_DELEGATION");
+    expect(draftLlmCalls).toBe(1);
+    expect(videoQuoteCalls).toBe(1);
+    expect(videoQueueCalls).toBe(1);
+    expect(lastQueuedPrompt).toContain("Drafted storyboard #1: neon rain over rooftop garden");
+    expect(runtime.listSteps(runId).every((step) => step.state === "succeeded")).toBe(true);
+    const approvalAfter = db
+      .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+      .get(mediaApprovalCard?.approvalId ?? "") as { readonly status: string };
+    expect(approvalAfter.status).toBe("consumed");
+
+    // Slow keychain lookup in live-run media step aborts on timeout and clears activeMap
+    const l3Bot = botStore.createBot({
+      botId: "bot-l3-slow-keychain",
+      slug: "l3-slow-keychain-bot",
+      displayName: "L3 Slow Keychain Bot",
+      kind: "specialist",
+      role: "studio",
+      soulSha256: sha256Hex("soul-l3-slow-keychain"),
+      autonomyLevel: 3,
+      execTier: 1,
+    }).bot;
+    botStore.setBotRouteSteps(l3Bot.botId, [
+      {
+        seq: 1,
+        stepKey: "render_slow_secret",
+        slot: "bot_media",
+        bindingId: "bind-venice-resume",
+        paramsJson: JSON.stringify({ kind: "video", duration: "5s", audio: false }),
+      },
+    ]);
+    const hangingSecrets: SecretStore = {
+      backend: "keyring",
+      get: () => new Promise<string | null>(() => undefined),
+      set: async () => undefined,
+      delete: async () => undefined,
+    };
+    const startedAt = Date.now();
+    const timedOutRes = await executeBotRunLive({
+      db,
+      botId: l3Bot.botId,
+      prompt: "Timeout during keychain lookup",
+      actorId: "local-human",
+      timeoutMs: 120,
+      vault: botPlatform.ports.vault,
+      media: {
+        secrets: hangingSecrets,
+        settings: () => settingsObj,
+        ledger: botPlatform.mediaSlotLedger,
+        ssrfOptions,
+        transport,
+      },
+    });
+    expect(timedOutRes.ok).toBe(false);
+    if (!timedOutRes.ok) {
+      expect(timedOutRes.code).toBe("model_timeout");
+    }
+    expect(Date.now() - startedAt).toBeLessThan(4_000);
+
+    // Follow-up run on the same bot must NOT fail with bot_busy
+    const followUpRes = await executeBotRunLive({
+      db,
+      botId: l3Bot.botId,
+      prompt: "Follow-up run after keychain timeout",
+      actorId: "local-human",
+      vault: botPlatform.ports.vault,
+      media: {
+        secrets,
+        settings: () => settingsObj,
+        ledger: botPlatform.mediaSlotLedger,
+        ssrfOptions,
+        transport,
+      },
+    });
+    expect(followUpRes.ok).toBe(true);
+    if (followUpRes.ok) {
+      expect(followUpRes.run.state).toBe("WAITING_DELEGATION");
+    }
   });
 });

@@ -1129,8 +1129,7 @@ export class P45RunDriver {
     let artifact: { readonly vaultRef: string; readonly artifactSha256: string };
     try {
       artifact = this.prepareMediaDeliverableArtifact(ready, deliverableId);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+    } catch {
       this.markMediaEffectUncertainAndPauseRun(effect, {
         nowMs,
         reasonCode: "media_deliverable_preparation_failed",
@@ -1138,7 +1137,7 @@ export class P45RunDriver {
         eventPayload: {
           effectId: effect.effectId,
           remoteJobId: effect.remoteJobId,
-          error: message.slice(0, 256),
+          code: "media_deliverable_preparation_failed",
           autoRetryAllowed: false,
         },
       });
@@ -1444,8 +1443,7 @@ export class P45RunDriver {
           validationPassed: false,
         };
       });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+    } catch {
       this.markMediaEffectUncertainAndPauseRun(effect, {
         nowMs: this.clock.nowMs(),
         reasonCode: "media_deliverable_registration_failed",
@@ -1453,7 +1451,7 @@ export class P45RunDriver {
         eventPayload: {
           effectId: effect.effectId,
           remoteJobId: effect.remoteJobId,
-          error: message.slice(0, 256),
+          code: "media_deliverable_registration_failed",
           autoRetryAllowed: false,
         },
       });
@@ -1495,13 +1493,12 @@ export class P45RunDriver {
     ) {
       try {
         await ready.completeCleanup();
-      } catch (cleanupErr) {
-        const message = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      } catch {
         if (hasDriverTable(this.db, "bot_runs") && this.runRuntime.getRun(effect.runId)) {
           this.runRuntime.appendEvent(effect.runId, "media.cleanup_failed", {
             effectId: effect.effectId,
             remoteJobId: effect.remoteJobId,
-            error: message.slice(0, 256),
+            code: "media_cleanup_failed",
           });
         }
       }
@@ -1618,11 +1615,10 @@ export class P45RunDriver {
       let result: MediaJobPollResult;
       try {
         result = await this.pollSingleMediaEffect(effect, pollTimeoutMs, remainingDeadlineMs);
-      } catch (err) {
+      } catch {
         if (this.estop.isEstopped()) {
           break;
         }
-        const message = err instanceof Error ? err.message : String(err);
         this.markMediaEffectUncertainAndPauseRun(effect, {
           nowMs: this.clock.nowMs(),
           reasonCode: "media_job_poll_failed",
@@ -1631,7 +1627,6 @@ export class P45RunDriver {
             effectId: effect.effectId,
             remoteJobId: effect.remoteJobId,
             code: "poll_exception",
-            error: message.slice(0, 256),
             effectState: "uncertain",
             autoRetryAllowed: false,
           },

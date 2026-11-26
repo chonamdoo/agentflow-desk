@@ -875,5 +875,19 @@ describe("venice-adapter and media-adapter registry", () => {
         contentType: "image/webp",
       }),
     ).rejects.toThrow(/valid PNG\/JPEG\/WebP/i);
+
+    // Extended ITU-T T.81 JPEG SOF marker (0xC9 arithmetic sequential)
+    const sof9Jpeg = Buffer.from([
+      0xff, 0xd8, 0xff, 0xc9, 0x00, 0x0b, 0x08, 0x01, 0xe0, 0x02, 0x80, 0x01, 0x01, 0x11, 0x00,
+      0xff, 0xd9,
+    ]);
+    const storedSof9 = await sink.commitBase64({
+      kind: "image",
+      base64: sof9Jpeg.toString("base64"),
+      contentType: "image/jpeg",
+    });
+    expect(storedSof9.contentType).toBe("image/jpeg");
+    expect(storedSof9.width).toBe(640);
+    expect(storedSof9.height).toBe(480);
   });
 });

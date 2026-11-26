@@ -53,8 +53,28 @@ export interface ArtifactVaultBlob {
   readonly sha256: string;
 }
 
+export interface ArtifactVaultHeaderInfo {
+  readonly vaultRef: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly headerBytes: Buffer;
+}
+
 export interface ArtifactVault {
   get(vaultRef: string): ArtifactVaultBlob | null;
+  readHeaderBytes?(vaultRef: string): ArtifactVaultHeaderInfo | null;
+}
+
+export function resolveMediaVaultHeaderAndSha(
+  vault: ArtifactVault,
+  vaultRef: string,
+): { readonly sha256: string; readonly headerBytes: Buffer } | null {
+  if (typeof vault.readHeaderBytes === "function") {
+    const header = vault.readHeaderBytes(vaultRef);
+    return header ? { sha256: header.sha256, headerBytes: header.headerBytes } : null;
+  }
+  const blob = vault.get(vaultRef);
+  return blob ? { sha256: blob.sha256, headerBytes: blob.bytes } : null;
 }
 
 export class MemoryArtifactVault implements ArtifactVault {
@@ -861,20 +881,20 @@ const mediaValidator: DeliverableValidator = {
         message: "Vault is required to verify media artifact bytes",
       });
     } else {
-      const mediaBlob = artifact.vault.get(probe.mediaVaultRef);
-      if (!mediaBlob) {
+      const mediaEntry = resolveMediaVaultHeaderAndSha(artifact.vault, probe.mediaVaultRef);
+      if (!mediaEntry) {
         findings.push({
           code: "media_blob_missing",
           message: `Media blob '${probe.mediaVaultRef}' not found in vault`,
         });
       } else {
-        if (mediaBlob.sha256 !== probe.mediaSha256.toLowerCase()) {
+        if (mediaEntry.sha256 !== probe.mediaSha256.toLowerCase()) {
           findings.push({
             code: "media_blob_hash_mismatch",
             message: "Media binary SHA-256 does not match probe mediaSha256",
           });
         }
-        if (!hasValidMediaMagic(mediaBlob.bytes)) {
+        if (!hasValidMediaMagic(mediaEntry.headerBytes)) {
           findings.push({
             code: "media_invalid_container_magic",
             message: "Media binary lacks recognized MP4/WebM/WAV/OGG/MP3 container magic bytes",
