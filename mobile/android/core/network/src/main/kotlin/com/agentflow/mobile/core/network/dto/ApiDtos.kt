@@ -710,6 +710,7 @@ data class QaJobArtifactDto(
 
 @Serializable
 data class QaTestResultDto(
+    val id: String = "",
     val testId: String = "",
     val name: String = "",
     val status: String = "unknown",
@@ -722,12 +723,12 @@ data class QaJobResultDto(
     val status: String = "unknown",
     val code: String? = null,
     val builtCommitSha: String = "",
-    val artifactSha256: String = "",
-    val installedSha256: String = "",
-    val appQaRunId: String = "",
-    val deviceId: String = "",
-    val deviceName: String = "",
-    val osVersion: String = "",
+    val artifactSha256: String? = null,
+    val installedSha256: String? = null,
+    val appQaRunId: String? = null,
+    val deviceId: String? = null,
+    val deviceName: String? = null,
+    val osVersion: String? = null,
     val requiredTestIds: List<String> = emptyList(),
     val tests: List<QaTestResultDto> = emptyList(),
     val failedStep: String? = null,

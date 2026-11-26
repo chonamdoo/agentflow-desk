@@ -52,6 +52,7 @@ import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
+import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
@@ -426,16 +427,23 @@ fun ScopeCards(scope: String) {
     val currentLabel = PrimaryUiLabels.mobileScopeLabelKo(scope)
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         listOf(
-            Triple("승인·검토", "mobile:standard · 승인 가능", "확인 대기를 보고 승인·거절·QA 승인 및 호스트 재개를 할 수 있습니다. 고위험 건은 지문 인증이 따로 붙습니다."),
-            Triple("보기만", "mobile:readonly · 읽기 전용", "상태와 Diff·QA 결과를 볼 수 있고 아무것도 바꾸지 못합니다."),
-        ).forEach { (title, summary, body) ->
+            Triple("승인·검토", "mobile:standard", "확인 대기를 보고 승인·거절·QA 승인 및 호스트 재개를 할 수 있습니다. 고위험 건은 지문 인증이 따로 붙습니다."),
+            Triple("보기만", "mobile:readonly", "상태와 Diff·QA 결과를 볼 수 있고 아무것도 바꾸지 못합니다."),
+        ).forEach { (title, wireScope, body) ->
             val current = title == currentLabel
             DsCard(selected = current) {
-                Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (current) {
+                        Icon(DsIcons.CheckCircle, contentDescription = null, tint = tokens.done, modifier = Modifier.size(16.dp))
+                    }
+                    Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg, modifier = Modifier.weight(1f))
+                    MonoTag(wireScope)
                     if (current) StatusPill("현재", StatusTone.DONE)
                 }
-                Text(summary, style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
                 Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             }
         }
@@ -446,7 +454,8 @@ fun ScopeCards(scope: String) {
         )
         SectionLabel("어느 쪽이든 막히는 것")
         DsCard {
-            ScopeBlocked.forEach { (item, status) ->
+            ScopeBlocked.forEachIndexed { idx, (item, status) ->
+                if (idx > 0) HorizontalDivider(color = tokens.line)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,

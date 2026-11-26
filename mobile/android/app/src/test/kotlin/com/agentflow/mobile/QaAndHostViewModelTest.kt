@@ -145,5 +145,16 @@ class QaAndHostViewModelTest {
         assertEquals(listOf("req-42", "req-42"), detailCalls)
         assertEquals(2, vm.state.value.selectedAttempt)
         assertTrue(vm.state.value.detail is Loadable.Loaded)
+
+        hostRepo.activeProfile.value = null
+        runCurrent()
+        assertTrue(vm.state.value.detail is Loadable.Idle)
+
+        hostRepo.activeProfile.value = hostProfile("mobile:standard")
+        runCurrent()
+        assertEquals(listOf("req-42", "req-42", "req-42"), detailCalls)
+        assertEquals(2, vm.state.value.selectedAttempt)
+        assertEquals(QaResumeAnchor("run_91c4", "req-42", 2, QaPlatform.ANDROID), vm.state.value.resumeAnchor)
+        assertTrue(vm.state.value.detail is Loadable.Loaded)
     }
 }

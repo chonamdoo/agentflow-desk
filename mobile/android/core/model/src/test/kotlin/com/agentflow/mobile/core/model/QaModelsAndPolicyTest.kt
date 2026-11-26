@@ -298,6 +298,43 @@ class QaModelsAndPolicyTest {
         )
         assertNotNull(passPush)
         assertFalse(passPush!!.shouldNotify)
+
+        val fcmMap = mapOf(
+            "cardId" to "qa:req-1:android:3",
+            "kind" to "qa.result",
+            "afRun" to "run_91c4",
+            "requestId" to "req-1",
+            "platform" to "android",
+            "status" to "BLOCKED",
+            "failedStep" to "smoke.launch",
+            "evidencePath" to "/api/qa/requests/req-1?platform=android&attempt=3",
+        )
+        val parsedFcm = QaPushPayloadParser.parseFromMap(fcmMap)
+        assertNotNull(parsedFcm)
+        assertEquals(3, parsedFcm!!.attempt)
+        assertEquals(QaVerdict.BLOCKED, parsedFcm.status)
+        assertTrue(parsedFcm.shouldNotify)
+        assertEquals(QaResumeAnchor("run_91c4", "req-1", 3, QaPlatform.ANDROID), parsedFcm.toResumeAnchor())
+
+        val nestedJson = """
+            {"cardId":"qa:req-1:ios:4","data":{"kind":"qa.result","afRun":"run_91c4","requestId":"req-1","platform":"ios","status":"unknown","evidencePath":"/api/qa/requests/req-1?platform=ios&attempt=4"}}
+        """.trimIndent()
+        val parsedNested = QaPushPayloadParser.parse(nestedJson)
+        assertNotNull(parsedNested)
+        assertEquals(4, parsedNested!!.attempt)
+        assertEquals(QaVerdict.UNKNOWN, parsedNested.status)
+        assertTrue(parsedNested.shouldNotify)
+    }
+
+    @Test
+    fun mapsAppQaNonPassNonFailVerdictsClosedToBlocked() {
+        assertEquals(QaVerdict.PASS, QaVerdict.fromWire("PASS"))
+        assertEquals(QaVerdict.FAIL, QaVerdict.fromWire("FAIL"))
+        assertEquals(QaVerdict.BLOCKED, QaVerdict.fromWire("BLOCKED"))
+        assertEquals(QaVerdict.BLOCKED, QaVerdict.fromWire("INCONCLUSIVE"))
+        assertEquals(QaVerdict.BLOCKED, QaVerdict.fromWire("NOT_RUN"))
+        assertEquals(QaVerdict.BLOCKED, QaVerdict.fromWire("SKIPPED"))
+        assertEquals(QaVerdict.UNKNOWN, QaVerdict.fromWire("unknown"))
     }
 
     @Test

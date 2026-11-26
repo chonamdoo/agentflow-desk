@@ -79,6 +79,10 @@ class QaAndHostViewModel @Inject constructor(
                 if (profile != null) {
                     refreshHostStatus()
                     loadRequests()
+                    val anchor = resumeStore.current.value ?: mutableState.value.resumeAnchor
+                    if (anchor != null) {
+                        fetchDetail(requestId = anchor.requestId, preferredAttempt = anchor.attempt)
+                    }
                 } else {
                     mutableState.value = mutableState.value.copy(
                         hostStatus = null,

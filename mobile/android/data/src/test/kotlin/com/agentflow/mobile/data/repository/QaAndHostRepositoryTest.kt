@@ -24,6 +24,7 @@ import com.agentflow.mobile.core.network.dto.QaTestResultDto
 import com.agentflow.mobile.data.mapper.DeskMappers
 import java.security.MessageDigest
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody
@@ -325,5 +326,94 @@ class QaAndHostRepositoryTest {
         assertFalse(outcome.awaitingSnapshot)
         assertEquals(AfExitCode.REMOTE_UNREACHABLE, outcome.exitCode)
         assertTrue(outcome.detail.contains("접수 여부 미확인"))
+    }
+
+    @Test
+    fun decodesServerQaRequestWireJsonWithTestIdKeyAndNullableFields() {
+        val rawServerJson = """
+            {
+              "requestId": "req-wire-1",
+              "projectId": "proj-1",
+              "afRun": "run_91c4",
+              "cardKey": "card:#142",
+              "afRequestId": null,
+              "commitSha": "7c1e4d9",
+              "suiteId": "af-mobile-smoke",
+              "suiteVersion": "v4",
+              "requiredPlatforms": ["android", "ios"],
+              "payloadSha256": "c81b7f20ae44c81b7f20ae44c81b7f20ae44c81b7f20ae44c81b7f20ae44c81b",
+              "state": "approved",
+              "approvedBy": "mobile-human",
+              "approvedAt": "2026-11-27T01:00:00Z",
+              "isAfRunDone": false,
+              "attempts": [
+                {
+                  "requestId": "req-wire-1",
+                  "platform": "android",
+                  "attempt": 1,
+                  "state": "reported",
+                  "cause": "initial",
+                  "cancelRequestedAt": null,
+                  "isAfRunDone": false,
+                  "result": {
+                    "status": "PASS",
+                    "code": null,
+                    "builtCommitSha": "7c1e4d9",
+                    "artifactSha256": "aaaa",
+                    "installedSha256": "aaaa",
+                    "appQaRunId": "dq-req-wire-1-android-1",
+                    "deviceId": "pixel7",
+                    "deviceName": "Pixel 7 AVD",
+                    "osVersion": "Android 14",
+                    "requiredTestIds": ["smoke.launch"],
+                    "tests": [
+                      { "id": "smoke.launch", "status": "PASS", "durationMs": 420 }
+                    ],
+                    "failedStep": null,
+                    "resultSha256": "bbbb",
+                    "isAfRunDone": false
+                  },
+                  "artifacts": []
+                },
+                {
+                  "requestId": "req-wire-1",
+                  "platform": "ios",
+                  "attempt": 1,
+                  "state": "reported",
+                  "cause": "initial",
+                  "cancelRequestedAt": null,
+                  "isAfRunDone": false,
+                  "result": {
+                    "status": "BLOCKED",
+                    "code": "device_unavailable",
+                    "builtCommitSha": "7c1e4d9",
+                    "artifactSha256": null,
+                    "installedSha256": null,
+                    "appQaRunId": null,
+                    "deviceId": null,
+                    "deviceName": null,
+                    "osVersion": null,
+                    "requiredTestIds": ["smoke.launch"],
+                    "tests": [],
+                    "failedStep": null,
+                    "resultSha256": "cccc",
+                    "isAfRunDone": false
+                  },
+                  "artifacts": []
+                }
+              ]
+            }
+        """.trimIndent()
+        val json = Json { ignoreUnknownKeys = true }
+        val dto = json.decodeFromString(QaRequestDto.serializer(), rawServerJson)
+        val mapped = DeskMappers.mapQaRequest(dto)
+        assertEquals(QaOverallStatus.BLOCKED, mapped.overallVerdict)
+        val androidRes = mapped.attemptFor(QaPlatform.ANDROID, 1)!!.result!!
+        assertEquals(1, androidRes.passedRequiredCount)
+        assertEquals("smoke.launch", androidRes.tests.single().testId)
+        val iosRes = mapped.attemptFor(QaPlatform.IOS, 1)!!.result!!
+        assertEquals(QaVerdict.BLOCKED, iosRes.status)
+        assertEquals("", iosRes.artifactSha256)
+        assertFalse(mapped.isAfRunDone)
     }
 }

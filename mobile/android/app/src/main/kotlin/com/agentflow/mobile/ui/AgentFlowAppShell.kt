@@ -261,6 +261,15 @@ fun AgentFlowAppShell(
     val unread = NotificationProjection.project(snapshot?.notifications.orEmpty(), NotificationFilter.ALL, lastRead).unreadCount
     val pendingConfirmCount = BoardProjection.project(snapshot?.boardCards.orEmpty(), BoardFilter.ALL).titleCount
     val connected = homeState.activeHost != null
+    val effectiveHostStatus = qaState.hostStatus ?: snapshot?.hostMode
+        ?.takeIf { it != com.agentflow.mobile.core.model.HostMode.NORMAL }
+        ?.let { mode ->
+            com.agentflow.mobile.core.model.HostStatus(
+                mode = mode,
+                headlessHost = true,
+                canResume = mode == com.agentflow.mobile.core.model.HostMode.BOOT_HOLD,
+            )
+        }
 
     Scaffold(
         modifier = Modifier.fillMaxSize().background(tokens.bg),
@@ -303,7 +312,7 @@ fun AgentFlowAppShell(
                         onOpenHalt = { push(AppDestination.GlobalHalt) },
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpenApprovals = { selectTab(TopLevelTab.APPROVALS) },
-                        hostStatus = qaState.hostStatus,
+                        hostStatus = effectiveHostStatus,
                         activeScope = qaState.activeScope,
                         isResumingHost = qaState.isResumingHost,
                         pendingQaCount = qaState.pendingApprovalCount,
@@ -333,7 +342,7 @@ fun AgentFlowAppShell(
                         },
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
-                        hostStatus = qaState.hostStatus,
+                        hostStatus = effectiveHostStatus,
                         activeScope = qaState.activeScope,
                         isResumingHost = qaState.isResumingHost,
                         pendingQaCount = qaState.pendingApprovalCount,
@@ -576,7 +585,7 @@ fun AgentFlowAppShell(
                     }
                     HostModeDetailScreen(
                         hostName = homeState.activeHost?.displayName.orEmpty(),
-                        status = qaState.hostStatus,
+                        status = effectiveHostStatus,
                         scope = qaState.activeScope,
                         isResuming = qaState.isResumingHost,
                         onResume = qaViewModel::resumeHost,

@@ -156,7 +156,7 @@ enum class QaVerdict(
         fun fromWire(raw: String?): QaVerdict = when (raw?.trim()?.uppercase()) {
             "PASS" -> PASS
             "FAIL" -> FAIL
-            "BLOCKED" -> BLOCKED
+            "BLOCKED", "INCONCLUSIVE", "NOT_RUN", "SKIPPED" -> BLOCKED
             else -> UNKNOWN
         }
     }
@@ -415,16 +415,21 @@ object QaPushPayloadParser {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun parse(rawJson: String): QaPushPayload? {
-        val obj = runCatching { json.decodeFromString(JsonObject.serializer(), rawJson.trim()) }.getOrNull()
+        val root = runCatching { json.decodeFromString(JsonObject.serializer(), rawJson.trim()) }.getOrNull()
             ?: return null
+        val obj = (root["data"] as? JsonObject) ?: root
         val kind = obj["kind"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         if (kind != "qa.result") return null
         val afRun = obj["afRun"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val requestId = obj["requestId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val platform = QaPlatform.fromWire(obj["platform"]?.jsonPrimitive?.contentOrNull) ?: return null
         val status = QaVerdict.fromWire(obj["status"]?.jsonPrimitive?.contentOrNull)
+        val evidencePath = obj["evidencePath"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val cardId = obj["cardId"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: root["cardId"]?.jsonPrimitive?.contentOrNull?.trim()
         val attempt = obj["attempt"]?.jsonPrimitive?.intOrNull
-            ?: parseAttemptFromEvidencePath(obj["evidencePath"]?.jsonPrimitive?.contentOrNull)
+            ?: parseAttemptFromEvidencePath(evidencePath)
+            ?: parseAttemptFromCardId(cardId)
         return QaPushPayload(
             kind = kind,
             afRun = afRun,
@@ -433,7 +438,7 @@ object QaPushPayloadParser {
             status = status,
             attempt = attempt,
             failedStep = obj["failedStep"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
-            evidencePath = obj["evidencePath"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            evidencePath = evidencePath,
         )
     }
 
@@ -444,7 +449,9 @@ object QaPushPayloadParser {
         val platform = QaPlatform.fromWire(data["platform"]) ?: return null
         val status = QaVerdict.fromWire(data["status"])
         val evidencePath = data["evidencePath"]?.trim()?.takeIf { it.isNotEmpty() }
-        val attempt = data["attempt"]?.trim()?.toIntOrNull() ?: parseAttemptFromEvidencePath(evidencePath)
+        val attempt = data["attempt"]?.trim()?.toIntOrNull()
+            ?: parseAttemptFromEvidencePath(evidencePath)
+            ?: parseAttemptFromCardId(data["cardId"]?.trim())
         return QaPushPayload(
             kind = "qa.result",
             afRun = afRun,
@@ -459,7 +466,15 @@ object QaPushPayloadParser {
 
     private fun parseAttemptFromEvidencePath(path: String?): Int? {
         if (path.isNullOrBlank()) return null
-        val match = Regex("/jobs/(?:android|ios)/(\\d+)(?:/|$)").find(path) ?: return null
+        val queryMatch = Regex("[?&]attempt=(\\d+)(?:&|$)").find(path)
+        if (queryMatch != null) return queryMatch.groupValues[1].toIntOrNull()
+        val pathMatch = Regex("/jobs/(?:android|ios)/(\\d+)(?:/|$)").find(path) ?: return null
+        return pathMatch.groupValues[1].toIntOrNull()
+    }
+
+    private fun parseAttemptFromCardId(cardId: String?): Int? {
+        if (cardId.isNullOrBlank()) return null
+        val match = Regex("^qa:[^:]+:(?:android|ios):(\\d+)$").find(cardId) ?: return null
         return match.groupValues[1].toIntOrNull()
     }
 }

@@ -1,10 +1,13 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,6 +22,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -26,7 +31,9 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -52,6 +59,7 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostMode
@@ -66,6 +74,7 @@ import com.agentflow.mobile.core.model.QaOverallStatus
 import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaRequest
 import com.agentflow.mobile.core.model.QaRequestState
+import com.agentflow.mobile.core.model.QaVerdict
 import com.agentflow.mobile.core.model.RemoteAbortCopy
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.Loadable
@@ -87,6 +96,24 @@ private fun Modifier.dashedBorder(color: Color, radius: Dp): Modifier = drawBehi
     )
 }
 
+private fun Modifier.lift1Shadow(
+    shape: Shape,
+    isDark: Boolean,
+    scale: Float = 1f,
+    elevation: Dp = 2.dp,
+): Modifier {
+    val shadowColor = if (isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF12151B).copy(alpha = 0.14f)
+    return graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+        shadowElevation = elevation.toPx()
+        this.shape = shape
+        clip = false
+        ambientShadowColor = shadowColor
+        spotShadowColor = shadowColor
+    }
+}
+
 @Composable
 fun HostModeBanner(
     status: HostStatus?,
@@ -102,9 +129,22 @@ fun HostModeBanner(
     when (current.mode) {
         HostMode.BOOT_HOLD -> {
             val shape = RoundedCornerShape(AgentFlowRadius.lg)
+            val interactionSource = remember { MutableInteractionSource() }
+            val pressed by interactionSource.collectIsPressedAsState()
+            val scale by animateFloatAsState(
+                targetValue = if (pressed) AgentFlowMotion.PRESS_SCALE else 1f,
+                animationSpec = AgentFlowMotion.springSpec(),
+                label = "host-banner-press",
+            )
             Column(
                 modifier = modifier
                     .fillMaxWidth()
+                    .lift1Shadow(
+                        shape = shape,
+                        isDark = tokens.isDark,
+                        scale = scale,
+                        elevation = if (pressed) 1.dp else 2.dp,
+                    )
                     .clip(shape)
                     .background(tokens.s1, shape)
                     .background(tokens.needs.copy(alpha = 0.09f), shape)
@@ -113,7 +153,12 @@ fun HostModeBanner(
                         shape = shape,
                         borderColor = tokens.needs.copy(alpha = 0.44f),
                     )
-                    .clickable(role = Role.Button, onClick = onOpenDetail)
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = onOpenDetail,
+                    )
                     .padding(15.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -213,6 +258,7 @@ fun HostModeDetailScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .lift1Shadow(shape = shape, isDark = tokens.isDark)
                             .clip(shape)
                             .background(tokens.s1, shape)
                             .background(tokens.needs.copy(alpha = 0.09f), shape)
@@ -634,6 +680,7 @@ fun QaDetailScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .lift1Shadow(shape = ovShape, isDark = tokens.isDark)
                                 .clip(ovShape)
                                 .background(tokens.s1, ovShape)
                                 .innerTopHighlight(highlightColor = tokens.hl, shape = ovShape, borderColor = tokens.line)
@@ -758,6 +805,7 @@ private fun QaPlatformCard(
     } else {
         Modifier
             .fillMaxWidth()
+            .lift1Shadow(shape = shape, isDark = tokens.isDark)
             .clip(shape)
             .background(tokens.s1, shape)
             .innerTopHighlight(highlightColor = tokens.hl, shape = shape, borderColor = tokens.line)
@@ -796,6 +844,14 @@ private fun QaPlatformCard(
             }
             val res = attempt?.result
             if (res != null) {
+                val failureMessage = res.tests.firstOrNull { it.status == QaVerdict.FAIL }?.message
+                if (!failureMessage.isNullOrBlank()) {
+                    Text(
+                        failureMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.accessibleToneTextColor(StatusTone.FAILED),
+                    )
+                }
                 KeyValueRow("필수 테스트", "${res.passedRequiredCount} / ${res.requiredTestIds.size}")
                 res.failedStep?.let { KeyValueRow("막힌 단계", it) }
                 res.code?.let { KeyValueRow("사유", it) }
@@ -927,6 +983,7 @@ fun StopHandoffScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .lift1Shadow(shape = warnShape, isDark = tokens.isDark)
                         .clip(warnShape)
                         .background(tokens.s1, warnShape)
                         .background(tokens.needs.copy(alpha = 0.10f), warnShape)
