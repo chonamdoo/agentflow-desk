@@ -2975,6 +2975,51 @@ describe("bots HTTP routes & actor boundaries", () => {
       expect(((await badOriginRes.json()) as { error: { code: string } }).error.code).toBe(
         "invalid_origin_template_id",
       );
+
+      db.prepare(
+        "INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, ?, ?)",
+      ).run(
+        created.bot.botId,
+        "af_delegate",
+        JSON.stringify({ allowed: false, repos: ["repo-http"] }),
+      );
+      const deniedByPolicyRes = await routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Blocked by deny policy",
+            codingDelegation: { repoId: "repo-http", task: "Blocked by deny policy" },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(deniedByPolicyRes.status).toBe(409);
+      expect(((await deniedByPolicyRes.json()) as { error: { code: string } }).error.code).toBe(
+        "repo_not_allowed",
+      );
+
+      if (botPlatform.delegationManager) {
+        const directSlashDryRun = await executeBotRunLive({
+          db,
+          botId: created.bot.botId,
+          prompt: "/dry-run Direct slash dry run",
+          actorId: "owner-1",
+          codingDelegation: {
+            manager: botPlatform.delegationManager,
+            repoId: "repo-http",
+            allowedRepoIds: ["repo-http"],
+            task: "Direct slash dry run",
+            acceptance: "",
+          },
+        });
+        expect(directSlashDryRun).toMatchObject({
+          ok: false,
+          status: 400,
+          code: "dry_run_delegation_forbidden",
+        });
+      }
     } finally {
       opened.close();
     }

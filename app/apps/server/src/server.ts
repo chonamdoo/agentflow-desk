@@ -321,6 +321,15 @@ async function startServerWithLock(
       }
       return matched.path;
     },
+    resolveExistingRepoPath: (repoId) => {
+      const matched = services.projects
+        .list({ includeArchived: true })
+        .find((project) => project.id === repoId);
+      if (!matched?.path) {
+        throw new Error(`Unknown registered project for repoId "${repoId}"`);
+      }
+      return matched.path;
+    },
   });
   await botPlatform.extensionHost.init();
   services.extensionHost = botPlatform.extensionHost;

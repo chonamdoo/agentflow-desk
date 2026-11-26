@@ -15,7 +15,11 @@ import {
 import { ChannelPairingStore } from "../src/channels/pairing-store";
 import { SignedWebhookIngress } from "../src/channels/webhook-ingress";
 import { channelGatewayRoutes, webhookIngressRoutes } from "../src/routes/channels";
-import { assertIpAllowed, SsrfBlockedError } from "../src/security/ssrf-policy";
+import {
+  assertIpAllowed,
+  assertLexicalDestinationAllowed,
+  SsrfBlockedError,
+} from "../src/security/ssrf-policy";
 
 function makeFakeHttpsRequest(opts: {
   readonly statusCode: number;
@@ -491,5 +495,11 @@ describe("Channel Ingress & Webhook Status Routes", () => {
 
     expect(() => assertIpAllowed("\uFEFF93.184.216.34")).toThrow(SsrfBlockedError);
     expect(() => assertIpAllowed("\uFEFF2606:4700:4700::1111")).toThrow(SsrfBlockedError);
+    expect(() => assertLexicalDestinationAllowed("\uFEFFhttps://example.com")).toThrow(
+      SsrfBlockedError,
+    );
+    expect(() => assertLexicalDestinationAllowed("https://\uFEFFexample.com")).toThrow(
+      SsrfBlockedError,
+    );
   });
 });

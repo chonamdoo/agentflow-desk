@@ -716,6 +716,7 @@ function classifyAfStartNonZeroExit(
 export function createRealAfControlBridgeAdapter(opts: {
   readonly invoker: AfCommandBridge;
   readonly resolveRepoPath: (repoId: string) => string;
+  readonly resolveExistingRepoPath?: (repoId: string) => string;
   readonly resolveRunRepoId?: (afRunId: string) => string | undefined;
   readonly defaultComposition?: string;
   readonly resolveRouteContext?: (repoId: string) => ResolveRouteContext | undefined;
@@ -904,7 +905,7 @@ export function createRealAfControlBridgeAdapter(opts: {
       if (!mappedRepoId) {
         throw new Error(`Unknown repoId for afRunId "${afRunId}"`);
       }
-      const cwd = opts.resolveRepoPath(mappedRepoId);
+      const cwd = (opts.resolveExistingRepoPath ?? opts.resolveRepoPath)(mappedRepoId);
 
       const boardRes = await invokeAf("read", ["status", "--board", "--run", afRunId], cwd);
       if (boardRes.code !== 0) {
@@ -3045,6 +3046,7 @@ export function createBotPlatformWiring(opts: {
   readonly resolveRouteContext?: (repoId: string) => ResolveRouteContext | undefined;
   readonly afInvoker?: AfCommandBridge;
   readonly resolveRepoPath?: (repoId: string) => string;
+  readonly resolveExistingRepoPath?: (repoId: string) => string;
   readonly worktreeRunner?: InspectionWorktreeRunnerPort;
   readonly forbiddenCodingRepoRoots?: readonly string[];
   readonly ptyRegistry?: PtySessionRegistryPort;
@@ -3089,6 +3091,9 @@ export function createBotPlatformWiring(opts: {
       ? createRealAfControlBridgeAdapter({
           invoker: opts.afInvoker,
           resolveRepoPath: opts.resolveRepoPath,
+          ...(opts.resolveExistingRepoPath
+            ? { resolveExistingRepoPath: opts.resolveExistingRepoPath }
+            : {}),
           resolveRouteContext:
             opts.resolveRouteContext ??
             (opts.settings
@@ -3166,6 +3171,7 @@ export function createBotPlatformWiring(opts: {
               repoId: input.repoId,
               taskSha256: input.taskSha256,
               now: Date.now(),
+              requireRunStepBinding: true,
             });
           },
         })

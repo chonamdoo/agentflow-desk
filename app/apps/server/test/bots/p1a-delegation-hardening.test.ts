@@ -1433,4 +1433,127 @@ describe("Phase 1a delegation hardening + D3-B / D4-Phase-1 bridge", () => {
       opened.close();
     }
   });
+
+  it("allows verifying already-submitted delegations after project archival while keeping new submissions active-only, and preserves active runs on idempotency_conflict", async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), "p1a-archived-poll-"));
+    const opened = openDatabase(":memory:");
+    const db = opened.client;
+    try {
+      const bot = createCodingBot(db, {
+        botId: "bot-arch-poll",
+        slug: "coder-arch-poll",
+        autonomyLevel: 0,
+      });
+      let projectArchived = false;
+      let remoteDone = false;
+      const afInvoker = createFakeAfInvoker({
+        repoId: "repo-arch",
+        isDone: () => remoteDone,
+      });
+      const { controlBridge, tamperGate } = createRealAfControlBridgeAdapter({
+        invoker: afInvoker,
+        resolveRepoPath: (repoId) => {
+          if (repoId !== "repo-arch" || projectArchived) {
+            throw new Error(`Unknown active registered project for repoId "${repoId}"`);
+          }
+          return homeDir;
+        },
+        resolveExistingRepoPath: (repoId) => {
+          if (repoId !== "repo-arch") {
+            throw new Error(`Unknown registered project for repoId "${repoId}"`);
+          }
+          return homeDir;
+        },
+        resolveRunRepoId: () => "repo-arch",
+        readGitDiff: () => "diff --git a/src/a.ts b/src/a.ts\n+export const a = 1;\n",
+      });
+      const store = new SqliteAfDelegationStore(db);
+      const manager = new AfDelegationManager({
+        store,
+        controlBridge,
+        tamperGate,
+        persistedEstop: new SqliteEstopStore(db),
+      });
+      const task = "Finish archived-project delegation";
+      const acceptance = "tests pass";
+      const taskSha = computeApprovalPayloadSha256({ repoId: "repo-arch", task, acceptance });
+      store.saveApprovalGrant({
+        approvalId: "apr-arch-1",
+        botId: bot.botId,
+        runId: "run-arch-1",
+        stepId: "step-arch-1",
+        repoId: "repo-arch",
+        taskSha256: taskSha,
+      });
+
+      const started = await executeBotRunLive({
+        db,
+        botId: bot.botId,
+        prompt: task,
+        actorId: "owner-1",
+        codingDelegation: {
+          manager,
+          repoId: "repo-arch",
+          allowedRepoIds: ["repo-arch"],
+          task,
+          acceptance,
+          runId: "run-arch-1",
+          stepId: "step-arch-1",
+          ownerApprovalId: "apr-arch-1",
+        },
+      });
+      expect(started.ok).toBe(true);
+      if (started.ok) {
+        expect(started.run.state).toBe("WAITING_DELEGATION");
+      }
+
+      const conflictingRetry = await executeBotRunLive({
+        db,
+        botId: bot.botId,
+        prompt: "Different conflicting task",
+        actorId: "owner-1",
+        codingDelegation: {
+          manager,
+          repoId: "repo-arch",
+          allowedRepoIds: ["repo-arch"],
+          task: "Different conflicting task",
+          acceptance,
+          runId: "run-arch-1",
+          stepId: "step-arch-1",
+          ownerApprovalId: "apr-arch-1",
+        },
+      });
+      expect(conflictingRetry).toMatchObject({
+        ok: false,
+        status: 409,
+        code: "idempotency_conflict",
+      });
+      const runRowAfterConflict = db
+        .prepare("SELECT state FROM bot_runs WHERE run_id = ?")
+        .get("run-arch-1") as { state: string };
+      expect(runRowAfterConflict.state).toBe("WAITING_DELEGATION");
+
+      projectArchived = true;
+      await expect(
+        controlBridge.submitRun({
+          requestId: computeDelegationRequestId("run-arch-2", "step-arch-2"),
+          stepId: "step-arch-2",
+          repoId: "repo-arch",
+          task: "New submission after archive",
+          acceptance: "ok",
+          taskSha256: sha256Hex("new-after-archive"),
+        }),
+      ).rejects.toThrow(/Unknown active registered project/);
+
+      remoteDone = true;
+      const delegationRow = store.getRecordByRunStep("run-arch-1", "step-arch-1");
+      expect(delegationRow).toBeDefined();
+      if (!delegationRow) throw new Error("Expected delegation row");
+      const verified = await manager.verifyCompletion(delegationRow.delegationId);
+      expect(verified.status).toBe("DONE_VERIFIED");
+    } finally {
+      opened.close();
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
 });

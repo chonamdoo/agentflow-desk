@@ -130,7 +130,7 @@ export function assertIpAllowed(rawIp: string, allowLoopback = false): ResolvedD
 }
 
 function normalizeHostname(rawHostname: string): string {
-  const lowered = rawHostname.trim().toLowerCase();
+  const lowered = trimAsciiWhitespace(rawHostname).toLowerCase();
   const unbracketed =
     lowered.startsWith("[") && lowered.endsWith("]") ? lowered.slice(1, -1) : lowered;
   return unbracketed.replace(/\.+$/, "");
@@ -156,7 +156,7 @@ function buildReservedPorts(extra?: ReadonlySet<number> | readonly number[]): Se
 }
 
 function extractRawAuthorityHost(rawUrl: string): string | null {
-  const match = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#\\]*)/.exec(rawUrl.trim());
+  const match = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#\\]*)/.exec(trimAsciiWhitespace(rawUrl));
   const authority = match?.[1];
   if (authority === undefined) return null;
   const atIdx = authority.lastIndexOf("@");
@@ -252,8 +252,8 @@ export function assertLexicalDestinationAllowed(
   rawUrl: string,
   opts: SsrfPolicyOptions = {},
 ): { readonly url: URL; readonly hostname: string; readonly port: number } {
-  const trimmed = rawUrl.trim();
-  if (trimmed.length === 0 || /[\0\r\n]/.test(trimmed)) {
+  const trimmed = trimAsciiWhitespace(rawUrl);
+  if (trimmed.length === 0 || /[\0\r\n\uFEFF]/.test(trimmed)) {
     throw new SsrfBlockedError("invalid_url");
   }
   const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
@@ -321,8 +321,8 @@ export interface SafeEgressGuard {
 }
 
 export function resolveDestinationCandidate(rawUrl: string, baseUrl?: URL): string {
-  const trimmed = rawUrl.trim();
-  if (trimmed.length === 0 || /[\0\r\n]/.test(trimmed)) {
+  const trimmed = trimAsciiWhitespace(rawUrl);
+  if (trimmed.length === 0 || /[\0\r\n\uFEFF]/.test(trimmed)) {
     throw new SsrfBlockedError("invalid_url");
   }
   if (!baseUrl || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {

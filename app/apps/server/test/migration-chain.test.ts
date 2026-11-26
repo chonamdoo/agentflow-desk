@@ -236,4 +236,67 @@ describe("migration snapshot chain", () => {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("upgrades DBs where runtime ALTER already added af_delegation_approvals.run_id and step_id without duplicate column errors", () => {
+    const targetMigration = "20261126121645_af_delegation_approvals_run_step";
+    const fullMigrationsDir = findMigrationsDir();
+    const tmpRoot = mkdtempSync(join(tmpdir(), "af-migration-runstep-"));
+    const preMigrationsDir = join(tmpRoot, "pre-migrations");
+    const dbPath = join(tmpRoot, "pre-altered.db");
+
+    try {
+      const preFolders = readdirSync(fullMigrationsDir)
+        .filter((name) => /^\d{14}_/.test(name) && name < targetMigration)
+        .sort();
+      expect(preFolders.length).toBeGreaterThan(0);
+
+      for (const folder of preFolders) {
+        cpSync(join(fullMigrationsDir, folder), join(preMigrationsDir, folder), {
+          recursive: true,
+        });
+      }
+
+      const preDb = openDatabase(dbPath, preMigrationsDir);
+      try {
+        preDb.client.exec("ALTER TABLE af_delegation_approvals ADD COLUMN run_id TEXT");
+        preDb.client.exec("ALTER TABLE af_delegation_approvals ADD COLUMN step_id TEXT");
+        preDb.client
+          .prepare(
+            `INSERT INTO af_delegation_approvals (approval_id, bot_id, run_id, step_id, repo_id, task_sha256, expires_at, consumed_at)
+             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)`,
+          )
+          .run("apr-legacy-1", "bot-1", "run-legacy-1", "step-legacy-1", "repo-1", "a".repeat(64));
+      } finally {
+        preDb.close();
+      }
+
+      const upgraded = openDatabase(dbPath, fullMigrationsDir);
+      try {
+        const preserved = upgraded.client
+          .prepare(
+            "SELECT approval_id, bot_id, run_id, step_id, repo_id FROM af_delegation_approvals WHERE approval_id = ?",
+          )
+          .get("apr-legacy-1") as
+          | {
+              approval_id: string;
+              bot_id: string;
+              run_id: string | null;
+              step_id: string | null;
+              repo_id: string;
+            }
+          | undefined;
+        expect(preserved).toEqual({
+          approval_id: "apr-legacy-1",
+          bot_id: "bot-1",
+          run_id: "run-legacy-1",
+          step_id: "step-legacy-1",
+          repo_id: "repo-1",
+        });
+      } finally {
+        upgraded.close();
+      }
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

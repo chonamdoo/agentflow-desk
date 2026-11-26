@@ -1767,7 +1767,9 @@ export async function executeBotCodingDelegation(opts: {
     if (
       explicitStep.state === "succeeded" ||
       explicitStep.state === "failed" ||
-      explicitStep.state === "uncertain"
+      explicitStep.state === "uncertain" ||
+      explicitStep.state === "skipped" ||
+      explicitStep.state === "blocked_wall"
     ) {
       return {
         ok: false,
@@ -1780,6 +1782,21 @@ export async function executeBotCodingDelegation(opts: {
   const existingStep =
     explicitStep ??
     (existingRun ? runtime.listSteps(runId).find((s) => s.kind === "af_delegate") : undefined);
+  if (
+    existingStep &&
+    (existingStep.state === "succeeded" ||
+      existingStep.state === "failed" ||
+      existingStep.state === "uncertain" ||
+      existingStep.state === "skipped" ||
+      existingStep.state === "blocked_wall")
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: "step_not_runnable",
+      message: `Step '${existingStep.stepId}' is already '${existingStep.state}'`,
+    };
+  }
   const stepId =
     explicitStepId || existingStep?.stepId || `step_${randomUUID().replaceAll("-", "")}`;
 
@@ -2069,6 +2086,14 @@ export async function executeBotCodingDelegation(opts: {
   }
 
   if (started.outcome === "denied") {
+    if (started.reason === "idempotency_conflict") {
+      return {
+        ok: false,
+        status: 409,
+        code: started.reason,
+        message: `Coding delegation denied: ${started.reason}`,
+      };
+    }
     const targetState = started.reason === "estop_active" ? "ESTOPPED" : "FAILED";
     const deniedOutcome = runInSavepointTx(opts.db, () => {
       const current = runtime.requireRun(runId);
@@ -2209,7 +2234,7 @@ export async function executeBotRunLive(
   opts: ExecuteBotRunLiveOptions,
 ): Promise<ExecuteBotRunLiveResult> {
   if (opts.codingDelegation) {
-    if (opts.dryRun === true) {
+    if (opts.dryRun === true || /^\/dry-run(?:\s|$)/i.test(opts.prompt.trim())) {
       return {
         ok: false,
         status: 400,

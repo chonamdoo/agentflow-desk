@@ -419,6 +419,8 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
       delegationManager.registerOwnerApproval({
         approvalId: "apr-code-1",
         botId: bot.botId,
+        runId: "run-code-1",
+        stepId: "step-code-1",
         repoId: "repo-desk",
         taskSha256: taskSha,
       });
@@ -435,6 +437,8 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
           allowedRepoIds: ["repo-desk"],
           task: "Fix null deref",
           acceptance: "Unit test passes",
+          runId: "run-code-1",
+          stepId: "step-code-1",
           taint: 1,
           ownerApprovalId: "apr-code-1",
         },
@@ -936,6 +940,8 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
       delegationManager.registerOwnerApproval({
         approvalId: "apr-b11-owner",
         botId: bot.botId,
+        runId: occ.runId,
+        stepId: stepRow.step_id,
         repoId: "repo-b11",
         taskSha256: taskSha,
       });

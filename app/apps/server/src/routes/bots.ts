@@ -1339,25 +1339,40 @@ const DELEGATION_REPO_CAPABILITY_KEYS = new Set<string>([
   "*",
 ]);
 
-function resolveBotAllowedDelegationRepoIds(db: DatabaseSync, botId: string): string[] {
-  const activeProjectIds = new Set<string>();
-  const archivedProjectIds = new Set<string>();
-  if (hasTable(db, "projects")) {
-    const projectRows = db.prepare("SELECT id, archived_at FROM projects").all() as Array<{
-      readonly id: string;
-      readonly archived_at: string | null;
-    }>;
-    for (const row of projectRows) {
-      if (row.archived_at === null) {
-        activeProjectIds.add(row.id);
-      } else {
-        archivedProjectIds.add(row.id);
+function extractRepoIdsFromScopeField(target: Set<string>, value: unknown): boolean {
+  let found = false;
+  if (Array.isArray(value)) {
+    found = true;
+    for (const item of value) {
+      if (typeof item === "string" && item.trim().length > 0) {
+        target.add(item.trim());
       }
     }
+  } else if (typeof value === "string" && value.trim().length > 0) {
+    found = true;
+    target.add(value.trim());
+  }
+  return found;
+}
+
+function resolveBotAllowedDelegationRepoIds(db: DatabaseSync, botId: string): string[] {
+  const activeProjectIds = new Set<string>();
+  if (hasTable(db, "projects")) {
+    const projectRows = db
+      .prepare("SELECT id FROM projects WHERE archived_at IS NULL")
+      .all() as Array<{ readonly id: string }>;
+    for (const row of projectRows) {
+      activeProjectIds.add(row.id);
+    }
+  }
+  if (activeProjectIds.size === 0) {
+    return [];
   }
 
-  const explicitRepoIds = new Set<string>();
-  let hasExplicitPolicy = false;
+  const explicitAllowRepoIds = new Set<string>();
+  const explicitDenyRepoIds = new Set<string>();
+  let hasExplicitAllowPolicy = false;
+  let denyAll = false;
   if (hasTable(db, "bot_capabilities")) {
     const capRows = db
       .prepare("SELECT capability, scope_json FROM bot_capabilities WHERE bot_id = ?")
@@ -1375,44 +1390,52 @@ function resolveBotAllowedDelegationRepoIds(db: DatabaseSync, botId: string): st
             ? (raw as Record<string, unknown>)
             : null;
       } catch {
+        denyAll = true;
         continue;
       }
       if (!parsed) continue;
-      if (
+      const isDenyRule =
         parsed.allowed === false ||
         parsed.granted === false ||
         parsed.enabled === false ||
-        parsed.revoked === true
-      ) {
+        parsed.revoked === true ||
+        parsed.effect === "deny" ||
+        parsed.mode === "deny";
+      extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.deniedRepos);
+      extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.deniedRepoIds);
+      extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.blockedRepos);
+      if (isDenyRule) {
+        let scopedDeny = false;
+        scopedDeny =
+          extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.allowedRepos) || scopedDeny;
+        scopedDeny =
+          extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.allowedRepoIds) || scopedDeny;
+        scopedDeny = extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.repos) || scopedDeny;
+        scopedDeny = extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.repoId) || scopedDeny;
+        scopedDeny =
+          extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.projectId) || scopedDeny;
+        if (!scopedDeny && explicitDenyRepoIds.size === 0) {
+          denyAll = true;
+        }
         continue;
       }
-      const listCandidates = [parsed.allowedRepos, parsed.allowedRepoIds, parsed.repos];
-      for (const candidate of listCandidates) {
-        if (Array.isArray(candidate)) {
-          hasExplicitPolicy = true;
-          for (const item of candidate) {
-            if (typeof item === "string" && item.trim().length > 0) {
-              explicitRepoIds.add(item.trim());
-            }
-          }
-        }
-      }
-      for (const singleKey of [parsed.repoId, parsed.projectId]) {
-        if (typeof singleKey === "string" && singleKey.trim().length > 0) {
-          hasExplicitPolicy = true;
-          explicitRepoIds.add(singleKey.trim());
-        }
+      const allowHit =
+        extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.allowedRepos) ||
+        extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.allowedRepoIds) ||
+        extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.repos) ||
+        extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.repoId) ||
+        extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.projectId);
+      if (allowHit) {
+        hasExplicitAllowPolicy = true;
       }
     }
   }
 
-  if (hasExplicitPolicy) {
-    const hasRegisteredProjects = activeProjectIds.size > 0 || archivedProjectIds.size > 0;
-    return [...explicitRepoIds].filter((id) =>
-      hasRegisteredProjects ? activeProjectIds.has(id) : !archivedProjectIds.has(id),
-    );
+  if (denyAll) {
+    return [];
   }
-  return [...activeProjectIds];
+  const candidates = hasExplicitAllowPolicy ? explicitAllowRepoIds : activeProjectIds;
+  return [...candidates].filter((id) => activeProjectIds.has(id) && !explicitDenyRepoIds.has(id));
 }
 
 const RunBotBodySchema = z.object({
@@ -6202,12 +6225,29 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           console.error("media-approval resume failed", err instanceof Error ? err.name : "error");
         }
       }
-      if (
-        delegationApprovedRun !== null &&
-        deps.db &&
-        deps.botPlatform?.delegationManager &&
-        hasTable(deps.db, "desk_flags")
-      ) {
+      if (delegationApprovedRun !== null) {
+        if (!deps.botPlatform?.delegationManager) {
+          return c.json(
+            {
+              error: {
+                code: "af_bridge_unavailable",
+                message: "AF delegation bridge unavailable",
+              },
+            },
+            503,
+          );
+        }
+        if (!deps.db || !hasTable(deps.db, "desk_flags")) {
+          return c.json(
+            {
+              error: {
+                code: "delegation_payload_missing",
+                message: "Coding delegation payload storage unavailable for approved run",
+              },
+            },
+            409,
+          );
+        }
         const flagKey = `coding_delegation_req:${delegationApprovedRun.runId}`;
         const savedRow = deps.db
           .prepare("SELECT value FROM desk_flags WHERE key = ?")
@@ -6268,6 +6308,20 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             return c.json(
               { error: { code: resumeResult.code, message: resumeResult.message } },
               resumeResult.status,
+            );
+          }
+          if (
+            resumeResult.run.state !== "WAITING_DELEGATION" &&
+            resumeResult.run.state !== "DONE"
+          ) {
+            return c.json(
+              {
+                error: {
+                  code: "coding_delegation_not_submitted",
+                  message: `Coding delegation did not enter WAITING_DELEGATION (state=${resumeResult.run.state})`,
+                },
+              },
+              409,
             );
           }
           deps.db.prepare("DELETE FROM desk_flags WHERE key = ?").run(flagKey);
