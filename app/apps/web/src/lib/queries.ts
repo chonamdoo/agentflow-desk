@@ -7,8 +7,15 @@ import type {
   Snapshot,
   TranscriptMessage,
 } from "@codeden/contracts";
-import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef } from "react";
+import {
+  QueryClient,
+  QueryClientContext,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useContext, useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient } from "./api";
@@ -40,8 +47,27 @@ export function useSnapshot() {
 const EMPTY_PROVIDERS: ProviderInfo[] = [];
 const EMPTY_DISABLED: string[] = [];
 
+const fallbackSnapshotQueryClient = new QueryClient({
+  defaultOptions: { queries: { retry: false } },
+});
+
 export function useSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
   const { data } = useSnapshot();
+  return data ? select(data) : fallback;
+}
+
+export function useOptionalSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
+  const queryClient = useContext(QueryClientContext);
+  const client = useClient();
+  const activeClient = queryClient ?? fallbackSnapshotQueryClient;
+  const { data } = useQuery(
+    {
+      ...snapshotQueryOptions(client, activeClient),
+      enabled: Boolean(queryClient),
+      staleTime: Infinity,
+    },
+    activeClient,
+  );
   return data ? select(data) : fallback;
 }
 

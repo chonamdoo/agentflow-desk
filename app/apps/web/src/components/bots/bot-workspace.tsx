@@ -26,7 +26,7 @@ import {
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { type CodeDenClient, serverOrigin } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshotData } from "@/lib/queries";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import {
   orderSuggestions,
   type Suggestion,
@@ -536,7 +536,7 @@ export function BotWorkspace({
   const [workflowOptions, setWorkflowOptions] = useState<readonly WorkflowDefinitionRecordWeb[]>(
     [],
   );
-  const hostMode = useSnapshotData((s) => s.hostMode ?? "normal", "normal");
+  const hostMode = useOptionalSnapshotData((s) => s.hostMode ?? "normal", "normal");
   const bootHold = hostMode === "boot-hold";
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
   const [runPromptByBotId, setRunPromptByBotId] = useState<Record<string, string>>({});
