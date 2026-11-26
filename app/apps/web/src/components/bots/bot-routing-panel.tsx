@@ -1,0 +1,659 @@
+import {
+  type BotMediaStepParams,
+  BotMediaStepParamsSchema,
+  type HarnessId,
+  type ProviderAuthMode,
+  type ProviderBinding,
+  ProviderBindingSchema,
+} from "@codeden/contracts/bots";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
+import {
+  type BotRouteStepRecord,
+  type BotRouteStepSlot,
+  type SetBotRouteStepInput,
+  useClient,
+} from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
+import {
+  AF_BTN_ACTION,
+  AF_BTN_DANGER,
+  AF_BTN_SECONDARY,
+  AF_INPUT_CLASS,
+  AF_SURFACE_WELL,
+} from "./bot-design-tokens";
+
+const BINDING_HARNESS_OPTIONS: readonly HarnessId[] = [
+  "claude-code",
+  "codex",
+  "agy",
+  "openai-compat",
+  "http-media",
+];
+
+const STEP_SLOT_OPTIONS: readonly BotRouteStepSlot[] = ["bot_draft", "bot_polish", "bot_media"];
+
+interface EditableRouteStep {
+  readonly id: string;
+  readonly stepKey: string;
+  readonly slot: BotRouteStepSlot;
+  readonly bindingId: string;
+  readonly mediaKind: "image" | "video";
+  readonly duration: string;
+  readonly resolution: string;
+  readonly audio: boolean;
+  readonly budgetCeilingMicros: string;
+}
+
+function isHttpHarness(harness: HarnessId): boolean {
+  return harness === "openai-compat" || harness === "http-media";
+}
+
+function parseMediaParamsSafe(raw: string): Partial<BotMediaStepParams> {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    const result = BotMediaStepParamsSchema.safeParse(parsed);
+    return result.success ? result.data : {};
+  } catch {
+    return {};
+  }
+}
+
+function stepRecordToEditable(record: BotRouteStepRecord, index: number): EditableRouteStep {
+  const media = record.slot === "bot_media" ? parseMediaParamsSafe(record.paramsJson) : {};
+  return {
+    id: `${record.stepKey}-${index}`,
+    stepKey: record.stepKey,
+    slot: record.slot,
+    bindingId: record.bindingId,
+    mediaKind: media.kind ?? "image",
+    duration: media.duration ?? "",
+    resolution: media.resolution ?? "",
+    audio: media.audio ?? false,
+    budgetCeilingMicros:
+      media.budgetCeilingMicros !== undefined ? String(media.budgetCeilingMicros) : "",
+  };
+}
+
+function buildMediaParamsJson(step: EditableRouteStep): string {
+  const duration = step.duration.trim();
+  const resolution = step.resolution.trim();
+  const budgetRaw = step.budgetCeilingMicros.trim();
+  const payload: Record<string, unknown> = {
+    kind: step.mediaKind,
+    ...(duration ? { duration } : {}),
+    ...(resolution ? { resolution } : {}),
+    ...(step.mediaKind === "video" ? { audio: step.audio } : {}),
+    ...(budgetRaw !== "" ? { budgetCeilingMicros: Number(budgetRaw) } : {}),
+  };
+  return JSON.stringify(BotMediaStepParamsSchema.parse(payload));
+}
+
+export interface BotRoutingPanelProps {
+  readonly botId: string;
+  readonly estopActive?: boolean;
+}
+
+export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelProps) {
+  const client = useClient();
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [bindings, setBindings] = useState<ProviderBinding[]>([]);
+  const [steps, setSteps] = useState<EditableRouteStep[]>([]);
+
+  const [bindingId, setBindingId] = useState("");
+  const [harness, setHarness] = useState<HarnessId>("openai-compat");
+  const [model, setModel] = useState("");
+  const [authMode, setAuthMode] = useState<ProviderAuthMode>("vault_ref");
+  const [adapter, setAdapter] = useState("");
+  const [endpoint, setEndpoint] = useState("");
+  const [vaultRef, setVaultRef] = useState("");
+  const [bindingBusy, setBindingBusy] = useState(false);
+  const [bindingError, setBindingError] = useState<string | null>(null);
+  const [bindingNotice, setBindingNotice] = useState<string | null>(null);
+
+  const [stepsBusy, setStepsBusy] = useState(false);
+  const [stepsError, setStepsError] = useState<string | null>(null);
+  const [stepsNotice, setStepsNotice] = useState<string | null>(null);
+
+  const loadRouting = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [loadedBindings, loadedSteps] = await Promise.all([
+        client.listProviderBindings(),
+        client.listBotRouteSteps(botId),
+      ]);
+      setBindings(loadedBindings);
+      setSteps(loadedSteps.map(stepRecordToEditable));
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : t("bots.routing.loadError"));
+    } finally {
+      setLoading(false);
+    }
+  }, [botId, client, t]);
+
+  useEffect(() => {
+    if (!open) return;
+    void loadRouting();
+  }, [open, loadRouting]);
+
+  const handleHarnessChange = (nextHarness: HarnessId) => {
+    setHarness(nextHarness);
+    setBindingError(null);
+    setBindingNotice(null);
+    if (isHttpHarness(nextHarness) && authMode === "host_cli_login") {
+      setAuthMode("vault_ref");
+    } else if (!isHttpHarness(nextHarness)) {
+      setAuthMode("host_cli_login");
+      setEndpoint("");
+      setAdapter("");
+      setVaultRef("");
+    }
+    if (nextHarness !== "http-media") {
+      setAdapter("");
+    }
+  };
+
+  const handleSelectBindingForEdit = (binding: ProviderBinding) => {
+    setBindingId(binding.bindingId);
+    setHarness(binding.harness);
+    setModel(binding.model);
+    setAuthMode(binding.authMode);
+    setAdapter(binding.adapter ?? "");
+    setEndpoint(binding.endpoint ?? "");
+    setVaultRef(binding.vaultRef ?? "");
+    setBindingError(null);
+    setBindingNotice(null);
+  };
+
+  const handleSaveBinding = async (event: FormEvent) => {
+    event.preventDefault();
+    setBindingError(null);
+    setBindingNotice(null);
+    const trimmedId = bindingId.trim();
+    const trimmedModel = model.trim();
+    const trimmedEndpoint = endpoint.trim();
+    const trimmedVaultRef = vaultRef.trim();
+    const trimmedAdapter = adapter.trim();
+    const candidate = {
+      bindingId: trimmedId,
+      harness,
+      model: trimmedModel,
+      authMode,
+      vaultRef: authMode === "vault_ref" ? trimmedVaultRef || null : null,
+      endpoint: isHttpHarness(harness) ? trimmedEndpoint || null : null,
+      ...(harness === "http-media" ? { adapter: trimmedAdapter || null } : {}),
+    };
+    const parsed = ProviderBindingSchema.safeParse(candidate);
+    if (!parsed.success) {
+      setBindingError(parsed.error.issues[0]?.message ?? "Invalid provider binding");
+      return;
+    }
+    setBindingBusy(true);
+    try {
+      const saved = await client.upsertProviderBinding(parsed.data.bindingId, {
+        harness: parsed.data.harness,
+        model: parsed.data.model,
+        authMode: parsed.data.authMode,
+        vaultRef: parsed.data.vaultRef,
+        endpoint: parsed.data.endpoint,
+        ...(parsed.data.adapter !== undefined ? { adapter: parsed.data.adapter } : {}),
+      });
+      setBindings((prev) =>
+        [...prev.filter((item) => item.bindingId !== saved.bindingId), saved].sort((a, b) =>
+          a.bindingId.localeCompare(b.bindingId),
+        ),
+      );
+      setBindingNotice(t("bots.routing.bindingSaved"));
+    } catch (err) {
+      setBindingError(err instanceof Error ? err.message : "Failed to save binding");
+    } finally {
+      setBindingBusy(false);
+    }
+  };
+
+  const handleAddStep = () => {
+    const nextIndex = steps.length;
+    const defaultSlot: BotRouteStepSlot =
+      nextIndex === 0 ? "bot_draft" : nextIndex === 1 ? "bot_polish" : "bot_media";
+    const fallbackBindingId = bindings[0]?.bindingId ?? "";
+    setSteps((prev) => [
+      ...prev,
+      {
+        id: `step-${Date.now()}-${nextIndex}`,
+        stepKey: `step-${nextIndex + 1}`,
+        slot: defaultSlot,
+        bindingId: fallbackBindingId,
+        mediaKind: "image",
+        duration: "",
+        resolution: "",
+        audio: false,
+        budgetCeilingMicros: "",
+      },
+    ]);
+    setStepsError(null);
+    setStepsNotice(null);
+  };
+
+  const updateStep = (id: string, patch: Partial<EditableRouteStep>) => {
+    setSteps((prev) => prev.map((step) => (step.id === id ? { ...step, ...patch } : step)));
+    setStepsError(null);
+    setStepsNotice(null);
+  };
+
+  const removeStep = (id: string) => {
+    setSteps((prev) => prev.filter((step) => step.id !== id));
+    setStepsError(null);
+    setStepsNotice(null);
+  };
+
+  const handleSaveSteps = async (event: FormEvent) => {
+    event.preventDefault();
+    setStepsError(null);
+    setStepsNotice(null);
+    const payloadSteps: SetBotRouteStepInput[] = [];
+    for (let index = 0; index < steps.length; index += 1) {
+      const step = steps[index];
+      if (!step) continue;
+      if (!step.bindingId.trim()) {
+        setStepsError(t("bots.routing.missingBinding"));
+        return;
+      }
+      let paramsJson = "{}";
+      if (step.slot === "bot_media") {
+        if (step.mediaKind === "video" && index !== steps.length - 1) {
+          setStepsError(t("bots.routing.videoMustBeLast"));
+          return;
+        }
+        try {
+          paramsJson = buildMediaParamsJson(step);
+        } catch (err) {
+          setStepsError(err instanceof Error ? err.message : "Invalid media step parameters");
+          return;
+        }
+      }
+      payloadSteps.push({
+        seq: index,
+        stepKey: step.stepKey.trim() || `step-${index + 1}`,
+        slot: step.slot,
+        bindingId: step.bindingId,
+        paramsJson,
+      });
+    }
+    setStepsBusy(true);
+    try {
+      const saved = await client.setBotRouteSteps(botId, { steps: payloadSteps });
+      setSteps(saved.map(stepRecordToEditable));
+      setStepsNotice(t("bots.routing.stepsSaved"));
+    } catch (err) {
+      setStepsError(err instanceof Error ? err.message : "Failed to save route steps");
+    } finally {
+      setStepsBusy(false);
+    }
+  };
+
+  return (
+    <details
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      data-testid="bot-routing-panel"
+      className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+    >
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
+        <span>{t("bots.routing.title")}</span>
+        <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+          {steps.length}
+        </span>
+      </summary>
+
+      <div className="mt-2.5 flex flex-col gap-3">
+        {loading ? (
+          <p className="text-[11px] text-muted-foreground">{t("bots.routing.loading")}</p>
+        ) : null}
+        {loadError ? (
+          <p role="alert" className="text-[11px] text-destructive">
+            {loadError}
+          </p>
+        ) : null}
+
+        <div className={`${AF_SURFACE_WELL} flex flex-col gap-2 p-2.5`}>
+          <p className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+            {t("bots.routing.bindingsHeading")}
+          </p>
+
+          {bindings.length === 0 ? (
+            <p className="text-[11px] text-muted-foreground">{t("bots.routing.noBindings")}</p>
+          ) : (
+            <ul className="flex flex-col gap-1" data-testid="bot-bindings-list">
+              {bindings.map((item) => (
+                <li key={item.bindingId}>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectBindingForEdit(item)}
+                    className="flex w-full items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2 py-1 text-left font-mono text-[10.5px] hover:bg-[var(--s2,var(--secondary))]"
+                  >
+                    <span className="truncate font-semibold text-foreground">{item.bindingId}</span>
+                    <span className="truncate text-muted-foreground">
+                      {item.harness} · {item.model}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <form onSubmit={handleSaveBinding} className="flex flex-col gap-1.5 pt-1">
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                <span>{t("bots.routing.bindingId")}</span>
+                <input
+                  value={bindingId}
+                  onChange={(event) => setBindingId(event.target.value)}
+                  placeholder="venice-video"
+                  data-testid="binding-id-input"
+                  className={AF_INPUT_CLASS}
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                <span>{t("bots.routing.harness")}</span>
+                <select
+                  value={harness}
+                  onChange={(event) => handleHarnessChange(event.target.value as HarnessId)}
+                  data-testid="binding-harness-select"
+                  className={AF_INPUT_CLASS}
+                >
+                  {BINDING_HARNESS_OPTIONS.map((option) => (
+                    <option key={option} value={option}>
+                      {option}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                <span>{t("bots.routing.model")}</span>
+                <input
+                  value={model}
+                  onChange={(event) => setModel(event.target.value)}
+                  placeholder="wan-2.6-image-to-video"
+                  data-testid="binding-model-input"
+                  className={AF_INPUT_CLASS}
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                <span>{t("bots.routing.authMode")}</span>
+                <select
+                  value={authMode}
+                  onChange={(event) => setAuthMode(event.target.value as ProviderAuthMode)}
+                  data-testid="binding-auth-mode-select"
+                  className={AF_INPUT_CLASS}
+                >
+                  {!isHttpHarness(harness) ? (
+                    <option value="host_cli_login">host_cli_login</option>
+                  ) : null}
+                  <option value="vault_ref">vault_ref</option>
+                  <option value="none">none</option>
+                </select>
+              </label>
+            </div>
+
+            {harness === "http-media" ? (
+              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                <span>{t("bots.routing.adapter")}</span>
+                <input
+                  value={adapter}
+                  onChange={(event) => setAdapter(event.target.value)}
+                  placeholder="venice"
+                  data-testid="binding-adapter-input"
+                  className={AF_INPUT_CLASS}
+                />
+              </label>
+            ) : null}
+
+            {isHttpHarness(harness) ? (
+              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                <span>{t("bots.routing.endpoint")}</span>
+                <input
+                  value={endpoint}
+                  onChange={(event) => setEndpoint(event.target.value)}
+                  placeholder="https://api.venice.ai/api/v1"
+                  data-testid="binding-endpoint-input"
+                  className={AF_INPUT_CLASS}
+                />
+              </label>
+            ) : null}
+
+            {authMode === "vault_ref" ? (
+              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                <span>{t("bots.routing.vaultRef")}</span>
+                <input
+                  value={vaultRef}
+                  onChange={(event) => setVaultRef(event.target.value)}
+                  placeholder="vault:provider.venice.apiKey"
+                  data-testid="binding-vault-ref-input"
+                  className={AF_INPUT_CLASS}
+                />
+              </label>
+            ) : null}
+
+            {bindingError ? (
+              <p
+                role="alert"
+                data-testid="binding-form-error"
+                className="text-[11px] text-destructive"
+              >
+                {bindingError}
+              </p>
+            ) : null}
+            {bindingNotice ? <p className="text-[11px] text-status-done">{bindingNotice}</p> : null}
+
+            <div className="flex justify-end pt-0.5">
+              <button
+                type="submit"
+                disabled={estopActive || bindingBusy}
+                data-testid="binding-save-btn"
+                className={AF_BTN_SECONDARY}
+              >
+                {t("bots.routing.saveBinding")}
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <form onSubmit={handleSaveSteps} className={`${AF_SURFACE_WELL} flex flex-col gap-2 p-2.5`}>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+              {t("bots.routing.stepsHeading")}
+            </p>
+            <button
+              type="button"
+              disabled={estopActive}
+              onClick={handleAddStep}
+              data-testid="route-step-add-btn"
+              className={AF_BTN_SECONDARY}
+            >
+              {t("bots.routing.addStep")}
+            </button>
+          </div>
+
+          {steps.length === 0 ? (
+            <p className="text-[11px] text-muted-foreground">{t("bots.routing.noSteps")}</p>
+          ) : (
+            <ol className="flex flex-col gap-2" data-testid="route-steps-list">
+              {steps.map((step, index) => (
+                <li
+                  key={step.id}
+                  data-testid={`route-step-${index}`}
+                  className="flex flex-col gap-1.5 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-2"
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="font-mono text-[10.5px] font-semibold text-muted-foreground">
+                      #{index + 1}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={estopActive}
+                      onClick={() => removeStep(step.id)}
+                      className={AF_BTN_DANGER}
+                    >
+                      {t("bots.routing.removeStep")}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                      <span>{t("bots.routing.stepKey")}</span>
+                      <input
+                        value={step.stepKey}
+                        onChange={(event) => updateStep(step.id, { stepKey: event.target.value })}
+                        data-testid={`route-step-key-${index}`}
+                        className={AF_INPUT_CLASS}
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                      <span>{t("bots.routing.slot")}</span>
+                      <select
+                        value={step.slot}
+                        onChange={(event) =>
+                          updateStep(step.id, { slot: event.target.value as BotRouteStepSlot })
+                        }
+                        data-testid={`route-step-slot-${index}`}
+                        className={AF_INPUT_CLASS}
+                      >
+                        {step.slot === "bot_turn" ? (
+                          <option value="bot_turn">bot_turn</option>
+                        ) : null}
+                        {STEP_SLOT_OPTIONS.map((slotOption) => (
+                          <option key={slotOption} value={slotOption}>
+                            {slotOption}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                    <span>{t("bots.routing.binding")}</span>
+                    <select
+                      value={step.bindingId}
+                      onChange={(event) => updateStep(step.id, { bindingId: event.target.value })}
+                      data-testid={`route-step-binding-${index}`}
+                      className={AF_INPUT_CLASS}
+                    >
+                      <option value="">{t("bots.routing.selectBinding")}</option>
+                      {bindings.map((binding) => (
+                        <option key={binding.bindingId} value={binding.bindingId}>
+                          {binding.bindingId} ({binding.harness})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {step.slot === "bot_media" ? (
+                    <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                      <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                        <span>{t("bots.routing.mediaKind")}</span>
+                        <select
+                          value={step.mediaKind}
+                          onChange={(event) =>
+                            updateStep(step.id, {
+                              mediaKind: event.target.value as "image" | "video",
+                            })
+                          }
+                          data-testid={`route-step-media-kind-${index}`}
+                          className={AF_INPUT_CLASS}
+                        >
+                          <option value="image">{t("bots.routing.mediaKindImage")}</option>
+                          <option value="video">{t("bots.routing.mediaKindVideo")}</option>
+                        </select>
+                      </label>
+                      <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                        <span>{t("bots.routing.duration")}</span>
+                        <input
+                          value={step.duration}
+                          onChange={(event) =>
+                            updateStep(step.id, { duration: event.target.value })
+                          }
+                          placeholder="5s"
+                          data-testid={`route-step-duration-${index}`}
+                          className={AF_INPUT_CLASS}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                        <span>{t("bots.routing.resolution")}</span>
+                        <input
+                          value={step.resolution}
+                          onChange={(event) =>
+                            updateStep(step.id, { resolution: event.target.value })
+                          }
+                          placeholder="720p"
+                          data-testid={`route-step-resolution-${index}`}
+                          className={AF_INPUT_CLASS}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                        <span>{t("bots.routing.budgetCeiling")}</span>
+                        <input
+                          type="number"
+                          min={0}
+                          step={1}
+                          value={step.budgetCeilingMicros}
+                          onChange={(event) =>
+                            updateStep(step.id, { budgetCeilingMicros: event.target.value })
+                          }
+                          placeholder="500000"
+                          data-testid={`route-step-budget-${index}`}
+                          className={AF_INPUT_CLASS}
+                        />
+                      </label>
+                      {step.mediaKind === "video" ? (
+                        <label className="col-span-2 flex items-center gap-2 pt-0.5 text-[11px] text-foreground">
+                          <input
+                            type="checkbox"
+                            checked={step.audio}
+                            onChange={(event) =>
+                              updateStep(step.id, { audio: event.target.checked })
+                            }
+                            data-testid={`route-step-audio-${index}`}
+                          />
+                          <span>{t("bots.routing.audio")}</span>
+                        </label>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </li>
+              ))}
+            </ol>
+          )}
+
+          {stepsError ? (
+            <p
+              role="alert"
+              data-testid="route-steps-error"
+              className="text-[11px] text-destructive"
+            >
+              {stepsError}
+            </p>
+          ) : null}
+          {stepsNotice ? <p className="text-[11px] text-status-done">{stepsNotice}</p> : null}
+
+          <div className="flex justify-end pt-0.5">
+            <button
+              type="submit"
+              disabled={estopActive || stepsBusy}
+              data-testid="route-steps-save-btn"
+              className={AF_BTN_ACTION}
+            >
+              {t("bots.routing.saveSteps")}
+            </button>
+          </div>
+        </form>
+      </div>
+    </details>
+  );
+}

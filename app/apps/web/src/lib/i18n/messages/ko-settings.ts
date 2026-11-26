@@ -350,4 +350,48 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.network.tsState.pairing_open": "페어링 열림",
   "settings.network.tsState.paired_active": "페어링됨",
   "settings.network.tsState.degraded": "성능 저하",
+  "settings.secrets.storedPlaceholder": "•••••••• OS 키체인에 저장됨",
+  "settings.secrets.pastePlaceholder": "키 붙여넣기",
+  "settings.secrets.save": "저장",
+  "settings.secrets.removeAria": "{label} 삭제",
+  "settings.secrets.savedToast": "{label} 저장됨",
+  "settings.secrets.savedMemoryDesc":
+    "사용 가능한 OS 키체인이 없어 서버가 재시작될 때까지만 유지됩니다.",
+  "settings.secrets.savedKeychainDesc": "OS 키체인에 저장되었습니다.",
+  "settings.secrets.saveErrorToast": "{label} 저장 실패",
+  "settings.secrets.removedToast": "{label} 삭제됨",
+  "settings.httpHosts.title": "HTTP 엔드포인트 허용 호스트",
+  "settings.httpHosts.desc":
+    "원격 HTTP 프로바이더에 허용할 소문자 공개 HTTPS 호스트명 목록입니다. 루프백 주소(localhost, 127.0.0.1, ::1)는 로컬에서 항상 허용되며 사설 LAN, .local, .ts.net, 스킴, 포트, 경로, 와일드카드는 차단됩니다.",
+  "settings.httpHosts.rowLabel": "허용된 호스트명",
+  "settings.httpHosts.rowCount": "{count}개 허용됨",
+  "settings.httpHosts.empty":
+    "아직 허용된 원격 호스트가 없습니다. 루프백은 로컬에서 항상 허용됩니다.",
+  "settings.httpHosts.placeholder": "api.venice.ai",
+  "settings.httpHosts.inputAria": "HTTP 엔드포인트 허용 호스트명",
+  "settings.httpHosts.add": "추가",
+  "settings.httpHosts.removeAria": "{host} 제거",
+  "settings.httpHosts.duplicateError": "{host} 호스트는 이미 허용 목록에 있습니다.",
+  "settings.httpHosts.invalidError":
+    "스킴, 포트, 경로, 와일드카드, LAN 접미사 없이 정확한 소문자 공개 호스트명(예: api.venice.ai)을 입력하세요.",
+  "settings.providerKeys.title": "프로바이더 API 키",
+  "settings.providerKeys.desc":
+    "provider.<slug>.apiKey 형식으로 OS 키체인에 저장되는 프로바이더별 API 시크릿 키입니다. 값은 쓰기 전용이며 화면에 표시되지 않습니다.",
+  "settings.providerKeys.configuredLabel": "등록된 프로바이더 키",
+  "settings.providerKeys.empty": "아직 등록된 프로바이더 API 키가 없습니다.",
+  "settings.providerKeys.statusSet": "저장됨",
+  "settings.providerKeys.statusUnset": "미설정",
+  "settings.providerKeys.addLabel": "프로바이더 API 키 추가",
+  "settings.providerKeys.addHelp":
+    "소문자 슬러그(예: venice)와 API 키를 입력하면 OS 키체인에 provider.<slug>.apiKey로 저장됩니다.",
+  "settings.providerKeys.slugPlaceholder": "프로바이더 슬러그 (예: venice)",
+  "settings.providerKeys.slugAria": "프로바이더 슬러그",
+  "settings.providerKeys.keyPlaceholder": "API 키 붙여넣기",
+  "settings.providerKeys.keyAria": "프로바이더 API 키 값",
+  "settings.providerKeys.save": "키 저장",
+  "settings.providerKeys.invalidSlug":
+    "슬러그는 영문 소문자 또는 숫자로 시작하는 1~63자의 소문자·숫자·하이픈이어야 합니다.",
+  "settings.providerKeys.emptyValue": "저장할 API 키 값을 입력하세요.",
+  "settings.providerKeys.savedToast": "{key} 저장됨",
+  "settings.providerKeys.saveError": "프로바이더 API 키를 저장하지 못했습니다",
 };

@@ -32,14 +32,16 @@ export function useSettings(): { settings: Settings; update: (patch: SettingsPat
 export function SettingsSection({
   title,
   description,
+  testId,
   children,
 }: {
   title: string;
   description?: string;
+  testId?: string;
   children: ReactNode;
 }) {
   return (
-    <section className="set-g mb-7">
+    <section className="set-g mb-7" data-testid={testId}>
       <h2 className="t-title tracking-[-0.012em]">{title}</h2>
       {description && <p className="t-2xs ink3 mt-1 max-w-[76ch] leading-relaxed">{description}</p>}
       <div className="card mt-3.5 divide-y divide-[var(--line,var(--border))] overflow-hidden">
