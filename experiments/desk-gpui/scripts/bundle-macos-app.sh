@@ -189,9 +189,17 @@ if [ ! -f "$CLI_DIST_DIR/cli.js" ]; then
 fi
 
 if [ -f "$CLI_DIST_DIR/cli.js" ]; then
-  mkdir -p "$DESK_SERVER_DIR"
-  cp -R "$CLI_DIST_DIR/." "$DESK_SERVER_DIR/"
-  find "$DESK_SERVER_DIR" -name '*.map' -delete
+  mkdir -p "$DESK_SERVER_DIR/dist"
+  cp -R "$CLI_DIST_DIR/." "$DESK_SERVER_DIR/dist/"
+  find "$DESK_SERVER_DIR/dist" -name '*.map' -delete
+
+  CLI_PKG_VERSION="0.0.0"
+  if [ -f "$CLI_DIR/package.json" ]; then
+    PARSED_VER="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CLI_DIR/package.json" | head -n 1)"
+    if [ -n "$PARSED_VER" ]; then
+      CLI_PKG_VERSION="$PARSED_VER"
+    fi
+  fi
 
   if command -v node >/dev/null 2>&1 && [ -f "$CLI_DIR/package.json" ]; then
     node - "$CLI_DIR/package.json" "$DESK_SERVER_DIR/package.json" <<'NODE'
@@ -201,18 +209,18 @@ const src = JSON.parse(fs.readFileSync(srcPath, "utf8"));
 const runtimePkg = {
   name: "agentflow-desk-server",
   private: true,
-  version: typeof src.version === "string" ? src.version : "0.0.0",
+  version: typeof src.version === "string" && src.version.trim() ? src.version.trim() : "0.0.0",
   type: "module",
   dependencies: src.dependencies || {},
 };
 fs.writeFileSync(dstPath, `${JSON.stringify(runtimePkg, null, 2)}\n`, "utf8");
 NODE
   else
-    cat > "$DESK_SERVER_DIR/package.json" <<'PKG'
+    cat > "$DESK_SERVER_DIR/package.json" <<PKG
 {
   "name": "agentflow-desk-server",
   "private": true,
-  "version": "0.0.0",
+  "version": "${CLI_PKG_VERSION}",
   "type": "module",
   "dependencies": {
     "@napi-rs/keyring": "^2.1.2",

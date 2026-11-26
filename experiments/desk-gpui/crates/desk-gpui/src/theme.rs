@@ -555,9 +555,9 @@ pub fn danger_pill_colors(palette: &ThemePalette) -> (Rgba, Rgba, Rgba) {
 
 pub fn panel_border(palette: &ThemePalette, focused: bool) -> Rgba {
     if focused {
-        rgb(palette.ring)
+        rgba(palette.border_strong)
     } else {
-        rgba(palette.line)
+        rgba(palette.border_subtle)
     }
 }
 
@@ -570,12 +570,12 @@ pub fn badge_for_card_state(card_state: &str) -> StatusBadgeSpec {
         },
         "WORKING" | "RUNNING" => StatusBadgeSpec {
             glyph: "◐",
-            label: "작동 중",
+            label: "작업 중",
             tone: StatusTone::Running,
         },
         "NEEDS_YOU" => StatusBadgeSpec {
             glyph: "◉",
-            label: "당신 차례",
+            label: "확인 필요",
             tone: StatusTone::Needs,
         },
         "BLOCKED" | "FAILED" => StatusBadgeSpec {
@@ -590,7 +590,7 @@ pub fn badge_for_card_state(card_state: &str) -> StatusBadgeSpec {
         },
         "READY_TO_MERGE" => StatusBadgeSpec {
             glyph: "✓",
-            label: "병합 준비",
+            label: "머지 준비",
             tone: StatusTone::Done,
         },
         "PR_OPEN" => StatusBadgeSpec {
@@ -600,7 +600,7 @@ pub fn badge_for_card_state(card_state: &str) -> StatusBadgeSpec {
         },
         "MERGED" => StatusBadgeSpec {
             glyph: "↳",
-            label: "병합됨",
+            label: "머지 완료",
             tone: StatusTone::Merged,
         },
         "ABORTING" => StatusBadgeSpec {
@@ -625,12 +625,12 @@ pub fn badge_for_session_status(status: &str) -> StatusBadgeSpec {
     match status.trim().to_ascii_lowercase().as_str() {
         "active" | "working" | "running" | "busy" => StatusBadgeSpec {
             glyph: "◐",
-            label: "작동 중",
+            label: "작업 중",
             tone: StatusTone::Running,
         },
         "waiting" | "needs_you" | "approval" => StatusBadgeSpec {
             glyph: "◉",
-            label: "당신 차례",
+            label: "확인 필요",
             tone: StatusTone::Needs,
         },
         "done" | "completed" | "ready" => StatusBadgeSpec {
@@ -648,7 +648,7 @@ pub fn badge_for_session_status(status: &str) -> StatusBadgeSpec {
             label: "일시정지",
             tone: StatusTone::Idle,
         },
-        "stopped" | "closed" | "aborted" | "cancelled" => StatusBadgeSpec {
+        "stopped" | "closed" | "aborted" | "cancelled" | "interrupted" => StatusBadgeSpec {
             glyph: "✕",
             label: "중단됨",
             tone: StatusTone::Refusal,
@@ -661,18 +661,18 @@ pub fn badge_for_session_status(status: &str) -> StatusBadgeSpec {
     }
 }
 
-pub fn badge_for_inbox_kind(kind: &str, af_managed: bool) -> StatusBadgeSpec {
-    if af_managed {
+pub fn badge_for_inbox_kind(kind: &str, managed_readonly: bool) -> StatusBadgeSpec {
+    if managed_readonly {
         return StatusBadgeSpec {
             glyph: "❖",
-            label: "af 원장",
+            label: "검증 기록",
             tone: StatusTone::Sealed,
         };
     }
     match kind.trim().to_ascii_lowercase().as_str() {
         "approval" => StatusBadgeSpec {
             glyph: "◉",
-            label: "당신 차례",
+            label: "확인 필요",
             tone: StatusTone::Needs,
         },
         "question" => StatusBadgeSpec {

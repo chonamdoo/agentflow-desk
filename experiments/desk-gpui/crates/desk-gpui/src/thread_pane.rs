@@ -4,9 +4,9 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    SharedString, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, list,
-    prelude::*, px, rgb, rgba, size,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Rgba,
+    SharedString, Styled, StyledText, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
+    div, list, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::ComposerBuffer;
@@ -44,6 +44,179 @@ enum MessageBlock {
         lang: Option<String>,
         content: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineSpan {
+    Plain(String),
+    Bold(String),
+    Code(String),
+}
+
+pub fn parse_inline_markdown(input: &str) -> Vec<InlineSpan> {
+    let mut spans = Vec::new();
+    let mut plain_buf = String::new();
+    let mut rest = input;
+
+    while !rest.is_empty() {
+        if let Some(after_tick) = rest.strip_prefix('`') {
+            if let Some(close_ix) = after_tick.find('`')
+                && close_ix > 0
+            {
+                if !plain_buf.is_empty() {
+                    spans.push(InlineSpan::Plain(std::mem::take(&mut plain_buf)));
+                }
+                spans.push(InlineSpan::Code(after_tick[..close_ix].to_string()));
+                rest = &after_tick[close_ix + 1..];
+                continue;
+            }
+            plain_buf.push('`');
+            rest = after_tick;
+            continue;
+        }
+
+        if let Some(after_bold) = rest.strip_prefix("**") {
+            if let Some(close_ix) = after_bold.find("**")
+                && close_ix > 0
+            {
+                if !plain_buf.is_empty() {
+                    spans.push(InlineSpan::Plain(std::mem::take(&mut plain_buf)));
+                }
+                spans.push(InlineSpan::Bold(after_bold[..close_ix].to_string()));
+                rest = &after_bold[close_ix + 2..];
+                continue;
+            }
+            plain_buf.push_str("**");
+            rest = after_bold;
+            continue;
+        }
+
+        let next_special = rest
+            .char_indices()
+            .skip(1)
+            .find(|(_, ch)| *ch == '`' || *ch == '*')
+            .map(|(ix, _)| ix)
+            .unwrap_or(rest.len());
+        plain_buf.push_str(&rest[..next_special]);
+        rest = &rest[next_special..];
+    }
+
+    if !plain_buf.is_empty() || spans.is_empty() {
+        spans.push(InlineSpan::Plain(plain_buf));
+    }
+    spans
+}
+
+pub fn build_inline_markdown_runs(
+    input: &str,
+    palette: &'static ThemePalette,
+    base_color: Rgba,
+    code_bg: Rgba,
+) -> (String, Vec<TextRun>) {
+    let spans = parse_inline_markdown(input);
+    let mut text = String::with_capacity(input.len());
+    let mut runs = Vec::with_capacity(spans.len());
+
+    let plain_font = gpui::font(".SystemUIFont");
+    let mut bold_font = gpui::font(".SystemUIFont");
+    bold_font.weight = FontWeight::BOLD;
+    let mut code_font = gpui::font("Menlo");
+    code_font.weight = FontWeight::MEDIUM;
+
+    for span in spans {
+        match span {
+            InlineSpan::Plain(s) => {
+                if s.is_empty() {
+                    continue;
+                }
+                text.push_str(&s);
+                runs.push(TextRun {
+                    len: s.len(),
+                    font: plain_font.clone(),
+                    color: base_color.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            InlineSpan::Bold(s) => {
+                if s.is_empty() {
+                    continue;
+                }
+                text.push_str(&s);
+                runs.push(TextRun {
+                    len: s.len(),
+                    font: bold_font.clone(),
+                    color: rgb(palette.fg).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            InlineSpan::Code(s) => {
+                if s.is_empty() {
+                    continue;
+                }
+                let padded = format!(" {s} ");
+                text.push_str(&padded);
+                runs.push(TextRun {
+                    len: padded.len(),
+                    font: code_font.clone(),
+                    color: rgb(palette.ember).into(),
+                    background_color: Some(code_bg.into()),
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+        }
+    }
+
+    if text.is_empty() {
+        runs.clear();
+    }
+
+    (text, runs)
+}
+
+pub fn render_inline_markdown(
+    input: &str,
+    palette: &'static ThemePalette,
+    base_color: Rgba,
+    code_bg: Rgba,
+) -> StyledText {
+    let (text, runs) = build_inline_markdown_runs(input, palette, base_color, code_bg);
+    if runs.is_empty() {
+        StyledText::new(text)
+    } else {
+        StyledText::new(text).with_runs(runs)
+    }
+}
+
+pub fn is_session_halted(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "" | "loading"
+            | "stopped"
+            | "completed"
+            | "done"
+            | "closed"
+            | "aborted"
+            | "cancelled"
+            | "failed"
+            | "error"
+            | "interrupted"
+    )
+}
+
+pub fn can_interrupt_session(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "active" | "working" | "running" | "busy" | "starting" | "waiting" | "queued"
+    )
+}
+
+pub fn can_stop_session(status: &str) -> bool {
+    !is_session_halted(status)
 }
 
 pub type SendMessageHandler = Arc<dyn Fn(String) + Send + Sync>;
@@ -570,6 +743,8 @@ impl Render for ThreadPane {
         let status_spec = badge_for_session_status(&self.session_status);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let controls_ready = self.controls_ready();
+        let show_interrupt = controls_ready && can_interrupt_session(&self.session_status);
+        let show_stop = controls_ready && can_stop_session(&self.session_status);
         let send_disabled = self.sending || !controls_ready;
         let (send_bg, send_fg) = primary_action_style(palette, !send_disabled);
         let selected_detail = self
@@ -620,45 +795,51 @@ impl Render for ThreadPane {
                             )
                             .child(status_badge(palette, status_spec)),
                     )
-                    .child(div().flex().items_center().gap_1p5().text_xs().when(
-                        controls_ready,
-                        |d| {
-                            d.child(
-                                div()
-                                    .id("thread-interrupt-btn")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .text_color(rgb(palette.fg2))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        on_interrupt();
-                                    })
-                                    .child("Interrupt"),
-                            )
-                            .child(
-                                div()
-                                    .id("thread-stop-session-btn")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(danger_bg)
-                                    .border_1()
-                                    .border_color(danger_border)
-                                    .text_color(danger_fg)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        on_stop_session();
-                                    })
-                                    .child("Stop"),
-                            )
-                        },
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .when(show_interrupt, |d| {
+                                d.child(
+                                    div()
+                                        .id("thread-interrupt-btn")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .text_color(rgb(palette.fg2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            on_interrupt();
+                                        })
+                                        .child("일시 중단"),
+                                )
+                            })
+                            .when(show_stop, |d| {
+                                d.child(
+                                    div()
+                                        .id("thread-stop-session-btn")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(danger_bg)
+                                        .border_1()
+                                        .border_color(danger_border)
+                                        .text_color(danger_fg)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            on_stop_session();
+                                        })
+                                        .child("중단"),
+                                )
+                            }),
+                    ),
             );
 
         if let Some(err) = &self.error_message {
@@ -797,7 +978,7 @@ impl Render for ThreadPane {
                     .bg(rgb(palette.s1))
                     .border_1()
                     .border_color(if is_focused {
-                        rgb(palette.ring)
+                        palette.active_border()
                     } else {
                         rgba(palette.line2)
                     })
@@ -928,11 +1109,24 @@ fn render_user_message(
         .line_height(px(22.0))
         .text_color(rgb(palette.fg));
 
+    let user_code_bg = rgb(palette.s1);
     if paragraphs.is_empty() {
-        bubble = bubble.child(div().w_full().min_w_0().child(item.body.clone()));
+        bubble = bubble.child(
+            div().w_full().min_w_0().child(render_inline_markdown(
+                &item.body,
+                palette,
+                rgb(palette.fg),
+                user_code_bg,
+            )),
+        );
     } else {
         for para in paragraphs {
-            bubble = bubble.child(div().w_full().min_w_0().child(para.to_string()));
+            bubble = bubble.child(div().w_full().min_w_0().child(render_inline_markdown(
+                para,
+                palette,
+                rgb(palette.fg),
+                user_code_bg,
+            )));
         }
     }
 
@@ -986,7 +1180,12 @@ fn render_assistant_message(
                         .text_sm()
                         .line_height(px(23.0))
                         .text_color(rgb(palette.fg))
-                        .child(prose),
+                        .child(render_inline_markdown(
+                            &prose,
+                            palette,
+                            rgb(palette.fg),
+                            rgb(palette.s2),
+                        )),
                 );
             }
             MessageBlock::Code {
@@ -1325,5 +1524,84 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_inline_bold_and_code_with_korean_and_streaming_fallbacks() {
+        let parsed = parse_inline_markdown("결과는 **성공**이며 `cargo test`를 실행했습니다.");
+        assert_eq!(
+            parsed,
+            vec![
+                InlineSpan::Plain("결과는 ".to_string()),
+                InlineSpan::Bold("성공".to_string()),
+                InlineSpan::Plain("이며 ".to_string()),
+                InlineSpan::Code("cargo test".to_string()),
+                InlineSpan::Plain("를 실행했습니다.".to_string()),
+            ]
+        );
+
+        let unclosed = parse_inline_markdown("진행 중 **미완성 및 `미완성코드");
+        assert_eq!(
+            unclosed,
+            vec![InlineSpan::Plain("진행 중 **미완성 및 `미완성코드".to_string())]
+        );
+
+        let empty_markers = parse_inline_markdown("빈 **** 과 `` 처리");
+        assert_eq!(
+            empty_markers,
+            vec![InlineSpan::Plain("빈 **** 과 `` 처리".to_string())]
+        );
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let (text, runs) = build_inline_markdown_runs(
+                "**주의**: `thread_pane.rs`에서 **한글** 확인",
+                palette,
+                rgb(palette.fg),
+                rgb(palette.s2),
+            );
+            assert!(!text.contains("**"));
+            assert!(!text.contains('`'));
+            let total_len: usize = runs.iter().map(|r| r.len).sum();
+            assert_eq!(total_len, text.len());
+            let mut offset = 0usize;
+            for run in &runs {
+                offset += run.len;
+                assert!(text.is_char_boundary(offset));
+            }
+            assert!(runs.iter().any(|r| r.font.weight == FontWeight::BOLD));
+            assert!(runs.iter().any(|r| r.background_color.is_some()));
+        }
+    }
+
+    #[test]
+    fn hides_interrupt_and_stop_for_stopped_and_completed_sessions() {
+        for halted in [
+            "stopped",
+            "completed",
+            "done",
+            "closed",
+            "aborted",
+            "cancelled",
+            "failed",
+            "error",
+            "interrupted",
+            "loading",
+            "",
+        ] {
+            assert!(is_session_halted(halted), "expected halted for {halted}");
+            assert!(!can_interrupt_session(halted));
+            assert!(!can_stop_session(halted));
+        }
+
+        for running in ["active", "working", "running", "busy", "waiting", "queued"] {
+            assert!(!is_session_halted(running));
+            assert!(can_interrupt_session(running));
+            assert!(can_stop_session(running));
+        }
+
+        assert!(!is_session_halted("idle"));
+        assert!(!can_interrupt_session("idle"));
+        assert!(can_stop_session("idle"));
     }
 }

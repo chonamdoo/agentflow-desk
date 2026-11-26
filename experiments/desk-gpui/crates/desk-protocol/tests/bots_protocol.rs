@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use desk_protocol::{
-    BotApprovalCard, BotDetail, BotPatchRequest, BotRunRequest, BotRunSummary, BotSummary,
-    BotsStatus, DeskClient, DeskConfig, DeskError, WalkthroughGraph, WalkthroughResponse,
+    BotApprovalCard, BotChatMessage, BotChatSendResponse, BotDetail, BotPatchRequest,
+    BotRunRequest, BotRunSummary, BotSummary, BotsStatus, DeskClient, DeskConfig, DeskError,
+    WalkthroughGraph, WalkthroughResponse,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -925,4 +926,46 @@ fn bots_types_deserialize_defensively_with_missing_and_null_fields() {
     assert_eq!(serialized, json!({ "bindingId": null }));
     let round_tripped: BotPatchRequest = serde_json::from_value(serialized).unwrap();
     assert_eq!(round_tripped.binding_id, Some(None));
+
+    let stage1_msg: BotChatMessage = serde_json::from_value(json!({
+        "id": "msg-1",
+        "conversationId": "conv-1",
+        "role": "assistant",
+        "text": "등록된 프로젝트 2개를 확인했습니다.",
+        "statusCode": "completed",
+        "workRefs": [
+            {
+                "projectId": "prj-mobile",
+                "sessionId": "sess-9",
+                "title": "로그인 갱신 수정",
+                "status": "working"
+            }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(stage1_msg.message_id, "msg-1");
+    assert_eq!(stage1_msg.content, "등록된 프로젝트 2개를 확인했습니다.");
+    assert_eq!(stage1_msg.work_refs.len(), 1);
+    assert_eq!(stage1_msg.work_refs[0].task_id.as_deref(), Some("sess-9"));
+
+    let stage1_resp: BotChatSendResponse = serde_json::from_value(json!({
+        "conversationId": "conv-1",
+        "messages": [
+            { "messageId": "m-u", "role": "user", "content": "안녕" },
+            { "messageId": "m-a", "role": "assistant", "content": "안녕하세요!" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(stage1_resp.conversation_id.as_deref(), Some("conv-1"));
+    assert_eq!(stage1_resp.messages.len(), 2);
+
+    let approval_patch = BotPatchRequest {
+        approval_mode: Some("auto_review".to_string()),
+        ..Default::default()
+    };
+    assert!(!approval_patch.is_empty());
+    assert_eq!(
+        serde_json::to_value(&approval_patch).unwrap(),
+        json!({ "approvalMode": "auto_review" })
+    );
 }

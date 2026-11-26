@@ -73,6 +73,8 @@ pub struct BotSummary {
     pub soul_sha256: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub autonomy_level: u8,
+    #[serde(default)]
+    pub approval_mode: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub exec_tier: u8,
     #[serde(default)]
@@ -85,6 +87,8 @@ pub struct BotSummary {
     pub exec_host_id: Option<String>,
     #[serde(default)]
     pub origin_template_id: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
     #[serde(default)]
     pub avatar_seed: Option<String>,
     #[serde(default)]
@@ -305,10 +309,87 @@ pub struct BotRunSummary {
     pub prompt: String,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub status_code: Option<String>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub created_at: i64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub updated_at: i64,
+}
+
+/// Optional linked work card attached to a persistent multi-turn bot chat message.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChatWorkRef {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default, alias = "sessionId")]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub status_code: Option<String>,
+    #[serde(default)]
+    pub read_source: Option<String>,
+}
+
+/// Persistent multi-turn bot chat message from Stage 1 `GET/POST /api/bots/:id/messages`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChatMessage {
+    #[serde(default, alias = "id", deserialize_with = "null_as_default")]
+    pub message_id: String,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub role: String,
+    #[serde(default, alias = "text", deserialize_with = "null_as_default")]
+    pub content: String,
+    #[serde(default)]
+    pub client_message_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub status_code: Option<String>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub work_refs: Vec<BotChatWorkRef>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tool_calls: Vec<Value>,
+    #[serde(default)]
+    pub created_at: Option<Value>,
+}
+
+/// Request payload for `POST /api/bots/:id/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChatSendRequest {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
+}
+
+/// Response payload for `POST /api/bots/:id/messages`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotChatSendResponse {
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub message: Option<BotChatMessage>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub messages: Vec<BotChatMessage>,
+    #[serde(default)]
+    pub run: Option<BotRunSummary>,
 }
 
 /// Request payload for `POST /api/bots/:id/runs`.
@@ -339,6 +420,8 @@ pub struct BotPatchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomy_level: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_tier: Option<u8>,
     #[serde(
         default,
@@ -357,6 +440,7 @@ impl BotPatchRequest {
             && self.role.is_none()
             && self.soul_sha256.is_none()
             && self.autonomy_level.is_none()
+            && self.approval_mode.is_none()
             && self.exec_tier.is_none()
             && self.binding_id.is_none()
             && self.state.is_none()
@@ -514,6 +598,12 @@ struct BotApprovalsEnvelope {
     cards: Vec<BotApprovalCard>,
 }
 
+#[derive(Deserialize)]
+struct BotMessagesEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    messages: Vec<BotChatMessage>,
+}
+
 #[derive(Serialize)]
 struct EstopToggleBody {
     active: bool,
@@ -625,6 +715,40 @@ impl DeskClient {
             .bots_send_json(Method::GET, url, Option::<&()>::None)
             .await?;
         Ok(response.graph)
+    }
+
+    /// Calls `GET /api/bots/:id/messages` to fetch persistent multi-turn chat messages.
+    pub async fn list_bot_messages(&self, bot_id: &str) -> Result<Vec<BotChatMessage>, DeskError> {
+        let url = self.bot_scoped_url(bot_id, Some("messages"))?;
+        let envelope: BotMessagesEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope.messages)
+    }
+
+    /// Calls `POST /api/bots/:id/messages` to send a persistent multi-turn chat message.
+    pub async fn send_bot_message(
+        &self,
+        bot_id: &str,
+        content: &str,
+        client_message_id: Option<&str>,
+    ) -> Result<BotChatSendResponse, DeskError> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "message content must not be empty".to_string(),
+            ));
+        }
+        let url = self.bot_scoped_url(bot_id, Some("messages"))?;
+        let body = BotChatSendRequest {
+            content: trimmed.to_string(),
+            text: Some(trimmed.to_string()),
+            client_message_id: client_message_id
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
+        };
+        self.bots_send_json(Method::POST, url, Some(&body)).await
     }
 
     fn bot_scoped_url(&self, bot_id: &str, suffix: Option<&str>) -> Result<Url, DeskError> {

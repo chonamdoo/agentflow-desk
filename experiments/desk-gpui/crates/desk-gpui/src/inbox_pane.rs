@@ -44,10 +44,22 @@ impl InboxItemView {
     pub fn can_dismiss(&self) -> bool {
         !self.is_af_managed()
     }
+
+    pub fn is_actionable(&self) -> bool {
+        self.is_open()
+            && !matches!(
+                self.kind.trim().to_ascii_lowercase().as_str(),
+                "message" | "automation_result"
+            )
+    }
 }
 
 pub fn filter_open_inbox_items(items: Vec<InboxItemView>) -> Vec<InboxItemView> {
     items.into_iter().filter(|item| item.is_open()).collect()
+}
+
+pub fn count_actionable_inbox_items(items: &[InboxItemView]) -> usize {
+    items.iter().filter(|item| item.is_actionable()).count()
 }
 
 pub type ApproveHandler = Arc<dyn Fn(InboxItemView, bool) + Send + Sync>;
@@ -98,8 +110,8 @@ impl InboxPane {
         self.busy_item_id = None;
     }
 
-    pub fn open_count(&self) -> usize {
-        self.open_items.len()
+    pub fn actionable_count(&self) -> usize {
+        count_actionable_inbox_items(&self.open_items)
     }
 }
 
@@ -175,7 +187,7 @@ fn priority_badge_spec(priority: &str) -> StatusBadgeSpec {
     }
 }
 
-fn render_af_readonly_chip(palette: &'static ThemePalette) -> gpui::Div {
+fn render_managed_readonly_chip(palette: &'static ThemePalette) -> gpui::Div {
     let (fg, bg, border) = palette.badge_colors(StatusTone::Sealed);
     div()
         .flex()
@@ -192,7 +204,7 @@ fn render_af_readonly_chip(palette: &'static ThemePalette) -> gpui::Div {
         .text_color(fg)
         .whitespace_nowrap()
         .child("❖")
-        .child("af · 읽기 전용")
+        .child("검증 기록 · 읽기 전용")
 }
 
 impl Render for InboxPane {
@@ -200,6 +212,7 @@ impl Render for InboxPane {
         let is_focused = self.focus_handle.is_focused(window);
         let palette = ThemePalette::for_mode(self.theme_mode);
         let count = self.open_items.len();
+        let actionable = self.actionable_count();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let mut root = div()
@@ -240,9 +253,9 @@ impl Render for InboxPane {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("당신 차례"),
+                                    .child("확인"),
                             )
-                            .when(count > 0, |d| {
+                            .when(actionable > 0, |d| {
                                 let (needs_fg, needs_bg, needs_border) =
                                     palette.badge_colors(StatusTone::Needs);
                                 d.child(
@@ -256,11 +269,16 @@ impl Render for InboxPane {
                                         .font_family("Menlo")
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(needs_fg)
-                                        .child(format!("{count}건 대기")),
+                                        .child(format!("{actionable}건 대기")),
                                 )
                             }),
                     )
-                    .child(render_af_readonly_chip(palette)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.fg3))
+                            .child("승인 · 질문 · 충돌 · 머지 결정"),
+                    ),
             );
 
         if let Some(err) = &self.error_message {
@@ -399,7 +417,9 @@ fn render_inbox_detail(
                         .overflow_hidden()
                         .child(status_badge(palette, kind_spec))
                         .child(status_badge(palette, prio_spec))
-                        .when(af_managed, |d| d.child(render_af_readonly_chip(palette)))
+                        .when(af_managed, |d| {
+                            d.child(render_managed_readonly_chip(palette))
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -453,7 +473,7 @@ fn render_inbox_detail(
                 .justify_between()
                 .gap_2()
                 .child(div().text_color(rgb(palette.fg3)).child(if af_managed {
-                    "af 원장 항목은 읽기 전용이며 af 명령으로만 해소됩니다."
+                    "자동 검증으로 관리되는 항목입니다. 터미널 작업에서 상태를 변경할 수 있습니다."
                 } else if is_busy {
                     "요청을 처리하고 있습니다…"
                 } else {
@@ -761,7 +781,9 @@ fn render_inbox_row(
                         .overflow_hidden()
                         .child(status_badge(palette, kind_spec))
                         .child(status_badge(palette, prio_spec))
-                        .when(af_managed, |d| d.child(render_af_readonly_chip(palette))),
+                        .when(af_managed, |d| {
+                            d.child(render_managed_readonly_chip(palette))
+                        }),
                 ),
         )
 }
@@ -807,11 +829,20 @@ mod tests {
         assert_eq!(inbox_kind_spec("pr_review").label, "병합 검토");
         assert_eq!(inbox_kind_spec("spec_approval").label, "스펙 승인");
         assert_eq!(inbox_kind_spec("run_failed").label, "실행 막힘");
-        assert_eq!(inbox_kind_spec("approval").label, "당신 차례");
+        assert_eq!(inbox_kind_spec("approval").label, "확인 필요");
 
         assert_eq!(priority_badge_spec("urgent").label, "긴급");
         assert_eq!(priority_badge_spec("high").label, "높음");
         assert_eq!(priority_badge_spec("normal").label, "보통");
         assert_eq!(priority_badge_spec("low").label, "낮음");
+
+        let items = vec![
+            sample_item("i-1", "approval", "open"),
+            sample_item("i-2", "question", "open"),
+            sample_item("i-3", "message", "open"),
+            sample_item("i-4", "automation_result", "open"),
+            sample_item("i-5", "approval", "resolved"),
+        ];
+        assert_eq!(count_actionable_inbox_items(&items), 2);
     }
 }

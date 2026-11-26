@@ -677,7 +677,7 @@ impl Render for NewSessionModal {
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(if is_focused {
-                        rgb(palette.ring)
+                        palette.active_border()
                     } else {
                         rgba(palette.line2)
                     })
