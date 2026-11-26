@@ -1432,6 +1432,7 @@ dependencies = [
  "gpui",
  "serde",
  "serde_json",
+ "signal-hook",
  "tokio",
  "unicode-width",
 ]

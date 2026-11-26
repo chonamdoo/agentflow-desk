@@ -397,14 +397,27 @@ function safeEmitLine(onLine: ((line: string) => void) | undefined, line: string
   if (!onLine) return;
   try {
     onLine(line);
-  } catch {}
+  } catch (error) {
+    console.warn(
+      "af line callback failed:",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
 }
 
 function sendSignal(child: ChildProcess, signal: NodeJS.Signals): void {
   if (child.exitCode !== null || child.signalCode !== null) return;
   try {
     child.kill(signal);
-  } catch {}
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== "ESRCH") {
+      console.warn(
+        `af signal ${signal} failed:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
 }
 
 function appendBounded(current: string, chunk: string, maxChars: number): string {

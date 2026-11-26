@@ -1,0 +1,918 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use desk_protocol::{QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState, QaVerdict};
+use gpui::{
+    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
+};
+
+use crate::icons::{IconName, icon_svg};
+use crate::qa_state::{
+    OverallQaVerdict, QaBindingSummary, QaSessionCapability, REAL_DEVICE_MANUAL_NOTICE,
+    REAL_DEVICE_MANUAL_ROWS, artifacts_for_attempt, blocked_code_label, can_approve_qa,
+    cancel_status_label, compute_qa_overall_verdict, job_state_label, latest_attempt_for_platform,
+};
+use crate::theme::{
+    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
+    status_pill, top_highlight_hairline,
+};
+
+#[derive(Clone)]
+pub struct QaPaneCallbacks {
+    pub on_refresh: Arc<dyn Fn(Option<String>, Option<String>) + Send + Sync>,
+    pub on_create_request: Arc<dyn Fn(String, String, Vec<QaPlatform>) + Send + Sync>,
+    pub on_approve_request: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_cancel_job: Arc<dyn Fn(String, QaPlatform, u32) + Send + Sync>,
+    pub on_rerun_job: Arc<dyn Fn(String, QaPlatform) + Send + Sync>,
+}
+
+/// Interactive Task QA Tab rendering requests, platform attempts, binding hashes, and evidence.
+///
+/// Intentionally exposes ZERO merge, complete, or release buttons (§8.1: QA is never an `af` input).
+pub struct QaPane {
+    pub theme_mode: ThemeMode,
+    pub project_id: Option<String>,
+    pub active_af_run: Option<String>,
+    pub available_pr_sha: Option<String>,
+    pub capability: QaSessionCapability,
+    pub connected: bool,
+    pub node_online: bool,
+    pub requests: Vec<QaRequest>,
+    pub selected_request_id: Option<String>,
+    pub selected_attempts: HashMap<(String, QaPlatform), u32>,
+    pub busy: bool,
+    pub error_message: Option<String>,
+    scroll_handle: ScrollHandle,
+    callbacks: QaPaneCallbacks,
+}
+
+impl QaPane {
+    pub fn new(callbacks: QaPaneCallbacks) -> Self {
+        Self {
+            theme_mode: ThemeMode::Dark,
+            project_id: None,
+            active_af_run: None,
+            available_pr_sha: None,
+            capability: QaSessionCapability::Owner,
+            connected: true,
+            node_online: true,
+            requests: Vec::new(),
+            selected_request_id: None,
+            selected_attempts: HashMap::new(),
+            busy: false,
+            error_message: None,
+            scroll_handle: ScrollHandle::new(),
+            callbacks,
+        }
+    }
+
+    pub fn set_context(
+        &mut self,
+        project_id: Option<String>,
+        af_run: Option<String>,
+        pr_sha: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_id = project_id;
+        self.active_af_run = af_run;
+        self.available_pr_sha = pr_sha;
+        cx.notify();
+    }
+
+    pub fn set_requests(&mut self, requests: Vec<QaRequest>, cx: &mut Context<Self>) {
+        let keep = self
+            .selected_request_id
+            .as_ref()
+            .filter(|id| requests.iter().any(|r| &r.request_id == *id))
+            .cloned();
+        self.selected_request_id =
+            keep.or_else(|| requests.first().map(|r| r.request_id.clone()));
+        self.requests = requests;
+        self.busy = false;
+        cx.notify();
+    }
+
+    pub fn active_request(&self) -> Option<&QaRequest> {
+        let filtered: Vec<&QaRequest> = self
+            .requests
+            .iter()
+            .filter(|r| {
+                self.active_af_run
+                    .as_deref()
+                    .is_none_or(|run| r.af_run == run)
+            })
+            .collect();
+        self.selected_request_id
+            .as_deref()
+            .and_then(|id| filtered.iter().copied().find(|r| r.request_id == id))
+            .or_else(|| filtered.first().copied())
+            .or_else(|| self.requests.first())
+    }
+
+    fn resolved_attempt<'a>(
+        &self,
+        req: &'a QaRequest,
+        platform: QaPlatform,
+    ) -> Option<&'a QaAttempt> {
+        if let Some(&chosen) = self
+            .selected_attempts
+            .get(&(req.request_id.clone(), platform))
+            && let Some(found) = req
+                .attempts
+                .iter()
+                .find(|a| a.platform == platform && a.attempt == chosen)
+        {
+            return Some(found);
+        }
+        latest_attempt_for_platform(&req.attempts, platform)
+    }
+
+    fn render_empty_state(&self, palette: &'static ThemePalette) -> Div {
+        let can_create = self.connected
+            && !self.busy
+            && self.project_id.is_some()
+            && self.active_af_run.is_some()
+            && self.available_pr_sha.is_some();
+        let (action_bg, action_fg) = primary_action_style(palette, can_create);
+        let on_create = self.callbacks.on_create_request.clone();
+        let pid = self.project_id.clone();
+        let run = self.active_af_run.clone();
+
+        let pr_hint = match &self.available_pr_sha {
+            Some(sha) => format!("이 run의 PR 커밋({sha})을 자동으로 사용합니다 — 직접 입력하지 않습니다."),
+            None => "PR이 아직 없는 run에는 요청을 만들 수 없습니다. 노드가 가져갈 커밋이 원격에 없기 때문입니다.".to_string(),
+        };
+
+        let mut wrapper = div().w_full().flex().flex_col().gap(px(12.0));
+
+        let card = div()
+            .relative()
+            .overflow_hidden()
+            .w_full()
+            .p(px(28.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.0))
+            .child(top_highlight_hairline(palette, false))
+            .child(
+                div()
+                    .text_size(px(15.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("이 작업에 모바일 QA 요청이 없습니다"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("후보 빌드를 전용 Android AVD와 iOS Simulator에 올려 고정 테스트를 돌립니다. 통과해도 병합·완료는 승인되지 않습니다."),
+            )
+            .child(
+                div()
+                    .id("qa-create-request-btn")
+                    .mt(px(6.0))
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(action_bg)
+                    .when(can_create, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.shadow(palette.lift_2()))
+                            .active(|s| s.shadow(palette.lift_1()))
+                    })
+                    .shadow(palette.lift_1())
+                    .text_color(action_fg)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .on_click(move |_, _, _| {
+                        if can_create
+                            && let (Some(p), Some(r)) = (pid.clone(), run.clone())
+                        {
+                            on_create(p, r, vec![QaPlatform::Android, QaPlatform::Ios]);
+                        }
+                    })
+                    .child("+ 모바일 QA 요청 만들기"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.fg3))
+                    .child("커밋은 이 작업의 PR에서 자동으로 고릅니다 — 직접 입력하지 않습니다."),
+            );
+
+        wrapper = wrapper.child(card);
+
+        wrapper.child(
+            div()
+                .w_full()
+                .px(px(14.0))
+                .py(px(11.0))
+                .rounded(px(radius::LG))
+                .bg(rgba(0x00000000))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_size(px(11.5))
+                .text_color(rgb(palette.fg3))
+                .child(pr_hint),
+        )
+    }
+
+    fn render_platform_card(
+        &self,
+        req: &QaRequest,
+        platform: QaPlatform,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let attempts: Vec<&QaAttempt> = req
+            .attempts
+            .iter()
+            .filter(|a| a.platform == platform)
+            .collect();
+        let active_attempt = self.resolved_attempt(req, platform);
+        let is_unknown = active_attempt.is_some_and(|a| {
+            a.state == QaJobState::Unknown
+                || a.result
+                    .as_ref()
+                    .is_some_and(|r| r.status == QaVerdict::Unknown)
+        });
+
+        let (pill_glyph, pill_label, pill_tone) = match active_attempt {
+            None => ("○", "대기", StatusTone::Idle),
+            Some(att) => match att.state {
+                QaJobState::Reported => match att.result.as_ref().map(|r| r.status) {
+                    Some(QaVerdict::Pass) => ("✓", "통과", StatusTone::Done),
+                    Some(QaVerdict::Fail) => ("✕", "실패", StatusTone::Failed),
+                    Some(QaVerdict::Blocked) | None => ("⊘", "판정 못 함", StatusTone::Refusal),
+                    Some(QaVerdict::Unknown) => ("?", "실행 미확인", StatusTone::Idle),
+                },
+                QaJobState::Running => ("●", "실행 중", StatusTone::Running),
+                QaJobState::Unknown => ("?", "실행 미확인", StatusTone::Idle),
+                QaJobState::Cancelled => ("✕", "취소됨", StatusTone::Refusal),
+                QaJobState::Queued | QaJobState::Leased => ("○", job_state_label(att.state), StatusTone::Idle),
+            },
+        };
+
+        let mut card = div()
+            .relative()
+            .overflow_hidden()
+            .flex_1()
+            .min_w(px(280.0))
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(if is_unknown {
+                rgba(0x00000000)
+            } else {
+                rgb(palette.s1)
+            })
+            .border_1()
+            .border_color(if is_unknown {
+                rgba(palette.border_strong)
+            } else {
+                rgba(palette.line)
+            })
+            .when(!is_unknown, |d| {
+                d.shadow(palette.lift_1())
+                    .child(top_highlight_hairline(palette, false))
+            })
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(platform.display_label()),
+                    )
+                    .child(status_pill(palette, pill_glyph, pill_label, pill_tone)),
+            );
+
+        if attempts.len() > 1 {
+            let mut picker = div().flex().items_center().gap(px(6.0)).flex_wrap();
+            let req_id_owned = req.request_id.clone();
+            for att in &attempts {
+                let num = att.attempt;
+                let selected = active_attempt.is_some_and(|a| a.attempt == num);
+                let rid = req_id_owned.clone();
+                picker = picker.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qa-attempt-{}-{}-{num}",
+                            req.request_id,
+                            platform.as_str()
+                        )))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(radius::XS))
+                        .bg(if selected {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.0))
+                        .text_color(if selected {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_attempts
+                                .insert((rid.clone(), platform), num);
+                            cx.notify();
+                        }))
+                        .child(format!("시도 #{num}")),
+                );
+            }
+            card = card.child(picker);
+        }
+
+        if let Some(att) = active_attempt {
+            if let Some(cancel_label) = cancel_status_label(att, self.node_online) {
+                let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
+                card = card.child(
+                    div()
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::SM))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(cancel_label),
+                );
+            }
+
+            if let Some(res) = &att.result {
+                if let Some(code) = res.code.as_deref().filter(|s| !s.trim().is_empty()) {
+                    card = card.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.refusal))
+                            .child(format!("사유: {} ({code})", blocked_code_label(code))),
+                    );
+                }
+                if let Some(step) = res.failed_step.as_deref().filter(|s| !s.trim().is_empty()) {
+                    card = card.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.failed))
+                            .child(format!("실패 단계: {step}")),
+                    );
+                }
+            }
+
+            if let Some(binding) = QaBindingSummary::from_attempt(req, att) {
+                let hash_line = if binding.hashes_match {
+                    format!(
+                        "산출물 · 설치본 일치 ({})",
+                        short_sha(&binding.artifact_sha256)
+                    )
+                } else {
+                    format!(
+                        "산출물({}) ≠ 설치본({})",
+                        short_sha(&binding.artifact_sha256),
+                        short_sha(&binding.installed_sha256)
+                    )
+                };
+                card = card.child(
+                    div()
+                        .w_full()
+                        .p(px(11.0))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.fg3))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(format!(
+                            "기기: {} · {}",
+                            binding.device_name, binding.os_version
+                        ))
+                        .child(format!(
+                            "커밋: {} · 시도 #{}",
+                            short_sha(&binding.commit_sha),
+                            binding.attempt
+                        ))
+                        .child(
+                            div()
+                                .text_color(if binding.hashes_match {
+                                    rgb(palette.done)
+                                } else {
+                                    rgb(palette.failed)
+                                })
+                                .child(hash_line),
+                        ),
+                );
+            }
+
+            let scoped_artifacts = artifacts_for_attempt(req, platform, att.attempt);
+            if !scoped_artifacts.is_empty() {
+                let mut art_list = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child(format!(
+                                "증거 캡처 · 리포트 (시도 #{} 전용, 라이브 아님)",
+                                att.attempt
+                            )),
+                    );
+                for art in scoped_artifacts {
+                    art_list = art_list.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::XS))
+                            .bg(rgb(palette.s2))
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                            .text_size(px(10.0))
+                            .text_color(rgb(palette.fg2))
+                            .child(format!("{} · {} ({}B)", art.kind, art.artifact_id, art.bytes)),
+                    );
+                }
+                card = card.child(art_list);
+            }
+
+            let mut actions = div().flex().items_center().gap(px(8.0)).pt(px(4.0));
+            let can_cancel = self.connected
+                && self.capability == QaSessionCapability::Owner
+                && matches!(
+                    att.state,
+                    QaJobState::Queued | QaJobState::Leased | QaJobState::Running | QaJobState::Unknown
+                )
+                && att.cancel_requested_at.is_none();
+            if can_cancel {
+                let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+                let on_cancel = self.callbacks.on_cancel_job.clone();
+                let rid = req.request_id.clone();
+                let att_num = att.attempt;
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qa-cancel-{}-{}-{att_num}",
+                            req.request_id,
+                            platform.as_str()
+                        )))
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded(px(radius::SM))
+                        .bg(danger_bg)
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(danger_fg)
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| on_cancel(rid.clone(), platform, att_num))
+                        .child("취소"),
+                );
+            }
+
+            let can_rerun = self.connected
+                && self.capability == QaSessionCapability::Owner
+                && req.state == QaRequestState::Approved
+                && matches!(
+                    att.state,
+                    QaJobState::Reported | QaJobState::Unknown | QaJobState::Cancelled
+                );
+            if can_rerun {
+                let on_rerun = self.callbacks.on_rerun_job.clone();
+                let rid = req.request_id.clone();
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qa-rerun-{}-{}",
+                            req.request_id,
+                            platform.as_str()
+                        )))
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| on_rerun(rid.clone(), platform))
+                        .child("다시 실행"),
+                );
+            }
+            card = card.child(actions);
+        }
+
+        card
+    }
+}
+
+impl Render for QaPane {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let on_refresh = self.callbacks.on_refresh.clone();
+        let pid_refresh = self.project_id.clone();
+        let run_refresh = self.active_af_run.clone();
+
+        let (node_fg, node_bg, node_border, node_glyph, node_title, node_sub) = if self.node_online
+        {
+            let (fg, bg, border) = palette.badge_colors(StatusTone::Done);
+            (
+                fg,
+                bg,
+                border,
+                "✓",
+                "QA 노드 연결됨",
+                "Android · iOS 후보 빌드를 당겨와 실행합니다",
+            )
+        } else {
+            let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
+            (
+                fg,
+                bg,
+                border,
+                "○",
+                "QA 노드 오프라인 · 요청만 접수",
+                "노드가 다시 연결되면 승인된 작업을 순서대로 가져갑니다",
+            )
+        };
+
+        let node_strip_card = div()
+            .relative()
+            .overflow_hidden()
+            .w_full()
+            .px(px(14.0))
+            .py(px(11.0))
+            .rounded(px(radius::LG))
+            .bg(node_bg)
+            .border_1()
+            .border_color(node_border)
+            .shadow(palette.lift_1())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(top_highlight_hairline(palette, false))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(node_fg)
+                            .child(node_glyph),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(node_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(node_sub),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("qa-refresh-btn")
+                    .relative()
+                    .overflow_hidden()
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .shadow(palette.lift_1())
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| {
+                        on_refresh(pid_refresh.clone(), run_refresh.clone());
+                    })
+                    .child(top_highlight_hairline(palette, false))
+                    .child("새로고침"),
+            );
+
+        let mut content = div()
+            .id("qa-pane-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .p(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(node_strip_card);
+
+        if let Some(err) = &self.error_message {
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            content = content.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(11.5))
+                    .text_color(danger_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        if let Some(req) = self.active_request().cloned() {
+            let overall = compute_qa_overall_verdict(&req.required_platforms, &req.attempts);
+            let overall_tone = match overall {
+                OverallQaVerdict::Pass => StatusTone::Done,
+                OverallQaVerdict::Fail => StatusTone::Failed,
+                OverallQaVerdict::Blocked => StatusTone::Refusal,
+                OverallQaVerdict::Unknown | OverallQaVerdict::Queued => StatusTone::Idle,
+            };
+
+            let mut summary_card = div()
+                .relative()
+                .overflow_hidden()
+                .w_full()
+                .p(px(16.0))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .shadow(palette.lift_1())
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(top_highlight_hairline(palette, false))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!(
+                                            "{} · {}",
+                                            req.suite_id,
+                                            short_sha(&req.commit_sha)
+                                        )),
+                                )
+                                .child(status_pill(palette, "●", overall.label(), overall_tone)),
+                        )
+                        .child(
+                            div()
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg3))
+                                .child(format!(
+                                    "run {} · payload {}",
+                                    req.af_run,
+                                    short_sha(&req.payload_sha256)
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg3))
+                        .child("전체 판정은 필수 플랫폼 최신 시도의 계산값입니다. 통과해도 병합·완료는 승인되지 않습니다."),
+                );
+
+            if can_approve_qa(self.capability, req.state, self.connected) {
+                let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
+                let on_approve = self.callbacks.on_approve_request.clone();
+                let rid = req.request_id.clone();
+                let sha = req.payload_sha256.clone();
+                summary_card = summary_card.child(
+                    div()
+                        .relative()
+                        .overflow_hidden()
+                        .mt(px(4.0))
+                        .p(px(12.0))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(palette.authority_border())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(10.0))
+                        .child(top_highlight_hairline(palette, false))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.fg2))
+                                        .child("승인 요약 · 소유자 확인"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette.fg3))
+                                        .child("승인하면 위 payload 해시가 고정됩니다. 통과해도 병합·완료는 승인되지 않습니다."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("qa-approve-btn")
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(radius::MD))
+                                .bg(action_bg)
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .shadow(palette.lift_1())
+                                .text_color(action_fg)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| on_approve(rid.clone(), sha.clone()))
+                                .child("승인하고 실행"),
+                        ),
+                );
+            }
+
+            content = content.child(summary_card);
+
+            let mut platform_row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(12.0));
+            for &platform in &req.required_platforms {
+                platform_row = platform_row.child(self.render_platform_card(&req, platform, palette, cx));
+            }
+            content = content.child(platform_row);
+        } else {
+            content = content.child(self.render_empty_state(palette));
+        }
+
+        let mut manual_card = div()
+            .relative()
+            .overflow_hidden()
+            .w_full()
+            .p(px(16.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(top_highlight_hairline(palette, false))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon_svg(
+                                IconName::Shield,
+                                13.5,
+                                Hsla::from(rgb(palette.fg3)),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .child(REAL_DEVICE_MANUAL_NOTICE),
+                            ),
+                    )
+                    .child(status_pill(palette, "—", "자동 판정 없음", StatusTone::Idle)),
+            );
+
+        for row in REAL_DEVICE_MANUAL_ROWS {
+            manual_card = manual_card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .child(row.title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(row.reason),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child("실기기 확인 필요"),
+                    ),
+            );
+        }
+
+        content = content.child(manual_card);
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(palette.bg))
+            .child(content)
+    }
+}
+
+fn short_sha(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 12 {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(12).collect()
+    }
+}

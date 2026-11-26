@@ -7,9 +7,17 @@ import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotChatMessage
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.BotChatComposerReducer
+import com.agentflow.mobile.domain.mvi.BotChatComposerState
+import com.agentflow.mobile.domain.mvi.BotLiveReducer
+import com.agentflow.mobile.domain.mvi.BotLiveUiIntent
+import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.ConnectionReducer
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
@@ -26,9 +34,12 @@ import com.agentflow.mobile.domain.repository.BiometricChallenge
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
 import com.agentflow.mobile.domain.repository.BiometricSigner
 import com.agentflow.mobile.domain.repository.EstopRepository
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
 import com.agentflow.mobile.domain.usecase.ToggleGlobalHaltUseCase
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -256,7 +267,7 @@ class DomainUseCasesAndReducersTest {
         signerResult = Result.failure(IllegalStateException("지문 인증을 마치지 못했습니다"))
         val cancelled = toggle.release(releaseStepOneConfirmed = true, prompt = "p", reason = "r")
         assertTrue(cancelled.isFailure)
-        assertTrue(cancelled.exceptionOrNull()!!.message!!.contains("전체 정지를 유지"))
+        assertTrue(cancelled.exceptionOrNull()!!.message!!.contains("전체 봇 멈춤을 유지"))
         assertNull(releasedWith)
 
         signerResult = Result.success("c2ln")
@@ -271,5 +282,107 @@ class DomainUseCasesAndReducersTest {
         val s2 = GlobalHaltReducer.reduce(s1, GlobalHaltUiIntent.SyncState(EstopState(active = false))).state
         assertFalse(s2.estop.active)
         assertFalse(s2.releaseStepOneConfirmed)
+    }
+
+    @Test
+    fun connectionReducerTracksReachabilityPerHostAndFlagsErrorNotifications() {
+        val invalid = ConnectionReducer.reduce(
+            ConnectionUiState(),
+            ConnectionUiIntent.IncomingPairingDeepLink("not-a-uri"),
+        )
+        val notify = invalid.effects.single() as ConnectionUiEffect.Notify
+        assertTrue(notify.isError)
+
+        val failedOp = ConnectionReducer.reduce(
+            ConnectionUiState(),
+            ConnectionUiIntent.OperationFailed("잘못된 URL 형식입니다"),
+        )
+        assertTrue((failedOp.effects.single() as ConnectionUiEffect.Notify).isError)
+
+        val okOp = ConnectionReducer.reduce(
+            ConnectionUiState(),
+            ConnectionUiIntent.OperationSucceeded("연결 저장됨"),
+        )
+        assertFalse((okOp.effects.single() as ConnectionUiEffect.Notify).isError)
+
+        val probed = ConnectionReducer.reduce(
+            ConnectionUiState(),
+            ConnectionUiIntent.ProbeCompleted(
+                result = HostProbeResult(reachable = true, serverVersion = "0.7.10", latencyMs = 12L),
+                hostUrl = "http://127.0.0.1:4317",
+            ),
+        ).state
+        assertTrue(probed.isHostReachable("http://127.0.0.1:4317"))
+        assertFalse(probed.isHostReachable("https://other.tail9f.ts.net"))
+        assertEquals("0.7.10", probed.probedServerVersion("http://127.0.0.1:4317"))
+        assertNull(probed.probedServerVersion("https://other.tail9f.ts.net"))
+    }
+
+    @Test
+    fun botLiveReducerManagesMultiTurnChatHistoryAndComposerStateIndependently() {
+        val m1 = BotChatMessage("m1", "conv_1", seq = 1, role = BotChatRole.USER, content = "안녕")
+        val m2 = BotChatMessage("m2", "conv_1", seq = 2, role = BotChatRole.ASSISTANT, content = "안녕하세요")
+        val m3 = BotChatMessage("m3", "conv_1", seq = 3, role = BotChatRole.USER, content = "상태 알려줘")
+
+        val loaded = BotLiveReducer.reduce(
+            BotLiveUiState(isLoadingHistory = true),
+            BotLiveUiIntent.HistoryLoaded("conv_1", listOf(m2, m1)),
+        ).state
+        assertFalse(loaded.isLoadingHistory)
+        assertEquals(listOf("m1", "m2"), loaded.chatMessages.map { it.messageId })
+
+        val edited = BotChatComposerReducer.edit(BotChatComposerState(), "상태 알려줘")
+        assertEquals("상태 알려줘", edited.input)
+
+        val sending = BotChatComposerReducer.sending(edited)
+        assertTrue(sending.isSending)
+
+        val failed = BotChatComposerReducer.failed(sending, "네트워크 오류")
+        assertFalse(failed.isSending)
+        assertEquals("상태 알려줘", failed.input)
+        assertEquals("네트워크 오류", failed.errorMessage)
+
+        val appended = BotLiveReducer.reduce(
+            loaded,
+            BotLiveUiIntent.ChatMessagesAppended("conv_1", listOf(m3)),
+        ).state
+        val clearedComposer = BotChatComposerReducer.sent()
+        assertFalse(clearedComposer.isSending)
+        assertEquals("", clearedComposer.input)
+        assertNull(clearedComposer.errorMessage)
+        assertEquals(listOf("m1", "m2", "m3"), appended.chatMessages.map { it.messageId })
+    }
+
+    @Test
+    fun connectManualIncludesPortInProfileIdSoDifferentPortsDoNotCollide() = runTest {
+        val saved = LinkedHashMap<String, HostProfile>()
+        val fakeRepo = object : HostConnectionRepository {
+            override val profiles = MutableStateFlow<List<HostProfile>>(emptyList())
+            override val activeProfile = MutableStateFlow<HostProfile?>(null)
+            override val vpnState = MutableStateFlow(com.agentflow.mobile.core.model.VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) {
+                saved[profile.id] = profile
+                profiles.value = saved.values.toList()
+                activeProfile.value = profile
+            }
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = saved[profileId]
+            override suspend fun removeProfile(profileId: String) { saved.remove(profileId) }
+            override suspend fun pairFromPayload(payload: com.agentflow.mobile.core.model.PairingPayload, deviceLabel: String) =
+                Result.failure<HostProfile>(UnsupportedOperationException())
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?) = HostProbeResult(reachable = true)
+            override suspend fun activeBearerToken(): String? = null
+            override suspend fun signOutActiveDevice() = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String) = com.agentflow.mobile.core.model.HostPreview()
+        }
+
+        val useCase = ConnectRemoteHostUseCase(fakeRepo)
+        val first = useCase.connectManual("Desk A", "127.0.0.1:4317", "tok_1").getOrThrow()
+        val second = useCase.connectManual("Desk B", "127.0.0.1:4318", "tok_2").getOrThrow()
+        val ipv6 = useCase.connectManual("Desk IPv6", "[::1]:4317", "tok_3").getOrThrow()
+
+        assertEquals("host-127-0-0-1-4317", first.id)
+        assertEquals("host-127-0-0-1-4318", second.id)
+        assertEquals("host---1-4317", ipv6.id)
+        assertEquals(3, saved.size)
     }
 }

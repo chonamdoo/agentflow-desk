@@ -33,10 +33,10 @@ export function StopReasonBanner({ reason, asOf }: StopReasonBannerProps) {
       >
         <div className="flex items-center gap-2">
           <ToneBadge tone="failed" glyph="cancelled">
-            긴급 정지됨
+            전체 봇 멈춤
           </ToneBadge>
           <span className="font-medium text-foreground">
-            안전 정지 상태입니다. 해제 전까지 모든 봇 실행과 예약 작업이 멈춥니다.
+            전체 봇 멈춤 상태입니다. 해제 전까지 모든 봇 실행과 예약 작업이 멈춥니다.
           </span>
         </div>
         <span className="font-mono text-[10px]" style={{ color: TONE_VARS.failed }}>
@@ -113,12 +113,12 @@ export function StopReasonBanner({ reason, asOf }: StopReasonBannerProps) {
     >
       <div className="flex items-center gap-2">
         <ToneBadge tone="idle" glyph="paused">
-          {reason.mode === "held" ? "사람이 제어 중" : "일시 정지"}
+          {reason.mode === "held" ? "사람이 제어 중" : "멈춤"}
         </ToneBadge>
         <span className="text-foreground">
           {reason.mode === "held"
             ? "직접 브라우저를 조작하고 있습니다. 끝난 뒤 봇에게 돌려줄 수 있습니다."
-            : "사용자가 봇 실행을 일시 정지했습니다."}
+            : "사용자가 이 봇을 멈췄습니다."}
         </span>
       </div>
     </div>

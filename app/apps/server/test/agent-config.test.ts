@@ -1,10 +1,18 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import {
   AgentConfigDiff,
   AgentConfigFileContent,
   AgentConfigListResponse,
   AgentConfigWriteResponse,
+  AgentSkillListResponse,
   HookListResponse,
   HookWriteResponse,
   LoadedAgentConfig,
@@ -12,7 +20,7 @@ import {
   McpServerWriteResponse,
 } from "@codeden/contracts";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { loadedClaude, loadedCodex } from "../src/services/agent-config/catalog";
+import { loadedAgyFiles, loadedClaude, loadedCodex } from "../src/services/agent-config/catalog";
 import { claudeProjectSlug } from "../src/services/agent-config/paths";
 import { editTomlServer } from "../src/services/agent-config/toml-edit";
 import { type Harness, startHarness } from "./support/harness";
@@ -103,13 +111,24 @@ describe("agent configuration API", () => {
     );
     put(join(home, ".codex", "AGENTS.md"), "codex user\n");
     put(join(home, ".agents", "skills", "lint", "SKILL.md"), "---\nname: lint\n---\n");
+    put(
+      join(home, ".gemini", "antigravity-cli", "skills", "plan", "SKILL.md"),
+      "---\nname: plan\ndescription: Plan tasks\n---\nSteps\n",
+    );
     put(join(home, ".claude.json"), '{\n  "numStartups": 3,\n  "projects": {}\n}');
     put(join(home, ".codex", "config.toml"), CODEX_TOML);
     put(join(h.repo, "CLAUDE.md"), "# project\n");
+    put(join(h.repo, ".agents", "skills", "verify", "SKILL.md"), "---\nname: verify\n---\n");
     put(join(h.repo, "packages", "api", "CLAUDE.md"), "# api\n");
     put(join(h.repo, "packages", "api", "AGENTS.md"), "# api agents\n");
     put(join(h.repo, "node_modules", "x", "CLAUDE.md"), "# ignored\n");
-    memoryDir = join(home, ".claude", "projects", claudeProjectSlug(h.repo), "memory");
+    memoryDir = join(
+      home,
+      ".claude",
+      "projects",
+      claudeProjectSlug(realpathSync.native(h.repo)),
+      "memory",
+    );
     put(join(memoryDir, "MEMORY.md"), "- [Testing](testing.md)\n");
     put(join(memoryDir, "testing.md"), "Run vitest.\n");
   });
@@ -133,14 +152,37 @@ describe("agent configuration API", () => {
     expect(find((f) => f.kind === "rule")[0]?.path).toBe(".claude/rules/style.md");
     expect(find((f) => f.kind === "skill").map((f) => `${f.provider}:${f.name}`)).toEqual([
       "claude:deploy",
+      "claude:lint",
       "codex:lint",
+      "agy:plan",
+      "agy:lint",
+      "claude:verify",
+      "codex:verify",
+      "agy:verify",
     ]);
     expect(find((f) => f.kind === "skill")[0]?.description).toBe("Ship the app");
+    const agyOnly = AgentConfigListResponse.parse(
+      (await h.api("GET", `/agent-config/files?projectId=${h.projectId}&provider=agy`)).body,
+    );
+    expect(agyOnly.files.map((f) => `${f.provider}:${f.name}`)).toEqual([
+      "agy:plan",
+      "agy:lint",
+      "agy:verify",
+    ]);
+    const skillsRes = AgentSkillListResponse.parse(
+      (await h.api("GET", `/agent-config/skills?projectId=${h.projectId}`)).body,
+    );
+    expect(skillsRes.skills.filter((s) => s.provider === "agy")).toMatchObject([
+      { provider: "agy", scope: "user", name: "plan", enabled: true, setIn: null },
+      { provider: "agy", scope: "user", name: "lint", enabled: true, setIn: null },
+      { provider: "agy", scope: "project", name: "verify", enabled: true, setIn: null },
+    ]);
     expect(find((f) => f.kind === "subagent")[0]).toMatchObject({ name: "reviewer" });
     expect(find((f) => f.onDemand === true).map((f) => f.path)).toEqual(["packages/api/CLAUDE.md"]);
     expect(find((f) => f.provider === "codex" && f.root === "project").map((f) => f.path)).toEqual([
       "AGENTS.md",
       "packages/api/AGENTS.md",
+      ".agents/skills/verify/SKILL.md",
     ]);
     expect(find((f) => f.root === "auto_memory").map((f) => f.path)).toEqual([
       "MEMORY.md",
@@ -204,6 +246,27 @@ describe("agent configuration API", () => {
     expect(del.body).toMatchObject({ deleted: true });
     expect(existsSync(join(h.home, ".claude", "skills", "new-skill"))).toBe(false);
 
+    const agySkill = {
+      root: "home",
+      path: ".gemini/antigravity-cli/skills/agy-custom/SKILL.md",
+    };
+    expect(
+      (
+        await h.api("POST", "/agent-config/file", {
+          ...agySkill,
+          content: "---\nname: agy-custom\n---\n",
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await h.api(
+          "DELETE",
+          "/agent-config/file?root=home&path=.gemini/antigravity-cli/skills/agy-custom&folder=1",
+        )
+      ).body,
+    ).toMatchObject({ deleted: true });
+
     const mem = await h.api("PUT", "/agent-config/file", {
       root: "auto_memory",
       projectId: h.projectId,
@@ -263,7 +326,8 @@ describe("agent configuration API", () => {
     expect(local.backupPath).toBeTruthy();
     const claudeJson = JSON.parse(readFileSync(join(h.home, ".claude.json"), "utf8"));
     expect(claudeJson.numStartups).toBe(3);
-    const key = process.platform === "win32" ? h.repo.replace(/\\/g, "/") : h.repo;
+    const canonicalRepo = realpathSync.native(h.repo);
+    const key = process.platform === "win32" ? canonicalRepo.replace(/\\/g, "/") : canonicalRepo;
     expect(claudeJson.projects[key].mcpServers.web).toEqual({
       type: "http",
       url: "http://localhost:9000/mcp",
@@ -384,8 +448,8 @@ describe("agent configuration API", () => {
     const loaded = LoadedAgentConfig.parse(
       (await h.api("GET", `/sessions/${sessionId}/agent-config/loaded`)).body,
     );
-    expect(loaded.mcpServers.map((s) => s.name)).toContain("codeden");
-    expect(loaded.mcpServers.find((s) => s.name === "codeden")?.file).toBe("AgentFlow");
+    expect(loaded.mcpServers.map((s) => s.name)).toContain("agentflow");
+    expect(loaded.mcpServers.find((s) => s.name === "agentflow")?.file).toBe("AgentFlow");
     // The Fake provider has no native hooks.
     expect(loaded.hooks).toBeNull();
   });
@@ -398,7 +462,7 @@ describe("agent configuration API", () => {
     const ours = claude.memory.filter((f) => f.absolutePath.startsWith(h.home));
     expect(ours[0]?.absolutePath).toBe(join(h.home, ".claude", "CLAUDE.md"));
     expect(ours.map((f) => f.kind)).toEqual(["memory", "rule", "memory", "memory", "auto_memory"]);
-    expect(claude.skills.map((s) => s.name)).toEqual(["deploy", "lint"]);
+    expect(claude.skills.map((s) => s.name)).toEqual(["deploy", "lint", "verify"]);
     expect(claude.subagents.map((s) => s.name)).toEqual(["reviewer"]);
 
     const codex = loadedCodex(h.home, cwd, h.repo, project);
@@ -406,6 +470,9 @@ describe("agent configuration API", () => {
       join(h.home, ".codex", "AGENTS.md"),
       join(h.repo, "packages", "api", "AGENTS.md"),
     ]);
-    expect(codex.skills.map((s) => s.name)).toEqual(["lint"]);
+    expect(codex.skills.map((s) => s.name)).toEqual(["lint", "verify"]);
+
+    const agy = loadedAgyFiles(h.home, cwd, h.repo, project);
+    expect(agy.skills.map((s) => s.name)).toEqual(["verify", "plan", "lint"]);
   });
 });

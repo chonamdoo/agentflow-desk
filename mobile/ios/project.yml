@@ -36,9 +36,11 @@ targets:
         CFBundleVersion: "1"
         UILaunchScreen:
           UIColorName: AccentColor
-        NSFaceIDUsageDescription: "결제·영구 삭제 승인과 전체 정지 해제를 Face ID로 확인합니다."
+        NSFaceIDUsageDescription: "결제·영구 삭제 승인과 전체 봇 멈춤 해제를 Face ID로 확인합니다."
         NSCameraUsageDescription: "데스크톱에 표시된 기기 연결 QR을 읽습니다."
         NSLocalNetworkUsageDescription: "같은 네트워크나 Tailnet의 AgentFlow Desk 서버에 연결합니다."
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         CFBundleURLTypes:
           - CFBundleURLName: app.agentflow.pair
             CFBundleURLSchemes:

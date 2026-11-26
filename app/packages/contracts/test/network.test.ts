@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   AuthStatus,
+  DeviceExchangeRequest,
+  DeviceExchangeResponse,
+  DeviceIssueRequest,
+  DeviceIssueResponse,
   IngressKind,
   MobileScope,
   NetworkStatus,
@@ -204,5 +208,41 @@ describe("mobile scopes and ingress kinds", () => {
     }
     expect(IngressKind.safeParse("lan").success).toBe(false);
     expect(IngressKind.safeParse("public").success).toBe(false);
+  });
+
+  it("round-trips desktop:attach device issue and exchange boundary schemas", () => {
+    roundTrip(DeviceIssueRequest, { scope: "desktop:attach" });
+    roundTrip(DeviceIssueResponse, {
+      code: "afd_test_device_code_123456",
+      instanceId: "inst-123",
+      version: "0.7.8",
+      expiresAt: "2026-11-26T10:02:00.000Z",
+    });
+    roundTrip(DeviceExchangeRequest, {
+      code: "afd_test_device_code_123456",
+      deviceLabel: "MacBook Pro Desktop",
+      instanceId: "inst-123",
+    });
+    roundTrip(DeviceExchangeResponse, {
+      sessionId: "sess-attach-1",
+      scope: "desktop:attach",
+      boundOrigin: "http://127.0.0.1:54327",
+      expiresAt: "2026-11-26T22:00:00.000Z",
+      instanceId: "inst-123",
+      serverVersion: "0.7.8",
+    });
+
+    expect(DeviceIssueRequest.safeParse({ scope: "mobile:standard" }).success).toBe(false);
+    expect(DeviceExchangeRequest.safeParse({ code: "" }).success).toBe(false);
+    expect(
+      DeviceExchangeResponse.safeParse({
+        sessionId: "sess-attach-1",
+        scope: "mobile:standard",
+        boundOrigin: "http://127.0.0.1:54327",
+        expiresAt: "2026-11-26T22:00:00.000Z",
+        instanceId: "inst-123",
+        serverVersion: "0.7.8",
+      }).success,
+    ).toBe(false);
   });
 });

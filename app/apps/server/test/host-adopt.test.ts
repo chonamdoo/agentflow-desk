@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotStore } from "../src/bots/core/bot-store";
 import { openDatabase } from "../src/db/client";
 import { qaAttempts, qaNodes, qaRequests } from "../src/db/schema-qa";
@@ -206,6 +207,7 @@ describe("CD-3 host adopt sanitization (§7.4)", () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
+    vi.restoreAllMocks();
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -433,5 +435,61 @@ describe("CD-3 host adopt sanitization (§7.4)", () => {
     } finally {
       verifyDb.close();
     }
+  });
+
+  it("succeeds when restored home contains stale server.json without an active desk.server.lock and cleans it up", async () => {
+    const dir = mkDir();
+    const homeDir = join(dir, "home");
+    const modeFile = join(dir, "mode");
+    writeFileSync(modeFile, "adopting\n", "utf8");
+    const { paths } = seedHomeForAdopt(homeDir);
+    writeFileSync(
+      paths.serverLock,
+      JSON.stringify({
+        pid: process.pid,
+        port: 4317,
+        version: "0.7.8",
+        startedAt: "2026-11-26T00:00:00.000Z",
+      }),
+      { mode: 0o600 },
+    );
+
+    const res = await adoptRestoredHost({
+      homeDir,
+      globalHold: { mode: "pause", drained: true },
+      modeFile,
+    });
+    expect(res.ok).toBe(true);
+    expect(readFileSync(modeFile, "utf8").trim()).toBe("boot-hold");
+    expect(existsSync(paths.serverLock)).toBe(false);
+  });
+
+  it("releases desk.server.lock if staging directory creation fails so a retry succeeds", async () => {
+    const dir = mkDir();
+    const homeDir = join(dir, "home");
+    const modeFile = join(dir, "mode");
+    writeFileSync(modeFile, "adopting\n", "utf8");
+    seedHomeForAdopt(homeDir);
+
+    const enospc = Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    const spy = vi.spyOn(fsPromises, "mkdtemp").mockRejectedValueOnce(enospc);
+
+    await expect(
+      adoptRestoredHost({
+        homeDir,
+        globalHold: { mode: "pause", drained: true },
+        modeFile,
+      }),
+    ).rejects.toThrow(/ENOSPC/);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(existsSync(join(homeDir, "desk.server.lock"))).toBe(false);
+
+    const retryRes = await adoptRestoredHost({
+      homeDir,
+      globalHold: { mode: "pause", drained: true },
+      modeFile,
+    });
+    expect(retryRes.ok).toBe(true);
+    expect(readFileSync(modeFile, "utf8").trim()).toBe("boot-hold");
   });
 });

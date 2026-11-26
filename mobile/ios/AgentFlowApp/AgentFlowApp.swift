@@ -26,6 +26,11 @@ struct AgentFlowApp: App {
         WindowGroup {
             RootView(router: router, stores: stores)
                 .onOpenURL { url in
+                    if let anchor = QaPushNotificationPayload.parseDeepLink(url) {
+                        stores.qa.send(.selectRequest(requestId: anchor.requestId, afRun: anchor.afRun, platform: anchor.platform, attempt: anchor.attempt))
+                        router.openQaAnchor(anchor)
+                        return
+                    }
                     router.handleDeepLink(url)
                     if let pending = router.pendingDeepLinkURI {
                         stores.connection.send(.receiveDeepLinkURI(pending))

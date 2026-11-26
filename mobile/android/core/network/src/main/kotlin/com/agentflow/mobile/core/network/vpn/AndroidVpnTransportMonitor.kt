@@ -14,16 +14,21 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+interface VpnTransportMonitor {
+    val state: StateFlow<VpnTransportState>
+    fun refresh()
+}
+
 @Singleton
 class AndroidVpnTransportMonitor @Inject constructor(
     @ApplicationContext context: Context,
-) {
+) : VpnTransportMonitor {
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
     private val activeVpnNetworks = ConcurrentHashMap.newKeySet<Network>()
     private val mutableState = MutableStateFlow(readCurrentState())
-    val state: StateFlow<VpnTransportState> = mutableState.asStateFlow()
+    override val state: StateFlow<VpnTransportState> = mutableState.asStateFlow()
 
     private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -62,7 +67,7 @@ class AndroidVpnTransportMonitor @Inject constructor(
         }
     }
 
-    fun refresh() {
+    override fun refresh() {
         mutableState.value = readCurrentState()
     }
 

@@ -8,12 +8,16 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
@@ -21,13 +25,17 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
+import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.TabSpec
+import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
+import com.agentflow.mobile.core.model.QaPlatform
+import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
@@ -40,13 +48,17 @@ import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
+import com.agentflow.mobile.ui.screens.HostModeDetailScreen
 import com.agentflow.mobile.ui.screens.IncidentsScreen
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PairingActions
 import com.agentflow.mobile.ui.screens.PairingScreen
+import com.agentflow.mobile.ui.screens.QaDetailScreen
+import com.agentflow.mobile.ui.screens.QaListScreen
 import com.agentflow.mobile.ui.screens.ReferenceScreen
 import com.agentflow.mobile.ui.screens.ScopeScreen
 import com.agentflow.mobile.ui.screens.SettingsScreen
+import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
@@ -59,8 +71,10 @@ import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
+import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
 
 private val tabIcons = mapOf(
@@ -74,6 +88,8 @@ private val tabIcons = mapOf(
 fun AgentFlowAppShell(
     incomingPairingUri: String?,
     onPairingUriConsumed: () -> Unit,
+    incomingQaAnchor: QaResumeAnchor? = null,
+    onQaAnchorConsumed: () -> Unit = {},
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -92,6 +108,7 @@ fun AgentFlowAppShell(
     val incidentsViewModel: IncidentsViewModel = hiltViewModel()
     val settingsViewModel: SettingsViewModel = hiltViewModel()
     val devicesViewModel: DevicesViewModel = hiltViewModel()
+    val qaViewModel: QaAndHostViewModel = hiltViewModel()
 
     val homeState by homeViewModel.state.collectAsStateWithLifecycle()
     val inboxState by inboxViewModel.state.collectAsStateWithLifecycle()
@@ -107,6 +124,7 @@ fun AgentFlowAppShell(
     val incidentsState by incidentsViewModel.state.collectAsStateWithLifecycle()
     val prefs by settingsViewModel.prefs.collectAsStateWithLifecycle()
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
+    val qaState by qaViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -115,6 +133,26 @@ fun AgentFlowAppShell(
         }
     }
     val speak = rememberSpeaker()
+
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, homeViewModel, qaViewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    homeViewModel.setForeground(true)
+                    qaViewModel.reloadOnForegroundResume()
+                }
+                Lifecycle.Event.ON_STOP -> homeViewModel.setForeground(false)
+                else -> Unit
+            }
+        }
+        homeViewModel.setForeground(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            homeViewModel.setForeground(false)
+        }
+    }
 
     val snapshot = homeState.snapshot
     LaunchedEffect(snapshot) {
@@ -148,12 +186,38 @@ fun AgentFlowAppShell(
         }
     }
 
+    LaunchedEffect(incomingQaAnchor) {
+        val anchor = incomingQaAnchor ?: return@LaunchedEffect
+        qaViewModel.openDetail(
+            afRun = anchor.afRun,
+            requestId = anchor.requestId,
+            attempt = anchor.attempt,
+            platform = anchor.platform,
+        )
+        backStack.clear()
+        backStack.add(AppDestination.Home)
+        backStack.add(AppDestination.QaList)
+        backStack.add(
+            AppDestination.QaDetail(
+                afRun = anchor.afRun,
+                requestId = anchor.requestId,
+                attempt = anchor.attempt,
+                platform = anchor.platform?.wire,
+            ),
+        )
+        onQaAnchorConsumed()
+    }
+
     LaunchedEffect(inboxViewModel) {
         inboxViewModel.effects.collect { effect ->
             when (effect) {
                 is InboxUiEffect.ShowMessage -> {
                     snackbarHostState.currentSnackbarData?.dismiss()
-                    snackbarHostState.showSnackbar(effect.message, duration = SnackbarDuration.Short)
+                    snackbarHostState.showAgentFlowSnackbar(
+                        message = effect.message,
+                        tone = if (effect.isError || effect.isRefusal) SnackbarTone.ERROR else SnackbarTone.SUCCESS,
+                        duration = SnackbarDuration.Short,
+                    )
                 }
                 is InboxUiEffect.ExecuteDecision -> Unit
             }
@@ -161,23 +225,35 @@ fun AgentFlowAppShell(
     }
     LaunchedEffect(connectionViewModel) {
         connectionViewModel.effects.collect { effect ->
-            if (effect is ConnectionUiEffect.Notify) snackbarHostState.showSnackbar(effect.message)
+            if (effect is ConnectionUiEffect.Notify) {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarHostState.showAgentFlowSnackbar(
+                    message = effect.message,
+                    tone = if (effect.isError) SnackbarTone.ERROR else SnackbarTone.SUCCESS,
+                )
+            }
         }
     }
-    LaunchedEffect(evidenceViewModel) { evidenceViewModel.messages.collect { snackbarHostState.showSnackbar(it) } }
-    LaunchedEffect(botLiveViewModel) { botLiveViewModel.messages.collect { snackbarHostState.showSnackbar(it) } }
+    LaunchedEffect(evidenceViewModel) {
+        evidenceViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
     LaunchedEffect(botLiveViewModel) {
-        // A submitted form became a pending approval on the host: pull it into the board now.
+        botLiveViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
+    LaunchedEffect(botLiveViewModel) {
         botLiveViewModel.submittedApprovals.collect { homeViewModel.refresh() }
     }
     LaunchedEffect(devicesViewModel) {
         devicesViewModel.messages.collect {
-            snackbarHostState.showSnackbar(it)
+            snackbarHostState.showAgentFlowSnackbar(it)
             homeViewModel.refresh()
         }
     }
     LaunchedEffect(settingsViewModel) {
-        settingsViewModel.messages.collect { snackbarHostState.showSnackbar(it) }
+        settingsViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
+    }
+    LaunchedEffect(qaViewModel) {
+        qaViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
 
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
@@ -185,6 +261,15 @@ fun AgentFlowAppShell(
     val unread = NotificationProjection.project(snapshot?.notifications.orEmpty(), NotificationFilter.ALL, lastRead).unreadCount
     val pendingConfirmCount = BoardProjection.project(snapshot?.boardCards.orEmpty(), BoardFilter.ALL).titleCount
     val connected = homeState.activeHost != null
+    val effectiveHostStatus = qaState.hostStatus ?: snapshot?.hostMode
+        ?.takeIf { it != com.agentflow.mobile.core.model.HostMode.NORMAL }
+        ?.let { mode ->
+            com.agentflow.mobile.core.model.HostStatus(
+                mode = mode,
+                headlessHost = true,
+                canResume = mode == com.agentflow.mobile.core.model.HostMode.BOOT_HOLD,
+            )
+        }
 
     Scaffold(
         modifier = Modifier.fillMaxSize().background(tokens.bg),
@@ -227,6 +312,16 @@ fun AgentFlowAppShell(
                         onOpenHalt = { push(AppDestination.GlobalHalt) },
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpenApprovals = { selectTab(TopLevelTab.APPROVALS) },
+                        hostStatus = effectiveHostStatus,
+                        activeScope = qaState.activeScope,
+                        isResumingHost = qaState.isResumingHost,
+                        pendingQaCount = qaState.pendingApprovalCount,
+                        onResumeHost = qaViewModel::resumeHost,
+                        onOpenHostDetail = { push(AppDestination.HostModeDetail) },
+                        onOpenQaList = {
+                            qaViewModel.loadRequests()
+                            push(AppDestination.QaList)
+                        },
                     )
                 }
                 entry<AppDestination.Approvals> {
@@ -247,24 +342,44 @@ fun AgentFlowAppShell(
                         },
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
+                        hostStatus = effectiveHostStatus,
+                        activeScope = qaState.activeScope,
+                        isResumingHost = qaState.isResumingHost,
+                        pendingQaCount = qaState.pendingApprovalCount,
+                        onResumeHost = qaViewModel::resumeHost,
+                        onOpenHostDetail = { push(AppDestination.HostModeDetail) },
+                        onOpenQaList = {
+                            qaViewModel.loadRequests()
+                            push(AppDestination.QaList)
+                        },
                     )
                 }
                 entry<AppDestination.Projects> {
                     EvidenceListScreen(
                         targets = snapshot?.evidence.orEmpty(),
                         connected = connected,
-                        errorMessage = if (snapshot == null) homeState.errorMessage else null,
+                        authExpired = homeState.authExpired,
+                        errorMessage = if (snapshot == null || homeState.authExpired) homeState.errorMessage else null,
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpen = { push(AppDestination.EvidenceDetail(it.runId)) },
                     )
                 }
                 entry<AppDestination.Bots> {
+                    val threadBots = remember(snapshot?.bots, snapshot?.approvals, snapshot?.estop?.active) {
+                        com.agentflow.mobile.data.mapper.DeskMappers.mapThreadBots(
+                            snapshot?.bots.orEmpty(),
+                            snapshot?.approvals.orEmpty(),
+                            snapshot?.estop?.active == true,
+                        ).toImmutableList()
+                    }
+                    val rooms = remember(snapshot?.rooms) { snapshot?.rooms.orEmpty().toImmutableList() }
                     ThreadsScreen(
-                        bots = com.agentflow.mobile.data.mapper.DeskMappers.mapThreadBots(snapshot?.bots.orEmpty(), snapshot?.approvals.orEmpty(), snapshot?.estop?.active == true),
-                        rooms = snapshot?.rooms.orEmpty(),
+                        bots = threadBots,
+                        rooms = rooms,
                         connected = connected,
-                        errorMessage = if (snapshot == null) homeState.errorMessage else null,
+                        authExpired = homeState.authExpired,
+                        errorMessage = if (snapshot == null || homeState.authExpired) homeState.errorMessage else null,
                         onRetry = homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onOpenBot = { push(AppDestination.BotThread(it.botId)) },
@@ -329,30 +444,64 @@ fun AgentFlowAppShell(
                 entry<AppDestination.BotThread> { key ->
                     val bot = snapshot?.bots?.firstOrNull { it.botId == key.botId }
                     LaunchedEffect(bot?.botId, bot?.activeRunId) { bot?.let(botLiveViewModel::attach) }
+                    DisposableEffect(lifecycle, bot?.botId) {
+                        val observer = LifecycleEventObserver { _, event ->
+                            if (event == Lifecycle.Event.ON_START) {
+                                botLiveViewModel.reconnectIfDisconnected()
+                            }
+                        }
+                        lifecycle.addObserver(observer)
+                        onDispose { lifecycle.removeObserver(observer) }
+                    }
                     val finished = botLiveState.streamState.lastOutcome
                     LaunchedEffect(finished) {
                         if (finished != null && prefs.readAloud) {
                             botLiveState.streamState.messages.lastOrNull()?.content?.takeIf { it.isNotBlank() }?.let(speak)
                         }
                     }
+                    val botApprovals = remember(snapshot?.approvals, key.botId) {
+                        snapshot?.approvals.orEmpty().filter { it.botId == key.botId }.toImmutableList()
+                    }
+                    val onSubmitForm = remember(botLiveViewModel, key.botId) {
+                        { block: com.agentflow.mobile.core.model.GenUiGateResult.Allowed, values: Map<String, String> ->
+                            botLiveViewModel.submitForm(key.botId, block, values)
+                        }
+                    }
+                    val onSendChatMessage = remember(botLiveViewModel, key.botId) {
+                        { botLiveViewModel.sendChatMessage(key.botId) }
+                    }
+                    val onOpenApproval = remember(backStack) {
+                        { approvalId: String -> push(AppDestination.Approval(approvalId)) }
+                    }
                     BotThreadScreen(
                         bot = bot,
                         live = botLiveState,
-                        approvals = snapshot?.approvals.orEmpty().filter { it.botId == key.botId },
+                        composerStateFlow = botLiveViewModel.composerState,
+                        approvals = botApprovals,
                         inbox = inboxState,
                         nowMs = nowMs,
                         dispatchInbox = inboxViewModel::dispatch,
                         formStates = formStates,
-                        onSubmitForm = { block, values -> botLiveViewModel.submitForm(key.botId, block, values) },
-                        onOpenApproval = { push(AppDestination.Approval(it)) },
+                        onSubmitForm = onSubmitForm,
+                        onEditChatInput = botLiveViewModel::editChatInput,
+                        onSendChatMessage = onSendChatMessage,
+                        onOpenApproval = onOpenApproval,
                         onBack = ::pop,
                     )
                 }
                 entry<AppDestination.Settings> {
+                    val activeHostUrl = homeState.activeHost?.baseUrl
+                    LaunchedEffect(activeHostUrl) {
+                        if (activeHostUrl != null) connectionViewModel.probeActiveHost()
+                    }
+                    val reachable = (snapshot != null && homeState.errorMessage == null) ||
+                        connectionState.isHostReachable(activeHostUrl)
+                    val resolvedServerVersion = snapshot?.serverVersion?.takeIf { it.isNotBlank() }
+                        ?: connectionState.probedServerVersion(activeHostUrl)
                     SettingsScreen(
                         host = homeState.activeHost,
-                        serverVersion = snapshot?.serverVersion,
-                        reachable = snapshot != null && homeState.errorMessage == null,
+                        serverVersion = resolvedServerVersion,
+                        reachable = reachable,
                         prefs = prefs,
                         onNotifications = settingsViewModel::setNotifications,
                         onReadAloud = settingsViewModel::setReadAloud,
@@ -383,6 +532,72 @@ fun AgentFlowAppShell(
                 entry<AppDestination.Incidents> {
                     LaunchedEffect(Unit) { incidentsViewModel.load() }
                     IncidentsScreen(incidentsState, incidentsViewModel::load, ::pop)
+                }
+                entry<AppDestination.QaList> {
+                    LaunchedEffect(connected) {
+                        if (connected) qaViewModel.loadRequests()
+                    }
+                    QaListScreen(
+                        state = qaState,
+                        connected = connected,
+                        onSelectFilter = qaViewModel::selectFilter,
+                        onRefresh = { qaViewModel.loadRequests() },
+                        onResumeHost = qaViewModel::resumeHost,
+                        onOpenHostDetail = { push(AppDestination.HostModeDetail) },
+                        onOpenRequest = { req ->
+                            val latestAttempt = req.attemptNumbers().maxOrNull()
+                            qaViewModel.openDetail(req.afRun, req.requestId, latestAttempt)
+                            push(AppDestination.QaDetail(req.afRun, req.requestId, latestAttempt))
+                        },
+                        onBack = ::pop,
+                    )
+                }
+                entry<AppDestination.QaDetail> { key ->
+                    LaunchedEffect(key.requestId, key.attempt) {
+                        qaViewModel.openDetail(
+                            afRun = key.afRun,
+                            requestId = key.requestId,
+                            attempt = key.attempt,
+                            platform = QaPlatform.fromWire(key.platform),
+                        )
+                    }
+                    QaDetailScreen(
+                        state = qaState,
+                        onSelectAttempt = qaViewModel::selectAttempt,
+                        onApprove = qaViewModel::approve,
+                        onCancel = qaViewModel::cancel,
+                        onRerun = qaViewModel::rerun,
+                        onLoadArtifact = qaViewModel::loadArtifactImage,
+                        onRetry = {
+                            qaViewModel.openDetail(
+                                afRun = key.afRun,
+                                requestId = key.requestId,
+                                attempt = qaState.selectedAttempt ?: key.attempt,
+                                platform = QaPlatform.fromWire(key.platform),
+                            )
+                        },
+                        onBack = ::pop,
+                    )
+                }
+                entry<AppDestination.HostModeDetail> {
+                    LaunchedEffect(connected) {
+                        if (connected) qaViewModel.refreshHostStatus()
+                    }
+                    HostModeDetailScreen(
+                        hostName = homeState.activeHost?.displayName.orEmpty(),
+                        status = effectiveHostStatus,
+                        scope = qaState.activeScope,
+                        isResuming = qaState.isResumingHost,
+                        onResume = qaViewModel::resumeHost,
+                        onBack = ::pop,
+                    )
+                }
+                entry<AppDestination.StopHandoff> { key ->
+                    StopHandoffScreen(
+                        runId = key.runId,
+                        exitCode = key.exitCode,
+                        onBack = ::pop,
+                    )
                 }
                 entry<AppDestination.Pairing> {
                     PairingScreen(

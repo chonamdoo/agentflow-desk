@@ -94,10 +94,7 @@ export function DsApprovalCard({
     <article
       data-slot="ds-approval-card"
       data-high-risk={isHighRisk ? "true" : undefined}
-      className={cn(
-        "rounded-[var(--r-xl)] bg-s1 p-4 shadow-[inset_0_1px_0_var(--hl-2),inset_0_0_0_1px_color-mix(in_oklch,var(--needs)_32%,transparent),var(--lift-2)]",
-        className,
-      )}
+      className={cn("ds-amber-rim ds-card-enter rounded-[var(--r-xl)] bg-s1 p-4", className)}
     >
       <header className="mb-4 flex items-center gap-2.5">
         <BotCharacter

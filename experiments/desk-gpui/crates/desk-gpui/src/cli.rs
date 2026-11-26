@@ -2,6 +2,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
+pub const DEFAULT_REMOTE_ATTACH_PORT: u16 = 4327;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliDiffScope {
     Session,
@@ -33,6 +35,18 @@ pub struct Args {
     pub node_bin: Option<PathBuf>,
 
     #[arg(long)]
+    pub remote_ssh: Option<String>,
+
+    #[arg(long)]
+    pub remote_ssh_key: Option<PathBuf>,
+
+    #[arg(long, default_value_t = DEFAULT_REMOTE_ATTACH_PORT)]
+    pub remote_attach_port: u16,
+
+    #[arg(long, hide = true, default_value = "ssh")]
+    pub ssh_bin: PathBuf,
+
+    #[arg(long)]
     pub session_id: Option<String>,
 
     #[arg(long)]
@@ -55,7 +69,40 @@ pub struct Args {
 }
 
 impl Args {
+    pub fn is_remote_mode(&self) -> bool {
+        self.remote_ssh
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn validate_mode(&self) -> Result<()> {
+        if !self.is_remote_mode() {
+            return Ok(());
+        }
+        if self.token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            bail!("--token cannot be combined with --remote-ssh (install tokens never leave the VM)");
+        }
+        if self.token_file.is_some() {
+            bail!("--token-file cannot be combined with --remote-ssh");
+        }
+        if self.server_entry.is_some() {
+            bail!("--server-entry cannot be combined with --remote-ssh");
+        }
+        if self.url.is_some() {
+            bail!("--url cannot be combined with --remote-ssh");
+        }
+        if self.remote_attach_port == 0 {
+            bail!("--remote-attach-port must be non-zero");
+        }
+        Ok(())
+    }
+
     pub fn resolve_explicit_token(&self) -> Result<Option<String>> {
+        if self.is_remote_mode() {
+            self.validate_mode()?;
+            return Ok(None);
+        }
         if let Some(token) = &self.token {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
@@ -101,6 +148,7 @@ mod tests {
         assert!(!defaults.no_autostart);
         assert!(defaults.server_entry.is_none());
         assert!(defaults.node_bin.is_none());
+        assert!(!defaults.is_remote_mode());
 
         let parsed = Args::try_parse_from([
             "desk-gpui",
@@ -120,5 +168,49 @@ mod tests {
             parsed.node_bin,
             Some(PathBuf::from("/opt/homebrew/bin/node"))
         );
+    }
+
+    #[test]
+    fn cli_remote_ssh_parses_and_rejects_incompatible_local_flags() {
+        let remote = Args::try_parse_from([
+            "desk-gpui",
+            "--remote-ssh",
+            "afdesk@10.6.4.21",
+            "--remote-ssh-key",
+            "/tmp/afdesk_fwd_key",
+            "--remote-attach-port",
+            "4327",
+        ])
+        .expect("parse remote flags");
+        assert!(remote.is_remote_mode());
+        assert!(remote.validate_mode().is_ok());
+
+        for bad_argv in [
+            vec!["desk-gpui", "--remote-ssh", "afdesk@vm", "--token", "local-tok"],
+            vec![
+                "desk-gpui",
+                "--remote-ssh",
+                "afdesk@vm",
+                "--token-file",
+                "/tmp/tok",
+            ],
+            vec![
+                "desk-gpui",
+                "--remote-ssh",
+                "afdesk@vm",
+                "--server-entry",
+                "/tmp/cli.js",
+            ],
+            vec![
+                "desk-gpui",
+                "--remote-ssh",
+                "afdesk@vm",
+                "--url",
+                "http://127.0.0.1:4317",
+            ],
+        ] {
+            let parsed = Args::try_parse_from(bad_argv).expect("clap parse");
+            assert!(parsed.validate_mode().is_err());
+        }
     }
 }

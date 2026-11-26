@@ -1,24 +1,28 @@
 import { isBotEnvelope } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import {
   CheckCircle2,
-  Cpu,
+  Copy,
   FolderPlus,
   Home,
+  MessageSquare,
   PanelLeftClose,
+  Pause,
   Pin,
+  Play,
   Plus,
   Search,
   Settings,
   Users,
   X,
 } from "lucide-react";
-import { useEffect } from "react";
-import { BotCharacter } from "@/components/bots/bot-character";
+import { useEffect, useState } from "react";
+import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { Hotkey, SectionLabel } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
+import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isMockMode, serverOrigin } from "@/lib/api";
@@ -76,6 +80,31 @@ async function fetchSidebarBotsData(): Promise<SidebarBotsData> {
   }
 }
 
+function sidebarBotCharacterState(state: string): BotCharacterState {
+  const normalized = state.toLowerCase();
+  if (
+    normalized === "running" ||
+    normalized === "executing" ||
+    normalized === "thinking" ||
+    normalized === "browsing" ||
+    normalized === "delegating"
+  ) {
+    return "WORKING";
+  }
+  if (
+    normalized === "needs_you" ||
+    normalized === "waiting_approval" ||
+    normalized === "waiting_human_wall" ||
+    normalized === "waiting"
+  ) {
+    return "NEEDS_YOU";
+  }
+  if (normalized === "estopped") return "ESTOPPED";
+  if (normalized === "blocked") return "BLOCKED";
+  if (normalized === "paused") return "PAUSED";
+  return "IDLE";
+}
+
 function botRowStatusPill(
   state: string,
   t: ReturnType<typeof useI18n>["t"],
@@ -91,7 +120,7 @@ function botRowStatusPill(
     return {
       text: `● ${t("nav.botStatusWorking")}`,
       className:
-        "bg-[color-mix(in_oklch,var(--running,var(--status-running))_14%,transparent)] text-[var(--running,var(--status-running))]",
+        "bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] text-[var(--running,var(--status-running))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--running,var(--status-running))_30%,transparent)]",
     };
   }
   if (
@@ -103,14 +132,14 @@ function botRowStatusPill(
     return {
       text: `⚠ ${t("nav.botStatusNeeds")}`,
       className:
-        "bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_16%,transparent)] text-[var(--needs,var(--status-waiting))]",
+        "bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]",
     };
   }
   if (normalized === "paused" || normalized === "estopped") {
     return {
       text: `⏸ ${t("nav.botStatusPaused")}`,
       className:
-        "bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_14%,transparent)] text-[var(--refusal,var(--muted-foreground))]",
+        "bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_15%,transparent)] text-[var(--refusal,var(--muted-foreground))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--refusal,var(--muted-foreground))_30%,transparent)]",
     };
   }
   return null;
@@ -127,10 +156,30 @@ export function Sidebar({
 }) {
   const { data } = useSnapshot();
   const { t } = useI18n();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
+  const [botCtxMenu, setBotCtxMenu] = useState<{
+    bot: BotApiSummaryRow;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const patchSidebarBot = async (botId: string, body: Record<string, unknown>) => {
+    try {
+      await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
+        method: "PATCH",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
+    } catch {
+      return;
+    }
+  };
 
   const botsQuery = useQuery({
     queryKey: SIDEBAR_BOTS_QUERY_KEY,
@@ -308,15 +357,21 @@ export function Sidebar({
             {bots.length > 0 ? (
               bots.map((bot) => {
                 const pill = botRowStatusPill(bot.state, t);
+                const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
                 return (
                   <NavRow
                     key={bot.botId}
                     href={`/bots/${bot.botId}`}
                     link={{ to: "/bots/$botId", params: { botId: bot.botId } }}
+                    ctxOpen={isCtxOpen}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                    }}
                   >
                     <BotCharacter
                       seed={`${bot.botId}:${bot.displayName}`}
-                      state={bot.state === "paused" ? "PAUSED" : "IDLE"}
+                      state={sidebarBotCharacterState(bot.state)}
                       size={18}
                       ground="var(--sunk, var(--sidebar))"
                     />
@@ -336,7 +391,15 @@ export function Sidebar({
               })
             ) : (
               <NavRow href="/bots" link={{ to: "/bots" }}>
-                <Cpu className="size-4 shrink-0 text-muted-foreground" data-testid="sidebar-bots" />
+                <BotCharacter
+                  seed="agentflow-bots"
+                  state="WORKING"
+                  size={18}
+                  ground="var(--sunk, var(--sidebar))"
+                  showPip={false}
+                  decorative
+                  testId="sidebar-bots"
+                />
                 <span className="min-w-0 flex-1 truncate font-medium">{t("nav.bots")}</span>
               </NavRow>
             )}
@@ -383,6 +446,81 @@ export function Sidebar({
       </div>
 
       <SidebarFooter />
+      {botCtxMenu && (
+        <DsContextMenu
+          open
+          x={botCtxMenu.x}
+          y={botCtxMenu.y}
+          header={{ title: botCtxMenu.bot.displayName, subtitle: botCtxMenu.bot.botId }}
+          entries={((): DsContextMenuEntry[] => {
+            const target = botCtxMenu.bot;
+            const isPaused = target.state === "paused";
+            const level = target.autonomyLevel ?? 0;
+            return [
+              {
+                kind: "item",
+                id: "open-chat",
+                label: "대화 열기",
+                icon: <MessageSquare className="size-3.5" />,
+                onSelect: () => {
+                  void navigate({ to: "/bots/$botId", params: { botId: target.botId } });
+                },
+              },
+              { kind: "separator" },
+              { kind: "group", label: "확인 기준" },
+              {
+                kind: "item",
+                id: "tier-0",
+                label: "매번 확인",
+                checked: level === 0,
+                onSelect: () => {
+                  void patchSidebarBot(target.botId, { autonomyLevel: 0 });
+                },
+              },
+              {
+                kind: "item",
+                id: "tier-1",
+                label: "위험할 때만 확인",
+                checked: level === 1,
+                onSelect: () => {
+                  void patchSidebarBot(target.botId, { autonomyLevel: 1 });
+                },
+              },
+              {
+                kind: "item",
+                id: "tier-2",
+                label: "바로 실행",
+                checked: level >= 2,
+                onSelect: () => {
+                  void patchSidebarBot(target.botId, { autonomyLevel: 2 });
+                },
+              },
+              { kind: "separator" },
+              {
+                kind: "item",
+                id: "toggle-pause",
+                label: isPaused ? "다시 켜기" : "이 봇 멈추기",
+                icon: isPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />,
+                onSelect: () => {
+                  void patchSidebarBot(target.botId, {
+                    state: isPaused ? "active" : "paused",
+                  });
+                },
+              },
+              {
+                kind: "item",
+                id: "copy-id",
+                label: "봇 ID 복사",
+                icon: <Copy className="size-3.5" />,
+                onSelect: () => {
+                  void navigator.clipboard?.writeText(target.botId);
+                },
+              },
+            ];
+          })()}
+          onClose={() => setBotCtxMenu(null)}
+        />
+      )}
     </aside>
   );
 }

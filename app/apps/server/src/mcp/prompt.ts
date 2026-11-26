@@ -1,8 +1,8 @@
 import type { Project, Session } from "@codeden/contracts";
 import { CODEDEN_HOME_RULE, rolePrompt } from "../services/orchestration/prompts";
 
-/** Name of AgentFlow's MCP server inside agent sessions (tools appear as `codeden` tools). */
-export const MCP_SERVER_NAME = "codeden";
+/** Name of AgentFlow's MCP server inside agent sessions (tools appear as `agentflow` tools). */
+export const MCP_SERVER_NAME = "agentflow";
 
 /** What the AgentFlow system prompt depends on: who started the session and where it works. */
 export type PromptSession = Pick<Session, "role" | "startedBy" | "worktreePath" | "autonomy">;

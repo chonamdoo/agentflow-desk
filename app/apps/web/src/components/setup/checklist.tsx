@@ -66,7 +66,10 @@ function markResult(state: RowState): MarkResult {
 function StateIcon({ state }: { state: RowState }) {
   const result = markResult(state);
   return (
-    <span className="mk shrink-0 transition-all duration-300" data-r={result}>
+    <span
+      className="mk shrink-0 transition-all duration-[var(--dur-2)] ease-[var(--e-spring)]"
+      data-r={result}
+    >
       {state === "checking" ? (
         <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
       ) : state === "ok" ? (
@@ -235,14 +238,14 @@ export function SetupChecklist() {
 
   return (
     <>
-      <div className="wlist" data-testid="setup-checklist">
+      <div className="wlist ds-card-enter" data-testid="setup-checklist">
         {primaryRows.map(renderRow)}
       </div>
       {optionalRows.length > 0 ? (
-        <details className="wlist group mt-3" data-testid="setup-optional-providers">
-          <summary className="wrow cursor-pointer list-none select-none text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+        <details className="wlist ds-card-enter group mt-3" data-testid="setup-optional-providers">
+          <summary className="wrow cursor-pointer list-none select-none text-muted-foreground transition-colors hover:bg-[var(--s2)]/40 hover:text-foreground [&::-webkit-details-marker]:hidden">
             <ChevronRight
-              className="ic size-4 shrink-0 transition-transform group-open:rotate-90"
+              className="ic size-4 shrink-0 transition-transform duration-[var(--dur-2)] ease-[var(--e-spring)] group-open:rotate-90"
               aria-hidden="true"
             />
             <span className="t-ui font-medium text-foreground">{t("setup.optionalProviders")}</span>

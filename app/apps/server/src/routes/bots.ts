@@ -3436,7 +3436,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       return c.json({ runs: listBotRuns(deps.db, botId, 50) });
     })
     .get("/:botId/messages", (c) => {
-      const actor = requireDesktopOwner(c);
+      const actor = requireReadActor(c);
       if (actor instanceof Response) return actor;
       if (!deps.db) {
         return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
@@ -3468,7 +3468,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       });
     })
     .post("/:botId/messages", async (c) => {
-      const actor = requireDesktopOwner(c);
+      const actor = requireMutatingActor(c);
       if (actor instanceof Response) return actor;
       if (!deps.db) {
         return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
@@ -3587,7 +3587,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       );
     })
     .post("/:botId/approvals/:approvalId/execute", async (c) => {
-      const actor = requireDesktopOwner(c);
+      const actor = requireMutatingActor(c);
       if (actor instanceof Response) return actor;
       if (!deps.db) {
         return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
@@ -3626,7 +3626,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       return c.json(res, 200);
     })
     .post("/:botId/runs", async (c) => {
-      const actor = requireDesktopOwner(c);
+      const actor = requireMutatingActor(c);
       if (actor instanceof Response) return actor;
       if (!deps.db) {
         return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);

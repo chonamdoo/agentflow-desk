@@ -111,6 +111,7 @@ export interface MapBotEventOptions {
   readonly runId?: string;
   readonly prevState?: Record<string, unknown>;
   readonly reviewAlpha?: ReviewAlphaReceiptMetadata;
+  readonly startedTextMessageIds?: Set<string>;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -728,17 +729,33 @@ export function mapBotEventToAgUiEvents(
     }
     case "bot.chat.delta": {
       const p = event.payload;
-      return [
+      const out: AgUiEvent[] = [];
+      const started = opts?.startedTextMessageIds;
+      const shouldEmitStart = started ? !started.has(p.messageId) : p.seq === 1;
+      if (shouldEmitStart) {
+        started?.add(p.messageId);
+        out.push(
+          validatedEvent({
+            type: "TEXT_MESSAGE_START",
+            messageId: p.messageId,
+            role: "assistant",
+            timestamp,
+          }),
+        );
+      }
+      out.push(
         validatedEvent({
           type: "TEXT_MESSAGE_CONTENT",
           messageId: p.messageId,
           delta: p.delta,
           timestamp,
         }),
-      ];
+      );
+      return out;
     }
     case "bot.chat.done": {
       const p = event.payload;
+      opts?.startedTextMessageIds?.delete(p.messageId);
       return [
         validatedEvent({
           type: "TEXT_MESSAGE_END",

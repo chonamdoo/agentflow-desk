@@ -1,0 +1,318 @@
+package com.agentflow.mobile
+
+import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.agui.AgUiStreamSignal
+import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotChatMessage
+import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.BotChatSendResult
+import com.agentflow.mobile.core.model.BotChatThread
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.GenUiSubmission
+import com.agentflow.mobile.core.model.HostPreview
+import com.agentflow.mobile.core.model.HostProbeResult
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.domain.mvi.HomeContentState
+import com.agentflow.mobile.domain.repository.BotChatRepository
+import com.agentflow.mobile.domain.repository.BotStreamRepository
+import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
+import com.agentflow.mobile.domain.repository.GenUiRepository
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
+import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
+import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
+import com.agentflow.mobile.ui.screens.QrScanDebouncer
+import com.agentflow.mobile.viewmodel.BotLiveViewModel
+import com.agentflow.mobile.viewmodel.HomeViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AppViewModelsTest {
+
+    private val mainDispatcher = StandardTestDispatcher()
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(mainDispatcher)
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private fun sampleHost(pairedAtEpochMs: Long = 1_000L) = HostProfile(
+        id = "pair-desk-tail9f-ts-net",
+        displayName = "desk.tail9f.ts.net",
+        baseUrl = "https://desk.tail9f.ts.net",
+        transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+        isActive = true,
+        pairedAtEpochMs = pairedAtEpochMs,
+    )
+
+    private fun emptySnapshot() = DeskSnapshot(
+        serverVersion = "0.7.10",
+        generatedAt = "2026-11-27T00:00:00Z",
+        estop = EstopState(active = false),
+        bots = emptyList(),
+        approvals = emptyList(),
+        rooms = emptyList(),
+        boardCards = emptyList(),
+        notifications = emptyList(),
+        evidence = emptyList(),
+        orchestratorSessionId = null,
+    )
+
+    private class FakeHostConnectionRepo(initial: HostProfile? = null) : HostConnectionRepository {
+        override val profiles = MutableStateFlow(listOfNotNull(initial))
+        override val activeProfile = MutableStateFlow(initial)
+        override val vpnState = MutableStateFlow(VpnTransportState())
+        override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) {
+            activeProfile.value = profile
+            profiles.value = listOf(profile)
+        }
+        override suspend fun switchActiveHost(profileId: String): HostProfile? = activeProfile.value
+        override suspend fun removeProfile(profileId: String) {
+            activeProfile.value = null
+            profiles.value = emptyList()
+        }
+        override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String) =
+            Result.failure<HostProfile>(UnsupportedOperationException())
+        override suspend fun probeHost(baseUrl: String, bearerToken: String?) = HostProbeResult(reachable = true)
+        override suspend fun activeBearerToken(): String? = "tok"
+        override suspend fun signOutActiveDevice() = Result.success(Unit)
+        override suspend fun previewHost(baseUrl: String) = HostPreview()
+    }
+
+    @Test
+    fun botLiveViewModelReattachesWhenActiveRunIdChangesOrStreamFails() = runTest(mainDispatcher) {
+        val subscriptions = mutableListOf<Pair<String, String?>>()
+        val activeStreams = mutableListOf<MutableSharedFlow<AgUiStreamSignal>>()
+        var completeStreamImmediately = false
+
+        val streamRepo = object : BotStreamRepository {
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> {
+                subscriptions += botId to runId
+                if (completeStreamImmediately) {
+                    return flow {
+                        emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.CONNECTING))
+                        emit(AgUiStreamSignal.StreamError("HTTP 500", willRetry = false))
+                        emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
+                    }
+                }
+                val channel = MutableSharedFlow<AgUiStreamSignal>(replay = 4)
+                activeStreams += channel
+                channel.tryEmit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
+                return channel
+            }
+        }
+        val chatRepo = object : BotChatRepository {
+            override suspend fun loadMessages(botId: String, conversationId: String?): Result<BotChatThread> =
+                Result.success(
+                    BotChatThread(
+                        conversationId = "conv-1",
+                        messages = listOf(BotChatMessage("m1", "conv-1", 1, BotChatRole.USER, "안녕")),
+                    ),
+                )
+
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?): Result<BotChatSendResult> =
+                Result.failure(UnsupportedOperationException())
+        }
+        val genUiRepo = object : GenUiRepository {
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
+                Result.failure(UnsupportedOperationException())
+        }
+
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = genUiRepo,
+            botChat = chatRepo,
+        )
+
+        val botRun1 = BotSummary(
+            botId = "bot-1",
+            slug = "bot-1",
+            displayName = "Ops",
+            role = "ops",
+            cardState = CardState.WORKING,
+            characterState = BotCharacterState.WORKING,
+            hueSlot = AgentHueSlot.entries.first(),
+            policyEpoch = 1,
+            activeRunId = "run-1",
+        )
+        vm.attach(botRun1)
+        runCurrent()
+        assertEquals(listOf("bot-1" to "run-1"), subscriptions)
+        assertEquals(AgUiConnectionStatus.LIVE, vm.state.value.streamState.connectionStatus)
+        assertEquals(1, vm.state.value.chatMessages.size)
+
+        vm.editChatInput("작성 중")
+        vm.attach(botRun1.copy(displayName = "Ops Updated"))
+        runCurrent()
+        assertEquals(1, subscriptions.size)
+
+        val botRun2 = botRun1.copy(activeRunId = "run-2")
+        vm.attach(botRun2)
+        runCurrent()
+        assertEquals(listOf("bot-1" to "run-1", "bot-1" to "run-2"), subscriptions)
+        assertEquals("작성 중", vm.composerState.value.input)
+        assertEquals(1, vm.state.value.chatMessages.size)
+
+        completeStreamImmediately = true
+        val botRun3 = botRun1.copy(activeRunId = "run-3")
+        vm.attach(botRun3)
+        runCurrent()
+        assertEquals(AgUiConnectionStatus.FAILED, vm.state.value.streamState.connectionStatus)
+
+        completeStreamImmediately = false
+        vm.attach(botRun3)
+        runCurrent()
+        assertEquals(
+            listOf("bot-1" to "run-1", "bot-1" to "run-2", "bot-1" to "run-3", "bot-1" to "run-3"),
+            subscriptions,
+        )
+        assertEquals(AgUiConnectionStatus.LIVE, vm.state.value.streamState.connectionStatus)
+
+        activeStreams.last().tryEmit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.IDLE))
+        runCurrent()
+        vm.reconnectIfDisconnected()
+        runCurrent()
+        assertEquals(5, subscriptions.size)
+        assertEquals(AgUiConnectionStatus.LIVE, vm.state.value.streamState.connectionStatus)
+    }
+
+    @Test
+    fun homeViewModelPausesPollingInBackgroundAndRefreshesImmediatelyOnForegroundResume() = runTest(mainDispatcher) {
+        var fetchCount = 0
+        val hostRepo = FakeHostConnectionRepo(sampleHost())
+        val snapshotRepo = object : DeskSnapshotRepository {
+            override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
+                fetchCount += 1
+                return Result.success(emptySnapshot())
+            }
+        }
+        val vm = HomeViewModel(
+            loadHomeDashboard = LoadHomeDashboardUseCase(snapshotRepo, OrderApprovalsNarrowFirstUseCase()),
+            hostRepository = hostRepo,
+            onSnapshotAlerts = {},
+            onClearAlerts = {},
+            onSyncPush = {},
+            pollIntervalMs = 15_000L,
+        )
+
+        runCurrent()
+        assertEquals(1, fetchCount)
+
+        vm.setForeground(false)
+        runCurrent()
+        advanceTimeBy(60_000L)
+        runCurrent()
+        assertEquals(1, fetchCount)
+
+        vm.setForeground(true)
+        runCurrent()
+        assertEquals(2, fetchCount)
+
+        advanceTimeBy(15_000L)
+        runCurrent()
+        assertEquals(3, fetchCount)
+
+        vm.setForeground(false)
+        runCurrent()
+    }
+
+    @Test
+    fun homeViewModelHaltsPollingOn401UnauthorizedAndResumesAfterRepair() = runTest(mainDispatcher) {
+        var fetchCount = 0
+        var return401 = true
+        var alertsCleared = 0
+        var pushSynced = 0
+        val hostRepo = FakeHostConnectionRepo(sampleHost(pairedAtEpochMs = 1_000L))
+        val snapshotRepo = object : DeskSnapshotRepository {
+            override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
+                fetchCount += 1
+                return if (return401) {
+                    Result.failure(UnauthorizedSessionException())
+                } else {
+                    Result.success(emptySnapshot())
+                }
+            }
+        }
+        val vm = HomeViewModel(
+            loadHomeDashboard = LoadHomeDashboardUseCase(snapshotRepo, OrderApprovalsNarrowFirstUseCase()),
+            hostRepository = hostRepo,
+            onSnapshotAlerts = {},
+            onClearAlerts = { alertsCleared += 1 },
+            onSyncPush = { pushSynced += 1 },
+            pollIntervalMs = 15_000L,
+        )
+
+        runCurrent()
+        assertEquals(1, fetchCount)
+        assertTrue(vm.state.value.authExpired)
+        assertTrue(HomeContentState.from(vm.state.value) is HomeContentState.AuthExpired)
+        assertEquals(1, alertsCleared)
+        assertEquals(1, pushSynced)
+
+        advanceTimeBy(60_000L)
+        runCurrent()
+        assertEquals(1, fetchCount)
+
+        return401 = false
+        hostRepo.saveAndActivateProfile(sampleHost(pairedAtEpochMs = 2_000L), "tok_rotated")
+        runCurrent()
+        assertFalse(vm.state.value.authExpired)
+        assertEquals(2, fetchCount)
+        assertEquals(2, pushSynced)
+        assertTrue(HomeContentState.from(vm.state.value) is HomeContentState.Loaded)
+
+        vm.setForeground(false)
+        runCurrent()
+    }
+
+    @Test
+    fun qrScanDebouncerPreventsRepeatedInvalidSpamWhileAcceptingNewQrImmediately() {
+        var nowMs = 1_000L
+        val debouncer = QrScanDebouncer(samePayloadCooldownMs = 2_500L, clockMs = { nowMs })
+
+        assertFalse(debouncer.shouldAccept(null))
+        assertFalse(debouncer.shouldAccept("   "))
+        assertTrue(debouncer.shouldAccept("https://invalid.example/not-pairing"))
+
+        nowMs += 500L
+        assertFalse(debouncer.shouldAccept("https://invalid.example/not-pairing"))
+
+        nowMs += 100L
+        assertTrue(debouncer.shouldAccept("afdesk-pair://v1?url=https%3A%2F%2Fdesk.tail9f.ts.net&code=afp_123"))
+
+        nowMs += 100L
+        assertTrue(debouncer.shouldAccept("https://invalid.example/not-pairing"))
+        nowMs += 2_600L
+        assertTrue(debouncer.shouldAccept("https://invalid.example/not-pairing"))
+    }
+}

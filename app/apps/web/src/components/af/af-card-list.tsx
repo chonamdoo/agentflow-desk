@@ -181,7 +181,7 @@ export function AfCardList({
           {startButton}
         </div>
       ) : (
-        <div className="lst" data-testid="af-card-list">
+        <div className="lst ds-card-enter" data-testid="af-card-list">
           <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--sunk)] px-4 py-2.5 [box-shadow:inset_0_-1px_0_var(--line)]">
             <div className="flex flex-wrap items-center gap-2">
               <span className="t-3xs caps text-[var(--fg4)]">작업 카드 목록</span>

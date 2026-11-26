@@ -34,6 +34,7 @@ const ALLOWED: Record<AgentConfigLocator["root"], RegExp[]> = {
     /^\.codex\/AGENTS(\.override)?\.md$/i,
     /^\.codex\/skills\/[^/.][^/]*\/.+$/i,
     /^\.agents\/skills\/[^/.][^/]*\/.+$/i,
+    /^\.gemini\/antigravity-cli\/skills\/[^/.][^/]*\/.+$/i,
     /^\.codex\/agents\/[^/]+\.toml$/i,
   ],
   project: [
@@ -50,7 +51,7 @@ const ALLOWED: Record<AgentConfigLocator["root"], RegExp[]> = {
 };
 
 /** A skill folder: `<skills root>/<name>` (deleted as a whole). */
-const SKILL_FOLDER = /^(\.claude|\.codex|\.agents)\/skills\/[^/.][^/]*$/i;
+const SKILL_FOLDER = /^(\.claude|\.codex|\.agents|\.gemini\/antigravity-cli)\/skills\/[^/.][^/]*$/i;
 
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 

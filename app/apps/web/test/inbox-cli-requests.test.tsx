@@ -1,5 +1,6 @@
-import { screen } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { inboxEntryId } from "@/components/inbox/inbox-entry";
 import { createMockClient } from "@/lib/api/mock";
 import { InboxPage } from "@/routes/inbox";
 import { approvalItem } from "./support/realtime";
@@ -19,12 +20,13 @@ it.each([
 ] as const)("renders a CLI $kind title and body in the inbox", async ({ kind, title, body }) => {
   const client = createMockClient();
   const snapshot = await client.getSnapshot();
+  const itemId = `af:p-storefront:c2:${kind}:0`;
   vi.spyOn(client, "getSnapshot").mockResolvedValue({
     ...snapshot,
     inbox: [
       {
         ...approvalItem(snapshot.generatedAt),
-        id: `af:p-storefront:c2:${kind}:0`,
+        id: itemId,
         kind,
         title,
         body,
@@ -34,7 +36,10 @@ it.each([
 
   renderWithClient(<InboxPage />, client, { withRouter: true });
   expect(await screen.findByRole("heading", { name: title })).toBeTruthy();
-  expect(screen.getByText(body)).toBeTruthy();
+  const entry = document.getElementById(inboxEntryId(itemId));
+  expect(entry).toBeTruthy();
+  expect(within(entry as HTMLElement).getByText(body)).toBeTruthy();
+  expect(within(screen.getByTestId("inbox-inspector")).getByText(body)).toBeTruthy();
 });
 
 it.each(["run_failed", "cleanup_failed"] as const)(
@@ -43,12 +48,13 @@ it.each(["run_failed", "cleanup_failed"] as const)(
     const client = createMockClient();
     const snapshot = await client.getSnapshot();
     const title = `CLI problem: ${kind}`;
+    const itemId = `af:p-storefront:run:1:${kind}`;
     vi.spyOn(client, "getSnapshot").mockResolvedValue({
       ...snapshot,
       inbox: [
         {
           ...approvalItem(snapshot.generatedAt),
-          id: `af:p-storefront:run:1:${kind}`,
+          id: itemId,
           kind,
           title,
           body: "Inspect this run in AgentFlow.",
@@ -59,7 +65,12 @@ it.each(["run_failed", "cleanup_failed"] as const)(
 
     renderWithClient(<InboxPage />, client, { withRouter: true });
     expect(await screen.findByRole("heading", { name: title })).toBeTruthy();
-    expect(screen.getByText("Inspect this run in AgentFlow.")).toBeTruthy();
+    const entry = document.getElementById(inboxEntryId(itemId));
+    expect(entry).toBeTruthy();
+    expect(within(entry as HTMLElement).getByText("Inspect this run in AgentFlow.")).toBeTruthy();
+    expect(
+      within(screen.getByTestId("inbox-inspector")).getByText("Inspect this run in AgentFlow."),
+    ).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^(dismiss|retry|try again)$/i })).toBeNull();
   },
 );

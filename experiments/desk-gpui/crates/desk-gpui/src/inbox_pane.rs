@@ -2,15 +2,60 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Styled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, rgba,
-    uniform_list,
+    Animation, AnimationExt, App, Context, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Styled, UniformListScrollHandle, Window, div,
+    prelude::*, px, rgb, rgba, uniform_list,
 };
 
+use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::theme::{
-    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_inbox_kind, danger_pill_colors,
-    primary_action_style, status_badge,
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, badge_for_inbox_kind,
+    danger_pill_colors, motion, primary_action_style, radius, status_badge, top_highlight_hairline,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InboxFilter {
+    #[default]
+    All,
+    Approval,
+    Review,
+    Blocked,
+}
+
+impl InboxFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Approval, Self::Review, Self::Blocked];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "전체",
+            Self::Approval => "승인 대기",
+            Self::Review => "병합 검토",
+            Self::Blocked => "막힘 · 오류",
+        }
+    }
+
+    pub fn matches(self, item: &InboxItemView) -> bool {
+        let kind = item.kind.trim().to_ascii_lowercase();
+        match self {
+            Self::All => true,
+            Self::Approval => matches!(kind.as_str(), "approval" | "spec_approval" | "question"),
+            Self::Review => matches!(kind.as_str(), "pr_review" | "ready_to_merge"),
+            Self::Blocked => matches!(
+                kind.as_str(),
+                "error" | "incident" | "run_failed" | "conflict" | "cleanup_failed"
+            ),
+        }
+    }
+}
+
+fn inbox_avatar_index(item: &InboxItemView) -> usize {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in item.id.as_bytes().iter().chain(item.kind.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash as usize
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxItemView {
@@ -70,6 +115,7 @@ pub struct InboxPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub open_items: Vec<InboxItemView>,
+    pub active_filter: InboxFilter,
     pub selected_item_id: Option<String>,
     pub error_message: Option<String>,
     pub busy_item_id: Option<String>,
@@ -90,6 +136,7 @@ impl InboxPane {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             open_items: Vec::new(),
+            active_filter: InboxFilter::All,
             selected_item_id: None,
             error_message: None,
             busy_item_id: None,
@@ -98,6 +145,14 @@ impl InboxPane {
             on_dismiss,
             on_jump_session,
         }
+    }
+
+    pub fn filtered_items(&self) -> Vec<InboxItemView> {
+        self.open_items
+            .iter()
+            .filter(|item| self.active_filter.matches(item))
+            .cloned()
+            .collect()
     }
 
     pub fn set_items(&mut self, items: Vec<InboxItemView>) {
@@ -210,9 +265,104 @@ fn render_managed_readonly_chip(palette: &'static ThemePalette) -> gpui::Div {
 impl Render for InboxPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme_mode);
-        let count = self.open_items.len();
+        let total_count = self.open_items.len();
         let actionable = self.actionable_count();
+        let filtered = self.filtered_items();
+        let filtered_count = filtered.len();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let (action_bg, action_fg) = primary_action_style(palette, true);
+
+        let heading_text = if actionable > 0 {
+            format!("결정 {actionable}건이 기다립니다")
+        } else {
+            "확인이 필요한 항목이 없습니다".to_string()
+        };
+
+        let mut filter_row = div().flex().items_center().flex_wrap().gap(px(8.0));
+        for (ix, filter) in InboxFilter::ALL.iter().copied().enumerate() {
+            let is_active = self.active_filter == filter;
+            let count_for_filter = self
+                .open_items
+                .iter()
+                .filter(|item| filter.matches(item))
+                .count();
+            if filter != InboxFilter::All && count_for_filter == 0 && !is_active {
+                continue;
+            }
+            let chip_label = format!("{} {}", filter.label(), count_for_filter);
+            filter_row = filter_row.child(
+                div()
+                    .id(("inbox-filter-pill", ix))
+                    .relative()
+                    .overflow_hidden()
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded_full()
+                    .bg(if is_active {
+                        action_bg
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .hover(|s| {
+                        if is_active {
+                            s.shadow(palette.lift_2())
+                        } else {
+                            s.bg(rgb(palette.s3)).shadow(palette.lift_2())
+                        }
+                    })
+                    .active(|s| s.shadow(palette.lift_1()))
+                    .border_1()
+                    .border_color(if is_active {
+                        action_bg
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .shadow(palette.lift_1())
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_active {
+                        action_fg
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_filter = filter;
+                        cx.notify();
+                    }))
+                    .child(chip_label),
+            );
+        }
+
+        let header = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .px(px(24.0))
+            .pt(px(20.0))
+            .pb(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(22.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(heading_text),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.fg3))
+                            .child("승인 · 질문 · 충돌 · 병합 결정"),
+                    ),
+            )
+            .when(total_count > 0, |d| d.child(filter_row));
 
         let mut root = div()
             .id("inbox-pane")
@@ -227,62 +377,14 @@ impl Render for InboxPane {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(palette.bg))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_4()
-                    .py_2p5()
-                    .bg(rgb(palette.s1))
-                    .border_b_1()
-                    .border_color(rgba(palette.line))
-                    .text_xs()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child("확인"),
-                            )
-                            .when(actionable > 0, |d| {
-                                let (needs_fg, needs_bg, needs_border) =
-                                    palette.badge_colors(StatusTone::Needs);
-                                d.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(needs_bg)
-                                        .border_1()
-                                        .border_color(needs_border)
-                                        .font_family("Menlo")
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(needs_fg)
-                                        .child(format!("{actionable}건 대기")),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(palette.fg3))
-                            .child("승인 · 질문 · 충돌 · 머지 결정"),
-                    ),
-            );
+            .bg(rgb(palette.bg));
 
         if let Some(err) = &self.error_message {
             root = root.child(
                 div()
-                    .px_4()
-                    .py_1p5()
+                    .flex_shrink_0()
+                    .px(px(24.0))
+                    .py(px(8.0))
                     .bg(danger_bg)
                     .border_b_1()
                     .border_color(danger_border)
@@ -292,8 +394,8 @@ impl Render for InboxPane {
             );
         }
 
-        if count == 0 {
-            return root.child(render_empty_inbox(palette));
+        if total_count == 0 {
+            return root.child(header).child(render_empty_inbox(palette));
         }
 
         let selected_detail = self
@@ -301,32 +403,58 @@ impl Render for InboxPane {
             .as_deref()
             .and_then(|sel| self.open_items.iter().find(|it| it.id == sel).cloned());
 
-        let mut body = root.child(
-            div().flex_1().size_full().px_4().py_3().child(
-                uniform_list(
-                    "inbox-items-list",
-                    count,
-                    cx.processor(move |this: &mut Self, range: Range<usize>, _window, cx| {
-                        let mut rows = Vec::with_capacity(range.len());
-                        for ix in range {
-                            let Some(item) = this.open_items.get(ix).cloned() else {
-                                continue;
-                            };
-                            rows.push(render_inbox_row(ix, item, this, palette, cx));
-                        }
-                        rows
-                    }),
+        let list_col = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(if filtered_count == 0 {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("선택한 필터에 맞는 항목이 없습니다.")
+            } else {
+                div().flex_1().min_h_0().w_full().px(px(24.0)).pb(px(16.0)).child(
+                    uniform_list(
+                        "inbox-items-list",
+                        filtered_count,
+                        cx.processor(move |this: &mut Self, range: Range<usize>, _window, cx| {
+                            let mut rows = Vec::with_capacity(range.len());
+                            for ix in range {
+                                let Some(item) = filtered.get(ix).cloned() else {
+                                    continue;
+                                };
+                                rows.push(render_inbox_row(ix, item, this, palette, cx));
+                            }
+                            rows
+                        }),
+                    )
+                    .track_scroll(self.scroll_handle.clone())
+                    .size_full(),
                 )
-                .track_scroll(self.scroll_handle.clone())
-                .size_full(),
-            ),
-        );
+            });
+
+        let mut split = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(list_col);
 
         if let Some(detail) = selected_detail {
-            body = body.child(render_inbox_detail(detail, self, palette, cx));
+            split = split.child(render_inbox_detail(detail, self, palette, cx));
         }
 
-        body
+        root.child(split)
     }
 }
 
@@ -375,7 +503,7 @@ fn render_inbox_detail(
     pane: &InboxPane,
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
-) -> gpui::Div {
+) -> impl IntoElement {
     let is_busy = pane.busy_item_id.as_deref() == Some(item.id.as_str());
     let af_managed = item.is_af_managed();
     let can_decide = item.can_approve_deny() && !is_busy;
@@ -388,168 +516,272 @@ fn render_inbox_detail(
     let item_for_deny = item.clone();
     let id_for_dismiss = item.id.clone();
     let session_id = item.session_id.clone();
+    let avatar_idx = inbox_avatar_index(&item);
+    let avatar_hue = palette.agent_color(avatar_idx);
+    let pip_hex = palette.tone_hex(kind_spec.tone);
 
-    div()
+    let authority_box = div()
+        .relative()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .p(px(13.0))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(palette.authority_border())
+        .shadow(palette.lift_1())
         .flex()
         .flex_col()
-        .gap_2p5()
-        .px_4()
-        .py_3()
-        .bg(rgb(palette.s1))
-        .border_t_1()
-        .border_color(rgba(palette.line2))
-        .text_xs()
+        .gap(px(8.0))
+        .child(top_highlight_hairline(palette, false))
         .child(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap_2()
+                .gap(px(6.0))
+                .child(icon_svg(
+                    IconName::Shield,
+                    13.0,
+                    Hsla::from(rgb(palette.fg2)),
+                ))
                 .child(
                     div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .overflow_hidden()
-                        .child(status_badge(palette, kind_spec))
-                        .child(status_badge(palette, prio_spec))
-                        .when(af_managed, |d| {
-                            d.child(render_managed_readonly_chip(palette))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(item.title.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("inbox-detail-close")
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(palette.s2))
-                        .hover(|s| s.bg(rgb(palette.s3)))
-                        .border_1()
-                        .border_color(rgba(palette.line))
-                        .text_color(rgb(palette.fg3))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.selected_item_id = None;
-                            cx.notify();
-                        }))
-                        .child("닫기"),
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child("검증 요약"),
                 ),
+        )
+        .child(render_authority_kv("유형", kind_spec.label, palette))
+        .child(render_authority_kv("우선순위", prio_spec.label, palette))
+        .child(render_authority_kv(
+            "처리 구분",
+            if af_managed {
+                "읽기 전용 기록"
+            } else {
+                "사용자 확인 필요"
+            },
+            palette,
+        ));
+
+    let bot_prose_box = div()
+        .flex_shrink_0()
+        .p(px(13.0))
+        .rounded(px(radius::LG))
+        .bg(palette.bot_prose_bg())
+        .border_1()
+        .border_color(palette.bot_prose_border())
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.fg4))
+                .child("상세 내용 (참고용)"),
         )
         .child(
             div()
-                .p_3()
-                .rounded_lg()
-                .bg(rgb(palette.sunk))
-                .border_1()
-                .border_color(rgba(palette.line))
+                .text_size(px(11.5))
+                .line_height(px(18.5))
                 .text_color(rgb(palette.fg2))
-                .max_h(px(150.0))
+                .max_h(px(180.0))
                 .overflow_hidden()
                 .child(if item.body.trim().is_empty() {
                     "추가 설명이 없습니다.".to_string()
                 } else {
                     item.body.clone()
                 }),
-        )
+        );
+
+    let card = amber_rimmed_card(palette)
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .p(px(16.0))
+        .shadow(palette.lift_2())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
-                .items_center()
+                .items_start()
                 .justify_between()
-                .gap_2()
-                .child(div().text_color(rgb(palette.fg3)).child(if af_managed {
-                    "자동 검증으로 관리되는 항목입니다. 터미널 작업에서 상태를 변경할 수 있습니다."
-                } else if is_busy {
-                    "요청을 처리하고 있습니다…"
-                } else {
-                    "내용을 확인한 뒤 승인 또는 거절을 선택하세요."
-                }))
+                .gap(px(10.0))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap(px(10.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(bot_character_avatar(
+                            avatar_idx,
+                            avatar_hue,
+                            Some(pip_hex),
+                            32.0,
+                            palette.s1,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(status_badge(palette, kind_spec))
+                                        .when(af_managed, |d| {
+                                            d.child(render_managed_readonly_chip(palette))
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("inbox-detail-close")
+                        .size(px(26.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selected_item_id = None;
+                            cx.notify();
+                        }))
+                        .child(icon_svg(
+                            IconName::Close,
+                            12.0,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
+                ),
+        )
+        .child(authority_box)
+        .child(bot_prose_box)
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .when(can_decide, |d| {
+                    d.child(
+                        div()
+                            .id("inbox-detail-approve")
+                            .w_full()
+                            .py(px(9.0))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .hover(|s| s.shadow(palette.lift_2()))
+                            .active(|s| s.shadow(palette.lift_1()))
+                            .shadow(palette.lift_1())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(action_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.busy_item_id = Some(item_for_approve.id.clone());
+                                (this.on_decide)(item_for_approve.clone(), true);
+                                cx.notify();
+                            }))
+                            .child(icon_svg(IconName::Check, 13.0, Hsla::from(action_fg)))
+                            .child("승인"),
+                    )
+                    .child(
+                        div()
+                            .id("inbox-detail-deny")
+                            .w_full()
+                            .py(px(8.5))
+                            .rounded(px(radius::MD))
+                            .bg(danger_bg)
+                            .hover(|s| s.shadow(palette.lift_2()))
+                            .active(|s| s.shadow(palette.lift_1()))
+                            .border_1()
+                            .border_color(danger_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(danger_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.busy_item_id = Some(item_for_deny.id.clone());
+                                (this.on_decide)(item_for_deny.clone(), false);
+                                cx.notify();
+                            }))
+                            .child(icon_svg(IconName::Close, 12.0, Hsla::from(danger_fg)))
+                            .child("거절"),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
                         .when_some(session_id, |d, sid| {
                             d.child(
                                 div()
                                     .id("inbox-detail-jump")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
+                                    .flex_1()
+                                    .py(px(7.0))
+                                    .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_color(rgb(palette.fg2))
+                                    .shadow(palette.lift_1())
+                                    .text_center()
+                                    .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         (this.on_jump_session)(sid.clone());
                                     }))
-                                    .child("세션으로 이동"),
-                            )
-                        })
-                        .when(can_decide, |d| {
-                            d.child(
-                                div()
-                                    .id("inbox-detail-approve")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(action_bg)
-                                    .text_color(action_fg)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.busy_item_id = Some(item_for_approve.id.clone());
-                                        (this.on_decide)(item_for_approve.clone(), true);
-                                        cx.notify();
-                                    }))
-                                    .child("승인"),
-                            )
-                            .child(
-                                div()
-                                    .id("inbox-detail-deny")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(danger_bg)
-                                    .border_1()
-                                    .border_color(danger_border)
-                                    .text_color(danger_fg)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.busy_item_id = Some(item_for_deny.id.clone());
-                                        (this.on_decide)(item_for_deny.clone(), false);
-                                        cx.notify();
-                                    }))
-                                    .child("거절"),
+                                    .child("대화 열기"),
                             )
                         })
                         .when(can_dismiss, |d| {
                             d.child(
                                 div()
                                     .id("inbox-detail-dismiss")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
+                                    .flex_1()
+                                    .py(px(7.0))
+                                    .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
+                                    .text_center()
+                                    .text_size(px(11.5))
                                     .text_color(rgb(palette.fg3))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -560,7 +792,62 @@ fn render_inbox_detail(
                                     .child("숨기기"),
                             )
                         }),
-                ),
+                )
+                .child(div().text_size(px(11.0)).text_color(rgb(palette.fg4)).child(
+                    if af_managed {
+                        "자동 검증으로 기록된 항목입니다. 작업 화면에서 상태를 확인할 수 있습니다."
+                    } else if is_busy {
+                        "요청을 처리하고 있습니다…"
+                    } else {
+                        "검증 요약을 확인한 뒤 승인 또는 거절을 선택하세요."
+                    },
+                )),
+        );
+
+    div()
+        .h_full()
+        .flex_shrink_0()
+        .p(px(14.0))
+        .bg(rgb(palette.bg))
+        .border_l_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(card)
+        .with_animation(
+            "inbox-detail-slide",
+            Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
+            |this, delta| {
+                this.w(px(356.0 * (0.76 + 0.24 * delta)))
+                    .opacity(0.35 + 0.65 * delta)
+            },
+        )
+}
+
+fn render_authority_kv(
+    label: &'static str,
+    value: &'static str,
+    palette: &'static ThemePalette,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(palette.fg3))
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .child(value),
         )
 }
 
@@ -581,10 +868,12 @@ fn render_inbox_row(
     let kind_spec = inbox_kind_spec(&item.kind);
     let prio_spec = priority_badge_spec(&item.priority);
     let tone_hex = palette.tone_hex(kind_spec.tone);
+    let avatar_idx = inbox_avatar_index(&item);
+    let avatar_hue = palette.agent_color(avatar_idx);
     let card_border = if is_selected {
         palette.active_border()
     } else if !af_managed && item.is_approval() {
-        palette.tint_border(palette.needs)
+        palette.needs_rim_border()
     } else {
         rgba(palette.line)
     };
@@ -604,27 +893,32 @@ fn render_inbox_row(
 
     div()
         .id(("inbox-row-wrap", ix))
-        .h(px(110.0))
+        .h(px(116.0))
         .w_full()
-        .pb(px(8.0))
+        .pb(px(10.0))
         .overflow_hidden()
         .child(
             div()
                 .id(("inbox-row", ix))
+                .relative()
                 .flex()
-                .flex_col()
-                .justify_between()
+                .flex_row()
+                .items_start()
+                .gap(px(12.0))
                 .h_full()
                 .w_full()
                 .overflow_hidden()
-                .px_3()
-                .py_2p5()
-                .rounded_xl()
+                .px(px(15.0))
+                .py(px(12.0))
+                .rounded(px(radius::XL))
                 .bg(rgb(card_bg))
-                .hover(|s| s.bg(rgb(palette.s2)))
+                .hover(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_2()))
+                .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
                 .border_1()
                 .border_color(card_border)
+                .shadow(palette.lift_1())
                 .cursor_pointer()
+                .child(top_highlight_hairline(palette, is_selected))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_item_id =
                         if this.selected_item_id.as_deref() == Some(item_for_select.as_str()) {
@@ -634,153 +928,169 @@ fn render_inbox_row(
                         };
                     cx.notify();
                 }))
-                .text_xs()
+                .child(bot_character_avatar(
+                    avatar_idx,
+                    avatar_hue,
+                    Some(tone_hex),
+                    32.0,
+                    card_bg,
+                ))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .justify_between()
-                        .gap_2()
+                        .text_xs()
                         .child(
                             div()
-                                .flex_1()
                                 .flex()
                                 .items_center()
+                                .justify_between()
                                 .gap_2()
-                                .overflow_hidden()
-                                .child(div().size(px(8.0)).rounded_full().bg(rgb(tone_hex)))
                                 .child(
                                     div()
                                         .flex_1()
-                                        .text_sm()
+                                        .text_size(px(13.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(is_busy, |d| {
+                                            d.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgb(palette.s2))
+                                                    .text_color(rgb(palette.fg3))
+                                                    .child("처리 중…"),
+                                            )
+                                        })
+                                        .when_some(session_id, |d, sid| {
+                                            d.child(
+                                                div()
+                                                    .id(("inbox-jump", ix))
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(radius::SM))
+                                                    .bg(rgb(palette.s2))
+                                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                                    .border_1()
+                                                    .border_color(rgba(palette.line2))
+                                                    .text_color(rgb(palette.fg2))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        (this.on_jump_session)(sid.clone());
+                                                    }))
+                                                    .child("대화"),
+                                            )
+                                        })
+                                        .when(can_decide, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("inbox-approve", ix))
+                                                    .px_2p5()
+                                                    .py_0p5()
+                                                    .rounded(px(radius::SM))
+                                                    .bg(action_bg)
+                                                    .text_color(action_fg)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .shadow(palette.lift_1())
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.busy_item_id =
+                                                            Some(item_for_approve.id.clone());
+                                                        (this.on_decide)(
+                                                            item_for_approve.clone(),
+                                                            true,
+                                                        );
+                                                        cx.notify();
+                                                    }))
+                                                    .child("승인"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("inbox-deny", ix))
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(radius::SM))
+                                                    .bg(danger_bg)
+                                                    .border_1()
+                                                    .border_color(danger_border)
+                                                    .text_color(danger_fg)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.busy_item_id =
+                                                            Some(item_for_deny.id.clone());
+                                                        (this.on_decide)(
+                                                            item_for_deny.clone(),
+                                                            false,
+                                                        );
+                                                        cx.notify();
+                                                    }))
+                                                    .child("거절"),
+                                            )
+                                        })
+                                        .when(can_dismiss, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("inbox-dismiss", ix))
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(radius::SM))
+                                                    .bg(rgb(palette.s2))
+                                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                                    .border_1()
+                                                    .border_color(rgba(palette.line))
+                                                    .text_color(rgb(palette.fg3))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.busy_item_id =
+                                                            Some(id_for_dismiss.clone());
+                                                        (this.on_dismiss)(id_for_dismiss.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child("숨기기"),
+                                            )
+                                        }),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_color(rgb(palette.fg3))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(body_preview),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .when(is_busy, |d| {
-                                    d.child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(rgb(palette.s2))
-                                            .text_color(rgb(palette.fg3))
-                                            .child("처리 중…"),
-                                    )
-                                })
-                                .when_some(session_id, |d, sid| {
-                                    d.child(
-                                        div()
-                                            .id(("inbox-jump", ix))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(rgb(palette.s2))
-                                            .hover(|s| s.bg(rgb(palette.s3)))
-                                            .border_1()
-                                            .border_color(rgba(palette.line2))
-                                            .text_color(rgb(palette.fg2))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                (this.on_jump_session)(sid.clone());
-                                            }))
-                                            .child("세션"),
-                                    )
-                                })
-                                .when(can_decide, |d| {
-                                    d.child(
-                                        div()
-                                            .id(("inbox-approve", ix))
-                                            .px_2p5()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(action_bg)
-                                            .text_color(action_fg)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.busy_item_id =
-                                                    Some(item_for_approve.id.clone());
-                                                (this.on_decide)(item_for_approve.clone(), true);
-                                                cx.notify();
-                                            }))
-                                            .child("승인"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("inbox-deny", ix))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(danger_bg)
-                                            .border_1()
-                                            .border_color(danger_border)
-                                            .text_color(danger_fg)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.busy_item_id = Some(item_for_deny.id.clone());
-                                                (this.on_decide)(item_for_deny.clone(), false);
-                                                cx.notify();
-                                            }))
-                                            .child("거절"),
-                                    )
-                                })
-                                .when(can_dismiss, |d| {
-                                    d.child(
-                                        div()
-                                            .id(("inbox-dismiss", ix))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(rgb(palette.s2))
-                                            .hover(|s| s.bg(rgb(palette.s3)))
-                                            .border_1()
-                                            .border_color(rgba(palette.line))
-                                            .text_color(rgb(palette.fg3))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.busy_item_id = Some(id_for_dismiss.clone());
-                                                (this.on_dismiss)(id_for_dismiss.clone());
-                                                cx.notify();
-                                            }))
-                                            .child("숨기기"),
-                                    )
+                                .overflow_hidden()
+                                .child(status_badge(palette, kind_spec))
+                                .child(status_badge(palette, prio_spec))
+                                .when(af_managed, |d| {
+                                    d.child(render_managed_readonly_chip(palette))
                                 }),
                         ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_color(rgb(palette.fg2))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(body_preview),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .overflow_hidden()
-                        .child(status_badge(palette, kind_spec))
-                        .child(status_badge(palette, prio_spec))
-                        .when(af_managed, |d| {
-                            d.child(render_managed_readonly_chip(palette))
-                        }),
                 ),
         )
 }

@@ -123,7 +123,7 @@ public struct BriefingView: View {
                                 .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
                                 .agentFlowCard()
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactileCardButtonStyle())
                         }
                     }
                 }
@@ -167,7 +167,7 @@ public struct BriefingView: View {
                             .frame(width: 44, height: 44)
                             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactilePillButtonStyle())
                     .opacity(state.isSending || state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.36 : 1.0)
                     .disabled(state.isSending || state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityLabel("보내기")
@@ -191,7 +191,7 @@ public struct BriefingView: View {
 
     private func header(palette: AgentFlowPalette) -> some View {
         HStack(spacing: AgentFlowSpace.u2) {
-            BrandLogoView(size: 22, showTile: false)
+            BrandLogoView(size: 28, showTile: true)
             Spacer(minLength: 0)
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape")
@@ -200,7 +200,7 @@ public struct BriefingView: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel("설정")
             Button(action: onOpenNotifications) {
                 HStack(spacing: 5) {
@@ -216,13 +216,13 @@ public struct BriefingView: View {
                 .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
                 .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel(unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함")
 
             Button(action: onOpenHalt) {
                 HStack(spacing: 5) {
                     Image(systemName: "stop.fill").font(.system(size: 11))
-                    Text(estopActive ? "정지 중" : "정지").font(AgentFlowFont.xxs.weight(.bold))
+                    Text(estopActive ? "멈춤 중" : "전체 멈춤").font(AgentFlowFont.xxs.weight(.bold))
                 }
                 .foregroundStyle(estopActive ? Color.white : palette.failed)
                 .padding(.horizontal, 12)
@@ -230,8 +230,8 @@ public struct BriefingView: View {
                 .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.failed.opacity(0.14)))
                 .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(estopActive ? "전체 정지 중" : "전체 정지")
+            .buttonStyle(TactilePillButtonStyle())
+            .accessibilityLabel(estopActive ? "전체 봇 멈춤 중" : "전체 봇 멈춤")
         }
         .padding(.top, AgentFlowSpace.u2)
     }

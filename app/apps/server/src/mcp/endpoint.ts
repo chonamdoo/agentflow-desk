@@ -11,6 +11,7 @@ import {
 import { z } from "zod";
 import type { ExtensionHost } from "../extensions/host";
 import { isMcpRedactionDisabledForTest, redactMcpError } from "../extensions/redact";
+import { MCP_SERVER_NAME } from "./prompt";
 import type { ToolCaller, ToolCallResult, ToolRegistry } from "./registry";
 import type { McpTokenStore } from "./tokens";
 
@@ -215,7 +216,7 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
     });
 
     const server = new Server(
-      { name: "codeden", version: CODEDEN_VERSION },
+      { name: MCP_SERVER_NAME, version: CODEDEN_VERSION },
       {
         capabilities: {
           tools: { listChanged: false },

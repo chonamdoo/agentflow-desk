@@ -49,7 +49,7 @@ export const BOT_RUN_STATES: Readonly<
   PRECHECK: { labelKo: "실행 전 점검", terminal: false, cardState: "WORKING", tone: "running" },
   RUNNING: { labelKo: "실행 중", terminal: false, cardState: "WORKING", tone: "running" },
   WAITING_APPROVAL: {
-    labelKo: "승인 대기",
+    labelKo: "확인 필요",
     terminal: false,
     cardState: "NEEDS_YOU",
     tone: "needs",
@@ -61,7 +61,7 @@ export const BOT_RUN_STATES: Readonly<
     tone: "needs",
   },
   WAITING_DELEGATION: {
-    labelKo: "위임 결과 대기",
+    labelKo: "맡긴 작업 대기",
     terminal: false,
     cardState: "WORKING",
     tone: "running",
@@ -73,7 +73,7 @@ export const BOT_RUN_STATES: Readonly<
     cardState: "NEEDS_YOU",
     tone: "needs",
   },
-  NEEDS_YOU: { labelKo: "사람 차례", terminal: false, cardState: "NEEDS_YOU", tone: "needs" },
+  NEEDS_YOU: { labelKo: "확인 필요", terminal: false, cardState: "NEEDS_YOU", tone: "needs" },
   QUIET_SKIP: {
     labelKo: "조용히 건너뜀 · 종결",
     terminal: true,
@@ -82,9 +82,9 @@ export const BOT_RUN_STATES: Readonly<
   },
   DONE: { labelKo: "완료 · 종결", terminal: true, cardState: "READY_TO_MERGE", tone: "done" },
   FAILED: { labelKo: "실패 · 종결", terminal: true, cardState: "BLOCKED", tone: "failed" },
-  CANCELLED: { labelKo: "취소됨 · 종결", terminal: true, cardState: "CANCELLED", tone: "idle" },
+  CANCELLED: { labelKo: "종료됨 · 종결", terminal: true, cardState: "CANCELLED", tone: "idle" },
   ESTOPPED: {
-    labelKo: "비상정지로 종결 · 종결",
+    labelKo: "전체 봇 멈춤 · 종결",
     terminal: true,
     cardState: "CANCELLED",
     tone: "failed",
@@ -97,7 +97,7 @@ export const BOT_COMPUTER_STATES: Readonly<
   BLOCKED_RECOVERY: { labelKo: "복구만 가능", tone: "failed" },
   AUTONOMOUS: { labelKo: "봇이 혼자 조작", tone: "running" },
   WAITING_HUMAN_WALL: { labelKo: "사람 벽에서 멈춤", tone: "needs" },
-  WAITING_APPROVAL: { labelKo: "승인 대기", tone: "needs" },
+  WAITING_APPROVAL: { labelKo: "확인 필요", tone: "needs" },
   HUMAN_CONTROL: { labelKo: "사람이 조작 · 봇 관측 전면 차단", tone: "human" },
   HANDBACK_VERIFIED: { labelKo: "반환 검증 완료", tone: "done" },
 };
@@ -107,9 +107,9 @@ export const ROOM_STATES: Readonly<Record<RoomState, { labelKo: string; tone: Ds
   ROUTING: { labelKo: "다음 차례를 고르는 중", tone: "running" },
   TURN_ACTIVE: { labelKo: "한 봇이 턴을 쥐고 있음", tone: "running" },
   AWAITING_OWNER: { labelKo: "주인 결정 대기", tone: "needs" },
-  HALTED_LOOP: { labelKo: "순환 감지로 정지", tone: "refusal" },
-  HALTED_BUDGET: { labelKo: "예산 소진으로 정지", tone: "refusal" },
-  ESTOPPED: { labelKo: "비상정지", tone: "failed" },
+  HALTED_LOOP: { labelKo: "순환 감지로 멈춤", tone: "refusal" },
+  HALTED_BUDGET: { labelKo: "예산 소진으로 멈춤", tone: "refusal" },
+  ESTOPPED: { labelKo: "전체 봇 멈춤", tone: "failed" },
 };
 
 export const ACTION_CLASS_SPEC: Readonly<
@@ -164,7 +164,7 @@ export const ACTION_CLASS_SPEC: Readonly<
   af_delegate: {
     sideEffectForced: true,
     promotable: true,
-    descriptionKo: "코딩 작업을 af에 위임합니다",
+    descriptionKo: "코딩 작업을 프로젝트에 맡깁니다",
   },
 };
 
