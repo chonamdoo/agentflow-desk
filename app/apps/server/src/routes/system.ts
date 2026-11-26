@@ -1,6 +1,7 @@
 import { createReadStream, statSync } from "node:fs";
 import { Readable } from "node:stream";
 import {
+  AnySecretKey,
   FileReadQuery,
   FileWriteRequest,
   HideProviderHistoryRequest,
@@ -8,13 +9,17 @@ import {
   LoginToolId,
   type ProviderHistoryResponse,
   ProviderId,
+  ProviderSecretKey,
   type RefreshModelsResponse,
   SecretKey,
   type SecretsStatus,
   SetSecretRequest,
 } from "@codeden/contracts";
+import { isNotNull } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
+import { parseProviderVaultRef } from "../bots/media/provider-secret";
+import { providerBindings } from "../db/schema";
 import type { AppServices } from "../services/container";
 import { badRequest } from "../services/errors";
 import { buildDiffWalkthrough } from "../services/file-review/diff-walkthrough";
@@ -145,10 +150,55 @@ export function artifactRoutes(s: AppServices) {
     });
 }
 
+export interface SecretRoutesOptions {
+  readonly listProviderSecretKeys?: () => readonly ProviderSecretKey[];
+}
+
+function readReferencedProviderSecretKeys(s: AppServices): ProviderSecretKey[] {
+  const rawRefs: string[] = [];
+  if (s.botDb?.isOpen) {
+    const tableExists = s.botDb
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'provider_bindings' LIMIT 1",
+      )
+      .get();
+    if (tableExists) {
+      const rows = s.botDb
+        .prepare("SELECT DISTINCT vault_ref FROM provider_bindings WHERE vault_ref IS NOT NULL")
+        .all() as Array<{ readonly vault_ref?: unknown }>;
+      for (const row of rows) {
+        if (typeof row.vault_ref === "string") rawRefs.push(row.vault_ref);
+      }
+    }
+  } else if (s.db) {
+    try {
+      const rows = s.db
+        .select({ vaultRef: providerBindings.vaultRef })
+        .from(providerBindings)
+        .where(isNotNull(providerBindings.vaultRef))
+        .all();
+      for (const row of rows) {
+        if (typeof row.vaultRef === "string") rawRefs.push(row.vaultRef);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!message.includes("no such table")) {
+        throw err;
+      }
+    }
+  }
+  const keys = new Set<ProviderSecretKey>();
+  for (const ref of rawRefs) {
+    const parsed = parseProviderVaultRef(ref);
+    if (parsed !== null) keys.add(parsed);
+  }
+  return [...keys].sort();
+}
+
 /** `/api/secrets`: which keychain secrets are set; set and delete. Values are never returned. */
-export function secretRoutes(s: AppServices) {
-  const keyParam = (raw: string) => {
-    const key = SecretKey.safeParse(raw);
+export function secretRoutes(s: AppServices, opts?: SecretRoutesOptions) {
+  const keyParam = (raw: string): AnySecretKey => {
+    const key = AnySecretKey.safeParse(raw);
     if (!key.success) throw badRequest("Unknown secret", "unknown_secret");
     return key.data;
   };
@@ -157,7 +207,16 @@ export function secretRoutes(s: AppServices) {
       const keys = await Promise.all(
         SecretKey.options.map(async (key) => ({ key, set: (await s.secrets.get(key)) !== null })),
       );
-      const body: SecretsStatus = { backend: s.secrets.backend, keys };
+      const rawProviderKeys = opts?.listProviderSecretKeys
+        ? opts.listProviderSecretKeys()
+        : readReferencedProviderSecretKeys(s);
+      const uniqueProviderKeys = [...new Set(rawProviderKeys)]
+        .filter((key): key is ProviderSecretKey => ProviderSecretKey.safeParse(key).success)
+        .sort();
+      const providerKeys = await Promise.all(
+        uniqueProviderKeys.map(async (key) => ({ key, set: (await s.secrets.get(key)) !== null })),
+      );
+      const body: SecretsStatus = { backend: s.secrets.backend, keys, providerKeys };
       return c.json(body);
     })
     .put("/:key", jsonBody(SetSecretRequest), async (c) => {
