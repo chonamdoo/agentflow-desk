@@ -93,21 +93,104 @@ export interface CreateMediaJobPollerDeps {
   readonly transport?: PinnedHttpTransport;
 }
 
-function resolveRequireAudioTrack(db: DatabaseSync, botId: string, bindingId: string): boolean {
+interface PinnedMediaJobSnapshot {
+  readonly effectId: string;
+  readonly remoteJobId?: string;
+  readonly adapter: string;
+  readonly bindingId: string;
+  readonly endpoint: string;
+  readonly model: string;
+  readonly authMode: string;
+  readonly vaultRef: string | null;
+  readonly requireAudioTrack: boolean;
+  readonly downloadUrl?: string;
+}
+
+function resolvePinnedMediaJobSnapshot(
+  db: DatabaseSync,
+  runId: string,
+  effectId: string,
+): PinnedMediaJobSnapshot | null {
+  const tableExists = db
+    .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bot_run_events'")
+    .get();
+  if (!tableExists) return null;
+  const rows = db
+    .prepare(
+      `SELECT payload_json
+         FROM bot_run_events
+        WHERE run_id = ? AND type = 'media.job_submitted'
+        ORDER BY seq DESC`,
+    )
+    .all(runId) as Array<{ readonly payload_json?: string | null }>;
+  for (const row of rows) {
+    if (!row.payload_json) continue;
+    try {
+      const parsed = JSON.parse(row.payload_json) as Record<string, unknown> | null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      if (parsed.effectId !== effectId) continue;
+      if (
+        typeof parsed.adapter !== "string" ||
+        typeof parsed.bindingId !== "string" ||
+        typeof parsed.endpoint !== "string" ||
+        typeof parsed.model !== "string" ||
+        typeof parsed.authMode !== "string" ||
+        (parsed.vaultRef !== null && typeof parsed.vaultRef !== "string") ||
+        typeof parsed.requireAudioTrack !== "boolean"
+      ) {
+        continue;
+      }
+      return {
+        effectId,
+        ...(typeof parsed.remoteJobId === "string" ? { remoteJobId: parsed.remoteJobId } : {}),
+        adapter: parsed.adapter,
+        bindingId: parsed.bindingId,
+        endpoint: parsed.endpoint,
+        model: parsed.model,
+        authMode: parsed.authMode,
+        vaultRef: parsed.vaultRef,
+        requireAudioTrack: parsed.requireAudioTrack,
+        ...(typeof parsed.downloadUrl === "string" && parsed.downloadUrl.trim().length > 0
+          ? { downloadUrl: parsed.downloadUrl.trim() }
+          : {}),
+      };
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function resolveRequireAudioTrack(
+  db: DatabaseSync,
+  botId: string,
+  bindingId: string,
+  slotIndex?: number,
+): boolean {
   const tableExists = db
     .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bot_route_steps'")
     .get();
   if (!tableExists) return false;
   const rows = db
     .prepare(
-      `SELECT params_json
+      `SELECT seq, params_json
          FROM bot_route_steps
         WHERE bot_id = ? AND slot = 'bot_media' AND binding_id = ?
         ORDER BY updated_at DESC
         LIMIT 8`,
     )
-    .all(botId, bindingId) as Array<{ readonly params_json?: string | null }>;
-  for (const row of rows) {
+    .all(botId, bindingId) as Array<{
+    readonly seq?: number | null;
+    readonly params_json?: string | null;
+  }>;
+  const orderedRows =
+    slotIndex !== undefined
+      ? [
+          ...rows.filter((row) => row.seq === slotIndex),
+          ...rows.filter((row) => row.seq !== slotIndex),
+        ]
+      : rows;
+  for (const row of orderedRows) {
     if (!row.params_json) continue;
     try {
       const parsed = BotMediaStepParamsSchema.safeParse(JSON.parse(row.params_json));
@@ -115,7 +198,7 @@ function resolveRequireAudioTrack(db: DatabaseSync, botId: string, bindingId: st
         return parsed.data.audio === true;
       }
     } catch {
-      return false;
+      continue;
     }
   }
   return false;
@@ -139,15 +222,31 @@ export function createMediaJobPoller(deps: CreateMediaJobPollerDeps): MediaJobPo
     probeMp4,
   });
 
-  const resolveEffectBinding = async (effect: MediaSlotEffectRow) => {
+  const resolveEffectBinding = async (
+    effect: MediaSlotEffectRow,
+    pinned: PinnedMediaJobSnapshot | null,
+  ) => {
     const botStore = new BotStore(deps.db, { skipSchemaInit: true });
     const binding = botStore.getProviderBinding(effect.accountId);
+    if (pinned !== null) {
+      if (
+        !binding ||
+        binding.harness !== "http-media" ||
+        binding.adapter !== pinned.adapter ||
+        binding.endpoint !== pinned.endpoint ||
+        binding.model !== pinned.model ||
+        binding.authMode !== pinned.authMode ||
+        (binding.vaultRef ?? null) !== pinned.vaultRef
+      ) {
+        return { kind: "mutated" as const };
+      }
+    }
     if (binding?.harness !== "http-media" || !binding.endpoint || !binding.adapter) {
-      return null;
+      return { kind: "unavailable" as const };
     }
     const adapter = registry.get(binding.adapter);
     if (!adapter) {
-      return null;
+      return { kind: "unavailable" as const };
     }
     const parsedUrl = new URL(binding.endpoint);
     const isLoopback = isLoopbackEndpointHost(parsedUrl.hostname);
@@ -155,7 +254,7 @@ export function createMediaJobPoller(deps: CreateMediaJobPollerDeps): MediaJobPo
     const apiKey = await resolveProviderApiKey(deps.secrets, binding.vaultRef, {
       required: requiresApiKey,
     });
-    return { binding, adapter, isLoopback, apiKey };
+    return { kind: "ok" as const, binding, adapter, isLoopback, apiKey };
   };
 
   return {
@@ -163,8 +262,12 @@ export function createMediaJobPoller(deps: CreateMediaJobPollerDeps): MediaJobPo
       if (!effect.remoteJobId || effect.remoteJobId.trim().length === 0) {
         return { status: "failed", code: "missing_remote_job_id" };
       }
-      const resolved = await resolveEffectBinding(effect);
-      if (!resolved) {
+      const pinned = resolvePinnedMediaJobSnapshot(deps.db, effect.runId, effect.effectId);
+      const resolved = await resolveEffectBinding(effect, pinned);
+      if (resolved.kind === "mutated") {
+        return { status: "failed", code: "media_binding_mutated" };
+      }
+      if (resolved.kind !== "ok") {
         return { status: "failed", code: "media_binding_unavailable" };
       }
       const { binding, adapter, isLoopback, apiKey } = resolved;
@@ -174,6 +277,7 @@ export function createMediaJobPoller(deps: CreateMediaJobPollerDeps): MediaJobPo
       }
       const allowedHosts = deps.settings().providers?.httpEndpointHosts ?? [];
       const knownSecrets = apiKey !== null ? [apiKey] : [];
+      const downloadTimeoutMs = opts.downloadTimeoutMs ?? opts.timeoutMs;
       const ctx = createMediaAdapterContext({
         endpoint,
         ...(apiKey !== null ? { authorization: `Bearer ${apiKey}` } : {}),
@@ -181,6 +285,7 @@ export function createMediaJobPoller(deps: CreateMediaJobPollerDeps): MediaJobPo
         allowLoopback: deps.allowLoopback ?? isLoopback,
         downloadAllowLoopback: deps.downloadAllowLoopback ?? false,
         timeoutMs: opts.timeoutMs,
+        downloadTimeoutMs,
         signal: opts.signal,
         tmpDir: deps.tmpDir,
         knownSecrets,
@@ -193,6 +298,7 @@ export function createMediaJobPoller(deps: CreateMediaJobPollerDeps): MediaJobPo
         endpoint,
         model: binding.model,
         remoteJobId: effect.remoteJobId,
+        ...(pinned?.downloadUrl ? { downloadUrl: pinned.downloadUrl } : {}),
       };
 
       const pollResult = await adapter.poll(job, ctx, sink);
@@ -208,11 +314,14 @@ export function createMediaJobPoller(deps: CreateMediaJobPollerDeps): MediaJobPo
           ? pollResult.stored
           : await ctx.downloadExternal(pollResult.downloadUrl, sink, {
               kind: job.kind,
-              timeoutMs: opts.timeoutMs,
+              timeoutMs: downloadTimeoutMs,
               signal: opts.signal,
             });
 
-      const requireAudioTrack = resolveRequireAudioTrack(deps.db, effect.botId, binding.bindingId);
+      const requireAudioTrack =
+        pinned !== null
+          ? pinned.requireAudioTrack
+          : resolveRequireAudioTrack(deps.db, effect.botId, binding.bindingId, effect.slotIndex);
       const receiptId = `${adapter.id}:${job.kind}:${effect.remoteJobId}`;
       const completeCleanup = adapter.complete
         ? async () => {
@@ -248,8 +357,9 @@ export function createMediaJobPoller(deps: CreateMediaJobPollerDeps): MediaJobPo
       if (!effect.remoteJobId || effect.remoteJobId.trim().length === 0) {
         return false;
       }
-      const resolved = await resolveEffectBinding(effect);
-      if (!resolved?.adapter.cancel || !resolved.binding.endpoint) {
+      const pinned = resolvePinnedMediaJobSnapshot(deps.db, effect.runId, effect.effectId);
+      const resolved = await resolveEffectBinding(effect, pinned);
+      if (resolved.kind !== "ok" || !resolved.adapter.cancel || !resolved.binding.endpoint) {
         return false;
       }
       const { binding, adapter, isLoopback, apiKey } = resolved;
@@ -272,6 +382,7 @@ export function createMediaJobPoller(deps: CreateMediaJobPollerDeps): MediaJobPo
           endpoint,
           model: binding.model,
           remoteJobId: effect.remoteJobId,
+          ...(pinned?.downloadUrl ? { downloadUrl: pinned.downloadUrl } : {}),
         },
         ctx,
       );

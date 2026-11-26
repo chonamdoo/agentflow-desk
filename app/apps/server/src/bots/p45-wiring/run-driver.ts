@@ -19,7 +19,7 @@ import type {
   MediaJobPollResult,
   MediaSlotEffectRow,
 } from "../content/media-recovery";
-import type { MediaSlotLedger } from "../content/media-slot-ledger";
+import { isHttpMediaEffect, type MediaSlotLedger } from "../content/media-slot-ledger";
 import { consumeApprovalRecord, createApprovalRequestRecord } from "../core/bot-approvals-store";
 import { BotStore } from "../core/bot-store";
 import type { OutboundMcpClient } from "../mcp-client";
@@ -335,6 +335,10 @@ export class P45RunDriver {
     string,
     { readonly nextPollAtMs: number; readonly attempts: number }
   >();
+  private readonly verifiedMediaHeaders = new Map<
+    string,
+    { readonly vaultRef: string; readonly bytes: Buffer; readonly sha256: string } | null
+  >();
   private mediaPollAbortController = new AbortController();
   private readonly flushShimTelemetry?: () => number | undefined;
   private readonly shimFlushIntervalMs: number;
@@ -383,8 +387,16 @@ export class P45RunDriver {
     this.onHandoffDispatched = opts.onHandoffDispatched;
     this.onWorkflowHandoffDispatched = opts.onWorkflowHandoffDispatched;
     this.skillStore = new SkillCatalogStore(this.db, { skipSchemaInit: true });
+    const runtimeVault: ArtifactVault = {
+      get: (vaultRef: string) => {
+        if (this.verifiedMediaHeaders.has(vaultRef)) {
+          return this.verifiedMediaHeaders.get(vaultRef) ?? null;
+        }
+        return opts.vault ? opts.vault.get(vaultRef) : null;
+      },
+    };
     this.runRuntime = new BotRunRuntime(this.db, {
-      vault: opts.vault ?? { get: () => null },
+      vault: runtimeVault,
       now: () => this.clock.nowMs(),
       skipSchemaInit: true,
       approvalConsumer: {
@@ -562,14 +574,28 @@ export class P45RunDriver {
     }
   }
 
-  async handleEstop(): Promise<HandleMcpTasksEstopResult | null> {
+  async handleEstop(opts?: {
+    readonly preQuarantinedMediaEffects?: readonly MediaSlotEffectRow[];
+  }): Promise<HandleMcpTasksEstopResult | null> {
     this.abortActiveMediaPolls("E_ESTOP");
     this.subscriptions?.abortAll("estop");
 
     if (this.mediaSlotLedger && hasDriverTable(this.db, "bot_external_effects")) {
-      const activeEffects = this.mediaSlotLedger.listActiveSubmittedEffects();
-      for (const effect of activeEffects) {
-        await this.cancelSingleMediaEffectBounded(effect, MEDIA_JOB_ESTOP_CANCEL_TIMEOUT_MS);
+      const byEffectId = new Map<string, MediaSlotEffectRow>();
+      for (const effect of this.mediaSlotLedger
+        .listByStates(["reserved", "submitted"])
+        .filter(isHttpMediaEffect)) {
+        byEffectId.set(effect.effectId, effect);
+      }
+      for (const effect of opts?.preQuarantinedMediaEffects ?? []) {
+        if (isHttpMediaEffect(effect) && !byEffectId.has(effect.effectId)) {
+          byEffectId.set(effect.effectId, effect);
+        }
+      }
+      for (const effect of byEffectId.values()) {
+        if (effect.remoteJobId && effect.remoteJobId.trim().length > 0) {
+          await this.cancelSingleMediaEffectBounded(effect, MEDIA_JOB_ESTOP_CANCEL_TIMEOUT_MS);
+        }
         const nowMs = this.clock.nowMs();
         const transitioned = runInSavepointTx(this.db, () => {
           const current = this.mediaSlotLedger?.getEffect(effect.effectId);
@@ -632,12 +658,14 @@ export class P45RunDriver {
                 FROM bot_external_effects e
                WHERE e.run_id = r.run_id
                  AND e.state = 'uncertain'
+                 AND substr(e.target_channel, 1, 11) = 'http-media:'
             )
             AND NOT EXISTS (
               SELECT 1
                 FROM bot_external_effects e
                WHERE e.run_id = r.run_id
                  AND e.state IN ('reserved', 'submitted')
+                 AND substr(e.target_channel, 1, 11) = 'http-media:'
             )
           ORDER BY r.updated_at ASC, r.run_id ASC`,
       )
@@ -660,13 +688,17 @@ export class P45RunDriver {
           continue;
         }
         const uncertainRows = this.mediaSlotLedger
-          ? this.mediaSlotLedger.listUncertainEffectsForRun(candidate.run_id)
+          ? this.mediaSlotLedger
+              .listUncertainEffectsForRun(candidate.run_id)
+              .filter(isHttpMediaEffect)
           : (
               this.db
                 .prepare(
                   `SELECT effect_id
                      FROM bot_external_effects
-                    WHERE run_id = ? AND state = 'uncertain'
+                    WHERE run_id = ?
+                      AND state = 'uncertain'
+                      AND substr(target_channel, 1, 11) = 'http-media:'
                     ORDER BY slot_index ASC, effect_id ASC`,
                 )
                 .all(candidate.run_id) as unknown as Array<{ readonly effect_id: string }>
@@ -923,6 +955,7 @@ export class P45RunDriver {
   private async pollSingleMediaEffect(
     effect: MediaSlotEffectRow,
     timeoutMs: number,
+    downloadTimeoutMs: number,
   ): Promise<MediaJobPollResult> {
     if (!this.mediaJobPoller) {
       throw new Error("media_job_poller_unconfigured");
@@ -937,13 +970,15 @@ export class P45RunDriver {
     } else {
       parentSignal.addEventListener("abort", onParentAbort, { once: true });
     }
+    const outerTimeoutMs = Math.max(timeoutMs, downloadTimeoutMs);
     const timer = setTimeout(() => {
       callAbort.abort(new Error("media_poll_timeout"));
-    }, timeoutMs);
+    }, outerTimeoutMs);
     timer.unref?.();
     try {
       return await this.mediaJobPoller.pollEffect(effect, {
         timeoutMs,
+        downloadTimeoutMs,
         signal: callAbort.signal,
       });
     } finally {
@@ -968,10 +1003,6 @@ export class P45RunDriver {
     if (!this.vault) {
       return { vaultRef: ready.vaultRef, artifactSha256: ready.artifactSha256 };
     }
-    const existingBlob = this.vault.get(ready.vaultRef);
-    if (existingBlob && this.isValidMediaProbeBlob(existingBlob.bytes)) {
-      return { vaultRef: ready.vaultRef, artifactSha256: ready.artifactSha256 };
-    }
     const probeCandidate = MediaProbePayloadSchema.safeParse({
       mediaVaultRef: ready.vaultRef,
       mediaSha256: ready.artifactSha256,
@@ -984,6 +1015,12 @@ export class P45RunDriver {
         JSON.stringify(probeCandidate.data),
       );
       return { vaultRef: stored.vaultRef, artifactSha256: stored.sha256 };
+    }
+    if (ready.bytes <= 64 * 1024) {
+      const existingBlob = this.vault.get(ready.vaultRef);
+      if (existingBlob && this.isValidMediaProbeBlob(existingBlob.bytes)) {
+        return { vaultRef: ready.vaultRef, artifactSha256: ready.artifactSha256 };
+      }
     }
     return { vaultRef: ready.vaultRef, artifactSha256: ready.artifactSha256 };
   }
@@ -1047,6 +1084,22 @@ export class P45RunDriver {
     if (!ledger || this.estop.isEstopped()) {
       return;
     }
+    const elapsedBeforeCommitMs = nowMs - effect.updatedAt;
+    if (elapsedBeforeCommitMs >= this.mediaJobDeadlineMs) {
+      this.markMediaEffectUncertainAndPauseRun(effect, {
+        nowMs,
+        reasonCode: "media_job_deadline_exceeded",
+        eventType: "media.job_deadline_exceeded",
+        eventPayload: {
+          effectId: effect.effectId,
+          remoteJobId: effect.remoteJobId,
+          deadlineMs: this.mediaJobDeadlineMs,
+          elapsedMs: elapsedBeforeCommitMs,
+          autoRetryAllowed: false,
+        },
+      });
+      return;
+    }
     const deliverableId = `deliv_media_${effect.effectId.slice(0, 24)}`;
     let artifact: { readonly vaultRef: string; readonly artifactSha256: string };
     try {
@@ -1067,11 +1120,64 @@ export class P45RunDriver {
       return;
     }
 
+    const maybeStreamingVault = this.vault as
+      | (ArtifactVault & {
+          verifyFile?: (vaultRef: string) => Promise<{
+            readonly vaultRef: string;
+            readonly sha256: string;
+            readonly bytes: number;
+            readonly headerBytes: Buffer;
+          } | null>;
+        })
+      | undefined;
+    let cachedMediaRef: string | null = null;
+    if (typeof maybeStreamingVault?.verifyFile === "function") {
+      try {
+        const verified = await maybeStreamingVault.verifyFile(ready.vaultRef);
+        this.verifiedMediaHeaders.set(
+          ready.vaultRef,
+          verified
+            ? {
+                vaultRef: verified.vaultRef,
+                bytes: verified.headerBytes,
+                sha256: verified.sha256,
+              }
+            : null,
+        );
+        cachedMediaRef = ready.vaultRef;
+      } catch {
+        this.verifiedMediaHeaders.set(ready.vaultRef, null);
+        cachedMediaRef = ready.vaultRef;
+      }
+    }
+
+    const commitCheckNowMs = this.clock.nowMs();
+    const commitCheckElapsedMs = commitCheckNowMs - effect.updatedAt;
+    if (commitCheckElapsedMs >= this.mediaJobDeadlineMs) {
+      if (cachedMediaRef !== null) {
+        this.verifiedMediaHeaders.delete(cachedMediaRef);
+      }
+      this.markMediaEffectUncertainAndPauseRun(effect, {
+        nowMs: commitCheckNowMs,
+        reasonCode: "media_job_deadline_exceeded",
+        eventType: "media.job_deadline_exceeded",
+        eventPayload: {
+          effectId: effect.effectId,
+          remoteJobId: effect.remoteJobId,
+          deadlineMs: this.mediaJobDeadlineMs,
+          elapsedMs: commitCheckElapsedMs,
+          autoRetryAllowed: false,
+        },
+      });
+      return;
+    }
+
     let committedOutcome: {
       readonly previousState: string;
       readonly runState: string;
       readonly botId: string;
       readonly reason: string;
+      readonly validationPassed: boolean;
       readonly signoffApproval?: {
         readonly approvalId: string;
         readonly deliverableId: string;
@@ -1090,7 +1196,7 @@ export class P45RunDriver {
           remoteReceiptId: ready.receiptId,
           confirmedCostMicros: ready.confirmedCostMicros,
           remoteJobId: effect.remoteJobId,
-          nowMs,
+          nowMs: commitCheckNowMs,
         });
         if (!hasDriverTable(this.db, "bot_runs")) {
           return null;
@@ -1139,6 +1245,54 @@ export class P45RunDriver {
               })
             : null;
         if (!validation || validation.result.pass) {
+          if (this.vault && hasDriverTable(this.db, "bot_run_steps")) {
+            const boundStep = this.db
+              .prepare(
+                `SELECT step_id
+                   FROM bot_run_steps
+                  WHERE run_id = ?
+                    AND output_ref = ?
+                    AND side_effect = 1
+                    AND state = 'succeeded'
+                  LIMIT 1`,
+              )
+              .get(effect.runId, `media:${effect.effectId}`) as
+              | { readonly step_id?: string }
+              | undefined;
+            const extReceiptId = `deliv_ext_${effect.effectId.slice(0, 24)}`;
+            if (boundStep?.step_id && !this.runRuntime.getDeliverable(extReceiptId)) {
+              const targetParts = effect.targetChannelOrRecipient.split(":");
+              const providerId =
+                targetParts.length >= 2 && targetParts[1] ? targetParts[1] : "http-media";
+              const extReceiptPayload = {
+                stepId: boundStep.step_id,
+                receiptId: ready.receiptId,
+                provider: providerId,
+                consumedPayloadSha256: ready.artifactSha256,
+                allowanceLedgerId: effect.effectId,
+              };
+              const extReceiptStored = storeDeliverableArtifact(
+                this.vault,
+                extReceiptId,
+                JSON.stringify(extReceiptPayload),
+              );
+              this.runRuntime.registerDeliverableDraft({
+                deliverableId: extReceiptId,
+                runId: effect.runId,
+                stepId: boundStep.step_id,
+                issuer: "desk",
+                type: "external_effect",
+                vaultRef: extReceiptStored.vaultRef,
+                artifactSha256: extReceiptStored.sha256,
+                required: true,
+                signoffRequired: false,
+              });
+              this.runRuntime.validateDeliverable(extReceiptId, {
+                trustedCommitReceipt: extReceiptPayload,
+              });
+              this.runRuntime.sealDeliverable(extReceiptId, ready.receiptId);
+            }
+          }
           const awaiting = this.runRuntime.transitionRun(effect.runId, "AWAITING_SIGNOFF", {
             reasonCode: "media_deliverable_ready_for_signoff",
             metadata: {
@@ -1187,7 +1341,7 @@ export class P45RunDriver {
                     payloadSha256: draft.artifactSha256,
                     ttlSec: 600,
                   },
-                  nowMs,
+                  commitCheckNowMs,
                 );
                 signoffApproval = {
                   approvalId: created.approvalId,
@@ -1204,6 +1358,7 @@ export class P45RunDriver {
             runState: awaiting.state,
             botId: awaiting.botId,
             reason: "media_deliverable_ready_for_signoff",
+            validationPassed: true,
             ...(signoffApproval ? { signoffApproval } : {}),
           };
         }
@@ -1225,6 +1380,7 @@ export class P45RunDriver {
           runState: paused.state,
           botId: paused.botId,
           reason: "media_deliverable_validation_failed",
+          validationPassed: false,
         };
       });
     } catch (err) {
@@ -1241,6 +1397,10 @@ export class P45RunDriver {
         },
       });
       return;
+    } finally {
+      if (cachedMediaRef !== null) {
+        this.verifiedMediaHeaders.delete(cachedMediaRef);
+      }
     }
 
     this.mediaJobBackoff.delete(effect.effectId);
@@ -1267,7 +1427,11 @@ export class P45RunDriver {
       });
     }
 
-    if (ready.completeCleanup) {
+    if (
+      committedOutcome?.validationPassed === true &&
+      committedOutcome.runState === "AWAITING_SIGNOFF" &&
+      ready.completeCleanup
+    ) {
       try {
         await ready.completeCleanup();
       } catch (cleanupErr) {
@@ -1290,7 +1454,9 @@ export class P45RunDriver {
     if (!hasDriverTable(this.db, "bot_external_effects")) {
       return 0;
     }
-    const activeEffects = this.mediaSlotLedger.listActiveSubmittedEffects();
+    const activeEffects = this.mediaSlotLedger
+      .listActiveSubmittedEffects()
+      .filter(isHttpMediaEffect);
     const activeIds = new Set(activeEffects.map((item) => item.effectId));
     for (const trackedId of this.mediaJobBackoff.keys()) {
       if (!activeIds.has(trackedId)) {
@@ -1303,9 +1469,24 @@ export class P45RunDriver {
       if (this.estop.isEstopped()) {
         break;
       }
+      if (hasDriverTable(this.db, "bot_runs")) {
+        const run = this.runRuntime.getRun(effect.runId);
+        if (!run || TERMINAL_BOT_RUN_STATES.has(run.state)) {
+          const quarantineNowMs = this.clock.nowMs();
+          runInSavepointTx(this.db, () => {
+            const current = this.mediaSlotLedger?.getEffect(effect.effectId);
+            if (current && (current.state === "submitted" || current.state === "reserved")) {
+              this.mediaSlotLedger?.markUncertain(effect.effectId, { nowMs: quarantineNowMs });
+            }
+          });
+          this.mediaJobBackoff.delete(effect.effectId);
+          continue;
+        }
+      }
       const nowMs = this.clock.nowMs();
       const elapsedMs = nowMs - effect.updatedAt;
-      if (elapsedMs >= this.mediaJobDeadlineMs) {
+      const remainingDeadlineMs = Math.max(0, effect.updatedAt + this.mediaJobDeadlineMs - nowMs);
+      if (remainingDeadlineMs <= 0) {
         this.markMediaEffectUncertainAndPauseRun(effect, {
           nowMs,
           reasonCode: "media_job_deadline_exceeded",
@@ -1327,14 +1508,28 @@ export class P45RunDriver {
         continue;
       }
 
+      const pollTimeoutMs = Math.min(MEDIA_JOB_POLL_TIMEOUT_MS, remainingDeadlineMs);
       let result: MediaJobPollResult;
       try {
-        result = await this.pollSingleMediaEffect(effect, MEDIA_JOB_POLL_TIMEOUT_MS);
-      } catch {
+        result = await this.pollSingleMediaEffect(effect, pollTimeoutMs, remainingDeadlineMs);
+      } catch (err) {
         if (this.estop.isEstopped()) {
           break;
         }
-        this.scheduleMediaJobBackoff(effect.effectId, this.clock.nowMs());
+        const message = err instanceof Error ? err.message : String(err);
+        this.markMediaEffectUncertainAndPauseRun(effect, {
+          nowMs: this.clock.nowMs(),
+          reasonCode: "media_job_poll_failed",
+          eventType: "media.job_failed",
+          eventPayload: {
+            effectId: effect.effectId,
+            remoteJobId: effect.remoteJobId,
+            code: "poll_exception",
+            error: message.slice(0, 256),
+            effectState: "uncertain",
+            autoRetryAllowed: false,
+          },
+        });
         polled += 1;
         continue;
       }

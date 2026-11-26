@@ -102,4 +102,38 @@ describe("DiskArtifactVault putFile", () => {
     writeFileSync(join(homeDir, "deliverables", "sha256", stored.sha256), "tampered");
     expect(vault.get(stored.vaultRef)).toBeNull();
   });
+
+  it("detects corrupted existing target file and atomically replaces it during putFile, and verifies streaming via verifyFile", async () => {
+    const homeDir = makeTempDir("af-vault-home-");
+    const stageDir = makeTempDir("af-vault-stage-");
+    const vault = createDiskArtifactVault(homeDir);
+
+    const payload = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18]),
+      Buffer.from("ftypisom0000", "ascii"),
+      Buffer.alloc(128 * 1024, 0x5a),
+    ]);
+    const expectedSha = createHash("sha256").update(payload).digest("hex");
+    const targetPath = join(homeDir, "deliverables", "sha256", expectedSha);
+
+    // Pre-seed corrupted file at the exact destination sha256 path
+    writeFileSync(targetPath, Buffer.from("corrupted-bytes-on-disk"));
+    expect(await vault.verifyFile(`sha256:${expectedSha}`)).toBeNull();
+
+    const tmpPath = join(stageDir, "fresh-video.mp4");
+    writeFileSync(tmpPath, payload);
+
+    const result = await vault.putFile(tmpPath, expectedSha);
+    expect(result.sha256).toBe(expectedSha);
+    expect(result.bytes).toBe(payload.length);
+    expect(existsSync(tmpPath)).toBe(false);
+    expect(readFileSync(targetPath)).toEqual(payload);
+
+    const verified = await vault.verifyFile(`sha256:${expectedSha}`);
+    expect(verified).not.toBeNull();
+    expect(verified?.sha256).toBe(expectedSha);
+    expect(verified?.bytes).toBe(payload.length);
+    expect(verified?.headerBytes.subarray(4, 8).toString("ascii")).toBe("ftyp");
+    expect(verified?.headerBytes.length).toBe(64);
+  });
 });

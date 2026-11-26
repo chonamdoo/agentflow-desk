@@ -14,6 +14,21 @@ import { runInSavepointTx } from "../runtime/run-fsm";
 
 export const DEFAULT_MEDIA_SLOTS_PER_RUN = 4;
 export const HARD_MEDIA_SLOTS_PER_RUN = 8;
+export const HTTP_MEDIA_TARGET_PREFIX = "http-media:";
+
+export function formatHttpMediaTarget(adapterId: string, model: string): string {
+  return `${HTTP_MEDIA_TARGET_PREFIX}${adapterId}:${model}`;
+}
+
+export function isHttpMediaTarget(targetChannelOrRecipient: string): boolean {
+  return targetChannelOrRecipient.startsWith(HTTP_MEDIA_TARGET_PREFIX);
+}
+
+export function isHttpMediaEffect(
+  effect: Pick<ExternalEffectRecord, "targetChannelOrRecipient">,
+): boolean {
+  return isHttpMediaTarget(effect.targetChannelOrRecipient);
+}
 
 export const BOT_EXTERNAL_EFFECTS_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS bot_external_effects (

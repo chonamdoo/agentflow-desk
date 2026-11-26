@@ -266,6 +266,8 @@ export function startBotRunWithStep(opts: {
   readonly chainId: string;
   readonly stepId: string;
   readonly stepKind: "tool" | "llm_turn";
+  readonly actionClass?: string;
+  readonly sideEffect?: boolean;
   readonly actorId: string;
   readonly prompt: string;
   readonly projectId?: string;
@@ -289,8 +291,8 @@ export function startBotRunWithStep(opts: {
       stepId,
       runId,
       kind: stepKind,
-      actionClass: "read_local",
-      sideEffect: false,
+      actionClass: opts.actionClass ?? "read_local",
+      sideEffect: opts.sideEffect ?? false,
       inputSha256: sha256Hex(prompt),
     });
     runtime.startStep(stepId);

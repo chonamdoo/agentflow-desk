@@ -112,7 +112,7 @@ function reserveAndSubmitVideo(
     slotIndex: opts.slotIndex ?? 0,
     kind: "video",
     accountId: "acct-venice-1",
-    targetChannelOrRecipient: "venice:video-model-a",
+    targetChannelOrRecipient: "http-media:venice:video-model-a",
     approvedIntentSha256: sha256Hex(`intent:${opts.tag}`),
     artifactSha256: sha256Hex(`pre-artifact:${opts.tag}`),
     estimatedCostMicros: opts.estimatedCostMicros ?? 400_000,
@@ -147,6 +147,8 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
         pollCalls += 1;
         expect(row.effectId).toBe(effect.effectId);
         expect(opts.timeoutMs).toBe(5_000);
+        expect(opts.downloadTimeoutMs).toBeGreaterThan(5_000);
+        expect(opts.downloadTimeoutMs).toBeLessThanOrEqual(MEDIA_JOB_DEADLINE_MS);
         expect(opts.signal.aborted).toBe(false);
         if (pollCalls === 1) {
           return { status: "pending" };
@@ -489,7 +491,7 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
       slotIndex: 0,
       kind: "video",
       accountId: "acct-venice-1",
-      targetChannelOrRecipient: "venice:video-model-a",
+      targetChannelOrRecipient: "http-media:venice:video-model-a",
       approvedIntentSha256: sha256Hex("intent:reserved-crash"),
       artifactSha256: sha256Hex("artifact:reserved-crash"),
       estimatedCostMicros: 300_000,
@@ -524,9 +526,21 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
       nowMs: h.getNow(),
     });
 
+    createRunInState(h.runtime, "run-estopped-uncertain", "WAITING_DELEGATION");
+    const estoppedUncertain = reserveAndSubmitVideo(h.ledger, {
+      runId: "run-estopped-uncertain",
+      tag: "boot-estop-uncertain",
+      remoteJobId: "queue-boot-estop-uncertain",
+      nowMs: h.getNow(),
+    });
+    h.ledger.markUncertain(estoppedUncertain.effectId, { nowMs: h.getNow() });
+    h.runtime.transitionRun("run-estopped-uncertain", "ESTOPPED", { reasonCode: "E_ESTOP" });
+
     createRunInState(h.runtime, "run-no-media-effects", "WAITING_DELEGATION");
 
+    const readyMp4Blob = h.vault.put("sha256:ready-bytes", makeFakeMp4Bytes("ready-bytes"));
     const polledIds: string[] = [];
+    let readyCleanupCalls = 0;
     const bootPoller: MediaJobPollerPort = {
       async pollEffect(row: MediaSlotEffectRow): Promise<MediaJobPollResult> {
         polledIds.push(row.effectId);
@@ -536,13 +550,23 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
         if (row.remoteJobId === "queue-boot-ready") {
           return {
             status: "ready",
-            artifactSha256: sha256Hex("ready-bytes"),
-            bytes: 1024,
-            vaultRef: "sha256:ready-bytes",
+            artifactSha256: readyMp4Blob.sha256,
+            bytes: readyMp4Blob.bytes.byteLength,
+            vaultRef: readyMp4Blob.vaultRef,
             receiptId: "rcpt-boot-ready",
-            payload: {},
+            payload: {
+              durationSec: 5,
+              width: 1280,
+              height: 720,
+              videoCodec: "h264",
+              fps: 24,
+              hasAudioTrack: false,
+            },
             requireAudioTrack: false,
             confirmedCostMicros: 350_000,
+            completeCleanup: async () => {
+              readyCleanupCalls += 1;
+            },
           };
         }
         if (row.remoteJobId === "queue-boot-failed") {
@@ -555,21 +579,27 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
     const recovery = new MediaRecovery(h.ledger);
     const readbackPort = createPollerBackedEffectReadbackPort(bootPoller, { ledger: h.ledger });
     const report = await recovery.reconcileInFlightEffects({
+      targetChannelPrefix: "http-media:",
+      skipUncertainReadback: true,
       readbackPort,
       nowMs: h.getNow(),
     });
 
-    expect(polledIds).not.toContain(reservedOnly.record.effectId);
+    // Boot recovery must NEVER poll or download any effect (including uncertain / submitted / reserved)
+    expect(polledIds).toEqual([]);
     expect(report.autoRepostedCount).toBe(0);
-    expect(report.resumedPendingIds).toEqual([pendingEffect.effectId]);
-    expect(report.resolvedCommittedIds).toEqual([readyEffect.effectId]);
+    expect(report.resolvedCommittedIds).toEqual([]);
+    expect(report.resumedPendingIds).toEqual(
+      expect.arrayContaining([pendingEffect.effectId, readyEffect.effectId, failedEffect.effectId]),
+    );
     expect(report.heldUncertainIds).toContain(reservedOnly.record.effectId);
-    expect(report.heldUncertainIds).toContain(failedEffect.effectId);
+    expect(report.heldUncertainIds).toContain(estoppedUncertain.effectId);
 
     expect(h.ledger.getEffect(reservedOnly.record.effectId)?.state).toBe("uncertain");
     expect(h.ledger.getEffect(pendingEffect.effectId)?.state).toBe("submitted");
-    expect(h.ledger.getEffect(readyEffect.effectId)?.state).toBe("committed");
-    expect(h.ledger.getEffect(failedEffect.effectId)?.state).toBe("uncertain");
+    expect(h.ledger.getEffect(readyEffect.effectId)?.state).toBe("submitted");
+    expect(h.ledger.getEffect(failedEffect.effectId)?.state).toBe("submitted");
+    expect(h.ledger.getEffect(estoppedUncertain.effectId)?.state).toBe("uncertain");
 
     const driver = new P45RunDriver({
       db: h.db,
@@ -581,24 +611,187 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
 
     const reconciled = driver.reconcileUncertainMediaRuns();
     expect(reconciled.transitionedRunIds).toEqual(
-      expect.arrayContaining([
-        "run-restore-waiting",
-        "run-restore-running",
-        "run-reserved-crash",
-        "run-submitted-failed",
-      ]),
+      expect.arrayContaining(["run-restore-waiting", "run-restore-running", "run-reserved-crash"]),
     );
     expect(reconciled.transitionedRunIds).not.toContain("run-submitted-pending");
+    expect(reconciled.transitionedRunIds).not.toContain("run-submitted-ready");
     expect(reconciled.transitionedRunIds).not.toContain("run-no-media-effects");
 
     expect(h.runtime.getRun("run-restore-waiting")?.state).toBe("NEEDS_YOU");
     expect(h.runtime.getRun("run-restore-running")?.state).toBe("NEEDS_YOU");
     expect(h.runtime.getRun("run-reserved-crash")?.state).toBe("NEEDS_YOU");
+    expect(h.runtime.getRun("run-estopped-uncertain")?.state).toBe("ESTOPPED");
+
+    // Next driver tick downloads ready video, advances run to AWAITING_SIGNOFF, calls /video/complete,
+    // moves failed job to NEEDS_YOU, and NEVER polls the E-Stop'd uncertain effect.
+    await driver.drainOnce();
+
+    expect(polledIds).not.toContain(estoppedUncertain.effectId);
+    expect(polledIds).not.toContain(reservedOnly.record.effectId);
+    expect(h.ledger.getEffect(readyEffect.effectId)?.state).toBe("committed");
+    expect(h.runtime.getRun("run-submitted-ready")?.state).toBe("AWAITING_SIGNOFF");
+    expect(h.runtime.listDeliverables("run-submitted-ready")).toHaveLength(1);
+    expect(readyCleanupCalls).toBe(1);
+
+    expect(h.ledger.getEffect(failedEffect.effectId)?.state).toBe("uncertain");
     expect(h.runtime.getRun("run-submitted-failed")?.state).toBe("NEEDS_YOU");
     expect(h.runtime.getRun("run-submitted-pending")?.state).toBe("WAITING_DELEGATION");
     expect(h.runtime.getRun("run-no-media-effects")?.state).toBe("WAITING_DELEGATION");
 
     const repeatReconcile = driver.reconcileUncertainMediaRuns();
     expect(repeatReconcile.transitionedRunIds).toEqual([]);
+  });
+
+  it("enforces deadline expiring during transfer, routes poll exceptions to uncertain+NEEDS_YOU, skips /video/complete on validation failure, ignores legacy tts/post effects, and skips terminal runs", async () => {
+    const h = setupHarness();
+
+    // 1. Deadline expires during transfer -> must NOT commit or call completeCleanup
+    createRunInState(h.runtime, "run-late-complete", "WAITING_DELEGATION");
+    const lateEffect = reserveAndSubmitVideo(h.ledger, {
+      runId: "run-late-complete",
+      tag: "late-complete",
+      remoteJobId: "q-late",
+      nowMs: h.getNow(),
+    });
+    const lateMp4 = h.vault.put("sha256:late-mp4", makeFakeMp4Bytes("late-mp4"));
+    let lateCleanupCalls = 0;
+
+    // 2. Poll exception -> must mark uncertain + NEEDS_YOU (no silent retry)
+    createRunInState(h.runtime, "run-poll-throws", "WAITING_DELEGATION");
+    const throwingEffect = reserveAndSubmitVideo(h.ledger, {
+      runId: "run-poll-throws",
+      tag: "poll-throws",
+      remoteJobId: "q-throws",
+      nowMs: h.getNow(),
+    });
+
+    // 3. Local validation fails (requireAudioTrack=true, hasAudioTrack=false) -> NEEDS_YOU & skip /video/complete
+    createRunInState(h.runtime, "run-validation-fail", "WAITING_DELEGATION");
+    const valFailEffect = reserveAndSubmitVideo(h.ledger, {
+      runId: "run-validation-fail",
+      tag: "val-fail",
+      remoteJobId: "q-val-fail",
+      nowMs: h.getNow(),
+    });
+    const silentMp4 = h.vault.put("sha256:silent-mp4", makeFakeMp4Bytes("silent-mp4"));
+    let valFailCleanupCalls = 0;
+
+    // 4. Terminal run with leftover submitted effect -> quarantined without polling
+    createRunInState(h.runtime, "run-already-estopped", "WAITING_DELEGATION");
+    const terminalRunEffect = reserveAndSubmitVideo(h.ledger, {
+      runId: "run-already-estopped",
+      tag: "terminal-run",
+      remoteJobId: "q-terminal-run",
+      nowMs: h.getNow(),
+    });
+    h.runtime.transitionRun("run-already-estopped", "ESTOPPED", { reasonCode: "E_ESTOP" });
+
+    // 5. Legacy tts/post effect (without http-media: prefix) -> completely ignored by HTTP media poller
+    createRunInState(h.runtime, "run-legacy-post", "WAITING_DELEGATION");
+    const legacyReserved = h.ledger.reserveEffect({
+      botId: "bot-media-1",
+      runId: "run-legacy-post",
+      slotIndex: 0,
+      kind: "post",
+      accountId: "acct-threads-1",
+      targetChannelOrRecipient: "@agentflow",
+      approvedIntentSha256: sha256Hex("intent:legacy-post"),
+      artifactSha256: sha256Hex("artifact:legacy-post"),
+      estimatedCostMicros: 100_000,
+      budgetCeilingMicros: 10_000_000,
+      nowMs: h.getNow(),
+    });
+    if (legacyReserved.status !== "reserved") throw new Error("Expected legacy reserved");
+    const legacyEffect = h.ledger.markSubmitted(legacyReserved.record.effectId, {
+      remoteJobId: "q-legacy-post",
+      nowMs: h.getNow(),
+    });
+
+    const polledRemoteIds: string[] = [];
+    const poller: MediaJobPollerPort = {
+      async pollEffect(row): Promise<MediaJobPollResult> {
+        polledRemoteIds.push(row.remoteJobId ?? "");
+        if (row.remoteJobId === "q-late") {
+          // Simulate clock passing the 30m deadline during transfer
+          h.advance(MEDIA_JOB_DEADLINE_MS + 1_000);
+          return {
+            status: "ready",
+            artifactSha256: lateMp4.sha256,
+            bytes: lateMp4.bytes.byteLength,
+            vaultRef: lateMp4.vaultRef,
+            receiptId: "rcpt-late",
+            requireAudioTrack: false,
+            payload: {
+              durationSec: 5,
+              width: 1280,
+              height: 720,
+              videoCodec: "h264",
+              fps: 24,
+              hasAudioTrack: false,
+            },
+            completeCleanup: async () => {
+              lateCleanupCalls += 1;
+            },
+          };
+        }
+        if (row.remoteJobId === "q-throws") {
+          throw new Error("socket_hang_up");
+        }
+        if (row.remoteJobId === "q-val-fail") {
+          return {
+            status: "ready",
+            artifactSha256: silentMp4.sha256,
+            bytes: silentMp4.bytes.byteLength,
+            vaultRef: silentMp4.vaultRef,
+            receiptId: "rcpt-val-fail",
+            requireAudioTrack: true,
+            payload: {
+              durationSec: 5,
+              width: 1280,
+              height: 720,
+              videoCodec: "h264",
+              fps: 24,
+              hasAudioTrack: false,
+            },
+            completeCleanup: async () => {
+              valFailCleanupCalls += 1;
+            },
+          };
+        }
+        return { status: "pending" };
+      },
+    };
+
+    const driver = new P45RunDriver({
+      db: h.db,
+      vault: h.vault,
+      clock: { nowMs: h.getNow },
+      mediaSlotLedger: h.ledger,
+      mediaJobPoller: poller,
+    });
+
+    // Run val-fail and throws first before late advances clock past deadline
+    // To isolate clock, run drainOnce with throwing + val-fail + terminal + legacy first:
+    // Move lateEffect updatedAt slightly into future so q-throws & q-val-fail run first (ordered by updated_at ASC)
+    h.db
+      .prepare("UPDATE bot_external_effects SET updated_at = ? WHERE effect_id = ?")
+      .run(h.getNow() + 50, lateEffect.effectId);
+
+    await driver.drainOnce();
+
+    expect(polledRemoteIds).not.toContain("q-legacy-post");
+    expect(polledRemoteIds).not.toContain("q-terminal-run");
+    expect(h.ledger.getEffect(legacyEffect.effectId)?.state).toBe("submitted");
+    expect(h.ledger.getEffect(terminalRunEffect.effectId)?.state).toBe("uncertain");
+
+    expect(h.ledger.getEffect(throwingEffect.effectId)?.state).toBe("uncertain");
+    expect(h.runtime.getRun("run-poll-throws")?.state).toBe("NEEDS_YOU");
+
+    expect(h.runtime.getRun("run-validation-fail")?.state).toBe("NEEDS_YOU");
+    expect(valFailCleanupCalls).toBe(0);
+
+    expect(h.ledger.getEffect(lateEffect.effectId)?.state).toBe("uncertain");
+    expect(h.runtime.getRun("run-late-complete")?.state).toBe("NEEDS_YOU");
+    expect(lateCleanupCalls).toBe(0);
   });
 });

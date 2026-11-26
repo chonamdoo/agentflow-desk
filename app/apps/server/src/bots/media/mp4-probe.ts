@@ -16,8 +16,10 @@ export type Mp4ProbeErrorCode =
   | "invalid_box"
   | "box_too_large"
   | "missing_moov"
+  | "missing_mdat"
   | "missing_mvhd"
   | "missing_video_track"
+  | "missing_media_samples"
   | "invalid_dimensions"
   | "invalid_duration"
   | "invalid_fps"
@@ -86,6 +88,16 @@ interface ParsedStts {
   readonly totalDelta: number;
 }
 
+interface ParsedStsz {
+  readonly sampleCount: number;
+  readonly nonZeroSampleCount: number;
+}
+
+interface ByteRange {
+  readonly start: number;
+  readonly end: number;
+}
+
 interface ParsedTrack {
   readonly handlerType: string | null;
   readonly tkhdWidth: number;
@@ -93,6 +105,8 @@ interface ParsedTrack {
   readonly mdhd: ParsedMdhd | null;
   readonly stsd: ParsedStsd | null;
   readonly stts: ParsedStts | null;
+  readonly stsz: ParsedStsz | null;
+  readonly chunkOffsets: readonly number[];
 }
 
 function readUint16BE(buf: Uint8Array, offset: number): number {
@@ -317,26 +331,129 @@ function parseStts(buf: Uint8Array, start: number, end: number): ParsedStts | nu
   return { totalSamples, totalDelta };
 }
 
+function parseStsz(buf: Uint8Array, start: number, end: number): ParsedStsz {
+  const len = end - start;
+  if (len < 12) {
+    throw new Mp4ProbeError("invalid_box", "Truncated stsz box");
+  }
+  const sampleSize = readUint32BE(buf, start + 4);
+  const sampleCount = readUint32BE(buf, start + 8);
+  if (sampleCount === 0) {
+    return { sampleCount: 0, nonZeroSampleCount: 0 };
+  }
+  if (sampleSize > 0) {
+    return { sampleCount, nonZeroSampleCount: sampleCount };
+  }
+  const required = 12 + sampleCount * 4;
+  if (required > len) {
+    throw new Mp4ProbeError("invalid_box", "Truncated stsz entry table");
+  }
+  let nonZeroSampleCount = 0;
+  for (let i = 0; i < sampleCount; i += 1) {
+    if (readUint32BE(buf, start + 12 + i * 4) > 0) {
+      nonZeroSampleCount += 1;
+    }
+  }
+  return { sampleCount, nonZeroSampleCount };
+}
+
+function parseStco(buf: Uint8Array, start: number, end: number): readonly number[] {
+  const len = end - start;
+  if (len < 8) {
+    throw new Mp4ProbeError("invalid_box", "Truncated stco box");
+  }
+  const entryCount = readUint32BE(buf, start + 4);
+  const required = 8 + entryCount * 4;
+  if (required > len) {
+    throw new Mp4ProbeError("invalid_box", "Truncated stco entry table");
+  }
+  const offsets: number[] = [];
+  for (let i = 0; i < entryCount; i += 1) {
+    offsets.push(readUint32BE(buf, start + 8 + i * 4));
+  }
+  return offsets;
+}
+
+function parseCo64(buf: Uint8Array, start: number, end: number): readonly number[] {
+  const len = end - start;
+  if (len < 8) {
+    throw new Mp4ProbeError("invalid_box", "Truncated co64 box");
+  }
+  const entryCount = readUint32BE(buf, start + 4);
+  const required = 8 + entryCount * 8;
+  if (required > len) {
+    throw new Mp4ProbeError("invalid_box", "Truncated co64 entry table");
+  }
+  const offsets: number[] = [];
+  for (let i = 0; i < entryCount; i += 1) {
+    offsets.push(readUint64BESafe(buf, start + 8 + i * 8));
+  }
+  return offsets;
+}
+
+function hasValidTrackSampleData(
+  track: ParsedTrack,
+  fileBytes: number,
+  mdatRanges: readonly ByteRange[],
+): boolean {
+  if (!track.stsz || track.stsz.nonZeroSampleCount < 1) {
+    return false;
+  }
+  if (track.chunkOffsets.length < 1 || mdatRanges.length < 1) {
+    return false;
+  }
+  let hasInMdatOffset = false;
+  for (const offset of track.chunkOffsets) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= fileBytes) {
+      return false;
+    }
+    if (!hasInMdatOffset) {
+      for (const range of mdatRanges) {
+        if (offset >= range.start && offset < range.end) {
+          hasInMdatOffset = true;
+          break;
+        }
+      }
+    }
+  }
+  return hasInMdatOffset;
+}
+
+interface ParsedStbl {
+  readonly stsd: ParsedStsd | null;
+  readonly stts: ParsedStts | null;
+  readonly stsz: ParsedStsz | null;
+  readonly chunkOffsets: readonly number[];
+}
+
 function parseStbl(
   buf: Uint8Array,
   start: number,
   end: number,
   depth: number,
   counter: { count: number },
-): { readonly stsd: ParsedStsd | null; readonly stts: ParsedStts | null } {
+): ParsedStbl {
   if (depth > MAX_BOX_DEPTH) {
     throw new Mp4ProbeError("invalid_box", "MP4 box nesting depth exceeded");
   }
   let stsd: ParsedStsd | null = null;
   let stts: ParsedStts | null = null;
+  let stsz: ParsedStsz | null = null;
+  const chunkOffsets: number[] = [];
   for (const child of iterBoxesInRange(buf, start, end, counter)) {
     if (child.type === "stsd" && stsd === null) {
       stsd = parseStsd(buf, child.payloadStart, child.end);
     } else if (child.type === "stts" && stts === null) {
       stts = parseStts(buf, child.payloadStart, child.end);
+    } else if (child.type === "stsz" && stsz === null) {
+      stsz = parseStsz(buf, child.payloadStart, child.end);
+    } else if (child.type === "stco") {
+      chunkOffsets.push(...parseStco(buf, child.payloadStart, child.end));
+    } else if (child.type === "co64") {
+      chunkOffsets.push(...parseCo64(buf, child.payloadStart, child.end));
     }
   }
-  return { stsd, stts };
+  return { stsd, stts, stsz, chunkOffsets };
 }
 
 function parseMinf(
@@ -345,7 +462,7 @@ function parseMinf(
   end: number,
   depth: number,
   counter: { count: number },
-): { readonly stsd: ParsedStsd | null; readonly stts: ParsedStts | null } {
+): ParsedStbl {
   if (depth > MAX_BOX_DEPTH) {
     throw new Mp4ProbeError("invalid_box", "MP4 box nesting depth exceeded");
   }
@@ -354,7 +471,7 @@ function parseMinf(
       return parseStbl(buf, child.payloadStart, child.end, depth + 1, counter);
     }
   }
-  return { stsd: null, stts: null };
+  return { stsd: null, stts: null, stsz: null, chunkOffsets: [] };
 }
 
 function parseMdia(
@@ -368,6 +485,8 @@ function parseMdia(
   readonly mdhd: ParsedMdhd | null;
   readonly stsd: ParsedStsd | null;
   readonly stts: ParsedStts | null;
+  readonly stsz: ParsedStsz | null;
+  readonly chunkOffsets: readonly number[];
 } {
   if (depth > MAX_BOX_DEPTH) {
     throw new Mp4ProbeError("invalid_box", "MP4 box nesting depth exceeded");
@@ -376,6 +495,8 @@ function parseMdia(
   let mdhd: ParsedMdhd | null = null;
   let stsd: ParsedStsd | null = null;
   let stts: ParsedStts | null = null;
+  let stsz: ParsedStsz | null = null;
+  let chunkOffsets: readonly number[] = [];
   for (const child of iterBoxesInRange(buf, start, end, counter)) {
     if (child.type === "hdlr") {
       handlerType = parseHdlr(buf, child.payloadStart, child.end);
@@ -385,9 +506,11 @@ function parseMdia(
       const minfResult = parseMinf(buf, child.payloadStart, child.end, depth + 1, counter);
       stsd = minfResult.stsd;
       stts = minfResult.stts;
+      stsz = minfResult.stsz;
+      chunkOffsets = minfResult.chunkOffsets;
     }
   }
-  return { handlerType, mdhd, stsd, stts };
+  return { handlerType, mdhd, stsd, stts, stsz, chunkOffsets };
 }
 
 function parseTrak(
@@ -406,6 +529,8 @@ function parseTrak(
   let mdhd: ParsedMdhd | null = null;
   let stsd: ParsedStsd | null = null;
   let stts: ParsedStts | null = null;
+  let stsz: ParsedStsz | null = null;
+  let chunkOffsets: readonly number[] = [];
 
   for (const child of iterBoxesInRange(buf, start, end, counter)) {
     if (child.type === "tkhd") {
@@ -418,13 +543,20 @@ function parseTrak(
       mdhd = mdia.mdhd;
       stsd = mdia.stsd;
       stts = mdia.stts;
+      stsz = mdia.stsz;
+      chunkOffsets = mdia.chunkOffsets;
     }
   }
 
-  return { handlerType, tkhdWidth, tkhdHeight, mdhd, stsd, stts };
+  return { handlerType, tkhdWidth, tkhdHeight, mdhd, stsd, stts, stsz, chunkOffsets };
 }
 
-function parseMoovPayload(moovPayload: Uint8Array, bytes: number, sha256: string): Mp4ProbeResult {
+function parseMoovPayload(
+  moovPayload: Uint8Array,
+  bytes: number,
+  sha256: string,
+  mdatRanges: readonly ByteRange[],
+): Mp4ProbeResult {
   const counter = { count: 0 };
   let mvhd: ParsedMvhd | null = null;
   const tracks: ParsedTrack[] = [];
@@ -441,12 +573,26 @@ function parseMoovPayload(moovPayload: Uint8Array, bytes: number, sha256: string
     throw new Mp4ProbeError("missing_mvhd", "MP4 moov container is missing mvhd box");
   }
 
+  if (mdatRanges.length === 0) {
+    throw new Mp4ProbeError("missing_mdat", "MP4 is missing non-empty mdat media data box");
+  }
+
   const videoTrack = tracks.find((track) => track.handlerType === "vide") ?? null;
   if (videoTrack === null) {
     throw new Mp4ProbeError("missing_video_track", "MP4 contains no video (vide) track");
   }
 
-  const audioTrack = tracks.find((track) => track.handlerType === "soun") ?? null;
+  if (!hasValidTrackSampleData(videoTrack, bytes, mdatRanges)) {
+    throw new Mp4ProbeError(
+      "missing_media_samples",
+      "MP4 video track lacks non-empty stsz sample sizes or valid in-bounds mdat chunk offsets",
+    );
+  }
+
+  const audioTrack =
+    tracks.find(
+      (track) => track.handlerType === "soun" && hasValidTrackSampleData(track, bytes, mdatRanges),
+    ) ?? null;
   const hasAudioTrack = audioTrack !== null;
   const audioCodec = audioTrack?.stsd?.codec;
 
@@ -566,9 +712,15 @@ export function probeMp4Bytes(bytes: Uint8Array): Mp4ProbeResult {
   if (moovSize > MAX_MOOV_BYTES) {
     throw new Mp4ProbeError("box_too_large", "MP4 moov container exceeds size limit");
   }
+  const mdatRanges: ByteRange[] = [];
+  for (const box of topBoxes) {
+    if (box.type === "mdat" && box.end > box.payloadStart) {
+      mdatRanges.push({ start: box.payloadStart, end: box.end });
+    }
+  }
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const moovSlice = bytes.subarray(moovBox.payloadStart, moovBox.end);
-  return parseMoovPayload(moovSlice, bytes.byteLength, sha256);
+  return parseMoovPayload(moovSlice, bytes.byteLength, sha256, mdatRanges);
 }
 
 export async function probeMp4File(filePath: string): Promise<Mp4ProbeResult> {
@@ -585,6 +737,7 @@ export async function probeMp4File(filePath: string): Promise<Mp4ProbeResult> {
   }
 
   let moovPayload: Uint8Array | null = null;
+  const mdatRanges: ByteRange[] = [];
   const handle = await open(filePath, "r");
   try {
     let pos = 0;
@@ -640,6 +793,8 @@ export async function probeMp4File(filePath: string): Promise<Mp4ProbeResult> {
           throw new Mp4ProbeError("box_too_large", "MP4 moov container exceeds size limit");
         }
         moovPayload = await readExactFromHandle(handle, pos + headerSize, payloadLen);
+      } else if (type === "mdat" && payloadLen > 0) {
+        mdatRanges.push({ start: pos + headerSize, end: boxEnd });
       }
 
       pos = boxEnd;
@@ -651,9 +806,12 @@ export async function probeMp4File(filePath: string): Promise<Mp4ProbeResult> {
   if (moovPayload === null) {
     throw new Mp4ProbeError("missing_moov", "MP4 file is missing moov container");
   }
+  if (mdatRanges.length === 0) {
+    throw new Mp4ProbeError("missing_mdat", "MP4 file is missing non-empty mdat media data box");
+  }
 
   const { bytes, sha256 } = await hashFileStreaming(filePath);
-  return parseMoovPayload(moovPayload, bytes, sha256);
+  return parseMoovPayload(moovPayload, bytes, sha256, mdatRanges);
 }
 
 export async function probeMp4(input: string | Uint8Array): Promise<Mp4ProbeResult> {

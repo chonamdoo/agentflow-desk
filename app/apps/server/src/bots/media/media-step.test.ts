@@ -148,7 +148,7 @@ describe("media-step", () => {
         expect(result.outputLine).toBe(`media:${result.effectId} sha256:${pngSha}`);
         const row = ledger.getEffect(result.effectId);
         expect(row?.state).toBe("committed");
-        expect(row?.targetChannelOrRecipient).toBe("venice:synthetic-image-model");
+        expect(row?.targetChannelOrRecipient).toBe("http-media:venice:synthetic-image-model");
         expect(row?.confirmedCostMicros).toBe(15_000);
         expect(row?.pendingCostMicros).toBe(0);
       }
@@ -522,6 +522,176 @@ describe("media-step", () => {
       expect(submitAttempts).toBe(1);
     } finally {
       await fixture.close();
+    }
+  });
+
+  it("refuses remote non-loopback images without positive cost estimate, consumes budget when provided, and clamps step budgetCeilingMicros to bot ceiling", async () => {
+    let submitCalls = 0;
+    const png = buildSyntheticPng(16, 16);
+    const pngSha = createHash("sha256").update(png).digest("hex");
+    const db = new DatabaseSync(":memory:");
+    const ledger = new MediaSlotLedger({ db, nowMs: () => 1_700_000_000_000 });
+    const vault = createDiskArtifactVault(createTempDir());
+    const tmpDir = createTempDir();
+    const sink = createMediaArtifactSink({ vault, tmpDir });
+    const remoteEndpoint = "https://api.venice.test/api/v1";
+    const ctx = createMediaAdapterContext({
+      endpoint: remoteEndpoint,
+      authorization: "Bearer sk-remote-secret-123456",
+      allowedHosts: ["api.venice.test"],
+      tmpDir,
+    });
+    const fakeAdapter: MediaAdapter = {
+      id: "venice",
+      kinds: ["image"],
+      async quote() {
+        return { costMicros: 0 };
+      },
+      async submit(_req, _ctx, mediaSink) {
+        submitCalls += 1;
+        const stored = await mediaSink.commitBase64({
+          kind: "image",
+          base64: png.toString("base64"),
+          contentType: "image/png",
+        });
+        return { kind: "sync", stored, receiptId: `rcpt-remote-${submitCalls}` };
+      },
+      async poll() {
+        return { status: "pending" };
+      },
+    };
+
+    const refusedNoEstimate = await executeBotMediaStep({
+      db,
+      ledger,
+      adapter: fakeAdapter,
+      ctx,
+      sink,
+      botId: "bot-remote-img",
+      runId: "run-remote-1",
+      seq: 0,
+      accountId: "acct-venice",
+      approvedIntentSha256: INTENT_SHA,
+      endpoint: remoteEndpoint,
+      model: "flux-pro",
+      prompt: "remote image missing estimate",
+      params: { kind: "image" },
+      budgetCeilingMicros: 100_000,
+    });
+    expect(refusedNoEstimate).toMatchObject({
+      kind: "refused",
+      code: "media_cost_estimate_required",
+    });
+    expect(submitCalls).toBe(0);
+    expect(ledger.listByRun("run-remote-1")).toHaveLength(0);
+
+    // Step tries to raise ceiling above bot ceiling (100_000 -> 5_000_000): must clamp to 100_000
+    const refusedClamp = await executeBotMediaStep({
+      db,
+      ledger,
+      adapter: fakeAdapter,
+      ctx,
+      sink,
+      botId: "bot-remote-img",
+      runId: "run-remote-2",
+      seq: 0,
+      accountId: "acct-venice",
+      approvedIntentSha256: INTENT_SHA,
+      endpoint: remoteEndpoint,
+      model: "flux-pro",
+      prompt: "attempt ceiling raise",
+      params: {
+        kind: "image",
+        estimatedCostMicros: 150_000,
+        budgetCeilingMicros: 5_000_000,
+      },
+      budgetCeilingMicros: 100_000,
+    });
+    expect(refusedClamp).toMatchObject({
+      kind: "refused",
+      code: "budget_ceiling_exceeded",
+    });
+    expect(submitCalls).toBe(0);
+
+    // Positive estimatedCostMicros within bot ceiling succeeds and consumes cumulative budget
+    const allowed = await executeBotMediaStep({
+      db,
+      ledger,
+      adapter: fakeAdapter,
+      ctx,
+      sink,
+      botId: "bot-remote-img",
+      runId: "run-remote-3",
+      seq: 0,
+      accountId: "acct-venice",
+      approvedIntentSha256: INTENT_SHA,
+      endpoint: remoteEndpoint,
+      model: "flux-pro",
+      prompt: "remote image with estimate",
+      params: { kind: "image", estimatedCostMicros: 60_000 },
+      budgetCeilingMicros: 100_000,
+    });
+    expect(allowed.kind).toBe("sync");
+    if (allowed.kind === "sync") {
+      expect(allowed.stored.sha256).toBe(pngSha);
+    }
+    expect(submitCalls).toBe(1);
+    expect(ledger.getBudgetUsage("bot-remote-img")).toEqual({
+      confirmedCostMicros: 60_000,
+      pendingCostMicros: 0,
+      totalCostMicros: 60_000,
+    });
+  });
+
+  it("refuses to persist remoteJobId echoing secret and marks effect uncertain", async () => {
+    const secret = "sk-echo-media-step-secret-999";
+    const db = new DatabaseSync(":memory:");
+    const ledger = new MediaSlotLedger({ db, nowMs: () => 1_700_000_000_000 });
+    const vault = createDiskArtifactVault(createTempDir());
+    const tmpDir = createTempDir();
+    const sink = createMediaArtifactSink({ vault, tmpDir });
+    const endpoint = "http://127.0.0.1:9999/api/v1";
+    const ctx = createMediaAdapterContext({
+      endpoint,
+      authorization: `Bearer ${secret}`,
+      allowLoopback: true,
+      tmpDir,
+    });
+    const echoAdapter: MediaAdapter = {
+      id: "echo",
+      kinds: ["video"],
+      async submit() {
+        return { kind: "queued", remoteJobId: `job-${secret}` };
+      },
+      async poll() {
+        return { status: "pending" };
+      },
+    };
+
+    const res = await executeBotMediaStep({
+      db,
+      ledger,
+      adapter: echoAdapter,
+      ctx,
+      sink,
+      botId: "bot-echo",
+      runId: "run-echo-1",
+      seq: 0,
+      accountId: "acct-echo",
+      approvedIntentSha256: INTENT_SHA,
+      endpoint,
+      model: "echo-vid",
+      prompt: "secret echo test",
+      params: { kind: "video" },
+      budgetCeilingMicros: 500_000,
+    });
+
+    expect(res.kind).toBe("uncertain");
+    if (res.kind === "uncertain") {
+      expect(res.code).toBe("secret_echoed_in_response");
+      const row = ledger.getEffect(res.effectId);
+      expect(row?.state).toBe("uncertain");
+      expect(row?.remoteJobId).toBeNull();
     }
   });
 });

@@ -1,13 +1,14 @@
 import { rmSync } from "node:fs";
 import { HttpEndpointGateError } from "../../security/http-endpoint-gate";
-import type {
-  MediaAdapter,
-  MediaAdapterContext,
-  MediaAdapterJob,
-  MediaAdapterRequest,
-  MediaArtifactSink,
-  MediaPollResult,
-  MediaSubmitResult,
+import {
+  assertMetadataFreeOfSecrets,
+  type MediaAdapter,
+  type MediaAdapterContext,
+  type MediaAdapterJob,
+  type MediaAdapterRequest,
+  type MediaArtifactSink,
+  type MediaPollResult,
+  type MediaSubmitResult,
 } from "./media-adapter";
 
 const VENICE_IMAGE_JSON_MAX_BYTES = 32 * 1024 * 1024;
@@ -202,10 +203,12 @@ async function submitVeniceImage(
       expectedSha256: res.sha256,
       contentType: res.contentType,
     });
+    const receiptId = deriveReceiptId(res.headers, null, stored.sha256);
+    assertMetadataFreeOfSecrets(receiptId, ctx.knownSecrets, "receiptId");
     return {
       kind: "sync",
       stored,
-      receiptId: deriveReceiptId(res.headers, null, stored.sha256),
+      receiptId,
     };
   }
 
@@ -218,10 +221,12 @@ async function submitVeniceImage(
     base64,
     contentType: "image/png",
   });
+  const receiptId = deriveReceiptId(res.headers, asRecord(res.body), stored.sha256);
+  assertMetadataFreeOfSecrets(receiptId, ctx.knownSecrets, "receiptId");
   return {
     kind: "sync",
     stored,
-    receiptId: deriveReceiptId(res.headers, asRecord(res.body), stored.sha256),
+    receiptId,
   };
 }
 
@@ -261,7 +266,16 @@ async function submitVeniceVideo(
   if (!queueId) {
     throw new Error("Venice video queue response missing queue_id");
   }
-  return { kind: "queued", remoteJobId: queueId };
+  assertMetadataFreeOfSecrets(queueId, ctx.knownSecrets, "remoteJobId");
+  const downloadUrl = obj ? readNonEmptyString(obj.download_url, 2048) : null;
+  if (downloadUrl) {
+    assertMetadataFreeOfSecrets(downloadUrl, ctx.knownSecrets, "downloadUrl");
+  }
+  return {
+    kind: "queued",
+    remoteJobId: queueId,
+    ...(downloadUrl ? { downloadUrl } : {}),
+  };
 }
 
 async function pollVeniceVideo(
@@ -314,10 +328,6 @@ async function pollVeniceVideo(
   }
 
   const downloadUrl = readNonEmptyString(obj.download_url, 2048);
-  if (downloadUrl) {
-    return { status: "ready_url", downloadUrl };
-  }
-
   const status = typeof obj.status === "string" ? obj.status.trim().toLowerCase() : "";
   if (
     status === "failed" ||
@@ -328,6 +338,25 @@ async function pollVeniceVideo(
   ) {
     const code = sanitizeCode(obj.error_code ?? obj.code, `venice_${status}`);
     return { status: "failed", code };
+  }
+
+  if (
+    status === "completed" ||
+    status === "complete" ||
+    status === "succeeded" ||
+    status === "done"
+  ) {
+    const resolvedUrl = downloadUrl ?? job.downloadUrl ?? null;
+    if (resolvedUrl) {
+      assertMetadataFreeOfSecrets(resolvedUrl, ctx.knownSecrets, "downloadUrl");
+      return { status: "ready_url", downloadUrl: resolvedUrl };
+    }
+    return { status: "failed", code: "venice_completed_without_media" };
+  }
+
+  if (downloadUrl) {
+    assertMetadataFreeOfSecrets(downloadUrl, ctx.knownSecrets, "downloadUrl");
+    return { status: "ready_url", downloadUrl };
   }
 
   if (

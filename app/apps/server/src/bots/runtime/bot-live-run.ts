@@ -26,6 +26,7 @@ import { publishGenUiBlocksFromOutput } from "../genui/genui-publish";
 import { extractGenUiBlocks } from "../genui/genui-store";
 import type { FakeHarness, FakeHarnessScriptEvent } from "../harness/fake-harness";
 import {
+  assertMetadataFreeOfSecrets,
   createMediaAdapterContext,
   createMediaArtifactSink,
   type MediaAdapterRegistry,
@@ -228,6 +229,7 @@ export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
   readonly timeoutMs?: number;
   readonly codingDelegation?: BotCodingDelegationOptions;
   readonly media?: BotMediaExecutionOptions;
+  readonly dryRun?: boolean;
   readonly gitSha?: string;
 }
 
@@ -2069,6 +2071,15 @@ export async function executeBotRunLive(
           },
         ];
 
+  if (opts.dryRun === true && plannedSteps.some((step) => step.slot === "bot_media")) {
+    return {
+      ok: false,
+      status: 400,
+      code: "dry_run_media_step_forbidden",
+      message: "Read-only dry-run cannot execute paid bot_media route steps",
+    };
+  }
+
   const vault: ArtifactVault = opts.vault ?? new MemoryArtifactVault();
   const runtime = createBotRunRuntime(db, vault, nowFn);
   const runId = opts.runId?.trim() || `run_${randomUUID().replaceAll("-", "")}`;
@@ -2184,7 +2195,10 @@ export async function executeBotRunLive(
 
     const modelExecutor = opts.modelExecutor;
     const stepId = `step_${randomUUID().replaceAll("-", "")}`;
-    const firstStepKind = plannedSteps[0]?.slot === "bot_media" ? "tool" : "llm_turn";
+    const firstIsMedia = plannedSteps[0]?.slot === "bot_media";
+    const firstStepKind = firstIsMedia ? "tool" : "llm_turn";
+    const firstStepActionClass = firstIsMedia ? "write_external" : "read_local";
+    const firstStepSideEffect = firstIsMedia;
     const existingRun = runtime.getRun(runId);
     if (
       !existingRun &&
@@ -2200,6 +2214,8 @@ export async function executeBotRunLive(
         chainId,
         stepId,
         stepKind: firstStepKind,
+        actionClass: firstStepActionClass,
+        sideEffect: firstStepSideEffect,
         actorId,
         prompt,
         projectId,
@@ -2238,8 +2254,8 @@ export async function executeBotRunLive(
           stepId,
           runId,
           kind: firstStepKind,
-          actionClass: "read_local",
-          sideEffect: false,
+          actionClass: firstStepActionClass,
+          sideEffect: firstStepSideEffect,
           inputSha256: sha256Hex(effectivePrompt),
         });
         runtime.startStep(stepId);
@@ -2386,7 +2402,8 @@ export async function executeBotRunLive(
           nextSlot: stepPlan.slot,
         });
         activeStepId = `step_${randomUUID().replaceAll("-", "")}`;
-        const nextStepKind = stepPlan.slot === "bot_media" ? "tool" : "llm_turn";
+        const nextIsMedia = stepPlan.slot === "bot_media";
+        const nextStepKind = nextIsMedia ? "tool" : "llm_turn";
         const nextStepPrep = runInSavepointTx(db, () => {
           const current = runtime.requireRun(runId);
           if (TERMINAL_BOT_RUN_STATES.has(current.state)) {
@@ -2456,8 +2473,8 @@ export async function executeBotRunLive(
             stepId: activeStepId,
             runId,
             kind: nextStepKind,
-            actionClass: "read_local",
-            sideEffect: false,
+            actionClass: nextIsMedia ? "write_external" : "read_local",
+            sideEffect: nextIsMedia,
             inputSha256: sha256Hex(activeStepPrompt),
           });
           runtime.startStep(activeStepId);
@@ -2497,6 +2514,9 @@ export async function executeBotRunLive(
       if (stepPlan.slot === "bot_media") {
         let mediaResult: Awaited<ReturnType<typeof executeBotMediaStep>>;
         let mediaParams: ReturnType<typeof BotMediaStepParamsSchema.parse>;
+        let mediaBindingRecord: ReturnType<typeof botStore.getProviderBinding> = null;
+        let mediaLedger: MediaSlotLedger | null = null;
+        let mediaKnownSecrets: string[] = [];
         try {
           if (!stepPlan.bindingId) {
             throw new BotModelExecutionError(
@@ -2521,6 +2541,7 @@ export async function executeBotRunLive(
               `bot_media step requires an 'http-media' binding with adapter and endpoint`,
             );
           }
+          mediaBindingRecord = bindingRecord;
           mediaParams = BotMediaStepParamsSchema.parse(JSON.parse(stepPlan.paramsJson));
           if (mediaParams.kind === "video" && stepIdx < plannedSteps.length - 1) {
             throw new BotModelExecutionError(
@@ -2569,6 +2590,7 @@ export async function executeBotRunLive(
           }
           const allowedHosts = opts.media?.settings?.().providers?.httpEndpointHosts ?? [];
           const knownSecrets = apiKey !== null ? [apiKey] : [];
+          mediaKnownSecrets = knownSecrets;
           const mediaCtx = createMediaAdapterContext({
             endpoint: bindingRecord.endpoint,
             ...(apiKey !== null ? { authorization: `Bearer ${apiKey}` } : {}),
@@ -2593,6 +2615,7 @@ export async function executeBotRunLive(
             probeMp4,
           });
           const ledger = opts.media?.ledger ?? new MediaSlotLedger({ db, nowMs: nowFn });
+          mediaLedger = ledger;
           const approvedIntentSha256 = sha256Hex(
             JSON.stringify([bot.botId, runId, stepPlan.seq, stepPlan.stepKey, prompt]),
           );
@@ -2623,12 +2646,46 @@ export async function executeBotRunLive(
         }
 
         if (mediaResult.kind === "queued") {
+          try {
+            assertMetadataFreeOfSecrets(mediaResult.remoteJobId, mediaKnownSecrets, "remoteJobId");
+            if (mediaResult.downloadUrl) {
+              assertMetadataFreeOfSecrets(
+                mediaResult.downloadUrl,
+                mediaKnownSecrets,
+                "downloadUrl",
+              );
+            }
+          } catch (err) {
+            const currentEffect = mediaLedger?.getEffect(mediaResult.effectId);
+            if (
+              currentEffect &&
+              (currentEffect.state === "submitted" || currentEffect.state === "reserved")
+            ) {
+              mediaLedger?.markUncertain(mediaResult.effectId, { nowMs: nowFn() });
+            }
+            return failStepExecution(err);
+          }
+
           const queuedOutcome = runInSavepointTx(db, () => {
             const current = runtime.requireRun(runId);
             if (TERMINAL_BOT_RUN_STATES.has(current.state)) {
+              const currentEffect = mediaLedger?.getEffect(mediaResult.effectId);
+              if (
+                currentEffect &&
+                (currentEffect.state === "submitted" || currentEffect.state === "reserved")
+              ) {
+                mediaLedger?.markUncertain(mediaResult.effectId, { nowMs: nowFn() });
+              }
               return { kind: "terminal" as const, run: current };
             }
             if (isEstopFlagActive(db) || abortController.signal.aborted) {
+              const currentEffect = mediaLedger?.getEffect(mediaResult.effectId);
+              if (
+                currentEffect &&
+                (currentEffect.state === "submitted" || currentEffect.state === "reserved")
+              ) {
+                mediaLedger?.markUncertain(mediaResult.effectId, { nowMs: nowFn() });
+              }
               const estopMessage = "Bot execution halted while E-Stop is active";
               const res = failActiveRunInTx({
                 runtime,
@@ -2650,6 +2707,20 @@ export async function executeBotRunLive(
               ),
               outputRef: `media:${mediaResult.effectId}`,
             });
+            if (mediaBindingRecord?.adapter && mediaBindingRecord.endpoint) {
+              runtime.appendEvent(runId, "media.job_submitted", {
+                effectId: mediaResult.effectId,
+                remoteJobId: mediaResult.remoteJobId,
+                adapter: mediaBindingRecord.adapter,
+                bindingId: mediaBindingRecord.bindingId,
+                endpoint: mediaBindingRecord.endpoint,
+                model: mediaBindingRecord.model,
+                authMode: mediaBindingRecord.authMode,
+                vaultRef: mediaBindingRecord.vaultRef ?? null,
+                requireAudioTrack: mediaParams.audio === true,
+                ...(mediaResult.downloadUrl ? { downloadUrl: mediaResult.downloadUrl } : {}),
+              });
+            }
             const summary = `Media job submitted (${mediaResult.remoteJobId})`;
             const waitingRun = runtime.transitionRun(runId, "WAITING_DELEGATION", {
               reasonCode: "media_job_submitted",
@@ -2706,6 +2777,11 @@ export async function executeBotRunLive(
         }
 
         if (mediaResult.kind === "sync") {
+          try {
+            assertMetadataFreeOfSecrets(mediaResult.receiptId, mediaKnownSecrets, "receiptId");
+          } catch (err) {
+            return failStepExecution(err);
+          }
           const imageDeliverableId = `deliv_img_${mediaResult.effectId.slice(0, 24)}`;
           const imageManifest = JSON.stringify({
             images: [
@@ -2721,6 +2797,19 @@ export async function executeBotRunLive(
             ],
           });
           const manifestStored = storeDeliverableArtifact(vault, imageDeliverableId, imageManifest);
+          const extReceiptDeliverableId = `deliv_ext_${mediaResult.effectId.slice(0, 24)}`;
+          const extReceiptPayload = {
+            stepId: activeStepId,
+            receiptId: mediaResult.receiptId,
+            provider: mediaBindingRecord?.adapter ?? "http-media",
+            consumedPayloadSha256: mediaResult.stored.sha256,
+            allowanceLedgerId: mediaResult.effectId,
+          };
+          const extReceiptStored = storeDeliverableArtifact(
+            vault,
+            extReceiptDeliverableId,
+            JSON.stringify(extReceiptPayload),
+          );
           const isFinalStep = stepIdx === plannedSteps.length - 1;
 
           const syncOutcome = runInSavepointTx(db, () => {
@@ -2748,6 +2837,21 @@ export async function executeBotRunLive(
               outputSha256: mediaResult.stored.sha256,
               outputRef: mediaResult.stored.vaultRef,
             });
+            runtime.registerDeliverableDraft({
+              deliverableId: extReceiptDeliverableId,
+              runId,
+              stepId: activeStepId,
+              issuer: "desk",
+              type: "external_effect",
+              vaultRef: extReceiptStored.vaultRef,
+              artifactSha256: extReceiptStored.sha256,
+              required: true,
+              signoffRequired: false,
+            });
+            runtime.validateDeliverable(extReceiptDeliverableId, {
+              trustedCommitReceipt: extReceiptPayload,
+            });
+            runtime.sealDeliverable(extReceiptDeliverableId, mediaResult.receiptId);
             runtime.registerDeliverableDraft({
               deliverableId: imageDeliverableId,
               runId,
