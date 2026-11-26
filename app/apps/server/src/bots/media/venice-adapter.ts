@@ -12,7 +12,26 @@ import {
 } from "./media-adapter";
 
 const VENICE_IMAGE_JSON_MAX_BYTES = 32 * 1024 * 1024;
-const SAFE_CODE_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
+
+export type VenicePollFailureCode =
+  | "venice_failed"
+  | "venice_error"
+  | "venice_cancelled"
+  | "venice_expired"
+  | "venice_http_4xx"
+  | "venice_invalid_poll_body"
+  | "venice_unknown_poll_status"
+  | "venice_completed_without_media"
+  | "venice_poll_unsupported_kind";
+
+export class MediaReferenceImageError extends Error {
+  readonly code = "reference_image_unavailable" as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "MediaReferenceImageError";
+  }
+}
 
 function joinEndpointUrl(baseEndpoint: string, relativePath: string): string {
   const base = baseEndpoint.trim().replace(/\/+$/, "");
@@ -32,17 +51,54 @@ function readNonEmptyString(value: unknown, maxLen = 256): string | null {
   return trimmed.length > 0 && trimmed.length <= maxLen ? trimmed : null;
 }
 
-function sanitizeCode(raw: unknown, fallback: string): string {
-  if (typeof raw === "string") {
-    const normalized = raw
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_.-]+/g, "_");
-    if (SAFE_CODE_RE.test(normalized)) {
-      return normalized;
+function mapVeniceFailureStatus(status: string): VenicePollFailureCode | null {
+  switch (status) {
+    case "failed":
+      return "venice_failed";
+    case "error":
+      return "venice_error";
+    case "cancelled":
+    case "canceled":
+      return "venice_cancelled";
+    case "expired":
+      return "venice_expired";
+    default:
+      return null;
+  }
+}
+
+function parsePositiveUsd(raw: unknown): number | null {
+  let usd: number;
+  if (typeof raw === "number") {
+    usd = raw;
+  } else if (typeof raw === "string" && /^\d+(?:\.\d+)?$/.test(raw.trim())) {
+    usd = Number(raw.trim());
+  } else {
+    return null;
+  }
+  return Number.isFinite(usd) && usd > 0 ? usd : null;
+}
+
+function extractImageModelPriceUsd(body: unknown, modelId: string): number | null {
+  const obj = asRecord(body);
+  const rawList = Array.isArray(body)
+    ? body
+    : Array.isArray(obj?.data)
+      ? obj.data
+      : Array.isArray(obj?.models)
+        ? obj.models
+        : [];
+  for (const item of rawList) {
+    const entry = asRecord(item);
+    if (!entry || entry.id !== modelId) continue;
+    const specPricing = asRecord(asRecord(asRecord(entry.model_spec)?.pricing)?.generation);
+    const directPricing = asRecord(asRecord(entry.pricing)?.generation);
+    const usd = parsePositiveUsd(specPricing?.usd) ?? parsePositiveUsd(directPricing?.usd);
+    if (usd !== null) {
+      return usd;
     }
   }
-  return fallback;
+  return null;
 }
 
 function mapClientRejection(
@@ -123,11 +179,19 @@ async function resolveReferenceImage(
   if (req.referenceImageBase64 !== undefined && req.referenceImageBase64.trim().length > 0) {
     return req.referenceImageBase64.trim();
   }
-  if (req.referenceImageSha256 !== undefined && ctx.resolveReferenceImageBase64) {
-    const resolved = await ctx.resolveReferenceImageBase64(req.referenceImageSha256);
-    if (resolved !== null && resolved.trim().length > 0) {
-      return resolved.trim();
+  if (req.referenceImageSha256 !== undefined) {
+    if (!ctx.resolveReferenceImageBase64) {
+      throw new MediaReferenceImageError(
+        `Reference image '${req.referenceImageSha256}' cannot be resolved without a vault resolver`,
+      );
     }
+    const resolved = await ctx.resolveReferenceImageBase64(req.referenceImageSha256);
+    if (resolved === null || resolved.trim().length === 0) {
+      throw new MediaReferenceImageError(
+        `Reference image '${req.referenceImageSha256}' is missing or unavailable in vault`,
+      );
+    }
+    return resolved.trim();
   }
   return undefined;
 }
@@ -295,6 +359,7 @@ async function pollVeniceVideo(
       method: "POST",
       body: payload,
       maxBytes: ctx.maxBytes,
+      ...(ctx.pollTimeoutMs !== undefined ? { headerTimeoutMs: ctx.pollTimeoutMs } : {}),
       signal: ctx.signal,
     });
   } catch (err) {
@@ -303,7 +368,7 @@ async function pollVeniceVideo(
       if (rejected.httpStatus === 429) {
         return { status: "pending" };
       }
-      return { status: "failed", code: rejected.code };
+      return { status: "failed", code: "venice_http_4xx" };
     }
     throw err;
   }
@@ -329,15 +394,19 @@ async function pollVeniceVideo(
 
   const downloadUrl = readNonEmptyString(obj.download_url, 2048);
   const status = typeof obj.status === "string" ? obj.status.trim().toLowerCase() : "";
+  const failureCode = mapVeniceFailureStatus(status);
+  if (failureCode !== null) {
+    return { status: "failed", code: failureCode };
+  }
+
   if (
-    status === "failed" ||
-    status === "error" ||
-    status === "cancelled" ||
-    status === "canceled" ||
-    status === "expired"
+    status === "processing" ||
+    status === "queued" ||
+    status === "pending" ||
+    status === "in_progress" ||
+    status === "running"
   ) {
-    const code = sanitizeCode(obj.error_code ?? obj.code, `venice_${status}`);
-    return { status: "failed", code };
+    return { status: "pending" };
   }
 
   if (
@@ -354,19 +423,14 @@ async function pollVeniceVideo(
     return { status: "failed", code: "venice_completed_without_media" };
   }
 
-  if (downloadUrl) {
+  if (status.length === 0 && downloadUrl) {
     assertMetadataFreeOfSecrets(downloadUrl, ctx.knownSecrets, "downloadUrl");
     return { status: "ready_url", downloadUrl };
   }
 
   if (
-    status === "processing" ||
-    status === "queued" ||
-    status === "pending" ||
-    status === "in_progress" ||
-    status === "running" ||
-    typeof obj.average_execution_time === "number" ||
-    typeof obj.execution_duration === "number"
+    status.length === 0 &&
+    (typeof obj.average_execution_time === "number" || typeof obj.execution_duration === "number")
   ) {
     return { status: "pending" };
   }
@@ -380,8 +444,13 @@ export function createVeniceMediaAdapter(): MediaAdapter {
     kinds: ["image", "video"] as const,
 
     async quote(req, ctx) {
-      if (req.kind !== "video") {
-        return { costMicros: 0 };
+      if (req.kind === "image") {
+        const res = await ctx.http.json(joinEndpointUrl(req.endpoint, "/models?type=image"), {
+          method: "GET",
+          signal: ctx.signal,
+        });
+        const usd = extractImageModelPriceUsd(res.body, req.model);
+        return { costMicros: usd !== null ? Math.ceil(usd * 1_000_000) : 0 };
       }
       const payload: Record<string, unknown> = {
         model: req.model,

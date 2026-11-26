@@ -3593,6 +3593,21 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           404,
         );
       }
+      if (
+        botStore
+          .resolveBotRouteSteps(botId, resolvedRoutineId)
+          .some((step) => step.slot === "bot_media")
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "dry_run_media_step_forbidden",
+              message: "Read-only dry-run cannot execute paid bot_media route steps",
+            },
+          },
+          400,
+        );
+      }
 
       const cursorRow = hasTable(db, "bot_watch_cursors")
         ? (db

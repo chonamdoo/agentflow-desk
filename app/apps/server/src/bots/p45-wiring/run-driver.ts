@@ -78,6 +78,30 @@ const MEDIA_JOB_ESTOP_CANCEL_TIMEOUT_MS = 2_000;
 const MEDIA_JOB_BACKOFF_BASE_MS = 2_000;
 const MEDIA_JOB_BACKOFF_MAX_MS = 30_000;
 
+const ALLOWED_MEDIA_POLL_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "venice_failed",
+  "venice_error",
+  "venice_cancelled",
+  "venice_expired",
+  "venice_http_4xx",
+  "venice_invalid_poll_body",
+  "venice_unknown_poll_status",
+  "venice_completed_without_media",
+  "venice_poll_unsupported_kind",
+  "missing_remote_job_id",
+  "media_binding_snapshot_missing",
+  "media_binding_mutated",
+  "media_binding_unavailable",
+  "poll_exception",
+  "provider_job_failed",
+  "media_job_failed",
+]);
+
+function normalizeMediaPollFailureCode(rawCode: string): string {
+  const normalized = rawCode.trim().toLowerCase();
+  return ALLOWED_MEDIA_POLL_FAILURE_CODES.has(normalized) ? normalized : "media_job_failed";
+}
+
 export interface WorkflowHandoffDispatchEvent {
   readonly handoffId: string;
   readonly workflowRunId: string;
@@ -333,7 +357,7 @@ export class P45RunDriver {
   private readonly media?: BotMediaExecutionOptions;
   private readonly mediaJobBackoff = new Map<
     string,
-    { readonly nextPollAtMs: number; readonly attempts: number }
+    { readonly nextPollAtMs: number; readonly lastPolledAtMs: number; readonly attempts: number }
   >();
   private readonly verifiedMediaHeaders = new Map<
     string,
@@ -948,6 +972,7 @@ export class P45RunDriver {
     );
     this.mediaJobBackoff.set(effectId, {
       nextPollAtMs: nowMs + delayMs,
+      lastPolledAtMs: nowMs,
       attempts,
     });
   }
@@ -1191,6 +1216,42 @@ export class P45RunDriver {
         const currentEffect = ledger.getEffect(effect.effectId);
         if (currentEffect?.state !== "submitted") {
           return null;
+        }
+        if (hasDriverTable(this.db, "bot_runs")) {
+          const preRun = this.runRuntime.getRun(effect.runId);
+          if (!preRun || TERMINAL_BOT_RUN_STATES.has(preRun.state)) {
+            ledger.markUncertain(effect.effectId, { nowMs: commitCheckNowMs });
+            return null;
+          }
+          if (hasDriverTable(this.db, "bots")) {
+            const botBeforeCommit = this.botStore.getBot(preRun.botId);
+            if (botBeforeCommit && botBeforeCommit.policyEpoch !== preRun.policyEpoch) {
+              ledger.markUncertain(effect.effectId, { nowMs: commitCheckNowMs });
+              const previousState = preRun.state;
+              const epochPayload = {
+                effectId: effect.effectId,
+                remoteJobId: effect.remoteJobId,
+                runPolicyEpoch: preRun.policyEpoch,
+                botPolicyEpoch: botBeforeCommit.policyEpoch,
+                autoRetryAllowed: false,
+              };
+              const paused =
+                preRun.state === "NEEDS_YOU"
+                  ? preRun
+                  : this.runRuntime.transitionRun(effect.runId, "NEEDS_YOU", {
+                      reasonCode: "policy_epoch_changed",
+                      metadata: epochPayload,
+                    });
+              this.runRuntime.appendEvent(effect.runId, "media.policy_epoch_changed", epochPayload);
+              return {
+                previousState,
+                runState: paused.state,
+                botId: paused.botId,
+                reason: "policy_epoch_changed",
+                validationPassed: false,
+              };
+            }
+          }
         }
         ledger.markCommitted(effect.effectId, {
           remoteReceiptId: ready.receiptId,
@@ -1465,7 +1526,12 @@ export class P45RunDriver {
     }
 
     let polled = 0;
-    for (const effect of activeEffects.slice(0, limit)) {
+    const dueCandidates: Array<{
+      readonly effect: MediaSlotEffectRow;
+      readonly lastPolledAtMs: number;
+    }> = [];
+
+    for (const effect of activeEffects) {
       if (this.estop.isEstopped()) {
         break;
       }
@@ -1505,6 +1571,46 @@ export class P45RunDriver {
 
       const backoff = this.mediaJobBackoff.get(effect.effectId);
       if (backoff && nowMs < backoff.nextPollAtMs) {
+        continue;
+      }
+      dueCandidates.push({
+        effect,
+        lastPolledAtMs: backoff?.lastPolledAtMs ?? 0,
+      });
+    }
+
+    dueCandidates.sort((a, b) => {
+      if (a.lastPolledAtMs !== b.lastPolledAtMs) {
+        return a.lastPolledAtMs - b.lastPolledAtMs;
+      }
+      if (a.effect.updatedAt !== b.effect.updatedAt) {
+        return a.effect.updatedAt - b.effect.updatedAt;
+      }
+      return a.effect.effectId.localeCompare(b.effect.effectId);
+    });
+
+    for (const candidate of dueCandidates.slice(0, Math.max(0, limit))) {
+      if (this.estop.isEstopped()) {
+        break;
+      }
+      const effect = candidate.effect;
+      const nowMs = this.clock.nowMs();
+      const elapsedMs = nowMs - effect.updatedAt;
+      const remainingDeadlineMs = Math.max(0, effect.updatedAt + this.mediaJobDeadlineMs - nowMs);
+      if (remainingDeadlineMs <= 0) {
+        this.markMediaEffectUncertainAndPauseRun(effect, {
+          nowMs,
+          reasonCode: "media_job_deadline_exceeded",
+          eventType: "media.job_deadline_exceeded",
+          eventPayload: {
+            effectId: effect.effectId,
+            remoteJobId: effect.remoteJobId,
+            deadlineMs: this.mediaJobDeadlineMs,
+            elapsedMs,
+            autoRetryAllowed: false,
+          },
+        });
+        polled += 1;
         continue;
       }
 
@@ -1554,7 +1660,7 @@ export class P45RunDriver {
         eventPayload: {
           effectId: effect.effectId,
           remoteJobId: effect.remoteJobId,
-          code: result.code,
+          code: normalizeMediaPollFailureCode(result.code),
           effectState: "uncertain",
           autoRetryAllowed: false,
         },

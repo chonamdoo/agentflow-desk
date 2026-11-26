@@ -14,7 +14,6 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { chmod, lstat, rename } from "node:fs/promises";
@@ -271,6 +270,7 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
     put(content: Buffer | string): ArtifactVaultBlob;
     putFile(tmpPath: string, expectedSha256?: string): Promise<DiskArtifactVaultFileResult>;
     verifyFile(vaultRef: string): Promise<DiskArtifactVaultVerifiedFile | null>;
+    readHeaderBytes(vaultRef: string): DiskArtifactVaultVerifiedFile | null;
   } {
   const baseDir = resolve(homeDir, "deliverables", "sha256");
   mkdirSync(baseDir, { recursive: true });
@@ -418,17 +418,31 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
     }
   };
 
+  const readHeaderBytes = (vaultRef: string): DiskArtifactVaultVerifiedFile | null => {
+    const expectedSha = parseExpectedSha(vaultRef);
+    if (!expectedSha) return null;
+    const target = join(baseDir, expectedSha);
+    if (!existsSync(target)) return null;
+    const st = lstatSync(target);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const { sha256, headerBytes } = hashFileSyncBounded(target);
+    if (sha256 !== expectedSha) return null;
+    return { vaultRef, sha256, bytes: st.size, headerBytes };
+  };
+
   const get = (vaultRef: string): (ArtifactVaultBlob & P45ArtifactVaultBlob) | null => {
     const expectedSha = parseExpectedSha(vaultRef);
     if (!expectedSha) return null;
     const target = join(baseDir, expectedSha);
     if (!existsSync(target)) return null;
-    const st = statSync(target);
-    if (!st.isFile()) return null;
+    const st = lstatSync(target);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
     if (st.size > MAX_SYNC_VAULT_GET_FULL_BYTES) {
-      const { sha256, headerBytes } = hashFileSyncBounded(target);
-      if (sha256 !== expectedSha) return null;
-      return { vaultRef, bytes: headerBytes, sha256 };
+      const err = new Error(
+        `artifact_too_large_for_memory_read: Artifact '${vaultRef}' (${st.size} bytes) exceeds ${MAX_SYNC_VAULT_GET_FULL_BYTES} byte sync read limit`,
+      ) as Error & { code: string };
+      err.code = "artifact_too_large_for_memory_read";
+      throw err;
     }
     const bytes = readFileSync(target);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -436,7 +450,7 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
     return { vaultRef, bytes, sha256 };
   };
 
-  return { put, putFile, verifyFile, get };
+  return { put, putFile, verifyFile, readHeaderBytes, get };
 }
 
 export function createRealVaultOpaqueFillAdapter(opts: {

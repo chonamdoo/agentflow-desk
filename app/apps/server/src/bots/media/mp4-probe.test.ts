@@ -248,4 +248,40 @@ describe("mp4-probe", () => {
       expect((err as Mp4ProbeError).code).toBe("missing_media_samples");
     }
   });
+
+  it("rejects MP4 with 1-byte mdat and 16-byte video samples in both bytes and file paths, and rejects truncated audio samples", async () => {
+    const oneByteMdat = buildSyntheticMp4({
+      mdatPayloadBytes: 1,
+      videoSampleSize: 16,
+      videoSampleCount: 1,
+      hasAudioTrack: false,
+    });
+    try {
+      probeMp4Bytes(oneByteMdat);
+      expect.unreachable("Expected missing_media_samples for 1-byte mdat with 16-byte sample");
+    } catch (err) {
+      expect(err).toBeInstanceOf(Mp4ProbeError);
+      expect((err as Mp4ProbeError).code).toBe("missing_media_samples");
+    }
+
+    const dir = createTempDir();
+    const filePath = join(dir, "one-byte-mdat.mp4");
+    writeFileSync(filePath, oneByteMdat);
+    await expect(probeMp4File(filePath)).rejects.toMatchObject({
+      name: "Mp4ProbeError",
+      code: "missing_media_samples",
+    });
+
+    const truncatedAudioMp4 = buildSyntheticMp4({
+      videoSampleSize: 16,
+      videoSampleCount: 2,
+      hasAudioTrack: true,
+      audioSampleSize: 16,
+      audioSampleCount: 2,
+      mdatPayloadBytes: 40,
+    });
+    const probedTruncatedAudio = probeMp4Bytes(truncatedAudioMp4);
+    expect(probedTruncatedAudio.hasAudioTrack).toBe(false);
+    expect(probedTruncatedAudio.audioCodec).toBeUndefined();
+  });
 });

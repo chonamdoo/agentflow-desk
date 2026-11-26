@@ -349,7 +349,7 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
     const poller: MediaJobPollerPort = {
       async pollEffect(): Promise<MediaJobPollResult> {
         pollCalls += 1;
-        return { status: "failed", code: "render_moderation_failed" };
+        return { status: "failed", code: "venice_failed" };
       },
     };
 
@@ -376,7 +376,7 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
       .filter((ev) => ev.type === "media.job_failed");
     expect(failEvents).toHaveLength(1);
     expect(JSON.parse(failEvents[0]?.payloadJson ?? "{}")).toMatchObject({
-      code: "render_moderation_failed",
+      code: "venice_failed",
       effectState: "uncertain",
       autoRetryAllowed: false,
     });
@@ -667,7 +667,7 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
 
     // 3. Local validation fails (requireAudioTrack=true, hasAudioTrack=false) -> NEEDS_YOU & skip /video/complete
     createRunInState(h.runtime, "run-validation-fail", "WAITING_DELEGATION");
-    const valFailEffect = reserveAndSubmitVideo(h.ledger, {
+    reserveAndSubmitVideo(h.ledger, {
       runId: "run-validation-fail",
       tag: "val-fail",
       remoteJobId: "q-val-fail",
@@ -793,5 +793,133 @@ describe("P45RunDriver single-timer media job poller & recovery", () => {
     expect(h.ledger.getEffect(lateEffect.effectId)?.state).toBe("uncertain");
     expect(h.runtime.getRun("run-late-complete")?.state).toBe("NEEDS_YOU");
     expect(lateCleanupCalls).toBe(0);
+  });
+
+  it("sanitizes unallowlisted failure codes to media_job_failed, polls the 26th job fairly when 25 jobs are in backoff, and pauses at NEEDS_YOU on policyEpoch drift instead of creating AWAITING_SIGNOFF", async () => {
+    const h = setupHarness();
+
+    createRunInState(h.runtime, "run-unallowlisted-code", "WAITING_DELEGATION");
+    reserveAndSubmitVideo(h.ledger, {
+      runId: "run-unallowlisted-code",
+      tag: "unallowlisted",
+      remoteJobId: "q-unallowlisted",
+      estimatedCostMicros: 10_000,
+      nowMs: h.getNow(),
+    });
+
+    createRunInState(h.runtime, "run-epoch-drift", "WAITING_DELEGATION");
+    const driftEffect = reserveAndSubmitVideo(h.ledger, {
+      runId: "run-epoch-drift",
+      tag: "epoch-drift",
+      remoteJobId: "q-epoch-drift",
+      estimatedCostMicros: 10_000,
+      nowMs: h.getNow(),
+    });
+    const driftMp4 = h.vault.put("sha256:drift-mp4", makeFakeMp4Bytes("drift-mp4"));
+    let driftCleanupCalls = 0;
+
+    h.db
+      .prepare("UPDATE bots SET policy_epoch = policy_epoch + 1 WHERE bot_id = ?")
+      .run("bot-media-1");
+
+    const jobIds: string[] = [];
+    for (let i = 1; i <= 26; i += 1) {
+      const runId = `run-fair-${i}`;
+      createRunInState(h.runtime, runId, "WAITING_DELEGATION");
+      h.db.prepare("UPDATE bot_runs SET policy_epoch = 2 WHERE run_id = ?").run(runId);
+      const remoteJobId = `q-fair-${String(i).padStart(2, "0")}`;
+      jobIds.push(remoteJobId);
+      reserveAndSubmitVideo(h.ledger, {
+        runId,
+        tag: `fair-${i}`,
+        remoteJobId,
+        estimatedCostMicros: 10_000,
+        nowMs: h.getNow() + i,
+      });
+    }
+
+    const fair26Mp4 = h.vault.put("sha256:fair-26", makeFakeMp4Bytes("fair-26"));
+    const polledOrder: string[] = [];
+    const poller: MediaJobPollerPort = {
+      async pollEffect(row): Promise<MediaJobPollResult> {
+        const remoteId = row.remoteJobId ?? "";
+        polledOrder.push(remoteId);
+        if (remoteId === "q-unallowlisted") {
+          return { status: "failed", code: "raw_secret_echo_error_999" };
+        }
+        if (remoteId === "q-epoch-drift") {
+          return {
+            status: "ready",
+            artifactSha256: driftMp4.sha256,
+            bytes: driftMp4.bytes.byteLength,
+            vaultRef: driftMp4.vaultRef,
+            receiptId: "rcpt-drift",
+            requireAudioTrack: false,
+            payload: {
+              durationSec: 5,
+              width: 1280,
+              height: 720,
+              videoCodec: "h264",
+              fps: 24,
+              hasAudioTrack: false,
+            },
+            completeCleanup: async () => {
+              driftCleanupCalls += 1;
+            },
+          };
+        }
+        if (remoteId === "q-fair-26") {
+          return {
+            status: "ready",
+            artifactSha256: fair26Mp4.sha256,
+            bytes: fair26Mp4.bytes.byteLength,
+            vaultRef: fair26Mp4.vaultRef,
+            receiptId: "rcpt-fair-26",
+            requireAudioTrack: false,
+            payload: {
+              durationSec: 5,
+              width: 1280,
+              height: 720,
+              videoCodec: "h264",
+              fps: 24,
+              hasAudioTrack: false,
+            },
+          };
+        }
+        return { status: "pending" };
+      },
+    };
+
+    const driver = new P45RunDriver({
+      db: h.db,
+      vault: h.vault,
+      clock: { nowMs: h.getNow },
+      mediaSlotLedger: h.ledger,
+      mediaJobPoller: poller,
+    });
+
+    const tick1 = await driver.drainOnce();
+    expect(tick1.polledMediaJobs).toBe(25);
+
+    const failEvents = h.runtime
+      .listRunEvents("run-unallowlisted-code")
+      .filter((ev) => ev.type === "media.job_failed");
+    expect(failEvents).toHaveLength(1);
+    expect(JSON.parse(failEvents[0]?.payloadJson ?? "{}")).toMatchObject({
+      code: "media_job_failed",
+    });
+
+    expect(h.ledger.getEffect(driftEffect.effectId)?.state).toBe("uncertain");
+    expect(h.runtime.getRun("run-epoch-drift")?.state).toBe("NEEDS_YOU");
+    expect(driftCleanupCalls).toBe(0);
+    const driftApprovals = h.db
+      .prepare("SELECT COUNT(*) AS cnt FROM bot_approvals WHERE run_id = ?")
+      .get("run-epoch-drift") as { cnt: number };
+    expect(driftApprovals.cnt).toBe(0);
+
+    const tick2 = await driver.drainOnce();
+    expect(tick2.polledMediaJobs).toBe(3);
+    expect(polledOrder).toContain("q-fair-26");
+    expect(h.runtime.getRun("run-fair-26")?.state).toBe("AWAITING_SIGNOFF");
   });
 });

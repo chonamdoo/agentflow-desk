@@ -90,7 +90,14 @@ interface ParsedStts {
 
 interface ParsedStsz {
   readonly sampleCount: number;
+  readonly uniformSampleSize: number;
+  readonly sampleSizes: Uint32Array | null;
   readonly nonZeroSampleCount: number;
+}
+
+interface ParsedStscEntry {
+  readonly firstChunk: number;
+  readonly samplesPerChunk: number;
 }
 
 interface ByteRange {
@@ -106,6 +113,7 @@ interface ParsedTrack {
   readonly stsd: ParsedStsd | null;
   readonly stts: ParsedStts | null;
   readonly stsz: ParsedStsz | null;
+  readonly stsc: readonly ParsedStscEntry[] | null;
   readonly chunkOffsets: readonly number[];
 }
 
@@ -339,22 +347,56 @@ function parseStsz(buf: Uint8Array, start: number, end: number): ParsedStsz {
   const sampleSize = readUint32BE(buf, start + 4);
   const sampleCount = readUint32BE(buf, start + 8);
   if (sampleCount === 0) {
-    return { sampleCount: 0, nonZeroSampleCount: 0 };
+    return {
+      sampleCount: 0,
+      uniformSampleSize: sampleSize,
+      sampleSizes: null,
+      nonZeroSampleCount: 0,
+    };
   }
   if (sampleSize > 0) {
-    return { sampleCount, nonZeroSampleCount: sampleCount };
+    return {
+      sampleCount,
+      uniformSampleSize: sampleSize,
+      sampleSizes: null,
+      nonZeroSampleCount: sampleCount,
+    };
   }
   const required = 12 + sampleCount * 4;
   if (required > len) {
     throw new Mp4ProbeError("invalid_box", "Truncated stsz entry table");
   }
+  const sampleSizes = new Uint32Array(sampleCount);
   let nonZeroSampleCount = 0;
   for (let i = 0; i < sampleCount; i += 1) {
-    if (readUint32BE(buf, start + 12 + i * 4) > 0) {
+    const size = readUint32BE(buf, start + 12 + i * 4);
+    sampleSizes[i] = size;
+    if (size > 0) {
       nonZeroSampleCount += 1;
     }
   }
-  return { sampleCount, nonZeroSampleCount };
+  return { sampleCount, uniformSampleSize: 0, sampleSizes, nonZeroSampleCount };
+}
+
+function parseStsc(buf: Uint8Array, start: number, end: number): readonly ParsedStscEntry[] {
+  const len = end - start;
+  if (len < 8) {
+    throw new Mp4ProbeError("invalid_box", "Truncated stsc box");
+  }
+  const entryCount = readUint32BE(buf, start + 4);
+  const required = 8 + entryCount * 12;
+  if (required > len) {
+    throw new Mp4ProbeError("invalid_box", "Truncated stsc entry table");
+  }
+  const entries: ParsedStscEntry[] = [];
+  for (let i = 0; i < entryCount; i += 1) {
+    const entryOffset = start + 8 + i * 12;
+    entries.push({
+      firstChunk: readUint32BE(buf, entryOffset),
+      samplesPerChunk: readUint32BE(buf, entryOffset + 4),
+    });
+  }
+  return entries;
 }
 
 function parseStco(buf: Uint8Array, start: number, end: number): readonly number[] {
@@ -391,38 +433,99 @@ function parseCo64(buf: Uint8Array, start: number, end: number): readonly number
   return offsets;
 }
 
+function isRangeContainedInMdat(
+  chunkStart: number,
+  chunkEnd: number,
+  mdatRanges: readonly ByteRange[],
+): boolean {
+  for (const range of mdatRanges) {
+    if (chunkStart >= range.start && chunkEnd <= range.end) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasValidTrackSampleData(
   track: ParsedTrack,
   fileBytes: number,
   mdatRanges: readonly ByteRange[],
 ): boolean {
-  if (!track.stsz || track.stsz.nonZeroSampleCount < 1) {
+  const stsz = track.stsz;
+  const stsc = track.stsc;
+  if (!stsz || stsz.nonZeroSampleCount < 1 || stsz.sampleCount < 1) {
     return false;
   }
-  if (track.chunkOffsets.length < 1 || mdatRanges.length < 1) {
+  if (!stsc || stsc.length < 1 || track.chunkOffsets.length < 1 || mdatRanges.length < 1) {
     return false;
   }
-  let hasInMdatOffset = false;
-  for (const offset of track.chunkOffsets) {
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= fileBytes) {
+  const chunkCount = track.chunkOffsets.length;
+  let prevFirstChunk = 0;
+  for (const entry of stsc) {
+    if (
+      entry.firstChunk < 1 ||
+      entry.firstChunk <= prevFirstChunk ||
+      entry.firstChunk > chunkCount
+    ) {
       return false;
     }
-    if (!hasInMdatOffset) {
-      for (const range of mdatRanges) {
-        if (offset >= range.start && offset < range.end) {
-          hasInMdatOffset = true;
-          break;
-        }
+    prevFirstChunk = entry.firstChunk;
+  }
+  if (stsc[0]?.firstChunk !== 1) {
+    return false;
+  }
+
+  let stscIdx = 0;
+  let sampleCursor = 0;
+  let totalChunkBytes = 0;
+  for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
+    const chunkNumber = chunkIndex + 1;
+    while (
+      stscIdx + 1 < stsc.length &&
+      (stsc[stscIdx + 1]?.firstChunk ?? Infinity) <= chunkNumber
+    ) {
+      stscIdx += 1;
+    }
+    const samplesInChunk = stsc[stscIdx]?.samplesPerChunk ?? 0;
+    if (sampleCursor + samplesInChunk > stsz.sampleCount) {
+      return false;
+    }
+    let chunkBytes = 0;
+    if (stsz.uniformSampleSize > 0) {
+      chunkBytes = samplesInChunk * stsz.uniformSampleSize;
+    } else if (stsz.sampleSizes !== null) {
+      for (let s = 0; s < samplesInChunk; s += 1) {
+        chunkBytes += stsz.sampleSizes[sampleCursor + s] ?? 0;
       }
     }
+    if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 0) {
+      return false;
+    }
+    sampleCursor += samplesInChunk;
+
+    const chunkOffset = track.chunkOffsets[chunkIndex] ?? -1;
+    if (!Number.isSafeInteger(chunkOffset) || chunkOffset < 0 || chunkOffset >= fileBytes) {
+      return false;
+    }
+    const chunkEnd = chunkOffset + chunkBytes;
+    if (!Number.isSafeInteger(chunkEnd) || chunkEnd > fileBytes) {
+      return false;
+    }
+    if (chunkBytes > 0) {
+      if (!isRangeContainedInMdat(chunkOffset, chunkEnd, mdatRanges)) {
+        return false;
+      }
+      totalChunkBytes += chunkBytes;
+    }
   }
-  return hasInMdatOffset;
+  return sampleCursor === stsz.sampleCount && totalChunkBytes > 0;
 }
 
 interface ParsedStbl {
   readonly stsd: ParsedStsd | null;
   readonly stts: ParsedStts | null;
   readonly stsz: ParsedStsz | null;
+  readonly stsc: readonly ParsedStscEntry[] | null;
   readonly chunkOffsets: readonly number[];
 }
 
@@ -439,6 +542,7 @@ function parseStbl(
   let stsd: ParsedStsd | null = null;
   let stts: ParsedStts | null = null;
   let stsz: ParsedStsz | null = null;
+  let stsc: readonly ParsedStscEntry[] | null = null;
   const chunkOffsets: number[] = [];
   for (const child of iterBoxesInRange(buf, start, end, counter)) {
     if (child.type === "stsd" && stsd === null) {
@@ -447,13 +551,15 @@ function parseStbl(
       stts = parseStts(buf, child.payloadStart, child.end);
     } else if (child.type === "stsz" && stsz === null) {
       stsz = parseStsz(buf, child.payloadStart, child.end);
+    } else if (child.type === "stsc" && stsc === null) {
+      stsc = parseStsc(buf, child.payloadStart, child.end);
     } else if (child.type === "stco") {
       chunkOffsets.push(...parseStco(buf, child.payloadStart, child.end));
     } else if (child.type === "co64") {
       chunkOffsets.push(...parseCo64(buf, child.payloadStart, child.end));
     }
   }
-  return { stsd, stts, stsz, chunkOffsets };
+  return { stsd, stts, stsz, stsc, chunkOffsets };
 }
 
 function parseMinf(
@@ -471,7 +577,7 @@ function parseMinf(
       return parseStbl(buf, child.payloadStart, child.end, depth + 1, counter);
     }
   }
-  return { stsd: null, stts: null, stsz: null, chunkOffsets: [] };
+  return { stsd: null, stts: null, stsz: null, stsc: null, chunkOffsets: [] };
 }
 
 function parseMdia(
@@ -486,6 +592,7 @@ function parseMdia(
   readonly stsd: ParsedStsd | null;
   readonly stts: ParsedStts | null;
   readonly stsz: ParsedStsz | null;
+  readonly stsc: readonly ParsedStscEntry[] | null;
   readonly chunkOffsets: readonly number[];
 } {
   if (depth > MAX_BOX_DEPTH) {
@@ -496,6 +603,7 @@ function parseMdia(
   let stsd: ParsedStsd | null = null;
   let stts: ParsedStts | null = null;
   let stsz: ParsedStsz | null = null;
+  let stsc: readonly ParsedStscEntry[] | null = null;
   let chunkOffsets: readonly number[] = [];
   for (const child of iterBoxesInRange(buf, start, end, counter)) {
     if (child.type === "hdlr") {
@@ -507,10 +615,11 @@ function parseMdia(
       stsd = minfResult.stsd;
       stts = minfResult.stts;
       stsz = minfResult.stsz;
+      stsc = minfResult.stsc;
       chunkOffsets = minfResult.chunkOffsets;
     }
   }
-  return { handlerType, mdhd, stsd, stts, stsz, chunkOffsets };
+  return { handlerType, mdhd, stsd, stts, stsz, stsc, chunkOffsets };
 }
 
 function parseTrak(
@@ -530,6 +639,7 @@ function parseTrak(
   let stsd: ParsedStsd | null = null;
   let stts: ParsedStts | null = null;
   let stsz: ParsedStsz | null = null;
+  let stsc: readonly ParsedStscEntry[] | null = null;
   let chunkOffsets: readonly number[] = [];
 
   for (const child of iterBoxesInRange(buf, start, end, counter)) {
@@ -544,11 +654,12 @@ function parseTrak(
       stsd = mdia.stsd;
       stts = mdia.stts;
       stsz = mdia.stsz;
+      stsc = mdia.stsc;
       chunkOffsets = mdia.chunkOffsets;
     }
   }
 
-  return { handlerType, tkhdWidth, tkhdHeight, mdhd, stsd, stts, stsz, chunkOffsets };
+  return { handlerType, tkhdWidth, tkhdHeight, mdhd, stsd, stts, stsz, stsc, chunkOffsets };
 }
 
 function parseMoovPayload(

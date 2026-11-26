@@ -168,6 +168,20 @@ function buildStsz(sampleSize: number, sampleCount: number): Buffer {
   return mp4FullBox("stsz", 0, 0, body);
 }
 
+function buildStsc(samplesPerChunk: number): Buffer {
+  if (samplesPerChunk <= 0) {
+    const empty = Buffer.alloc(4);
+    empty.writeUInt32BE(0, 0);
+    return mp4FullBox("stsc", 0, 0, empty);
+  }
+  const body = Buffer.alloc(16);
+  body.writeUInt32BE(1, 0);
+  body.writeUInt32BE(1, 4);
+  body.writeUInt32BE(samplesPerChunk, 8);
+  body.writeUInt32BE(1, 12);
+  return mp4FullBox("stsc", 0, 0, body);
+}
+
 function buildStco(chunkOffsets: readonly number[]): Buffer {
   const body = Buffer.alloc(4 + chunkOffsets.length * 4);
   body.writeUInt32BE(chunkOffsets.length, 0);
@@ -175,6 +189,82 @@ function buildStco(chunkOffsets: readonly number[]): Buffer {
     body.writeUInt32BE((chunkOffsets[i] ?? 0) >>> 0, 4 + i * 4);
   }
   return mp4FullBox("stco", 0, 0, body);
+}
+
+export function buildSyntheticJpeg(width = 64, height = 48, app1PaddingBytes = 0): Buffer {
+  const segments: Buffer[] = [Buffer.from([0xff, 0xd8])];
+  if (app1PaddingBytes > 0) {
+    const app1Payload = Buffer.alloc(app1PaddingBytes, 0x45);
+    const app1Header = Buffer.alloc(4);
+    app1Header[0] = 0xff;
+    app1Header[1] = 0xe1;
+    app1Header.writeUInt16BE(app1PaddingBytes + 2, 2);
+    segments.push(app1Header, app1Payload);
+  }
+  const sof0 = Buffer.alloc(13);
+  sof0[0] = 0xff;
+  sof0[1] = 0xc0;
+  sof0.writeUInt16BE(11, 2);
+  sof0[4] = 8;
+  sof0.writeUInt16BE(height, 5);
+  sof0.writeUInt16BE(width, 7);
+  sof0[9] = 1;
+  sof0[10] = 1;
+  sof0[11] = 0x11;
+  sof0[12] = 0;
+  segments.push(sof0, Buffer.from([0xff, 0xd9]));
+  return Buffer.concat(segments);
+}
+
+export function buildSyntheticWebp(
+  width = 64,
+  height = 48,
+  variant: "vp8" | "vp8l" | "vp8x" = "vp8x",
+): Buffer {
+  let chunk: Buffer;
+  if (variant === "vp8") {
+    const payload = Buffer.alloc(10);
+    payload[0] = 0x10;
+    payload[1] = 0x00;
+    payload[2] = 0x00;
+    payload[3] = 0x9d;
+    payload[4] = 0x01;
+    payload[5] = 0x2a;
+    payload.writeUInt16LE(width & 0x3fff, 6);
+    payload.writeUInt16LE(height & 0x3fff, 8);
+    const hdr = Buffer.alloc(8);
+    hdr.write("VP8 ", 0, 4, "ascii");
+    hdr.writeUInt32LE(payload.length, 4);
+    chunk = Buffer.concat([hdr, payload]);
+  } else if (variant === "vp8l") {
+    const payload = Buffer.alloc(5);
+    payload[0] = 0x2f;
+    const packed = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14);
+    payload.writeUInt32LE(packed >>> 0, 1);
+    const hdr = Buffer.alloc(8);
+    hdr.write("VP8L", 0, 4, "ascii");
+    hdr.writeUInt32LE(payload.length, 4);
+    chunk = Buffer.concat([hdr, payload, Buffer.from([0x00])]);
+  } else {
+    const payload = Buffer.alloc(10);
+    const wMinus1 = width - 1;
+    const hMinus1 = height - 1;
+    payload[4] = wMinus1 & 0xff;
+    payload[5] = (wMinus1 >>> 8) & 0xff;
+    payload[6] = (wMinus1 >>> 16) & 0xff;
+    payload[7] = hMinus1 & 0xff;
+    payload[8] = (hMinus1 >>> 8) & 0xff;
+    payload[9] = (hMinus1 >>> 16) & 0xff;
+    const hdr = Buffer.alloc(8);
+    hdr.write("VP8X", 0, 4, "ascii");
+    hdr.writeUInt32LE(payload.length, 4);
+    chunk = Buffer.concat([hdr, payload]);
+  }
+  const riff = Buffer.alloc(12);
+  riff.write("RIFF", 0, 4, "ascii");
+  riff.writeUInt32LE(4 + chunk.length, 4);
+  riff.write("WEBP", 8, 4, "ascii");
+  return Buffer.concat([riff, chunk]);
 }
 
 export function buildSyntheticMp4(opts: SyntheticMp4Options = {}): Buffer {
@@ -197,7 +287,10 @@ export function buildSyntheticMp4(opts: SyntheticMp4Options = {}): Buffer {
   const videoSampleCount = opts.videoSampleCount ?? sampleCount;
   const audioSampleSize = opts.audioSampleSize ?? 16;
   const audioSampleCount = opts.audioSampleCount ?? Math.max(1, Math.round(durationSec * 47));
-  const mdatPayloadBytes = opts.mdatPayloadBytes ?? 256;
+  const videoPayloadBytes = videoSampleSize * videoSampleCount;
+  const audioPayloadBytes = hasAudioTrack ? audioSampleSize * audioSampleCount : 0;
+  const mdatPayloadBytes =
+    opts.mdatPayloadBytes ?? Math.max(256, videoPayloadBytes + audioPayloadBytes);
 
   const ftypPayload = Buffer.alloc(16);
   ftypPayload.write("isom", 0, 4, "ascii");
@@ -214,7 +307,8 @@ export function buildSyntheticMp4(opts: SyntheticMp4Options = {}): Buffer {
         buildVisualStsd(videoCodec, width, height),
         buildStts(sampleCount, sampleDelta),
         buildStsz(videoSampleSize, videoSampleCount),
-        buildStco([videoChunkOffset]),
+        buildStsc(videoSampleCount),
+        buildStco(videoSampleCount > 0 ? [videoChunkOffset] : []),
       ]),
     );
     const videoMinf = mp4Box("minf", videoStbl);
@@ -234,13 +328,14 @@ export function buildSyntheticMp4(opts: SyntheticMp4Options = {}): Buffer {
 
     if (hasAudioTrack) {
       const audioTimescale = 48_000;
-      const audioChunkOffset = opts.audioChunkOffset ?? defaultChunkOffset;
+      const audioChunkOffset = opts.audioChunkOffset ?? defaultChunkOffset + videoPayloadBytes;
       const audioStbl = mp4Box(
         "stbl",
         Buffer.concat([
           buildAudioStsd(audioCodec),
           buildStts(audioSampleCount, 1024),
           buildStsz(audioSampleSize, audioSampleCount),
+          buildStsc(audioSampleCount),
           buildStco(audioSampleCount > 0 ? [audioChunkOffset] : []),
         ]),
       );
