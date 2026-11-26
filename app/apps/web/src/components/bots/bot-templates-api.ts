@@ -372,22 +372,73 @@ export async function runBotRoutineSafeDryRun(
   return readJsonPayload<RoutineSafeDryRunResult>(res);
 }
 
+export type RoutineScheduleMode =
+  | "daily"
+  | "weekly"
+  | "interval"
+  | "monthly"
+  | "custom"
+  | "off"
+  | "first_chat";
+
+export interface BotRoutineMutationInput {
+  readonly routineId?: string;
+  readonly paused?: boolean;
+  readonly title?: string;
+  readonly promptMd?: string;
+  readonly cron?: string;
+  readonly cronExpr?: string;
+  readonly timezone?: string;
+  readonly scheduleMode?: RoutineScheduleMode;
+  readonly timeOfDay?: string;
+  readonly daysOfWeek?: readonly string[];
+  readonly dayOfMonth?: number;
+  readonly intervalMinutes?: number;
+  readonly intervalHours?: number;
+  readonly missedPolicy?: "skip" | "run_once_on_wake" | "catch_up";
+  readonly maxCatchUp?: number;
+  readonly overlapPolicy?: "skip" | "queue" | "run_anyway";
+  readonly quietHours?: {
+    readonly start: string;
+    readonly end: string;
+    readonly timezone?: string;
+  } | null;
+  readonly critical?: boolean;
+  readonly skillIds?: readonly string[];
+  readonly workflowId?: string | null;
+}
+
+export async function createBotRoutine(
+  botId: string,
+  input: BotRoutineMutationInput & { readonly title: string },
+): Promise<{
+  readonly routine: {
+    readonly routineId: string;
+    readonly title: string;
+    readonly paused: boolean;
+    readonly cron: string | null;
+    readonly timezone: string;
+  };
+}> {
+  const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return readJsonPayload(res);
+}
+
 export async function patchBotRoutineMetadata(
   botId: string,
   routineId: string,
-  patch: {
-    readonly paused?: boolean;
-    readonly title?: string;
-    readonly promptMd?: string;
-    readonly cron?: string;
-    readonly scheduleMode?: "daily" | "weekly" | "interval" | "off" | "first_chat";
-    readonly timeOfDay?: string;
-    readonly daysOfWeek?: readonly string[];
-  },
+  patch: BotRoutineMutationInput,
 ): Promise<{
   readonly routineId: string;
   readonly state: string;
   readonly paused: boolean;
+  readonly cron?: string | null;
+  readonly nextRunAtMs?: number | null;
 }> {
   const res = await fetch(
     `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}`,
@@ -396,6 +447,261 @@ export async function patchBotRoutineMetadata(
       credentials: "include",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(patch),
+    },
+  );
+  return readJsonPayload(res);
+}
+
+export async function deleteBotRoutine(
+  botId: string,
+  routineId: string,
+): Promise<{ readonly ok: true; readonly routineId: string }> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}`,
+    {
+      method: "DELETE",
+      credentials: "include",
+    },
+  );
+  return readJsonPayload(res);
+}
+
+export interface WorkflowTriggerWeb {
+  readonly type: "manual" | "schedule" | "watch" | "event";
+  readonly cron?: string;
+  readonly timezone?: string;
+  readonly watchId?: string;
+  readonly event?: string;
+}
+
+export interface WorkflowStepWeb {
+  readonly kind:
+    | "check"
+    | "file"
+    | "tabular_query"
+    | "connector_read"
+    | "decide_rule"
+    | "code"
+    | "ai"
+    | "review"
+    | "ask_owner"
+    | "delegate_af";
+  readonly stepName: string;
+  readonly [key: string]: unknown;
+}
+
+export interface WorkflowDefinitionRecordWeb {
+  readonly workflowId: string;
+  readonly botId: string;
+  readonly version: number;
+  readonly definitionSha256: string;
+  readonly name: string;
+  readonly description: string;
+  readonly enabled: boolean;
+  readonly trigger: WorkflowTriggerWeb;
+  readonly skillIds: readonly string[];
+  readonly definition: {
+    readonly workflowId: string;
+    readonly version: number;
+    readonly botId: string;
+    readonly steps: readonly WorkflowStepWeb[];
+  };
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface WorkflowRunRecordWeb {
+  readonly workflowRunId: string;
+  readonly workflowId: string;
+  readonly definitionVersion: number;
+  readonly botId: string;
+  readonly status: string;
+  readonly stepCount: number;
+  readonly completedSteps: number;
+  readonly currentStepIndex: number;
+  readonly updatedAt: number;
+}
+
+export interface WorkflowStepExecutionWeb {
+  readonly stepIndex: number;
+  readonly attempt: number;
+  readonly kind: string;
+  readonly status: string;
+  readonly llmCalls: number;
+  readonly outputJson: string;
+  readonly startedAt: number;
+  readonly endedAt: number;
+}
+
+export interface WorkflowHandoffWeb {
+  readonly handoffId: string;
+  readonly workflowRunId: string;
+  readonly stepIndex: number;
+  readonly generation: number;
+  readonly kind: string;
+  readonly goalJson: string;
+  readonly deadlineAt: number;
+  readonly state: string;
+  readonly resultJson: string | null;
+}
+
+export async function listBotWorkflowDefinitions(
+  botId: string,
+): Promise<WorkflowDefinitionRecordWeb[]> {
+  const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/workflows`, {
+    credentials: "include",
+  });
+  const payload = await readJsonPayload<{ readonly workflows: WorkflowDefinitionRecordWeb[] }>(res);
+  return payload.workflows;
+}
+
+export async function createBotWorkflowDefinition(
+  botId: string,
+  input: {
+    readonly workflowId?: string;
+    readonly name: string;
+    readonly description?: string;
+    readonly enabled?: boolean;
+    readonly trigger?: WorkflowTriggerWeb;
+    readonly skillIds?: readonly string[];
+    readonly steps: readonly WorkflowStepWeb[];
+  },
+): Promise<WorkflowDefinitionRecordWeb> {
+  const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/workflows`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const payload = await readJsonPayload<{ readonly workflow: WorkflowDefinitionRecordWeb }>(res);
+  return payload.workflow;
+}
+
+export async function patchBotWorkflowDefinition(
+  botId: string,
+  workflowId: string,
+  patch: {
+    readonly name?: string;
+    readonly description?: string;
+    readonly enabled?: boolean;
+    readonly trigger?: WorkflowTriggerWeb;
+    readonly skillIds?: readonly string[];
+    readonly steps?: readonly WorkflowStepWeb[];
+  },
+): Promise<WorkflowDefinitionRecordWeb> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/workflows/${encodeURIComponent(workflowId)}`,
+    {
+      method: "PATCH",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(patch),
+    },
+  );
+  const payload = await readJsonPayload<{ readonly workflow: WorkflowDefinitionRecordWeb }>(res);
+  return payload.workflow;
+}
+
+export async function deleteBotWorkflowDefinition(
+  botId: string,
+  workflowId: string,
+): Promise<{ readonly ok: true; readonly workflowId: string }> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/workflows/${encodeURIComponent(workflowId)}`,
+    {
+      method: "DELETE",
+      credentials: "include",
+    },
+  );
+  return readJsonPayload(res);
+}
+
+export async function runBotWorkflowDefinition(
+  botId: string,
+  workflowId: string,
+  opts: {
+    readonly initialState?: Record<string, unknown>;
+    readonly dryRun?: boolean;
+  } = {},
+): Promise<
+  | {
+      readonly dryRun: true;
+      readonly workflowId: string;
+      readonly stepsPlanned: ReadonlyArray<{
+        readonly stepIndex: number;
+        readonly stepName: string;
+        readonly kind: string;
+        readonly requiresApproval: boolean;
+        readonly approvalLabel: string | null;
+      }>;
+    }
+  | {
+      readonly workflowRun: WorkflowRunRecordWeb;
+      readonly outcome?: {
+        readonly pendingHandoff?: {
+          readonly handoffId: string;
+          readonly kind: string;
+        };
+      };
+    }
+> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/workflows/${encodeURIComponent(workflowId)}/run`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(opts),
+    },
+  );
+  return readJsonPayload(res);
+}
+
+export async function listBotWorkflowRuns(botId?: string): Promise<WorkflowRunRecordWeb[]> {
+  const qs = botId ? `?botId=${encodeURIComponent(botId)}` : "";
+  const res = await fetch(`${serverOrigin}/api/bots/workflows${qs}`, {
+    credentials: "include",
+  });
+  const payload = await readJsonPayload<{ readonly workflows: WorkflowRunRecordWeb[] }>(res);
+  return payload.workflows;
+}
+
+export async function getBotWorkflowRunSteps(runId: string): Promise<{
+  readonly workflowRun: WorkflowRunRecordWeb;
+  readonly steps: readonly WorkflowStepExecutionWeb[];
+  readonly handoffs: readonly WorkflowHandoffWeb[];
+}> {
+  const res = await fetch(`${serverOrigin}/api/bots/workflows/${encodeURIComponent(runId)}/steps`, {
+    credentials: "include",
+  });
+  return readJsonPayload(res);
+}
+
+export async function cancelBotWorkflowRun(
+  runId: string,
+): Promise<{ readonly workflowRun: WorkflowRunRecordWeb }> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/workflows/${encodeURIComponent(runId)}/cancel`,
+    {
+      method: "POST",
+      credentials: "include",
+    },
+  );
+  return readJsonPayload(res);
+}
+
+export async function completeBotWorkflowHandoff(
+  runId: string,
+  handoffId: string,
+  output: unknown,
+): Promise<{ readonly workflowRun: WorkflowRunRecordWeb }> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/workflows/${encodeURIComponent(runId)}/handoffs/${encodeURIComponent(handoffId)}/complete`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ output }),
     },
   );
   return readJsonPayload(res);

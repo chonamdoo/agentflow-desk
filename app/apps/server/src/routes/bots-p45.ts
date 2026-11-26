@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import type { HostMode } from "@codeden/contracts";
 import {
   ExternalEffectKeyInputSchema,
   type ExternalEffectRecord,
@@ -21,9 +22,12 @@ import {
   WalkthroughGraphSchema,
   type WalkthroughNode,
   WatchSpecSchema,
+  type WorkflowDefinition,
   WorkflowDefinitionSchema,
   type WorkflowRunRecord,
   WorkflowRunStatusSchema,
+  WorkflowStepSpecSchema,
+  WorkflowTriggerSchema,
   type WorktreeCockpitSnapshot,
   WorktreeCockpitSnapshotSchema,
 } from "@codeden/contracts/bots";
@@ -53,6 +57,7 @@ import { RoomRouter } from "../bots/rooms/room-router";
 import { type AutonomyLevel, RoomRouterError } from "../bots/rooms/room-types";
 import { OccurrenceOutbox, type WatchCursorWithDisabled } from "../bots/watches/occurrence-outbox";
 import { WatchEvaluator, type WatchFetchPort } from "../bots/watches/watch-evaluator";
+import { WorkflowDefinitionStore } from "../bots/workflows/workflow-definition-store";
 import { computeWorkflowDefinitionSha256 } from "../bots/workflows/workflow-runner";
 import { WorkflowStore } from "../bots/workflows/workflow-store";
 import { WorktreeStore } from "../bots/worktrees/worktree-store";
@@ -61,8 +66,10 @@ import {
   createBotComputerStreamHub,
   createComputerSseResponse,
 } from "../bots-computer-stream";
+import { isHostModeAutoTriggerBlocked } from "../host/host-mode";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import { assertDestinationAllowed } from "../security/ssrf-policy";
+import { cronError } from "../services/automations/cron";
 
 export type BotsP45ActorKind = "desktop_owner" | "mobile_owner" | "mobile_readonly";
 
@@ -86,6 +93,7 @@ export interface BotsP45RoutesDeps {
     worktreeId?: string,
   ) => Promise<WalkthroughGraph | null> | WalkthroughGraph | null;
   readonly resolveActor: (c: Context) => BotsP45Actor | undefined;
+  readonly hostMode?: () => HostMode;
   readonly nowMs?: () => number;
   readonly heartbeatIntervalMs?: number;
 }
@@ -126,6 +134,58 @@ const CreateWorkflowBodySchema = z
     authorityCeiling: z.number().int().min(0).max(3).default(3),
     policyEpoch: z.number().int().min(1).optional(),
     execute: z.boolean().default(true),
+  })
+  .strict();
+
+const CreateWorkflowDefinitionBodySchema = z
+  .object({
+    workflowId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/)
+      .optional(),
+    name: z.string().trim().min(1).max(160),
+    description: z.string().max(1_024).default(""),
+    enabled: z.boolean().default(false),
+    trigger: WorkflowTriggerSchema.default({ type: "manual" }),
+    skillIds: z.array(z.string().trim().min(1).max(128)).max(24).default([]),
+    steps: z.array(WorkflowStepSpecSchema).min(1).max(P45_WORKFLOW_LIMITS.maxWorkflowSteps),
+  })
+  .strict();
+
+const PatchWorkflowDefinitionBodySchema = z
+  .object({
+    name: z.string().trim().min(1).max(160).optional(),
+    description: z.string().max(1_024).optional(),
+    enabled: z.boolean().optional(),
+    trigger: WorkflowTriggerSchema.optional(),
+    skillIds: z.array(z.string().trim().min(1).max(128)).max(24).optional(),
+    steps: z
+      .array(WorkflowStepSpecSchema)
+      .min(1)
+      .max(P45_WORKFLOW_LIMITS.maxWorkflowSteps)
+      .optional(),
+  })
+  .strict()
+  .refine((d) => Object.values(d).some((v) => v !== undefined), {
+    message: "At least one workflow field is required",
+  });
+
+const RunWorkflowDefinitionBodySchema = z
+  .object({
+    workflowRunId: z.string().trim().min(1).max(128).optional(),
+    initialState: z.record(z.string(), z.unknown()).default({}),
+    taint: z.union([z.literal(0), z.literal(1)]).default(0),
+    authorityCeiling: z.number().int().min(0).max(3).default(3),
+    dryRun: z.boolean().default(false),
+  })
+  .strict();
+
+const CompleteHandoffBodySchema = z
+  .object({
+    output: z.unknown(),
   })
   .strict();
 
@@ -1314,6 +1374,31 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
       }
 
       const data = parsed.data;
+      if (data.execute) {
+        const hostMode = deps.hostMode?.();
+        if (hostMode === "boot-hold") {
+          return c.json(
+            {
+              error: {
+                code: "host_boot_hold",
+                message: "Host is in boot-hold mode; resume before executing workflows.",
+              },
+            },
+            409,
+          );
+        }
+        if (isHostModeAutoTriggerBlocked(hostMode)) {
+          return c.json(
+            {
+              error: {
+                code: "host_mode_blocked",
+                message: `Workflow execution blocked while host is in ${hostMode}`,
+              },
+            },
+            409,
+          );
+        }
+      }
       const workflowRunId = data.workflowRunId ?? `wfr_${randomUUID().slice(0, 12)}`;
       const nowMs = clock();
       const effectiveCeiling =
@@ -1329,6 +1414,9 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
       }
 
       try {
+        const defStore = new WorkflowDefinitionStore(db);
+        defStore.upsertRunDefinition(data.definition, nowMs);
+
         if (deps.botPlatform?.workflowRunner && data.execute) {
           const outcome = await deps.botPlatform.workflowRunner.startRun({
             workflowRunId,
@@ -1339,6 +1427,26 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
             policyEpoch,
             nowMs,
           });
+          if (outcome.pendingHandoff) {
+            deps.botPlatform.handoffConsumer.onHandoffDispatched({
+              handoffId: outcome.pendingHandoff.handoffId,
+              workflowRunId: outcome.run.workflowRunId,
+              stepIndex: outcome.run.currentStepIndex,
+              generation: outcome.pendingHandoff.generation,
+              kind: outcome.pendingHandoff.kind,
+              rawToken: outcome.pendingHandoff.rawToken,
+            });
+          }
+          const sanitizedOutcome = outcome.pendingHandoff
+            ? {
+                ...outcome,
+                pendingHandoff: {
+                  handoffId: outcome.pendingHandoff.handoffId,
+                  generation: outcome.pendingHandoff.generation,
+                  kind: outcome.pendingHandoff.kind,
+                },
+              }
+            : outcome;
           deps.broadcaster?.emitWorkflowUpdated({
             workflowId: outcome.run.workflowId,
             botId: outcome.run.botId,
@@ -1346,7 +1454,7 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
             state: outcome.run.status,
             updatedAt: new Date(outcome.run.updatedAt).toISOString(),
           });
-          return c.json({ workflowRun: outcome.run, outcome }, 201);
+          return c.json({ workflowRun: outcome.run, outcome: sanitizedOutcome }, 201);
         }
         const store = new WorkflowStore(db);
         const definitionSha256 = computeWorkflowDefinitionSha256(data.definition);
@@ -1378,6 +1486,461 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
         }
         return c.json({ error: { code: "workflow_execution_failed", message } }, 400);
       }
+    })
+    .get("/workflows/:runId/steps", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      const runId = c.req.param("runId");
+      const store = new WorkflowStore(db);
+      const run = store.getRun(runId);
+      if (!run) {
+        return c.json(
+          { error: { code: "workflow_run_not_found", message: "Workflow run not found" } },
+          404,
+        );
+      }
+      const execRunId = `${runId}:exec`;
+      const execRun = store.getRun(execRunId);
+      const targetRunId = execRun ? execRunId : runId;
+      const steps = store.listStepExecutionsDetailed(targetRunId);
+      const handoffs = store.listHandoffsForRun(targetRunId).map((h) => ({
+        handoffId: h.handoffId,
+        workflowRunId: h.workflowRunId,
+        stepIndex: h.stepIndex,
+        generation: h.generation,
+        kind: h.kind,
+        goalJson: h.goalJson,
+        deadlineAt: h.deadlineAt,
+        state: h.state,
+        escalationCardId: h.escalationCardId,
+        resultJson: h.resultJson,
+        createdAt: h.createdAt,
+        updatedAt: h.updatedAt,
+      }));
+      return c.json({ workflowRun: run, steps, handoffs });
+    })
+    .post("/workflows/:runId/cancel", (c) => {
+      const actor = requireMutationActor(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      const runId = c.req.param("runId");
+      const nowMs = clock();
+      const store = new WorkflowStore(db);
+      const cancelled = store.cancelRun(runId, nowMs);
+      if (!cancelled) {
+        return c.json(
+          { error: { code: "workflow_run_not_found", message: "Workflow run not found" } },
+          404,
+        );
+      }
+      store.cancelRun(`${runId}:exec`, nowMs);
+      deps.broadcaster?.emitWorkflowUpdated({
+        workflowId: cancelled.workflowId,
+        botId: cancelled.botId,
+        runId: cancelled.workflowRunId,
+        state: cancelled.status,
+        updatedAt: new Date(cancelled.updatedAt).toISOString(),
+      });
+      return c.json({ workflowRun: cancelled });
+    })
+    .post("/workflows/:runId/handoffs/:handoffId/complete", async (c) => {
+      const actor = requireMutationActor(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      if (isEstopActive(db)) {
+        return c.json(
+          {
+            error: { code: "E_ESTOP", message: "Handoff completion blocked while estop is active" },
+          },
+          409,
+        );
+      }
+      if (!deps.botPlatform?.handoffConsumer) {
+        return c.json(
+          {
+            error: {
+              code: "workflow_runner_unavailable",
+              message: "Workflow handoff consumer unavailable",
+            },
+          },
+          503,
+        );
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = CompleteHandoffBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_handoff_payload",
+              message: "Invalid handoff completion payload",
+            },
+          },
+          400,
+        );
+      }
+      const handoffId = c.req.param("handoffId");
+      const nowMs = clock();
+      try {
+        const outcome = await deps.botPlatform.handoffConsumer.completeHandoff({
+          handoffId,
+          output: parsed.data.output,
+          nowMs,
+        });
+        deps.broadcaster?.emitWorkflowUpdated({
+          workflowId: outcome.run.workflowId,
+          botId: outcome.run.botId,
+          runId: outcome.run.workflowRunId,
+          state: outcome.run.status,
+          updatedAt: new Date(outcome.run.updatedAt).toISOString(),
+        });
+        return c.json({ workflowRun: outcome.run, outcome });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Handoff completion failed";
+        if (message === "E_ESTOP_ACTIVE") {
+          return c.json({ error: { code: "E_ESTOP", message } }, 409);
+        }
+        if (message === "E_HANDOFF_TOKEN_UNAVAILABLE" || message === "E_WORKFLOW_RUN_NOT_FOUND") {
+          return c.json({ error: { code: "handoff_not_found", message } }, 404);
+        }
+        return c.json({ error: { code: "handoff_completion_failed", message } }, 400);
+      }
+    })
+    .get("/:botId/workflows", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      const botId = c.req.param("botId");
+      const defStore = new WorkflowDefinitionStore(db);
+      return c.json({ workflows: defStore.list(botId) });
+    })
+    .post("/:botId/workflows", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      if (isEstopActive(db)) {
+        return c.json(
+          {
+            error: {
+              code: "E_ESTOP",
+              message: "Workflow definition blocked while estop is active",
+            },
+          },
+          409,
+        );
+      }
+      const botId = c.req.param("botId");
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = CreateWorkflowDefinitionBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_workflow_definition",
+              message: parsed.error.issues[0]?.message ?? "Invalid workflow definition",
+            },
+          },
+          400,
+        );
+      }
+      if (parsed.data.trigger.type === "schedule") {
+        const invalid = cronError(parsed.data.trigger.cron, parsed.data.trigger.timezone);
+        if (invalid) {
+          return c.json({ error: { code: "invalid_workflow_definition", message: invalid } }, 400);
+        }
+      }
+      const workflowId = parsed.data.workflowId ?? `wf_${randomUUID().slice(0, 12)}`;
+      const defParsed = WorkflowDefinitionSchema.safeParse({
+        workflowId,
+        version: 1,
+        botId,
+        name: parsed.data.name,
+        description: parsed.data.description,
+        enabled: parsed.data.enabled,
+        trigger: parsed.data.trigger,
+        skillIds: parsed.data.skillIds,
+        steps: parsed.data.steps,
+      } satisfies WorkflowDefinition);
+      if (!defParsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_workflow_definition",
+              message: defParsed.error.issues[0]?.message ?? "Invalid workflow steps",
+            },
+          },
+          400,
+        );
+      }
+      const defStore = new WorkflowDefinitionStore(db);
+      try {
+        const created = defStore.create({
+          definition: defParsed.data,
+          name: parsed.data.name,
+          description: parsed.data.description,
+          enabled: parsed.data.enabled,
+          trigger: parsed.data.trigger,
+          skillIds: parsed.data.skillIds,
+          nowMs: clock(),
+        });
+        return c.json({ workflow: created }, 201);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Failed to save workflow definition";
+        if (/UNIQUE constraint/i.test(message)) {
+          return c.json({ error: { code: "workflow_definition_exists", message } }, 409);
+        }
+        return c.json({ error: { code: "workflow_definition_failed", message } }, 400);
+      }
+    })
+    .get("/:botId/workflows/:workflowId", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      const botId = c.req.param("botId");
+      const workflowId = c.req.param("workflowId");
+      const defStore = new WorkflowDefinitionStore(db);
+      const record = defStore.get(workflowId);
+      if (!record || record.botId !== botId) {
+        return c.json(
+          { error: { code: "workflow_not_found", message: "Workflow not found" } },
+          404,
+        );
+      }
+      return c.json({ workflow: record });
+    })
+    .patch("/:botId/workflows/:workflowId", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      const botId = c.req.param("botId");
+      const workflowId = c.req.param("workflowId");
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = PatchWorkflowDefinitionBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_workflow_definition",
+              message: parsed.error.issues[0]?.message ?? "Invalid workflow patch",
+            },
+          },
+          400,
+        );
+      }
+      if (parsed.data.enabled === true && isEstopActive(db)) {
+        return c.json(
+          { error: { code: "E_ESTOP", message: "Cannot enable workflow while estop is active" } },
+          409,
+        );
+      }
+      if (parsed.data.trigger?.type === "schedule") {
+        const invalid = cronError(parsed.data.trigger.cron, parsed.data.trigger.timezone);
+        if (invalid) {
+          return c.json({ error: { code: "invalid_workflow_definition", message: invalid } }, 400);
+        }
+      }
+      const defStore = new WorkflowDefinitionStore(db);
+      const existing = defStore.get(workflowId);
+      if (!existing || existing.botId !== botId) {
+        return c.json(
+          { error: { code: "workflow_not_found", message: "Workflow not found" } },
+          404,
+        );
+      }
+      try {
+        const updated = defStore.update(workflowId, {
+          ...parsed.data,
+          nowMs: clock(),
+        });
+        return c.json({ workflow: updated });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Failed to update workflow";
+        return c.json({ error: { code: "invalid_workflow_definition", message } }, 400);
+      }
+    })
+    .delete("/:botId/workflows/:workflowId", (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      const botId = c.req.param("botId");
+      const workflowId = c.req.param("workflowId");
+      const defStore = new WorkflowDefinitionStore(db);
+      const existing = defStore.get(workflowId);
+      if (!existing || existing.botId !== botId) {
+        return c.json(
+          { error: { code: "workflow_not_found", message: "Workflow not found" } },
+          404,
+        );
+      }
+      defStore.delete(workflowId);
+      return c.json({ ok: true as const, workflowId });
+    })
+    .post("/:botId/workflows/:workflowId/run", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      const db = requireDb(c);
+      if (db instanceof Response) return db;
+      const hostMode = deps.hostMode?.();
+      if (hostMode === "boot-hold") {
+        return c.json(
+          {
+            error: {
+              code: "host_boot_hold",
+              message: "Host is in boot-hold mode; resume before running workflows.",
+            },
+          },
+          409,
+        );
+      }
+      if (isHostModeAutoTriggerBlocked(hostMode)) {
+        return c.json(
+          {
+            error: {
+              code: "host_mode_blocked",
+              message: `Workflow run blocked while host is in ${hostMode}`,
+            },
+          },
+          409,
+        );
+      }
+      if (isEstopActive(db)) {
+        return c.json(
+          { error: { code: "E_ESTOP", message: "Workflow run blocked while estop is active" } },
+          409,
+        );
+      }
+      const botId = c.req.param("botId");
+      const workflowId = c.req.param("workflowId");
+      const defStore = new WorkflowDefinitionStore(db);
+      const record = defStore.get(workflowId);
+      if (!record || record.botId !== botId) {
+        return c.json(
+          { error: { code: "workflow_not_found", message: "Workflow not found" } },
+          404,
+        );
+      }
+      const rawBody = (await c.req.json().catch(() => ({}))) as unknown;
+      const parsed = RunWorkflowDefinitionBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_workflow_run",
+              message: parsed.error.issues[0]?.message ?? "Invalid workflow run payload",
+            },
+          },
+          400,
+        );
+      }
+      const nowMs = clock();
+      if (parsed.data.dryRun) {
+        const stepsPlanned = record.definition.steps.map((step, index) => ({
+          stepIndex: index,
+          stepName: step.stepName,
+          kind: step.kind,
+          requiresApproval:
+            step.kind === "ask_owner" || step.kind === "review" || step.kind === "delegate_af",
+          approvalLabel:
+            "approvalLabel" in step && typeof step.approvalLabel === "string"
+              ? step.approvalLabel
+              : step.kind === "ask_owner"
+                ? "승인/거절 필요"
+                : step.kind === "delegate_af"
+                  ? "코딩 작업 위임 (run.done 완료 검증)"
+                  : null,
+        }));
+        return c.json({
+          dryRun: true as const,
+          workflowId,
+          botId,
+          stepsPlanned,
+          wouldRequireApproval: stepsPlanned.filter((s) => s.requiresApproval),
+        });
+      }
+      const workflowRunId = parsed.data.workflowRunId ?? `wfr_${randomUUID().slice(0, 12)}`;
+      const effectiveCeiling =
+        parsed.data.taint === 1
+          ? Math.min(parsed.data.authorityCeiling, 1)
+          : parsed.data.authorityCeiling;
+      let policyEpoch = 1;
+      if (hasTable(db, "bots")) {
+        const botRow = db.prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?").get(botId) as
+          | { policy_epoch?: number }
+          | undefined;
+        if (typeof botRow?.policy_epoch === "number" && botRow.policy_epoch >= 1) {
+          policyEpoch = botRow.policy_epoch;
+        }
+      }
+      if (deps.botPlatform?.workflowRunner) {
+        const outcome = await deps.botPlatform.workflowRunner.startRun({
+          workflowRunId,
+          definition: record.definition,
+          initialState: parsed.data.initialState,
+          taint: parsed.data.taint,
+          authorityCeiling: effectiveCeiling,
+          policyEpoch,
+          nowMs,
+        });
+        if (outcome.pendingHandoff) {
+          deps.botPlatform.handoffConsumer.onHandoffDispatched({
+            handoffId: outcome.pendingHandoff.handoffId,
+            workflowRunId: outcome.run.workflowRunId,
+            stepIndex: outcome.run.currentStepIndex,
+            generation: outcome.pendingHandoff.generation,
+            kind: outcome.pendingHandoff.kind,
+            rawToken: outcome.pendingHandoff.rawToken,
+          });
+        }
+        const sanitizedOutcome = outcome.pendingHandoff
+          ? {
+              ...outcome,
+              pendingHandoff: {
+                handoffId: outcome.pendingHandoff.handoffId,
+                generation: outcome.pendingHandoff.generation,
+                kind: outcome.pendingHandoff.kind,
+              },
+            }
+          : outcome;
+        deps.broadcaster?.emitWorkflowUpdated({
+          workflowId: outcome.run.workflowId,
+          botId: outcome.run.botId,
+          runId: outcome.run.workflowRunId,
+          state: outcome.run.status,
+          updatedAt: new Date(outcome.run.updatedAt).toISOString(),
+        });
+        return c.json({ workflowRun: outcome.run, outcome: sanitizedOutcome }, 201);
+      }
+      const store = new WorkflowStore(db);
+      const workflowRun = store.createRun({
+        workflowRunId,
+        workflowId: record.workflowId,
+        definitionVersion: record.version,
+        definitionSha256: record.definitionSha256,
+        botId,
+        stepCount: record.definition.steps.length,
+        initialState: parsed.data.initialState,
+        taint: parsed.data.taint,
+        authorityCeiling: effectiveCeiling,
+        policyEpoch,
+        nowMs,
+      });
+      deps.broadcaster?.emitWorkflowUpdated({
+        workflowId: workflowRun.workflowId,
+        botId: workflowRun.botId,
+        runId: workflowRun.workflowRunId,
+        state: workflowRun.status,
+        updatedAt: new Date(workflowRun.updatedAt).toISOString(),
+      });
+      return c.json({ workflowRun }, 201);
     })
     .get("/watches", (c) => {
       const actor = requireReadActor(c);
@@ -1497,6 +2060,29 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
             }
           : {}),
       });
+      const hostMode = deps.hostMode?.();
+      if (hostMode === "boot-hold") {
+        return c.json(
+          {
+            error: {
+              code: "host_boot_hold",
+              message: "Host is in boot-hold mode; resume before evaluating watches.",
+            },
+          },
+          409,
+        );
+      }
+      if (isHostModeAutoTriggerBlocked(hostMode)) {
+        return c.json(
+          {
+            error: {
+              code: "host_mode_blocked",
+              message: `Watch evaluation blocked while host is in ${hostMode}`,
+            },
+          },
+          409,
+        );
+      }
       const result = await evaluator.evaluateTick(parsed.data.spec, nowMs);
       const cursor = outbox.getWatchCursor(parsed.data.spec.watchId);
       deps.broadcaster?.emitBotUpdated({

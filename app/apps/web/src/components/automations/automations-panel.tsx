@@ -8,6 +8,7 @@ import { EmptyState } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { automationKeys, useAutomations, useProjectAutomationSettings } from "@/lib/automations";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { AutomationRow, triggerIcon } from "./automation-row";
@@ -24,6 +25,8 @@ const TRIGGER_FILTERS: { id: AutomationTrigger["type"] | "all"; label: string }[
 ];
 
 export function AutomationSwitches({ projectId }: { projectId: string }) {
+  const { lang: language } = useI18n();
+  const isKo = language === "ko";
   const client = useClient();
   const queryClient = useQueryClient();
   const globalOn = useSnapshotData((s) => s.settings.automations.enabled, false);
@@ -32,7 +35,16 @@ export function AutomationSwitches({ projectId }: { projectId: string }) {
   const refresh = () => void queryClient.invalidateQueries({ queryKey: automationKeys.all });
   const setGlobal = useMutation({
     mutationFn: (enabled: boolean) => client.updateSettings({ automations: { enabled } }),
-    onSuccess: (_d, on) => toast.success(on ? "Automations on" : "All automations paused"),
+    onSuccess: (_d, on) =>
+      toast.success(
+        isKo
+          ? on
+            ? "전체 자동화가 켜졌습니다"
+            : "전체 자동화가 멈췄습니다"
+          : on
+            ? "Automations on"
+            : "All automations paused",
+      ),
   });
   const setProject = useMutation({
     mutationFn: (enabled: boolean) => client.automations.setProjectEnabled(projectId, enabled),
@@ -41,7 +53,7 @@ export function AutomationSwitches({ projectId }: { projectId: string }) {
   const reload = useMutation({
     mutationFn: () => client.automations.reload(),
     onSuccess: (res) => {
-      toast.success("Automation files re-read", {
+      toast.success(isKo ? "자동화 파일을 다시 읽었습니다" : "Automation files re-read", {
         description: res.errors.length ? `${res.errors.length} file(s) have errors` : undefined,
       });
       refresh();
@@ -53,7 +65,7 @@ export function AutomationSwitches({ projectId }: { projectId: string }) {
       data-testid="automation-switches"
     >
       <div className="flex items-center gap-2.5">
-        <span className="ink2">All projects</span>
+        <span className="ink2">{isKo ? "전체 프로젝트" : "All projects"}</span>
         <ToggleSwitch
           checked={globalOn}
           onCheckedChange={(v) => setGlobal.mutate(v)}
@@ -61,7 +73,7 @@ export function AutomationSwitches({ projectId }: { projectId: string }) {
         />
       </div>
       <div className={cn("flex items-center gap-2.5", !globalOn && "opacity-55")}>
-        <span className="ink2">This project</span>
+        <span className="ink2">{isKo ? "이 프로젝트" : "This project"}</span>
         <ToggleSwitch
           checked={projectOn}
           onCheckedChange={(v) => setProject.mutate(v)}
@@ -71,8 +83,12 @@ export function AutomationSwitches({ projectId }: { projectId: string }) {
       {(!globalOn || !projectOn) && (
         <span className="t-3xs text-[var(--refusal)]" data-tone="refusal">
           {!globalOn
-            ? "Global switch off — no automations will fire"
-            : "Project switch off — this project is paused"}
+            ? isKo
+              ? "전체 스위치가 꺼져 있어 자동화가 실행되지 않습니다"
+              : "Global switch off — no automations will fire"
+            : isKo
+              ? "이 프로젝트 자동화가 멈춰 있습니다"
+              : "Project switch off — this project is paused"}
         </span>
       )}
       <Button
@@ -82,7 +98,8 @@ export function AutomationSwitches({ projectId }: { projectId: string }) {
         onClick={() => reload.mutate()}
         disabled={reload.isPending}
       >
-        <RefreshCw className={cn(reload.isPending && "animate-spin")} /> Reload files
+        <RefreshCw className={cn(reload.isPending && "animate-spin")} />{" "}
+        {isKo ? "파일 다시 읽기" : "Reload files"}
       </Button>
     </div>
   );

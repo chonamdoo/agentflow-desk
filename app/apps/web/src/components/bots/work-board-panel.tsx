@@ -26,11 +26,11 @@ const BUCKET_META: ReadonlyArray<{
   readonly id: WorkBoardBucket;
   readonly label: string;
 }> = [
-  { id: "needs_you", label: "Needs you" },
-  { id: "in_progress", label: "In progress" },
-  { id: "planned", label: "Planned" },
-  { id: "closed", label: "Closed" },
-  { id: "automations", label: "Automations" },
+  { id: "needs_you", label: "확인 필요" },
+  { id: "in_progress", label: "진행 중" },
+  { id: "planned", label: "예정" },
+  { id: "closed", label: "완료" },
+  { id: "automations", label: "자동화" },
 ];
 
 const BOT_RUN_STATE_ORDER: readonly BotRunState[] = [

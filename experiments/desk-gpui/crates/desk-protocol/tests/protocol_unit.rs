@@ -57,6 +57,7 @@ fn sample_snapshot(seq: u64) -> Snapshot {
         runners: vec![],
         af: None,
         host_mode: None,
+        features: None,
     }
 }
 

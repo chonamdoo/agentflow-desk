@@ -69,6 +69,7 @@ export {
   type ToolsLock,
 } from "./af/tools";
 export {
+  AFDESK_AUTOMATIONS_ENV,
   AFDESK_HEADLESS_HOST_ENV,
   AFDESK_TAILSCALE_MOBILE_ENV,
   type AfdeskFeature,

@@ -1685,6 +1685,28 @@ export function createWorkflowDefinitionResolver(opts: {
       typeof row?.definition_sha256 === "string" && SHA256_RE.test(row.definition_sha256)
         ? row.definition_sha256
         : undefined;
+
+    if (hasSqliteTable(opts.db, "workflow_definitions")) {
+      let dbDef: WorkflowDefinition | null = null;
+      try {
+        const defRow = opts.db
+          .prepare("SELECT definition_json FROM workflow_definitions WHERE workflow_id = ? LIMIT 1")
+          .get(workflowId) as { readonly definition_json?: string } | undefined;
+        if (defRow?.definition_json) {
+          const parsed = JSON.parse(defRow.definition_json) as unknown;
+          dbDef = parseVerifiedWorkflowDefinition(
+            parsed,
+            workflowId,
+            expectedBotId,
+            expectedSha256,
+          );
+        }
+      } catch {
+        dbDef = null;
+      }
+      if (dbDef) return dbDef;
+    }
+
     const fileName = `${workflowId}.json`;
 
     if (expectedBotId) {

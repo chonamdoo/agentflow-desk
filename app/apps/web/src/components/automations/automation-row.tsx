@@ -6,6 +6,8 @@ import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
 import { stateIn, switchValue } from "@/lib/automations";
 import { ago, until } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { OriginBadges } from "./detail-actions";
 import { ToggleSwitch } from "./form-bits";
@@ -29,6 +31,10 @@ export function AutomationRow({
   globalEnabled?: boolean;
   projectEnabled?: boolean;
 }) {
+  const { lang: language } = useI18n();
+  const isKo = language === "ko";
+  const hostMode = useSnapshotData((s) => s.hostMode ?? "normal", "normal");
+  const bootHold = hostMode === "boot-hold";
   const a = item.automation;
   const state = stateIn(item, projectId);
   const on = switchValue(item, projectId);
@@ -89,9 +95,12 @@ export function AutomationRow({
           <span>{describeTrigger(a.trigger)}</span>
           {state?.nextRunAt && (
             <span className="text-fg2">
-              · next {until(state.nextRunAt)}
+              · {isKo ? "다음" : "next"} {until(state.nextRunAt)}
               {state.skipNextAt === state.nextRunAt && (
-                <span className="text-[var(--refusal)]"> (skipped)</span>
+                <span className="text-[var(--refusal)]" data-tone="refusal">
+                  {" "}
+                  {isKo ? "(건너뜀)" : "(skipped)"}
+                </span>
               )}
             </span>
           )}
@@ -138,11 +147,21 @@ export function AutomationRow({
           size="sm"
           variant="outline"
           className="btn sm"
-          disabled={actions.run.isPending || a.action.type === "triage"}
-          title={a.action.type === "triage" ? "Triage runs when an issue opens" : "Run now"}
+          disabled={actions.run.isPending || a.action.type === "triage" || bootHold}
+          title={
+            bootHold
+              ? isKo
+                ? "재개 대기(boot-hold) 중이라 실행할 수 없습니다"
+                : "Disabled in boot-hold mode"
+              : a.action.type === "triage"
+                ? "Triage runs when an issue opens"
+                : isKo
+                  ? "지금 실행"
+                  : "Run now"
+          }
           onClick={() => actions.run.mutate({ id: a.id, name: a.name })}
         >
-          <Play /> Run
+          <Play /> {isKo ? "실행" : "Run"}
         </Button>
         <ToggleSwitch
           checked={on}

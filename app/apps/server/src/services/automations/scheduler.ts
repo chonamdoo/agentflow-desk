@@ -20,6 +20,8 @@ export interface SchedulerDeps {
   /** Record the occurrence a PM skipped (`skip_next_run`). */
   skipped: (pair: SchedulePair, at: string) => void;
   now: () => Date;
+  /** Optional safety gate (E-Stop, host mode, power state). Returns false to suppress ticks. */
+  canRun?: () => boolean;
   /** How late an occurrence may fire before it counts as missed (default 2 minutes). */
   graceMs?: number;
   /** Longest timer wait, so clock changes and sleep are noticed (default 60 s). */
@@ -88,11 +90,16 @@ export class CronScheduler {
   /** Fire every due occurrence, then re-arm. */
   async tick(): Promise<void> {
     if (this.ticking || this.stopped) return;
+    if (this.deps.canRun && !this.deps.canRun()) {
+      this.arm();
+      return;
+    }
     this.ticking = true;
     try {
       const now = this.deps.now();
       const grace = this.deps.graceMs ?? 120_000;
       for (const pair of this.deps.pairs()) {
+        if (this.deps.canRun && !this.deps.canRun()) break;
         const row = this.deps.store.get(pair.automation.id, pair.project.id);
         if (!row?.nextRunAt || Date.parse(row.nextRunAt) > now.getTime()) continue;
         const at = row.nextRunAt;

@@ -326,6 +326,7 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
     inputStateKeys: z.array(z.string().min(1).max(128)).max(16).default([]),
     deadlineMs: z.number().int().min(1_000).max(3_600_000).default(300_000),
     outputKey: z.string().min(1).max(128),
+    approvalLabel: z.string().trim().min(1).max(160).optional(),
   }),
   z.strictObject({
     kind: z.literal("ask_owner"),
@@ -334,6 +335,7 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
     inputStateKeys: z.array(z.string().min(1).max(128)).max(16).default([]),
     deadlineMs: z.number().int().min(1_000).max(86_400_000).default(1_800_000),
     outputKey: z.string().min(1).max(128),
+    approvalLabel: z.string().trim().min(1).max(160).optional(),
   }),
   z.strictObject({
     kind: z.literal("delegate_af"),
@@ -343,16 +345,41 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
     inputStateKeys: z.array(z.string().min(1).max(128)).max(16).default([]),
     deadlineMs: z.number().int().min(1_000).max(86_400_000).default(3_600_000),
     outputKey: z.string().min(1).max(128),
+    approvalLabel: z.string().trim().min(1).max(160).optional(),
   }),
 ]);
 
 export type WorkflowStepSpec = z.infer<typeof WorkflowStepSpecSchema>;
+
+export const WorkflowTriggerSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("manual") }),
+  z.strictObject({
+    type: z.literal("schedule"),
+    cron: z.string().trim().min(1).max(120),
+    timezone: z.string().trim().min(1).max(64).optional(),
+  }),
+  z.strictObject({
+    type: z.literal("watch"),
+    watchId: NonEmptyIdSchema,
+  }),
+  z.strictObject({
+    type: z.literal("event"),
+    event: z.string().trim().min(1).max(128),
+  }),
+]);
+
+export type WorkflowTrigger = z.infer<typeof WorkflowTriggerSchema>;
 
 export const WorkflowDefinitionSchema = z
   .strictObject({
     workflowId: NonEmptyIdSchema,
     version: z.number().int().min(1),
     botId: NonEmptyIdSchema,
+    name: z.string().trim().min(1).max(160).optional(),
+    description: z.string().max(1_024).optional(),
+    enabled: z.boolean().optional(),
+    trigger: WorkflowTriggerSchema.optional(),
+    skillIds: z.array(NonEmptyIdSchema).max(24).optional(),
     steps: z.array(WorkflowStepSpecSchema).min(1).max(P45_WORKFLOW_LIMITS.maxWorkflowSteps),
   })
   .superRefine((def, ctx) => {
@@ -430,6 +457,36 @@ export const WorkflowRunRecordSchema = z.strictObject({
 });
 
 export type WorkflowRunRecord = z.infer<typeof WorkflowRunRecordSchema>;
+
+export const WorkflowDefinitionRecordSchema = z.strictObject({
+  workflowId: NonEmptyIdSchema,
+  botId: NonEmptyIdSchema,
+  version: z.number().int().min(1),
+  definitionSha256: Sha256HexSchema,
+  name: z.string().trim().min(1).max(160),
+  description: z.string().max(1_024),
+  enabled: z.boolean(),
+  trigger: WorkflowTriggerSchema,
+  skillIds: z.array(NonEmptyIdSchema).max(24),
+  definition: WorkflowDefinitionSchema,
+  createdAt: z.number().int().min(0),
+  updatedAt: z.number().int().min(0),
+});
+
+export type WorkflowDefinitionRecord = z.infer<typeof WorkflowDefinitionRecordSchema>;
+
+export const WorkflowStepExecutionRecordSchema = z.strictObject({
+  stepIndex: z.number().int().min(0),
+  attempt: z.number().int().min(1),
+  kind: WorkflowStepKindSchema,
+  status: z.enum(["succeeded", "failed", "waiting_handoff", "skipped"]),
+  llmCalls: z.number().int().min(0),
+  outputJson: z.string(),
+  startedAt: z.number().int().min(0),
+  endedAt: z.number().int().min(0),
+});
+
+export type WorkflowStepExecutionRecord = z.infer<typeof WorkflowStepExecutionRecordSchema>;
 
 export const PlaybookStatusSchema = z.enum([
   "draft",

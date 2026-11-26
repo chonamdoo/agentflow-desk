@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import type { HostMode } from "@codeden/contracts";
 import {
   type HandoffKind,
   MEDIA_JOB_DEADLINE_MS,
@@ -11,7 +12,12 @@ import {
   type WorkflowRunRecord,
 } from "@codeden/contracts/bots";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
-import { cronError, nextOccurrence } from "../../services/automations/cron";
+import {
+  cronError,
+  inQuietHours,
+  machineTimezone,
+  nextOccurrence,
+} from "../../services/automations/cron";
 import type { AfDelegationManager } from "../af-delegation/af-delegation";
 import type { BotBrowserManager } from "../browser/manager";
 import { registerBotBrowserCatalogTools } from "../browser/tools";
@@ -31,6 +37,11 @@ import {
   type ReconcileRestoreMcpTasksResult,
 } from "../mcp-tasks";
 import { type ArtifactVault, MediaProbePayloadSchema } from "../receipts/receipt-validators";
+import {
+  type MissedPolicy,
+  type PowerStateSnapshot,
+  RoutinePowerGate,
+} from "../routines/power-gate";
 import { frameExternalData, type TriggerPipeline } from "../routines/trigger-pipeline";
 import {
   type BotMediaExecutionOptions,
@@ -192,6 +203,10 @@ export interface P45RunDriverOptions {
   readonly flushShimTelemetry?: () => number | undefined;
   readonly shimFlushIntervalMs?: number;
   readonly consumerOwnerId?: string;
+  readonly hostMode?: () => HostMode;
+  readonly headlessHost?: boolean;
+  readonly powerGate?: RoutinePowerGate;
+  readonly powerState?: () => PowerStateSnapshot;
   readonly onOccurrenceClaimed?: (
     item: ClaimedOutboxItem,
   ) => OccurrenceDispatchOutcome | Promise<OccurrenceDispatchOutcome>;
@@ -207,17 +222,58 @@ function hasDriverTable(db: DatabaseSync, tableName: string): boolean {
   );
 }
 
+function parseMissedPolicy(raw: unknown): MissedPolicy {
+  if (raw === "skip" || raw === "run_once_on_wake" || raw === "catch_up") {
+    return raw;
+  }
+  return "run_once_on_wake";
+}
+
+function collectDueTickTimes(
+  cronExpr: string,
+  timezone: string,
+  firstDueMs: number,
+  nowMs: number,
+  limit = 64,
+): number[] {
+  const ticks: number[] = [];
+  let cursor = firstDueMs;
+  while (cursor <= nowMs && ticks.length < limit) {
+    ticks.push(cursor);
+    const next = nextOccurrence(cronExpr, timezone, new Date(cursor));
+    if (!next) break;
+    const nextMs = next.getTime();
+    if (nextMs <= cursor) break;
+    cursor = nextMs;
+  }
+  return ticks;
+}
+
 export async function pollDueScheduledBotRoutines(opts: {
   readonly db: DatabaseSync;
   readonly subscriptions: SubscriptionManager;
   readonly triggerPipeline: TriggerPipeline;
   readonly nowMs: number;
   readonly isEstopped?: () => boolean;
+  readonly hostMode?: () => HostMode;
+  readonly headlessHost?: boolean;
+  readonly powerGate?: RoutinePowerGate;
+  readonly powerState?: () => PowerStateSnapshot;
 }): Promise<number> {
   if (opts.isEstopped?.()) return 0;
+  if (opts.hostMode && opts.hostMode() !== "normal") return 0;
   if (!hasDriverTable(opts.db, "bot_watch_cursors") || !hasDriverTable(opts.db, "bots")) {
     return 0;
   }
+  const powerGate = opts.powerGate ?? new RoutinePowerGate();
+  const powerSnapshot: PowerStateSnapshot = opts.powerState
+    ? opts.powerState()
+    : {
+        profile: opts.headlessHost ? "always_on" : "laptop",
+        onAcPower: true,
+        batteryPercent: null,
+        lowPowerMode: false,
+      };
   const rows = opts.db
     .prepare(
       `SELECT c.watch_id, c.bot_id, c.routine_id, c.watermark_json, b.autonomy_level
@@ -238,6 +294,7 @@ export async function pollDueScheduledBotRoutines(opts: {
   let dispatched = 0;
   for (const row of rows) {
     if (opts.isEstopped?.()) break;
+    if (opts.hostMode && opts.hostMode() !== "normal") break;
     let parsedWatermark: Record<string, unknown> = {};
     try {
       const raw = JSON.parse(row.watermark_json) as unknown;
@@ -264,7 +321,7 @@ export async function pollDueScheduledBotRoutines(opts: {
     const tz =
       typeof meta.timezone === "string" && meta.timezone.trim()
         ? meta.timezone.trim()
-        : "Asia/Seoul";
+        : machineTimezone();
     if (cronError(cronRaw, tz)) continue;
     if (!isRoutineActiveForOutboxDispatch(opts.db, row.bot_id, row.routine_id)) {
       continue;
@@ -274,6 +331,71 @@ export async function pollDueScheduledBotRoutines(opts: {
         ? meta.nextRunAtMs
         : (nextOccurrence(cronRaw, tz, new Date(opts.nowMs - 60_000))?.getTime() ?? null);
     if (dueAtMs === null || dueAtMs > opts.nowMs) {
+      continue;
+    }
+    const quietRaw =
+      meta.quietHours && typeof meta.quietHours === "object" && !Array.isArray(meta.quietHours)
+        ? (meta.quietHours as { start?: unknown; end?: unknown; timezone?: unknown })
+        : null;
+    if (
+      quietRaw &&
+      typeof quietRaw.start === "string" &&
+      typeof quietRaw.end === "string" &&
+      inQuietHours(
+        {
+          start: quietRaw.start,
+          end: quietRaw.end,
+          ...(typeof quietRaw.timezone === "string" ? { timezone: quietRaw.timezone } : {}),
+        },
+        new Date(opts.nowMs),
+        tz,
+      )
+    ) {
+      const nextDueMs =
+        nextOccurrence(cronRaw, tz, new Date(Math.max(opts.nowMs, dueAtMs)))?.getTime() ?? null;
+      runInSavepointTx(opts.db, () => {
+        const nextMeta = { ...meta, nextRunAtMs: nextDueMs, lastTickResult: "quiet_hours" };
+        const nextWatermarkJson = JSON.stringify({ ...parsedWatermark, routineMeta: nextMeta });
+        opts.db
+          .prepare(
+            "UPDATE bot_watch_cursors SET watermark_json = ?, updated_at = ? WHERE watch_id = ?",
+          )
+          .run(nextWatermarkJson, opts.nowMs, row.watch_id);
+      });
+      continue;
+    }
+    const routinePowerSpec = {
+      routineId: row.routine_id,
+      missedPolicy: parseMissedPolicy(meta.missedPolicy),
+      maxCatchUp:
+        typeof meta.maxCatchUp === "number" && Number.isFinite(meta.maxCatchUp)
+          ? Math.max(1, Math.min(10, Math.trunc(meta.maxCatchUp)))
+          : 1,
+      critical: meta.critical === true,
+    };
+    const powerDecision = powerGate.evaluateDispatch(routinePowerSpec, powerSnapshot);
+    if (!powerDecision.allowDispatch) {
+      continue;
+    }
+    const scheduledTickTimes = collectDueTickTimes(cronRaw, tz, dueAtMs, opts.nowMs);
+    const wakePlan = powerGate.planWakeCoalesce({
+      routine: routinePowerSpec,
+      profile: powerSnapshot.profile,
+      scheduledTickTimes,
+      wokeAtMs: opts.nowMs,
+    });
+    if (wakePlan.dispatchCount === 0) {
+      const nextDueMs =
+        nextOccurrence(cronRaw, tz, new Date(Math.max(opts.nowMs, dueAtMs)))?.getTime() ?? null;
+      runInSavepointTx(opts.db, () => {
+        const nextMeta = { ...meta, nextRunAtMs: nextDueMs, lastTickResult: "missed_skipped" };
+        const nextWatermarkJson = JSON.stringify({ ...parsedWatermark, routineMeta: nextMeta });
+        opts.db
+          .prepare(
+            "UPDATE bot_watch_cursors SET watermark_json = ?, updated_at = ? WHERE watch_id = ?",
+          )
+          .run(nextWatermarkJson, opts.nowMs, row.watch_id);
+      });
       continue;
     }
     const instruction =
@@ -299,17 +421,33 @@ export async function pollDueScheduledBotRoutines(opts: {
       routineId: row.routine_id,
       source: "schedule",
     });
-    const pushRes = await sub.push({
-      triggerId: `sched_${row.routine_id}_${dueAtMs}`,
-      dedupKey: `sched:${row.bot_id}:${row.routine_id}:${dueAtMs}`,
-      payloadText: JSON.stringify({
-        routineId: row.routine_id,
-        scheduledForMs: dueAtMs,
-        instruction,
-      }),
-    });
+    let latestDispatchMs = dueAtMs;
+    for (const dispatchAtMs of wakePlan.dispatchTimes) {
+      if (dispatchAtMs > latestDispatchMs) latestDispatchMs = dispatchAtMs;
+      const blockerRunKey = `${row.bot_id}:${row.routine_id}:${dispatchAtMs}`;
+      powerGate.acquireBlocker(blockerRunKey, routinePowerSpec, powerSnapshot);
+      try {
+        const pushRes = await sub.push({
+          triggerId: `sched_${row.routine_id}_${dispatchAtMs}`,
+          dedupKey: `sched:${row.bot_id}:${row.routine_id}:${dispatchAtMs}`,
+          payloadText: JSON.stringify({
+            routineId: row.routine_id,
+            scheduledForMs: dispatchAtMs,
+            instruction,
+            ...(typeof meta.workflowId === "string" ? { workflowId: meta.workflowId } : {}),
+            ...(Array.isArray(meta.skillIds) ? { skillIds: meta.skillIds } : {}),
+          }),
+        });
+        if (pushRes.delivered && pushRes.outcome.accepted) {
+          dispatched += 1;
+        }
+      } finally {
+        powerGate.releaseBlocker(blockerRunKey);
+      }
+    }
     const nextDueMs =
-      nextOccurrence(cronRaw, tz, new Date(Math.max(opts.nowMs, dueAtMs)))?.getTime() ?? null;
+      nextOccurrence(cronRaw, tz, new Date(Math.max(opts.nowMs, latestDispatchMs)))?.getTime() ??
+      null;
     runInSavepointTx(opts.db, () => {
       const nextMeta = { ...meta, nextRunAtMs: nextDueMs };
       const nextWatermarkJson = JSON.stringify({ ...parsedWatermark, routineMeta: nextMeta });
@@ -319,9 +457,6 @@ export async function pollDueScheduledBotRoutines(opts: {
         )
         .run(nextWatermarkJson, opts.nowMs, row.watch_id);
     });
-    if (pushRes.delivered && pushRes.outcome.accepted) {
-      dispatched += 1;
-    }
   }
   return dispatched;
 }
@@ -376,6 +511,10 @@ export class P45RunDriver {
     item: ClaimedOutboxItem,
   ) => OccurrenceDispatchOutcome | Promise<OccurrenceDispatchOutcome>;
   private readonly onRunQueued?: (runId: string) => void | Promise<void>;
+  private readonly hostMode?: () => HostMode;
+  private readonly headlessHost: boolean;
+  private readonly powerGate: RoutinePowerGate;
+  private readonly powerState?: () => PowerStateSnapshot;
   private readonly runPrefixes = new Map<string, RunDriverTurnContext>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private started = false;
@@ -396,6 +535,10 @@ export class P45RunDriver {
     this.media = opts.media;
     this.flushShimTelemetry = opts.flushShimTelemetry;
     this.shimFlushIntervalMs = Math.max(0, opts.shimFlushIntervalMs ?? 5_000);
+    this.hostMode = opts.hostMode;
+    this.headlessHost = opts.headlessHost ?? false;
+    this.powerGate = opts.powerGate ?? new RoutinePowerGate();
+    this.powerState = opts.powerState;
     this.estop = opts.estop ?? {
       isEstopped: () => {
         try {
@@ -2018,7 +2161,11 @@ export class P45RunDriver {
     readonly polledMcpTasks: number;
     readonly polledMediaJobs: number;
   }> {
-    if (this.draining || this.estop.isEstopped()) {
+    if (
+      this.draining ||
+      this.estop.isEstopped() ||
+      (this.hostMode && this.hostMode() !== "normal")
+    ) {
       return {
         claimedDeliveries: 0,
         completedDeliveries: 0,
@@ -2046,6 +2193,10 @@ export class P45RunDriver {
           triggerPipeline: this.triggerPipeline,
           nowMs,
           isEstopped: () => this.estop.isEstopped(),
+          hostMode: this.hostMode,
+          headlessHost: this.headlessHost,
+          powerGate: this.powerGate,
+          powerState: this.powerState,
         });
       }
 

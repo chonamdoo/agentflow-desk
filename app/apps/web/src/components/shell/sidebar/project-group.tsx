@@ -9,6 +9,7 @@ import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { ArchiveProjectDialog } from "./archive-project-dialog";
 import { rowActive, rowBase, useIsActive } from "./nav-row";
+import { ProjectAutomations } from "./project-automations";
 import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
 
@@ -56,6 +57,7 @@ export function ProjectGroup({
   const [archiving, setArchiving] = useState(false);
 
   const afState = useSnapshotData((s) => s.af, undefined);
+  const automationsEnabled = useSnapshotData((s) => s.features?.automations ?? false, false);
   const afProject = afState?.projects?.find((p) => p.id === project.id) ?? null;
   const projectHold = Boolean(afProject && (afProject as { hold?: unknown }).hold);
   const actionableInbox = useSnapshotData(
@@ -191,6 +193,7 @@ export function ProjectGroup({
       ) : (
         head
       )}
+      {automationsEnabled && <ProjectAutomations projectId={project.id} />}
       {!afProject && (
         <ArchiveProjectDialog
           project={project}

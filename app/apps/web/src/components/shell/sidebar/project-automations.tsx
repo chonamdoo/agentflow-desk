@@ -4,6 +4,7 @@ import { useAutomationActions } from "@/components/automations/use-automation-ac
 import { StatusDot } from "@/components/common/status-dot";
 import { Switch } from "@/components/ui/switch";
 import { stateIn, switchValue, useAutomations } from "@/lib/automations";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { childRow, grandchildGroup, NavRow } from "./nav-row";
 
@@ -12,6 +13,8 @@ import { childRow, grandchildGroup, NavRow } from "./nav-row";
  * on, and expandable rows with their switches.
  */
 export function ProjectAutomations({ projectId }: { projectId: string }) {
+  const { lang: language } = useI18n();
+  const isKo = language === "ko";
   const [open, setOpen] = useState(false);
   const { data } = useAutomations(projectId);
   const actions = useAutomationActions(projectId);
@@ -27,9 +30,9 @@ export function ProjectAutomations({ projectId }: { projectId: string }) {
           exact={false}
         >
           <Workflow className="size-3.5 shrink-0" />
-          <span className="flex-1 truncate">Automations</span>
+          <span className="flex-1 truncate">{isKo ? "자동화" : "Automations"}</span>
           <span className="text-3xs tabular-nums" data-testid="sidebar-automations-on">
-            {on} on
+            {isKo ? `${on}개 켜짐` : `${on} on`}
           </span>
         </NavRow>
         <button

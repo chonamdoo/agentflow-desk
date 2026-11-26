@@ -19,6 +19,7 @@ mod new_session_modal;
 mod qa_pane;
 mod qa_state;
 mod remote_attach;
+mod routine_modal;
 mod selectable_text;
 mod server_host;
 mod surface_state;
@@ -26,6 +27,7 @@ mod task_pane;
 mod terminal;
 mod theme;
 mod thread_pane;
+mod workflow_modal;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,6 +77,7 @@ use crate::new_session_modal::{
 use crate::qa_pane::{QaPane, QaPaneCallbacks};
 use crate::qa_state::{OverallQaVerdict, compute_qa_overall_verdict};
 use crate::remote_attach::RemoteAttachProgress;
+use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::surface_state::SurfaceState;
 use crate::task_pane::{
     BotSidebarItem, ProjectSidebarItem, SidebarCallbacks, SidebarSelection, TaskFilterPaste,
@@ -90,6 +93,7 @@ use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadFindInChat, ThreadPane,
     ThreadSelectAll, can_interrupt_session, can_stop_session,
 };
+use crate::workflow_modal::{WorkflowModal, WorkflowModalPaste, WorkflowSavePayload};
 
 actions!(
     desk_app,
@@ -190,6 +194,12 @@ struct DeskApp {
     add_bot_modal: Entity<AddBotModal>,
     show_add_bot_modal: bool,
     pending_add_bot_focus: bool,
+    routine_modal: Entity<RoutineModal>,
+    show_routine_modal: bool,
+    pending_routine_focus: bool,
+    workflow_modal: Entity<WorkflowModal>,
+    show_workflow_modal: bool,
+    pending_workflow_focus: bool,
     pending_bot_focus: bool,
     mcp_marketplace_pane: Entity<McpMarketplacePane>,
     mcp_install_modal: Entity<McpInstallModal>,
@@ -387,9 +397,20 @@ impl DeskApp {
         let backend_for_bot_browser_caps = backend.clone();
         let backend_for_bot_browser_wall = backend.clone();
         let backend_for_bot_mcp = backend.ui_tx.clone();
+        let backend_for_rt_toggle = backend.clone();
+        let backend_for_rt_del = backend.clone();
+        let backend_for_rt_dry = backend.clone();
+        let backend_for_wf_dry = backend.clone();
+        let backend_for_wf_run = backend.clone();
+        let backend_for_wf_del = backend.clone();
+        let backend_for_wf_inspect = backend.clone();
+        let backend_for_wf_cancel = backend.clone();
+        let backend_for_wf_handoff = backend.clone();
         let bot_add_modal_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
         let bot_new_session_tx = backend.ui_tx.clone();
+        let bot_routine_modal_tx = backend.ui_tx.clone();
+        let bot_workflow_modal_tx = backend.ui_tx.clone();
         let bots_pane = cx.new(|cx| {
             BotsPane::new(
                 cx,
@@ -445,6 +466,58 @@ impl DeskApp {
                     }),
                     on_open_mcp_settings: Arc::new(move || {
                         let _ = backend_for_bot_mcp.try_send(BackendMsg::NavigateSettings);
+                    }),
+                    on_open_routine_modal: Arc::new(move |bot_id, routine| {
+                        let _ = bot_routine_modal_tx.try_send(BackendMsg::OpenRoutineModal {
+                            bot_id,
+                            routine,
+                        });
+                    }),
+                    on_toggle_routine_paused: Arc::new(move |bot_id, routine_id, paused| {
+                        backend_for_rt_toggle.patch_bot_routine(
+                            bot_id,
+                            routine_id,
+                            desk_protocol::PatchBotRoutineRequest {
+                                paused: Some(paused),
+                                ..Default::default()
+                            },
+                            false,
+                        );
+                    }),
+                    on_delete_routine: Arc::new(move |bot_id, routine_id| {
+                        backend_for_rt_del.delete_bot_routine(bot_id, routine_id);
+                    }),
+                    on_dry_run_routine: Arc::new(move |bot_id, routine_id| {
+                        backend_for_rt_dry.dry_run_bot_routine(bot_id, routine_id);
+                    }),
+                    on_open_workflow_modal: Arc::new(move |bot_id, workflow| {
+                        let _ = bot_workflow_modal_tx.try_send(BackendMsg::OpenWorkflowModal {
+                            bot_id,
+                            workflow,
+                        });
+                    }),
+                    on_dry_run_workflow: Arc::new(move |bot_id, workflow_id| {
+                        backend_for_wf_dry.dry_run_bot_workflow(bot_id, workflow_id);
+                    }),
+                    on_run_workflow: Arc::new(move |bot_id, workflow_id| {
+                        backend_for_wf_run.run_bot_workflow(bot_id, workflow_id);
+                    }),
+                    on_delete_workflow: Arc::new(move |bot_id, workflow_id| {
+                        backend_for_wf_del.delete_bot_workflow(bot_id, workflow_id);
+                    }),
+                    on_inspect_workflow_run: Arc::new(move |run_id| {
+                        backend_for_wf_inspect.inspect_workflow_run(run_id);
+                    }),
+                    on_cancel_workflow_run: Arc::new(move |bot_id, run_id| {
+                        backend_for_wf_cancel.cancel_workflow_run(bot_id, run_id);
+                    }),
+                    on_complete_workflow_handoff: Arc::new(move |bot_id, run_id, handoff_id, approved| {
+                        backend_for_wf_handoff.complete_workflow_handoff(
+                            bot_id,
+                            run_id,
+                            handoff_id,
+                            approved,
+                        );
                     }),
                 },
             )
@@ -616,6 +689,50 @@ impl DeskApp {
                 },
             )
         });
+        let backend_for_routine_save = backend.clone();
+        let routine_close_tx = backend.ui_tx.clone();
+        let routine_modal = cx.new(|cx| {
+            RoutineModal::new(
+                cx,
+                Arc::new(move |payload| match payload {
+                    RoutineSavePayload::Create { bot_id, request } => {
+                        backend_for_routine_save.create_bot_routine(bot_id, request);
+                    }
+                    RoutineSavePayload::Patch {
+                        bot_id,
+                        routine_id,
+                        patch,
+                    } => {
+                        backend_for_routine_save.patch_bot_routine(bot_id, routine_id, patch, true);
+                    }
+                }),
+                Arc::new(move || {
+                    let _ = routine_close_tx.try_send(BackendMsg::CloseRoutineModal);
+                }),
+            )
+        });
+        let backend_for_workflow_save = backend.clone();
+        let workflow_close_tx = backend.ui_tx.clone();
+        let workflow_modal = cx.new(|cx| {
+            WorkflowModal::new(
+                cx,
+                Arc::new(move |payload| match payload {
+                    WorkflowSavePayload::Create { bot_id, request } => {
+                        backend_for_workflow_save.create_bot_workflow(bot_id, request);
+                    }
+                    WorkflowSavePayload::Patch {
+                        bot_id,
+                        workflow_id,
+                        patch,
+                    } => {
+                        backend_for_workflow_save.patch_bot_workflow(bot_id, workflow_id, patch);
+                    }
+                }),
+                Arc::new(move || {
+                    let _ = workflow_close_tx.try_send(BackendMsg::CloseWorkflowModal);
+                }),
+            )
+        });
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
         } else {
@@ -646,6 +763,12 @@ impl DeskApp {
             add_bot_modal,
             show_add_bot_modal: false,
             pending_add_bot_focus: false,
+            routine_modal,
+            show_routine_modal: false,
+            pending_routine_focus: false,
+            workflow_modal,
+            show_workflow_modal: false,
+            pending_workflow_focus: false,
             pending_bot_focus: false,
             mcp_marketplace_pane,
             mcp_install_modal,
@@ -1918,6 +2041,9 @@ impl DeskApp {
                 messages,
                 walkthrough,
                 genui_blocks,
+                routines,
+                workflows,
+                workflow_runs,
             } => {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
@@ -1929,6 +2055,126 @@ impl DeskApp {
                     pane.set_messages(&bot_id, msg_views, cx);
                     pane.set_walkthrough(&bot_id, walkthrough_view, cx);
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
+                    pane.set_routines(&bot_id, routines, cx);
+                    pane.set_workflows(&bot_id, workflows, workflow_runs, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::OpenRoutineModal { bot_id, routine } => {
+                let workflows = self.bots_pane.read(cx).workflows_for_bot(&bot_id);
+                let host_mode = self.surface_state.host_mode.mode;
+                let estop_active = self.bots_pane.read(cx).estop_active();
+                self.show_routine_modal = true;
+                self.pending_routine_focus = true;
+                self.routine_modal.update(cx, |modal, cx| {
+                    modal.state.reset_for_bot(
+                        bot_id,
+                        routine.as_ref(),
+                        workflows,
+                        host_mode,
+                        estop_active,
+                    );
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::CloseRoutineModal => {
+                self.show_routine_modal = false;
+                self.routine_modal.update(cx, |modal, cx| {
+                    modal.state.submitting = false;
+                    modal.state.error_message = None;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::RoutineSaved(res) => match res {
+                Ok(_) => {
+                    self.show_routine_modal = false;
+                    self.routine_modal.update(cx, |modal, cx| {
+                        modal.state.submitting = false;
+                        modal.state.error_message = None;
+                        cx.notify();
+                    });
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.routine_modal.update(cx, |modal, cx| {
+                        modal.state.submitting = false;
+                        modal.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::RoutineDryRunResult(res) => {
+                self.bots_pane.update(cx, |pane, cx| match res {
+                    Ok(summary) => {
+                        pane.set_error(None, cx);
+                        pane.set_routine_dry_run_notice(Some(summary), cx);
+                    }
+                    Err(err) => pane.set_error(Some(err), cx),
+                });
+                cx.notify();
+            }
+            BackendMsg::OpenWorkflowModal { bot_id, workflow } => {
+                let host_mode = self.surface_state.host_mode.mode;
+                let estop_active = self.bots_pane.read(cx).estop_active();
+                self.show_workflow_modal = true;
+                self.pending_workflow_focus = true;
+                self.workflow_modal.update(cx, |modal, cx| {
+                    modal.state.reset_for_bot(
+                        bot_id,
+                        workflow.as_ref(),
+                        host_mode,
+                        estop_active,
+                    );
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::CloseWorkflowModal => {
+                self.show_workflow_modal = false;
+                self.workflow_modal.update(cx, |modal, cx| {
+                    modal.state.submitting = false;
+                    modal.state.error_message = None;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::WorkflowSaved(res) => match res {
+                Ok(_) => {
+                    self.show_workflow_modal = false;
+                    self.workflow_modal.update(cx, |modal, cx| {
+                        modal.state.submitting = false;
+                        modal.state.error_message = None;
+                        cx.notify();
+                    });
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.workflow_modal.update(cx, |modal, cx| {
+                        modal.state.submitting = false;
+                        modal.state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
+            BackendMsg::WorkflowDryRunResult(res) => {
+                self.bots_pane.update(cx, |pane, cx| match res {
+                    Ok(dry) => {
+                        pane.set_error(None, cx);
+                        pane.set_workflow_dry_run_notice(Some(dry), cx);
+                    }
+                    Err(err) => pane.set_error(Some(err), cx),
+                });
+                cx.notify();
+            }
+            BackendMsg::WorkflowStepsLoaded(res) => {
+                self.bots_pane.update(cx, |pane, cx| match res {
+                    Ok(trace) => {
+                        pane.set_error(None, cx);
+                        pane.set_workflow_run_trace(trace, cx);
+                    }
+                    Err(err) => pane.set_error(Some(err), cx),
                 });
                 let picker_snapshot = self.bots_pane.read(cx).picker_snapshot();
                 self.add_bot_modal.update(cx, |modal, cx| {
@@ -2829,6 +3075,14 @@ impl DeskApp {
             cx.notify();
         });
         self.mcp_install_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.routine_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.workflow_modal.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
         });
@@ -4828,6 +5082,14 @@ impl Render for DeskApp {
             self.pending_mcp_install_focus = false;
             self.mcp_install_modal.read(cx).focus_handle.focus(window);
         }
+        if self.pending_routine_focus {
+            self.pending_routine_focus = false;
+            self.routine_modal.read(cx).focus_handle.focus(window);
+        }
+        if self.pending_workflow_focus {
+            self.pending_workflow_focus = false;
+            self.workflow_modal.read(cx).focus_handle.focus(window);
+        }
         if self.pending_bot_focus {
             self.pending_bot_focus = false;
             self.bots_pane
@@ -5085,6 +5347,30 @@ impl Render for DeskApp {
                     .child(self.mcp_install_modal.clone()),
             );
         }
+        if self.show_routine_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.routine_modal.clone()),
+            );
+        }
+        if self.show_workflow_modal {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.workflow_modal.clone()),
+            );
+        }
 
         if let Some(progress) = &self.remote_attach_progress {
             let ui_tx = self.backend.ui_tx.clone();
@@ -5144,6 +5430,8 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new(&primary_key("v"), AddBotPaste, Some("AddBotModal")),
         KeyBinding::new(&primary_key("v"), McpMarketplaceSearchPaste, Some("McpMarketplacePane")),
         KeyBinding::new(&primary_key("v"), McpInstallPaste, Some("McpInstallModal")),
+        KeyBinding::new(&primary_key("v"), RoutineModalPaste, Some("RoutineModal")),
+        KeyBinding::new(&primary_key("v"), WorkflowModalPaste, Some("WorkflowModal")),
         KeyBinding::new(&primary_key("v"), TaskFilterPaste, Some("TaskListPane")),
     ];
 

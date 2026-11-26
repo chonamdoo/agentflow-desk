@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { messageFrom, type Session } from "@codeden/contracts";
+import { type HostMode, messageFrom, type Session } from "@codeden/contracts";
 import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/providers";
 import { createAfInvoker } from "../af/invoke";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
@@ -184,6 +184,7 @@ export interface ServicesOptions {
   computerCommitGate?: ComputerCommitGate;
   studioStore?: StudioStore;
   powerStateProvider?: PowerStateProvider;
+  hostMode?: () => HostMode;
   extensionHost?: ExtensionHost;
   log?: (message: string) => void;
 }
@@ -472,6 +473,20 @@ export function createServices(opts: ServicesOptions): AppServices {
     ...opts.localStt,
     log: opts.log,
   });
+  const backgroundPower = new BackgroundRunPower(
+    opts.powerStateProvider ?? createFailClosedPowerStateProvider(),
+  );
+  const isBotEstopActive = (): boolean => {
+    if (!opts.botDb?.isOpen) return false;
+    try {
+      const row = opts.botDb.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+        | { readonly value?: string }
+        | undefined;
+      return row?.value === "1";
+    } catch {
+      return false;
+    }
+  };
   const automations = new AutomationService({
     db: opts.db,
     store: opts.store,
@@ -484,7 +499,11 @@ export function createServices(opts: ServicesOptions): AppServices {
     github: factoryGithub,
     home: opts.paths.home,
     enabled: isAfdeskFeatureEnabled(flags, "automations"),
+    isEstopped: isBotEstopActive,
+    hostMode: opts.hostMode,
+    checkPowerWake: () => backgroundPower.checkFullWake(),
     ...opts.automations,
+    ...(opts.powerStateProvider === undefined ? { checkPowerWake: undefined } : {}),
     log: opts.log,
   });
   const usage = new UsageService({
@@ -682,9 +701,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     }),
     computerCommitGate: opts.computerCommitGate ?? new ComputerCommitGate(),
     studios: opts.studioStore ?? new StudioStore({ home: opts.paths.home }),
-    backgroundPower: new BackgroundRunPower(
-      opts.powerStateProvider ?? createFailClosedPowerStateProvider(),
-    ),
+    backgroundPower,
     extensionHost: opts.extensionHost,
     updates: createUpdates(opts, flags),
     images: new ImageService({

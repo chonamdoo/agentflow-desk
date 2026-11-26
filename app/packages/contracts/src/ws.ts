@@ -258,6 +258,7 @@ export const Snapshot = z.object({
   runners: z.array(RunnerRecord).default([]),
   af: AfStateSchema.optional(),
   hostMode: HostMode.optional(),
+  features: z.object({ automations: z.boolean().optional() }).optional(),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 

@@ -545,6 +545,7 @@ export function createApi(ctx: ApiContext) {
             getProjectionDb,
           }),
           getDoctorScope: ctx.getDoctorScope,
+          hostMode: currentHostMode,
           resolveActor: resolveBotRouteActor,
         }),
       )
@@ -555,6 +556,7 @@ export function createApi(ctx: ApiContext) {
           homeDir: s.paths.home,
           botPlatform: ctx.botPlatform,
           broadcaster: botBroadcaster,
+          hostMode: currentHostMode,
           resolveActor: resolveBotRouteActor,
         }),
       )
@@ -755,6 +757,9 @@ function buildSnapshot(
           )
         : undefined,
     hostMode,
+    features: {
+      automations: isAfdeskFeatureEnabled(s.flags, "automations"),
+    },
     ...ctx.runnerStatus(),
   };
 }

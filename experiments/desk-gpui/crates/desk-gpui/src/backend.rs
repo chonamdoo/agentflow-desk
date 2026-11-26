@@ -9,16 +9,19 @@ use desk_protocol::{
     AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotBrowserScreenshotEvent,
     BotBrowserStepEvent, BotBrowserWallEvent, BotBundlePreviewRequest, BotCapability,
     BotCapabilityInput, BotChatMessage, BotImportPreviewResponse, BotLinkPreviewRequest,
-    BotPatchRequest, BotRunSummary, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse,
-    ConnectionState, CreateBotRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError,
-    DeskState, DiffResult, DiffScope, DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse,
+    BotPatchRequest, BotRoutineSummary, BotRunSummary, BotSummary, BotTemplatePreviewRequest,
+    BotTemplatesResponse, ConnectionState, CreateBotRequest, CreateBotRoutineRequest,
+    CreateBotWorkflowRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState,
+    DiffResult, DiffScope, DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse,
     HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
     McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
     McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
-    McpMarketplaceToggleRequest, McpServerTestResult, PtyBinding, PtyBindingStore, PtyClient,
-    PtyEvent, QaPlatform, QaRequest, RealtimeClient, RealtimeHandle, RealtimeNotice,
-    RuntimeResponse, SessionSnapshot, StartSessionOutcome, StartSessionRequest, ToolCallItemFields,
-    TurnStatus, WalkthroughGraph, WhenBusy, parse_af_abort_outcome,
+    McpMarketplaceToggleRequest, McpServerTestResult, PatchBotRoutineRequest,
+    PatchBotWorkflowRequest, PtyBinding, PtyBindingStore, PtyClient, PtyEvent, QaPlatform,
+    QaRequest, RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot,
+    StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph,
+    WhenBusy, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    WorkflowRunStepsResponse, parse_af_abort_outcome,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -156,7 +159,25 @@ pub enum BackendMsg {
         messages: Vec<BotChatMessage>,
         walkthrough: Option<WalkthroughGraph>,
         genui_blocks: Vec<GenUiBlock>,
+        routines: Vec<BotRoutineSummary>,
+        workflows: Vec<WorkflowDefinitionRecord>,
+        workflow_runs: Vec<WorkflowRunRecord>,
     },
+    OpenRoutineModal {
+        bot_id: String,
+        routine: Option<BotRoutineSummary>,
+    },
+    CloseRoutineModal,
+    RoutineSaved(Result<String, String>),
+    RoutineDryRunResult(Result<String, String>),
+    OpenWorkflowModal {
+        bot_id: String,
+        workflow: Option<WorkflowDefinitionRecord>,
+    },
+    CloseWorkflowModal,
+    WorkflowSaved(Result<String, String>),
+    WorkflowDryRunResult(Result<WorkflowDryRunResponse, String>),
+    WorkflowStepsLoaded(Result<WorkflowRunStepsResponse, String>),
     BotGenUiBlockChanged(String),
     BotChatDelta {
         bot_id: String,
@@ -1332,6 +1353,269 @@ impl BackendController {
         });
     }
 
+    pub fn create_bot_routine(&self, bot_id: String, req: CreateBotRoutineRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::RoutineSaved(Err("Desk 서버에 연결되지 않았습니다.".to_string())));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.create_bot_routine(&bot_id, &req).await {
+                Ok(saved) => {
+                    let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    Ok(saved.routine_id)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::RoutineSaved(res)).await;
+        });
+    }
+
+    pub fn patch_bot_routine(
+        &self,
+        bot_id: String,
+        routine_id: String,
+        patch: PatchBotRoutineRequest,
+        from_modal: bool,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let err = "Desk 서버에 연결되지 않았습니다.".to_string();
+            if from_modal {
+                let _ = self.ui_tx.try_send(BackendMsg::RoutineSaved(Err(err)));
+            } else {
+                let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(err)));
+            }
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.patch_bot_routine(&bot_id, &routine_id, &patch).await {
+                Ok(saved) => {
+                    let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    Ok(saved.routine_id)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            if from_modal {
+                let _ = tx.send(BackendMsg::RoutineSaved(res)).await;
+            } else {
+                let _ = tx
+                    .send(BackendMsg::BotsActionResult(res.map(|_| ())))
+                    .await;
+            }
+        });
+    }
+
+    pub fn delete_bot_routine(&self, bot_id: String, routine_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.delete_bot_routine(&bot_id, &routine_id).await {
+                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
+        });
+    }
+
+    pub fn dry_run_bot_routine(&self, bot_id: String, routine_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::RoutineDryRunResult(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.dry_run_bot_routine(&bot_id, &routine_id).await {
+                Ok(val) => {
+                    let result_label = val
+                        .get("dryRun")
+                        .and_then(|d| d.get("result"))
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("사전 점검 완료");
+                    Ok(format!("{routine_id}: {result_label}"))
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::RoutineDryRunResult(res)).await;
+        });
+    }
+
+    pub fn create_bot_workflow(&self, bot_id: String, req: CreateBotWorkflowRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::WorkflowSaved(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.create_bot_workflow(&bot_id, &req).await {
+                Ok(saved) => {
+                    let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    Ok(saved.workflow_id)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::WorkflowSaved(res)).await;
+        });
+    }
+
+    pub fn patch_bot_workflow(
+        &self,
+        bot_id: String,
+        workflow_id: String,
+        patch: PatchBotWorkflowRequest,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::WorkflowSaved(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.patch_bot_workflow(&bot_id, &workflow_id, &patch).await {
+                Ok(saved) => {
+                    let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    Ok(saved.workflow_id)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::WorkflowSaved(res)).await;
+        });
+    }
+
+    pub fn delete_bot_workflow(&self, bot_id: String, workflow_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.delete_bot_workflow(&bot_id, &workflow_id).await {
+                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
+        });
+    }
+
+    pub fn dry_run_bot_workflow(&self, bot_id: String, workflow_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::WorkflowDryRunResult(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .dry_run_bot_workflow(&bot_id, &workflow_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::WorkflowDryRunResult(res)).await;
+        });
+    }
+
+    pub fn run_bot_workflow(&self, bot_id: String, workflow_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.run_bot_workflow(&bot_id, &workflow_id).await {
+                Ok(run) => {
+                    let _ = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await;
+                    if let Ok(trace) = client.get_workflow_run_steps(&run.workflow_run_id).await {
+                        let _ = tx.send(BackendMsg::WorkflowStepsLoaded(Ok(trace))).await;
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
+        });
+    }
+
+    pub fn inspect_workflow_run(&self, run_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_workflow_run_steps(&run_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::WorkflowStepsLoaded(res)).await;
+        });
+    }
+
+    pub fn cancel_workflow_run(&self, bot_id: String, run_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.cancel_workflow_run(&run_id).await {
+                Ok(_) => {
+                    if let Ok(trace) = client.get_workflow_run_steps(&run_id).await {
+                        let _ = tx.send(BackendMsg::WorkflowStepsLoaded(Ok(trace))).await;
+                    }
+                    fetch_and_emit_bot_scope(&client, &bot_id, &tx).await
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
+        });
+    }
+
+    pub fn complete_workflow_handoff(
+        &self,
+        bot_id: String,
+        run_id: String,
+        handoff_id: String,
+        approved: bool,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let payload = serde_json::json!({
+                "decision": if approved { "approve" } else { "reject" },
+                "approved": approved,
+            });
+            let res = match client
+                .complete_workflow_handoff(&run_id, &handoff_id, payload)
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(trace) = client.get_workflow_run_steps(&run_id).await {
+                        let _ = tx.send(BackendMsg::WorkflowStepsLoaded(Ok(trace))).await;
+                    }
+                    fetch_and_emit_bot_scope(&client, &bot_id, &tx).await
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
+        });
+    }
+
     pub fn fetch_host_status(&self) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
@@ -1727,25 +2011,36 @@ async fn fetch_and_emit_bot_scope(
     bot_id: &str,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
-    let (runs_res, messages_res, walkthrough_res, genui_res, detail_res) = tokio::join!(
+    let (runs_res, messages_res, walkthrough_res, genui_res, detail_res, workflows_res, wf_runs_res) = tokio::join!(
         client.list_bot_runs(bot_id),
         client.list_bot_messages(bot_id),
         client.get_bot_walkthrough(bot_id),
         client.list_bot_genui(bot_id),
         client.get_bot_detail(bot_id),
+        client.list_bot_workflows(bot_id),
+        client.list_workflow_runs(),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
     let messages = messages_res.unwrap_or_default();
     let walkthrough = walkthrough_res.ok();
     let genui_blocks = genui_res.unwrap_or_default();
-    if let Ok(detail) = detail_res {
+    let routines = if let Ok(detail) = detail_res {
         let _ = tx
             .send(BackendMsg::BotBrowserCapabilities {
                 bot_id: bot_id.to_string(),
                 capabilities: detail.capabilities,
             })
             .await;
-    }
+        detail.routines
+    } else {
+        Vec::new()
+    };
+    let workflows = workflows_res.unwrap_or_default();
+    let workflow_runs = wf_runs_res
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.bot_id == bot_id)
+        .collect();
     let _ = tx
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
@@ -1753,6 +2048,9 @@ async fn fetch_and_emit_bot_scope(
             messages,
             walkthrough,
             genui_blocks,
+            routines,
+            workflows,
+            workflow_runs,
         })
         .await;
     Ok(())
