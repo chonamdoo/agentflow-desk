@@ -42,10 +42,10 @@ fun GlobalHaltScreen(
     val tokens = AgentFlowTokens.colors
     val active = state.estop.active
     ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "보드") }
+        item { BackHeader(onBack = onBack, label = "뒤로") }
         item { ScreenTitle(if (active) "전체 정지 중" else "전체 정지") }
         if (!connected) {
-            item { NoticeBox("Desk 호스트에 연결돼 있지 않습니다", "연결해야 정지 상태를 보내고 확인할 수 있습니다.") }
+            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결해야 정지 상태를 보내고 확인할 수 있습니다.") }
             return@ScreenList
         }
         item {
@@ -66,14 +66,14 @@ fun GlobalHaltScreen(
         item {
             DsCard {
                 KeyValueRow("격리 등급", state.estop.containmentGrade)
-                KeyValueRow("상태", if (active) "모든 봇 run 정지" else "정상")
+                KeyValueRow("상태", if (active) "모든 봇 작업 정지" else "정상")
             }
         }
         state.errorMessage?.let { item { NoticeBox("처리하지 못했습니다", it, tone = NoticeTone.DANGER) } }
         if (!active) {
             item {
                 Text(
-                    "누르면 모든 봇의 run을 멈춥니다. 서버가 접수하기 전에는 정지된 것으로 보지 않습니다.",
+                    "누르면 모든 봇의 작업을 멈춥니다. 서버가 접수하기 전에는 정지된 것으로 보지 않습니다.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg2,
                 )
@@ -91,7 +91,7 @@ fun GlobalHaltScreen(
             item { StatusPill("해제 2단계", tokens.fg2) }
             if (!state.releaseStepOneConfirmed) {
                 item {
-                    NoticeBox("1단계: 해제할지 확인", "해제하면 정지된 봇이 다시 run을 시작할 수 있습니다.", tone = NoticeTone.WARN)
+                    NoticeBox("1단계: 해제할지 확인", "해제하면 정지된 봇이 다시 작업을 시작할 수 있습니다.", tone = NoticeTone.WARN)
                 }
                 item { PrimaryActionButton("해제 진행", onConfirmStepOne, Modifier.fillMaxWidth(), enabled = !state.isSubmitting) }
             } else {

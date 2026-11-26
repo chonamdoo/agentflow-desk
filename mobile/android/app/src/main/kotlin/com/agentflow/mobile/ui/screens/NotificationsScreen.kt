@@ -45,7 +45,7 @@ fun NotificationsScreen(
         item {
             BackHeader(
                 onBack = onBack,
-                label = "보드",
+                label = "뒤로",
                 trailing = if (view.unreadCount > 0) {
                     { TextAction("모두 읽음", onMarkAllRead) }
                 } else {
@@ -55,7 +55,7 @@ fun NotificationsScreen(
         }
         item { ScreenTitle("알림함") }
         if (!connected) {
-            item { NoticeBox("Desk 호스트에 연결돼 있지 않습니다", "연결하면 알림이 나타납니다.") }
+            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결하면 알림이 나타납니다.") }
             return@ScreenList
         }
         item {

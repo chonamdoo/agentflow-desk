@@ -24,6 +24,7 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.TabSpec
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.NotificationProjection
@@ -63,10 +64,10 @@ import com.agentflow.mobile.viewmodel.UsageViewModel
 import kotlinx.coroutines.delay
 
 private val tabIcons = mapOf(
-    TopLevelTab.BOARD to DsIcons.TabBoard,
-    TopLevelTab.BRIEFING to DsIcons.TabBriefing,
-    TopLevelTab.THREADS to DsIcons.TabThreads,
-    TopLevelTab.EVIDENCE to DsIcons.TabEvidence,
+    TopLevelTab.HOME to DsIcons.TabHome,
+    TopLevelTab.APPROVALS to DsIcons.TabApprovals,
+    TopLevelTab.PROJECTS to DsIcons.TabProjects,
+    TopLevelTab.BOTS to DsIcons.TabBots,
 )
 
 @Composable
@@ -76,7 +77,7 @@ fun AgentFlowAppShell(
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val backStack = rememberNavBackStack(AppDestination.Board)
+    val backStack = rememberNavBackStack(AppDestination.Home)
     val snackbarHostState = remember { SnackbarHostState() }
 
     val homeViewModel: HomeViewModel = hiltViewModel()
@@ -141,7 +142,7 @@ fun AgentFlowAppShell(
         if (!incomingPairingUri.isNullOrBlank()) {
             connectionViewModel.handleIncomingDeepLink(incomingPairingUri)
             backStack.clear()
-            backStack.add(AppDestination.Board)
+            backStack.add(AppDestination.Home)
             backStack.add(AppDestination.Pairing)
             onPairingUriConsumed()
         }
@@ -179,9 +180,10 @@ fun AgentFlowAppShell(
         settingsViewModel.messages.collect { snackbarHostState.showSnackbar(it) }
     }
 
-    val currentKey = backStack.lastOrNull() ?: AppDestination.Board
+    val currentKey = backStack.lastOrNull() ?: AppDestination.Home
     val currentTab = TopLevelTab.entries.firstOrNull { it.destination == currentKey }
     val unread = NotificationProjection.project(snapshot?.notifications.orEmpty(), NotificationFilter.ALL, lastRead).unreadCount
+    val pendingConfirmCount = BoardProjection.project(snapshot?.boardCards.orEmpty(), BoardFilter.ALL).titleCount
     val connected = homeState.activeHost != null
 
     Scaffold(
@@ -191,7 +193,13 @@ fun AgentFlowAppShell(
         bottomBar = {
             if (currentTab != null) {
                 AgentFlowTabBar(
-                    tabs = TopLevelTab.entries.map { TabSpec(it.labelKo, tabIcons.getValue(it)) },
+                    tabs = TopLevelTab.entries.map { tab ->
+                        TabSpec(
+                            label = tab.labelKo,
+                            icon = tabIcons.getValue(tab),
+                            badgeCount = if (tab == TopLevelTab.APPROVALS) pendingConfirmCount else 0,
+                        )
+                    },
                     selectedIndex = currentTab.ordinal,
                     onSelect = { selectTab(TopLevelTab.entries[it]) },
                 )
@@ -203,7 +211,24 @@ fun AgentFlowAppShell(
             onBack = { pop() },
             modifier = Modifier.fillMaxSize().padding(innerPadding),
             entryProvider = entryProvider {
-                entry<AppDestination.Board> {
+                entry<AppDestination.Home> {
+                    BriefingScreen(
+                        home = homeState,
+                        state = briefingState,
+                        unreadCount = unread,
+                        pendingConfirmCount = pendingConfirmCount,
+                        estopActive = snapshot?.estop?.active == true,
+                        nowMs = nowMs,
+                        onEdit = briefingViewModel::edit,
+                        onSend = briefingViewModel::send,
+                        onOpenSettings = { push(AppDestination.Settings) },
+                        onOpenNotifications = { push(AppDestination.Notifications) },
+                        onOpenHalt = { push(AppDestination.GlobalHalt) },
+                        onOpenPairing = { push(AppDestination.Pairing) },
+                        onOpenApprovals = { selectTab(TopLevelTab.APPROVALS) },
+                    )
+                }
+                entry<AppDestination.Approvals> {
                     BoardScreen(
                         state = homeState,
                         unreadCount = unread,
@@ -223,28 +248,19 @@ fun AgentFlowAppShell(
                         onOpenPairing = { push(AppDestination.Pairing) },
                     )
                 }
-                entry<AppDestination.Briefing> {
-                    BriefingScreen(
-                        home = homeState,
-                        state = briefingState,
-                        nowMs = nowMs,
-                        onEdit = briefingViewModel::edit,
-                        onSend = briefingViewModel::send,
+                entry<AppDestination.Projects> {
+                    EvidenceListScreen(
+                        targets = snapshot?.evidence.orEmpty(),
+                        connected = connected,
+                        onOpen = { push(AppDestination.EvidenceDetail(it.runId)) },
                     )
                 }
-                entry<AppDestination.Threads> {
+                entry<AppDestination.Bots> {
                     ThreadsScreen(
                         bots = com.agentflow.mobile.data.mapper.DeskMappers.mapThreadBots(snapshot?.bots.orEmpty(), snapshot?.approvals.orEmpty(), snapshot?.estop?.active == true),
                         rooms = snapshot?.rooms.orEmpty(),
                         connected = connected,
                         onOpenBot = { push(AppDestination.BotThread(it.botId)) },
-                    )
-                }
-                entry<AppDestination.Evidence> {
-                    EvidenceListScreen(
-                        targets = snapshot?.evidence.orEmpty(),
-                        connected = connected,
-                        onOpen = { push(AppDestination.EvidenceDetail(it.runId)) },
                     )
                 }
                 entry<AppDestination.Notifications> {

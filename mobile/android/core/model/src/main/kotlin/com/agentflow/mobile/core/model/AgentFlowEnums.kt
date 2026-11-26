@@ -37,7 +37,7 @@ enum class CardState(
 ) {
     QUEUED("대기 중", CardGlyph.DOUBLE_SQUARE, StatusTone.IDLE),
     WORKING("실행 중", CardGlyph.OPEN_ARC, StatusTone.RUNNING),
-    NEEDS_YOU("사람 승인", CardGlyph.EXCLAMATION_CIRCLE, StatusTone.NEEDS),
+    NEEDS_YOU("확인 필요", CardGlyph.EXCLAMATION_CIRCLE, StatusTone.NEEDS),
     BLOCKED("막힘", CardGlyph.HORIZONTAL_BAR_CIRCLE, StatusTone.FAILED),
     PAUSED("일시정지", CardGlyph.DOUBLE_VERTICAL_BAR, StatusTone.IDLE),
     READY_TO_MERGE("머지 준비", CardGlyph.CHECK_CIRCLE, StatusTone.DONE),
@@ -68,7 +68,7 @@ enum class BotRunState {
 
 enum class BotCharacterState(val labelKo: String, val tone: StatusTone) {
     WORKING("실행 중", StatusTone.RUNNING),
-    NEEDS_YOU("사람 승인", StatusTone.NEEDS),
+    NEEDS_YOU("확인 필요", StatusTone.NEEDS),
     BLOCKED("막힘", StatusTone.FAILED),
     HUMAN_CONTROL("사람이 조작 중 · 봇 관측 차단", StatusTone.HUMAN),
     PAUSED("일시정지", StatusTone.IDLE),
@@ -76,6 +76,63 @@ enum class BotCharacterState(val labelKo: String, val tone: StatusTone) {
     CANCELLED("취소됨", StatusTone.IDLE),
     ESTOPPED("전체 정지", StatusTone.FAILED),
     IDLE("쉬는 중", StatusTone.IDLE),
+}
+
+enum class ApprovalMode(val labelKo: String, val descriptionKo: String) {
+    ASK_EVERY_TIME("매번 묻기", "일반 대화와 안전한 조회는 바로 진행하고, 쓰기·전송·위임은 행동마다 확인합니다."),
+    AUTO_REVIEW("자동 검토", "호스트 정책에 따라 안전한 행동은 진행하고 위험한 행동은 확인 카드를 띄웁니다."),
+    DO_NOT_ASK("묻지 않음", "사전 허용한 범위는 확인을 생략하되 결제·영구 삭제·코딩 위임 확인은 유지합니다."),
+}
+
+object PrimaryUiLabels {
+    const val VERIFIED_DONE = "완료·검증됨"
+    const val READY_TO_MERGE = "머지 준비"
+    const val PENDING_VERIFICATION = "변경 검증 대기"
+    const val OPEN_REPORT = "보고서 열기"
+    const val NEEDS_CONFIRMATION = "확인 필요"
+    val APPROVAL_MODES_SUMMARY: String = ApprovalMode.entries.joinToString(" / ") { it.labelKo }
+
+    fun verificationLabel(verified: Boolean?): String = when (verified) {
+        true -> VERIFIED_DONE
+        false, null -> PENDING_VERIFICATION
+    }
+
+    fun actionOpLabelKo(op: String, fallbackLabel: String? = null): String {
+        val cleanedFallback = fallbackLabel?.trim()?.takeIf { it.isNotEmpty() }
+        return when (op.trim().lowercase()) {
+            "approve" -> "승인"
+            "reject", "deny" -> "거절"
+            "merge" -> "머지"
+            "retry", "resume" -> "다시 시도"
+            "pause" -> "일시정지"
+            "cancel", "abort", "stop" -> "중단"
+            "open_report", "report", "deliverable" -> OPEN_REPORT
+            else -> cleanedFallback ?: "조치 실행"
+        }
+    }
+
+    fun notificationKindLabelKo(kind: String): String = when (kind.trim().lowercase()) {
+        "approval" -> NEEDS_CONFIRMATION
+        "question" -> "질문"
+        "conflict" -> "충돌"
+        "spec_approval" -> "명세 확인"
+        "triage" -> "분류 필요"
+        "setup_change" -> "설정 변경"
+        "pr_review" -> "PR 검토"
+        "run_failed" -> "작업 실패"
+        "attach_failed" -> "연결 실패"
+        "cleanup_failed" -> "정리 실패"
+        else -> "알림"
+    }
+
+    fun botRoleLabelKo(role: String): String = when (role.trim().lowercase()) {
+        "worker", "general", "" -> "작업 봇"
+        "coordinator", "coding_coordinator" -> "코딩 봇"
+        "research" -> "리서치 봇"
+        "finance" -> "정산 봇"
+        "ops" -> "운영 봇"
+        else -> role.trim()
+    }
 }
 
 @Serializable
@@ -161,7 +218,7 @@ enum class ActionClass(
             FINANCIAL -> "결제"
             DESTRUCTIVE -> "영구 삭제"
             POLICY_CHANGE -> "정책 변경"
-            AF_DELEGATE -> "af 위임"
+            AF_DELEGATE -> "코딩 작업 위임"
         }
 
     companion object {
@@ -181,7 +238,7 @@ enum class AfExitCode(
     OK(0, "요청한 일을 했다", StatusTone.DONE, false),
     IO_OR_CORRUPT(1, "오류(입출력·손상)", StatusTone.FAILED, false),
     REFUSED(2, "거부 — 요청한 일은 하지 않았다", StatusTone.REFUSAL, true),
-    BUSY(3, "바쁨 — 기한 안에 lock을 못 잡았다", StatusTone.REFUSAL, true),
+    BUSY(3, "잠시 바쁨 — 다른 작업이 진행 중입니다", StatusTone.REFUSAL, true),
     ACCEPTED_CLEANUP_PENDING(4, "접수됐으나 정리·원장 기록이 남았다", StatusTone.NEEDS, false),
     CONFIG_ERROR(78, "설정 오류", StatusTone.FAILED, false);
 

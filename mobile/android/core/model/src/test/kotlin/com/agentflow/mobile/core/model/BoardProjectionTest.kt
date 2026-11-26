@@ -57,12 +57,12 @@ class BoardProjectionTest {
         val counts = BoardProjection.ongoingCounts(cards)
         assertEquals(2, counts.working)
         assertEquals(2, counts.needsYou)
-        assertEquals("AgentFlow · 3개 실행 중 · 사람 승인 2", BoardProjection.ongoingText(3, 2))
+        assertEquals("AgentFlow · 3개 실행 중 · 확인 필요 2", BoardProjection.ongoingText(3, 2))
     }
 
     @Test
     fun filterLabelsMatchGlossary() {
         assertEquals(listOf("전체", "사람", "프로바이더", "CI", "컨트롤러"), BoardFilter.entries.map { it.labelKo })
-        assertEquals("사람 승인", CardState.NEEDS_YOU.labelKo)
+        assertEquals("확인 필요", CardState.NEEDS_YOU.labelKo)
     }
 }

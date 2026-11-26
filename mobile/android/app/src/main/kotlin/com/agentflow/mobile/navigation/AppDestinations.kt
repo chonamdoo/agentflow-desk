@@ -6,16 +6,16 @@ import kotlinx.serialization.Serializable
 @Serializable
 sealed interface AppDestination : NavKey {
     @Serializable
-    data object Board : AppDestination
+    data object Home : AppDestination
 
     @Serializable
-    data object Briefing : AppDestination
+    data object Approvals : AppDestination
 
     @Serializable
-    data object Threads : AppDestination
+    data object Projects : AppDestination
 
     @Serializable
-    data object Evidence : AppDestination
+    data object Bots : AppDestination
 
     @Serializable
     data object Notifications : AppDestination
@@ -51,13 +51,12 @@ sealed interface AppDestination : NavKey {
     data class BotThread(val botId: String) : AppDestination
 }
 
-/** Exactly four tabs: 보드 / 브리핑 / 스레드 / 증거. Settings, 알림함, 사용량 and 장애 접수 are reached from the board header and settings. */
 enum class TopLevelTab(
     val destination: AppDestination,
     val labelKo: String,
 ) {
-    BOARD(AppDestination.Board, "보드"),
-    BRIEFING(AppDestination.Briefing, "브리핑"),
-    THREADS(AppDestination.Threads, "스레드"),
-    EVIDENCE(AppDestination.Evidence, "증거"),
+    HOME(AppDestination.Home, "홈"),
+    APPROVALS(AppDestination.Approvals, "확인"),
+    PROJECTS(AppDestination.Projects, "프로젝트"),
+    BOTS(AppDestination.Bots, "봇"),
 }
