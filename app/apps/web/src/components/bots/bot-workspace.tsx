@@ -185,7 +185,6 @@ export interface BotWorkspaceProps {
   onToggleBotState?: (botId: string, nextState: "active" | "paused") => void;
   onDeleteBot?: (botId: string) => void;
   readonly focusBotTrigger?: number;
-  readonly onStartCodingSession?: (projectId: string) => void;
   readonly botRuns?: readonly BotRunSummaryRow[];
   readonly runBusy?: boolean;
   readonly estopActive?: boolean;
@@ -458,7 +457,6 @@ export function BotWorkspace({
   onToggleBotState,
   onDeleteBot,
   focusBotTrigger,
-  onStartCodingSession,
   botRuns = [],
   runBusy = false,
   estopActive = false,
@@ -496,7 +494,6 @@ export function BotWorkspace({
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>(afProjects[0]?.id ?? "");
   const [runPrompt, setRunPrompt] = useState("");
   const [runPromptCaret, setRunPromptCaret] = useState(0);
   const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
@@ -571,11 +568,6 @@ export function BotWorkspace({
       setInspectorOpen(true);
     }
   }, [focusBotTrigger]);
-
-  const effectiveProjectId =
-    selectedProjectId && afProjects.some((p) => p.id === selectedProjectId)
-      ? selectedProjectId
-      : (afProjects[0]?.id ?? "");
 
   const effectiveRunProjectId =
     runProjectId && afProjects.some((p) => p.id === runProjectId) ? runProjectId : "";
@@ -1902,40 +1894,6 @@ export function BotWorkspace({
               </div>
             ) : null}
 
-            {afProjects.length > 0 ? (
-              <div
-                data-testid="bot-start-coding-panel"
-                className="flex flex-wrap items-center gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3 py-2.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
-              >
-                <span className="shrink-0 text-xs font-semibold text-foreground">af 코딩 세션</span>
-                <select
-                  aria-label="코딩 작업 대상 프로젝트"
-                  data-testid="bot-start-coding-project-select"
-                  value={effectiveProjectId}
-                  onChange={(event) => setSelectedProjectId(event.target.value)}
-                  className={`${AF_INPUT_CLASS} min-w-0 flex-1`}
-                >
-                  {afProjects.map((project) => (
-                    <option key={project.id} value={project.id}>
-                      {project.name}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  data-testid="bot-start-coding-btn"
-                  disabled={!effectiveProjectId}
-                  onClick={() => {
-                    if (effectiveProjectId) {
-                      onStartCodingSession?.(effectiveProjectId);
-                    }
-                  }}
-                  className={AF_BTN_ACTION}
-                >
-                  af 코딩 세션 시작
-                </button>
-              </div>
-            ) : null}
             {activeBotCards.length > 0
               ? activeBotCards.map((card) => (
                   <BotCardView key={card.cardId} card={card} onDispatchTicket={onDispatchTicket} />

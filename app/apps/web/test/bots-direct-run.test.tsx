@@ -148,6 +148,8 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
 
     const threadView = await screen.findByTestId("bot-thread-view");
     expect(within(threadView).getByTestId("bot-run-form")).toBeTruthy();
+    expect(within(threadView).queryByTestId("bot-start-coding-panel")).toBeNull();
+    expect(within(threadView).queryByRole("button", { name: "af 코딩 세션 시작" })).toBeNull();
 
     const runsList = await within(threadView).findByTestId("bot-runs-list");
     await waitFor(() => {

@@ -65,7 +65,6 @@ afterEach(() => {
 
 describe("BotsPage workspace visibility & launch UX", () => {
   it("uses non-flex outer scroll container with shrink-0 BotWorkspace and switches to bot thread after creation", async () => {
-    const openSessionSpy = vi.fn();
     let botsList: Array<Record<string, unknown>> = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -135,7 +134,7 @@ describe("BotsPage workspace visibility & launch UX", () => {
       return jsonResponse({});
     });
 
-    renderWithClient(<BotsPage onOpenProjectNewSession={openSessionSpy} />);
+    renderWithClient(<BotsPage />);
 
     const botsPage = screen.getByTestId("bots-page");
     expect(botsPage.className).toContain("h-full");
@@ -162,16 +161,14 @@ describe("BotsPage workspace visibility & launch UX", () => {
     fireEvent.click(screen.getByTestId("bot-guidance-permissions-btn"));
     expect(screen.getByTestId("inspector-panel-permissions")).toBeTruthy();
 
-    const codingPanel = screen.getByTestId("bot-start-coding-panel");
-    const select = within(codingPanel).getByTestId("bot-start-coding-project-select");
-    fireEvent.change(select, { target: { value: "proj-beta" } });
-    fireEvent.click(within(codingPanel).getByTestId("bot-start-coding-btn"));
-    expect(openSessionSpy).toHaveBeenCalledWith("proj-beta");
+    expect(within(threadView).getByTestId("bot-run-project-select")).toBeTruthy();
+    expect(screen.queryByTestId("bot-start-coding-panel")).toBeNull();
+    expect(screen.queryByTestId("bot-start-coding-btn")).toBeNull();
+    expect(screen.queryByRole("button", { name: "af 코딩 세션 시작" })).toBeNull();
   });
 
   it("switches to bot-thread-view immediately after pack install commit and shows installed bot", async () => {
     const pack = makeCodingCoordinatorPack();
-    const openSessionSpy = vi.fn();
     let botsList: Array<Record<string, unknown>> = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -274,7 +271,7 @@ describe("BotsPage workspace visibility & launch UX", () => {
       return jsonResponse({});
     });
 
-    renderWithClient(<BotsPage onOpenProjectNewSession={openSessionSpy} />);
+    renderWithClient(<BotsPage />);
 
     const installBtn = await screen.findByTestId("install-pack-btn-coding_coordinator");
     fireEvent.click(installBtn);
@@ -292,7 +289,8 @@ describe("BotsPage workspace visibility & launch UX", () => {
     fireEvent.click(screen.getByTestId("bot-guidance-routines-btn"));
     expect(screen.getByTestId("inspector-panel-routines")).toBeTruthy();
 
-    fireEvent.click(screen.getByTestId("bot-start-coding-btn"));
-    expect(openSessionSpy).toHaveBeenCalledWith("proj-core");
+    expect(within(threadView).getByTestId("bot-run-project-select")).toBeTruthy();
+    expect(screen.queryByTestId("bot-start-coding-panel")).toBeNull();
+    expect(screen.queryByRole("button", { name: "af 코딩 세션 시작" })).toBeNull();
   });
 });

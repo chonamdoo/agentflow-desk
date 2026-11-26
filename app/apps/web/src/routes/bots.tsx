@@ -8,7 +8,6 @@ import type {
   WalkthroughGraph,
   WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
-import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
@@ -106,7 +105,6 @@ export interface BotsPageProps {
   readonly initialInstallPreview?: PackInstallPreview | null;
   readonly onTicketDispatched?: (ticket: CardTicketDispatch) => void;
   readonly onHumanSteer?: (sessionId: string, message: string) => void;
-  readonly onOpenProjectNewSession?: (projectId: string) => void;
 }
 
 export function BotsPage({
@@ -123,7 +121,6 @@ export function BotsPage({
   initialInstallPreview = null,
   onTicketDispatched,
   onHumanSteer,
-  onOpenProjectNewSession,
 }: BotsPageProps = {}) {
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
   const [selectedBotId, setSelectedBotId] = useState<string>(initialBots[0]?.botId ?? "");
@@ -164,7 +161,6 @@ export function BotsPage({
   const socketState = useConnectionStore((s) => s.socket);
   const prevSocketStateRef = useRef(socketState);
 
-  const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
   const pageScrollRef = useRef<HTMLDivElement>(null);
   const frameBlobLru = useMemo(() => new PreviewBlobLru({ maxEntries: 4 }), []);
   const mountedRef = useRef(true);
@@ -807,21 +803,6 @@ export function BotsPage({
     ],
   );
 
-  const handleStartCodingSession = useCallback(
-    (projectId: string) => {
-      if (onOpenProjectNewSession) {
-        onOpenProjectNewSession(projectId);
-        return;
-      }
-      if (router?.navigate) {
-        void router.navigate({ to: "/projects/$projectId/new", params: { projectId } });
-        return;
-      }
-      window.history.pushState(null, "", `/projects/${encodeURIComponent(projectId)}/new`);
-    },
-    [onOpenProjectNewSession, router],
-  );
-
   const handleSelectLibraryEntry = useCallback((entry: BotLibraryEntry) => {
     if (entry.category !== "pages") return;
     setDispatchError(null);
@@ -966,7 +947,6 @@ export function BotsPage({
           onToggleBotState={handleToggleBotState}
           onDeleteBot={handleDeleteBot}
           focusBotTrigger={botFocusNonce}
-          onStartCodingSession={handleStartCodingSession}
           botRuns={effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : []}
           runBusy={runBusy}
           estopActive={status?.estop === true}
