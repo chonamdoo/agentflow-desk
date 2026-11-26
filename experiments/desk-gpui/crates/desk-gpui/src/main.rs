@@ -4,6 +4,8 @@ mod bots_pane;
 mod cli;
 mod composer;
 mod diff_pane;
+mod genui_view;
+mod icons;
 mod ime;
 mod inbox_pane;
 mod new_session_modal;
@@ -24,7 +26,7 @@ use desk_protocol::{
     StartSessionOutcome, WalkthroughGraph,
 };
 use gpui::{
-    App, Application, Bounds, Context, Entity, FontWeight, KeyBinding, ParentElement, Styled,
+    App, Application, Bounds, Context, Entity, FontWeight, Hsla, KeyBinding, ParentElement, Styled,
     Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
@@ -39,13 +41,14 @@ use crate::bots_pane::{
 };
 use crate::cli::{Args, CliDiffScope};
 use crate::diff_pane::{DiffPane, DiffScopeChoice};
+use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::new_session_modal::{
     NewSessionModal, NewSessionPaste, ProjectOption, format_conflict_feedback,
 };
 use crate::task_pane::{TaskFilterPaste, TaskListPane, TaskRunItem, TaskSessionItem};
 use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
-use crate::theme::{StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style};
+use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
 use crate::thread_pane::{ComposerPaste, ThreadPane};
 
 actions!(
@@ -84,6 +87,12 @@ struct TerminalTabEntry {
     pane: Entity<TerminalPane>,
 }
 
+const NAV_RAIL_WIDTH_PX: f32 = 56.0;
+const TOP_HEADER_HEIGHT_PX: f32 = 44.0;
+const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
+const TASK_PANE_WIDTH_PX: f32 = 260.0;
+const DIFF_PANE_WIDTH_PX: f32 = 380.0;
+
 struct DeskApp {
     args: Args,
     task_pane: Entity<TaskListPane>,
@@ -101,6 +110,10 @@ struct DeskApp {
     thread_gen: Arc<AtomicU64>,
     diff_gen: Arc<AtomicU64>,
     center_mode: CenterMode,
+    last_session_mode: CenterMode,
+    show_diff_pane: bool,
+    diff_manual_override: Option<bool>,
+    diff_file_count: usize,
     theme_mode: ThemeMode,
     backend: Arc<BackendController>,
     bench: Arc<Mutex<BenchTracker>>,
@@ -118,7 +131,7 @@ struct DeskApp {
     initial_session_loaded: bool,
     pty_bootstrap_done: bool,
     server_error: Option<String>,
-    server_label: String,
+    is_standalone_server: bool,
 }
 
 impl DeskApp {
@@ -131,7 +144,7 @@ impl DeskApp {
         bench: Arc<Mutex<BenchTracker>>,
         ui_rx: async_channel::Receiver<BackendMsg>,
         initial_server_error: Option<String>,
-        initial_server_label: String,
+        initial_is_standalone: bool,
     ) -> Self {
         let initial_diff_scope = match args.diff_scope {
             CliDiffScope::Session => DiffScopeChoice::Session,
@@ -206,6 +219,7 @@ impl DeskApp {
         let backend_for_bot_estop = backend.clone();
         let backend_for_bot_refresh = backend.clone();
         let backend_for_bot_web = backend.clone();
+        let backend_for_bot_genui = backend.clone();
         let bot_web_err_tx = backend.ui_tx.clone();
         let bots_pane = cx.new(|cx| {
             BotsPane::new(
@@ -238,6 +252,9 @@ impl DeskApp {
                             let _ = bot_web_err_tx
                                 .try_send(BackendMsg::BotsError(Some(err.to_string())));
                         }
+                    }),
+                    on_submit_genui: Arc::new(move |bot_id, block_id, values| {
+                        backend_for_bot_genui.submit_bot_genui(bot_id, block_id, values);
                     }),
                 },
             )
@@ -284,6 +301,7 @@ impl DeskApp {
 
         let bench_enabled = bench.lock().expect("bench").has_output_path();
         let thread_gen = Arc::new(AtomicU64::new(0));
+        let initial_show_diff = args.bench_report.is_some();
 
         let mut app = Self {
             args: args.clone(),
@@ -302,6 +320,10 @@ impl DeskApp {
             thread_gen,
             diff_gen,
             center_mode,
+            last_session_mode: center_mode,
+            show_diff_pane: initial_show_diff,
+            diff_manual_override: None,
+            diff_file_count: 0,
             theme_mode: ThemeMode::Dark,
             backend: backend.clone(),
             bench: bench.clone(),
@@ -319,7 +341,7 @@ impl DeskApp {
             initial_session_loaded: args.session_id.is_some(),
             pty_bootstrap_done: false,
             server_error: initial_server_error.clone(),
-            server_label: initial_server_label,
+            is_standalone_server: initial_is_standalone,
         };
 
         if let Some(sid) = args.session_id.clone()
@@ -579,6 +601,7 @@ impl DeskApp {
                 save_default: true,
             });
             self.center_mode = CenterMode::Terminal;
+            self.last_session_mode = CenterMode::Terminal;
             self.terminal_tabs[0]
                 .pane
                 .read(cx)
@@ -602,6 +625,7 @@ impl DeskApp {
         );
         self.active_tab_id = Some(tab_id);
         self.center_mode = CenterMode::Terminal;
+        self.last_session_mode = CenterMode::Terminal;
         let _ = self.backend.pty_cmd_tx.send(PtyCommand::OpenNew {
             tab_id,
             attach_gen,
@@ -678,6 +702,11 @@ impl DeskApp {
     fn load_session_surfaces(&mut self, sid: &str, cx: &mut Context<Self>) {
         let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.diff_file_count = 0;
+        self.diff_manual_override = None;
+        if !self.bench_enabled {
+            self.show_diff_pane = false;
+        }
         let scope_choice = self.diff_pane.update(cx, |pane, cx| {
             pane.begin_session_load(sid);
             cx.notify();
@@ -701,10 +730,10 @@ impl DeskApp {
         match msg {
             BackendMsg::ServerReady {
                 auto_discovered,
-                home_label,
+                is_standalone,
             } => {
                 self.server_error = None;
-                self.server_label = home_label;
+                self.is_standalone_server = is_standalone;
                 self.bench
                     .lock()
                     .expect("bench")
@@ -737,6 +766,10 @@ impl DeskApp {
                 let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                 self.active_session_id = Some(sid.clone());
                 *session_slot.lock().expect("sid") = Some(sid.clone());
+                self.task_pane.update(cx, |pane, cx| {
+                    pane.active_session_id = Some(sid.clone());
+                    cx.notify();
+                });
                 if changed {
                     self.load_session_surfaces(&sid, cx);
                     if !self.pty_bootstrap_done {
@@ -748,6 +781,7 @@ impl DeskApp {
                 }
                 if matches!(self.center_mode, CenterMode::Inbox | CenterMode::Bots) {
                     self.center_mode = CenterMode::Thread;
+                    self.last_session_mode = CenterMode::Thread;
                 }
                 cx.notify();
             }
@@ -839,7 +873,12 @@ impl DeskApp {
                     });
                     self.active_session_id = Some(session_id.clone());
                     *session_slot.lock().expect("sid") = Some(session_id.clone());
+                    self.task_pane.update(cx, |pane, cx| {
+                        pane.active_session_id = Some(session_id.clone());
+                        cx.notify();
+                    });
                     self.center_mode = CenterMode::Thread;
+                    self.last_session_mode = CenterMode::Thread;
                     self.load_session_surfaces(&session_id, cx);
                     cx.notify();
                 }
@@ -988,11 +1027,17 @@ impl DeskApp {
                             cx.notify();
                             (fc, lc)
                         });
+                        self.diff_file_count = file_count;
+                        self.show_diff_pane = should_show_diff_after_load(
+                            self.bench_enabled,
+                            self.diff_manual_override,
+                            file_count,
+                        );
                         if !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
                             self.pending_diff_loaded = Some((file_count, line_count));
-                            cx.notify();
                         }
+                        cx.notify();
                     }
                     Err(err) => {
                         self.diff_pane.update(cx, |pane, cx| {
@@ -1036,6 +1081,7 @@ impl DeskApp {
                 bot_id,
                 runs,
                 walkthrough,
+                genui_blocks,
             } => {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
@@ -1043,8 +1089,18 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_runs(&bot_id, run_views, cx);
                     pane.set_walkthrough(&bot_id, walkthrough_view, cx);
+                    pane.set_genui_blocks(&bot_id, genui_blocks, cx);
                 });
                 cx.notify();
+            }
+            BackendMsg::BotGenUiBlockChanged(bot_id) => {
+                if self.active_bot_id.is_none()
+                    || self.active_bot_id.as_deref() == Some(bot_id.as_str())
+                {
+                    self.backend.load_bot_scope(bot_id);
+                } else {
+                    self.backend.refresh_bot_scope(bot_id);
+                }
             }
             BackendMsg::BotsBusy(busy) => {
                 self.bots_pane.update(cx, |pane, cx| {
@@ -1350,6 +1406,61 @@ fn walkthrough_to_view(graph: WalkthroughGraph) -> BotWalkthroughView {
 }
 
 impl DeskApp {
+    fn activate_sessions_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match self.last_session_mode {
+            CenterMode::Terminal => CenterMode::Terminal,
+            _ => CenterMode::Thread,
+        };
+        self.center_mode = target;
+        match target {
+            CenterMode::Terminal => {
+                if let Some(tab) = self.active_tab() {
+                    tab.pane.read(cx).focus_handle.focus(window);
+                }
+            }
+            _ => {
+                self.thread_pane.read(cx).focus_handle.focus(window);
+            }
+        }
+        cx.notify();
+    }
+
+    fn switch_session_submode(
+        &mut self,
+        target: CenterMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.center_mode = target;
+        if matches!(target, CenterMode::Thread | CenterMode::Terminal) {
+            self.last_session_mode = target;
+        }
+        match target {
+            CenterMode::Thread => self.thread_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Terminal => {
+                if let Some(tab) = self.active_tab() {
+                    tab.pane.read(cx).focus_handle.focus(window);
+                }
+            }
+            CenterMode::Inbox => self.inbox_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Bots => {
+                self.focus_bots(window, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.show_diff_pane;
+        self.show_diff_pane = next;
+        self.diff_manual_override = Some(next);
+        if next {
+            self.diff_pane.read(cx).focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
     fn focus_bots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.center_mode = CenterMode::Bots;
         self.bots_pane
@@ -1408,6 +1519,991 @@ impl DeskApp {
         }
         cx.notify();
     }
+
+    fn active_session_title(&self, cx: &App) -> Option<String> {
+        let thread_title = self.thread_pane.read(cx).session_title.clone();
+        if is_human_readable_title(&thread_title, self.active_session_id.as_deref()) {
+            return Some(thread_title);
+        }
+        let sid = self.active_session_id.as_deref()?;
+        self.task_pane
+            .read(cx)
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.title.clone())
+            .filter(|title| is_human_readable_title(title, Some(sid)))
+    }
+
+    fn render_nav_rail(
+        &self,
+        palette: &'static ThemePalette,
+        inbox_count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let sessions_active = matches!(self.center_mode, CenterMode::Thread | CenterMode::Terminal);
+        let bots_active = self.center_mode == CenterMode::Bots;
+        let inbox_active = self.center_mode == CenterMode::Inbox;
+        let theme_icon = match self.theme_mode {
+            ThemeMode::Dark => IconName::Sun,
+            ThemeMode::Light => IconName::Moon,
+        };
+
+        let brand_tile = div()
+            .id("nav-brand-tile")
+            .size(px(34.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.brand_tile_bg))
+            .border_1()
+            .border_color(rgba(palette.border_strong))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.activate_sessions_view(window, cx);
+            }))
+            .child(icon_svg(
+                IconName::BrandMark,
+                22.0,
+                Hsla::from(rgb(palette.brand_amber)),
+            ));
+
+        let sessions_btn = render_rail_nav_button(
+            "nav-rail-sessions",
+            IconName::Sessions,
+            "세션",
+            sessions_active,
+            None,
+            palette,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.activate_sessions_view(window, cx);
+        }));
+
+        let bots_badge = bots_rail_badge(self.bots_estop, self.bots_count, palette);
+        let bots_btn = render_rail_nav_button(
+            "nav-rail-bots",
+            IconName::Bots,
+            "봇",
+            bots_active,
+            bots_badge,
+            palette,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.focus_bots(window, cx);
+        }));
+
+        let inbox_badge = inbox_rail_badge(inbox_count, palette);
+        let inbox_btn = render_rail_nav_button(
+            "nav-rail-inbox",
+            IconName::Inbox,
+            "대기함",
+            inbox_active,
+            inbox_badge,
+            palette,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.switch_session_submode(CenterMode::Inbox, window, cx);
+        }));
+
+        let web_btn =
+            render_rail_utility_button("nav-rail-web", IconName::ExternalLink, "웹 열기", palette)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_web_ui(None, cx);
+                }));
+
+        let theme_btn = render_rail_utility_button("nav-rail-theme", theme_icon, "테마", palette)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_theme(cx);
+            }));
+
+        div()
+            .w(px(NAV_RAIL_WIDTH_PX))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .py(px(10.0))
+            .bg(rgb(palette.surface_sunk))
+            .border_r_1()
+            .border_color(rgba(palette.border_subtle))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(brand_tile)
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .h(px(1.0))
+                            .my(px(2.0))
+                            .bg(rgba(palette.border_subtle)),
+                    )
+                    .child(sessions_btn)
+                    .child(bots_btn)
+                    .child(inbox_btn),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(web_btn)
+                    .child(theme_btn),
+            )
+    }
+
+    fn render_top_header(
+        &self,
+        palette: &'static ThemePalette,
+        inbox_count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let session_title = self.active_session_title(cx);
+        let context_label = resolve_context_label(
+            self.center_mode,
+            session_title.as_deref(),
+            self.active_session_id.as_deref(),
+            inbox_count,
+        );
+        let in_sessions = matches!(self.center_mode, CenterMode::Thread | CenterMode::Terminal);
+        let in_terminal = self.center_mode == CenterMode::Terminal;
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        let left = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .min_w_0()
+            .flex_1()
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.text_primary))
+                    .whitespace_nowrap()
+                    .child("AgentFlow"),
+            )
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded_full()
+                    .bg(rgb(palette.surface_elevated))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .font_family("Menlo")
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text_tertiary))
+                    .whitespace_nowrap()
+                    .child("v2"),
+            )
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .bg(rgba(palette.border_strong)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.text_secondary))
+                    .child(context_label),
+            );
+
+        let mut right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
+
+        if in_sessions {
+            let thread_active = self.center_mode == CenterMode::Thread;
+            let term_active = self.center_mode == CenterMode::Terminal;
+
+            let segmented = div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.surface_sunk))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .child(
+                    div()
+                        .id("header-mode-thread")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(radius::SM))
+                        .cursor_pointer()
+                        .bg(if thread_active {
+                            rgb(palette.surface_elevated)
+                        } else {
+                            rgb(palette.surface_sunk)
+                        })
+                        .border_1()
+                        .border_color(if thread_active {
+                            rgba(palette.border_strong)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(if thread_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if thread_active {
+                            rgb(palette.text_primary)
+                        } else {
+                            rgb(palette.text_tertiary)
+                        })
+                        .whitespace_nowrap()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_session_submode(CenterMode::Thread, window, cx);
+                        }))
+                        .child(icon_svg(
+                            IconName::Sessions,
+                            13.0,
+                            Hsla::from(if thread_active {
+                                rgb(palette.text_primary)
+                            } else {
+                                rgb(palette.text_tertiary)
+                            }),
+                        ))
+                        .child("스레드"),
+                )
+                .child(
+                    div()
+                        .id("header-mode-terminal")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(radius::SM))
+                        .cursor_pointer()
+                        .bg(if term_active {
+                            rgb(palette.surface_elevated)
+                        } else {
+                            rgb(palette.surface_sunk)
+                        })
+                        .border_1()
+                        .border_color(if term_active {
+                            rgba(palette.border_strong)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(if term_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if term_active {
+                            rgb(palette.text_primary)
+                        } else {
+                            rgb(palette.text_tertiary)
+                        })
+                        .whitespace_nowrap()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_session_submode(CenterMode::Terminal, window, cx);
+                        }))
+                        .child(icon_svg(
+                            IconName::Terminal,
+                            13.0,
+                            Hsla::from(if term_active {
+                                rgb(palette.text_primary)
+                            } else {
+                                rgb(palette.text_tertiary)
+                            }),
+                        ))
+                        .child("터미널"),
+                );
+
+            right = right.child(segmented);
+
+            if in_terminal {
+                right = right
+                    .child(
+                        div()
+                            .id("new-terminal-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.surface_elevated))
+                            .hover(|s| s.bg(rgb(palette.surface_popover)))
+                            .border_1()
+                            .border_color(rgba(palette.border_strong))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text_primary))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_terminal_tab(window, cx);
+                            }))
+                            .child(icon_svg(
+                                IconName::Plus,
+                                12.0,
+                                Hsla::from(rgb(palette.text_primary)),
+                            ))
+                            .child("터미널"),
+                    )
+                    .child(
+                        div()
+                            .id("kill-pty-btn")
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(radius::SM))
+                            .bg(danger_bg)
+                            .border_1()
+                            .border_color(danger_border)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(danger_fg)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.kill_active_pty(cx);
+                            }))
+                            .child("종료"),
+                    );
+            }
+
+            let diff_open = self.show_diff_pane;
+            let diff_count = self.diff_file_count;
+            let diff_fg = if diff_open {
+                rgb(palette.text_primary)
+            } else {
+                rgb(palette.text_secondary)
+            };
+            let diff_toggle = div()
+                .id("header-toggle-diff-btn")
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(radius::SM))
+                .bg(if diff_open {
+                    rgb(palette.surface_popover)
+                } else {
+                    rgb(palette.surface_elevated)
+                })
+                .hover(|s| s.bg(rgb(palette.surface_popover)))
+                .border_1()
+                .border_color(if diff_open {
+                    palette.active_border()
+                } else {
+                    rgba(palette.border_strong)
+                })
+                .text_size(px(11.5))
+                .font_weight(if diff_open {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(diff_fg)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_diff_pane(window, cx);
+                }))
+                .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(diff_fg)))
+                .child("변경 사항")
+                .when(diff_count > 0, |d| {
+                    d.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(0.5))
+                            .rounded_full()
+                            .bg(palette.tint_bg(palette.running))
+                            .font_family("Menlo")
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.running))
+                            .child(diff_count.to_string()),
+                    )
+                });
+            right = right.child(diff_toggle);
+        }
+
+        div()
+            .h(px(TOP_HEADER_HEIGHT_PX))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(14.0))
+            .bg(rgb(palette.surface_card))
+            .border_b_1()
+            .border_color(rgba(palette.border_subtle))
+            .child(left)
+            .child(right)
+    }
+
+    fn render_server_error_banner(
+        &self,
+        err: &str,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (action_bg, action_fg) = primary_action_style(palette, true);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .px(px(14.0))
+            .py(px(7.0))
+            .bg(danger_bg)
+            .border_b_1()
+            .border_color(danger_border)
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(icon_svg(IconName::Alert, 14.0, Hsla::from(danger_fg)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(danger_fg)
+                            .child(format!("Desk 서버 연결 오류: {err}")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("retry-server-btn")
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::SM))
+                    .bg(action_bg)
+                    .text_color(action_fg)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.server_error = None;
+                        this.backend.retry_discovery(this.args.clone());
+                        cx.notify();
+                    }))
+                    .child("다시 연결"),
+            )
+    }
+
+    fn render_terminal_tab_strip(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let active_tab_id = self.active_tab_id;
+        let (danger_fg, _, _) = danger_pill_colors(palette);
+
+        let mut pty_tabs = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .py(px(5.0))
+            .bg(rgb(palette.surface_sunk))
+            .border_b_1()
+            .border_color(rgba(palette.border_subtle))
+            .overflow_hidden();
+
+        for tab in &self.terminal_tabs {
+            let tid = tab.tab_id;
+            let is_active = active_tab_id == Some(tid);
+            pty_tabs = pty_tabs.child(
+                div()
+                    .id(("pty-tab", tid as usize))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(9.0))
+                    .py(px(3.0))
+                    .rounded(px(radius::SM))
+                    .text_xs()
+                    .font_family("Menlo")
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        rgb(palette.surface_elevated)
+                    } else {
+                        rgb(palette.surface_card)
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.border_subtle)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_tab_id = Some(tid);
+                        if let Some(t) = this.active_tab() {
+                            t.pane.read(cx).focus_handle.focus(window);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_color(if is_active {
+                                rgb(palette.text_primary)
+                            } else {
+                                rgb(palette.text_tertiary)
+                            })
+                            .child(tab.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(("pty-tab-close", tid as usize))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(palette.text_disabled))
+                            .hover(|s| s.text_color(danger_fg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.detach_terminal_tab(tid, cx);
+                            }))
+                            .child(icon_svg(
+                                IconName::Close,
+                                11.0,
+                                Hsla::from(rgb(palette.text_disabled)),
+                            )),
+                    ),
+            );
+        }
+
+        pty_tabs
+    }
+
+    fn render_mode_body(
+        &self,
+        palette: &'static ThemePalette,
+        active_pane: Option<Entity<TerminalPane>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        match self.center_mode {
+            CenterMode::Bots => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(self.bots_pane.clone()),
+            CenterMode::Inbox => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(self.inbox_pane.clone()),
+            CenterMode::Thread | CenterMode::Terminal => {
+                let mut center = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden();
+
+                if self.center_mode == CenterMode::Terminal {
+                    center = center.child(self.render_terminal_tab_strip(palette, cx));
+                    if let Some(pane) = active_pane {
+                        center = center.child(div().flex_1().min_h_0().w_full().child(pane));
+                    }
+                } else {
+                    center = center.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(self.thread_pane.clone()),
+                    );
+                }
+
+                let mut row = div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(TASK_PANE_WIDTH_PX))
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(self.task_pane.clone()),
+                    )
+                    .child(center);
+
+                if self.show_diff_pane {
+                    row = row.child(
+                        div()
+                            .w(px(DIFF_PANE_WIDTH_PX))
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(self.diff_pane.clone()),
+                    );
+                }
+
+                row
+            }
+        }
+    }
+
+    fn render_status_bar(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let has_error = self.server_error.is_some();
+        let dot_color = if has_error {
+            rgb(palette.needs)
+        } else {
+            rgb(palette.done)
+        };
+        let status_copy = status_bar_connection_copy(has_error, self.is_standalone_server);
+
+        div()
+            .h(px(STATUS_BAR_HEIGHT_PX))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.0))
+            .bg(rgb(palette.surface_sunk))
+            .border_t_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text_secondary))
+                            .whitespace_nowrap()
+                            .child(status_copy),
+                    ),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child("단일 코어 원장 검증됨 · UI는 상태를 임의로 만들지 않습니다"),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family("Menlo")
+                    .text_size(px(10.0))
+                    .text_color(rgb(palette.text_disabled))
+                    .whitespace_nowrap()
+                    .child("⌘K 검색 · ⌘N 새 세션 · ⌘6 봇"),
+            )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RailNavBadge {
+    bg: gpui::Rgba,
+    fg: gpui::Rgba,
+    border: Option<gpui::Rgba>,
+    text: Option<String>,
+}
+
+fn bots_rail_badge(
+    estop: bool,
+    count: usize,
+    palette: &'static ThemePalette,
+) -> Option<RailNavBadge> {
+    if estop {
+        return Some(RailNavBadge {
+            bg: rgb(palette.failed),
+            fg: rgb(palette.bg),
+            border: None,
+            text: None,
+        });
+    }
+    if count > 0 {
+        return Some(RailNavBadge {
+            bg: rgb(palette.s3),
+            fg: rgb(palette.text_primary),
+            border: Some(rgba(palette.border_strong)),
+            text: Some(count.min(99).to_string()),
+        });
+    }
+    None
+}
+
+fn inbox_rail_badge(count: usize, palette: &'static ThemePalette) -> Option<RailNavBadge> {
+    if count == 0 {
+        return None;
+    }
+    Some(RailNavBadge {
+        bg: rgb(palette.needs),
+        fg: rgb(palette.ember_ink),
+        border: None,
+        text: Some(count.min(99).to_string()),
+    })
+}
+
+fn render_rail_nav_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    active: bool,
+    badge: Option<RailNavBadge>,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    let icon_color = if active {
+        rgb(palette.text_primary)
+    } else {
+        rgb(palette.text_tertiary)
+    };
+    let text_color = if active {
+        rgb(palette.text_primary)
+    } else {
+        rgb(palette.text_disabled)
+    };
+
+    let mut btn = div()
+        .id(id)
+        .relative()
+        .w(px(44.0))
+        .py(px(6.0))
+        .rounded(px(radius::MD))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(3.0))
+        .cursor_pointer()
+        .bg(if active {
+            rgb(palette.surface_elevated)
+        } else {
+            rgb(palette.surface_sunk)
+        })
+        .hover(|s| s.bg(rgb(palette.surface_elevated)))
+        .border_1()
+        .border_color(if active {
+            rgba(palette.border_strong)
+        } else {
+            rgba(0x00000000)
+        })
+        .when(active, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(-6.0))
+                    .top(px(9.0))
+                    .bottom(px(9.0))
+                    .w(px(3.0))
+                    .rounded_full()
+                    .bg(rgb(palette.brand_amber)),
+            )
+        })
+        .child(icon_svg(icon, 17.0, Hsla::from(icon_color)))
+        .child(
+            div()
+                .text_size(px(9.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(text_color)
+                .whitespace_nowrap()
+                .child(label),
+        );
+
+    if let Some(badge) = badge {
+        btn = btn.child(match badge.text {
+            Some(text) => div()
+                .absolute()
+                .top(px(2.0))
+                .right(px(2.0))
+                .min_w(px(14.0))
+                .h(px(14.0))
+                .px(px(3.0))
+                .rounded_full()
+                .bg(badge.bg)
+                .when_some(badge.border, |d, b| d.border_1().border_color(b))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Menlo")
+                .text_size(px(8.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(badge.fg)
+                .child(text),
+            None => div()
+                .absolute()
+                .top(px(4.0))
+                .right(px(5.0))
+                .size(px(7.0))
+                .rounded_full()
+                .bg(badge.bg),
+        });
+    }
+
+    btn
+}
+
+fn render_rail_utility_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w(px(44.0))
+        .py(px(5.0))
+        .rounded(px(radius::MD))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(2.0))
+        .cursor_pointer()
+        .bg(rgb(palette.surface_sunk))
+        .hover(|s| s.bg(rgb(palette.surface_elevated)))
+        .child(icon_svg(icon, 15.0, Hsla::from(rgb(palette.text_tertiary))))
+        .child(
+            div()
+                .text_size(px(9.0))
+                .text_color(rgb(palette.text_disabled))
+                .whitespace_nowrap()
+                .child(label),
+        )
+}
+
+fn looks_like_uuid(raw: &str) -> bool {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if *b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_human_readable_title(candidate: &str, active_session_id: Option<&str>) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed == "선택된 세션 없음" {
+        return false;
+    }
+    if active_session_id.is_some_and(|sid| sid == trimmed) {
+        return false;
+    }
+    if looks_like_uuid(trimmed) {
+        return false;
+    }
+    if trimmed.starts_with('/') || trimmed.contains("(pid ") {
+        return false;
+    }
+    true
+}
+
+fn resolve_context_label(
+    mode: CenterMode,
+    session_title: Option<&str>,
+    active_session_id: Option<&str>,
+    inbox_count: usize,
+) -> String {
+    match mode {
+        CenterMode::Bots => "Bot Workspace".to_string(),
+        CenterMode::Inbox => {
+            if inbox_count > 0 {
+                format!("당신 차례 · {inbox_count}건")
+            } else {
+                "당신 차례".to_string()
+            }
+        }
+        CenterMode::Thread | CenterMode::Terminal => {
+            if let Some(title) = session_title
+                && is_human_readable_title(title, active_session_id)
+            {
+                return title.trim().to_string();
+            }
+            if active_session_id.is_some() {
+                "새 세션".to_string()
+            } else {
+                "세션 선택".to_string()
+            }
+        }
+    }
+}
+
+fn status_bar_connection_copy(has_error: bool, is_standalone: bool) -> &'static str {
+    if has_error {
+        "연결 대기"
+    } else if is_standalone {
+        "준비됨 · 단독 서버"
+    } else {
+        "준비됨 · 서버 연결됨"
+    }
+}
+
+fn should_show_diff_after_load(
+    bench_enabled: bool,
+    manual_override: Option<bool>,
+    file_count: usize,
+) -> bool {
+    if bench_enabled {
+        return true;
+    }
+    if let Some(manual) = manual_override {
+        return manual;
+    }
+    file_count > 0
 }
 
 impl Render for DeskApp {
@@ -1429,297 +2525,65 @@ impl Render for DeskApp {
             });
         }
         let palette = ThemePalette::for_mode(self.theme_mode);
-        let center_mode = self.center_mode;
-        let active_tab_id = self.active_tab_id;
         let active_pane = self.active_tab().map(|t| t.pane.clone());
         let inbox_count = self.inbox_pane.read(cx).open_count();
-        let (action_bg, action_fg) = primary_action_style(palette, true);
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        let bots_count = self.bots_count;
-        let bots_estop = self.bots_estop;
-        let bots_label = if bots_estop {
-            format!("⊘ E-STOP · Bots ({bots_count}) (Cmd+6)")
-        } else {
-            format!("Bots ({bots_count}) (Cmd+6)")
-        };
-
-        let tab_bar_btn = |id: &'static str, label: String, active: bool, target: CenterMode| {
-            div()
-                .id(id)
-                .px_2p5()
-                .py_1()
-                .rounded_full()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .bg(if active { action_bg } else { rgb(palette.s2) })
-                .border_1()
-                .border_color(rgba(palette.line))
-                .text_color(if active { action_fg } else { rgb(palette.fg2) })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.center_mode = target;
-                    match target {
-                        CenterMode::Thread => this.thread_pane.read(cx).focus_handle.focus(window),
-                        CenterMode::Terminal => {
-                            if let Some(tab) = this.active_tab() {
-                                tab.pane.read(cx).focus_handle.focus(window);
-                            }
-                        }
-                        CenterMode::Inbox => this.inbox_pane.read(cx).focus_handle.focus(window),
-                        CenterMode::Bots => {
-                            this.focus_bots(window, cx);
-                            return;
-                        }
-                    }
-                    cx.notify();
-                }))
-                .child(label)
-        };
-
-        let bots_tab_btn = div()
-            .id("mode-bots")
-            .px_2p5()
-            .py_1()
-            .rounded_full()
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .bg(if bots_estop {
-                danger_bg
-            } else if center_mode == CenterMode::Bots {
-                action_bg
-            } else {
-                rgb(palette.s2)
-            })
-            .border_1()
-            .border_color(if bots_estop {
-                danger_border
-            } else {
-                rgba(palette.line)
-            })
-            .text_color(if bots_estop {
-                danger_fg
-            } else if center_mode == CenterMode::Bots {
-                action_fg
-            } else {
-                rgb(palette.fg2)
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.focus_bots(window, cx);
-            }))
-            .child(bots_label);
-
-        let mut center = div()
+        let mut workspace_col = div()
             .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .flex_col()
-            .h_full()
             .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_1p5()
-                    .bg(rgb(palette.s1))
-                    .border_b_1()
-                    .border_color(rgba(palette.line))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(tab_bar_btn(
-                                "mode-thread",
-                                "Thread (Cmd+2)".to_string(),
-                                center_mode == CenterMode::Thread,
-                                CenterMode::Thread,
-                            ))
-                            .child(tab_bar_btn(
-                                "mode-terminal",
-                                "Terminal (Cmd+3)".to_string(),
-                                center_mode == CenterMode::Terminal,
-                                CenterMode::Terminal,
-                            ))
-                            .child(tab_bar_btn(
-                                "mode-inbox",
-                                format!("대기함 ({inbox_count}) · Cmd+5"),
-                                center_mode == CenterMode::Inbox,
-                                CenterMode::Inbox,
-                            ))
-                            .child(bots_tab_btn),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .id("new-terminal-btn")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_terminal_tab(window, cx);
-                                    }))
-                                    .child("+ New Terminal"),
-                            )
-                            .when(center_mode == CenterMode::Terminal, |d| {
-                                d.child(
-                                    div()
-                                        .id("kill-pty-btn")
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(danger_bg)
-                                        .border_1()
-                                        .border_color(danger_border)
-                                        .text_xs()
-                                        .text_color(danger_fg)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.kill_active_pty(cx);
-                                        }))
-                                        .child("Kill PTY"),
-                                )
-                            }),
-                    ),
-            );
+            .child(self.render_top_header(palette, inbox_count, cx));
 
-        if center_mode == CenterMode::Terminal {
-            let mut pty_tabs = div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_3()
-                .py_1()
-                .bg(rgb(palette.sunk))
-                .border_b_1()
-                .border_color(rgba(palette.line))
-                .overflow_hidden();
-
-            for tab in &self.terminal_tabs {
-                let tid = tab.tab_id;
-                let is_active = active_tab_id == Some(tid);
-                pty_tabs = pty_tabs.child(
-                    div()
-                        .id(("pty-tab", tid as usize))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_xs()
-                        .font_family("Menlo")
-                        .cursor_pointer()
-                        .bg(if is_active {
-                            rgb(palette.s2)
-                        } else {
-                            rgb(palette.s1)
-                        })
-                        .border_1()
-                        .border_color(if is_active {
-                            palette.active_border()
-                        } else {
-                            rgba(palette.line)
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.active_tab_id = Some(tid);
-                            if let Some(t) = this.active_tab() {
-                                t.pane.read(cx).focus_handle.focus(window);
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_color(if is_active {
-                                    rgb(palette.fg)
-                                } else {
-                                    rgb(palette.fg3)
-                                })
-                                .child(tab.label.clone()),
-                        )
-                        .child(
-                            div()
-                                .id(("pty-tab-close", tid as usize))
-                                .text_color(rgb(palette.fg4))
-                                .hover(|s| s.text_color(danger_fg))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.detach_terminal_tab(tid, cx);
-                                }))
-                                .child("×"),
-                        ),
-                );
-            }
-            center = center.child(pty_tabs);
+        if let Some(err) = self.server_error.clone() {
+            workspace_col = workspace_col.child(self.render_server_error_banner(&err, palette, cx));
         }
 
-        center = match center_mode {
-            CenterMode::Thread => {
-                center.child(div().flex_1().size_full().child(self.thread_pane.clone()))
-            }
-            CenterMode::Terminal => {
-                if let Some(pane) = active_pane {
-                    center.child(div().flex_1().size_full().child(pane))
-                } else {
-                    center
-                }
-            }
-            CenterMode::Inbox => {
-                center.child(div().flex_1().size_full().child(self.inbox_pane.clone()))
-            }
-            CenterMode::Bots => {
-                center.child(div().flex_1().size_full().child(self.bots_pane.clone()))
-            }
-        };
+        workspace_col = workspace_col.child(self.render_mode_body(palette, active_pane, cx));
 
         let mut root = div()
             .id("desk-app-root")
             .on_action(cx.listener(|this, _: &FocusTasks, window, cx| {
+                if matches!(this.center_mode, CenterMode::Inbox | CenterMode::Bots) {
+                    this.center_mode = this.last_session_mode;
+                }
                 this.task_pane.update(cx, |p, _| {
                     p.filter_focused = false;
                 });
                 this.task_pane.read(cx).focus_handle.focus(window);
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusThread, window, cx| {
-                this.center_mode = CenterMode::Thread;
-                this.thread_pane.read(cx).focus_handle.focus(window);
-                cx.notify();
+                this.switch_session_submode(CenterMode::Thread, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusTerminal, window, cx| {
-                this.center_mode = CenterMode::Terminal;
-                if let Some(tab) = this.active_tab() {
-                    tab.pane.read(cx).focus_handle.focus(window);
-                }
-                cx.notify();
+                this.switch_session_submode(CenterMode::Terminal, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusDiff, window, cx| {
+                if matches!(this.center_mode, CenterMode::Inbox | CenterMode::Bots) {
+                    this.center_mode = this.last_session_mode;
+                }
+                this.show_diff_pane = true;
+                this.diff_manual_override = Some(true);
                 this.diff_pane.read(cx).focus_handle.focus(window);
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusInbox, window, cx| {
-                this.center_mode = CenterMode::Inbox;
-                this.inbox_pane.read(cx).focus_handle.focus(window);
-                cx.notify();
+                this.switch_session_submode(CenterMode::Inbox, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusBots, window, cx| {
                 this.focus_bots(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if matches!(this.center_mode, CenterMode::Inbox | CenterMode::Bots) {
+                    this.center_mode = this.last_session_mode;
+                }
                 this.task_pane.update(cx, |p, cx| {
                     p.focus_filter(window, cx);
                 });
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 this.toggle_theme(cx);
@@ -1747,212 +2611,16 @@ impl Render for DeskApp {
             .text_color(rgb(palette.fg))
             .child(
                 div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .bg(rgb(palette.s1))
-                    .border_b_1()
-                    .border_color(rgba(palette.line))
-                    .text_xs()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .size(px(22.0))
-                                    .rounded_md()
-                                    .bg(rgb(0x0b0d12))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.ember))
-                                    .child("A"),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child("AgentFlow Desk"),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .font_family("Menlo")
-                                    .text_color(rgb(palette.fg3))
-                                    .child("v2.0"),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_color(rgb(palette.running))
-                                    .child(self.server_label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_color(rgb(palette.fg3))
-                                    .child(
-                                        self.active_session_id
-                                            .clone()
-                                            .unwrap_or_else(|| "no session".to_string()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child({
-                                let (needs_fg, needs_bg, needs_border) =
-                                    palette.badge_colors(StatusTone::Needs);
-                                div()
-                                    .id("topbar-inbox-pill")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(if inbox_count > 0 {
-                                        needs_bg
-                                    } else {
-                                        rgb(palette.s2)
-                                    })
-                                    .border_1()
-                                    .border_color(if inbox_count > 0 {
-                                        needs_border
-                                    } else {
-                                        rgba(palette.line)
-                                    })
-                                    .text_color(if inbox_count > 0 {
-                                        needs_fg
-                                    } else {
-                                        gpui::Hsla::from(rgb(palette.fg3))
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.center_mode = CenterMode::Inbox;
-                                        this.inbox_pane.read(cx).focus_handle.focus(window);
-                                        cx.notify();
-                                    }))
-                                    .child(format!("◉ 대기함 ({inbox_count})"))
-                            })
-                            .child(
-                                div()
-                                    .id("topbar-open-web-btn")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .text_color(rgb(palette.fg2))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_web_ui(None, cx);
-                                    }))
-                                    .child("↗ Open Web (⌘⇧W)"),
-                            )
-                            .child(
-                                div()
-                                    .id("topbar-theme-btn")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(rgb(palette.s2))
-                                    .border_t_1()
-                                    .border_b_1()
-                                    .border_color(rgba(palette.hl))
-                                    .text_color(rgb(palette.fg2))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_theme(cx);
-                                    }))
-                                    .child(format!("◐ {} (⌘⇧T)", self.theme_mode.label())),
-                            )
-                            .child(
-                                div()
-                                    .id("topbar-new-session-btn")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(action_bg)
-                                    .text_color(action_fg)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_session_modal(window, cx);
-                                    }))
-                                    .child("+ New Session"),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_color(rgb(palette.fg4))
-                                    .child("⌘1..6 · ⌘K · ⌘N · ⌘⇧W"),
-                            ),
-                    ),
-            );
-
-        if let Some(err) = &self.server_error {
-            root = root.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .bg(danger_bg)
-                    .border_b_1()
-                    .border_color(danger_border)
-                    .text_xs()
-                    .child(
-                        div()
-                            .text_color(danger_fg)
-                            .child(format!("No running Desk server found: {err}")),
-                    )
-                    .child(
-                        div()
-                            .id("retry-server-btn")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .bg(action_bg)
-                            .text_color(action_fg)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.server_error = None;
-                                this.backend.retry_discovery(this.args.clone());
-                                cx.notify();
-                            }))
-                            .child("Retry"),
-                    ),
-            );
-        }
-
-        root = root.child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_row()
-                .size_full()
-                .overflow_hidden()
-                .child(div().w(px(292.0)).h_full().child(self.task_pane.clone()))
-                .child(center)
-                .child(div().w(px(460.0)).h_full().child(self.diff_pane.clone())),
-        );
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(self.render_nav_rail(palette, inbox_count, cx))
+                    .child(workspace_col),
+            )
+            .child(self.render_status_bar(palette));
 
         if self.show_new_session_modal {
             root = root.child(
@@ -1991,8 +2659,9 @@ fn main() -> Result<()> {
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(runtime, ui_tx));
 
-    let (initial_server_error, initial_server_label) = match resolved {
+    let (initial_server_error, initial_is_standalone) = match resolved {
         ResolvedConnection::Connected(conn) => {
+            let is_standalone = conn.managed_pid.is_some();
             bench
                 .lock()
                 .expect("bench")
@@ -2000,13 +2669,13 @@ fn main() -> Result<()> {
             backend.set_managed_server(conn.managed_server);
             backend.bind_store(conn.state_file.as_deref())?;
             backend.connect_client(conn.client);
-            (None, conn.home_label)
+            (None, is_standalone)
         }
         ResolvedConnection::DiscoveryFailed { error } => {
             if args.bench_report.is_some() {
                 bail!("No running Desk server found: {error}");
             }
-            (Some(error), "disconnected".to_string())
+            (Some(error), false)
         }
     };
 
@@ -2014,68 +2683,164 @@ fn main() -> Result<()> {
     let bench_for_quit = bench.clone();
     let args_clone = args.clone();
 
-    Application::new().run(move |cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("cmd-1", FocusTasks, None),
-            KeyBinding::new("cmd-2", FocusThread, None),
-            KeyBinding::new("cmd-3", FocusTerminal, None),
-            KeyBinding::new("cmd-4", FocusDiff, None),
-            KeyBinding::new("cmd-5", FocusInbox, None),
-            KeyBinding::new("cmd-6", FocusBots, None),
-            KeyBinding::new("cmd-k", FocusSearch, None),
-            KeyBinding::new("cmd-shift-t", ToggleTheme, None),
-            KeyBinding::new("cmd-shift-w", OpenWebUi, None),
-            KeyBinding::new("cmd-n", OpenNewSession, None),
-            KeyBinding::new("cmd-w", CloseWindow, None),
-            KeyBinding::new("cmd-q", QuitApp, None),
-            KeyBinding::new("cmd-v", PasteClipboard, Some("TerminalPane")),
-            KeyBinding::new("cmd-v", ComposerPaste, Some("ThreadPane")),
-            KeyBinding::new("cmd-v", BotsComposerPaste, Some("BotsPane")),
-            KeyBinding::new("cmd-v", NewSessionPaste, Some("NewSessionModal")),
-            KeyBinding::new("cmd-v", TaskFilterPaste, Some("TaskListPane")),
-        ]);
+    Application::new()
+        .with_assets(DeskAssets)
+        .run(move |cx: &mut App| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-1", FocusTasks, None),
+                KeyBinding::new("cmd-2", FocusThread, None),
+                KeyBinding::new("cmd-3", FocusTerminal, None),
+                KeyBinding::new("cmd-4", FocusDiff, None),
+                KeyBinding::new("cmd-5", FocusInbox, None),
+                KeyBinding::new("cmd-6", FocusBots, None),
+                KeyBinding::new("cmd-k", FocusSearch, None),
+                KeyBinding::new("cmd-shift-t", ToggleTheme, None),
+                KeyBinding::new("cmd-shift-w", OpenWebUi, None),
+                KeyBinding::new("cmd-n", OpenNewSession, None),
+                KeyBinding::new("cmd-w", CloseWindow, None),
+                KeyBinding::new("cmd-q", QuitApp, None),
+                KeyBinding::new("cmd-v", PasteClipboard, Some("TerminalPane")),
+                KeyBinding::new("cmd-v", ComposerPaste, Some("ThreadPane")),
+                KeyBinding::new("cmd-v", BotsComposerPaste, Some("BotsPane")),
+                KeyBinding::new("cmd-v", NewSessionPaste, Some("NewSessionModal")),
+                KeyBinding::new("cmd-v", TaskFilterPaste, Some("TaskListPane")),
+            ]);
 
-        let backend_close = backend_for_quit.clone();
-        let bench_close = bench_for_quit.clone();
-        cx.on_window_closed(move |cx| {
-            bench_close.lock().expect("bench").flush();
-            backend_close.shutdown();
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+            let backend_close = backend_for_quit.clone();
+            let bench_close = bench_for_quit.clone();
+            cx.on_window_closed(move |cx| {
+                bench_close.lock().expect("bench").flush();
+                backend_close.shutdown();
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
-        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
-        let backend_win = backend.clone();
-        let bench_win = bench.clone();
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.activate(true);
-                let bench_for_frame = bench_win.clone();
-                window.on_next_frame(move |_, _| {
-                    bench_for_frame.lock().expect("bench").mark_window_open();
-                });
-                cx.new(|cx| {
-                    DeskApp::new(
-                        window,
-                        cx,
-                        &args_clone,
-                        backend_win,
-                        bench_win,
-                        ui_rx,
-                        initial_server_error,
-                        initial_server_label,
-                    )
-                })
-            },
-        )
-        .expect("open window");
-    });
+            let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+            let backend_win = backend.clone();
+            let bench_win = bench.clone();
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.activate(true);
+                    let bench_for_frame = bench_win.clone();
+                    window.on_next_frame(move |_, _| {
+                        bench_for_frame.lock().expect("bench").mark_window_open();
+                    });
+                    cx.new(|cx| {
+                        DeskApp::new(
+                            window,
+                            cx,
+                            &args_clone,
+                            backend_win,
+                            bench_win,
+                            ui_rx,
+                            initial_server_error,
+                            initial_is_standalone,
+                        )
+                    })
+                },
+            )
+            .expect("open window");
+        });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_label_hides_raw_uuids_paths_and_pids() {
+        let uuid = "73faf05a-3725-4d86-9b4a-2546bb927fdf";
+        assert!(looks_like_uuid(uuid));
+        assert!(!looks_like_uuid("결제 웹훅 재시도"));
+
+        assert_eq!(
+            resolve_context_label(CenterMode::Bots, Some("anything"), Some(uuid), 3),
+            "Bot Workspace"
+        );
+        assert_eq!(
+            resolve_context_label(CenterMode::Inbox, None, None, 0),
+            "당신 차례"
+        );
+        assert_eq!(
+            resolve_context_label(CenterMode::Inbox, None, None, 2),
+            "당신 차례 · 2건"
+        );
+        assert_eq!(
+            resolve_context_label(CenterMode::Thread, Some(uuid), Some(uuid), 0),
+            "새 세션"
+        );
+        assert_eq!(
+            resolve_context_label(
+                CenterMode::Thread,
+                Some("/Users/namdoo/.agentflow (pid 1234)"),
+                Some(uuid),
+                0,
+            ),
+            "새 세션"
+        );
+        assert_eq!(
+            resolve_context_label(CenterMode::Thread, Some("결제 웹훅 정리"), Some(uuid), 0),
+            "결제 웹훅 정리"
+        );
+        assert_eq!(
+            resolve_context_label(CenterMode::Terminal, None, None, 0),
+            "세션 선택"
+        );
+    }
+
+    #[test]
+    fn status_bar_and_diff_visibility_rules_match_v2_shell_spec() {
+        assert_eq!(
+            status_bar_connection_copy(false, true),
+            "준비됨 · 단독 서버"
+        );
+        assert_eq!(
+            status_bar_connection_copy(false, false),
+            "준비됨 · 서버 연결됨"
+        );
+        assert_eq!(status_bar_connection_copy(true, true), "연결 대기");
+        assert_eq!(status_bar_connection_copy(true, false), "연결 대기");
+
+        assert!(should_show_diff_after_load(true, None, 0));
+        assert!(should_show_diff_after_load(true, Some(false), 0));
+        assert!(!should_show_diff_after_load(false, None, 0));
+        assert!(should_show_diff_after_load(false, None, 3));
+        assert!(should_show_diff_after_load(false, Some(true), 0));
+        assert!(!should_show_diff_after_load(false, Some(false), 5));
+    }
+
+    #[test]
+    fn rail_badges_use_high_contrast_foreground_in_dark_and_light_modes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+
+            assert_eq!(bots_rail_badge(false, 0, palette), None);
+
+            let bots = bots_rail_badge(false, 4, palette).expect("bots count badge");
+            assert_eq!(bots.bg, rgb(palette.s3));
+            assert_eq!(bots.fg, rgb(palette.text_primary));
+            assert_eq!(bots.border, Some(rgba(palette.border_strong)));
+            assert_eq!(bots.text.as_deref(), Some("4"));
+            assert_ne!(bots.fg, bots.bg);
+
+            let estop = bots_rail_badge(true, 4, palette).expect("estop dot");
+            assert_eq!(estop.bg, rgb(palette.failed));
+            assert_eq!(estop.text, None);
+
+            assert_eq!(inbox_rail_badge(0, palette), None);
+            let inbox = inbox_rail_badge(12, palette).expect("inbox badge");
+            assert_eq!(inbox.bg, rgb(palette.needs));
+            assert_eq!(inbox.fg, rgb(palette.ember_ink));
+            assert_eq!(inbox.text.as_deref(), Some("12"));
+            assert_ne!(inbox.fg, inbox.bg);
+        }
+    }
 }

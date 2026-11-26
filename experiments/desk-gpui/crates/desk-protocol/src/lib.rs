@@ -17,6 +17,7 @@ pub mod config;
 pub mod diff;
 pub mod discovery;
 pub mod error;
+pub mod genui;
 pub mod inbox;
 pub mod pty;
 pub mod realtime;
@@ -40,8 +41,16 @@ pub use diff::{
     DiffHunk, DiffLine, DiffLineKind, ParsedFilePatch, VirtualDiffRow, flatten_diff,
     parse_diff_file, parse_diff_result, parse_unified_patch,
 };
-pub use discovery::{DiscoveredDesk, discover_local_desk, resolve_desk_home, resolve_desk_home_with};
+pub use discovery::{
+    DiscoveredDesk, discover_local_desk, resolve_desk_home, resolve_desk_home_with,
+};
 pub use error::DeskError;
+pub use genui::{
+    BotGenUiWsEvent, GENUI_ACTIVITY_TYPE, GENUI_ALLOWED_KINDS, GENUI_FORBIDDEN_KINDS, GenUiBlock,
+    GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiSubmitResponse,
+    GenUiTable, GenUiToggleItem, is_forbidden_genui_kind, is_forbidden_submit_label,
+    is_forbidden_title, is_secret_field_hint, parse_bot_genui_ws_event, safe_submit_label,
+};
 pub use inbox::{
     ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem, InboxItemKind,
     InboxItemStatus, InboxNotify, InboxPriority, RuntimeResponse,

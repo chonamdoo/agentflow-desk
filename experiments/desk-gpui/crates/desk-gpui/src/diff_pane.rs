@@ -9,7 +9,9 @@ use gpui::{
     px, rgb, rgba, uniform_list,
 };
 
-use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, panel_border, primary_action_style};
+use crate::theme::{
+    ThemeMode, ThemePalette, danger_pill_colors, panel_border, primary_action_style,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffScopeChoice {
@@ -187,6 +189,21 @@ fn change_tone_hex(change: DiffChange, palette: &'static ThemePalette) -> u32 {
     }
 }
 
+fn is_benign_empty_diff_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no_checkpoints")
+        || lower.contains("no checkpoints")
+        || (lower.contains("checkpoint")
+            && (lower.contains("409") || lower.contains("not found") || lower.contains("none")))
+}
+
+fn split_file_path(path: &str) -> (Option<&str>, &str) {
+    match path.rsplit_once('/') {
+        Some((dir, name)) if !dir.is_empty() => (Some(dir), name),
+        _ => (None, path),
+    }
+}
+
 impl Render for DiffPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
@@ -194,10 +211,13 @@ impl Render for DiffPane {
         let (total_add, total_del) = self.total_stats();
         let file_count = self.files.len();
         let row_count = self.rows.len();
-        let diff_line_count = self.line_count;
         let selected_file = self.selected_file_index;
         let (active_bg, active_fg) = primary_action_style(palette, true);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let visible_error = self
+            .error_message
+            .as_deref()
+            .filter(|err| !is_benign_empty_diff_error(err));
 
         let scope_btn = |id: &'static str,
                          label: &'static str,
@@ -208,13 +228,22 @@ impl Render for DiffPane {
                 .id(id)
                 .px_2p5()
                 .py_0p5()
-                .rounded_full()
+                .rounded_md()
                 .cursor_pointer()
-                .font_weight(FontWeight::SEMIBOLD)
-                .bg(if active { active_bg } else { rgb(palette.s2) })
-                .border_1()
-                .border_color(rgba(palette.line))
-                .text_color(if active { active_fg } else { rgb(palette.fg2) })
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .bg(if active { active_bg } else { rgba(0x00000000) })
+                .text_color(if active { active_fg } else { rgb(palette.fg3) })
+                .hover(|s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(rgb(palette.s2)).text_color(rgb(palette.fg))
+                    }
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.switch_scope(target_scope, turn_id.clone(), cx);
                 }))
@@ -224,9 +253,9 @@ impl Render for DiffPane {
         let mut header = div()
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap_2()
             .px_3()
-            .py_2()
+            .py_2p5()
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
@@ -235,54 +264,81 @@ impl Render for DiffPane {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .text_xs()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child(format!(
-                                        "Diff · {file_count} files · {diff_line_count} lines"
-                                    )),
+                                    .whitespace_nowrap()
+                                    .child("변경 사항"),
                             )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .rounded_full()
-                                    .bg(rgba(palette.diff_add_bg))
-                                    .font_family("Menlo")
-                                    .text_color(rgb(palette.diff_add))
-                                    .child(format!("+{total_add}")),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .rounded_full()
-                                    .bg(rgba(palette.diff_del_bg))
-                                    .font_family("Menlo")
-                                    .text_color(rgb(palette.diff_del))
-                                    .child(format!("−{total_del}")),
-                            ),
+                            .when(file_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .font_family("Menlo")
+                                        .text_color(rgb(palette.fg3))
+                                        .whitespace_nowrap()
+                                        .child(format!("{file_count}")),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(rgba(palette.diff_add_bg))
+                                        .font_family("Menlo")
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.diff_add))
+                                        .whitespace_nowrap()
+                                        .child(format!("+{total_add}")),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(rgba(palette.diff_del_bg))
+                                        .font_family("Menlo")
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.diff_del))
+                                        .whitespace_nowrap()
+                                        .child(format!("−{total_del}")),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_0p5()
+                            .p_0p5()
+                            .rounded_lg()
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(rgba(palette.line))
                             .child(scope_btn(
                                 "scope-session",
-                                "Session",
+                                "세션",
                                 self.scope == DiffScopeChoice::Session,
                                 DiffScopeChoice::Session,
                                 None,
                             ))
                             .child(scope_btn(
                                 "scope-uncommitted",
-                                "Uncommitted",
+                                "미커밋",
                                 self.scope == DiffScopeChoice::Uncommitted,
                                 DiffScopeChoice::Uncommitted,
                                 None,
@@ -291,7 +347,12 @@ impl Render for DiffPane {
             );
 
         if !self.turns.is_empty() {
-            let mut turn_bar = div().flex().items_center().gap_1().overflow_hidden().text_xs();
+            let mut turn_bar = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .overflow_hidden()
+                .text_xs();
             for turn in &self.turns {
                 let tid = turn.id.clone();
                 let active = self.scope == DiffScopeChoice::Turn
@@ -334,7 +395,7 @@ impl Render for DiffPane {
             .border_color(panel_border(palette, is_focused))
             .child(header);
 
-        if let Some(err) = &self.error_message {
+        if let Some(err) = visible_error {
             root = root.child(
                 div()
                     .px_3()
@@ -344,7 +405,7 @@ impl Render for DiffPane {
                     .border_color(danger_border)
                     .text_xs()
                     .text_color(danger_fg)
-                    .child(err.clone()),
+                    .child(err.to_string()),
             );
         }
 
@@ -353,26 +414,26 @@ impl Render for DiffPane {
                 div()
                     .flex_1()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .text_xs()
-                    .text_color(rgb(palette.fg3))
-                    .child("변경 내역 불러오는 중…"),
+                    .gap_2()
+                    .px_6()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg3))
+                            .child("변경 내역 불러오는 중…"),
+                    ),
             );
         }
 
         if file_count == 0 {
-            return root.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(rgb(palette.fg3))
-                    .child("변경된 파일이 없습니다"),
-            );
+            return root.child(render_empty_diff(palette));
         }
+
+        let files_panel_height = ((file_count.min(5) as f32) * 30.0).max(30.0);
 
         root.child(
             div()
@@ -383,87 +444,35 @@ impl Render for DiffPane {
                 .overflow_hidden()
                 .child(
                     div()
-                        .h(px(140.0))
+                        .h(px(files_panel_height))
                         .border_b_1()
-                        .border_color(rgba(palette.line))
+                        .border_color(rgba(palette.line2))
                         .bg(rgb(palette.s1))
                         .child(
                             uniform_list(
                                 "diff-files-list",
                                 file_count,
-                                cx.processor(move |this: &mut Self, range: std::ops::Range<usize>, _window, cx| {
-                                    let mut items = Vec::with_capacity(range.len());
-                                    for ix in range {
-                                        let Some(file) = this.files.get(ix) else {
-                                            continue;
-                                        };
-                                        let is_sel = ix == selected_file;
-                                        let tone_hex = change_tone_hex(file.change, palette);
-                                        items.push(
-                                            div()
-                                                .id(("diff-file", ix))
-                                                .h(px(28.0))
-                                                .overflow_hidden()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .px_3()
-                                                .border_b_1()
-                                                .border_color(rgba(palette.line))
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .bg(if is_sel {
-                                                    rgb(palette.s2)
-                                                } else {
-                                                    rgb(palette.s1)
-                                                })
-                                                .on_click(cx.listener(move |pane, _, _, cx| {
-                                                    pane.select_file(ix, cx);
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .overflow_hidden()
-                                                        .child(
-                                                            div()
-                                                                .font_family("Menlo")
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(rgb(tone_hex))
-                                                                .child(change_badge(file.change)),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .overflow_hidden()
-                                                                .whitespace_nowrap()
-                                                                .text_color(rgb(palette.fg))
-                                                                .child(file.path.clone()),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .font_family("Menlo")
-                                                        .child(
-                                                            div()
-                                                                .text_color(rgb(palette.diff_add))
-                                                                .child(format!("+{}", file.additions)),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_color(rgb(palette.diff_del))
-                                                                .child(format!("−{}", file.deletions)),
-                                                        ),
-                                                ),
-                                        );
-                                    }
-                                    items
-                                }),
+                                cx.processor(
+                                    move |this: &mut Self,
+                                          range: std::ops::Range<usize>,
+                                          _window,
+                                          cx| {
+                                        let mut items = Vec::with_capacity(range.len());
+                                        for ix in range {
+                                            let Some(file) = this.files.get(ix) else {
+                                                continue;
+                                            };
+                                            items.push(render_file_row(
+                                                ix,
+                                                file,
+                                                ix == selected_file,
+                                                palette,
+                                                cx,
+                                            ));
+                                        }
+                                        items
+                                    },
+                                ),
                             )
                             .track_scroll(self.files_scroll.clone())
                             .size_full(),
@@ -474,16 +483,21 @@ impl Render for DiffPane {
                         uniform_list(
                             "diff-lines-list",
                             row_count,
-                            cx.processor(move |this: &mut Self, range: std::ops::Range<usize>, _window, _cx| {
-                                let mut items = Vec::with_capacity(range.len());
-                                for ix in range {
-                                    let Some(row) = this.rows.get(ix) else {
-                                        continue;
-                                    };
-                                    items.push(render_virtual_row(ix, row, palette));
-                                }
-                                items
-                            }),
+                            cx.processor(
+                                move |this: &mut Self,
+                                      range: std::ops::Range<usize>,
+                                      _window,
+                                      _cx| {
+                                    let mut items = Vec::with_capacity(range.len());
+                                    for ix in range {
+                                        let Some(row) = this.rows.get(ix) else {
+                                            continue;
+                                        };
+                                        items.push(render_virtual_row(ix, row, palette));
+                                    }
+                                    items
+                                },
+                            ),
                         )
                         .track_scroll(self.lines_scroll.clone())
                         .size_full(),
@@ -491,6 +505,148 @@ impl Render for DiffPane {
                 ),
         )
     }
+}
+
+fn render_empty_diff(palette: &'static ThemePalette) -> gpui::Div {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .px_6()
+        .child(
+            div()
+                .size(px(36.0))
+                .rounded_full()
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Menlo")
+                .text_sm()
+                .text_color(rgb(palette.fg4))
+                .child("±"),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg2))
+                .child("변경된 파일이 없습니다"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.fg3))
+                .child("에이전트가 파일을 수정하거나 체크포인트가 생성되면 여기에 표시됩니다."),
+        )
+}
+
+fn render_file_row(
+    ix: usize,
+    file: &DiffFileEntry,
+    is_sel: bool,
+    palette: &'static ThemePalette,
+    cx: &mut Context<DiffPane>,
+) -> gpui::Stateful<gpui::Div> {
+    let tone_hex = change_tone_hex(file.change, palette);
+    let (dir, name) = split_file_path(&file.path);
+
+    div()
+        .id(("diff-file", ix))
+        .h(px(30.0))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .text_xs()
+        .cursor_pointer()
+        .bg(if is_sel {
+            rgb(palette.s2)
+        } else {
+            rgb(palette.s1)
+        })
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .on_click(cx.listener(move |pane, _, _, cx| {
+            pane.select_file(ix, cx);
+        }))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .size(px(18.0))
+                        .rounded_sm()
+                        .bg(palette.tint_bg(tone_hex))
+                        .border_1()
+                        .border_color(palette.tint_border(tone_hex))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family("Menlo")
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(tone_hex))
+                        .child(change_badge(file.change)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(palette.fg))
+                                .child(name.to_string()),
+                        )
+                        .when_some(dir, |d, dir_path| {
+                            d.child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.fg4))
+                                    .child(dir_path.to_string()),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .font_family("Menlo")
+                .child(
+                    div()
+                        .text_color(rgb(palette.diff_add))
+                        .child(format!("+{}", file.additions)),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(palette.diff_del))
+                        .child(format!("−{}", file.deletions)),
+                ),
+        )
 }
 
 fn render_virtual_row(
@@ -507,45 +663,70 @@ fn render_virtual_row(
             deletions,
             ..
         } => {
-            let title = match previous_path {
-                Some(prev) => format!("[{}] {prev} → {path}", change_badge(*change)),
-                None => format!("[{}] {path}", change_badge(*change)),
+            let tone_hex = change_tone_hex(*change, palette);
+            let display_path = match previous_path {
+                Some(prev) => format!("{prev} → {path}"),
+                None => path.clone(),
             };
             div()
                 .id(("diff-row", ix))
-                .h(px(21.0))
+                .h(px(22.0))
                 .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .px_2p5()
-                .bg(rgb(palette.s2))
+                .bg(rgb(palette.s1))
                 .border_t_1()
                 .border_b_1()
-                .border_color(rgba(palette.line))
+                .border_color(rgba(palette.line2))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(
                     div()
                         .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .overflow_hidden()
-                        .whitespace_nowrap()
-                        .font_family("Menlo")
-                        .text_color(rgb(palette.fg))
-                        .child(title),
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(tone_hex))
+                                .child(change_badge(*change)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .font_family("Menlo")
+                                .text_color(rgb(palette.fg))
+                                .child(display_path),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .gap_1p5()
                         .font_family("Menlo")
-                        .child(div().text_color(rgb(palette.diff_add)).child(format!("+{additions}")))
-                        .child(div().text_color(rgb(palette.diff_del)).child(format!("−{deletions}"))),
+                        .child(
+                            div()
+                                .text_color(rgb(palette.diff_add))
+                                .child(format!("+{additions}")),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(palette.diff_del))
+                                .child(format!("−{deletions}")),
+                        ),
                 )
         }
         VirtualDiffRow::BinaryNotice { path, .. } => div()
             .id(("diff-row", ix))
-            .h(px(21.0))
+            .h(px(22.0))
             .overflow_hidden()
             .flex()
             .items_center()
@@ -553,15 +734,17 @@ fn render_virtual_row(
             .bg(rgb(palette.s1))
             .text_xs()
             .text_color(rgb(palette.fg3))
-            .child(format!("Binary file: {path}")),
+            .child(format!("바이너리 파일: {path}")),
         VirtualDiffRow::HunkHeader { header, .. } => div()
             .id(("diff-row", ix))
-            .h(px(21.0))
+            .h(px(22.0))
             .overflow_hidden()
             .flex()
             .items_center()
             .px_2p5()
             .bg(rgba(palette.diff_hunk_bg))
+            .border_b_1()
+            .border_color(rgba(palette.line))
             .text_xs()
             .font_family("Menlo")
             .text_color(rgb(palette.running))
@@ -574,39 +757,101 @@ fn render_virtual_row(
             content,
             ..
         } => {
-            let (bg, fg, prefix): (Rgba, Rgba, &str) = match kind {
-                ProtoLineKind::Addition => (rgba(palette.diff_add_bg), rgb(palette.diff_add), "+"),
-                ProtoLineKind::Deletion => (rgba(palette.diff_del_bg), rgb(palette.diff_del), "−"),
-                ProtoLineKind::NoNewlineMeta => (rgb(palette.s1), rgb(palette.fg3), "\\"),
-                ProtoLineKind::Context => (rgb(palette.sunk), rgb(palette.fg2), " "),
+            let (bg, fg, sign_fg, prefix): (Rgba, Rgba, Rgba, &str) = match kind {
+                ProtoLineKind::Addition => (
+                    rgba(palette.diff_add_bg),
+                    rgb(palette.diff_add),
+                    rgb(palette.diff_add),
+                    "+",
+                ),
+                ProtoLineKind::Deletion => (
+                    rgba(palette.diff_del_bg),
+                    rgb(palette.diff_del),
+                    rgb(palette.diff_del),
+                    "−",
+                ),
+                ProtoLineKind::NoNewlineMeta => {
+                    (rgb(palette.s1), rgb(palette.fg3), rgb(palette.fg4), "\\")
+                }
+                ProtoLineKind::Context => {
+                    (rgb(palette.sunk), rgb(palette.fg2), rgb(palette.fg4), " ")
+                }
             };
             let old_num = old_line
-                .map(|n| format!("{n:>5}"))
-                .unwrap_or_else(|| "     ".to_string());
+                .map(|n| format!("{n:>4}"))
+                .unwrap_or_else(|| "    ".to_string());
             let new_num = new_line
-                .map(|n| format!("{n:>5}"))
-                .unwrap_or_else(|| "     ".to_string());
+                .map(|n| format!("{n:>4}"))
+                .unwrap_or_else(|| "    ".to_string());
 
             div()
                 .id(("diff-row", ix))
-                .h(px(21.0))
+                .h(px(22.0))
                 .overflow_hidden()
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_2()
                 .bg(bg)
                 .text_xs()
                 .font_family("Menlo")
-                .child(div().text_color(rgb(palette.fg4)).child(old_num))
-                .child(div().text_color(rgb(palette.fg4)).child(new_num))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .h_full()
+                        .px_2()
+                        .border_r_1()
+                        .border_color(rgba(palette.line))
+                        .text_color(rgb(palette.fg4))
+                        .child(old_num)
+                        .child(new_num),
+                )
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(sign_fg)
+                        .child(prefix),
+                )
                 .child(
                     div()
                         .flex_1()
+                        .pr_2()
                         .text_color(fg)
                         .whitespace_nowrap()
-                        .child(format!("{prefix}{content}")),
+                        .child(content.clone()),
                 )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn treats_no_checkpoints_errors_as_benign_empty_state() {
+        assert!(is_benign_empty_diff_error(
+            "HTTP 409 Conflict: no_checkpoints"
+        ));
+        assert!(is_benign_empty_diff_error(
+            "no checkpoints available for session"
+        ));
+        assert!(is_benign_empty_diff_error("409: checkpoint not found"));
+        assert!(!is_benign_empty_diff_error(
+            "HTTP 500 Internal Server Error"
+        ));
+        assert!(!is_benign_empty_diff_error("connection refused"));
+    }
+
+    #[test]
+    fn splits_nested_and_root_paths() {
+        assert_eq!(
+            split_file_path("src/security/tamper_gate.rs"),
+            (Some("src/security"), "tamper_gate.rs")
+        );
+        assert_eq!(split_file_path("Cargo.toml"), (None, "Cargo.toml"));
     }
 }

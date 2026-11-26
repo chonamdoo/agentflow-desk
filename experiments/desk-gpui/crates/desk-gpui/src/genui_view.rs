@@ -1,0 +1,1159 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use desk_protocol::{
+    GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiTable,
+    GenUiToggleItem, is_forbidden_genui_kind,
+};
+use gpui::{
+    Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    Styled, div, px, relative, rgb, rgba,
+};
+
+use crate::theme::{StatusTone, ThemePalette, primary_action_style, status_pill};
+
+const FALLBACK_HEADING: &str = "지원하지 않거나 제한된 GenUI 블록";
+const REVIEW_GATE_HINT: &str = "보내면 승인 카드로 올라갑니다";
+const SUBMITTED_NOTICE: &str = "제출됨 · 승인 카드에서 확인해 주세요";
+
+/// Callback invoked when the user submits a GenUI form block `(block_id, values)`.
+pub type GenUiFormSubmitHandler = Arc<dyn Fn(String, HashMap<String, String>) + Send + Sync>;
+
+/// Callback invoked when the user picks an option in a GenUI choice list `(block_id, option_id)`.
+pub type GenUiChoiceHandler = Arc<dyn Fn(String, String) + Send + Sync>;
+
+/// Callback invoked when the user flips a GenUI toggle `(block_id, toggle_id, enabled)`.
+pub type GenUiToggleHandler = Arc<dyn Fn(String, String, bool) + Send + Sync>;
+
+/// Callbacks wired by the host pane when rendering interactive GenUI blocks.
+#[derive(Clone, Default)]
+pub struct GenUiCallbacks {
+    pub on_submit_form: Option<GenUiFormSubmitHandler>,
+    pub on_select_choice: Option<GenUiChoiceHandler>,
+    pub on_toggle: Option<GenUiToggleHandler>,
+}
+
+/// Rendering context shared across [`GenUiFrame`] and all six GenUI component renderers.
+pub struct GenUiRenderContext<'a> {
+    pub bot_name: &'a str,
+    pub palette: &'a ThemePalette,
+    pub accent_hex: u32,
+    pub callbacks: &'a GenUiCallbacks,
+    pub form_values: Option<&'a HashMap<String, String>>,
+    pub selected_choice_id: Option<&'a str>,
+    pub toggle_overrides: Option<&'a HashMap<String, bool>>,
+}
+
+impl<'a> GenUiRenderContext<'a> {
+    /// Creates a default context using the standard `--agent-2` GenUI accent color.
+    pub fn new(
+        bot_name: &'a str,
+        palette: &'a ThemePalette,
+        callbacks: &'a GenUiCallbacks,
+    ) -> Self {
+        Self {
+            bot_name,
+            palette,
+            accent_hex: palette.agents[1],
+            callbacks,
+            form_values: None,
+            selected_choice_id: None,
+            toggle_overrides: None,
+        }
+    }
+}
+
+/// Policy-resolved GenUI view model produced before GPUI element construction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GenUiResolvedView {
+    Form {
+        title: String,
+        subtitle: Option<String>,
+        fields: Vec<GenUiField>,
+        submit_label: String,
+        submitted: bool,
+    },
+    ChoiceList {
+        title: String,
+        subtitle: Option<String>,
+        options: Vec<GenUiOption>,
+    },
+    ProgressGroup {
+        title: String,
+        subtitle: Option<String>,
+        items: Vec<GenUiProgressItem>,
+    },
+    Table {
+        title: String,
+        subtitle: Option<String>,
+        table: GenUiTable,
+    },
+    PreviewCard {
+        preview: GenUiPreview,
+    },
+    ToggleGroup {
+        title: String,
+        subtitle: Option<String>,
+        toggles: Vec<GenUiToggleItem>,
+    },
+    Fallback {
+        kind: String,
+        reason: &'static str,
+        plain_text: String,
+    },
+}
+
+/// Formats the non-removable provenance banner required by `ds-genui.html`.
+pub fn genui_provenance_banner(bot_name: &str) -> String {
+    let trimmed = bot_name.trim();
+    let display = if trimmed.is_empty() {
+        "에이전트"
+    } else {
+        trimmed
+    };
+    format!("이 영역은 {display} 봇이 생성했습니다 · 승인 전 실행되지 않음")
+}
+
+/// Classifies a [`GenUiBlock`] through the policy gate into one of the six allowed views or fallback.
+pub fn resolve_genui_view(block: &GenUiBlock) -> GenUiResolvedView {
+    if is_forbidden_genui_kind(block.kind.as_str()) {
+        return GenUiResolvedView::Fallback {
+            kind: block.kind.as_str().to_string(),
+            reason: FALLBACK_HEADING,
+            plain_text: block.fallback_text(),
+        };
+    }
+    if !block.is_policy_allowed() {
+        return GenUiResolvedView::Fallback {
+            kind: block.kind.as_str().to_string(),
+            reason: FALLBACK_HEADING,
+            plain_text: block.fallback_text(),
+        };
+    }
+
+    match &block.kind {
+        GenUiKind::Form => GenUiResolvedView::Form {
+            title: block.title.clone(),
+            subtitle: block.subtitle.clone(),
+            fields: block.fields(),
+            submit_label: block.effective_submit_label(),
+            submitted: block.status.eq_ignore_ascii_case("submitted"),
+        },
+        GenUiKind::ChoiceList => GenUiResolvedView::ChoiceList {
+            title: block.title.clone(),
+            subtitle: block.subtitle.clone(),
+            options: block.options(),
+        },
+        GenUiKind::ProgressGroup => GenUiResolvedView::ProgressGroup {
+            title: block.title.clone(),
+            subtitle: block.subtitle.clone(),
+            items: block.progress_items(),
+        },
+        GenUiKind::Table => GenUiResolvedView::Table {
+            title: block.title.clone(),
+            subtitle: block.subtitle.clone(),
+            table: block.table(),
+        },
+        GenUiKind::PreviewCard => GenUiResolvedView::PreviewCard {
+            preview: block.preview(),
+        },
+        GenUiKind::ToggleGroup => GenUiResolvedView::ToggleGroup {
+            title: block.title.clone(),
+            subtitle: block.subtitle.clone(),
+            toggles: block.toggles(),
+        },
+        GenUiKind::Unsupported(kind) => GenUiResolvedView::Fallback {
+            kind: kind.clone(),
+            reason: FALLBACK_HEADING,
+            plain_text: block.fallback_text(),
+        },
+    }
+}
+
+/// Stateless builder for the `ds-genui.html` provenance frame (left accent rail + provenance banner).
+pub struct GenUiFrame<'a> {
+    bot_name: &'a str,
+    palette: &'a ThemePalette,
+    accent_hex: u32,
+    live: bool,
+}
+
+impl<'a> GenUiFrame<'a> {
+    /// Creates a new [`GenUiFrame`] anchored to a bot name and theme palette.
+    pub fn new(bot_name: &'a str, palette: &'a ThemePalette) -> Self {
+        Self {
+            bot_name,
+            palette,
+            accent_hex: palette.agents[1],
+            live: false,
+        }
+    }
+
+    /// Overrides the left accent stripe color while preserving the non-removable provenance frame.
+    pub fn accent(mut self, accent_hex: u32) -> Self {
+        self.accent_hex = accent_hex;
+        self
+    }
+
+    /// Enables the `실시간` live dot badge in the provenance header (used by live preview cards).
+    pub fn live(mut self, live: bool) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// Renders the frame wrapping `body` with the 3px left accent rail and provenance header.
+    pub fn render(self, body: impl IntoElement) -> Div {
+        let palette = self.palette;
+        let provenance = genui_provenance_banner(self.bot_name);
+
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .mb_3()
+            .text_xs()
+            .text_color(rgb(palette.fg4))
+            .child(
+                div()
+                    .text_color(rgb(self.accent_hex))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("▤"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(rgb(palette.fg3))
+                    .child(provenance),
+            );
+
+        if self.live {
+            header = header.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(rgb(palette.running))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(rgb(palette.running)),
+                    )
+                    .child("실시간"),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .rounded_lg()
+            .overflow_hidden()
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(div().w(px(3.0)).flex_none().bg(rgb(self.accent_hex)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .px_4()
+                    .py_3p5()
+                    .child(header)
+                    .child(body),
+            )
+    }
+}
+
+/// Renders any [`GenUiBlock`] inside [`GenUiFrame`], enforcing the 6-allowed / 5-forbidden gate.
+pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> Div {
+    let resolved = resolve_genui_view(block);
+    let is_live = matches!(
+        &resolved,
+        GenUiResolvedView::PreviewCard { preview } if preview.live
+    );
+    let body = match resolved {
+        GenUiResolvedView::Form {
+            title,
+            subtitle,
+            fields,
+            submit_label,
+            submitted,
+        } => render_form_body(
+            &block.block_id,
+            &title,
+            subtitle.as_deref(),
+            &fields,
+            &submit_label,
+            submitted,
+            ctx,
+        ),
+        GenUiResolvedView::ChoiceList {
+            title,
+            subtitle,
+            options,
+        } => render_choice_list_body(&block.block_id, &title, subtitle.as_deref(), &options, ctx),
+        GenUiResolvedView::ProgressGroup {
+            title,
+            subtitle,
+            items,
+        } => render_progress_group_body(&title, subtitle.as_deref(), &items, ctx),
+        GenUiResolvedView::Table {
+            title,
+            subtitle,
+            table,
+        } => render_table_body(&title, subtitle.as_deref(), &table, ctx.palette),
+        GenUiResolvedView::PreviewCard { preview } => {
+            render_preview_card_body(&preview, ctx.palette, ctx.accent_hex)
+        }
+        GenUiResolvedView::ToggleGroup {
+            title,
+            subtitle,
+            toggles,
+        } => render_toggle_group_body(&block.block_id, &title, subtitle.as_deref(), &toggles, ctx),
+        GenUiResolvedView::Fallback {
+            kind,
+            reason,
+            plain_text,
+        } => render_fallback_body(&kind, reason, &plain_text, ctx.palette),
+    };
+
+    GenUiFrame::new(ctx.bot_name, ctx.palette)
+        .accent(ctx.accent_hex)
+        .live(is_live)
+        .render(body)
+}
+
+/// Convenience wrapper rendering a [`GenUiBlock`] with default accent and no local overrides.
+pub fn render_genui_block_default(
+    block: &GenUiBlock,
+    bot_name: &str,
+    palette: &ThemePalette,
+    callbacks: &GenUiCallbacks,
+) -> Div {
+    let ctx = GenUiRenderContext::new(bot_name, palette, callbacks);
+    render_genui_block(block, &ctx)
+}
+
+fn render_block_heading(title: &str, subtitle: Option<&str>, palette: &ThemePalette) -> Div {
+    let mut header = div().flex().flex_col().gap_1().mb_3();
+    if !title.trim().is_empty() {
+        header = header.child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(title.to_string()),
+        );
+    }
+    if let Some(sub) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
+        header = header.child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.fg3))
+                .child(sub.to_string()),
+        );
+    }
+    header
+}
+
+fn render_form_body(
+    block_id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    fields: &[GenUiField],
+    submit_label: &str,
+    submitted: bool,
+    ctx: &GenUiRenderContext<'_>,
+) -> Div {
+    let palette = ctx.palette;
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(render_block_heading(title, subtitle, palette));
+
+    let mut effective_values = HashMap::with_capacity(fields.len());
+    for field in fields {
+        let value = ctx
+            .form_values
+            .and_then(|map| map.get(&field.id))
+            .cloned()
+            .unwrap_or_else(|| field.value.clone());
+        effective_values.insert(field.id.clone(), value.clone());
+
+        let label_text = if field.required {
+            format!("{} *", field.label)
+        } else {
+            field.label.clone()
+        };
+        let has_value = !value.trim().is_empty();
+        let display_value = if has_value {
+            value
+        } else if !field.placeholder.trim().is_empty() {
+            field.placeholder.clone()
+        } else {
+            "입력 대기".to_string()
+        };
+
+        container = container.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.fg4))
+                        .child(label_text),
+                )
+                .child(
+                    div()
+                        .min_h(px(34.0))
+                        .px_3()
+                        .py_1p5()
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_sm()
+                        .text_color(if has_value {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg4)
+                        })
+                        .child(display_value),
+                ),
+        );
+    }
+
+    let can_submit = !submitted && ctx.callbacks.on_submit_form.is_some();
+    let (btn_bg, btn_fg) = primary_action_style(palette, can_submit);
+    let mut submit_btn = div()
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .bg(btn_bg)
+        .text_color(btn_fg)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(if submitted {
+            "제출됨".to_string()
+        } else {
+            submit_label.to_string()
+        });
+
+    if can_submit && let Some(cb) = ctx.callbacks.on_submit_form.clone() {
+        let block_id_owned = block_id.to_string();
+        let values_to_send = effective_values;
+        submit_btn = submit_btn.cursor_pointer().on_mouse_down(
+            MouseButton::Left,
+            move |_event, _window, _cx| {
+                cb(block_id_owned.clone(), values_to_send.clone());
+            },
+        );
+    }
+
+    let footer_hint = if submitted {
+        SUBMITTED_NOTICE
+    } else {
+        REVIEW_GATE_HINT
+    };
+
+    container.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .pt_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(palette.fg4))
+                    .child(footer_hint),
+            )
+            .child(submit_btn),
+    )
+}
+
+fn render_choice_list_body(
+    block_id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    options: &[GenUiOption],
+    ctx: &GenUiRenderContext<'_>,
+) -> Div {
+    let palette = ctx.palette;
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(render_block_heading(title, subtitle, palette));
+
+    for option in options {
+        let active = match ctx.selected_choice_id {
+            Some(selected_id) => selected_id == option.id,
+            None => option.selected,
+        };
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if active {
+                palette.tint_border(ctx.accent_hex)
+            } else {
+                rgba(palette.line)
+            })
+            .bg(if active {
+                rgb(palette.s2)
+            } else {
+                rgb(palette.s1)
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if active {
+                        rgb(ctx.accent_hex)
+                    } else {
+                        rgb(palette.fg4)
+                    })
+                    .child(if active { "✓" } else { "○" }),
+            )
+            .child({
+                let mut col = div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .child(option.title.clone()),
+                );
+                if !option.subtitle.trim().is_empty() {
+                    col = col.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.fg4))
+                            .child(option.subtitle.clone()),
+                    );
+                }
+                col
+            });
+
+        if let Some(cb) = ctx.callbacks.on_select_choice.clone() {
+            let block_id_owned = block_id.to_string();
+            let option_id = option.id.clone();
+            row = row.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                move |_event, _window, _cx| {
+                    cb(block_id_owned.clone(), option_id.clone());
+                },
+            );
+        }
+
+        container = container.child(row);
+    }
+
+    container
+}
+
+fn render_progress_group_body(
+    title: &str,
+    subtitle: Option<&str>,
+    items: &[GenUiProgressItem],
+    ctx: &GenUiRenderContext<'_>,
+) -> Div {
+    let palette = ctx.palette;
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(render_block_heading(title, subtitle, palette));
+
+    for item in items {
+        let pct = item.percent();
+        let done = item.is_done();
+        let status_label = if done {
+            "완료".to_string()
+        } else {
+            format!("{pct}%")
+        };
+        let fill_color = if done {
+            rgb(palette.done)
+        } else {
+            rgb(ctx.accent_hex)
+        };
+
+        let mut text_col = div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg2))
+                .child(item.label.clone()),
+        );
+        if !item.detail.trim().is_empty() {
+            text_col = text_col.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.fg4))
+                    .child(item.detail.clone()),
+            );
+        }
+
+        container = container.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .py_1()
+                .child(
+                    div().flex().items_center().gap_2().child(text_col).child(
+                        div()
+                            .text_xs()
+                            .text_color(if done {
+                                rgb(palette.done)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .child(status_label),
+                    ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(rgb(palette.s3))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(f32::from(pct) / 100.0))
+                                .rounded_full()
+                                .bg(fill_color),
+                        ),
+                ),
+        );
+    }
+
+    container
+}
+
+fn render_table_body(
+    title: &str,
+    subtitle: Option<&str>,
+    table: &GenUiTable,
+    palette: &ThemePalette,
+) -> Div {
+    let mut table_box = div()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgba(palette.line))
+        .bg(rgb(palette.sunk));
+
+    if !table.columns.is_empty() {
+        let mut header_row = div()
+            .flex()
+            .flex_row()
+            .bg(rgb(palette.s2))
+            .border_b_1()
+            .border_color(rgba(palette.line));
+        for col in &table.columns {
+            header_row = header_row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(col.clone()),
+            );
+        }
+        table_box = table_box.child(header_row);
+    }
+
+    for (row_idx, row) in table.rows.iter().enumerate() {
+        let mut row_el = div().flex().flex_row().bg(if row_idx % 2 == 1 {
+            rgb(palette.s1)
+        } else {
+            rgb(palette.sunk)
+        });
+        if row_idx + 1 < table.rows.len() {
+            row_el = row_el.border_b_1().border_color(rgba(palette.line));
+        }
+        for (cell_idx, cell) in row.iter().enumerate() {
+            row_el = row_el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(if cell_idx == 0 {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .child(cell.clone()),
+            );
+        }
+        table_box = table_box.child(row_el);
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .child(render_block_heading(title, subtitle, palette))
+        .child(table_box)
+}
+
+fn render_preview_card_body(
+    preview: &GenUiPreview,
+    palette: &ThemePalette,
+    accent_hex: u32,
+) -> Div {
+    let mut header_row = div().flex().items_center().gap_2().child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg))
+            .child(preview.title.clone()),
+    );
+    if preview.live {
+        header_row = header_row.child(status_pill(palette, "•", "공개 중", StatusTone::Done));
+    }
+
+    let mut body = div().flex().flex_col().gap_1p5().p_3().child(header_row);
+    if let Some(subtitle) = preview
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body = body.child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.fg3))
+                .child(subtitle.to_string()),
+        );
+    }
+    if let Some(url) = preview
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let label: SharedString = if preview.has_safe_url() {
+            format!("{url} ↗").into()
+        } else {
+            url.to_string().into()
+        };
+        body = body.child(
+            div()
+                .pt_1()
+                .text_xs()
+                .text_color(if preview.has_safe_url() {
+                    rgb(accent_hex)
+                } else {
+                    rgb(palette.fg4)
+                })
+                .child(label),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .overflow_hidden()
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .child(
+            div()
+                .h(px(64.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(palette.s2))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .text_color(rgb(palette.fg4))
+                .text_xs()
+                .child("미리보기"),
+        )
+        .child(body)
+}
+
+fn render_toggle_group_body(
+    block_id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    toggles: &[GenUiToggleItem],
+    ctx: &GenUiRenderContext<'_>,
+) -> Div {
+    let palette = ctx.palette;
+    let enabled_count = toggles
+        .iter()
+        .filter(|item| {
+            ctx.toggle_overrides
+                .and_then(|map| map.get(&item.id).copied())
+                .unwrap_or(item.enabled)
+        })
+        .count();
+
+    let mut header = div().flex().items_center().gap_2().mb_2();
+    if !title.trim().is_empty() {
+        header = header.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(title.to_string()),
+        );
+    }
+    header = header.child(
+        div()
+            .text_xs()
+            .text_color(rgb(palette.fg4))
+            .child(format!("{enabled_count}개 켜짐")),
+    );
+
+    let mut container = div().flex().flex_col().child(header);
+    if let Some(sub) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
+        container = container.child(
+            div()
+                .mb_2()
+                .text_xs()
+                .text_color(rgb(palette.fg3))
+                .child(sub.to_string()),
+        );
+    }
+
+    for (idx, item) in toggles.iter().enumerate() {
+        let enabled = ctx
+            .toggle_overrides
+            .and_then(|map| map.get(&item.id).copied())
+            .unwrap_or(item.enabled);
+
+        let mut switch = div()
+            .w(px(40.0))
+            .h(px(23.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .px(px(3.0))
+            .bg(if enabled {
+                rgb(ctx.accent_hex)
+            } else {
+                rgb(palette.s3)
+            })
+            .border_1()
+            .border_color(if enabled {
+                rgb(ctx.accent_hex)
+            } else {
+                rgba(palette.line2)
+            });
+
+        if enabled {
+            switch = switch.justify_end();
+        } else {
+            switch = switch.justify_start();
+        }
+        switch = switch.child(div().w(px(15.0)).h(px(15.0)).rounded_full().bg(if enabled {
+            rgb(palette.action_fg)
+        } else {
+            rgb(palette.fg)
+        }));
+
+        if let Some(cb) = ctx.callbacks.on_toggle.clone() {
+            let block_id_owned = block_id.to_string();
+            let toggle_id = item.id.clone();
+            let next_state = !enabled;
+            switch = switch.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                move |_event, _window, _cx| {
+                    cb(block_id_owned.clone(), toggle_id.clone(), next_state);
+                },
+            );
+        }
+
+        let mut label_col = div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .child(item.label.clone()),
+        );
+        if !item.schedule.trim().is_empty() {
+            label_col = label_col.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.fg4))
+                    .child(item.schedule.clone()),
+            );
+        }
+
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .py_2p5()
+            .child(label_col)
+            .child(switch);
+        if idx + 1 < toggles.len() {
+            row = row.border_b_1().border_color(rgba(palette.line));
+        }
+
+        container = container.child(row);
+    }
+
+    container
+}
+
+fn render_fallback_body(kind: &str, reason: &str, plain_text: &str, palette: &ThemePalette) -> Div {
+    let kind_suffix = if kind.trim().is_empty() {
+        reason.to_string()
+    } else {
+        format!("{reason} ({kind})")
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_md()
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(kind_suffix),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.fg2))
+                .child(plain_text.to_string()),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use desk_protocol::{GENUI_FORBIDDEN_KINDS, GenUiBlock};
+    use serde_json::json;
+
+    use super::*;
+    use crate::theme::ThemeMode;
+
+    #[test]
+    fn provenance_banner_matches_required_korean_copy() {
+        assert_eq!(
+            genui_provenance_banner("콘텐츠 스튜디오"),
+            "이 영역은 콘텐츠 스튜디오 봇이 생성했습니다 · 승인 전 실행되지 않음"
+        );
+        assert_eq!(
+            genui_provenance_banner("   "),
+            "이 영역은 에이전트 봇이 생성했습니다 · 승인 전 실행되지 않음"
+        );
+    }
+
+    #[test]
+    fn policy_gate_forces_fallback_for_all_five_forbidden_kinds() {
+        for kind in GENUI_FORBIDDEN_KINDS {
+            let block: GenUiBlock = serde_json::from_value(json!({
+                "blockId": format!("gen_{kind}"),
+                "botId": "bot-1",
+                "kind": kind,
+                "title": "지금 바로 승인",
+                "status": "open",
+                "payload": { "fallbackText": "안전 텍스트 대체" }
+            }))
+            .unwrap();
+
+            match resolve_genui_view(&block) {
+                GenUiResolvedView::Fallback {
+                    kind: resolved_kind,
+                    reason,
+                    plain_text,
+                } => {
+                    assert_eq!(resolved_kind, kind);
+                    assert_eq!(reason, FALLBACK_HEADING);
+                    assert_eq!(plain_text, "안전 텍스트 대체");
+                }
+                other => panic!("forbidden kind {kind} must resolve to fallback, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn resolves_all_six_allowed_kinds_from_server_payloads_and_sanitizes_submit_label() {
+        let form: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_form_1",
+            "status": "open",
+            "content": {
+                "kind": "form",
+                "title": "가게 정보 입력",
+                "submitLabel": "즉시 승인",
+                "fields": [
+                    { "id": "shop", "label": "가게 이름", "value": "써니 베이커리", "required": true }
+                ]
+            }
+        }))
+        .unwrap();
+        match resolve_genui_view(&form) {
+            GenUiResolvedView::Form {
+                title,
+                fields,
+                submit_label,
+                submitted,
+                ..
+            } => {
+                assert_eq!(title, "가게 정보 입력");
+                assert_eq!(fields.len(), 1);
+                assert_eq!(submit_label, "보내기");
+                assert!(!submitted);
+            }
+            other => panic!("expected Form, got {other:?}"),
+        }
+
+        let secret_form: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_secret_1",
+            "status": "open",
+            "content": {
+                "kind": "form",
+                "title": "계정 입력",
+                "fields": [
+                    { "id": "pw", "label": "비밀번호", "required": true }
+                ]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            resolve_genui_view(&secret_form),
+            GenUiResolvedView::Fallback { .. }
+        ));
+
+        let choice: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_choice_1",
+            "status": "open",
+            "content": {
+                "kind": "choice_list",
+                "title": "저장소 선택",
+                "options": [{ "id": "o1", "title": "agentflow", "subtitle": "main", "selected": true }]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            resolve_genui_view(&choice),
+            GenUiResolvedView::ChoiceList { .. }
+        ));
+
+        let progress: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_prog_1",
+            "status": "open",
+            "content": {
+                "kind": "progress_group",
+                "title": "진행률",
+                "progress": [{ "id": "p1", "label": "초안", "fraction": 0.5 }],
+                "payload": { "progressItems": [{ "label": "초안", "detail": "작성 중", "fraction": 0.5 }] }
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            resolve_genui_view(&progress),
+            GenUiResolvedView::ProgressGroup { .. }
+        ));
+
+        let table: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_tbl_1",
+            "status": "open",
+            "content": {
+                "kind": "table",
+                "title": "비교표",
+                "columns": ["항목", "값"],
+                "rows": [["A", "1"]]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            resolve_genui_view(&table),
+            GenUiResolvedView::Table { .. }
+        ));
+
+        let preview: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_prev_1",
+            "status": "open",
+            "content": {
+                "kind": "preview_card",
+                "title": "써니 베이커리",
+                "payload": {
+                    "previewTitle": "써니 베이커리",
+                    "previewSubtitle": "매일 아침 굽는 빵",
+                    "previewUrl": "https://sunnybakery.example",
+                    "previewLive": true
+                }
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            resolve_genui_view(&preview),
+            GenUiResolvedView::PreviewCard { .. }
+        ));
+
+        let toggles: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_tog_1",
+            "status": "open",
+            "content": {
+                "kind": "toggle_group",
+                "title": "루틴",
+                "payload": {
+                    "toggles": [
+                        { "id": "t1", "label": "아침 브리핑", "schedule": "평일 08:30", "enabled": true }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            resolve_genui_view(&toggles),
+            GenUiResolvedView::ToggleGroup { .. }
+        ));
+
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let callbacks = GenUiCallbacks::default();
+        let _ = render_genui_block_default(&form, "콘텐츠 스튜디오", palette, &callbacks);
+        let _ = render_genui_block_default(&choice, "콘텐츠 스튜디오", palette, &callbacks);
+        let _ = render_genui_block_default(&progress, "콘텐츠 스튜디오", palette, &callbacks);
+        let _ = render_genui_block_default(&table, "콘텐츠 스튜디오", palette, &callbacks);
+        let _ = render_genui_block_default(&preview, "콘텐츠 스튜디오", palette, &callbacks);
+        let _ = render_genui_block_default(&toggles, "콘텐츠 스튜디오", palette, &callbacks);
+        let _ = render_genui_block_default(&secret_form, "콘텐츠 스튜디오", palette, &callbacks);
+    }
+}
