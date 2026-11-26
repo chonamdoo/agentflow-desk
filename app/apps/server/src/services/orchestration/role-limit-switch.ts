@@ -108,6 +108,8 @@ export class RoleLimitSwitch {
   }
 
   private async switch(session: Session, event: AgentEventOf<"turn.failed">): Promise<void> {
+    if (session.role === "agent") return;
+    const roleSlot = session.role;
     const now = this.deps.now?.() ?? Date.now();
     const retryAt = event.error.retryAt ?? null;
     const earlier = this.deps.repo.find(session.id)?.startMeta?.fallback ?? null;
@@ -115,9 +117,18 @@ export class RoleLimitSwitch {
     const settings = this.deps.settings.get().providers;
     const project = session.projectId ? this.deps.projects.get(session.projectId) : null;
     const disabled = new Set(settings.disabled);
+    const projectSlotFallbacks =
+      session.projectId && settings.projects?.[session.projectId]?.[roleSlot]?.fallback
+        ? (settings.projects[session.projectId]?.[roleSlot]?.fallback ?? []).map(
+            (ref) => ref.provider,
+          )
+        : [];
+    const configuredFallbacks = (settings.fallbacks?.[roleSlot] ?? []).map((ref) => ref.provider);
     const to = pickFallback({
       preferred: [
-        settings[session.role].provider,
+        ...projectSlotFallbacks,
+        ...configuredFallbacks,
+        settings[roleSlot].provider,
         project && projectDefaultProvider(project),
         settings.agent.provider,
       ],

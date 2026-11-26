@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { ProviderCapabilities, RunnerRecord } from "@codeden/contracts";
+import {
+  DEFAULT_BOT_ONESHOT_TIMEOUT_MS,
+  LANE_FOR_SLOT,
+  MAX_BOT_ONESHOT_TIMEOUT_MS,
+  type ProviderCapabilities,
+  type RunnerRecord,
+} from "@codeden/contracts";
 import type { BotRecord } from "@codeden/contracts/bots";
 import { isLocalEndpointHarness, resolveProviderIdForHarness } from "@codeden/providers";
 import type { McpTokenStore } from "../../mcp/tokens";
@@ -9,6 +15,7 @@ import { type RunnerPort, type RunnerRouter, runnerErrorCode } from "../../servi
 import { runnerOneShot } from "../../services/utility";
 import type { AfDelegationManager, DelegationVerifyOutcome } from "../af-delegation/af-delegation";
 import { createApprovalRequestRecord } from "../core/bot-approvals-store";
+import type { BotRouteStepSlot } from "../core/bot-store";
 import { isEstopFlagActive } from "../core/bot-validation";
 import type { FakeHarness, FakeHarnessScriptEvent } from "../harness/fake-harness";
 import {
@@ -59,6 +66,7 @@ export interface BotModelExecutionRequest {
   readonly expectedBinding?: ExpectedBotBindingSpec;
   readonly requiredCapabilities?: readonly string[];
   readonly projectId?: string;
+  readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -113,6 +121,7 @@ export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
   readonly runId?: string;
   readonly chainId?: string;
   readonly routineId?: string;
+  readonly routineKey?: string;
   readonly occurrenceId?: string;
   readonly taint?: boolean | 0 | 1;
   readonly authorityCeiling?: number;
@@ -122,6 +131,8 @@ export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
   readonly allowedMcpTools?: readonly string[];
   readonly expectedBinding?: ExpectedBotBindingSpec;
   readonly requiredCapabilities?: readonly string[];
+  readonly bindingIdOverride?: string;
+  readonly timeoutMs?: number;
   readonly codingDelegation?: BotCodingDelegationOptions;
   readonly gitSha?: string;
 }
@@ -130,7 +141,7 @@ export type ExecuteBotRunLiveResult =
   | { readonly ok: true; readonly run: BotRunSummary; readonly bot: BotRecord }
   | {
       readonly ok: false;
-      readonly status: 404 | 409 | 429 | 502 | 503;
+      readonly status: 400 | 404 | 409 | 429 | 502 | 503;
       readonly code: string;
       readonly message: string;
     };
@@ -141,7 +152,7 @@ interface ActiveLiveBotRun {
   readonly abortController: AbortController;
 }
 
-const LIVE_BOT_ONESHOT_TIMEOUT_MS = 60_000;
+const LIVE_BOT_ONESHOT_TIMEOUT_MS = DEFAULT_BOT_ONESHOT_TIMEOUT_MS;
 const ACP_PROVIDER_CANDIDATES = ["opencode", "acp", "generic-acp"] as const;
 const DEFAULT_MAX_CONCURRENT_LIVE_BOT_RUNS = 8;
 const MAX_GLOBAL_CONCURRENT_LIVE_BOT_RUNS = 32;
@@ -176,6 +187,44 @@ export function abortActiveBotRuns(db?: DatabaseSync, reason = "E_ESTOP"): numbe
     }
   }
   return aborted;
+}
+
+function resolveBotOneShotTimeoutMs(timeoutMs: number | undefined): number {
+  if (timeoutMs === undefined) return LIVE_BOT_ONESHOT_TIMEOUT_MS;
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_BOT_ONESHOT_TIMEOUT_MS) {
+    throw new BotModelExecutionError(
+      "invalid_timeout",
+      `timeoutMs must be an integer between 1 and ${MAX_BOT_ONESHOT_TIMEOUT_MS}`,
+    );
+  }
+  return timeoutMs;
+}
+
+function buildExpectedBindingForRecord(
+  record: { readonly harness: string; readonly model: string },
+  explicitExpected?: ExpectedBotBindingSpec,
+): ExpectedBotBindingSpec {
+  const mappedProvider = resolveProviderIdForHarness(record.harness);
+  return {
+    harness: record.harness,
+    model: record.model,
+    ...(mappedProvider && mappedProvider !== "generic-acp" ? { providerId: mappedProvider } : {}),
+    ...(explicitExpected ?? {}),
+  };
+}
+
+function formatNextStepPrompt(params: {
+  readonly originalPrompt: string;
+  readonly previousStepKey: string;
+  readonly previousOutput: string;
+  readonly nextStepKey: string;
+  readonly nextSlot: string;
+}): string {
+  return [
+    `Original request:\n${params.originalPrompt}`,
+    `Previous step (${params.previousStepKey}) output:\n${params.previousOutput}`,
+    `Continue with step '${params.nextStepKey}' (${params.nextSlot}).`,
+  ].join("\n\n");
 }
 
 function isTestOnlyProviderId(providerId: string): boolean {
@@ -414,6 +463,7 @@ export function createRunnerBotModelExecutor(
         requiredCapabilities: req.requiredCapabilities,
         capabilitiesByProvider,
       });
+      const timeoutMs = resolveBotOneShotTimeoutMs(req.timeoutMs);
       const model = req.binding ? target.model : (target.model ?? undefined);
       const oneShotRequestId = randomUUID();
       const onAbort = () => {
@@ -446,7 +496,7 @@ export function createRunnerBotModelExecutor(
             ...(model ? { model } : {}),
             allowedMcpTools,
             ...(mintedMcpToken ? { mcpToken: mintedMcpToken } : {}),
-            timeoutMs: LIVE_BOT_ONESHOT_TIMEOUT_MS,
+            timeoutMs,
             oneShotRequestId,
           }),
           req.signal,
@@ -652,12 +702,13 @@ function sanitizeErrorText(raw: string): string {
 
 function mapExecutionError(err: unknown): {
   readonly code: string;
-  readonly status: 404 | 409 | 502 | 503;
+  readonly status: 400 | 404 | 409 | 502 | 503;
   readonly message: string;
 } {
   const rawMessage = err instanceof Error ? err.message : String(err);
   const message = sanitizeErrorText(rawMessage);
   if (err instanceof BotModelExecutionError) {
+    if (err.code === "invalid_timeout") return { code: err.code, status: 400, message };
     if (err.code === "E_ESTOP") return { code: err.code, status: 409, message };
     if (err.code === "binding_not_found") return { code: err.code, status: 404, message };
     if (err.code === "no_provider_available") return { code: err.code, status: 503, message };
@@ -1082,6 +1133,7 @@ export function createFakeHarnessModelExecutor(opts: {
 }): BotModelExecutor {
   return {
     async execute(req: BotModelExecutionRequest): Promise<string> {
+      resolveBotOneShotTimeoutMs(req.timeoutMs);
       if (req.expectedBinding?.harness && req.binding?.harness !== req.expectedBinding.harness) {
         throw new BotModelExecutionError(
           "provider_binding_mismatch",
@@ -1093,6 +1145,16 @@ export function createFakeHarnessModelExecutor(opts: {
           "provider_binding_mismatch",
           `Expected model '${req.expectedBinding.model}', got '${req.binding?.model ?? "none"}'`,
         );
+      }
+      if (req.expectedBinding?.providerId && req.binding) {
+        const mappedProvider =
+          resolveProviderIdForHarness(req.binding.harness) ?? req.binding.harness;
+        if (mappedProvider !== req.expectedBinding.providerId) {
+          throw new BotModelExecutionError(
+            "provider_binding_mismatch",
+            `Expected provider '${req.expectedBinding.providerId}', got '${mappedProvider}'`,
+          );
+        }
       }
       if (req.binding && opts.allowedProviders) {
         const providerId = resolveProviderIdForHarness(req.binding.harness) ?? req.binding.harness;
@@ -1793,9 +1855,84 @@ export async function executeBotRunLive(
   const projectId = opts.projectId?.trim() || undefined;
   const nowFn = opts.now ?? Date.now;
 
+  let effectiveTimeoutMs: number | undefined;
+  if (opts.timeoutMs !== undefined) {
+    try {
+      effectiveTimeoutMs = resolveBotOneShotTimeoutMs(opts.timeoutMs);
+    } catch (err) {
+      return {
+        ok: false,
+        status: 400,
+        code: "invalid_timeout",
+        message: err instanceof Error ? err.message : "Invalid timeoutMs",
+      };
+    }
+  }
+
   const validated = validateRunnableBot(db, botId, nowFn());
   if (!validated.ok) return validated;
   const { bot, botStore } = validated;
+
+  const bindingIdOverride = opts.bindingIdOverride?.trim() || undefined;
+  if (bindingIdOverride && !botStore.getProviderBinding(bindingIdOverride)) {
+    return {
+      ok: false,
+      status: 404,
+      code: "binding_not_found",
+      message: `Provider binding '${bindingIdOverride}' not found`,
+    };
+  }
+
+  interface PlannedBotStep {
+    readonly seq: number;
+    readonly stepKey: string;
+    readonly slot: BotRouteStepSlot;
+    readonly bindingId: string | null;
+    readonly requiredCaps: readonly string[];
+    readonly tier: "call_override" | "unit_preset" | "global_default";
+    readonly enforceBindingSpec: boolean;
+    readonly emitRouteEvent: boolean;
+  }
+
+  const routeSteps = bindingIdOverride
+    ? []
+    : botStore.resolveBotRouteSteps(bot.botId, opts.routineKey ?? opts.routineId);
+  const plannedSteps: readonly PlannedBotStep[] = bindingIdOverride
+    ? [
+        {
+          seq: 1,
+          stepKey: "override",
+          slot: "bot_turn",
+          bindingId: bindingIdOverride,
+          requiredCaps: [],
+          tier: "call_override",
+          enforceBindingSpec: true,
+          emitRouteEvent: true,
+        },
+      ]
+    : routeSteps.length > 0
+      ? routeSteps.map((step) => ({
+          seq: step.seq,
+          stepKey: step.stepKey,
+          slot: step.slot,
+          bindingId: step.bindingId,
+          requiredCaps: step.requiredCaps,
+          tier: "unit_preset" as const,
+          enforceBindingSpec: true,
+          emitRouteEvent: true,
+        }))
+      : [
+          {
+            seq: 1,
+            stepKey: "turn",
+            slot: "bot_turn",
+            bindingId: bot.bindingId,
+            requiredCaps: [],
+            tier: bot.bindingId ? "unit_preset" : "global_default",
+            enforceBindingSpec: false,
+            emitRouteEvent: false,
+          },
+        ];
 
   const vault: ArtifactVault = opts.vault ?? new MemoryArtifactVault();
   const runtime = createBotRunRuntime(db, vault, nowFn);
@@ -1961,45 +2098,12 @@ export async function executeBotRunLive(
       reason: "live_run_started",
     });
 
-    let modelOutput: string;
-    try {
-      let binding: BotModelBindingInfo | null = null;
-      if (bot.bindingId) {
-        const bindingRecord = botStore.getProviderBinding(bot.bindingId);
-        if (!bindingRecord) {
-          throw new BotModelExecutionError(
-            "binding_not_found",
-            `Provider binding '${bot.bindingId}' not found`,
-          );
-        }
-        binding = {
-          harness: bindingRecord.harness,
-          model: bindingRecord.model,
-          authMode: bindingRecord.authMode,
-          endpoint: bindingRecord.endpoint,
-        };
-      }
-      const instructionsMd = resolveBotInstructionsMd(db, bot.botId, opts.instructionsMd);
-      const allowedMcpTools = resolveBotAllowedMcpTools(db, bot.botId, opts.allowedMcpTools);
-      const rawOutput = await modelExecutor.execute({
-        bot,
-        binding,
-        prompt,
-        ...(instructionsMd !== undefined ? { instructionsMd } : {}),
-        allowedMcpTools,
-        ...(opts.expectedBinding ? { expectedBinding: opts.expectedBinding } : {}),
-        ...(opts.requiredCapabilities ? { requiredCapabilities: opts.requiredCapabilities } : {}),
-        projectId,
-        signal: abortController.signal,
-      });
-      modelOutput = boundUtf8Bytes(rawOutput.trim(), MAX_BOT_OUTPUT_BYTES);
-      if (modelOutput.length === 0) {
-        throw new BotModelExecutionError(
-          "empty_model_response",
-          "Model executor returned an empty response",
-        );
-      }
-    } catch (err) {
+    const firstStepId = stepId;
+    let activeStepId = stepId;
+    let activeStepPrompt = prompt;
+    let modelOutput = "";
+
+    const failStepExecution = (err: unknown): ExecuteBotRunLiveResult => {
       const mapped = mapExecutionError(err);
       const estopMessage = "Bot execution halted while E-Stop is active";
       const txResult = runInSavepointTx(db, () => {
@@ -2014,7 +2118,7 @@ export async function executeBotRunLive(
         return failActiveRunInTx({
           runtime,
           runId,
-          stepId,
+          stepId: activeStepId,
           gateId: estopActive ? "estop" : "llm_turn",
           targetState: estopActive ? "ESTOPPED" : "FAILED",
           reasonCode: estopActive ? "E_ESTOP" : mapped.code,
@@ -2046,10 +2150,9 @@ export async function executeBotRunLive(
         code: mapped.code,
         message: mapped.message,
       };
-    }
+    };
 
-    const safetyViolation = verifyOutputSafetyAndContent(modelOutput);
-    if (safetyViolation) {
+    const failStepSafety = (safetyViolation: string): ExecuteBotRunLiveResult => {
       const failMessage = `Deliverable validation failed: ${safetyViolation}`;
       const txResult = runInSavepointTx(db, () => {
         const estopActive = isEstopFlagActive(db) || abortController.signal.aborted;
@@ -2057,7 +2160,7 @@ export async function executeBotRunLive(
           return failActiveRunInTx({
             runtime,
             runId,
-            stepId,
+            stepId: activeStepId,
             gateId: "estop",
             targetState: "ESTOPPED",
             reasonCode: "E_ESTOP",
@@ -2068,7 +2171,7 @@ export async function executeBotRunLive(
         return failActiveRunInTx({
           runtime,
           runId,
-          stepId,
+          stepId: activeStepId,
           gateId: "deliverable_safety",
           targetState: "FAILED",
           reasonCode: "deliverable_validation_failed",
@@ -2100,8 +2203,277 @@ export async function executeBotRunLive(
             code: "deliverable_validation_failed",
             message: failMessage,
           };
+    };
+
+    const instructionsMd = resolveBotInstructionsMd(db, bot.botId, opts.instructionsMd);
+    const allowedMcpTools = resolveBotAllowedMcpTools(db, bot.botId, opts.allowedMcpTools);
+    let previousOutput: string | null = null;
+    let previousStepKey: string | null = null;
+
+    for (let stepIdx = 0; stepIdx < plannedSteps.length; stepIdx += 1) {
+      const stepPlan = plannedSteps[stepIdx];
+      if (!stepPlan) break;
+
+      if (stepIdx > 0) {
+        if (isEstopFlagActive(db) || abortController.signal.aborted) {
+          return failStepExecution(
+            new BotModelExecutionError("E_ESTOP", "Bot execution halted while E-Stop is active"),
+          );
+        }
+        activeStepPrompt = formatNextStepPrompt({
+          originalPrompt: prompt,
+          previousStepKey: previousStepKey ?? `step_${stepIdx}`,
+          previousOutput: previousOutput ?? "",
+          nextStepKey: stepPlan.stepKey,
+          nextSlot: stepPlan.slot,
+        });
+        activeStepId = `step_${randomUUID().replaceAll("-", "")}`;
+        const nextStepPrep = runInSavepointTx(db, () => {
+          const current = runtime.requireRun(runId);
+          if (TERMINAL_BOT_RUN_STATES.has(current.state)) {
+            return { kind: "terminal" as const, run: current };
+          }
+          if (isEstopFlagActive(db) || abortController.signal.aborted) {
+            const estopMessage = "Bot execution halted while E-Stop is active";
+            const res = failActiveRunInTx({
+              runtime,
+              runId,
+              stepId: activeStepId,
+              gateId: "estop",
+              targetState: "ESTOPPED",
+              reasonCode: "E_ESTOP",
+              summary: estopMessage,
+              projectId,
+            });
+            return res.alreadyTerminal
+              ? { kind: "terminal" as const, run: res.run }
+              : { kind: "estopped" as const, run: res.run, message: estopMessage };
+          }
+          const midCheck = validateRunnableBot(db, botId, nowFn());
+          if (!midCheck.ok) {
+            const res = failActiveRunInTx({
+              runtime,
+              runId,
+              stepId: activeStepId,
+              gateId: "mid_run_guard",
+              targetState: midCheck.code === "E_ESTOP" ? "ESTOPPED" : "FAILED",
+              reasonCode: midCheck.code,
+              summary: midCheck.message,
+              projectId,
+            });
+            return res.alreadyTerminal
+              ? { kind: "terminal" as const, run: res.run }
+              : {
+                  kind: "guard_failed" as const,
+                  run: res.run,
+                  status: midCheck.status,
+                  code: midCheck.code,
+                  message: midCheck.message,
+                };
+          }
+          if (midCheck.bot.policyEpoch !== bot.policyEpoch) {
+            const epochMessage = `Bot policy epoch changed mid-run (${bot.policyEpoch} -> ${midCheck.bot.policyEpoch})`;
+            const res = failActiveRunInTx({
+              runtime,
+              runId,
+              stepId: activeStepId,
+              gateId: "policy_epoch",
+              targetState: "FAILED",
+              reasonCode: "policy_epoch_changed",
+              summary: epochMessage,
+              projectId,
+            });
+            return res.alreadyTerminal
+              ? { kind: "terminal" as const, run: res.run }
+              : {
+                  kind: "guard_failed" as const,
+                  run: res.run,
+                  status: 409 as const,
+                  code: "policy_epoch_changed",
+                  message: epochMessage,
+                };
+          }
+          runtime.planStep({
+            stepId: activeStepId,
+            runId,
+            kind: "llm_turn",
+            actionClass: "read_local",
+            sideEffect: false,
+            inputSha256: sha256Hex(activeStepPrompt),
+          });
+          runtime.startStep(activeStepId);
+          return { kind: "ready" as const };
+        });
+
+        if (nextStepPrep.kind === "terminal") {
+          return terminalRunErrorResult(nextStepPrep.run);
+        }
+        if (nextStepPrep.kind === "estopped") {
+          opts.broadcaster?.emitBotStatusChanged({
+            botId: bot.botId,
+            runId: nextStepPrep.run.runId,
+            previousState: "RUNNING",
+            state: nextStepPrep.run.state,
+            reason: "E_ESTOP",
+          });
+          return { ok: false, status: 409, code: "E_ESTOP", message: nextStepPrep.message };
+        }
+        if (nextStepPrep.kind === "guard_failed") {
+          opts.broadcaster?.emitBotStatusChanged({
+            botId: bot.botId,
+            runId: nextStepPrep.run.runId,
+            previousState: "RUNNING",
+            state: nextStepPrep.run.state,
+            reason: nextStepPrep.code,
+          });
+          return {
+            ok: false,
+            status: nextStepPrep.status,
+            code: nextStepPrep.code,
+            message: nextStepPrep.message,
+          };
+        }
+      }
+
+      let stepOutput: string;
+      try {
+        let binding: BotModelBindingInfo | null = null;
+        if (stepPlan.bindingId) {
+          const bindingRecord = botStore.getProviderBinding(stepPlan.bindingId);
+          if (!bindingRecord) {
+            throw new BotModelExecutionError(
+              "binding_not_found",
+              `Provider binding '${stepPlan.bindingId}' not found`,
+            );
+          }
+          binding = {
+            harness: bindingRecord.harness,
+            model: bindingRecord.model,
+            authMode: bindingRecord.authMode,
+            endpoint: bindingRecord.endpoint,
+          };
+        }
+
+        if (stepPlan.emitRouteEvent) {
+          const mappedProvider = binding
+            ? (resolveProviderIdForHarness(binding.harness) ?? binding.harness)
+            : null;
+          runInSavepointTx(db, () => {
+            runtime.appendEvent(runId, "bot.route_resolved", {
+              stepId: activeStepId,
+              seq: stepPlan.seq,
+              stepKey: stepPlan.stepKey,
+              slot: stepPlan.slot,
+              lane: LANE_FOR_SLOT[stepPlan.slot],
+              bindingId: stepPlan.bindingId,
+              harness: binding?.harness ?? null,
+              provider: mappedProvider,
+              model: binding?.model ?? null,
+              tier: stepPlan.tier,
+              usedFallback: false,
+              ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
+            });
+          });
+        }
+
+        const expectedBinding =
+          stepPlan.enforceBindingSpec && binding
+            ? buildExpectedBindingForRecord(binding, opts.expectedBinding)
+            : opts.expectedBinding;
+        const mergedRequiredCapabilities =
+          stepPlan.requiredCaps.length > 0 || (opts.requiredCapabilities?.length ?? 0) > 0
+            ? [...new Set([...(opts.requiredCapabilities ?? []), ...stepPlan.requiredCaps])]
+            : undefined;
+
+        const rawOutput = await modelExecutor.execute({
+          bot,
+          binding,
+          prompt: activeStepPrompt,
+          ...(instructionsMd !== undefined ? { instructionsMd } : {}),
+          allowedMcpTools,
+          ...(expectedBinding ? { expectedBinding } : {}),
+          ...(mergedRequiredCapabilities
+            ? { requiredCapabilities: mergedRequiredCapabilities }
+            : {}),
+          projectId,
+          ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
+          signal: abortController.signal,
+        });
+        stepOutput = boundUtf8Bytes(rawOutput.trim(), MAX_BOT_OUTPUT_BYTES);
+        if (stepOutput.length === 0) {
+          throw new BotModelExecutionError(
+            "empty_model_response",
+            "Model executor returned an empty response",
+          );
+        }
+      } catch (err) {
+        return failStepExecution(err);
+      }
+
+      const safetyViolation = verifyOutputSafetyAndContent(stepOutput);
+      if (safetyViolation) {
+        return failStepSafety(safetyViolation);
+      }
+
+      if (stepIdx < plannedSteps.length - 1) {
+        const intermediateResult = runInSavepointTx(db, () => {
+          const current = runtime.requireRun(runId);
+          if (TERMINAL_BOT_RUN_STATES.has(current.state)) {
+            return { kind: "terminal" as const, run: current };
+          }
+          if (isEstopFlagActive(db) || abortController.signal.aborted) {
+            const estopMessage = "Bot execution halted while E-Stop is active";
+            const res = failActiveRunInTx({
+              runtime,
+              runId,
+              stepId: activeStepId,
+              gateId: "estop",
+              targetState: "ESTOPPED",
+              reasonCode: "E_ESTOP",
+              summary: estopMessage,
+              projectId,
+            });
+            return res.alreadyTerminal
+              ? { kind: "terminal" as const, run: res.run }
+              : { kind: "estopped" as const, run: res.run, message: estopMessage };
+          }
+          const storedStep = storeDeliverableArtifact(
+            vault,
+            `step_${activeStepId}`,
+            JSON.stringify({
+              stepId: activeStepId,
+              stepKey: stepPlan.stepKey,
+              slot: stepPlan.slot,
+              output: stepOutput,
+            }),
+          );
+          runtime.completeStep(activeStepId, {
+            outputSha256: storedStep.sha256,
+            outputRef: storedStep.vaultRef,
+          });
+          return { kind: "continued" as const };
+        });
+        if (intermediateResult.kind === "terminal") {
+          return terminalRunErrorResult(intermediateResult.run);
+        }
+        if (intermediateResult.kind === "estopped") {
+          opts.broadcaster?.emitBotStatusChanged({
+            botId: bot.botId,
+            runId: intermediateResult.run.runId,
+            previousState: "RUNNING",
+            state: intermediateResult.run.state,
+            reason: "E_ESTOP",
+          });
+          return { ok: false, status: 409, code: "E_ESTOP", message: intermediateResult.message };
+        }
+        previousOutput = stepOutput;
+        previousStepKey = stepPlan.stepKey;
+      } else {
+        modelOutput = stepOutput;
+      }
     }
 
+    const finalStepId = activeStepId;
     const boundedSummary = boundText(modelOutput, MAX_BOT_RUN_SUMMARY_CHARS);
     const deliverableId = `deliv_${randomUUID().replaceAll("-", "")}`;
 
@@ -2116,7 +2488,7 @@ export async function executeBotRunLive(
         const res = failActiveRunInTx({
           runtime,
           runId,
-          stepId,
+          stepId: finalStepId,
           gateId: "estop",
           targetState: "ESTOPPED",
           reasonCode: "E_ESTOP",
@@ -2133,7 +2505,7 @@ export async function executeBotRunLive(
         const res = failActiveRunInTx({
           runtime,
           runId,
-          stepId,
+          stepId: finalStepId,
           gateId: "post_run_guard",
           targetState: postCheck.code === "E_ESTOP" ? "ESTOPPED" : "FAILED",
           reasonCode: postCheck.code,
@@ -2156,7 +2528,7 @@ export async function executeBotRunLive(
         const res = failActiveRunInTx({
           runtime,
           runId,
-          stepId,
+          stepId: finalStepId,
           gateId: "policy_epoch",
           targetState: "FAILED",
           reasonCode: "policy_epoch_changed",
@@ -2175,14 +2547,22 @@ export async function executeBotRunLive(
       }
 
       const persistedPrompt = reconstructPersistedPrompt(runtime, runId);
-      const stepRecord = runtime.getStep(stepId);
+      const firstStepRecord = runtime.getStep(firstStepId);
+      const finalStepRecord = runtime.getStep(finalStepId);
       const persistedPromptSha = sha256Hex(persistedPrompt);
-      if (!stepRecord || stepRecord.inputSha256 !== persistedPromptSha) {
+      const expectedFinalInputSha =
+        finalStepId === firstStepId ? persistedPromptSha : sha256Hex(activeStepPrompt);
+      if (
+        !firstStepRecord ||
+        firstStepRecord.inputSha256 !== persistedPromptSha ||
+        !finalStepRecord ||
+        finalStepRecord.inputSha256 !== expectedFinalInputSha
+      ) {
         const integrityMessage = "Deliverable validation failed: step input digest mismatch";
         const res = failActiveRunInTx({
           runtime,
           runId,
-          stepId,
+          stepId: finalStepId,
           gateId: "input_digest",
           targetState: "FAILED",
           reasonCode: "deliverable_validation_failed",
@@ -2205,14 +2585,14 @@ export async function executeBotRunLive(
         citations: [{ sourceSha256: persistedPromptSha, quote }],
       });
       const stored = storeDeliverableArtifact(vault, deliverableId, reportPayload);
-      runtime.completeStep(stepId, {
+      runtime.completeStep(finalStepId, {
         outputSha256: stored.sha256,
         outputRef: stored.vaultRef,
       });
       runtime.registerDeliverableDraft({
         deliverableId,
         runId,
-        stepId,
+        stepId: finalStepId,
         type: "research_report",
         vaultRef: stored.vaultRef,
         artifactSha256: stored.sha256,
@@ -2228,7 +2608,7 @@ export async function executeBotRunLive(
             vault,
             runtime,
             deliverableId,
-            stepId,
+            stepId: finalStepId,
             storedSha256: stored.sha256,
             storedVaultRef: stored.vaultRef,
             expectedSummary: boundedSummary,
@@ -2348,7 +2728,7 @@ export async function executeBotRunLive(
         deliverableId: outcome.sealed.deliverableId,
         botId: bot.botId,
         runId: outcome.run.runId,
-        stepId,
+        stepId: finalStepId,
         type: "research_report",
         artifactSha256: outcome.sealed.artifactSha256,
         sealedSha256: outcome.sealed.sealedSha256,

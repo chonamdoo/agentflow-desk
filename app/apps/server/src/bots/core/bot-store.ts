@@ -127,6 +127,39 @@ export interface UpdatePermissionsInput {
   readonly connections?: readonly ConnectionInput[];
 }
 
+export type BotRouteStepSlot = "bot_turn" | "bot_draft" | "bot_polish";
+
+export interface BotRouteStepRecord {
+  readonly botId: string;
+  readonly routineKey: string;
+  readonly seq: number;
+  readonly stepKey: string;
+  readonly slot: BotRouteStepSlot;
+  readonly bindingId: string;
+  readonly requiredCaps: readonly string[];
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface SetBotRouteStepInput {
+  readonly seq: number;
+  readonly stepKey: string;
+  readonly slot: BotRouteStepSlot;
+  readonly bindingId: string;
+  readonly requiredCaps?: readonly string[];
+}
+
+const VALID_BOT_ROUTE_STEP_SLOTS = new Set<string>(["bot_turn", "bot_draft", "bot_polish"]);
+
+function parseRequiredCapsJson(raw: unknown): readonly string[] {
+  if (typeof raw !== "string" || raw.trim().length === 0) return [];
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
+  );
+}
+
 type SqlRow = Record<string, unknown>;
 
 function computeCapabilityOverlap(
@@ -212,11 +245,35 @@ export class BotStore {
           parsed.endpoint,
         );
       if (existed) {
+        const affectedBotIds = new Set<string>();
         const affected = this.db
           .prepare("SELECT bot_id FROM bots WHERE binding_id = ? AND state != 'archived'")
           .all(parsed.bindingId) as Array<{ bot_id: string }>;
         for (const row of affected) {
-          this.bumpEpochAndVoidApprovals(row.bot_id, nowMs);
+          affectedBotIds.add(row.bot_id);
+        }
+        const hasRouteSteps = Boolean(
+          this.db
+            .prepare(
+              "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bot_route_steps'",
+            )
+            .get(),
+        );
+        if (hasRouteSteps) {
+          const stepAffected = this.db
+            .prepare(
+              `SELECT DISTINCT brs.bot_id
+                 FROM bot_route_steps brs
+                 JOIN bots b ON b.bot_id = brs.bot_id
+                WHERE brs.binding_id = ? AND b.state != 'archived'`,
+            )
+            .all(parsed.bindingId) as Array<{ bot_id: string }>;
+          for (const row of stepAffected) {
+            affectedBotIds.add(row.bot_id);
+          }
+        }
+        for (const affectedBotId of affectedBotIds) {
+          this.bumpEpochAndVoidApprovals(affectedBotId, nowMs);
         }
       }
       return parsed;
@@ -236,6 +293,140 @@ export class BotStore {
       vaultRef: row.vault_ref === null ? null : String(row.vault_ref),
       endpoint: row.endpoint === null ? null : String(row.endpoint),
     });
+  }
+
+  setBotRouteSteps(
+    botId: string,
+    steps: readonly SetBotRouteStepInput[],
+    routineKey = "",
+  ): BotRouteStepRecord[] {
+    const normalizedRoutineKey = routineKey.trim();
+    const nowMs = this.now();
+    const seenSeq = new Set<number>();
+    const normalized = steps.map((step) => {
+      if (!Number.isInteger(step.seq) || step.seq < 1) {
+        throw new BotStoreError("invalid_route_step", "Route step seq must be an integer >= 1");
+      }
+      if (seenSeq.has(step.seq)) {
+        throw new BotStoreError("duplicate_route_step_seq", `Duplicate route step seq ${step.seq}`);
+      }
+      seenSeq.add(step.seq);
+      const stepKey = step.stepKey.trim();
+      if (stepKey.length === 0) {
+        throw new BotStoreError("invalid_route_step", "Route step stepKey must be non-empty");
+      }
+      if (!VALID_BOT_ROUTE_STEP_SLOTS.has(step.slot)) {
+        throw new BotStoreError(
+          "invalid_route_step_slot",
+          `Route step slot '${step.slot}' is not allowed for bot_route_steps`,
+        );
+      }
+      const bindingId = step.bindingId.trim();
+      if (bindingId.length === 0) {
+        throw new BotStoreError("invalid_route_step", "Route step bindingId must be non-empty");
+      }
+      const requiredCaps = [
+        ...new Set((step.requiredCaps ?? []).map((c) => c.trim()).filter((c) => c.length > 0)),
+      ];
+      return { seq: step.seq, stepKey, slot: step.slot, bindingId, requiredCaps };
+    });
+
+    return runInImmediateTx(this.db, () => {
+      const existing = loadBotRecord(this.db, botId);
+      if (!existing) throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
+      for (const step of normalized) {
+        const binding = this.db
+          .prepare("SELECT binding_id FROM provider_bindings WHERE binding_id = ?")
+          .get(step.bindingId);
+        if (!binding) {
+          throw new BotStoreError(
+            "binding_not_found",
+            `Provider binding '${step.bindingId}' not found`,
+          );
+        }
+      }
+      this.db
+        .prepare("DELETE FROM bot_route_steps WHERE bot_id = ? AND routine_key = ?")
+        .run(botId, normalizedRoutineKey);
+      for (const step of normalized) {
+        this.db
+          .prepare(
+            `INSERT INTO bot_route_steps (
+               bot_id, routine_key, seq, step_key, slot, binding_id, required_caps_json, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            botId,
+            normalizedRoutineKey,
+            step.seq,
+            step.stepKey,
+            step.slot,
+            step.bindingId,
+            JSON.stringify(step.requiredCaps),
+            nowMs,
+            nowMs,
+          );
+      }
+      this.bumpEpochAndVoidApprovals(botId, nowMs);
+      return this.listBotRouteSteps(botId, normalizedRoutineKey);
+    });
+  }
+
+  deleteBotRouteSteps(botId: string, routineKey = ""): number {
+    const normalizedRoutineKey = routineKey.trim();
+    const nowMs = this.now();
+    return runInImmediateTx(this.db, () => {
+      const existing = loadBotRecord(this.db, botId);
+      if (!existing) throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
+      const res = this.db
+        .prepare("DELETE FROM bot_route_steps WHERE bot_id = ? AND routine_key = ?")
+        .run(botId, normalizedRoutineKey);
+      const removed = Number(res.changes);
+      if (removed > 0) {
+        this.bumpEpochAndVoidApprovals(botId, nowMs);
+      }
+      return removed;
+    });
+  }
+
+  listBotRouteSteps(botId: string, routineKey = ""): BotRouteStepRecord[] {
+    const hasRouteSteps = Boolean(
+      this.db
+        .prepare(
+          "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bot_route_steps'",
+        )
+        .get(),
+    );
+    if (!hasRouteSteps) return [];
+    const normalizedRoutineKey = routineKey.trim();
+    const rows = this.db
+      .prepare(
+        `SELECT bot_id, routine_key, seq, step_key, slot, binding_id, required_caps_json, created_at, updated_at
+           FROM bot_route_steps
+          WHERE bot_id = ? AND routine_key = ?
+          ORDER BY seq ASC`,
+      )
+      .all(botId, normalizedRoutineKey) as SqlRow[];
+    return rows.map((row) => ({
+      botId: String(row.bot_id),
+      routineKey: String(row.routine_key),
+      seq: Number(row.seq),
+      stepKey: String(row.step_key),
+      slot: String(row.slot) as BotRouteStepSlot,
+      bindingId: String(row.binding_id),
+      requiredCaps: parseRequiredCapsJson(row.required_caps_json),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  resolveBotRouteSteps(botId: string, routineKey?: string): BotRouteStepRecord[] {
+    const normalized = routineKey?.trim() ?? "";
+    if (normalized.length > 0) {
+      const specific = this.listBotRouteSteps(botId, normalized);
+      if (specific.length > 0) return specific;
+    }
+    return this.listBotRouteSteps(botId, "");
   }
 
   private validateEphemeralCreation(
