@@ -48,6 +48,7 @@ pub struct BotSidebarItem {
     pub paused: bool,
     pub estopped: bool,
     pub is_primary: bool,
+    pub permission_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,31 +86,43 @@ pub fn project_live_status_badge(project: &ProjectSidebarItem) -> Option<Project
 }
 
 pub fn bot_live_status_badge(bot: &BotSidebarItem) -> Option<ProjectLiveBadge> {
+    let suffix = bot
+        .permission_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let with_perm = |base: &str| match suffix {
+        Some(p) => format!("{base} · {p}"),
+        None => base.to_string(),
+    };
     if bot.estopped {
         return Some(ProjectLiveBadge {
-            label: "전체 봇 멈춤".to_string(),
+            label: with_perm("전체 봇 멈춤"),
             tone: StatusTone::Failed,
         });
     }
     if bot.working {
         return Some(ProjectLiveBadge {
-            label: "● 작업 중".to_string(),
+            label: with_perm("● 작업 중"),
             tone: StatusTone::Running,
         });
     }
     if bot.needs_confirm {
         return Some(ProjectLiveBadge {
-            label: "⚠ 확인".to_string(),
+            label: with_perm("⚠ 확인"),
             tone: StatusTone::Needs,
         });
     }
     if bot.paused {
         return Some(ProjectLiveBadge {
-            label: "멈춤".to_string(),
+            label: with_perm("멈춤"),
             tone: StatusTone::Refusal,
         });
     }
-    None
+    suffix.map(|p| ProjectLiveBadge {
+        label: p.to_string(),
+        tone: StatusTone::Idle,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1159,11 +1172,7 @@ impl Render for TaskListPane {
                             .on_click(move |_, _, _| {
                                 on_new();
                             })
-                            .child(icon_svg(
-                                IconName::Plus,
-                                12.5,
-                                Hsla::from(rgb(palette.fg3)),
-                            )),
+                            .child(icon_svg(IconName::Plus, 12.5, Hsla::from(rgb(palette.fg3)))),
                     ),
             );
 
@@ -1179,8 +1188,7 @@ impl Render for TaskListPane {
             );
         } else {
             for (ix, project) in self.projects.iter().enumerate() {
-                let is_active =
-                    matches!(&self.active_selection, SidebarSelection::Project(id) if id == &project.id);
+                let is_active = matches!(&self.active_selection, SidebarSelection::Project(id) if id == &project.id);
                 let live_badge = project_live_status_badge(project);
                 let pid = project.id.clone();
                 let on_project = self.callbacks.on_select_project.clone();
@@ -1226,11 +1234,7 @@ impl Render for TaskListPane {
                         .on_click(move |_, _, _| {
                             on_add_bot();
                         })
-                        .child(icon_svg(
-                            IconName::Plus,
-                            12.5,
-                            Hsla::from(rgb(palette.fg3)),
-                        )),
+                        .child(icon_svg(IconName::Plus, 12.5, Hsla::from(rgb(palette.fg3)))),
                 ),
         );
 
@@ -1246,17 +1250,18 @@ impl Render for TaskListPane {
             );
         } else {
             for (ix, bot) in self.bots.iter().enumerate() {
-                let is_active =
-                    matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
+                let is_active = matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
                 let live_badge = bot_live_status_badge(bot);
                 let bot_id = bot.bot_id.clone();
                 let on_bot = self.callbacks.on_select_bot.clone();
-                let pip_hex = Some(palette.tone_hex(
-                    live_badge
-                        .as_ref()
-                        .map(|b| b.tone)
-                        .unwrap_or(StatusTone::Idle),
-                ));
+                let pip_hex = Some(
+                    palette.tone_hex(
+                        live_badge
+                            .as_ref()
+                            .map(|b| b.tone)
+                            .unwrap_or(StatusTone::Idle),
+                    ),
+                );
                 flat_nav = flat_nav.child(render_sidebar_bot_row(
                     ("sidebar-bot", ix),
                     ix,
@@ -1396,9 +1401,7 @@ fn render_sidebar_footer_icon_btn(
         } else {
             rgba(0x00000000)
         })
-        .when(active, |d| {
-            d.shadow(palette.lift_1())
-        })
+        .when(active, |d| d.shadow(palette.lift_1()))
         .on_click(move |_, _, _| on_click())
         .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
 }
@@ -1944,10 +1947,7 @@ mod tests {
             normalize_session_title("PM · agentflow-desk"),
             "agentflow-desk 대화"
         );
-        assert_eq!(
-            normalize_session_title("PM: mobile-app"),
-            "mobile-app 대화"
-        );
+        assert_eq!(normalize_session_title("PM: mobile-app"), "mobile-app 대화");
 
         assert_eq!(session_status_spec("running").label, "작업 중");
         assert_eq!(session_status_spec("idle").label, "대기");
@@ -2034,10 +2034,21 @@ mod tests {
             paused: false,
             estopped: false,
             is_primary: true,
+            permission_hint: None,
         };
         assert_eq!(
             bot_live_status_badge(&bot).map(|b| b.label),
             Some("● 작업 중".to_string())
+        );
+
+        let mixed_bot = BotSidebarItem {
+            working: false,
+            permission_hint: Some("맡김".into()),
+            ..bot
+        };
+        assert_eq!(
+            bot_live_status_badge(&mixed_bot).map(|b| (b.label, b.tone)),
+            Some(("맡김".to_string(), StatusTone::Idle))
         );
     }
 }

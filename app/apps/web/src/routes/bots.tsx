@@ -166,6 +166,12 @@ export function BotsPage({
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
+  const [createInitialDraft, setCreateInitialDraft] = useState<{
+    readonly displayName: string;
+    readonly role: string;
+    readonly instructionsMd?: string;
+    readonly originTemplateId?: string;
+  } | null>(null);
   const [createNonce, setCreateNonce] = useState(0);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -1095,6 +1101,7 @@ export function BotsPage({
             disabled={status?.estop === true}
             onClick={() => {
               setCreateError(null);
+              setCreateInitialDraft(null);
               setCreateNonce((n) => n + 1);
               setCreateModalOpen(true);
             }}
@@ -1178,6 +1185,7 @@ export function BotsPage({
           onSelectRoom={setSelectedRoomId}
           onOpenCreateBot={() => {
             setCreateError(null);
+            setCreateInitialDraft(null);
             setCreateNonce((n) => n + 1);
             setCreateModalOpen(true);
           }}
@@ -1228,11 +1236,32 @@ export function BotsPage({
         <BotPackGallery
           packs={packs}
           selectedBotId={effectiveSelectedBotId}
+          bots={bots}
+          botRunsByBotId={botRunsByBotId}
+          botMessagesByBotId={botMessagesByBotId}
           installingPackId={installingPackId}
           estopActive={status?.estop === true}
           onPreviewPack={handlePreviewPack}
           onOpenCreateBot={() => {
             setCreateError(null);
+            setCreateInitialDraft(null);
+            setCreateNonce((n) => n + 1);
+            setCreateModalOpen(true);
+          }}
+          onSelectExistingBot={(botId) => {
+            setSelectedBotId(botId);
+            setSelectedRoomId(null);
+            effectiveSelectedBotIdRef.current = botId;
+            setBotFocusNonce((n) => n + 1);
+          }}
+          onDuplicateBot={(bot) => {
+            setCreateError(null);
+            setCreateInitialDraft({
+              displayName: `${bot.name} 사본`,
+              role: bot.role,
+              ...(bot.instructionsMd ? { instructionsMd: bot.instructionsMd } : {}),
+              ...(bot.originTemplateId ? { originTemplateId: bot.originTemplateId } : {}),
+            });
             setCreateNonce((n) => n + 1);
             setCreateModalOpen(true);
           }}
@@ -1306,8 +1335,12 @@ export function BotsPage({
           open={createModalOpen}
           busy={createBusy}
           error={createError}
+          initialDraft={createInitialDraft}
           onSubmit={handleCreateBot}
-          onCancel={() => setCreateModalOpen(false)}
+          onCancel={() => {
+            setCreateInitialDraft(null);
+            setCreateModalOpen(false);
+          }}
         />
       </div>
     </div>

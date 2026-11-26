@@ -13,16 +13,26 @@ import {
   fetchBotTemplates,
 } from "./bot-templates-api";
 import { BotTemplatesModal } from "./bot-templates-modal";
-import { approveAndCommitPackInstall } from "./bots-api";
+import type { BotRosterItem } from "./bot-workspace";
+import {
+  approveAndCommitPackInstall,
+  type BotChatMessageRow,
+  type BotRunSummaryRow,
+} from "./bots-api";
 import { BotPackInstallerModal } from "./p45-pages/BotPackInstallerModal";
 
 export interface BotPackGalleryProps {
   readonly packs: readonly ScenarioPackV1[];
   readonly selectedBotId?: string | null;
+  readonly bots?: readonly BotRosterItem[];
+  readonly botRunsByBotId?: Readonly<Record<string, readonly BotRunSummaryRow[]>>;
+  readonly botMessagesByBotId?: Readonly<Record<string, readonly BotChatMessageRow[]>>;
   readonly installingPackId?: string | null;
   readonly estopActive?: boolean;
   readonly onPreviewPack: (pack: ScenarioPackV1) => void;
   readonly onOpenCreateBot?: () => void;
+  readonly onSelectExistingBot?: (botId: string) => void;
+  readonly onDuplicateBot?: (bot: BotRosterItem) => void;
   readonly onTemplateCommitted?: (botId?: string) => void;
   readonly initialTemplatesData?: BotTemplatesResponse | null;
 }
@@ -32,10 +42,15 @@ const DEFAULT_BUILTIN_TEMPLATE_COUNT = 25;
 export function BotPackGallery({
   packs,
   selectedBotId = null,
+  bots = [],
+  botRunsByBotId = {},
+  botMessagesByBotId = {},
   installingPackId = null,
   estopActive = false,
   onPreviewPack,
   onOpenCreateBot,
+  onSelectExistingBot,
+  onDuplicateBot,
   onTemplateCommitted,
   initialTemplatesData = null,
 }: BotPackGalleryProps) {
@@ -201,10 +216,22 @@ export function BotPackGallery({
       <BotTemplatesModal
         open={templatesOpen}
         data={templatesData}
+        selectedBotId={selectedBotId}
+        bots={bots}
+        botRunsByBotId={botRunsByBotId}
+        botMessagesByBotId={botMessagesByBotId}
         onClose={() => setTemplatesOpen(false)}
         onOpenBlankBot={() => {
           setTemplatesOpen(false);
           onOpenCreateBot?.();
+        }}
+        onSelectExistingBot={(botId) => {
+          setTemplatesOpen(false);
+          onSelectExistingBot?.(botId);
+        }}
+        onDuplicateBot={(bot) => {
+          setTemplatesOpen(false);
+          onDuplicateBot?.(bot);
         }}
         onPreviewReady={(selection) => {
           setTemplatesOpen(false);
