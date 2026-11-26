@@ -1775,7 +1775,15 @@ impl AddBotModal {
                     ),
             );
 
-        let mut category_chips = div().flex().flex_wrap().gap_1p5().px_3().pt_2p5().pb_2();
+        let mut category_chips = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap_1p5()
+            .px_3()
+            .pt_2p5()
+            .pb_2();
         for (idx, cat) in PickerCategory::ALL.iter().copied().enumerate() {
             let active = self.state.selected_category == cat;
             category_chips = category_chips.child(
@@ -2082,7 +2090,7 @@ impl AddBotModal {
             .border_r_1()
             .border_color(rgba(palette.line))
             .child(
-                div().px_3().pt_3().child(
+                div().flex_shrink_0().px_3().pt_3().child(
                     div()
                         .id("add-bot-search-input")
                         .flex()
@@ -2092,7 +2100,7 @@ impl AddBotModal {
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.sunk))
                         .border_1()
-                        .border_color(if search_active && caret_visible {
+                        .border_color(if search_active {
                             palette.active_border()
                         } else {
                             rgba(palette.line2)
@@ -2194,7 +2202,7 @@ impl AddBotModal {
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.bg))
                                     .border_1()
-                                    .border_color(if link_active && caret_visible {
+                                    .border_color(if link_active {
                                         palette.active_border()
                                     } else {
                                         rgba(palette.line2)
@@ -3127,7 +3135,7 @@ impl AddBotModal {
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.sunk))
                                     .border_1()
-                                    .border_color(if name_active && caret_visible {
+                                    .border_color(if name_active {
                                         palette.active_border()
                                     } else {
                                         rgba(palette.line2)
@@ -3170,7 +3178,7 @@ impl AddBotModal {
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.sunk))
                             .border_1()
-                            .border_color(if role_active && caret_visible {
+                            .border_color(if role_active {
                                 palette.active_border()
                             } else {
                                 rgba(palette.line2)
@@ -3256,7 +3264,7 @@ impl AddBotModal {
             );
 
         if !self.state.selected_template_badge_chips.is_empty() {
-            let mut chips = div().flex().flex_wrap().gap_1p5();
+            let mut chips = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
             for (label, tone) in &self.state.selected_template_badge_chips {
                 let color_hex = palette.tone_hex(*tone);
                 chips = chips.child(
