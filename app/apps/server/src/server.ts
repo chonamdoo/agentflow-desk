@@ -20,9 +20,15 @@ import {
   unregisterLiveServerContextForDb,
 } from "./bots/backup/backup-path-guards";
 import { readSafetyStateFromDb } from "./bots/backup/backup-sqlite-helpers";
+import { createPollerBackedEffectReadbackPort, MediaRecovery } from "./bots/content/media-recovery";
+import { BotStore } from "./bots/core/bot-store";
 import { createBotPlatformWiring, recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
 import { P45RunDriver } from "./bots/p45-wiring/run-driver";
-import { createRunnerBotModelExecutorForBot } from "./bots/runtime/bot-live-run";
+import {
+  createCompositeBotModelExecutor,
+  createRunnerBotModelExecutorForBot,
+} from "./bots/runtime/bot-live-run";
+import { createHttpTextBotModelExecutor } from "./bots/runtime/http-text-executor";
 import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
@@ -300,6 +306,7 @@ async function startServerWithLock(
     homeDir: paths.home,
     runners,
     settings: () => services.settings.get(),
+    secrets,
     afInvoker,
     extensionsDir: opts.extensionsDir,
     classBEnabled: opts.classBEnabled,
@@ -317,14 +324,21 @@ async function startServerWithLock(
   await botPlatform.extensionHost.init();
   services.extensionHost = botPlatform.extensionHost;
   mcpExtensionDispatcher = botPlatform.mcpExtensionDispatcher;
-  recoverBotPlatformOnBoot({
+  const bootRecovery = recoverBotPlatformOnBoot({
     db: database.client,
     homeDir: paths.home,
     arbiter: botPlatform.arbiter,
     takeover: botPlatform.takeover,
     extensionHost: botPlatform.extensionHost,
     mcpTasksRuntime: botPlatform.mcpTasksRuntime,
+    mediaSlotLedger: botPlatform.mediaSlotLedger,
     nativeSkillServerIds: botPlatform.nativeSkillServerIds,
+  });
+  const httpTextBotStore = new BotStore(database.client, { skipSchemaInit: true });
+  const httpTextExecutor = createHttpTextBotModelExecutor({
+    secrets,
+    settings: () => services.settings.get(),
+    getBinding: (bindingId) => httpTextBotStore.getProviderBinding(bindingId),
   });
   const botRunDriver = new P45RunDriver({
     db: database.client,
@@ -347,19 +361,50 @@ async function startServerWithLock(
     subscriptions: botPlatform.subscriptions,
     triggerPipeline: botPlatform.triggerPipeline,
     modelExecutor: (botId) =>
-      createRunnerBotModelExecutorForBot({
-        db: database.client,
-        runners,
-        botId,
-        options: { mcpTokens: services.mcpTokens },
+      createCompositeBotModelExecutor({
+        runnerExecutor: createRunnerBotModelExecutorForBot({
+          db: database.client,
+          runners,
+          botId,
+          options: {
+            mcpTokens: services.mcpTokens,
+            settings: () => services.settings.get(),
+          },
+        }),
+        httpTextExecutor,
       }),
     broadcaster: botBroadcaster,
     delegationManager: botPlatform.delegationManager ?? undefined,
+    mediaSlotLedger: botPlatform.mediaSlotLedger,
+    mediaJobPoller: botPlatform.mediaJobPoller,
+    media: {
+      secrets,
+      settings: () => services.settings.get(),
+      registry: botPlatform.mediaRegistry,
+      ledger: botPlatform.mediaSlotLedger,
+    },
     flushShimTelemetry: () => botPlatform.extensionHost.flushShimTelemetry(database.client),
     onRunQueued: (runId) => {
       botRunDriver.advanceQueuedRunToPrecheck(runId);
     },
   });
+  if (
+    !bootRecovery.estopActive &&
+    !bootRecovery.mediaRestoreReconcile &&
+    botPlatform.mediaJobPoller
+  ) {
+    try {
+      const readbackPort = createPollerBackedEffectReadbackPort(botPlatform.mediaJobPoller, {
+        ledger: botPlatform.mediaSlotLedger,
+      });
+      await new MediaRecovery(botPlatform.mediaSlotLedger).reconcileInFlightEffects({
+        readbackPort,
+      });
+    } catch (err) {
+      log(`media boot recovery failed: ${err instanceof Error ? err.name : "error"}`);
+    }
+  }
+  botRunDriver.reconcileUncertainMediaRuns();
   botPlatform.setTriggerRunQueuedHandler(() => {
     void botRunDriver.drainOnce();
   });

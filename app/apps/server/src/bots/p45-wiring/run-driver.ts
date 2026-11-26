@@ -20,7 +20,7 @@ import type {
   MediaSlotEffectRow,
 } from "../content/media-recovery";
 import type { MediaSlotLedger } from "../content/media-slot-ledger";
-import { consumeApprovalRecord } from "../core/bot-approvals-store";
+import { consumeApprovalRecord, createApprovalRequestRecord } from "../core/bot-approvals-store";
 import { BotStore } from "../core/bot-store";
 import type { OutboundMcpClient } from "../mcp-client";
 import {
@@ -31,6 +31,7 @@ import {
 import { type ArtifactVault, MediaProbePayloadSchema } from "../receipts/receipt-validators";
 import { frameExternalData, type TriggerPipeline } from "../routines/trigger-pipeline";
 import {
+  type BotMediaExecutionOptions,
   type BotModelExecutor,
   executeBotRunLive,
   finalizeCodingDelegationOutcome,
@@ -161,6 +162,7 @@ export interface P45RunDriverOptions {
   readonly mediaSlotLedger?: MediaSlotLedger;
   readonly mediaJobPoller?: MediaJobPollerPort;
   readonly mediaJobDeadlineMs?: number;
+  readonly media?: BotMediaExecutionOptions;
   readonly flushShimTelemetry?: () => number | undefined;
   readonly shimFlushIntervalMs?: number;
   readonly consumerOwnerId?: string;
@@ -328,6 +330,7 @@ export class P45RunDriver {
   private readonly mediaSlotLedger?: MediaSlotLedger;
   private readonly mediaJobPoller?: MediaJobPollerPort;
   private readonly mediaJobDeadlineMs: number;
+  private readonly media?: BotMediaExecutionOptions;
   private readonly mediaJobBackoff = new Map<
     string,
     { readonly nextPollAtMs: number; readonly attempts: number }
@@ -358,6 +361,7 @@ export class P45RunDriver {
     this.mediaSlotLedger = opts.mediaSlotLedger;
     this.mediaJobPoller = opts.mediaJobPoller;
     this.mediaJobDeadlineMs = Math.max(1, opts.mediaJobDeadlineMs ?? MEDIA_JOB_DEADLINE_MS);
+    this.media = opts.media;
     this.flushShimTelemetry = opts.flushShimTelemetry;
     this.shimFlushIntervalMs = Math.max(0, opts.shimFlushIntervalMs ?? 5_000);
     this.estop = opts.estop ?? {
@@ -859,6 +863,16 @@ export class P45RunDriver {
         modelExecutor: executor,
         vault: this.vault,
         broadcaster: this.broadcaster,
+        ...(this.media || this.mediaSlotLedger
+          ? {
+              media: {
+                ...this.media,
+                ...(this.mediaSlotLedger && !this.media?.ledger
+                  ? { ledger: this.mediaSlotLedger }
+                  : {}),
+              },
+            }
+          : {}),
         now: () => this.clock.nowMs(),
       });
       if (res.ok) {
@@ -1058,6 +1072,13 @@ export class P45RunDriver {
       readonly runState: string;
       readonly botId: string;
       readonly reason: string;
+      readonly signoffApproval?: {
+        readonly approvalId: string;
+        readonly deliverableId: string;
+        readonly policyEpoch: number;
+        readonly tainted: boolean;
+        readonly expiresAt: number;
+      };
     } | null = null;
     try {
       committedOutcome = runInSavepointTx(this.db, () => {
@@ -1127,11 +1148,63 @@ export class P45RunDriver {
               bytes: ready.bytes,
             },
           });
+          let signoffApproval:
+            | {
+                readonly approvalId: string;
+                readonly deliverableId: string;
+                readonly policyEpoch: number;
+                readonly tainted: boolean;
+                readonly expiresAt: number;
+              }
+            | undefined;
+          if (hasDriverTable(this.db, "bot_approvals") && hasDriverTable(this.db, "bots")) {
+            const botRecord = this.botStore.getBot(awaiting.botId);
+            if (botRecord?.state === "active") {
+              const existingApproval = this.db
+                .prepare(
+                  `SELECT approval_id
+                     FROM bot_approvals
+                    WHERE bot_id = ?
+                      AND run_id = ?
+                      AND action_class = 'deliverable_signoff'
+                      AND payload_sha256 = ?
+                      AND status IN ('pending', 'approved')
+                    LIMIT 1`,
+                )
+                .get(awaiting.botId, effect.runId, draft.artifactSha256) as
+                | { readonly approval_id?: string }
+                | undefined;
+              if (!existingApproval?.approval_id) {
+                const created = createApprovalRequestRecord(
+                  this.db,
+                  {
+                    botId: awaiting.botId,
+                    runId: effect.runId,
+                    actionId: draft.deliverableId,
+                    actionClass: "deliverable_signoff",
+                    reversible: false,
+                    tainted: awaiting.taint,
+                    payloadSha256: draft.artifactSha256,
+                    ttlSec: 600,
+                  },
+                  nowMs,
+                );
+                signoffApproval = {
+                  approvalId: created.approvalId,
+                  deliverableId: draft.deliverableId,
+                  policyEpoch: created.policyEpoch,
+                  tainted: awaiting.taint,
+                  expiresAt: created.expiresAt,
+                };
+              }
+            }
+          }
           return {
             previousState,
             runState: awaiting.state,
             botId: awaiting.botId,
             reason: "media_deliverable_ready_for_signoff",
+            ...(signoffApproval ? { signoffApproval } : {}),
           };
         }
         const afterValidation = this.runRuntime.requireRun(effect.runId);
@@ -1171,6 +1244,19 @@ export class P45RunDriver {
     }
 
     this.mediaJobBackoff.delete(effect.effectId);
+    if (committedOutcome?.signoffApproval) {
+      this.broadcaster?.emitApprovalCreated({
+        approvalId: committedOutcome.signoffApproval.approvalId,
+        botId: committedOutcome.botId,
+        runId: effect.runId,
+        actionId: committedOutcome.signoffApproval.deliverableId,
+        actionClass: "bot_contact",
+        reversible: false,
+        tainted: committedOutcome.signoffApproval.tainted,
+        policyEpoch: committedOutcome.signoffApproval.policyEpoch,
+        expiresAt: new Date(committedOutcome.signoffApproval.expiresAt).toISOString(),
+      });
+    }
     if (committedOutcome && committedOutcome.previousState !== committedOutcome.runState) {
       this.broadcaster?.emitBotStatusChanged({
         botId: committedOutcome.botId,

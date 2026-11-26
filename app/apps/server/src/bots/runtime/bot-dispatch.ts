@@ -22,16 +22,20 @@ import { runInSavepointTx } from "./run-fsm";
 
 export {
   abortActiveBotRuns,
+  type BotMediaExecutionOptions,
   type BotModelBindingInfo,
   BotModelExecutionError,
   type BotModelExecutionRequest,
   type BotModelExecutor,
   type BotModelUtilityConfig,
+  type CreateCompositeBotModelExecutorOptions,
   type CreateRunnerBotModelExecutorOptions,
+  createCompositeBotModelExecutor,
   createRunnerBotModelExecutor,
   type ExecuteBotRunLiveOptions,
   type ExecuteBotRunLiveResult,
   executeBotRunLive,
+  isHttpTextHarness,
 } from "./bot-live-run";
 export type {
   ArtifactPutVault,
