@@ -115,6 +115,7 @@ describe("CodeDen MCP endpoint", () => {
       "list_sessions",
       "get_session",
       "start_session",
+      "propose_code",
       "message_session",
       "answer_question",
       "list_scheduled_runs",
