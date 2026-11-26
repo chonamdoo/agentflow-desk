@@ -2,6 +2,7 @@ import { join, resolve } from "node:path";
 import type { DesktopUpdateCommand } from "@codeden/contracts";
 import type { LaunchArgs } from "./args";
 import { DEFAULT_PORT } from "./args";
+import type { RemoteAttachConnection } from "./remote-attach";
 import {
   clearDesktopBackendRecord,
   homeFiles,
@@ -24,8 +25,10 @@ export interface Connection {
   url: string;
   token: string;
   version: string;
-  /** The server the app started (null when it attached to one started by `codeden`). */
+  /** The server the app started (null when it attached to one started by `codeden` or a remote host). */
   server: ServerProcess | null;
+  mode?: "local" | "remote";
+  remote?: RemoteAttachConnection;
 }
 
 export interface ConnectOptions {
@@ -140,9 +143,11 @@ export async function connect(opts: ConnectOptions): Promise<Connection> {
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
-/** The window URL for a UI route: the token is exchanged for a cookie and dropped by a redirect. */
-export function launchUrl(conn: Pick<Connection, "url" | "token">, path = "/"): string {
+/** The window URL for a UI route: local mode exchanges the token for a cookie; remote mode relies on the memory-only session cookie. */
+export function launchUrl(conn: Pick<Connection, "url" | "token" | "mode">, path = "/"): string {
   const url = new URL(path, conn.url);
-  url.searchParams.set("token", conn.token);
+  if (conn.mode !== "remote" && conn.token) {
+    url.searchParams.set("token", conn.token);
+  }
   return url.href;
 }

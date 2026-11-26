@@ -215,6 +215,11 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "addProject.submit": "프로젝트 추가",
   "addProject.folderTitle": "로컬 폴더",
   "addProject.folderDesc": "이 컴퓨터에 있는 저장소를 선택합니다.",
+  "addProject.remoteFolderTitle": "원격 폴더",
+  "addProject.remoteFolderDesc": "연결된 원격 호스트의 저장소 경로를 입력합니다.",
+  "addProject.remoteFolderPlaceholder": "/home/user/repo",
+  "addProject.remoteFolderHint":
+    "SSH 원격 연결에서는 로컬 폴더 선택기와 원격 디렉터리 탐색이 비활성화됩니다. 원격 머신의 저장소 절대 경로를 입력하세요.",
   "addProject.cloneTitle": "GitHub에서 클론",
   "addProject.cloneDesc": "저장소 URL을 붙여넣으면 AgentFlow가 클론합니다.",
   "addProject.info":
@@ -224,6 +229,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "addProject.adding": "추가 중…",
   "addProject.addedToast": "{name} 추가됨",
   "addProject.addError": "프로젝트를 추가하지 못했습니다",
+  "remoteDisconnect.actionsDisabled":
+    "원격 SSH 연결이 복구될 때까지 상태를 바꾸는 작업이 비활성화됩니다.",
   "thread.stop": "답변 멈추기",
   "thread.turnStopped": "답변을 멈췄습니다",
   "thread.archivedSuffix": " · 보관됨",

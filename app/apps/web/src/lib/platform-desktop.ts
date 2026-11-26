@@ -69,5 +69,17 @@ export function createDesktopPlatform(api: CodedenDesktopApi, web: PlatformBridg
     firstRunAfNotice() {
       return readInfo().then((info) => info?.firstRunAf ?? null);
     },
+    remoteAttach() {
+      return readInfo().then((info) => Boolean(info?.remoteAttach));
+    },
+    remoteDisconnect() {
+      return api
+        .info()
+        .then((info) => info.remoteDisconnect ?? null)
+        .catch(() => null);
+    },
+    onRemoteDisconnect(listener) {
+      return api.onRemoteDisconnect?.(listener) ?? (() => {});
+    },
   };
 }

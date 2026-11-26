@@ -17,6 +17,7 @@ export interface ActivityMonitorOptions {
   /** e.g. `http://127.0.0.1:4317`. */
   baseUrl: string;
   token: string;
+  authenticatedFetch?: (path: string, init?: RequestInit) => Promise<Response>;
   intervalMs?: number;
   fetch?: typeof fetch;
   onChange: (status: ServerStatus) => void;
@@ -80,10 +81,14 @@ export class ActivityMonitor {
   }
 
   private async get(path: string): Promise<unknown> {
-    const res = await (this.opts.fetch ?? fetch)(`${this.opts.baseUrl}${path}`, {
-      headers: { authorization: `Bearer ${this.opts.token}` },
-      signal: AbortSignal.timeout(5000),
-    });
+    const res = this.opts.authenticatedFetch
+      ? await this.opts.authenticatedFetch(path, {
+          signal: AbortSignal.timeout(5000),
+        })
+      : await (this.opts.fetch ?? fetch)(`${this.opts.baseUrl}${path}`, {
+          headers: { authorization: `Bearer ${this.opts.token}` },
+          signal: AbortSignal.timeout(5000),
+        });
     if (res.status === 404) throw new NotFound();
     if (!res.ok) throw new Error(`${path}: ${res.status}`);
     return res.json();
