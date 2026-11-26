@@ -277,6 +277,9 @@ impl TaskListPane {
         if self.filter_focused {
             match ks.key.as_str() {
                 "escape" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     self.filter_composer.unmark_text();
                     if !self.filter_composer.text().is_empty() {
                         self.filter_composer = ComposerBuffer::new();
@@ -288,7 +291,15 @@ impl TaskListPane {
                     cx.notify();
                     return;
                 }
+                "enter" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
+                }
                 "backspace" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     if self.filter_composer.backspace() {
                         self.clamp_selection();
                         cx.stop_propagation();
@@ -297,6 +308,9 @@ impl TaskListPane {
                     return;
                 }
                 "delete" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     if self.filter_composer.delete() {
                         self.clamp_selection();
                         cx.stop_propagation();
@@ -305,24 +319,36 @@ impl TaskListPane {
                     return;
                 }
                 "left" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     self.filter_composer.move_left();
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "right" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     self.filter_composer.move_right();
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "home" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     self.filter_composer.move_home();
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "end" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     self.filter_composer.move_end();
                     cx.stop_propagation();
                     cx.notify();
@@ -973,6 +999,7 @@ impl Render for TaskListPane {
         if let Some(err) = &self.error_message {
             root = root.child(
                 div()
+                    .flex_shrink_0()
                     .px_3()
                     .py_1p5()
                     .bg(danger_bg)
@@ -1067,6 +1094,7 @@ impl Render for TaskListPane {
             ))
             .child(
                 div()
+                    .flex_shrink_0()
                     .mt(px(16.0))
                     .mb(px(4.0))
                     .px(px(10.0))
@@ -1104,6 +1132,7 @@ impl Render for TaskListPane {
         if self.projects.is_empty() {
             flat_nav = flat_nav.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(10.0))
                     .py(px(6.0))
                     .text_size(px(12.0))
@@ -1132,6 +1161,7 @@ impl Render for TaskListPane {
 
         flat_nav = flat_nav.child(
             div()
+                .flex_shrink_0()
                 .mt(px(16.0))
                 .mb(px(4.0))
                 .px(px(10.0))
@@ -1169,6 +1199,7 @@ impl Render for TaskListPane {
         if self.bots.is_empty() {
             flat_nav = flat_nav.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(10.0))
                     .py(px(6.0))
                     .text_size(px(12.0))
@@ -1225,6 +1256,7 @@ fn render_primary_sidebar_row(
         .relative()
         .overflow_hidden()
         .w_full()
+        .flex_shrink_0()
         .px(px(10.0))
         .py(px(7.5))
         .rounded(px(radius::MD))
@@ -1359,6 +1391,7 @@ fn render_sidebar_bot_row(
         .relative()
         .overflow_hidden()
         .w_full()
+        .flex_shrink_0()
         .px(px(10.0))
         .py(px(7.0))
         .rounded(px(radius::MD))
@@ -1466,6 +1499,7 @@ fn render_flat_entity_row(
         .relative()
         .overflow_hidden()
         .w_full()
+        .flex_shrink_0()
         .px(px(10.0))
         .py(px(7.0))
         .rounded(px(radius::MD))

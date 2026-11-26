@@ -9,6 +9,7 @@ mod icons;
 mod ime;
 mod inbox_pane;
 mod new_session_modal;
+mod selectable_text;
 mod server_host;
 mod task_pane;
 mod terminal;
@@ -38,7 +39,8 @@ use crate::backend::{
 use crate::bench::BenchTracker;
 use crate::bots_pane::{
     BotChatMessageView, BotListItemView, BotRunItemView, BotWalkthroughNodeView,
-    BotWalkthroughView, BotsComposerPaste, BotsPane, BotsPaneCallbacks, display_bot_title,
+    BotWalkthroughView, BotsComposerPaste, BotsCopySelection, BotsFindInChat, BotsPane,
+    BotsPaneCallbacks, BotsSelectAll, display_bot_title,
 };
 use crate::cli::{Args, CliDiffScope};
 use crate::diff_pane::{DiffPane, DiffScopeChoice};
@@ -59,8 +61,8 @@ use crate::theme::{
     top_highlight_hairline,
 };
 use crate::thread_pane::{
-    ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadPane, can_interrupt_session,
-    can_stop_session,
+    ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadFindInChat, ThreadPane,
+    ThreadSelectAll, can_interrupt_session, can_stop_session,
 };
 
 actions!(
@@ -73,6 +75,7 @@ actions!(
         FocusInbox,
         FocusBots,
         FocusSearch,
+        ToggleSidebar,
         ToggleTheme,
         OpenWebUi,
         OpenNewSession,
@@ -163,6 +166,7 @@ struct DeskApp {
     project_tasks_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     settings_diagnostics_open: bool,
+    show_sidebar: bool,
     show_diff_pane: bool,
     diff_manual_override: Option<bool>,
     diff_file_count: usize,
@@ -264,8 +268,10 @@ impl DeskApp {
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
         let sid_for_stop = session_slot.clone();
+        let thread_new_task_tx = backend.ui_tx.clone();
+        let thread_diff_tx = backend.ui_tx.clone();
         let thread_pane = cx.new(|cx| {
-            ThreadPane::new(
+            let mut pane = ThreadPane::new(
                 cx,
                 Arc::new(move |text| {
                     if let Some(sid) = sid_for_send.lock().expect("sid").clone() {
@@ -282,7 +288,16 @@ impl DeskApp {
                         backend_for_stop.stop_session(sid);
                     }
                 }),
-            )
+            );
+            pane.set_context_callbacks(
+                Arc::new(move || {
+                    let _ = thread_new_task_tx.try_send(BackendMsg::OpenNewSessionModal);
+                }),
+                Arc::new(move || {
+                    let _ = thread_diff_tx.try_send(BackendMsg::ToggleDiffPane);
+                }),
+            );
+            pane
         });
 
         let backend_for_decide = backend.clone();
@@ -312,6 +327,7 @@ impl DeskApp {
         let backend_for_bot_genui = backend.clone();
         let bot_web_err_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
+        let bot_new_session_tx = backend.ui_tx.clone();
         let bots_pane = cx.new(|cx| {
             BotsPane::new(
                 cx,
@@ -350,6 +366,9 @@ impl DeskApp {
                     }),
                     on_open_confirm: Arc::new(move || {
                         let _ = bot_confirm_tx.try_send(BackendMsg::NavigateConfirm);
+                    }),
+                    on_open_new_session: Arc::new(move || {
+                        let _ = bot_new_session_tx.try_send(BackendMsg::OpenNewSessionModal);
                     }),
                     on_submit_genui: Arc::new(move |bot_id, block_id, values| {
                         backend_for_bot_genui.submit_bot_genui(bot_id, block_id, values);
@@ -426,6 +445,7 @@ impl DeskApp {
             project_tasks_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             settings_diagnostics_open: false,
+            show_sidebar: true,
             show_diff_pane: initial_show_diff,
             diff_manual_override: None,
             diff_file_count: 0,
@@ -872,6 +892,9 @@ impl DeskApp {
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid, t_gen);
                 }
+                if let Some(bot_id) = self.active_bot_id.clone() {
+                    self.backend.load_bot_scope(bot_id);
+                }
             }
             BackendMsg::SelectSession(sid) => {
                 let changed = self.active_session_id.as_deref() != Some(sid.as_str());
@@ -1036,6 +1059,12 @@ impl DeskApp {
                     modal.state.submitting = false;
                     cx.notify();
                 });
+                cx.notify();
+            }
+            BackendMsg::ToggleDiffPane => {
+                let next = !self.show_diff_pane;
+                self.show_diff_pane = next;
+                self.diff_manual_override = Some(next);
                 cx.notify();
             }
             BackendMsg::SessionStarted(result) => match result {
@@ -1310,10 +1339,11 @@ impl DeskApp {
             BackendMsg::BotChatDelta {
                 bot_id,
                 message_id,
+                seq,
                 delta,
             } => {
                 self.bots_pane.update(cx, |pane, cx| {
-                    pane.apply_chat_delta(&bot_id, &message_id, &delta, cx);
+                    pane.apply_chat_delta(&bot_id, &message_id, seq, &delta, cx);
                 });
                 cx.notify();
             }
@@ -2084,6 +2114,7 @@ impl DeskApp {
             ("●", "준비됨", StatusTone::Done)
         };
 
+        let sidebar_open = self.show_sidebar;
         let mut left = div()
             .flex()
             .items_center()
@@ -2091,6 +2122,41 @@ impl DeskApp {
             .min_w_0()
             .flex_1()
             .overflow_hidden()
+            .child(
+                div()
+                    .id("header-toggle-sidebar-btn")
+                    .relative()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .size(px(28.0))
+                    .rounded(px(radius::SM))
+                    .bg(if sidebar_open {
+                        rgb(palette.surface_elevated)
+                    } else {
+                        rgb(palette.surface_popover)
+                    })
+                    .hover(|s| s.bg(rgb(palette.surface_popover)))
+                    .border_1()
+                    .border_color(if sidebar_open {
+                        rgba(palette.border_subtle)
+                    } else {
+                        palette.active_border()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_sidebar = !this.show_sidebar;
+                        cx.notify();
+                    }))
+                    .child(top_highlight_hairline(palette, false))
+                    .child(icon_svg(
+                        IconName::PanelRight,
+                        13.5,
+                        Hsla::from(rgb(palette.text_secondary)),
+                    )),
+            )
             .child(
                 div()
                     .text_size(px(14.5))
@@ -2471,6 +2537,7 @@ impl DeskApp {
                     }),
             );
 
+        let header_pad_left = if self.show_sidebar { 16.0 } else { 80.0 };
         div()
             .h(px(TOP_HEADER_HEIGHT_PX))
             .w_full()
@@ -2479,7 +2546,8 @@ impl DeskApp {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .px(px(20.0))
+            .pl(px(header_pad_left))
+            .pr(px(16.0))
             .bg(rgb(palette.surface_card))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
@@ -2558,6 +2626,7 @@ impl DeskApp {
         let (danger_fg, _, _) = danger_pill_colors(palette);
 
         let mut pty_tabs = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -3001,6 +3070,7 @@ impl DeskApp {
                         .relative()
                         .overflow_hidden()
                         .w_full()
+                        .flex_shrink_0()
                         .rounded(px(radius::XL))
                         .bg(rgb(palette.s1))
                         .border_1()
@@ -3265,6 +3335,7 @@ impl DeskApp {
                     .overflow_hidden()
                     .w_full()
                     .max_w(px(760.0))
+                    .flex_shrink_0()
                     .p(px(16.0))
                     .rounded(px(radius::XL))
                     .bg(rgb(palette.surface_card))
@@ -3326,6 +3397,7 @@ impl DeskApp {
                     .overflow_hidden()
                     .w_full()
                     .max_w(px(760.0))
+                    .flex_shrink_0()
                     .p(px(16.0))
                     .rounded(px(radius::XL))
                     .bg(rgb(palette.surface_card))
@@ -3405,6 +3477,7 @@ impl DeskApp {
                 div()
                     .w_full()
                     .max_w(px(760.0))
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -3424,6 +3497,7 @@ impl DeskApp {
             .overflow_hidden()
             .w_full()
             .max_w(px(760.0))
+            .flex_shrink_0()
             .p(px(16.0))
             .rounded(px(radius::XL))
             .bg(rgb(palette.surface_card))
@@ -3858,9 +3932,14 @@ impl Render for DeskApp {
                 this.focus_bots(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.show_sidebar = true;
                 this.task_pane.update(cx, |p, cx| {
                     p.focus_filter(window, cx);
                 });
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.show_sidebar = !this.show_sidebar;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
@@ -3895,13 +3974,15 @@ impl Render for DeskApp {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .w(px(SIDEBAR_WIDTH_PX))
-                            .h_full()
-                            .flex_shrink_0()
-                            .child(self.task_pane.clone()),
-                    )
+                    .when(self.show_sidebar, |d| {
+                        d.child(
+                            div()
+                                .w(px(SIDEBAR_WIDTH_PX))
+                                .h_full()
+                                .flex_shrink_0()
+                                .child(self.task_pane.clone()),
+                        )
+                    })
                     .child(workspace_col),
             )
             .child(self.render_status_bar(palette, confirm_count));
@@ -3978,6 +4059,7 @@ fn main() -> Result<()> {
                 KeyBinding::new("cmd-5", FocusInbox, None),
                 KeyBinding::new("cmd-6", FocusBots, None),
                 KeyBinding::new("cmd-k", FocusSearch, None),
+                KeyBinding::new("cmd-\\", ToggleSidebar, None),
                 KeyBinding::new("cmd-shift-t", ToggleTheme, None),
                 KeyBinding::new("cmd-shift-w", OpenWebUi, None),
                 KeyBinding::new("cmd-n", OpenNewSession, None),
@@ -3985,17 +4067,34 @@ fn main() -> Result<()> {
                 KeyBinding::new("cmd-q", QuitApp, None),
                 KeyBinding::new("cmd-v", PasteClipboard, Some("TerminalPane")),
                 KeyBinding::new("cmd-v", ComposerPaste, Some("ThreadPane")),
+                KeyBinding::new("cmd-c", ThreadCopySelection, Some("ThreadPane")),
+                KeyBinding::new("cmd-a", ThreadSelectAll, Some("ThreadPane")),
+                KeyBinding::new("cmd-f", ThreadFindInChat, Some("ThreadPane")),
                 KeyBinding::new("cmd-v", BotsComposerPaste, Some("BotsPane")),
+                KeyBinding::new("cmd-c", BotsCopySelection, Some("BotsPane")),
+                KeyBinding::new("cmd-a", BotsSelectAll, Some("BotsPane")),
+                KeyBinding::new("cmd-f", BotsFindInChat, Some("BotsPane")),
                 KeyBinding::new("cmd-v", NewSessionPaste, Some("NewSessionModal")),
                 KeyBinding::new("cmd-v", TaskFilterPaste, Some("TaskListPane")),
             ]);
 
+            let backend_quit = backend_for_quit.clone();
+            let bench_quit = bench_for_quit.clone();
+            cx.on_app_quit(move |_| {
+                bench_quit.lock().expect("bench").flush();
+                backend_quit.shutdown_managed_server();
+                backend_quit.shutdown();
+                async {}
+            })
+            .detach();
+
             let backend_close = backend_for_quit.clone();
             let bench_close = bench_for_quit.clone();
             cx.on_window_closed(move |cx| {
-                bench_close.lock().expect("bench").flush();
-                backend_close.shutdown();
                 if cx.windows().is_empty() {
+                    bench_close.lock().expect("bench").flush();
+                    backend_close.shutdown_managed_server();
+                    backend_close.shutdown();
                     cx.quit();
                 }
             })

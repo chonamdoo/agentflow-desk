@@ -528,6 +528,7 @@ pub fn top_highlight_hairline(palette: &ThemePalette, strong: bool) -> Div {
 pub fn card_surface(palette: &ThemePalette) -> Div {
     card_surface_flat(palette)
         .relative()
+        .flex_shrink_0()
         .overflow_hidden()
         .shadow(palette.lift_1())
         .child(top_highlight_hairline(palette, false))
@@ -535,6 +536,7 @@ pub fn card_surface(palette: &ThemePalette) -> Div {
 
 pub fn card_surface_flat(palette: &ThemePalette) -> Div {
     div()
+        .flex_shrink_0()
         .bg(rgb(palette.surface_card))
         .border_1()
         .border_color(rgba(palette.card_border))
@@ -544,6 +546,7 @@ pub fn card_surface_flat(palette: &ThemePalette) -> Div {
 pub fn amber_rimmed_card(palette: &ThemePalette) -> Div {
     div()
         .relative()
+        .flex_shrink_0()
         .overflow_hidden()
         .bg(rgb(palette.s1))
         .border_1()
@@ -564,6 +567,7 @@ pub fn well_surface(palette: &ThemePalette) -> Div {
 pub fn elevated_surface(palette: &ThemePalette) -> Div {
     div()
         .relative()
+        .flex_shrink_0()
         .overflow_hidden()
         .bg(rgb(palette.surface_elevated))
         .border_1()

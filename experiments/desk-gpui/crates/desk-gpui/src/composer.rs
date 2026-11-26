@@ -172,6 +172,21 @@ impl ComposerBuffer {
         self.selected_range = end..end;
     }
 
+    pub fn select_all(&mut self) {
+        self.unmark_text();
+        self.selected_range = 0..self.text.len();
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let start = self.text.floor_char_boundary(self.selected_range.start.min(self.text.len()));
+        let end = self.text.floor_char_boundary(self.selected_range.end.min(self.text.len()));
+        if start >= end {
+            None
+        } else {
+            Some(self.text[start..end].to_string())
+        }
+    }
+
     pub fn take_for_send(&mut self) -> Option<String> {
         self.unmark_text();
         if self.text.trim().is_empty() {
@@ -311,5 +326,14 @@ mod tests {
         buf.move_end();
         buf.replace_text_in_range(None, "!");
         assert_eq!(buf.text(), "> 한\n글!");
+    }
+
+    #[test]
+    fn select_all_and_selected_text_preserve_multibyte_korean() {
+        let mut buf = ComposerBuffer::new();
+        buf.replace_text_in_range(None, "안녕하세요 AgentFlow");
+        assert_eq!(buf.selected_text(), None);
+        buf.select_all();
+        assert_eq!(buf.selected_text().as_deref(), Some("안녕하세요 AgentFlow"));
     }
 }

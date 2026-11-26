@@ -50,6 +50,7 @@ pub enum BackendMsg {
     },
     InboxActionResult(Result<(), String>),
     OpenNewSessionModal,
+    ToggleDiffPane,
     SessionStarted(Result<StartSessionOutcome, String>),
     RetryTerminalTab(u64),
     PtyConnecting {
@@ -91,6 +92,7 @@ pub enum BackendMsg {
     BotChatDelta {
         bot_id: String,
         message_id: String,
+        seq: u64,
         delta: String,
     },
     BotChatDone {
@@ -956,6 +958,7 @@ async fn start_realtime_on(
                         Ok(RealtimeNotice::BotChatDelta {
                             bot_id,
                             message_id,
+                            seq,
                             delta,
                             ..
                         }) => {
@@ -963,6 +966,7 @@ async fn start_realtime_on(
                                 .send(BackendMsg::BotChatDelta {
                                     bot_id,
                                     message_id,
+                                    seq,
                                     delta,
                                 })
                                 .await;
@@ -990,7 +994,9 @@ async fn start_realtime_on(
                             let _ = tx_notices.send(BackendMsg::RealtimeResynced).await;
                         }
                         Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = tx_notices.send(BackendMsg::RealtimeResynced).await;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }

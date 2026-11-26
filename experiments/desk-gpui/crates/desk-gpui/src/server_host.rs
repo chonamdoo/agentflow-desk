@@ -13,7 +13,7 @@ use desk_protocol::{DiscoveredDesk, discover_local_desk, resolve_desk_home};
 
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
-const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(1500);
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SIGKILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 const LOG_FILENAME: &str = "gpui-server.log";
@@ -55,6 +55,7 @@ pub struct ManagedDeskServer {
     child: Option<Child>,
     pid: u32,
     grace_period: Duration,
+    owns_process_group: bool,
 }
 
 impl fmt::Debug for ManagedDeskServer {
@@ -67,16 +68,32 @@ impl fmt::Debug for ManagedDeskServer {
 }
 
 impl ManagedDeskServer {
+    #[cfg(not(unix))]
     fn from_child(child: Child) -> Self {
-        Self::from_child_with_grace(child, SHUTDOWN_GRACE_PERIOD)
+        Self::from_child_with_options(child, SHUTDOWN_GRACE_PERIOD, false)
     }
 
+    #[cfg(unix)]
+    fn from_group_child(child: Child) -> Self {
+        Self::from_child_with_options(child, SHUTDOWN_GRACE_PERIOD, true)
+    }
+
+    #[cfg(test)]
     fn from_child_with_grace(child: Child, grace_period: Duration) -> Self {
+        Self::from_child_with_options(child, grace_period, false)
+    }
+
+    fn from_child_with_options(
+        child: Child,
+        grace_period: Duration,
+        owns_process_group: bool,
+    ) -> Self {
         let pid = child.id();
         Self {
             child: Some(child),
             pid,
             grace_period,
+            owns_process_group,
         }
     }
 
@@ -99,9 +116,12 @@ impl ManagedDeskServer {
 
         #[cfg(unix)]
         {
-            send_sigterm_to_child(self.pid);
+            send_signal_to_child(self.pid, "-TERM", self.owns_process_group);
             if wait_for_exit(&mut child, self.grace_period) {
                 return;
+            }
+            if self.owns_process_group {
+                send_signal_to_child(self.pid, "-KILL", true);
             }
         }
 
@@ -240,6 +260,12 @@ async fn spawn_and_wait_for_server(
         command.env("CODEDEN_NO_SWITCH", "1");
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
     let child = command.spawn().with_context(|| {
         format!(
             "failed to spawn local Desk server ({} {})",
@@ -248,6 +274,9 @@ async fn spawn_and_wait_for_server(
         )
     })?;
 
+    #[cfg(unix)]
+    let mut managed = ManagedDeskServer::from_group_child(child);
+    #[cfg(not(unix))]
     let mut managed = ManagedDeskServer::from_child(child);
     let deadline = Instant::now() + timeout;
 
@@ -626,12 +655,17 @@ fn format_log_tail_suffix(tail: &str) -> String {
 }
 
 #[cfg(unix)]
-fn send_sigterm_to_child(pid: u32) {
+fn send_signal_to_child(pid: u32, signal: &str, use_process_group: bool) {
     if pid <= 1 {
         return;
     }
+    let target = if use_process_group {
+        format!("-{pid}")
+    } else {
+        pid.to_string()
+    };
     let _ = Command::new("/bin/kill")
-        .args(["-TERM", &pid.to_string()])
+        .args([signal, &target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

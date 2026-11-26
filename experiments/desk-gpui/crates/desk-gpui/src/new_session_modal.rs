@@ -190,12 +190,18 @@ impl NewSessionModal {
         }
         match ks.key.as_str() {
             "escape" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 self.state.composer.unmark_text();
                 (self.on_close)();
                 cx.stop_propagation();
                 cx.notify();
             }
             "enter" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 if ks.modifiers.shift {
                     self.state.composer.insert_newline();
                 } else {
@@ -205,33 +211,51 @@ impl NewSessionModal {
                 cx.notify();
             }
             "backspace" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 if self.state.composer.backspace() {
                     cx.stop_propagation();
                     cx.notify();
                 }
             }
             "delete" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 if self.state.composer.delete() {
                     cx.stop_propagation();
                     cx.notify();
                 }
             }
             "left" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 self.state.composer.move_left();
                 cx.stop_propagation();
                 cx.notify();
             }
             "right" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 self.state.composer.move_right();
                 cx.stop_propagation();
                 cx.notify();
             }
             "home" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 self.state.composer.move_home();
                 cx.stop_propagation();
                 cx.notify();
             }
             "end" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 self.state.composer.move_end();
                 cx.stop_propagation();
                 cx.notify();

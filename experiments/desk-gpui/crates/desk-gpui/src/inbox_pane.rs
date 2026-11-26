@@ -336,6 +336,7 @@ impl Render for InboxPane {
         }
 
         let header = div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -382,6 +383,7 @@ impl Render for InboxPane {
         if let Some(err) = &self.error_message {
             root = root.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(24.0))
                     .py(px(8.0))
                     .bg(danger_bg)
@@ -420,7 +422,7 @@ impl Render for InboxPane {
                     .text_color(rgb(palette.fg3))
                     .child("선택한 필터에 맞는 항목이 없습니다.")
             } else {
-                div().flex_1().size_full().px(px(24.0)).pb(px(16.0)).child(
+                div().flex_1().min_h_0().w_full().px(px(24.0)).pb(px(16.0)).child(
                     uniform_list(
                         "inbox-items-list",
                         filtered_count,
@@ -521,6 +523,7 @@ fn render_inbox_detail(
 
     let authority_box = div()
         .relative()
+        .flex_shrink_0()
         .overflow_hidden()
         .p(px(13.0))
         .rounded(px(radius::LG))
@@ -563,6 +566,7 @@ fn render_inbox_detail(
         ));
 
     let bot_prose_box = div()
+        .flex_shrink_0()
         .p(px(13.0))
         .rounded(px(radius::LG))
         .bg(palette.bot_prose_bg())
@@ -603,6 +607,7 @@ fn render_inbox_detail(
         .gap(px(14.0))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_start()
                 .justify_between()
@@ -677,6 +682,7 @@ fn render_inbox_detail(
         .child(bot_prose_box)
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))

@@ -153,7 +153,7 @@ impl RealtimeClient {
         };
 
         let (state_tx, state_rx) = watch::channel(initial_state);
-        let (notice_tx, _) = broadcast::channel(128);
+        let (notice_tx, _) = broadcast::channel(1024);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let _ = notice_tx.send(RealtimeNotice::SnapshotLoaded { seq: initial_seq });
