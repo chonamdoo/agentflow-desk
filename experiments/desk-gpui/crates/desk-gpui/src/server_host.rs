@@ -2,25 +2,35 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use desk_protocol::{DiscoveredDesk, discover_local_desk, resolve_desk_home};
+use desk_protocol::{
+    DeskClient, DiscoveredDesk, ProcessIdentity, discover_local_desk,
+    inspect_process as inspect_os_process, resolve_desk_home,
+};
+use serde::{Deserialize, Serialize};
 
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SIGKILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
+const RECOVERY_TERM_GRACE: Duration = Duration::from_secs(3);
+const RECOVERY_KILL_GRACE: Duration = Duration::from_secs(2);
+const RECOVERY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const LOG_FILENAME: &str = "gpui-server.log";
 const LOG_ROTATE_LIMIT_BYTES: u64 = 5 * 1024 * 1024;
 const LOG_TAIL_MAX_LINES: usize = 40;
 const LOG_TAIL_MAX_BYTES: usize = 4096;
-const DEFAULT_SERVER_PORT: &str = "4317";
+const DEFAULT_SERVER_PORT: u16 = 4317;
+const PORT_CANDIDATES: [u16; 2] = [DEFAULT_SERVER_PORT, 0];
 
 #[cfg(windows)]
 const NODE_EXE_NAME: &str = "node.exe";
@@ -56,6 +66,7 @@ pub struct ManagedDeskServer {
     pid: u32,
     grace_period: Duration,
     owns_process_group: bool,
+    home_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for ManagedDeskServer {
@@ -68,25 +79,16 @@ impl fmt::Debug for ManagedDeskServer {
 }
 
 impl ManagedDeskServer {
-    #[cfg(not(unix))]
-    fn from_child(child: Child) -> Self {
-        Self::from_child_with_options(child, SHUTDOWN_GRACE_PERIOD, false)
-    }
-
-    #[cfg(unix)]
-    fn from_group_child(child: Child) -> Self {
-        Self::from_child_with_options(child, SHUTDOWN_GRACE_PERIOD, true)
-    }
-
     #[cfg(test)]
     fn from_child_with_grace(child: Child, grace_period: Duration) -> Self {
-        Self::from_child_with_options(child, grace_period, false)
+        Self::from_child_with_options(child, grace_period, false, None)
     }
 
     fn from_child_with_options(
         child: Child,
         grace_period: Duration,
         owns_process_group: bool,
+        home_dir: Option<PathBuf>,
     ) -> Self {
         let pid = child.id();
         Self {
@@ -94,6 +96,7 @@ impl ManagedDeskServer {
             pid,
             grace_period,
             owns_process_group,
+            home_dir,
         }
     }
 
@@ -107,7 +110,11 @@ impl ManagedDeskServer {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        let home_dir = self.home_dir.take();
         if matches!(child.try_wait(), Ok(Some(_))) {
+            if let Some(home) = &home_dir {
+                clear_desktop_backend_record(home, Some(self.pid));
+            }
             return;
         }
         if self.pid <= 1 {
@@ -118,6 +125,9 @@ impl ManagedDeskServer {
         {
             send_signal_to_child(self.pid, "-TERM", self.owns_process_group);
             if wait_for_exit(&mut child, self.grace_period) {
+                if let Some(home) = &home_dir {
+                    clear_desktop_backend_record(home, Some(self.pid));
+                }
                 return;
             }
             if self.owns_process_group {
@@ -127,6 +137,9 @@ impl ManagedDeskServer {
 
         let _ = child.kill();
         let _ = wait_for_exit(&mut child, SIGKILL_REAP_TIMEOUT);
+        if let Some(home) = &home_dir {
+            clear_desktop_backend_record(home, Some(self.pid));
+        }
     }
 
     fn try_wait_exit(&mut self) -> Result<Option<ExitStatus>> {
@@ -138,6 +151,9 @@ impl ManagedDeskServer {
             .context("failed to inspect local Desk server child status")?;
         if status.is_some() {
             self.child = None;
+            if let Some(home) = &self.home_dir {
+                clear_desktop_backend_record(home, Some(self.pid));
+            }
         }
         Ok(status)
     }
@@ -147,6 +163,234 @@ impl Drop for ManagedDeskServer {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Persisted identity of a GPUI-spawned Desk server stored in `<home>/desktop/backend.json` (`0o600`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopBackendRecord {
+    pub pid: u32,
+    pub start_time: String,
+    pub port: u16,
+    pub home: PathBuf,
+    pub entry: PathBuf,
+    pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command_line: String,
+}
+
+/// Result of attempting to recover an orphaned GPUI-managed Desk server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    None,
+    CleanedStale { pid: u32 },
+    Healthy { pid: u32, port: u16 },
+    RefusedMismatch { pid: u32 },
+    Recovered { pid: u32, signal: &'static str },
+    StillAlive { pid: u32 },
+}
+
+/// Tuning options for [`recover_orphaned_backend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryOptions {
+    pub term_grace: Duration,
+    pub kill_grace: Duration,
+    pub poll_interval: Duration,
+}
+
+impl Default for RecoveryOptions {
+    fn default() -> Self {
+        Self {
+            term_grace: RECOVERY_TERM_GRACE,
+            kill_grace: RECOVERY_KILL_GRACE,
+            poll_interval: RECOVERY_POLL_INTERVAL,
+        }
+    }
+}
+
+/// Guard owning the Unix `SIGTERM`/`SIGINT` cleanup watcher thread.
+pub struct TerminationSignalGuard {
+    #[cfg(unix)]
+    handle: Option<signal_hook::iterator::Handle>,
+    #[cfg(unix)]
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for TerminationSignalGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(handle) = self.handle.take() {
+                handle.close();
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+/// Installs a `SIGTERM`/`SIGINT` cleanup handler on Unix that invokes `on_terminate` once
+/// (for example `shutdown_managed_server()`) before re-raising the default signal action.
+pub fn install_termination_signal_handler<F>(on_terminate: F) -> Result<TerminationSignalGuard>
+where
+    F: FnOnce() + Send + 'static,
+{
+    #[cfg(unix)]
+    {
+        use signal_hook::consts::signal::{SIGINT, SIGTERM};
+        install_signal_cleanup_for(&[SIGTERM, SIGINT], true, on_terminate)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = on_terminate;
+        Ok(TerminationSignalGuard {})
+    }
+}
+
+#[cfg(unix)]
+fn install_signal_cleanup_for<F>(
+    signals_to_watch: &[std::ffi::c_int],
+    emulate_default: bool,
+    on_terminate: F,
+) -> Result<TerminationSignalGuard>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let mut signals = signal_hook::iterator::Signals::new(signals_to_watch)
+        .context("failed to register termination signal handler")?;
+    let handle = signals.handle();
+    let once = Once::new();
+    let triggered = Arc::new(AtomicBool::new(false));
+    let triggered_clone = triggered.clone();
+    let mut callback = Some(on_terminate);
+
+    let thread = thread::Builder::new()
+        .name("desk-signal-guard".to_string())
+        .spawn(move || {
+            if let Some(sig) = signals.forever().next() {
+                triggered_clone.store(true, Ordering::SeqCst);
+                once.call_once(|| {
+                    if let Some(cb) = callback.take() {
+                        cb();
+                    }
+                });
+                if emulate_default {
+                    let _ = signal_hook::low_level::emulate_default_handler(sig);
+                }
+            }
+        })
+        .context("failed to spawn termination signal watcher thread")?;
+
+    Ok(TerminationSignalGuard {
+        handle: Some(handle),
+        thread: Some(thread),
+    })
+}
+
+/// Returns `<home>/desktop/backend.json`.
+pub fn desktop_backend_path(home_dir: &Path) -> PathBuf {
+    home_dir.join("desktop").join("backend.json")
+}
+
+/// Inspects a running OS process (`uid`, `state`, `start_time`, `command_line`).
+pub fn inspect_process(pid: u32) -> Option<ProcessIdentity> {
+    inspect_os_process(pid).ok().flatten()
+}
+
+/// Reads and parses `<home>/desktop/backend.json` if present and valid.
+pub fn read_desktop_backend_record(home_dir: &Path) -> Option<DesktopBackendRecord> {
+    let raw = fs::read_to_string(desktop_backend_path(home_dir)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Atomically writes `<home>/desktop/backend.json` with `0o600` permissions.
+pub fn write_desktop_backend_record(home_dir: &Path, record: &DesktopBackendRecord) -> Result<()> {
+    let dest = desktop_backend_path(home_dir);
+    let desktop_dir = dest
+        .parent()
+        .context("desktop/backend.json missing parent directory")?;
+    fs::create_dir_all(desktop_dir)
+        .with_context(|| format!("failed to create desktop dir {}", desktop_dir.display()))?;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = desktop_dir.join(format!("backend.json.{}.{nonce}.tmp", std::process::id()));
+    let payload = format!(
+        "{}\n",
+        serde_json::to_string_pretty(record).context("failed to serialize backend.json")?
+    );
+
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .with_context(|| format!("failed to create temp backend file {}", tmp.display()))?;
+    if let Err(err) = write_and_restrict_backend_file(&mut file, &tmp, &payload) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    fs::rename(&tmp, &dest)
+        .with_context(|| format!("failed to persist {}", dest.display()))?;
+    Ok(())
+}
+
+fn write_and_restrict_backend_file(file: &mut File, path: &Path, payload: &str) -> Result<()> {
+    file.write_all(payload.as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set 0o600 on {}", path.display()))?;
+    }
+    file.sync_all()
+        .with_context(|| format!("failed to sync {}", path.display()))?;
+    Ok(())
+}
+
+/// Removes `<home>/desktop/backend.json`, preserving records owned by a newer PID when `expected_pid` is given.
+pub fn clear_desktop_backend_record(home_dir: &Path, expected_pid: Option<u32>) {
+    if let Some(pid) = expected_pid
+        && let Some(current) = read_desktop_backend_record(home_dir)
+        && current.pid != pid
+    {
+        return;
+    }
+    let _ = fs::remove_file(desktop_backend_path(home_dir));
+}
+
+/// Inspects `pid` and persists `<home>/desktop/backend.json` (`0o600`).
+pub fn record_desktop_backend(
+    home_dir: &Path,
+    pid: u32,
+    port: u16,
+    entry: &Path,
+) -> Result<Option<DesktopBackendRecord>> {
+    if is_protected_pid(pid) {
+        return Ok(None);
+    }
+    let Some(identity) = inspect_process(pid) else {
+        return Ok(None);
+    };
+    let record = DesktopBackendRecord {
+        pid,
+        start_time: identity.start_time,
+        port,
+        home: absolutize_or_canonical(home_dir),
+        entry: absolutize_or_canonical(entry),
+        recorded_at: current_utc_iso8601(),
+        command_line: identity.command_line,
+    };
+    write_desktop_backend_record(home_dir, &record)?;
+    Ok(Some(record))
 }
 
 /// Resolves the Node.js binary used to launch the standalone Desk server.
@@ -205,23 +449,62 @@ pub async fn ensure_local_desk_running(
 
     let home_dir = resolve_desk_home(opts.home.as_deref())
         .context("failed to resolve AgentFlow Desk home directory")?;
+    match recover_orphaned_backend(&home_dir, RecoveryOptions::default()).await {
+        RecoveryOutcome::Healthy { .. } => {
+            if let Ok(discovered) = discover_local_desk(Some(&home_dir)).await {
+                return Ok((discovered, None));
+            }
+        }
+        RecoveryOutcome::StillAlive { pid } => {
+            bail!(
+                "orphaned Desk server pid {pid} in {} refused to exit during recovery",
+                home_dir.display()
+            );
+        }
+        RecoveryOutcome::None
+        | RecoveryOutcome::CleanedStale { .. }
+        | RecoveryOutcome::RefusedMismatch { .. }
+        | RecoveryOutcome::Recovered { .. } => {}
+    }
+
     let node_bin = resolve_node_binary(opts.node_bin.as_deref())?;
     let server_entry = resolve_server_entry(opts.server_entry.as_deref())?;
 
-    spawn_and_wait_for_server(
+    spawn_and_wait_for_server_with_ports(
         &home_dir,
         &node_bin,
         &server_entry,
+        &PORT_CANDIDATES,
         STARTUP_TIMEOUT,
         STARTUP_POLL_INTERVAL,
     )
     .await
 }
 
+#[cfg(test)]
 async fn spawn_and_wait_for_server(
     home_dir: &Path,
     node_bin: &Path,
     server_entry: &Path,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<(DiscoveredDesk, Option<ManagedDeskServer>)> {
+    spawn_and_wait_for_server_with_ports(
+        home_dir,
+        node_bin,
+        server_entry,
+        &PORT_CANDIDATES,
+        timeout,
+        poll_interval,
+    )
+    .await
+}
+
+async fn spawn_and_wait_for_server_with_ports(
+    home_dir: &Path,
+    node_bin: &Path,
+    server_entry: &Path,
+    ports: &[u16],
     timeout: Duration,
     poll_interval: Duration,
 ) -> Result<(DiscoveredDesk, Option<ManagedDeskServer>)> {
@@ -232,92 +515,132 @@ async fn spawn_and_wait_for_server(
         )
     })?;
 
-    let log_path = home_dir.join(LOG_FILENAME);
-    rotate_log_if_oversized(&log_path);
-    let (stdout_file, stderr_file, log_start_offset) = open_server_log(&log_path)?;
+    let candidates = if ports.is_empty() {
+        &PORT_CANDIDATES[..]
+    } else {
+        ports
+    };
 
-    let bundled_bin_dir = bundled_af_bin_dir(std::env::current_exe().ok().as_deref());
-    let enriched_path = build_server_path(
-        std::env::var_os("PATH").as_deref(),
-        bundled_bin_dir.as_deref(),
-        node_bin,
-    );
-    let args = build_server_args(server_entry, home_dir);
+    for (idx, &port) in candidates.iter().enumerate() {
+        let has_fallback = idx + 1 < candidates.len();
+        let log_path = home_dir.join(LOG_FILENAME);
+        rotate_log_if_oversized(&log_path);
+        let (stdout_file, stderr_file, log_start_offset) = open_server_log(&log_path)?;
 
-    let mut command = Command::new(node_bin);
-    command
-        .args(&args)
-        .env("AFDESK_HOME", home_dir)
-        .env("PATH", &enriched_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file));
+        let bundled_bin_dir = bundled_af_bin_dir(std::env::current_exe().ok().as_deref());
+        let enriched_path = build_server_path(
+            std::env::var_os("PATH").as_deref(),
+            bundled_bin_dir.as_deref(),
+            node_bin,
+        );
+        let args = build_server_args(server_entry, home_dir, port);
 
-    if std::env::var_os("CODEDEN_DEPS_INSTALLER").is_none() {
-        command.env("CODEDEN_DEPS_INSTALLER", "registry");
-    }
-    if std::env::var_os("CODEDEN_NO_SWITCH").is_none() {
-        command.env("CODEDEN_NO_SWITCH", "1");
-    }
+        let mut command = Command::new(node_bin);
+        command
+            .args(&args)
+            .env("AFDESK_HOME", home_dir)
+            .env("PATH", &enriched_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file));
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+        if std::env::var_os("CODEDEN_DEPS_INSTALLER").is_none() {
+            command.env("CODEDEN_DEPS_INSTALLER", "registry");
+        }
+        if std::env::var_os("CODEDEN_NO_SWITCH").is_none() {
+            command.env("CODEDEN_NO_SWITCH", "1");
+        }
 
-    let child = command.spawn().with_context(|| {
-        format!(
-            "failed to spawn local Desk server ({} {})",
-            node_bin.display(),
-            server_entry.display()
-        )
-    })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
 
-    #[cfg(unix)]
-    let mut managed = ManagedDeskServer::from_group_child(child);
-    #[cfg(not(unix))]
-    let mut managed = ManagedDeskServer::from_child(child);
-    let deadline = Instant::now() + timeout;
+        let child = command.spawn().with_context(|| {
+            format!(
+                "failed to spawn local Desk server ({} {})",
+                node_bin.display(),
+                server_entry.display()
+            )
+        })?;
 
-    loop {
-        if let Some(status) = managed.try_wait_exit()? {
-            if status.success()
-                && let Ok(discovered) = discover_local_desk(Some(home_dir)).await
-            {
-                return Ok((discovered, None));
+        #[cfg(unix)]
+        let mut managed = ManagedDeskServer::from_child_with_options(
+            child,
+            SHUTDOWN_GRACE_PERIOD,
+            true,
+            Some(home_dir.to_path_buf()),
+        );
+        #[cfg(not(unix))]
+        let mut managed = ManagedDeskServer::from_child_with_options(
+            child,
+            SHUTDOWN_GRACE_PERIOD,
+            false,
+            Some(home_dir.to_path_buf()),
+        );
+        let deadline = Instant::now() + timeout;
+        let mut retry_next_port = false;
+
+        loop {
+            if let Some(status) = managed.try_wait_exit()? {
+                if status.success()
+                    && let Ok(discovered) = discover_local_desk(Some(home_dir)).await
+                {
+                    return Ok((discovered, None));
+                }
+                let tail = read_log_tail(
+                    &log_path,
+                    log_start_offset,
+                    LOG_TAIL_MAX_LINES,
+                    LOG_TAIL_MAX_BYTES,
+                );
+                if has_fallback && is_port_in_use_failure(&tail) {
+                    retry_next_port = true;
+                    break;
+                }
+                bail!(
+                    "local Desk server exited early ({status}) before becoming ready (log: {}){}",
+                    log_path.display(),
+                    format_log_tail_suffix(&tail)
+                );
             }
-            let tail = read_log_tail(&log_path, log_start_offset, LOG_TAIL_MAX_LINES, LOG_TAIL_MAX_BYTES);
-            bail!(
-                "local Desk server exited early ({status}) before becoming ready (log: {}){}",
-                log_path.display(),
-                format_log_tail_suffix(&tail)
-            );
-        }
 
-        if let Ok(discovered) = discover_local_desk(Some(home_dir)).await {
-            if managed.try_wait_exit()?.is_some() {
-                return Ok((discovered, None));
+            if let Ok(discovered) = discover_local_desk(Some(home_dir)).await {
+                if managed.try_wait_exit()?.is_some() {
+                    return Ok((discovered, None));
+                }
+                let actual_port = discovered.config.base_url().port().unwrap_or(port);
+                let _ = record_desktop_backend(home_dir, managed.pid(), actual_port, server_entry);
+                return Ok((discovered, Some(managed)));
             }
-            return Ok((discovered, Some(managed)));
+
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let sleep_for = poll_interval.min(deadline.saturating_duration_since(now));
+            tokio::time::sleep(sleep_for).await;
         }
 
-        let now = Instant::now();
-        if now >= deadline {
-            break;
+        if retry_next_port {
+            continue;
         }
-        let sleep_for = poll_interval.min(deadline.saturating_duration_since(now));
-        tokio::time::sleep(sleep_for).await;
+
+        managed.shutdown();
+        let tail = read_log_tail(&log_path, log_start_offset, LOG_TAIL_MAX_LINES, LOG_TAIL_MAX_BYTES);
+        bail!(
+            "timed out after {}s waiting for local Desk server in {} (log: {}){}",
+            timeout.as_secs(),
+            home_dir.display(),
+            log_path.display(),
+            format_log_tail_suffix(&tail)
+        );
     }
 
-    managed.shutdown();
-    let tail = read_log_tail(&log_path, log_start_offset, LOG_TAIL_MAX_LINES, LOG_TAIL_MAX_BYTES);
     bail!(
-        "timed out after {}s waiting for local Desk server in {} (log: {}){}",
-        timeout.as_secs(),
-        home_dir.display(),
-        log_path.display(),
-        format_log_tail_suffix(&tail)
+        "failed to start local Desk server in {} on any candidate port",
+        home_dir.display()
     )
 }
 
@@ -466,19 +789,29 @@ fn resolve_server_entry_with(
     )
 }
 
-fn build_server_args(server_entry: &Path, home_dir: &Path) -> Vec<OsString> {
+fn build_server_args(server_entry: &Path, home_dir: &Path, port: u16) -> Vec<OsString> {
     let mut args = vec![server_entry.as_os_str().to_os_string()];
+    let port_str = port.to_string();
     if server_entry.file_name() == Some(OsStr::new("server.js")) {
         args.push(OsString::from("--home"));
         args.push(home_dir.as_os_str().to_os_string());
         args.push(OsString::from("--port"));
-        args.push(OsString::from(DEFAULT_SERVER_PORT));
+        args.push(OsString::from(port_str));
     } else {
         args.push(OsString::from("--no-open"));
         args.push(OsString::from("--home"));
         args.push(home_dir.as_os_str().to_os_string());
+        args.push(OsString::from("--port"));
+        args.push(OsString::from(port_str));
     }
     args
+}
+
+fn is_port_in_use_failure(log_tail: &str) -> bool {
+    let lower = log_tail.to_ascii_lowercase();
+    lower.contains("eaddrinuse")
+        || lower.contains("is in use")
+        || lower.contains("address already in use")
 }
 
 fn build_server_path(
@@ -728,6 +1061,338 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
     }
 }
 
+/// Detects and recovers an orphaned GPUI-managed Desk server recorded in `<home>/desktop/backend.json`.
+///
+/// Uses a 2s `/api/health` probe, verifies process identity (`start_time`, `command_line`, `--home`,
+/// `entry`) before any signal, and escalates `SIGTERM` -> bounded wait -> `SIGKILL` (with a second
+/// identity check before `SIGKILL` to guard against PID reuse).
+pub async fn recover_orphaned_backend(home_dir: &Path, opts: RecoveryOptions) -> RecoveryOutcome {
+    let deps = LiveRecoveryDeps;
+    recover_orphaned_backend_with(home_dir, opts, &deps).await
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerJsonPid {
+    pid: u32,
+}
+
+trait RecoveryDeps {
+    fn is_alive(&self, pid: u32) -> bool;
+    async fn probe_healthy(&self, port: u16) -> bool;
+    fn inspect(&self, pid: u32) -> Option<ProcessIdentity>;
+    fn send_signal(&self, pid: u32, signal: &'static str);
+    async fn sleep(&self, dur: Duration);
+}
+
+struct LiveRecoveryDeps;
+
+impl RecoveryDeps for LiveRecoveryDeps {
+    fn is_alive(&self, pid: u32) -> bool {
+        is_os_process_alive(pid)
+    }
+
+    async fn probe_healthy(&self, port: u16) -> bool {
+        let url = format!("http://127.0.0.1:{port}");
+        matches!(DeskClient::probe_health(&url).await, Ok(h) if h.ok)
+    }
+
+    fn inspect(&self, pid: u32) -> Option<ProcessIdentity> {
+        inspect_process(pid)
+    }
+
+    fn send_signal(&self, pid: u32, signal: &'static str) {
+        if is_protected_pid(pid) {
+            return;
+        }
+        #[cfg(unix)]
+        send_signal_to_child(pid, signal, false);
+        #[cfg(not(unix))]
+        {
+            let _ = (pid, signal);
+        }
+    }
+
+    async fn sleep(&self, dur: Duration) {
+        tokio::time::sleep(dur).await;
+    }
+}
+
+async fn recover_orphaned_backend_with<D: RecoveryDeps>(
+    home_dir: &Path,
+    opts: RecoveryOptions,
+    deps: &D,
+) -> RecoveryOutcome {
+    let Some(record) = read_desktop_backend_record(home_dir) else {
+        return RecoveryOutcome::None;
+    };
+
+    if is_protected_pid(record.pid) {
+        clear_desktop_backend_record(home_dir, None);
+        return RecoveryOutcome::RefusedMismatch { pid: record.pid };
+    }
+
+    if !deps.is_alive(record.pid) {
+        cleanup_recovered_locks(home_dir, record.pid);
+        return RecoveryOutcome::CleanedStale { pid: record.pid };
+    }
+
+    if deps.probe_healthy(record.port).await {
+        let live = deps.inspect(record.pid);
+        if verify_backend_identity(&record, home_dir, live.as_ref()) {
+            return RecoveryOutcome::Healthy {
+                pid: record.pid,
+                port: record.port,
+            };
+        }
+        clear_desktop_backend_record(home_dir, Some(record.pid));
+        return RecoveryOutcome::RefusedMismatch { pid: record.pid };
+    }
+
+    let live = deps.inspect(record.pid);
+    if !verify_backend_identity(&record, home_dir, live.as_ref()) {
+        clear_desktop_backend_record(home_dir, Some(record.pid));
+        return RecoveryOutcome::RefusedMismatch { pid: record.pid };
+    }
+
+    deps.send_signal(record.pid, "-TERM");
+    if wait_for_pid_exit(record.pid, opts.term_grace, opts.poll_interval, deps).await {
+        cleanup_recovered_locks(home_dir, record.pid);
+        return RecoveryOutcome::Recovered {
+            pid: record.pid,
+            signal: "SIGTERM",
+        };
+    }
+
+    let rechecked = deps.inspect(record.pid);
+    if !verify_backend_identity(&record, home_dir, rechecked.as_ref()) {
+        if !deps.is_alive(record.pid) {
+            cleanup_recovered_locks(home_dir, record.pid);
+            return RecoveryOutcome::Recovered {
+                pid: record.pid,
+                signal: "SIGTERM",
+            };
+        }
+        clear_desktop_backend_record(home_dir, Some(record.pid));
+        return RecoveryOutcome::RefusedMismatch { pid: record.pid };
+    }
+
+    deps.send_signal(record.pid, "-KILL");
+    if wait_for_pid_exit(record.pid, opts.kill_grace, opts.poll_interval, deps).await {
+        cleanup_recovered_locks(home_dir, record.pid);
+        return RecoveryOutcome::Recovered {
+            pid: record.pid,
+            signal: "SIGKILL",
+        };
+    }
+
+    RecoveryOutcome::StillAlive { pid: record.pid }
+}
+
+async fn wait_for_pid_exit<D: RecoveryDeps>(
+    pid: u32,
+    grace: Duration,
+    poll_interval: Duration,
+    deps: &D,
+) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        if !deps.is_alive(pid) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = poll_interval.max(Duration::from_millis(1));
+        deps.sleep(step.min(deadline.saturating_duration_since(now))).await;
+    }
+}
+
+fn cleanup_recovered_locks(home_dir: &Path, expected_pid: u32) {
+    clear_desktop_backend_record(home_dir, Some(expected_pid));
+    remove_matching_server_json(home_dir, expected_pid);
+    remove_matching_exclusive_lock(home_dir, expected_pid);
+}
+
+fn remove_matching_server_json(home_dir: &Path, expected_pid: u32) {
+    let path = home_dir.join("server.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    if let Ok(parsed) = serde_json::from_str::<ServerJsonPid>(&raw)
+        && parsed.pid == expected_pid
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn remove_matching_exclusive_lock(home_dir: &Path, expected_pid: u32) {
+    let path = home_dir.join("desk.server.lock");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let trimmed = raw.trim();
+    let parsed_pid = trimmed
+        .parse::<u32>()
+        .ok()
+        .or_else(|| serde_json::from_str::<ServerJsonPid>(trimmed).ok().map(|s| s.pid));
+    if parsed_pid == Some(expected_pid) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Verifies that a live process matches the persisted [`DesktopBackendRecord`] and expected home.
+pub fn verify_backend_identity(
+    record: &DesktopBackendRecord,
+    expected_home: &Path,
+    live: Option<&ProcessIdentity>,
+) -> bool {
+    if is_protected_pid(record.pid) {
+        return false;
+    }
+    if !paths_equivalent(&record.home, expected_home) {
+        return false;
+    }
+    let Some(live) = live else {
+        return false;
+    };
+    if live.state.starts_with('Z') {
+        return false;
+    }
+    if normalize_ws(&live.start_time) != normalize_ws(&record.start_time) {
+        return false;
+    }
+    if !record.command_line.trim().is_empty()
+        && normalize_ws(&live.command_line) != normalize_ws(&record.command_line)
+    {
+        return false;
+    }
+    let entry_matches = has_command_fragment(&live.command_line, &record.entry.to_string_lossy())
+        || fs::canonicalize(&record.entry)
+            .ok()
+            .is_some_and(|canon| has_command_fragment(&live.command_line, &canon.to_string_lossy()));
+    if !entry_matches {
+        return false;
+    }
+    if !has_home_arg(&live.command_line, &record.home, expected_home) {
+        return false;
+    }
+    if !has_command_fragment(&live.command_line, "--port") {
+        return false;
+    }
+    true
+}
+
+fn has_home_arg(command_line: &str, record_home: &Path, expected_home: &Path) -> bool {
+    let mut candidates = vec![
+        record_home.to_string_lossy().into_owned(),
+        expected_home.to_string_lossy().into_owned(),
+    ];
+    if let Ok(c) = fs::canonicalize(record_home) {
+        candidates.push(c.to_string_lossy().into_owned());
+    }
+    if let Ok(c) = fs::canonicalize(expected_home) {
+        candidates.push(c.to_string_lossy().into_owned());
+    }
+    candidates.into_iter().any(|home| {
+        has_command_fragment(command_line, &format!("--home {home}"))
+            || has_command_fragment(command_line, &format!("--home={home}"))
+    })
+}
+
+fn has_command_fragment(command_line: &str, fragment: &str) -> bool {
+    let hay = normalize_ws(command_line);
+    let needle = normalize_ws(fragment);
+    if needle.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = hay[offset..].find(&needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0 || hay.as_bytes()[start - 1] == b' ';
+        let after_ok = end == hay.len() || hay.as_bytes()[end] == b' ';
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn normalize_ws(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    let abs_a = absolutize_or_canonical(a);
+    let abs_b = absolutize_or_canonical(b);
+    abs_a == abs_b
+}
+
+fn absolutize_or_canonical(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn is_protected_pid(pid: u32) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    if pid == std::os::unix::process::parent_id() {
+        return true;
+    }
+    false
+}
+
+fn is_os_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        inspect_process(pid).is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn current_utc_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.000Z")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,7 +1615,7 @@ mod tests {
         let node_bin = root.join("node-dir/node");
         let home = root.join("desk-home");
 
-        let cli_args = build_server_args(Path::new("/tmp/desk-server/cli.js"), &home);
+        let cli_args = build_server_args(Path::new("/tmp/desk-server/cli.js"), &home, 4317);
         assert_eq!(
             cli_args,
             vec![
@@ -958,10 +1623,12 @@ mod tests {
                 OsString::from("--no-open"),
                 OsString::from("--home"),
                 home.as_os_str().to_os_string(),
+                OsString::from("--port"),
+                OsString::from("4317"),
             ]
         );
 
-        let server_args = build_server_args(Path::new("/tmp/desk-server/server.js"), &home);
+        let server_args = build_server_args(Path::new("/tmp/desk-server/server.js"), &home, 0);
         assert_eq!(
             server_args,
             vec![
@@ -969,7 +1636,7 @@ mod tests {
                 OsString::from("--home"),
                 home.as_os_str().to_os_string(),
                 OsString::from("--port"),
-                OsString::from("4317"),
+                OsString::from("0"),
             ]
         );
 
@@ -1104,5 +1771,473 @@ mod tests {
         assert_eq!(tightened_mode, 0o600);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backend_json_persists_with_0600_schema_and_respects_pid_guard() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("backend-json");
+        let home = root.join("desk home");
+        let rec = DesktopBackendRecord {
+            pid: 22222,
+            start_time: "Thu Nov 26 22:20:11 2026".to_string(),
+            port: 4317,
+            home: home.clone(),
+            entry: root.join("cli.js"),
+            recorded_at: "2026-11-26T22:20:12.000Z".to_string(),
+            command_line: format!(
+                "/usr/bin/node {} --no-open --home {} --port 4317",
+                root.join("cli.js").display(),
+                home.display()
+            ),
+        };
+        write_desktop_backend_record(&home, &rec).expect("write backend.json");
+
+        let path = desktop_backend_path(&home);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["pid"], 22222);
+        assert_eq!(raw["start_time"], "Thu Nov 26 22:20:11 2026");
+        assert_eq!(raw["port"], 4317);
+        assert_eq!(raw["home"], home.to_string_lossy().as_ref());
+        assert_eq!(raw["entry"], root.join("cli.js").to_string_lossy().as_ref());
+        assert_eq!(raw["recorded_at"], "2026-11-26T22:20:12.000Z");
+
+        clear_desktop_backend_record(&home, Some(11111));
+        assert_eq!(read_desktop_backend_record(&home), Some(rec.clone()));
+        clear_desktop_backend_record(&home, Some(22222));
+        assert!(read_desktop_backend_record(&home).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_backend_identity_rejects_mismatches_and_handles_spaces() {
+        let root = temp_dir("verify-id");
+        let home = root.join("My Desk Home");
+        fs::create_dir_all(&home).unwrap();
+        let entry = root.join("cli.js");
+        let cmd = format!(
+            "/usr/bin/node {} --no-open --home {} --port 4317",
+            entry.display(),
+            home.display()
+        );
+        let rec = DesktopBackendRecord {
+            pid: 424_242,
+            start_time: "Thu Nov 26 22:20:11 2026".to_string(),
+            port: 4317,
+            home: home.clone(),
+            entry: entry.clone(),
+            recorded_at: "2026-11-26T22:20:12.000Z".to_string(),
+            command_line: cmd.clone(),
+        };
+        let live = ProcessIdentity {
+            uid: 501,
+            state: "S".to_string(),
+            start_time: rec.start_time.clone(),
+            command_line: cmd.clone(),
+        };
+
+        assert!(verify_backend_identity(&rec, &home, Some(&live)));
+        assert!(!verify_backend_identity(&rec, &home, None));
+        assert!(!verify_backend_identity(
+            &rec,
+            &home,
+            Some(&ProcessIdentity {
+                start_time: "Thu Nov 26 22:20:12 2026".to_string(),
+                ..live.clone()
+            }),
+        ));
+        assert!(!verify_backend_identity(
+            &rec,
+            &home,
+            Some(&ProcessIdentity {
+                state: "Z".to_string(),
+                ..live.clone()
+            }),
+        ));
+        assert!(!verify_backend_identity(
+            &rec,
+            &root.join("Other Home"),
+            Some(&live),
+        ));
+        assert!(!verify_backend_identity(
+            &DesktopBackendRecord { pid: 1, ..rec.clone() },
+            &home,
+            Some(&live),
+        ));
+        assert!(!verify_backend_identity(
+            &DesktopBackendRecord {
+                pid: std::process::id(),
+                ..rec.clone()
+            },
+            &home,
+            Some(&live),
+        ));
+        assert!(!verify_backend_identity(
+            &rec,
+            &home,
+            Some(&ProcessIdentity {
+                command_line: format!("{cmd} 2"),
+                ..live
+            }),
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct FakeRecoveryDeps {
+        alive: std::sync::Mutex<Vec<bool>>,
+        healthy: bool,
+        identities: std::sync::Mutex<Vec<Option<ProcessIdentity>>>,
+        signals: std::sync::Mutex<Vec<(u32, &'static str)>>,
+    }
+
+    impl RecoveryDeps for FakeRecoveryDeps {
+        fn is_alive(&self, _pid: u32) -> bool {
+            let mut guard = self.alive.lock().unwrap();
+            if guard.len() > 1 {
+                guard.remove(0)
+            } else {
+                guard.first().copied().unwrap_or(false)
+            }
+        }
+
+        async fn probe_healthy(&self, _port: u16) -> bool {
+            self.healthy
+        }
+
+        fn inspect(&self, _pid: u32) -> Option<ProcessIdentity> {
+            let mut guard = self.identities.lock().unwrap();
+            if guard.len() > 1 {
+                guard.remove(0)
+            } else {
+                guard.first().cloned().flatten()
+            }
+        }
+
+        fn send_signal(&self, pid: u32, signal: &'static str) {
+            self.signals.lock().unwrap().push((pid, signal));
+        }
+
+        async fn sleep(&self, _dur: Duration) {}
+    }
+
+    #[tokio::test]
+    async fn recover_orphaned_backend_guards_protected_pids_stale_locks_and_toctou_reuse() {
+        let root = temp_dir("recover-guards");
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let entry = root.join("cli.js");
+        let cmd = format!(
+            "/usr/bin/node {} --no-open --home {} --port 4317",
+            entry.display(),
+            home.display()
+        );
+        let opts = RecoveryOptions {
+            term_grace: Duration::from_millis(20),
+            kill_grace: Duration::from_millis(20),
+            poll_interval: Duration::from_millis(5),
+        };
+
+        assert_eq!(
+            recover_orphaned_backend_with(
+                &home,
+                opts,
+                &FakeRecoveryDeps {
+                    alive: std::sync::Mutex::new(vec![false]),
+                    healthy: false,
+                    identities: std::sync::Mutex::new(vec![None]),
+                    signals: std::sync::Mutex::new(Vec::new()),
+                },
+            )
+            .await,
+            RecoveryOutcome::None
+        );
+
+        let rec = DesktopBackendRecord {
+            pid: 987_654,
+            start_time: "Thu Nov 26 22:20:11 2026".to_string(),
+            port: 4317,
+            home: home.clone(),
+            entry: entry.clone(),
+            recorded_at: "2026-11-26T22:20:12.000Z".to_string(),
+            command_line: cmd.clone(),
+        };
+
+        // Stale dead PID cleans backend.json + matching server.json + matching desk.server.lock.
+        write_desktop_backend_record(&home, &rec).unwrap();
+        fs::write(home.join("server.json"), r#"{"pid":987654}"#).unwrap();
+        fs::write(home.join("desk.server.lock"), "987654\n").unwrap();
+        let stale_res = recover_orphaned_backend_with(
+            &home,
+            opts,
+            &FakeRecoveryDeps {
+                alive: std::sync::Mutex::new(vec![false]),
+                healthy: false,
+                identities: std::sync::Mutex::new(vec![None]),
+                signals: std::sync::Mutex::new(Vec::new()),
+            },
+        )
+        .await;
+        assert_eq!(stale_res, RecoveryOutcome::CleanedStale { pid: 987_654 });
+        assert!(read_desktop_backend_record(&home).is_none());
+        assert!(!home.join("server.json").exists());
+        assert!(!home.join("desk.server.lock").exists());
+
+        // Protected PID is refused without signaling.
+        let protected = DesktopBackendRecord {
+            pid: std::process::id(),
+            ..rec.clone()
+        };
+        write_desktop_backend_record(&home, &protected).unwrap();
+        let protected_deps = FakeRecoveryDeps {
+            alive: std::sync::Mutex::new(vec![true]),
+            healthy: false,
+            identities: std::sync::Mutex::new(vec![Some(ProcessIdentity {
+                uid: 501,
+                state: "S".to_string(),
+                start_time: rec.start_time.clone(),
+                command_line: cmd.clone(),
+            })]),
+            signals: std::sync::Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            recover_orphaned_backend_with(&home, opts, &protected_deps).await,
+            RecoveryOutcome::RefusedMismatch {
+                pid: std::process::id()
+            }
+        );
+        assert!(protected_deps.signals.lock().unwrap().is_empty());
+
+        // TOCTOU PID reuse between SIGTERM and SIGKILL aborts SIGKILL escalation.
+        write_desktop_backend_record(&home, &rec).unwrap();
+        let toctou_deps = FakeRecoveryDeps {
+            alive: std::sync::Mutex::new(vec![true]),
+            healthy: false,
+            identities: std::sync::Mutex::new(vec![
+                Some(ProcessIdentity {
+                    uid: 501,
+                    state: "S".to_string(),
+                    start_time: rec.start_time.clone(),
+                    command_line: cmd.clone(),
+                }),
+                Some(ProcessIdentity {
+                    uid: 501,
+                    state: "S".to_string(),
+                    start_time: "Fri Nov 27 01:00:00 2026".to_string(),
+                    command_line: "/usr/bin/unrelated".to_string(),
+                }),
+            ]),
+            signals: std::sync::Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            recover_orphaned_backend_with(&home, opts, &toctou_deps).await,
+            RecoveryOutcome::RefusedMismatch { pid: 987_654 }
+        );
+        assert_eq!(
+            *toctou_deps.signals.lock().unwrap(),
+            vec![(987_654, "-TERM")]
+        );
+        assert!(read_desktop_backend_record(&home).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_orphaned_backend_escalates_hung_orphan_to_sigkill_and_cleans_locks() {
+        use std::io::{BufRead, BufReader};
+
+        let root = temp_dir("recover-live");
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let entry = root.join("cli.js");
+        let runner = root.join("hung-orphan.sh");
+        write_executable(
+            &runner,
+            "#!/bin/sh\ntrap '' TERM\necho ready\nread _unused\n",
+        );
+
+        let mut child = Command::new(&runner)
+            .args([
+                entry.to_string_lossy().as_ref(),
+                "--no-open",
+                "--home",
+                home.to_string_lossy().as_ref(),
+                "--port",
+                "1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn hung orphan");
+        let _stdin_keepalive = child.stdin.take();
+        let mut ready_line = String::new();
+        BufReader::new(child.stdout.take().expect("piped stdout"))
+            .read_line(&mut ready_line)
+            .expect("wait for trap ready");
+        assert_eq!(ready_line.trim(), "ready");
+        let pid = child.id();
+
+        let rec = record_desktop_backend(&home, pid, 1, &entry)
+            .expect("record backend")
+            .expect("process inspectable");
+        assert_eq!(rec.pid, pid);
+        fs::write(home.join("server.json"), format!(r#"{{"pid":{pid}}}"#)).unwrap();
+        fs::write(home.join("desk.server.lock"), format!("{pid}\n")).unwrap();
+
+        let outcome = recover_orphaned_backend(
+            &home,
+            RecoveryOptions {
+                term_grace: Duration::from_millis(200),
+                kill_grace: Duration::from_secs(2),
+                poll_interval: Duration::from_millis(25),
+            },
+        )
+        .await;
+        let _ = child.wait();
+
+        assert_eq!(
+            outcome,
+            RecoveryOutcome::Recovered {
+                pid,
+                signal: "SIGKILL"
+            }
+        );
+        assert!(read_desktop_backend_record(&home).is_none());
+        assert!(!home.join("server.json").exists());
+        assert!(!home.join("desk.server.lock").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_and_wait_for_server_falls_back_on_port_in_use_and_records_backend() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = temp_dir("port-fallback");
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let token = "b".repeat(48);
+        fs::write(home.join("install-token"), format!("{token}\n")).unwrap();
+
+        let health_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_port = health_listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = health_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"ok":true,"name":"agentflow","version":"0.7.8","uptimeSec":1}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let fake_entry = root.join("cli.js");
+        let fake_node = root.join("fake-node.sh");
+        let script = format!(
+            r#"#!/bin/sh
+port=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--port" ]; then
+    port="$arg"
+    break
+  fi
+  prev="$arg"
+done
+if [ "$port" = "4317" ]; then
+  echo "Port 4317 is in use. Try: codeden --port 4318" >&2
+  exit 1
+fi
+cat > "{home}/server.json" <<EOF
+{{"pid":$$,"port":{fallback_port},"version":"0.7.8","startedAt":"{started_at}"}}
+EOF
+trap 'exit 0' TERM INT
+while true; do sleep 1; done
+"#,
+            home = home.display(),
+            fallback_port = fallback_port,
+            started_at = current_utc_iso8601(),
+        );
+        write_executable(&fake_node, &script);
+        fs::write(&fake_entry, "// stub\n").unwrap();
+
+        let (discovered, managed_opt) = spawn_and_wait_for_server_with_ports(
+            &home,
+            &fake_node,
+            &fake_entry,
+            &[4317, 0],
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+        )
+        .await
+        .expect("fallback port 0 should succeed after 4317 EADDRINUSE");
+
+        let mut managed = managed_opt.expect("managed server handle expected");
+        assert_eq!(discovered.config.base_url().port(), Some(fallback_port));
+
+        let record = read_desktop_backend_record(&home).expect("backend.json recorded");
+        assert_eq!(record.pid, managed.pid());
+        assert_eq!(record.port, fallback_port);
+        assert_eq!(record.home, absolutize_or_canonical(&home));
+        assert_eq!(record.entry, absolutize_or_canonical(&fake_entry));
+        assert!(!record.start_time.is_empty());
+        assert!(!record.recorded_at.is_empty());
+        let mode = fs::metadata(desktop_backend_path(&home))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        managed.shutdown();
+        assert!(read_desktop_backend_record(&home).is_none());
+
+        server_task.abort();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn termination_signal_handler_invokes_cleanup_callback_on_signal() {
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = called.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let _guard = install_signal_cleanup_for(
+            &[signal_hook::consts::signal::SIGUSR1],
+            false,
+            move || {
+                called_clone.store(true, Ordering::SeqCst);
+                let _ = done_tx.send(());
+            },
+        )
+        .expect("install signal handler");
+
+        signal_hook::low_level::raise(signal_hook::consts::signal::SIGUSR1)
+            .expect("raise SIGUSR1");
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("signal callback should fire promptly");
+        assert!(called.load(Ordering::SeqCst));
     }
 }
