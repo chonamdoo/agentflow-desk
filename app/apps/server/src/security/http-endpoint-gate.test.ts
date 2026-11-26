@@ -273,4 +273,20 @@ describe("http-endpoint-gate", () => {
       targetRef: "aabbccdd11223344",
     });
   });
+
+  it("scrubs known and pattern-matched secrets straddling byte 512 before truncating", () => {
+    const knownKey = "opaque-secret-straddling-512-abcdef9876543210";
+    const knownInput = `${"p".repeat(500)} key=${knownKey} trailing`;
+    const scrubbedKnown = scrubUpstreamErrorText(knownInput, [knownKey]);
+    expect(scrubbedKnown.length).toBeLessThanOrEqual(512);
+    expect(scrubbedKnown).not.toContain(knownKey);
+    expect(scrubbedKnown).not.toContain(knownKey.slice(0, 8));
+
+    const patternKey = "sk-live-straddle512key1234567890abcdef";
+    const patternInput = `${"q".repeat(504)} ${patternKey} trailing`;
+    const scrubbedPattern = scrubUpstreamErrorText(patternInput);
+    expect(scrubbedPattern).toBe(REDACTED_UPSTREAM_ERROR_MESSAGE);
+    expect(scrubbedPattern).not.toContain("sk-live-");
+    expect(scrubbedPattern).not.toContain(patternKey.slice(0, 8));
+  });
 });

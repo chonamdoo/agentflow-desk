@@ -540,4 +540,132 @@ describe("http-text-executor", () => {
       await fixture.close();
     }
   });
+
+  it("caps non-JSON responses at maxJsonBytes so oversized non-JSON fails early", async () => {
+    const fixture = await startLoopbackServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("x".repeat(80 * 1024));
+    });
+
+    try {
+      const executor = createHttpTextBotModelExecutor({
+        secrets: new MemorySecretStore(),
+        settings: () => ({ providers: { httpEndpointHosts: [] } }),
+        maxJsonBytes: 64 * 1024,
+      });
+
+      await expect(
+        executor.execute({
+          bot: TEST_BOT,
+          binding: {
+            harness: "openai-compat",
+            model: "local",
+            authMode: "none",
+            endpoint: `${fixture.baseUrl}/v1`,
+          },
+          prompt: "Expect JSON only",
+        }),
+      ).rejects.toMatchObject({
+        code: "size_limit_exceeded",
+      });
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("refuses successful completions that echo the resolved API key", async () => {
+    const apiKey = "sk-venice-echo-check-secret-99887766";
+    let mode: "content" | "parts" | "metadata" = "content";
+
+    const fixture = await startLoopbackServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (mode === "content") {
+        res.end(
+          JSON.stringify({
+            model: "llama-3.3-70b",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: `Debug dump leaked key: ${apiKey}`,
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (mode === "parts") {
+        res.end(
+          JSON.stringify({
+            model: "llama-3.3-70b",
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: [
+                    { type: "text", text: `Prefix ${apiKey.slice(0, 12)}` },
+                    { type: "text", text: `${apiKey.slice(12)} suffix` },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          model: "llama-3.3-70b",
+          debug_auth: apiKey,
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "Normal looking answer",
+              },
+            },
+          ],
+        }),
+      );
+    });
+
+    try {
+      const secrets = new MemorySecretStore();
+      await secrets.set("provider.venice.apiKey", apiKey);
+
+      const executor = createHttpTextBotModelExecutor({
+        secrets,
+        settings: () => ({ providers: { httpEndpointHosts: [] } }),
+      });
+
+      for (const nextMode of ["content", "parts", "metadata"] as const) {
+        mode = nextMode;
+        let caught: unknown;
+        try {
+          await executor.execute({
+            bot: TEST_BOT,
+            binding: {
+              harness: "openai-compat",
+              model: "llama-3.3-70b",
+              authMode: "vault_ref",
+              endpoint: `${fixture.baseUrl}/v1`,
+              vaultRef: "vault:provider.venice.apiKey",
+            },
+            prompt: "Return text",
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(HttpTextExecutionError);
+        const err = caught as HttpTextExecutionError;
+        expect(err.code).toBe("provider_secret_echoed_in_response");
+        expect(err.message).not.toContain(apiKey);
+        expect(err.message).not.toContain("Debug dump");
+        expect(err.message).not.toContain("Normal looking answer");
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
 });

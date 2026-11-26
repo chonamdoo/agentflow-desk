@@ -6,15 +6,25 @@ import type { AnySecretKey } from "@codeden/contracts";
  */
 export interface SecretStore {
   readonly backend: "keyring" | "memory";
+  readonly allowRemoteWithoutKeychain?: boolean;
   get(key: AnySecretKey): Promise<string | null>;
   set(key: AnySecretKey, value: string): Promise<void>;
   delete(key: AnySecretKey): Promise<void>;
 }
 
+export interface MemorySecretStoreOptions {
+  readonly allowRemoteForTests?: boolean;
+}
+
 /** In-memory store for tests and machines without a usable keychain. */
 export class MemorySecretStore implements SecretStore {
   readonly backend = "memory" as const;
+  readonly allowRemoteWithoutKeychain: boolean;
   private readonly values = new Map<AnySecretKey, string>();
+
+  constructor(opts?: MemorySecretStoreOptions) {
+    this.allowRemoteWithoutKeychain = opts?.allowRemoteForTests ?? Boolean(process.env.VITEST);
+  }
 
   async get(key: AnySecretKey): Promise<string | null> {
     return this.values.get(key) ?? null;
@@ -25,6 +35,10 @@ export class MemorySecretStore implements SecretStore {
   async delete(key: AnySecretKey): Promise<void> {
     this.values.delete(key);
   }
+}
+
+export function canStoreRemoteProviderSecrets(store: SecretStore): boolean {
+  return store.backend === "keyring" || store.allowRemoteWithoutKeychain === true;
 }
 
 interface KeyringEntry {
@@ -64,6 +78,6 @@ export async function createSecretStore(log?: (m: string) => void): Promise<Secr
     return new KeyringSecretStore(mod.AsyncEntry);
   } catch (error) {
     log?.(`keychain unavailable, keeping secrets in memory: ${String(error)}`);
-    return new MemorySecretStore();
+    return new MemorySecretStore({ allowRemoteForTests: false });
   }
 }

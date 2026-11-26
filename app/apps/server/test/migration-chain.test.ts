@@ -1,7 +1,8 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { findMigrationsDir } from "../src/db/client";
+import { findMigrationsDir, openDatabase } from "../src/db/client";
 
 /** The parent drizzle-kit gives the first snapshot. */
 const ROOT = "00000000-0000-0000-0000-000000000000";
@@ -122,5 +123,117 @@ describe("migration snapshot chain", () => {
     expect(chainProblems([snap(B, ROOT), snap(A, B)])).toEqual([
       expect.stringContaining(`${A} is not newer than its parent ${B}`),
     ]);
+  });
+
+  it("migrates existing DBs with bots and route steps referencing provider_bindings without FK failures", () => {
+    const targetMigration = "20261126061435_http_media_bindings_and_route_params";
+    const fullMigrationsDir = findMigrationsDir();
+    const tmpRoot = mkdtempSync(join(tmpdir(), "af-migration-fk-"));
+    const preMigrationsDir = join(tmpRoot, "pre-migrations");
+    const dbPath = join(tmpRoot, "existing.db");
+
+    try {
+      const preFolders = readdirSync(fullMigrationsDir)
+        .filter((name) => /^\d{14}_/.test(name) && name < targetMigration)
+        .sort();
+      expect(preFolders.length).toBeGreaterThan(0);
+
+      for (const folder of preFolders) {
+        cpSync(join(fullMigrationsDir, folder), join(preMigrationsDir, folder), {
+          recursive: true,
+        });
+      }
+
+      const preDb = openDatabase(dbPath, preMigrationsDir);
+      try {
+        const now = 1_760_000_000_000;
+        preDb.client
+          .prepare(
+            `INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run("bind-existing-1", "claude-code", "claude-sonnet-4-6", "host_cli_login", null, null);
+        preDb.client
+          .prepare(
+            `INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, binding_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            "bot-existing-1",
+            "existing-bot",
+            "Existing Bot",
+            "specialist",
+            "Helper role",
+            "a".repeat(64),
+            "bind-existing-1",
+            now,
+            now,
+          );
+        preDb.client
+          .prepare(
+            `INSERT INTO bot_route_steps (bot_id, routine_key, seq, step_key, slot, binding_id, required_caps_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run("bot-existing-1", "", 1, "draft", "bot_draft", "bind-existing-1", "[]", now, now);
+      } finally {
+        preDb.close();
+      }
+
+      const upgraded = openDatabase(dbPath, fullMigrationsDir);
+      try {
+        const binding = upgraded.client
+          .prepare(
+            "SELECT binding_id, harness, model, adapter FROM provider_bindings WHERE binding_id = ?",
+          )
+          .get("bind-existing-1") as
+          | { binding_id: string; harness: string; model: string; adapter: string | null }
+          | undefined;
+        expect(binding).toEqual({
+          binding_id: "bind-existing-1",
+          harness: "claude-code",
+          model: "claude-sonnet-4-6",
+          adapter: null,
+        });
+
+        const bot = upgraded.client
+          .prepare("SELECT bot_id, binding_id FROM bots WHERE bot_id = ?")
+          .get("bot-existing-1") as { bot_id: string; binding_id: string } | undefined;
+        expect(bot).toEqual({
+          bot_id: "bot-existing-1",
+          binding_id: "bind-existing-1",
+        });
+
+        const step = upgraded.client
+          .prepare(
+            "SELECT bot_id, seq, step_key, binding_id, params_json FROM bot_route_steps WHERE bot_id = ?",
+          )
+          .get("bot-existing-1") as
+          | {
+              bot_id: string;
+              seq: number;
+              step_key: string;
+              binding_id: string;
+              params_json: string;
+            }
+          | undefined;
+        expect(step).toEqual({
+          bot_id: "bot-existing-1",
+          seq: 1,
+          step_key: "draft",
+          binding_id: "bind-existing-1",
+          params_json: "{}",
+        });
+
+        const fkPragma = upgraded.client.prepare("PRAGMA foreign_keys;").get() as {
+          foreign_keys: number;
+        };
+        expect(fkPragma.foreign_keys).toBe(1);
+        expect(upgraded.client.prepare("PRAGMA foreign_key_check;").all()).toEqual([]);
+      } finally {
+        upgraded.close();
+      }
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

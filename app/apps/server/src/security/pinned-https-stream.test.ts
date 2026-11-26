@@ -348,9 +348,12 @@ describe("pinned-https-stream", () => {
     }
   });
 
-  it("scrubs leaked API keys and URLs from upstream non-2xx error bodies", async () => {
+  it("never includes upstream error bodies or echoed secrets straddling byte 512 on non-2xx responses", async () => {
     const leakedProviderKey = "sk-live-upstreamleakedkey1234567890";
     const leakedCustomSecret = "custom-bearer-secret-xyz987654321";
+    const straddleSecret = "sk-live-straddleboundary512secret99887766";
+    const straddleBody500 = `${"a".repeat(504)}${straddleSecret} internal-stack-trace`;
+    const straddleBody400 = `${"b".repeat(504)}${straddleSecret} raw-upstream-validation-body`;
 
     const fixture = await startLoopbackServer((req, res) => {
       if (req.url === "/err-sk") {
@@ -365,6 +368,16 @@ describe("pinned-https-stream", () => {
       if (req.url === "/err-custom") {
         res.writeHead(502, { "Content-Type": "text/plain" });
         res.end(`Gateway failed with token ${leakedCustomSecret}`);
+        return;
+      }
+      if (req.url === "/err-straddle-500") {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.end(straddleBody500);
+        return;
+      }
+      if (req.url === "/err-straddle-400") {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end(straddleBody400);
         return;
       }
       res.writeHead(404);
@@ -383,9 +396,10 @@ describe("pinned-https-stream", () => {
       expect(errSk.code).toBe("upstream_http_error");
       expect(errSk.statusClass).toBe("client");
       expect(errSk.upstreamStatus).toBe(401);
+      expect(errSk.message).toBe("Upstream HTTP error 401");
+      expect(errSk.scrubbedDetail).toBeUndefined();
       expect(errSk.message).not.toContain(leakedProviderKey);
       expect(errSk.message).not.toContain("https://api.example.com");
-      expect(errSk.scrubbedDetail).not.toContain(leakedProviderKey);
       expect("cause" in errSk).toBe(false);
 
       let caughtCustom: unknown;
@@ -402,9 +416,109 @@ describe("pinned-https-stream", () => {
       expect(errCustom.code).toBe("upstream_http_error");
       expect(errCustom.statusClass).toBe("server");
       expect(errCustom.upstreamStatus).toBe(502);
+      expect(errCustom.message).toBe("Upstream HTTP error 502");
+      expect(errCustom.scrubbedDetail).toBeUndefined();
       expect(errCustom.message).not.toContain(leakedCustomSecret);
-      expect(errCustom.scrubbedDetail).not.toContain(leakedCustomSecret);
+
+      for (const [path, expectedStatus, expectedClass] of [
+        ["/err-straddle-500", 500, "server"],
+        ["/err-straddle-400", 400, "client"],
+      ] as const) {
+        let caughtStraddle: unknown;
+        try {
+          await pinnedHttpsRequest(`${fixture.baseUrl}${path}`, {
+            apiHost: `127.0.0.1:${fixture.port}`,
+            authorization: `Bearer ${straddleSecret}`,
+          });
+        } catch (err) {
+          caughtStraddle = err;
+        }
+        expect(caughtStraddle).toBeInstanceOf(HttpEndpointGateError);
+        const errStraddle = caughtStraddle as HttpEndpointGateError;
+        expect(errStraddle.code).toBe("upstream_http_error");
+        expect(errStraddle.statusClass).toBe(expectedClass);
+        expect(errStraddle.upstreamStatus).toBe(expectedStatus);
+        expect(errStraddle.message).toBe(`Upstream HTTP error ${expectedStatus}`);
+        expect(errStraddle.scrubbedDetail).toBeUndefined();
+        expect(errStraddle.message).not.toContain(straddleSecret.slice(0, 8));
+        expect(errStraddle.message).not.toContain("internal-stack-trace");
+        expect(errStraddle.message).not.toContain("raw-upstream-validation-body");
+        expect(errStraddle.message).not.toContain("aaaaaaaa");
+        expect(errStraddle.message).not.toContain("bbbbbbbb");
+      }
     } finally {
+      await fixture.close();
+    }
+  });
+
+  it("enforces a single deadline and AbortSignal across DNS lookup through transfer", async () => {
+    const timers: NodeJS.Timeout[] = [];
+    const recorded: PinnedTransportRequest[] = [];
+    const fixture = await startLoopbackServer((_req, res) => {
+      const t = setTimeout(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        }
+      }, 90);
+      t.unref();
+      timers.push(t);
+    });
+
+    const hangingDns: DnsResolveAll = () => new Promise(() => undefined);
+
+    try {
+      await expect(
+        pinnedHttpsRequest("https://api.example.com/v1/jobs", {
+          allowedHosts: ["api.example.com"],
+          timeoutMs: 60,
+          ssrfOptions: { resolveAll: hangingDns },
+          transport: createLoopbackProxyTransport(fixture.port, recorded),
+        }),
+      ).rejects.toMatchObject({
+        code: "transfer_timeout",
+        statusClass: "aborted",
+      });
+      expect(recorded).toHaveLength(0);
+
+      const ac = new AbortController();
+      const abortTimer = setTimeout(() => ac.abort(), 30);
+      timers.push(abortTimer);
+
+      await expect(
+        downloadExternal("https://cdn.example.net/output.mp4", {
+          apiHost: "api.example.com",
+          timeoutMs: 5_000,
+          signal: ac.signal,
+          ssrfOptions: { resolveAll: hangingDns },
+          transport: createLoopbackProxyTransport(fixture.port, recorded),
+        }),
+      ).rejects.toMatchObject({
+        code: "transfer_aborted",
+        statusClass: "aborted",
+      });
+      expect(recorded).toHaveLength(0);
+
+      const slowDns: DnsResolveAll = () =>
+        new Promise((resolve) => {
+          const t = setTimeout(() => resolve([{ address: "93.184.216.34", family: 4 }]), 60);
+          t.unref();
+          timers.push(t);
+        });
+
+      await expect(
+        pinnedHttpsRequest("https://api.example.com/v1/jobs", {
+          allowedHosts: ["api.example.com"],
+          timeoutMs: 110,
+          ssrfOptions: { resolveAll: slowDns },
+          transport: createLoopbackProxyTransport(fixture.port, recorded),
+        }),
+      ).rejects.toMatchObject({
+        code: "transfer_timeout",
+        statusClass: "aborted",
+      });
+    } finally {
+      for (const t of timers) clearTimeout(t);
       await fixture.close();
     }
   });

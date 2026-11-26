@@ -296,12 +296,8 @@ export function scrubUpstreamErrorText(
   if (cleanedControl.length === 0) {
     return REDACTED_UPSTREAM_ERROR_MESSAGE;
   }
-  const bounded =
-    cleanedControl.length > MAX_SCRUBBED_ERROR_DETAIL_CHARS
-      ? cleanedControl.slice(0, MAX_SCRUBBED_ERROR_DETAIL_CHARS)
-      : cleanedControl;
 
-  const withoutUrls = bounded.replace(URL_IN_TEXT_RE, "[REDACTED_URL]");
+  const withoutUrls = cleanedControl.replace(URL_IN_TEXT_RE, "[REDACTED_URL]");
   const scrubbed =
     knownSecrets.length > 0 ? scrubSecretsFromText(withoutUrls, knownSecrets).text : withoutUrls;
 
@@ -316,7 +312,9 @@ export function scrubUpstreamErrorText(
     }
   }
 
-  return scrubbed;
+  return scrubbed.length > MAX_SCRUBBED_ERROR_DETAIL_CHARS
+    ? scrubbed.slice(0, MAX_SCRUBBED_ERROR_DETAIL_CHARS)
+    : scrubbed;
 }
 
 export function assertVitestNetworkGuardrail(input: {

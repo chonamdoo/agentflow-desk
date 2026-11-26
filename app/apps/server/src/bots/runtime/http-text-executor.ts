@@ -253,6 +253,43 @@ function parseChatCompletionResponse(
   };
 }
 
+function containsEchoedSecret(value: unknown, secret: string): boolean {
+  if (typeof value === "string") {
+    return value.includes(secret);
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsEchoedSecret(item, secret));
+  }
+  if (isPlainRecord(value)) {
+    for (const [key, nested] of Object.entries(value)) {
+      if (key.includes(secret) || containsEchoedSecret(nested, secret)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function assertNoEchoedApiKey(
+  rawBody: unknown,
+  completionOutput: string,
+  apiKey: string | null,
+): void {
+  if (apiKey === null) return;
+  const candidates = new Set<string>();
+  if (apiKey.length >= 8) candidates.add(apiKey);
+  const trimmed = apiKey.trim();
+  if (trimmed.length >= 8) candidates.add(trimmed);
+  for (const candidate of candidates) {
+    if (completionOutput.includes(candidate) || containsEchoedSecret(rawBody, candidate)) {
+      throw new HttpTextExecutionError(
+        "provider_secret_echoed_in_response",
+        "Provider response echoed a configured API key and was refused",
+      );
+    }
+  }
+}
+
 function removeUnexpectedTempFile(tmpPath: string): void {
   try {
     rmSync(tmpPath, { force: true });
@@ -397,6 +434,7 @@ export function createHttpTextBotModelExecutor(
         allowLoopback: true,
         body: payload,
         maxJsonBytes,
+        maxBytes: maxJsonBytes,
         timeoutMs,
         signal: req.signal,
         knownSecrets,
@@ -412,7 +450,9 @@ export function createHttpTextBotModelExecutor(
         );
       }
 
-      return parseChatCompletionResponse(response.body, model);
+      const parsed = parseChatCompletionResponse(response.body, model);
+      assertNoEchoedApiKey(response.body, parsed.output, apiKey);
+      return parsed;
     } catch (err) {
       if (err instanceof HttpTextExecutionError || err instanceof ProviderSecretError) {
         throw err;

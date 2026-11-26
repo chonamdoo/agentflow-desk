@@ -1,4 +1,14 @@
-import { createReadStream, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import {
   AnySecretKey,
@@ -25,6 +35,7 @@ import { badRequest } from "../services/errors";
 import { buildDiffWalkthrough } from "../services/file-review/diff-walkthrough";
 import { listDirectories } from "../services/files/fs-browser";
 import { refreshProviderModels } from "../services/runner-port";
+import { canStoreRemoteProviderSecrets } from "../services/secrets";
 import { contentDisposition } from "./content-disposition";
 import { jsonBody, queryOf } from "./validate";
 
@@ -152,6 +163,52 @@ export function artifactRoutes(s: AppServices) {
 
 export interface SecretRoutesOptions {
   readonly listProviderSecretKeys?: () => readonly ProviderSecretKey[];
+  readonly registeredKeysFilePath?: string;
+}
+
+class ProviderSecretKeyRegistry {
+  private readonly keys = new Set<ProviderSecretKey>();
+
+  constructor(private readonly filePath?: string) {
+    this.loadFromDisk();
+  }
+
+  list(): ProviderSecretKey[] {
+    return [...this.keys].sort();
+  }
+
+  add(key: ProviderSecretKey): void {
+    if (this.keys.has(key)) return;
+    this.keys.add(key);
+    this.persistToDisk();
+  }
+
+  remove(key: ProviderSecretKey): void {
+    if (!this.keys.delete(key)) return;
+    this.persistToDisk();
+  }
+
+  private loadFromDisk(): void {
+    if (!this.filePath || !existsSync(this.filePath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as { keys?: unknown };
+      if (!Array.isArray(parsed.keys)) return;
+      for (const entry of parsed.keys) {
+        const valid = ProviderSecretKey.safeParse(entry);
+        if (valid.success) this.keys.add(valid.data);
+      }
+    } catch {
+      return;
+    }
+  }
+
+  private persistToDisk(): void {
+    if (!this.filePath) return;
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const tmpPath = `${this.filePath}.${randomUUID()}.tmp`;
+    writeFileSync(tmpPath, `${JSON.stringify({ keys: this.list() }, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmpPath, this.filePath);
+  }
 }
 
 function readReferencedProviderSecretKeys(s: AppServices): ProviderSecretKey[] {
@@ -197,6 +254,11 @@ function readReferencedProviderSecretKeys(s: AppServices): ProviderSecretKey[] {
 
 /** `/api/secrets`: which keychain secrets are set; set and delete. Values are never returned. */
 export function secretRoutes(s: AppServices, opts?: SecretRoutesOptions) {
+  const registeredKeysFilePath =
+    opts?.registeredKeysFilePath ??
+    (s.paths?.home ? join(s.paths.home, "provider-secret-keys.json") : undefined);
+  const registry = new ProviderSecretKeyRegistry(registeredKeysFilePath);
+
   const keyParam = (raw: string): AnySecretKey => {
     const key = AnySecretKey.safeParse(raw);
     if (!key.success) throw badRequest("Unknown secret", "unknown_secret");
@@ -207,10 +269,10 @@ export function secretRoutes(s: AppServices, opts?: SecretRoutesOptions) {
       const keys = await Promise.all(
         SecretKey.options.map(async (key) => ({ key, set: (await s.secrets.get(key)) !== null })),
       );
-      const rawProviderKeys = opts?.listProviderSecretKeys
+      const referencedProviderKeys = opts?.listProviderSecretKeys
         ? opts.listProviderSecretKeys()
         : readReferencedProviderSecretKeys(s);
-      const uniqueProviderKeys = [...new Set(rawProviderKeys)]
+      const uniqueProviderKeys = [...new Set([...referencedProviderKeys, ...registry.list()])]
         .filter((key): key is ProviderSecretKey => ProviderSecretKey.safeParse(key).success)
         .sort();
       const providerKeys = await Promise.all(
@@ -220,12 +282,33 @@ export function secretRoutes(s: AppServices, opts?: SecretRoutesOptions) {
       return c.json(body);
     })
     .put("/:key", jsonBody(SetSecretRequest), async (c) => {
-      await s.secrets.set(keyParam(c.req.param("key")), c.req.valid("json").value);
+      const key = keyParam(c.req.param("key"));
+      const parsedProviderKey = ProviderSecretKey.safeParse(key);
+      if (parsedProviderKey.success && !canStoreRemoteProviderSecrets(s.secrets)) {
+        return c.json(
+          {
+            error: {
+              code: "keychain_unavailable",
+              message: "OS keychain is required for provider API keys",
+            },
+          },
+          503,
+        );
+      }
+      await s.secrets.set(key, c.req.valid("json").value);
+      if (parsedProviderKey.success) {
+        registry.add(parsedProviderKey.data);
+      }
       s.images.invalidate();
       return c.json({ ok: true as const });
     })
     .delete("/:key", async (c) => {
-      await s.secrets.delete(keyParam(c.req.param("key")));
+      const key = keyParam(c.req.param("key"));
+      await s.secrets.delete(key);
+      const parsedProviderKey = ProviderSecretKey.safeParse(key);
+      if (parsedProviderKey.success) {
+        registry.remove(parsedProviderKey.data);
+      }
       s.images.invalidate();
       return c.json({ ok: true as const });
     });

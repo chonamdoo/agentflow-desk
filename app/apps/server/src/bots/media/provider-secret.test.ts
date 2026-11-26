@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { MemorySecretStore, type SecretStore } from "../../services/secrets";
+import {
+  canStoreRemoteProviderSecrets,
+  KeyringSecretStore,
+  MemorySecretStore,
+  type SecretStore,
+} from "../../services/secrets";
 import {
   ProviderSecretError,
   parseProviderVaultRef,
@@ -136,6 +141,51 @@ describe("provider-secret", () => {
         code: "secret_not_configured",
         secretKey: "provider.venice.apiKey",
       });
+    });
+
+    it("rejects memory fallback without allowRemoteForTests unless explicitly opted in", async () => {
+      const restrictedMemory = new MemorySecretStore({ allowRemoteForTests: false });
+      await restrictedMemory.set("provider.venice.apiKey", "sk-mem-fallback-blocked");
+
+      expect(canStoreRemoteProviderSecrets(restrictedMemory)).toBe(false);
+      expect(canStoreRemoteProviderSecrets(new MemorySecretStore())).toBe(true);
+      expect(
+        canStoreRemoteProviderSecrets(
+          new KeyringSecretStore(
+            class {
+              async getPassword() {
+                return null;
+              }
+              async setPassword() {
+                return undefined;
+              }
+              async deletePassword() {
+                return true;
+              }
+            },
+          ),
+        ),
+      ).toBe(true);
+
+      await expect(
+        resolveProviderApiKey(restrictedMemory, "vault:provider.venice.apiKey", {
+          required: true,
+        }),
+      ).rejects.toMatchObject({
+        code: "provider_keychain_unavailable",
+        secretKey: "provider.venice.apiKey",
+      });
+
+      await expect(
+        resolveProviderApiKey(restrictedMemory, "vault:provider.venice.apiKey", {
+          required: true,
+          allowInMemoryFallback: true,
+        }),
+      ).resolves.toBe("sk-mem-fallback-blocked");
+
+      await expect(
+        resolveProviderApiKey(restrictedMemory, null, { required: false }),
+      ).resolves.toBeNull();
     });
   });
 });
