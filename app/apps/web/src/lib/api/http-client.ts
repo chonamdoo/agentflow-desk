@@ -54,8 +54,10 @@ import {
   TranscriptSearchResponse,
   UpdateStatus,
 } from "@codeden/contracts";
+import { ProviderBindingSchema } from "@codeden/contracts/bots";
+import { z } from "zod";
 import { httpAutomationsApi } from "./automations-api";
-import type { CodeDenClient, SendMode } from "./client";
+import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpFactoryApi } from "./factory-api";
 import { createFetcher } from "./http";
 import {
@@ -73,6 +75,33 @@ import { RealtimeSocket } from "./realtime-socket";
 import { openTerminalSocket } from "./terminal-channel";
 import type { MentionCandidate } from "./types";
 import { httpUpdatesApi } from "./updates-api";
+
+const ProviderBindingsListResponse = z.object({
+  bindings: z.array(ProviderBindingSchema),
+});
+
+const ProviderBindingResponse = z.object({
+  binding: ProviderBindingSchema,
+});
+
+const BotRouteStepSlotSchema = z.enum(["bot_turn", "bot_draft", "bot_polish", "bot_media"]);
+
+const BotRouteStepRecordSchema = z.object({
+  botId: z.string(),
+  routineKey: z.string(),
+  seq: z.number().int(),
+  stepKey: z.string(),
+  slot: BotRouteStepSlotSchema,
+  bindingId: z.string(),
+  requiredCaps: z.array(z.string()),
+  paramsJson: z.string(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+const BotRouteStepsResponse = z.object({
+  steps: z.array(BotRouteStepRecordSchema),
+});
 
 const whenBusy: Record<SendMode, SendMessageRequestInit["whenBusy"]> = {
   send: "queue",
@@ -332,6 +361,38 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     voice: httpVoiceApi(http),
     orchestration: httpOrchestrationApi(http),
     github: httpGithubApi(http),
+
+    listProviderBindings: () =>
+      get("/bots/provider-bindings", (v) => ProviderBindingsListResponse.parse(v).bindings),
+    upsertProviderBinding: (bindingId, body) =>
+      call(
+        "PUT",
+        `/bots/provider-bindings/${enc(bindingId)}`,
+        {
+          bindingId,
+          harness: body.harness,
+          model: body.model,
+          authMode: body.authMode,
+          vaultRef: body.vaultRef ?? null,
+          endpoint: body.endpoint ?? null,
+          ...(body.adapter !== undefined ? { adapter: body.adapter } : {}),
+        },
+        (v) => ProviderBindingResponse.parse(v).binding,
+      ),
+    listBotRouteSteps: (botId, routineKey): Promise<BotRouteStepRecord[]> => {
+      const qs = routineKey ? `?${new URLSearchParams({ routineKey })}` : "";
+      return get(
+        `/bots/${enc(botId)}/route-steps${qs}`,
+        (v) => BotRouteStepsResponse.parse(v).steps,
+      );
+    },
+    setBotRouteSteps: (botId, body): Promise<BotRouteStepRecord[]> =>
+      call(
+        "PUT",
+        `/bots/${enc(botId)}/route-steps`,
+        body,
+        (v) => BotRouteStepsResponse.parse(v).steps,
+      ),
   };
 }
 

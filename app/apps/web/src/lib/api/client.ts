@@ -77,6 +77,7 @@ import type {
   UpdateStatus,
   UserInputInit,
 } from "@codeden/contracts";
+import type { ProviderBinding } from "@codeden/contracts/bots";
 import type { AutomationsApi } from "./automations-api";
 import type { FactoryApi } from "./factory-api";
 import type {
@@ -121,6 +122,44 @@ export interface InboxResolution {
   status?: "resolved" | "dismissed";
   response?: RuntimeResponse;
   note?: string;
+}
+
+export type BotRouteStepSlot = "bot_turn" | "bot_draft" | "bot_polish" | "bot_media";
+
+export interface BotRouteStepRecord {
+  readonly botId: string;
+  readonly routineKey: string;
+  readonly seq: number;
+  readonly stepKey: string;
+  readonly slot: BotRouteStepSlot;
+  readonly bindingId: string;
+  readonly requiredCaps: readonly string[];
+  readonly paramsJson: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface UpsertProviderBindingBody {
+  readonly harness: ProviderBinding["harness"];
+  readonly model: string;
+  readonly authMode: ProviderBinding["authMode"];
+  readonly vaultRef?: string | null;
+  readonly endpoint?: string | null;
+  readonly adapter?: string | null;
+}
+
+export interface SetBotRouteStepInput {
+  readonly seq: number;
+  readonly stepKey: string;
+  readonly slot: BotRouteStepSlot;
+  readonly bindingId: string;
+  readonly requiredCaps?: readonly string[];
+  readonly paramsJson?: string;
+}
+
+export interface SetBotRouteStepsBody {
+  readonly routineKey?: string;
+  readonly steps: readonly SetBotRouteStepInput[];
 }
 
 /**
@@ -359,4 +398,12 @@ export interface CodeDenClient {
   // Orchestration (§8) and GitHub (§9).
   readonly orchestration: OrchestrationApi;
   readonly github: GithubApi;
+
+  listProviderBindings(): Promise<ProviderBinding[]>;
+  upsertProviderBinding(
+    bindingId: string,
+    body: UpsertProviderBindingBody,
+  ): Promise<ProviderBinding>;
+  listBotRouteSteps(botId: string, routineKey?: string): Promise<BotRouteStepRecord[]>;
+  setBotRouteSteps(botId: string, body: SetBotRouteStepsBody): Promise<BotRouteStepRecord[]>;
 }

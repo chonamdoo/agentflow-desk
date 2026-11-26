@@ -4,7 +4,16 @@ import type { CodeDenClient } from "./client";
 import { createHttpClient } from "./http-client";
 import { createMockClient } from "./mock";
 
-export type { CodeDenClient, InboxResolution, SendMode } from "./client";
+export type {
+  BotRouteStepRecord,
+  BotRouteStepSlot,
+  CodeDenClient,
+  InboxResolution,
+  SendMode,
+  SetBotRouteStepInput,
+  SetBotRouteStepsBody,
+  UpsertProviderBindingBody,
+} from "./client";
 export { ApiRequestError } from "./http";
 
 /**

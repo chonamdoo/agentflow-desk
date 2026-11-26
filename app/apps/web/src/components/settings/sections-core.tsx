@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { AgentEnvironmentSettings } from "./agent-environment";
 import { CustomModelSettings } from "./custom-models";
+import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-endpoint-settings";
 import { ModelVisibilitySettings } from "./model-visibility";
 import { ProviderHistorySettings } from "./provider-history";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
@@ -313,6 +314,8 @@ export function ProviderSettings() {
       </SettingsSection>
       <ModelVisibilitySettings />
       <CustomModelSettings />
+      <HttpEndpointHostsSettings />
+      <ProviderSecretKeysSettings />
       <ProviderHistorySettings />
     </>
   );

@@ -1,10 +1,13 @@
-import type {
-  AgentConfigDiff,
-  AgentConfigFileContent,
-  AgentConfigLocator,
-  ImageEnginesResponse,
-  McpServerEntry,
-  SecretKey,
+import {
+  type AgentConfigDiff,
+  type AgentConfigFileContent,
+  type AgentConfigLocator,
+  type AnySecretKey,
+  type ImageEnginesResponse,
+  type McpServerEntry,
+  PROVIDER_SECRET_KEY_RE,
+  type ProviderSecretKey,
+  type SecretKey,
 } from "@codeden/contracts";
 import type { CodeDenClient } from "../client";
 import type { AgentConfigApi, ImagesApi, SecretsApi, VoiceApi } from "../feature-apis";
@@ -286,20 +289,34 @@ function mockVoice(): VoiceApi {
 }
 
 function mockSecrets(): SecretsApi {
-  const set = new Set<SecretKey>();
+  const builtInSet = new Set<SecretKey>();
+  const providerKeyStates = new Map<ProviderSecretKey, boolean>();
+  const isProviderKey = (key: AnySecretKey): key is ProviderSecretKey =>
+    PROVIDER_SECRET_KEY_RE.test(key);
   return {
     status: () =>
       delay({
         backend: "memory" as const,
         keys: (
           ["elevenlabs.apiKey", "openai.apiKey", "gemini.apiKey", "anthropic.apiKey"] as const
-        ).map((k) => ({ key: k, set: set.has(k) })),
+        ).map((k) => ({ key: k, set: builtInSet.has(k) })),
+        providerKeys: [...providerKeyStates.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, isSet]) => ({ key, set: isSet })),
       }),
     async set(k) {
-      set.add(k);
+      if (isProviderKey(k)) {
+        providerKeyStates.set(k, true);
+        return;
+      }
+      builtInSet.add(k);
     },
     async remove(k) {
-      set.delete(k);
+      if (isProviderKey(k)) {
+        providerKeyStates.set(k, false);
+        return;
+      }
+      builtInSet.delete(k);
     },
   };
 }

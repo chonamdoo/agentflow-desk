@@ -6,7 +6,13 @@ import {
   type SetupStatus,
   speechExcerpt,
 } from "@codeden/contracts";
-import type { CodeDenClient } from "../client";
+import {
+  BotMediaStepParamsSchema,
+  type ProviderBinding,
+  ProviderBindingSchema,
+  validateProviderEndpoint,
+} from "@codeden/contracts/bots";
+import type { BotRouteStepRecord, CodeDenClient } from "../client";
 import { mockAuthApi, mockNetworkApi } from "../network-api";
 import { mockUpdatesApi } from "../updates-api";
 import { mockTerminal } from "./channels";
@@ -72,11 +78,30 @@ type WorkbenchApi = Pick<
   | "openTerminal"
   | "artifactUrl"
   | "remoteImageUrl"
+  | "listProviderBindings"
+  | "upsertProviderBinding"
+  | "listBotRouteSteps"
+  | "setBotRouteSteps"
 >;
 
 /** Setup, workbench and agent-configuration parts of the mock client. */
 export function workbenchApi(world: MockWorld): WorkbenchApi {
   let codexFixed = false;
+  const providerBindings = new Map<string, ProviderBinding>([
+    [
+      "default-claude",
+      {
+        bindingId: "default-claude",
+        harness: "claude-code",
+        model: "claude-sonnet-4-6",
+        authMode: "host_cli_login",
+        vaultRef: null,
+        endpoint: null,
+      },
+    ],
+  ]);
+  const botRouteSteps = new Map<string, BotRouteStepRecord[]>();
+  const routeKey = (botId: string, routineKey?: string) => `${botId}\0${routineKey ?? "default"}`;
   // Claude Code support "installs" over ~2.5s so the setup screen shows its progress.
   let sdkInstallStarted: number | null = null;
   const sdkStatus = (): ClaudeSdkStatus => {
@@ -274,5 +299,70 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     artifactUrl: (id) => artifacts[id]?.() ?? generatedIllustration(id.length),
     // No server to fetch through in mock mode (dev only): the image loads directly.
     remoteImageUrl: (url) => delay(url),
+    listProviderBindings: () =>
+      delay([...providerBindings.values()].sort((a, b) => a.bindingId.localeCompare(b.bindingId))),
+    async upsertProviderBinding(bindingId, body) {
+      const parsed = ProviderBindingSchema.parse({
+        bindingId,
+        harness: body.harness,
+        model: body.model,
+        authMode: body.authMode,
+        vaultRef: body.vaultRef ?? null,
+        endpoint: body.endpoint ?? null,
+        ...(body.adapter !== undefined ? { adapter: body.adapter } : {}),
+      });
+      const endpointErr = validateProviderEndpoint(
+        parsed.harness,
+        parsed.endpoint,
+        world.snapshot.settings.providers.httpEndpointHosts,
+      );
+      if (endpointErr !== null) {
+        throw new Error(endpointErr);
+      }
+      providerBindings.set(bindingId, parsed);
+      return delay(parsed, 40);
+    },
+    listBotRouteSteps: (botId, routineKey) =>
+      delay(botRouteSteps.get(routeKey(botId, routineKey)) ?? [], 40),
+    async setBotRouteSteps(botId, body) {
+      const resolvedRoutineKey = body.routineKey?.trim() || "default";
+      const maxSeq = body.steps.reduce((acc, step) => Math.max(acc, step.seq), -1);
+      const now = Date.now();
+      const next: BotRouteStepRecord[] = body.steps
+        .map((step) => {
+          const binding = providerBindings.get(step.bindingId);
+          if (!binding) {
+            throw new Error(`Unknown provider binding '${step.bindingId}'`);
+          }
+          let normalizedParamsJson = step.paramsJson ?? "{}";
+          if (step.slot === "bot_media") {
+            if (binding.harness !== "http-media") {
+              throw new Error(`Route step slot 'bot_media' requires 'http-media' harness`);
+            }
+            const parsedParams = BotMediaStepParamsSchema.parse(JSON.parse(normalizedParamsJson));
+            if (parsedParams.kind === "video" && step.seq !== maxSeq) {
+              throw new Error("Queued video step must be the final step in the route");
+            }
+            normalizedParamsJson = JSON.stringify(parsedParams);
+          } else if (binding.harness === "http-media") {
+            throw new Error(`Text slot '${step.slot}' cannot use 'http-media' harness`);
+          }
+          return {
+            botId,
+            routineKey: resolvedRoutineKey,
+            seq: step.seq,
+            stepKey: step.stepKey,
+            slot: step.slot,
+            bindingId: step.bindingId,
+            requiredCaps: [...(step.requiredCaps ?? [])],
+            paramsJson: normalizedParamsJson,
+            createdAt: now,
+            updatedAt: now,
+          };
+        })
+        .sort((a, b) => a.seq - b.seq);
+      botRouteSteps.set(routeKey(botId, resolvedRoutineKey), next);
+      return delay(next, 40);
+    },
   };
 }

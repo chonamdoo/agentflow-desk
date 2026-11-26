@@ -9,6 +9,7 @@ import type {
   AgentConfigWriteRequest,
   AgentConfigWriteResponse,
   AgentSkillListResponse,
+  AnySecretKey,
   BrowserHistoryRequest,
   BrowserInput,
   BrowserNavigateResponse,
@@ -48,7 +49,6 @@ import type {
   Overview,
   ProjectStatus,
   RoleMessageResponse,
-  SecretKey,
   SecretsStatus,
   Session,
   SessionGithubResponse,
@@ -71,8 +71,6 @@ import type {
  * (§12.2), agent configuration (§12.4), image generation (§12.5), cloud voice (§11.3) and
  * keychain secrets. Shapes are the contracts' own.
  */
-
-// ------------------------------------------------------------------ session browser (§12.2)
 
 export type BrowserConnection = "connecting" | "open" | "closed";
 
@@ -131,8 +129,6 @@ export interface BrowserApi {
   devServers(probe?: number[]): Promise<DevServersResponse>;
 }
 
-// ------------------------------------------------------------------ agent configuration (§12.4)
-
 export interface AgentConfigApi {
   list(query: AgentConfigListQuery): Promise<AgentConfigListResponse>;
   read(locator: AgentConfigLocator): Promise<AgentConfigFileContent>;
@@ -167,8 +163,6 @@ export interface AgentConfigApi {
   loaded(sessionId: string): Promise<LoadedAgentConfig>;
 }
 
-// ------------------------------------------------------------------ images, voice, secrets
-
 export interface ImagesApi {
   engines(projectId?: string | null): Promise<ImageEnginesResponse>;
   test(req: ImageTestRequest): Promise<ImageTestResponse>;
@@ -191,11 +185,9 @@ export interface VoiceApi {
 
 export interface SecretsApi {
   status(): Promise<SecretsStatus>;
-  set(key: SecretKey, value: string): Promise<void>;
-  remove(key: SecretKey): Promise<void>;
+  set(key: AnySecretKey, value: string): Promise<void>;
+  remove(key: AnySecretKey): Promise<void>;
 }
-
-// ------------------------------------------------------------------ orchestration (§8)
 
 export type OrchestrationRole = "orchestrator" | "pm";
 
@@ -227,8 +219,6 @@ export interface OrchestrationApi {
     limit?: number;
   }): Promise<Notice[]>;
 }
-
-// ------------------------------------------------------------------ GitHub (§9)
 
 export type GithubState = GithubListQuery["state"];
 

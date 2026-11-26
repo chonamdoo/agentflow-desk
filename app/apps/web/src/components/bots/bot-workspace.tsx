@@ -52,6 +52,7 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { BotRoutingPanel } from "./bot-routing-panel";
 import { fetchWorkBoardSnapshot } from "./bot-templates-api";
 import type { BotRunSummaryRow } from "./bots-api";
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
@@ -2301,6 +2302,8 @@ export function BotWorkspace({
                     ) : null}
                   </div>
                 </details>
+
+                <BotRoutingPanel botId={activeBot.botId} estopActive={estopActive} />
 
                 <DiagnosticsDrawer bot={activeBot} />
 
