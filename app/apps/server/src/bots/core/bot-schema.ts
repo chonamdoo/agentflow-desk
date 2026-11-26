@@ -10,6 +10,7 @@ const BOT_CORE_TABLES = [
   "bot_guards",
   "bot_guard_ledger",
   "bot_approvals",
+  "bot_route_steps",
   "desk_flags",
 ] as const;
 
@@ -129,6 +130,20 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
   );`,
   `CREATE INDEX IF NOT EXISTS bot_approvals_bot_status_idx
     ON bot_approvals(bot_id, status);`,
+  `CREATE TABLE IF NOT EXISTS bot_route_steps (
+    bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+    routine_key TEXT NOT NULL DEFAULT '',
+    seq INTEGER NOT NULL CHECK (seq >= 1),
+    step_key TEXT NOT NULL CHECK (length(trim(step_key)) > 0),
+    slot TEXT NOT NULL CHECK (slot IN ('bot_turn','bot_draft','bot_polish')),
+    binding_id TEXT NOT NULL REFERENCES provider_bindings(binding_id),
+    required_caps_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(required_caps_json)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, routine_key, seq)
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_bot_route_steps_binding
+    ON bot_route_steps(binding_id);`,
   `CREATE TABLE IF NOT EXISTS desk_flags (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,

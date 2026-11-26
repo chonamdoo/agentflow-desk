@@ -295,6 +295,7 @@ async function startServerWithLock(
     db: database.client,
     homeDir: paths.home,
     runners,
+    settings: () => services.settings.get(),
     afInvoker,
     extensionsDir: opts.extensionsDir,
     classBEnabled: opts.classBEnabled,

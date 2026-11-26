@@ -1,4 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { BotOneShotTimeoutMs } from "@codeden/contracts";
 import { z } from "zod";
+import { BotStore } from "../../../bots/core/bot-store";
 import { createDiskArtifactVault } from "../../../bots/p45-wiring/adapters";
 import {
   createRunnerBotModelExecutor,
@@ -43,37 +46,107 @@ export const listBots = defineTool({
 export const dispatchBot = defineTool({
   name: "dispatch_bot",
   description:
-    "Dispatch a task prompt to a loaded bot by botId, slug, or displayName—or omit `bot` to automatically select the best-matching active bot by role, capabilities, and prompt keywords.",
+    "Dispatch a task prompt to a loaded bot by botId, slug, or displayName—or omit `bot` to automatically select the best-matching active bot by role, capabilities, and prompt keywords. Optional `bindingId` or `variants` (max 2 registered binding IDs) select owner-registered provider bindings.",
   roles: ["orchestrator"],
   scope: "global",
   alwaysLoad: true,
-  input: z.object({
-    bot: z.string().trim().min(1).max(128).optional(),
-    prompt: z.string().trim().min(1).max(10_000),
-    projectId: z.string().trim().min(1).max(128).optional(),
-  }),
-  handler: async ({ bot, prompt, projectId }, { services, sessionId }) => {
+  input: z
+    .object({
+      bot: z.string().trim().min(1).max(128).optional(),
+      prompt: z.string().trim().min(1).max(10_000),
+      projectId: z.string().trim().min(1).max(128).optional(),
+      bindingId: z.string().trim().min(1).max(128).optional(),
+      variants: z.array(z.string().trim().min(1).max(128)).min(1).max(2).optional(),
+      timeoutMs: BotOneShotTimeoutMs.optional(),
+    })
+    .strict(),
+  handler: async (
+    { bot, prompt, projectId, bindingId, variants, timeoutMs },
+    { services, sessionId },
+  ) => {
     if (!services.botDb) {
       throw new ToolError("Bot database is unavailable");
+    }
+    if (bindingId !== undefined && variants !== undefined) {
+      throw new ToolError(
+        "invalid_dispatch_override: specify either bindingId or variants, not both",
+      );
     }
     const resolved = resolveTargetBot(services.botDb, { bot, prompt, projectId });
     if (!resolved.ok) {
       throw new ToolError(`${resolved.code}: ${resolved.message}`);
+    }
+    const botStore = new BotStore(services.botDb, { skipSchemaInit: true });
+    const requestedBindings = variants ?? (bindingId !== undefined ? [bindingId] : []);
+    for (const candidateBindingId of requestedBindings) {
+      if (!botStore.getProviderBinding(candidateBindingId)) {
+        throw new ToolError(
+          `binding_not_found: Provider binding '${candidateBindingId}' is not registered`,
+        );
+      }
     }
     const vault = createDiskArtifactVault(services.paths.home);
     const modelExecutor = createRunnerBotModelExecutor(services.runner, {
       ...(services.settings ? { settings: () => services.settings.get() } : {}),
       mcpTokens: services.mcpTokens,
     });
+    const actorId = sessionId ? `orchestrator:${sessionId}` : "orchestrator";
+    const botSummary = {
+      botId: resolved.bot.botId,
+      slug: resolved.bot.slug,
+      displayName: resolved.bot.displayName,
+      role: resolved.bot.role,
+      autonomyLevel: resolved.bot.autonomyLevel,
+    };
+
+    if (variants !== undefined) {
+      const chainId = `chain_${randomUUID().replaceAll("-", "")}`;
+      const runs: Array<{
+        readonly bindingId: string;
+        readonly run: NonNullable<
+          Extract<Awaited<ReturnType<typeof executeBotRunLive>>, { ok: true }>["run"]
+        >;
+      }> = [];
+      for (const variantBindingId of variants) {
+        const result = await executeBotRunLive({
+          db: services.botDb,
+          botId: resolved.bot.botId,
+          prompt,
+          projectId,
+          chainId,
+          actorId,
+          vault,
+          broadcaster: services.botBroadcaster,
+          modelExecutor,
+          bindingIdOverride: variantBindingId,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+        if (!result.ok) {
+          throw new ToolError(`${result.code}: ${result.message}`);
+        }
+        runs.push({ bindingId: variantBindingId, run: result.run });
+      }
+      return {
+        dispatched: true,
+        matchedBy: resolved.matchedBy,
+        bot: botSummary,
+        chainId,
+        runs,
+        run: runs[0]?.run,
+      };
+    }
+
     const result = await executeBotRunLive({
       db: services.botDb,
       botId: resolved.bot.botId,
       prompt,
       projectId,
-      actorId: sessionId ? `orchestrator:${sessionId}` : "orchestrator",
+      actorId,
       vault,
       broadcaster: services.botBroadcaster,
       modelExecutor,
+      ...(bindingId !== undefined ? { bindingIdOverride: bindingId } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     });
     if (!result.ok) {
       throw new ToolError(`${result.code}: ${result.message}`);
@@ -81,13 +154,8 @@ export const dispatchBot = defineTool({
     return {
       dispatched: true,
       matchedBy: resolved.matchedBy,
-      bot: {
-        botId: resolved.bot.botId,
-        slug: resolved.bot.slug,
-        displayName: resolved.bot.displayName,
-        role: resolved.bot.role,
-        autonomyLevel: resolved.bot.autonomyLevel,
-      },
+      bot: botSummary,
+      ...(bindingId !== undefined ? { bindingId } : {}),
       run: result.run,
     };
   },

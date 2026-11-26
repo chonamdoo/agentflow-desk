@@ -8,7 +8,7 @@ import {
   text,
   unique,
 } from "drizzle-orm/sqlite-core";
-import { botDeliverables, botRuns, bots } from "./schema-p4";
+import { botDeliverables, botRuns, bots, providerBindings } from "./schema-p4";
 import { p45InstallIntents } from "./schema-p45";
 
 export const botMcpTasks = sqliteTable(
@@ -238,5 +238,32 @@ export const botVerificationReceipts = sqliteTable(
       "bot_verification_receipts_unverified_json_chk",
       sql`json_valid(${t.unverifiedScopeJson})`,
     ),
+  ],
+);
+
+export const botRouteSteps = sqliteTable(
+  "bot_route_steps",
+  {
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    routineKey: text("routine_key").notNull().default(""),
+    seq: integer("seq").notNull(),
+    stepKey: text("step_key").notNull(),
+    slot: text("slot").notNull(),
+    bindingId: text("binding_id")
+      .notNull()
+      .references(() => providerBindings.bindingId),
+    requiredCapsJson: text("required_caps_json").notNull().default("[]"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.botId, t.routineKey, t.seq] }),
+    index("idx_bot_route_steps_binding").on(t.bindingId),
+    check("bot_route_steps_seq_chk", sql`${t.seq} >= 1`),
+    check("bot_route_steps_step_key_chk", sql`length(trim(${t.stepKey})) > 0`),
+    check("bot_route_steps_slot_chk", sql`${t.slot} IN ('bot_turn','bot_draft','bot_polish')`),
+    check("bot_route_steps_required_caps_json_chk", sql`json_valid(${t.requiredCapsJson})`),
   ],
 );

@@ -106,6 +106,29 @@ describe("role sessions: switching provider at a usage limit (§8.1)", () => {
   );
 
   it(
+    "consults providers.fallbacks ahead of the default preferred list",
+    withRoles(async (env) => {
+      env.providers([...BOTH, { id: "agy", readOnly: true }]);
+      const old = await env.roles.ensure("pm", "p1");
+      env.settle(old.id);
+      env.setQuietly({
+        providers: {
+          agent: { provider: "codex" },
+          fallbacks: {
+            pm: [{ provider: "agy", model: "gemini-4" }],
+          },
+        },
+      });
+      await env.sessions.send(old.id, text("Check release notes"), "user");
+      env.failTurn(old.id, "t1", limit(RESET_AT));
+      await env.limits.idle();
+
+      const [pm] = env.livePms();
+      expect(pm?.provider).toBe("agy");
+    }),
+  );
+
+  it(
     "doesn't switch when no other provider is ready, and says why",
     withRoles(async (env) => {
       env.providers(BOTH);

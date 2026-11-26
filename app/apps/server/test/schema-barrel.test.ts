@@ -18,5 +18,6 @@ describe("schema barrel", () => {
     expect(schema.botSkillStaging).toBeDefined();
     expect(schema.p45InstallIntentRaw).toBeDefined();
     expect(schema.botVerificationReceipts).toBeDefined();
+    expect(schema.botRouteSteps).toBeDefined();
   });
 });

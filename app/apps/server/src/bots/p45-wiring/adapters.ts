@@ -21,6 +21,7 @@ import type {
   McpProtocolVersion,
   McpTaskStatus,
   RunnerCommandResult,
+  Settings,
 } from "@codeden/contracts";
 import {
   type ConflictPreviewFile,
@@ -54,6 +55,10 @@ import {
   unsealVaultValue,
   type VaultAadBinding,
 } from "../../security/vault-crypto";
+import {
+  type ResolveRouteContext,
+  resolveExecutionRoute,
+} from "../../services/routing/resolve-route";
 import type { RunnerRouter } from "../../services/runner-port";
 import {
   AfDelegationManager,
@@ -377,6 +382,7 @@ export function createRealAfControlBridgeAdapter(opts: {
   readonly resolveRepoPath: (repoId: string) => string;
   readonly resolveRunRepoId?: (afRunId: string) => string | undefined;
   readonly defaultComposition?: string;
+  readonly resolveRouteContext?: (repoId: string) => ResolveRouteContext | undefined;
   readonly readGitDiff?: (params: {
     readonly cwd: string;
     readonly baseCommit: string;
@@ -404,6 +410,17 @@ export function createRealAfControlBridgeAdapter(opts: {
       if (!ORIGIN_SEG_RE.test(rawStep)) {
         throw new Error(`Invalid or missing stepId for af --origin: "${rawStep}"`);
       }
+      let resolvedProvider: string | undefined;
+      const routeCtx = opts.resolveRouteContext?.(input.repoId);
+      if (routeCtx) {
+        const routeResult = resolveExecutionRoute("code_implement", routeCtx);
+        if (!routeResult.ok) {
+          throw new Error(
+            `af_delegate route resolution failed (${routeResult.code}): ${routeResult.message}`,
+          );
+        }
+        resolvedProvider = routeResult.route.provider;
+      }
       const origin = `bot:${rawStep}`;
       const combinedPrompt =
         input.acceptance.trim().length > 0
@@ -412,6 +429,7 @@ export function createRealAfControlBridgeAdapter(opts: {
       const startArgv = [
         "start",
         ...(opts.defaultComposition ? ["--composition", opts.defaultComposition] : []),
+        ...(resolvedProvider ? ["--provider", resolvedProvider] : []),
         "--request-id",
         input.requestId,
         "--origin",
@@ -2554,6 +2572,8 @@ export function createBotPlatformWiring(opts: {
   readonly db: DatabaseSync;
   readonly homeDir: string;
   readonly runners: RunnerRouter;
+  readonly settings?: () => Settings;
+  readonly resolveRouteContext?: (repoId: string) => ResolveRouteContext | undefined;
   readonly afInvoker?: AfCommandBridge;
   readonly resolveRepoPath?: (repoId: string) => string;
   readonly worktreeRunner?: InspectionWorktreeRunnerPort;
@@ -2600,6 +2620,20 @@ export function createBotPlatformWiring(opts: {
       ? createRealAfControlBridgeAdapter({
           invoker: opts.afInvoker,
           resolveRepoPath: opts.resolveRepoPath,
+          resolveRouteContext:
+            opts.resolveRouteContext ??
+            (opts.settings
+              ? (repoId) => {
+                  const providers = opts.runners.home().providers();
+                  if (providers.length === 0) return undefined;
+                  return {
+                    provenance: "bot",
+                    projectId: repoId,
+                    settings: opts.settings?.().providers,
+                    providers,
+                  };
+                }
+              : undefined),
           resolveRunRepoId: (afRunId) => {
             const row = opts.db
               .prepare("SELECT repo_id FROM af_delegations WHERE af_run_id = ? LIMIT 1")

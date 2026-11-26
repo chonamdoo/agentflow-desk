@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { RoutineSafeDryRunResultSchema } from "@codeden/contracts";
+import { BotOneShotTimeoutMs, RoutineSafeDryRunResultSchema } from "@codeden/contracts";
 import {
   ActionTicketSchema,
   AutonomyLevelSchema,
@@ -1190,6 +1190,7 @@ const RunBotBodySchema = z.object({
   projectId: z.string().trim().min(1).max(128).optional(),
   skillName: z.string().trim().min(1).max(128).optional(),
   dryRun: z.boolean().optional(),
+  timeoutMs: BotOneShotTimeoutMs.optional(),
 });
 
 const PatchRoutineBodySchema = z
@@ -2712,6 +2713,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         vault: deps.botPlatform?.ports.vault,
         broadcaster: deps.broadcaster,
         modelExecutor,
+        ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
         ...(instructionsMd !== undefined ? { instructionsMd } : {}),
         ...(allowedMcpTools !== undefined ? { allowedMcpTools } : {}),
       });

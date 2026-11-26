@@ -1,12 +1,9 @@
 import { z } from "zod";
 import { AutonomyLevel, ProviderId, QuietHours, ReasoningEffort } from "./common";
+import { ModelRef, ProjectProvidersOverride, ProviderChoice, RouteSlot } from "./routing";
 import { TokenSaverSettings } from "./token-saver";
 import { UpdateMode } from "./updates";
 import { DictationEngine, WhisperModelId } from "./voice-api";
-
-/** `auto` lets CodeDen pick the first ready provider (Claude, then Codex, then OpenCode). */
-export const ProviderChoice = z.union([z.literal("auto"), ProviderId]);
-export type ProviderChoice = z.infer<typeof ProviderChoice>;
 
 /** Image engine choice (§12.5): `auto` picks Codex when logged in, `none` hides the tool. */
 export const ImageEngineSetting = z.enum(["auto", "codex", "gemini", "openai", "none"]);
@@ -64,13 +61,6 @@ export const RoleDefaults = z.object({
   effort: ReasoningEffort.nullable().default(null),
 });
 export type RoleDefaults = z.infer<typeof RoleDefaults>;
-
-/** A model named by its provider and the provider's model id. */
-export const ModelRef = z.object({
-  provider: ProviderId,
-  model: z.string().min(1),
-});
-export type ModelRef = z.infer<typeof ModelRef>;
 
 /**
  * A model id the user added for a provider that doesn't list it (a new model, or one only
@@ -142,6 +132,10 @@ export const Settings = z.object({
       orchestrator: RoleDefaults.prefault({}),
       pm: RoleDefaults.prefault({}),
       agent: RoleDefaults.prefault({}),
+      reviewer: RoleDefaults.prefault({}),
+      proposer: RoleDefaults.prefault({}),
+      fallbacks: z.partialRecord(RouteSlot, z.array(ModelRef).max(2)).default({}),
+      projects: z.record(z.string(), ProjectProvidersOverride).default({}),
       /**
        * "Switch provider automatically when a limit is hit" (§8.1): when the orchestrator's or a
        * PM's turn fails because its provider reached its usage limit, the role moves to another
