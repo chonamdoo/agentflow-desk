@@ -1,15 +1,17 @@
 import type { ProviderSecretKey } from "@codeden/contracts";
-import type { SecretStore } from "../../services/secrets";
+import { canStoreRemoteProviderSecrets, type SecretStore } from "../../services/secrets";
 
 const PROVIDER_VAULT_REF_CAPTURE_RE = /^vault:(provider\.[a-z0-9][a-z0-9-]{0,62}\.apiKey)$/;
 
 export type ProviderSecretErrorCode =
   | "missing_secret_ref"
   | "invalid_secret_ref"
+  | "provider_keychain_unavailable"
   | "secret_not_configured";
 
 export interface ResolveProviderApiKeyOptions {
   readonly required: boolean;
+  readonly allowInMemoryFallback?: boolean;
 }
 
 export class ProviderSecretError extends Error {
@@ -53,6 +55,14 @@ export async function resolveProviderApiKey(
     throw new ProviderSecretError(
       "invalid_secret_ref",
       "Provider vaultRef must use the vault:provider.<slug>.apiKey namespace",
+    );
+  }
+
+  if (!canStoreRemoteProviderSecrets(secretStore) && opts.allowInMemoryFallback !== true) {
+    throw new ProviderSecretError(
+      "provider_keychain_unavailable",
+      "OS keychain is required to resolve provider API keys",
+      secretKey,
     );
   }
 

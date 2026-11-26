@@ -42,7 +42,7 @@ export function openDatabase(file: string, migrationsDir?: string): Database {
   const client = new DatabaseSync(file);
   client.exec("PRAGMA journal_mode = WAL;");
   client.exec("PRAGMA synchronous = NORMAL;");
-  client.exec("PRAGMA foreign_keys = ON;");
+  client.exec("PRAGMA foreign_keys = OFF;");
   client.exec("PRAGMA busy_timeout = 5000;");
   client.exec("PRAGMA cache_size = -2000;");
   client.exec("PRAGMA wal_autocheckpoint = 1000;");
@@ -51,6 +51,14 @@ export function openDatabase(file: string, migrationsDir?: string): Database {
   client.exec("PRAGMA temp_store = FILE;");
   const db = createDrizzle(client);
   migrate(db, { migrationsFolder: findMigrationsDir(migrationsDir) });
+  const fkErrors = client.prepare("PRAGMA foreign_key_check;").all();
+  if (fkErrors.length > 0) {
+    client.close();
+    throw new Error(
+      `Foreign key check failed after migrations: ${JSON.stringify(fkErrors.slice(0, 5))}`,
+    );
+  }
+  client.exec("PRAGMA foreign_keys = ON;");
   const store = new EventStore(db);
   migrateLegacyAfProjectBindings(db, store);
   backfillLegacyProjectRekeys(db, store);
@@ -62,7 +70,13 @@ export function openDatabase(file: string, migrationsDir?: string): Database {
         if (file !== ":memory:") {
           try {
             client.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-          } catch {}
+          } catch (err) {
+            const code =
+              typeof err === "object" && err !== null && "code" in err
+                ? String((err as { code?: unknown }).code)
+                : "unknown";
+            process.stderr.write(`db: wal_checkpoint error (${code})\n`);
+          }
         }
         client.close();
       }

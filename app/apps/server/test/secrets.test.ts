@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SecretsStatus } from "@codeden/contracts";
@@ -6,6 +6,8 @@ import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import { type RunningServer, startServer } from "../src";
 import { createAfLegacyRouteGuard } from "../src/af/legacy-guard";
+import { setRequestMobileSession } from "../src/network/ingress";
+import { createApi } from "../src/routes/api";
 import { secretRoutes } from "../src/routes/system";
 import { errorResponse } from "../src/routes/validate";
 import type { AppServices } from "../src/services/container";
@@ -199,5 +201,168 @@ describe("dynamic provider secrets", () => {
 
     const afterDelete = SecretsStatus.parse((await call("GET", "/secrets")).json());
     expect(afterDelete.providerKeys).toEqual([{ key: "provider.venice.apiKey", set: false }]);
+  });
+
+  it("rejects PUT /api/secrets/provider.<slug>.apiKey with 503 when OS keychain is unavailable", async () => {
+    const secrets = new MemorySecretStore({ allowRemoteForTests: false });
+    let invalidated = 0;
+    const stubServices = {
+      secrets,
+      images: {
+        invalidate: () => {
+          invalidated += 1;
+        },
+      },
+    } as unknown as AppServices;
+
+    const app = new Hono()
+      .onError((err, c) => errorResponse(err, c))
+      .route("/api/secrets", secretRoutes(stubServices));
+
+    const res = await app.request("/api/secrets/provider.venice.apiKey", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ value: "sk-should-not-persist" }),
+    });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
+      error: {
+        code: "keychain_unavailable",
+        message: "OS keychain is required for provider API keys",
+      },
+    });
+    expect(await secrets.get("provider.venice.apiKey")).toBeNull();
+    expect(invalidated).toBe(0);
+  });
+
+  it("lists and deletes provider keys registered before any binding exists without writing secret values to disk", async () => {
+    const token = "c".repeat(64);
+    const home = mkdtempSync(join(tmpdir(), "codeden-secrets-unreferenced-"));
+    tempHomes.push(home);
+    const dataDir = join(home, "data");
+    mkdirSync(join(home, "user"), { recursive: true });
+
+    const server = await startServer({
+      port: 0,
+      dataDir,
+      token,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+      userHome: join(home, "user"),
+      afLegacyGuard: createAfLegacyRouteGuard({ registeredWorktrees: () => [] }),
+    });
+    servers.push(server);
+
+    const call = async (method: string, path: string, body?: unknown) => {
+      const res = await fetch(`${server.url}/api${path}`, {
+        method,
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const text = await res.text();
+      return { status: res.status, text, json: () => JSON.parse(text) as unknown };
+    };
+
+    const secretValue = "sk-unreferenced-never-on-disk-123456";
+    expect(
+      (await call("PUT", "/secrets/provider.unreferenced.apiKey", { value: secretValue })).status,
+    ).toBe(200);
+
+    const afterPutRes = await call("GET", "/secrets");
+    expect(afterPutRes.status).toBe(200);
+    expect(afterPutRes.text).not.toContain(secretValue);
+    expect(SecretsStatus.parse(afterPutRes.json()).providerKeys).toContainEqual({
+      key: "provider.unreferenced.apiKey",
+      set: true,
+    });
+
+    const registryPath = join(dataDir, "provider-secret-keys.json");
+    expect(existsSync(registryPath)).toBe(true);
+    const registryRaw = readFileSync(registryPath, "utf8");
+    expect(registryRaw).toContain("provider.unreferenced.apiKey");
+    expect(registryRaw).not.toContain(secretValue);
+
+    expect((await call("DELETE", "/secrets/provider.unreferenced.apiKey")).status).toBe(200);
+
+    const afterDelete = SecretsStatus.parse((await call("GET", "/secrets")).json());
+    expect(
+      (afterDelete.providerKeys ?? []).find(
+        (entry) => entry.key === "provider.unreferenced.apiKey",
+      ),
+    ).toBeUndefined();
+  });
+
+  it("blocks mobile sessions from mutating providers.httpEndpointHosts via PATCH /api/settings while desktop owner succeeds", async () => {
+    const token = "d".repeat(64);
+    const home = mkdtempSync(join(tmpdir(), "codeden-settings-egress-guard-"));
+    tempHomes.push(home);
+    mkdirSync(join(home, "user"), { recursive: true });
+
+    const server = await startServer({
+      port: 0,
+      dataDir: join(home, "data"),
+      token,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+      userHome: join(home, "user"),
+      afLegacyGuard: createAfLegacyRouteGuard({ registeredWorktrees: () => [] }),
+    });
+    servers.push(server);
+
+    const desktopRes = await fetch(`${server.url}/api/settings`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ providers: { httpEndpointHosts: ["api.venice.ai"] } }),
+    });
+    expect(desktopRes.status).toBe(200);
+    const desktopSettings = (await desktopRes.json()) as {
+      providers: { httpEndpointHosts: string[] };
+    };
+    expect(desktopSettings.providers.httpEndpointHosts).toEqual(["api.venice.ai"]);
+
+    const api = createApi({
+      services: server.services,
+      runnerStatus: () => server.runners.status(),
+      startedAt: Date.now(),
+      shutdown: () => undefined,
+      network: {
+        token,
+        network: server.network,
+        tailscale: server.tailscale,
+      } as Parameters<typeof createApi>[0]["network"],
+      botDb: server.services.botDb,
+    });
+
+    const mobileReq = new Request("http://127.0.0.1/settings", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ providers: { httpEndpointHosts: ["evil.example.com"] } }),
+    });
+    setRequestMobileSession(mobileReq, { id: "mobile-session-1", scope: "mobile:standard" });
+
+    const mobileRes = await api.request(mobileReq);
+    expect(mobileRes.status).toBe(403);
+    expect(await mobileRes.json()).toEqual({
+      error: {
+        code: "desktop_owner_required",
+        message: "Changing provider HTTP endpoint allowlist requires a desktop owner session",
+      },
+    });
+    expect(server.services.settings.get().providers.httpEndpointHosts).toEqual(["api.venice.ai"]);
+
+    const mobileNonEgressReq = new Request("http://127.0.0.1/settings", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ providers: { disabled: ["codex"] } }),
+    });
+    setRequestMobileSession(mobileNonEgressReq, {
+      id: "mobile-session-1",
+      scope: "mobile:standard",
+    });
+
+    const mobileNonEgressRes = await api.request(mobileNonEgressReq);
+    expect(mobileNonEgressRes.status).toBe(200);
   });
 });

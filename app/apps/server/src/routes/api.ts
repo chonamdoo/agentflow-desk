@@ -503,6 +503,27 @@ export function createApi(ctx: ApiContext) {
         if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
           throw badRequest("Expected a JSON object");
         }
+        if (
+          patch.providers !== undefined &&
+          typeof patch.providers === "object" &&
+          patch.providers !== null &&
+          "httpEndpointHosts" in patch.providers &&
+          patch.providers.httpEndpointHosts !== undefined
+        ) {
+          const actor = resolveBotRouteActor(c);
+          if (actor?.kind !== "desktop_owner") {
+            return c.json(
+              {
+                error: {
+                  code: "desktop_owner_required",
+                  message:
+                    "Changing provider HTTP endpoint allowlist requires a desktop owner session",
+                },
+              },
+              403,
+            );
+          }
+        }
         const before = s.settings.get().providers;
         let settings: ReturnType<typeof s.settings.update>;
         try {

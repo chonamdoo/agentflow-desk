@@ -13,9 +13,9 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
   assertVitestNetworkGuardrail,
+  computeEndpointTargetRef,
   HttpEndpointGateError,
   type HttpEndpointGateOptions,
-  scrubUpstreamErrorText,
   type ValidatedHttpEndpoint,
   validateHttpEndpoint,
 } from "./http-endpoint-gate";
@@ -24,7 +24,6 @@ import type { SsrfPolicyOptions } from "./ssrf-policy";
 export const DEFAULT_JSON_MAX_BYTES = 64 * 1024;
 export const DEFAULT_MEDIA_MAX_BYTES = 268_435_456;
 export const DEFAULT_STREAM_TIMEOUT_MS = 60_000;
-const MAX_ERROR_BODY_SCAN_BYTES = 8 * 1024;
 
 export interface PinnedTransportRequest {
   readonly url: URL;
@@ -193,7 +192,7 @@ function linkAbortSignal(parent: AbortSignal | undefined, child: AbortController
 function readBoundedStreamToBuffer(input: {
   readonly stream: IncomingMessage;
   readonly maxBytes: number;
-  readonly overflowCode: "json_size_limit_exceeded" | "size_limit_exceeded" | null;
+  readonly overflowCode: "json_size_limit_exceeded" | "size_limit_exceeded";
   readonly targetRef: string;
   readonly signal: AbortSignal;
   readonly isTimedOut: () => boolean;
@@ -237,17 +236,7 @@ function readBoundedStreamToBuffer(input: {
       const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
       totalBytes += chunk.length;
       if (totalBytes > input.maxBytes) {
-        if (input.overflowCode !== null) {
-          finishReject(new HttpEndpointGateError(input.overflowCode, "limit", input.targetRef));
-          return;
-        }
-        const remaining = input.maxBytes - (totalBytes - chunk.length);
-        if (remaining > 0) {
-          chunks.push(chunk.subarray(0, remaining));
-        }
-        input.stream.destroy();
-        input.destroyRequest();
-        finishResolve(Buffer.concat(chunks));
+        finishReject(new HttpEndpointGateError(input.overflowCode, "limit", input.targetRef));
         return;
       }
       chunks.push(chunk);
@@ -352,6 +341,51 @@ async function streamResponseToTempFile(input: {
   }
 }
 
+async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  isTimedOut: () => boolean,
+  targetRef: string,
+): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    throw new HttpEndpointGateError(
+      isTimedOut() ? "transfer_timeout" : "transfer_aborted",
+      "aborted",
+      targetRef,
+    );
+  }
+  return await new Promise<T>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(
+        new HttpEndpointGateError(
+          isTimedOut() ? "transfer_timeout" : "transfer_aborted",
+          "aborted",
+          targetRef,
+        ),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolvePromise(value);
+      },
+      (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        rejectPromise(err);
+      },
+    );
+  });
+}
+
 async function executeValidatedStream(
   validated: ValidatedHttpEndpoint,
   opts: {
@@ -359,10 +393,11 @@ async function executeValidatedStream(
     readonly body?: Buffer | Uint8Array | string;
     readonly maxJsonBytes: number;
     readonly maxBytes: number;
-    readonly timeoutMs: number;
-    readonly signal?: AbortSignal;
+    readonly deadlineAt: number;
+    readonly controller: AbortController;
+    readonly isTimedOut: () => boolean;
+    readonly markTimedOut: () => void;
     readonly tmpDir: string;
-    readonly knownSecrets: readonly (string | Buffer)[];
     readonly transport?: PinnedHttpTransport;
   },
 ): Promise<PinnedHttpsStreamResult> {
@@ -372,15 +407,7 @@ async function executeValidatedStream(
     targetRef: validated.targetRef,
   });
 
-  const controller = new AbortController();
-  const unlinkAbort = linkAbortSignal(opts.signal, controller);
-  let timedOut = false;
-  const deadlineTimer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, opts.timeoutMs);
-  deadlineTimer.unref?.();
-
+  const { controller, isTimedOut } = opts;
   const transport = opts.transport ?? createNodePinnedTransport();
   let handle: PinnedTransportHandle | null = null;
   const onControllerAbort = () => {
@@ -391,10 +418,16 @@ async function executeValidatedStream(
   try {
     if (controller.signal.aborted) {
       throw new HttpEndpointGateError(
-        timedOut ? "transfer_timeout" : "transfer_aborted",
+        isTimedOut() ? "transfer_timeout" : "transfer_aborted",
         "aborted",
         validated.targetRef,
       );
+    }
+    const remainingMs = opts.deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      opts.markTimedOut();
+      controller.abort();
+      throw new HttpEndpointGateError("transfer_timeout", "aborted", validated.targetRef);
     }
 
     handle = transport({
@@ -416,7 +449,7 @@ async function executeValidatedStream(
         handle?.destroy();
         rejectPromise(
           new HttpEndpointGateError(
-            timedOut ? "transfer_timeout" : "transfer_aborted",
+            isTimedOut() ? "transfer_timeout" : "transfer_aborted",
             "aborted",
             validated.targetRef,
           ),
@@ -441,7 +474,7 @@ async function executeValidatedStream(
           if (controller.signal.aborted) {
             rejectPromise(
               new HttpEndpointGateError(
-                timedOut ? "transfer_timeout" : "transfer_aborted",
+                isTimedOut() ? "transfer_timeout" : "transfer_aborted",
                 "aborted",
                 validated.targetRef,
               ),
@@ -470,24 +503,15 @@ async function executeValidatedStream(
     }
 
     if (status < 200 || status >= 300) {
-      const errorBodyBuf = await readBoundedStreamToBuffer({
-        stream: response,
-        maxBytes: MAX_ERROR_BODY_SCAN_BYTES,
-        overflowCode: null,
-        targetRef: validated.targetRef,
-        signal: controller.signal,
-        isTimedOut: () => timedOut,
-        destroyRequest: () => handle?.destroy(),
-      });
-      const scrubbed = scrubUpstreamErrorText(errorBodyBuf.toString("utf8"), opts.knownSecrets);
+      response.destroy();
+      handle.destroy();
       throw new HttpEndpointGateError(
         "upstream_http_error",
         status >= 500 ? "server" : "client",
         validated.targetRef,
         {
-          message: `Upstream HTTP error (${status}): ${scrubbed}`,
+          message: `Upstream HTTP error ${status}`,
           upstreamStatus: status,
-          scrubbedDetail: scrubbed,
         },
       );
     }
@@ -509,7 +533,7 @@ async function executeValidatedStream(
         overflowCode: "json_size_limit_exceeded",
         targetRef: validated.targetRef,
         signal: controller.signal,
-        isTimedOut: () => timedOut,
+        isTimedOut,
         destroyRequest: () => handle?.destroy(),
       });
       let parsedBody: unknown;
@@ -542,7 +566,7 @@ async function executeValidatedStream(
       targetRef: validated.targetRef,
       tmpDir: opts.tmpDir,
       signal: controller.signal,
-      isTimedOut: () => timedOut,
+      isTimedOut,
       destroyRequest: () => handle?.destroy(),
     });
 
@@ -556,37 +580,60 @@ async function executeValidatedStream(
       sha256: streamed.sha256,
     };
   } finally {
-    clearTimeout(deadlineTimer);
     controller.signal.removeEventListener("abort", onControllerAbort);
-    unlinkAbort();
   }
 }
 
-function collectSecretsForErrorScrub(
-  knownSecrets: readonly (string | Buffer)[] | undefined,
-  authorization: string | undefined,
-  headers: Readonly<Record<string, string>> | undefined,
-): readonly (string | Buffer)[] {
-  const out: (string | Buffer)[] = [...(knownSecrets ?? [])];
-  const addAuthValue = (val: string | undefined): void => {
-    if (!val) return;
-    const trimmed = val.trim();
-    if (trimmed.length >= 4) out.push(trimmed);
-    const spaceIdx = trimmed.indexOf(" ");
-    if (spaceIdx > 0) {
-      const tokenPart = trimmed.slice(spaceIdx + 1).trim();
-      if (tokenPart.length >= 4) out.push(tokenPart);
-    }
-  };
-  addAuthValue(authorization);
-  if (headers) {
-    for (const [k, v] of Object.entries(headers)) {
-      if (k.trim().toLowerCase() === "authorization") {
-        addAuthValue(v);
-      }
-    }
+async function runPinnedRequest(
+  rawUrl: string,
+  gateOpts: HttpEndpointGateOptions,
+  streamOpts: {
+    readonly method: string;
+    readonly body?: Buffer | Uint8Array | string;
+    readonly maxJsonBytes: number;
+    readonly maxBytes: number;
+    readonly timeoutMs: number;
+    readonly signal?: AbortSignal;
+    readonly tmpDir: string;
+    readonly transport?: PinnedHttpTransport;
+  },
+): Promise<PinnedHttpsStreamResult> {
+  const targetRef = computeEndpointTargetRef(typeof rawUrl === "string" ? rawUrl.trim() : "") ?? "";
+  const deadlineAt = Date.now() + streamOpts.timeoutMs;
+  const controller = new AbortController();
+  const unlinkAbort = linkAbortSignal(streamOpts.signal, controller);
+  let timedOut = false;
+  const deadlineTimer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, streamOpts.timeoutMs);
+  deadlineTimer.unref?.();
+
+  try {
+    const validated = await raceWithAbort(
+      validateHttpEndpoint(rawUrl, gateOpts),
+      controller.signal,
+      () => timedOut,
+      targetRef,
+    );
+    return await executeValidatedStream(validated, {
+      method: streamOpts.method,
+      body: streamOpts.body,
+      maxJsonBytes: streamOpts.maxJsonBytes,
+      maxBytes: streamOpts.maxBytes,
+      deadlineAt,
+      controller,
+      isTimedOut: () => timedOut,
+      markTimedOut: () => {
+        timedOut = true;
+      },
+      tmpDir: streamOpts.tmpDir,
+      transport: streamOpts.transport,
+    });
+  } finally {
+    clearTimeout(deadlineTimer);
+    unlinkAbort();
   }
-  return out;
 }
 
 export async function pinnedHttpsRequest(
@@ -603,8 +650,7 @@ export async function pinnedHttpsRequest(
     ssrfOptions: opts.ssrfOptions,
     hasMockTransport: Boolean(opts.transport),
   };
-  const validated = await validateHttpEndpoint(rawUrl, gateOpts);
-  return executeValidatedStream(validated, {
+  return runPinnedRequest(rawUrl, gateOpts, {
     method: (opts.method ?? "GET").trim().toUpperCase(),
     body: opts.body,
     maxJsonBytes: Math.max(1, opts.maxJsonBytes ?? DEFAULT_JSON_MAX_BYTES),
@@ -612,7 +658,6 @@ export async function pinnedHttpsRequest(
     timeoutMs: Math.max(25, opts.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS),
     signal: opts.signal,
     tmpDir: opts.tmpDir ?? tmpdir(),
-    knownSecrets: collectSecretsForErrorScrub(opts.knownSecrets, opts.authorization, opts.headers),
     transport: opts.transport,
   });
 }
@@ -631,15 +676,13 @@ export async function downloadExternal(
     ssrfOptions: opts.ssrfOptions,
     hasMockTransport: Boolean(opts.transport),
   };
-  const validated = await validateHttpEndpoint(rawUrl, gateOpts);
-  return executeValidatedStream(validated, {
+  return runPinnedRequest(rawUrl, gateOpts, {
     method: "GET",
     maxJsonBytes: Math.max(1, opts.maxJsonBytes ?? DEFAULT_JSON_MAX_BYTES),
     maxBytes: Math.max(1, opts.maxBytes ?? DEFAULT_MEDIA_MAX_BYTES),
     timeoutMs: Math.max(25, opts.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS),
     signal: opts.signal,
     tmpDir: opts.tmpDir ?? tmpdir(),
-    knownSecrets: collectSecretsForErrorScrub(opts.knownSecrets, opts.authorization, opts.headers),
     transport: opts.transport,
   });
 }
