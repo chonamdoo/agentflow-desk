@@ -29,9 +29,10 @@ fun BrandLogo(
     modifier: Modifier = Modifier,
     size: Dp = 28.dp,
     withTileBackground: Boolean = true,
+    tint: Color? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val markColor = if (withTileBackground) tokens.tileFg else tokens.ember
+    val markColor = tint ?: if (withTileBackground) tokens.tileFg else tokens.ember
     val tileBg = tokens.tileBg
     val monogramPath = remember { PathParser().parsePathString(LOGO_A_PATH).toPath() }
     Canvas(modifier = modifier.size(size)) {

@@ -2,6 +2,7 @@ package com.agentflow.mobile.domain.mvi
 
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.NotificationFilter
 
 sealed interface Loadable<out T> {
@@ -44,6 +45,24 @@ object ActionButtonReducer {
 }
 
 data class NotificationsUiState(val filter: NotificationFilter = NotificationFilter.ALL)
+
+sealed interface HomeContentState {
+    data object Unpaired : HomeContentState
+    data class Unreachable(val message: String) : HomeContentState
+    data object Loading : HomeContentState
+    data class Loaded(val snapshot: DeskSnapshot) : HomeContentState
+
+    companion object {
+        fun from(home: HomeUiState): HomeContentState {
+            if (home.activeHost == null) return Unpaired
+            val snapshot = home.snapshot
+            if (snapshot != null) return Loaded(snapshot)
+            val error = home.errorMessage
+            if (!error.isNullOrBlank()) return Unreachable(error)
+            return Loading
+        }
+    }
+}
 
 data class BriefingUiState(
     val input: String = "",

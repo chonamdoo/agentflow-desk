@@ -221,6 +221,7 @@ fun AgentFlowAppShell(
                         nowMs = nowMs,
                         onEdit = briefingViewModel::edit,
                         onSend = briefingViewModel::send,
+                        onRetry = homeViewModel::refresh,
                         onOpenSettings = { push(AppDestination.Settings) },
                         onOpenNotifications = { push(AppDestination.Notifications) },
                         onOpenHalt = { push(AppDestination.GlobalHalt) },
@@ -252,6 +253,9 @@ fun AgentFlowAppShell(
                     EvidenceListScreen(
                         targets = snapshot?.evidence.orEmpty(),
                         connected = connected,
+                        errorMessage = if (snapshot == null) homeState.errorMessage else null,
+                        onRetry = homeViewModel::refresh,
+                        onOpenPairing = { push(AppDestination.Pairing) },
                         onOpen = { push(AppDestination.EvidenceDetail(it.runId)) },
                     )
                 }
@@ -260,6 +264,9 @@ fun AgentFlowAppShell(
                         bots = com.agentflow.mobile.data.mapper.DeskMappers.mapThreadBots(snapshot?.bots.orEmpty(), snapshot?.approvals.orEmpty(), snapshot?.estop?.active == true),
                         rooms = snapshot?.rooms.orEmpty(),
                         connected = connected,
+                        errorMessage = if (snapshot == null) homeState.errorMessage else null,
+                        onRetry = homeViewModel::refresh,
+                        onOpenPairing = { push(AppDestination.Pairing) },
                         onOpenBot = { push(AppDestination.BotThread(it.botId)) },
                     )
                 }

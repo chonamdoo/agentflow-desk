@@ -12,12 +12,18 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -25,15 +31,16 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.HeaderActionButton
 import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
-import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.WaitingKindChip
+import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.waitingKindIcon
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -57,22 +64,49 @@ fun BoardHeader(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val badgeShape = RoundedCornerShape(10.dp)
     Row(
-        modifier = modifier.fillMaxWidth().heightIn(min = 56.dp),
+        modifier = modifier.fillMaxWidth().heightIn(min = 52.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(48.dp)
+                .size(44.dp)
+                .clip(badgeShape)
+                .clickable(role = Role.Button, onClickLabel = "설정 열기", onClick = onOpenSettings),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(badgeShape)
+                    .background(tokens.tileBg, badgeShape)
+                    .innerTopHighlight(highlightColor = tokens.hl, shape = badgeShape, borderColor = tokens.line2),
+                contentAlignment = Alignment.Center,
+            ) {
+                BrandLogo(size = 20.dp, withTileBackground = false, tint = tokens.tileFg)
+            }
+        }
+        Box(modifier = Modifier.weight(1f))
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
                 .clickable(role = Role.Button, onClickLabel = "설정 열기", onClick = onOpenSettings),
             contentAlignment = Alignment.Center,
-        ) { BrandLogo(size = 24.dp, withTileBackground = false) }
-        Box(modifier = Modifier.weight(1f))
+        ) {
+            Icon(
+                Icons.Outlined.Settings,
+                contentDescription = "설정",
+                tint = tokens.fg2,
+                modifier = Modifier.size(20.dp),
+            )
+        }
         HeaderActionButton(
             icon = DsIcons.Bell,
-            label = unreadCount.toString(),
-            contentDescription = "알림함, 안 읽음 $unreadCount",
+            label = if (unreadCount > 0) unreadCount.toString() else null,
+            contentDescription = if (unreadCount > 0) "알림함, 안 읽음 $unreadCount" else "알림함",
             onClick = onOpenNotifications,
         )
         HeaderActionButton(
@@ -80,9 +114,9 @@ fun BoardHeader(
             label = if (estopActive) "정지 중" else "정지",
             contentDescription = "전체 정지 열기",
             onClick = onOpenHalt,
-            tint = tokens.failed,
-            container = tokens.failed.copy(alpha = if (estopActive) 0.28f else 0.12f),
-            border = tokens.failed.copy(alpha = 0.55f),
+            tint = if (estopActive) tokens.fg else tokens.failed,
+            container = if (estopActive) tokens.failed else tokens.failed.copy(alpha = 0.14f),
+            border = tokens.failed.copy(alpha = 0.42f),
         )
     }
 }
@@ -114,23 +148,45 @@ fun BoardScreen(
 
         if (state.activeHost == null) {
             item {
-                NoticeBox(
-                    title = "데스크톱에 연결돼 있지 않습니다",
-                    body = "데스크톱의 QR로 이 기기를 연결하면 확인 목록이 채워집니다.",
-                    tone = NoticeTone.INFO,
+                EmptyStateCard(
+                    title = "연결된 Desk가 없습니다",
+                    body = "같은 Tailnet의 Desk 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
+                    actionLabel = "기기 연결",
+                    onAction = onOpenPairing,
                 )
             }
-            item { PrimaryActionButton("기기 연결", onOpenPairing, Modifier.fillMaxWidth()) }
             return@ScreenList
         }
 
         if (state.errorMessage != null && snapshot == null) {
-            item { NoticeBox("확인 목록을 불러오지 못했습니다", state.errorMessage.orEmpty(), tone = NoticeTone.DANGER) }
-            item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
+            item {
+                EmptyStateCard(
+                    title = "확인 목록을 불러오지 못했습니다",
+                    body = "${state.errorMessage}\n데스크톱이 켜져 있는지 확인하거나 기기를 다시 연결하세요.",
+                    actionLabel = "다시 시도",
+                    onAction = onRetry,
+                    secondaryActionLabel = "기기 연결",
+                    onSecondaryAction = onOpenPairing,
+                )
+            }
             return@ScreenList
         }
         if (view == null) {
-            item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
+            item {
+                DsCard(contentPadding = 18) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = tokens.fg3,
+                        )
+                        Text("확인 목록을 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+                    }
+                }
+            }
             return@ScreenList
         }
 
@@ -156,9 +212,9 @@ fun BoardScreen(
 
         if (view.attention.isEmpty() && view.notFailures.isEmpty()) {
             item {
-                NoticeBox(
-                    title = "지금 확인할 항목이 없습니다",
-                    body = "승인·질문·충돌·머지 결정이 필요해지면 여기에 올라옵니다.",
+                EmptyStateCard(
+                    title = "처리할 항목이 없습니다",
+                    body = "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다.",
                 )
             }
         }

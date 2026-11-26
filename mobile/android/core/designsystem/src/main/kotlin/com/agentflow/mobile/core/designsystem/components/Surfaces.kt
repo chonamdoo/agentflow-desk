@@ -33,6 +33,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
@@ -157,6 +158,7 @@ fun DsCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .clip(shape)
             .background(bgColor, shape)
             .innerTopHighlight(highlightColor = highlight, shape = shape, borderColor = borderColor)
             .let { if (onClick != null) it.clickable(role = Role.Button, onClick = onClick) else it }
@@ -164,6 +166,37 @@ fun DsCard(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         content = content,
     )
+}
+
+@Composable
+fun EmptyStateCard(
+    title: String,
+    body: String,
+    modifier: Modifier = Modifier,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(modifier = modifier, contentPadding = 18) {
+        Text(title, style = MaterialTheme.typography.headlineSmall, color = tokens.fg)
+        Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+        if (actionLabel != null && onAction != null) {
+            PrimaryActionButton(
+                label = actionLabel,
+                onClick = onAction,
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            )
+        }
+        if (secondaryActionLabel != null && onSecondaryAction != null) {
+            SecondaryActionButton(
+                label = secondaryActionLabel,
+                onClick = onSecondaryAction,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
 }
 
 enum class NoticeTone { DANGER, WARN, INFO }
@@ -416,18 +449,26 @@ fun HeaderActionButton(
 ) {
     val tokens = AgentFlowTokens.colors
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
+    val horizontalPadding = if (label != null) 14.dp else 13.dp
     Row(
         modifier = modifier
-            .heightIn(min = 48.dp)
+            .heightIn(min = 44.dp)
+            .clip(pillShape)
             .background(container, pillShape)
             .innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = border)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = horizontalPadding),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(20.dp))
-        if (label != null) Text(label, style = MaterialTheme.typography.titleMedium, color = tint)
+        Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(18.dp))
+        if (label != null) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = tint,
+            )
+        }
     }
 }
 

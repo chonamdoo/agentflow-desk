@@ -31,6 +31,7 @@ import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.MonoTag
@@ -68,6 +69,9 @@ private const val MAX_RENDERED_LINES = 400
 fun EvidenceListScreen(
     targets: List<EvidenceTarget>,
     connected: Boolean,
+    errorMessage: String? = null,
+    onRetry: () -> Unit = {},
+    onOpenPairing: () -> Unit = {},
     onOpen: (EvidenceTarget) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -76,11 +80,36 @@ fun EvidenceListScreen(
     ScreenList(modifier = modifier) {
         item { ScreenTitle("프로젝트", subtitle = "프로젝트별 작업 · PR과 검증 결과를 봅니다.") }
         if (!connected) {
-            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결하면 프로젝트와 작업 · PR 목록이 나타납니다.") }
+            item {
+                EmptyStateCard(
+                    title = "연결된 Desk가 없습니다",
+                    body = "기기를 연결하면 등록된 프로젝트와 작업 · PR 변경 내용을 볼 수 있습니다.",
+                    actionLabel = "기기 연결",
+                    onAction = onOpenPairing,
+                )
+            }
+            return@ScreenList
+        }
+        if (errorMessage != null && targets.isEmpty()) {
+            item {
+                EmptyStateCard(
+                    title = "Desk에 연결할 수 없습니다",
+                    body = "$errorMessage\n데스크톱이 켜져 있는지 확인하거나 기기를 다시 연결하세요.",
+                    actionLabel = "다시 시도",
+                    onAction = onRetry,
+                    secondaryActionLabel = "기기 연결",
+                    onSecondaryAction = onOpenPairing,
+                )
+            }
             return@ScreenList
         }
         if (targets.isEmpty()) {
-            item { NoticeBox("진행 중이거나 검증할 작업이 없습니다", "프로젝트에서 작업이 시작되면 여기에 나타납니다.") }
+            item {
+                EmptyStateCard(
+                    title = "진행 중인 작업이 없습니다",
+                    body = "프로젝트 작업이 시작되면 변경 내용과 검증 결과가 여기에 표시됩니다.",
+                )
+            }
         }
         byProject.forEach { (projectId, projectTargets) ->
             item(key = "proj-$projectId") { SectionLabel(projectId) }

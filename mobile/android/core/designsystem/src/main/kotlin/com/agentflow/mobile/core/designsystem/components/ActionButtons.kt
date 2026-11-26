@@ -32,7 +32,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 enum class ButtonPhase { IDLE, SUBMITTING, WAITING_SNAPSHOT }
 
-private val PillShape = RoundedCornerShape(AgentFlowRadius.pill)
+private val ButtonShape = RoundedCornerShape(AgentFlowRadius.lg)
 private val ButtonPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
 
 @Composable
@@ -43,7 +43,7 @@ private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
     }
 }
 
-/** Filled achromatic pill, 48dp minimum hit height. */
+/** Filled achromatic button, 48dp minimum hit height. */
 @Composable
 fun PrimaryActionButton(
     label: String,
@@ -57,7 +57,7 @@ fun PrimaryActionButton(
         onClick = onClick,
         enabled = enabled,
         modifier = modifier.heightIn(min = 52.dp),
-        shape = PillShape,
+        shape = ButtonShape,
         colors = ButtonDefaults.buttonColors(
             containerColor = tokens.action,
             contentColor = tokens.actionInk,
@@ -82,8 +82,8 @@ fun SecondaryActionButton(
         enabled = enabled,
         modifier = modifier
             .heightIn(min = 52.dp)
-            .innerTopHighlight(highlightColor = tokens.hl, shape = PillShape),
-        shape = PillShape,
+            .innerTopHighlight(highlightColor = tokens.hl, shape = ButtonShape),
+        shape = ButtonShape,
         border = BorderStroke(1.dp, tokens.line2),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = tokens.s2,
@@ -107,7 +107,7 @@ fun DangerActionButton(
         onClick = onClick,
         enabled = enabled,
         modifier = modifier.heightIn(min = 52.dp),
-        shape = PillShape,
+        shape = ButtonShape,
         border = BorderStroke(1.dp, tokens.failed.copy(alpha = if (enabled) 0.38f else 0.18f)),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = tokens.failed.copy(alpha = 0.14f),
@@ -138,7 +138,7 @@ fun PhasedActionButton(
             onClick = {},
             enabled = false,
             modifier = modifier.heightIn(min = 52.dp),
-            shape = PillShape,
+            shape = ButtonShape,
             border = BorderStroke(1.dp, tokens.line),
             colors = ButtonDefaults.outlinedButtonColors(containerColor = tokens.s1, disabledContentColor = tokens.fg3),
             contentPadding = ButtonPadding,

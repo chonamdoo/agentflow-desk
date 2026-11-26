@@ -3,7 +3,10 @@ package com.agentflow.mobile.domain
 import com.agentflow.mobile.core.agui.AgUiActivity
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.ActionButtonReducer
@@ -13,6 +16,8 @@ import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.ConnectionReducer
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.ConnectionUiState
+import com.agentflow.mobile.domain.mvi.HomeContentState
+import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.PairingCodeFormat
 import com.agentflow.mobile.domain.mvi.PairingFailure
 import com.agentflow.mobile.domain.mvi.PairingStep
@@ -197,5 +202,42 @@ class ScreenReducersTest {
         val allowed = GenUiActivityMapper.evaluate("봇", listOf(activity)).single() as GenUiGateResult.Allowed
         assertEquals("gen_x1", allowed.blockId)
         assertTrue(allowed.isSubmitted)
+    }
+
+    @Test
+    fun homeContentStateDistinguishesUnpairedUnreachableLoadingAndLoaded() {
+        val host = HostProfile(
+            id = "h1",
+            displayName = "m5-studio",
+            baseUrl = "https://m5-studio.tail8f2.ts.net",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            isActive = true,
+        )
+        val snapshot = DeskSnapshot(
+            serverVersion = "0.7.10",
+            generatedAt = "2026-11-27T00:00:00Z",
+            estop = EstopState(active = false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = "sess-1",
+        )
+
+        assertEquals(HomeContentState.Unpaired, HomeContentState.from(HomeUiState()))
+        assertEquals(
+            HomeContentState.Unreachable("연결 실패"),
+            HomeContentState.from(HomeUiState(activeHost = host, errorMessage = "연결 실패")),
+        )
+        assertEquals(
+            HomeContentState.Loading,
+            HomeContentState.from(HomeUiState(activeHost = host, isLoading = true)),
+        )
+        assertEquals(
+            HomeContentState.Loaded(snapshot),
+            HomeContentState.from(HomeUiState(activeHost = host, snapshot = snapshot, errorMessage = "stale")),
+        )
     }
 }

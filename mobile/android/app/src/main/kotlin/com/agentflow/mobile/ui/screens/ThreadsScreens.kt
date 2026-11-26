@@ -34,6 +34,7 @@ import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
@@ -69,6 +70,9 @@ fun ThreadsScreen(
     bots: List<ThreadBot>,
     rooms: List<RoomSummary>,
     connected: Boolean,
+    errorMessage: String? = null,
+    onRetry: () -> Unit = {},
+    onOpenPairing: () -> Unit = {},
     onOpenBot: (ThreadBot) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -76,12 +80,37 @@ fun ThreadsScreen(
     ScreenList(modifier = modifier) {
         item { ScreenTitle("봇", subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.") }
         if (!connected) {
-            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결하면 봇과 그룹 대화가 나타납니다.") }
+            item {
+                EmptyStateCard(
+                    title = "연결된 Desk가 없습니다",
+                    body = "기기를 연결하면 봇 대화와 그룹 대화가 여기에 표시됩니다.",
+                    actionLabel = "기기 연결",
+                    onAction = onOpenPairing,
+                )
+            }
+            return@ScreenList
+        }
+        if (errorMessage != null && bots.isEmpty() && rooms.isEmpty()) {
+            item {
+                EmptyStateCard(
+                    title = "Desk에 연결할 수 없습니다",
+                    body = "$errorMessage\n데스크톱이 켜져 있는지 확인하거나 기기를 다시 연결하세요.",
+                    actionLabel = "다시 시도",
+                    onAction = onRetry,
+                    secondaryActionLabel = "기기 연결",
+                    onSecondaryAction = onOpenPairing,
+                )
+            }
             return@ScreenList
         }
         item { SectionLabel("봇") }
         if (bots.isEmpty()) {
-            item { NoticeBox("등록된 봇이 없습니다", "데스크톱에서 봇을 만들면 여기에 나타납니다.", emphasized = false) }
+            item {
+                EmptyStateCard(
+                    title = "봇이 없습니다",
+                    body = "Desk에 등록된 봇이 생기면 여기에 표시됩니다.",
+                )
+            }
         }
         items(bots.size, key = { "bot-" + bots[it].botId }) { index ->
             val bot = bots[index]
