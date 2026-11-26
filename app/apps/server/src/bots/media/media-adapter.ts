@@ -1,0 +1,519 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, rmSync } from "node:fs";
+import { open, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  MEDIA_DOWNLOAD_MAX_BYTES,
+  type MediaAdapterKind,
+  ProviderAdapterIdSchema,
+} from "@codeden/contracts/bots";
+import { HttpEndpointGateError } from "../../security/http-endpoint-gate";
+import {
+  DEFAULT_JSON_MAX_BYTES,
+  DEFAULT_STREAM_TIMEOUT_MS,
+  type PinnedHttpsStreamResult,
+  type PinnedHttpTransport,
+  downloadExternal as pinnedDownloadExternal,
+  pinnedHttpsRequest,
+} from "../../security/pinned-https-stream";
+import type { SsrfPolicyOptions } from "../../security/ssrf-policy";
+import type { DiskArtifactVaultFileResult } from "../p45-wiring/adapters";
+import { type Mp4ProbeResult, probeMp4 } from "./mp4-probe";
+
+const DATA_URI_BASE64_RE = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i;
+const RAW_BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
+
+export interface MediaVaultFileWriter {
+  putFile(tmpPath: string, expectedSha256?: string): Promise<DiskArtifactVaultFileResult>;
+}
+
+export interface StoredMediaArtifact {
+  readonly kind: MediaAdapterKind;
+  readonly vaultRef: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly contentType: string;
+  readonly probe?: Mp4ProbeResult;
+  readonly width?: number;
+  readonly height?: number;
+}
+
+export interface MediaArtifactSink {
+  commitTempFile(input: {
+    readonly kind: MediaAdapterKind;
+    readonly tmpPath: string;
+    readonly expectedSha256?: string;
+    readonly contentType: string;
+  }): Promise<StoredMediaArtifact>;
+  commitBase64(input: {
+    readonly kind: MediaAdapterKind;
+    readonly base64: string;
+    readonly contentType?: string;
+  }): Promise<StoredMediaArtifact>;
+}
+
+export interface MediaAdapterHttpRequestOptions {
+  readonly method?: "GET" | "POST" | "DELETE";
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: unknown;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+  readonly maxJsonBytes?: number;
+  readonly maxBytes?: number;
+}
+
+export interface MediaAdapterHttpJsonResult {
+  readonly status: number;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: unknown;
+}
+
+export type MediaAdapterHttpStreamResult = PinnedHttpsStreamResult;
+
+export interface MediaAdapterHttpClient {
+  json(url: string, opts?: MediaAdapterHttpRequestOptions): Promise<MediaAdapterHttpJsonResult>;
+  stream(url: string, opts?: MediaAdapterHttpRequestOptions): Promise<MediaAdapterHttpStreamResult>;
+}
+
+export interface MediaAdapterContext {
+  readonly http: MediaAdapterHttpClient;
+  readonly downloadExternal: (
+    url: string,
+    sink: MediaArtifactSink,
+    opts?: {
+      readonly kind?: MediaAdapterKind;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+      readonly maxBytes?: number;
+    },
+  ) => Promise<StoredMediaArtifact>;
+  readonly probeMp4: (input: string | Uint8Array) => Promise<Mp4ProbeResult>;
+  readonly signal?: AbortSignal;
+  readonly tmpDir: string;
+  readonly maxBytes: number;
+  readonly resolveReferenceImageBase64?: (sha256: string) => Promise<string | null>;
+}
+
+export interface MediaAdapterRequest {
+  readonly kind: MediaAdapterKind;
+  readonly endpoint: string;
+  readonly model: string;
+  readonly prompt: string;
+  readonly duration?: string;
+  readonly resolution?: string;
+  readonly aspectRatio?: string;
+  readonly audio?: boolean;
+  readonly referenceImageSha256?: string;
+  readonly referenceImageBase64?: string;
+  readonly extraParams?: Readonly<Record<string, unknown>>;
+}
+
+export interface MediaAdapterJob {
+  readonly kind: MediaAdapterKind;
+  readonly endpoint: string;
+  readonly model: string;
+  readonly remoteJobId: string;
+}
+
+export type MediaSubmitResult =
+  | {
+      readonly kind: "sync";
+      readonly stored: StoredMediaArtifact;
+      readonly receiptId: string;
+    }
+  | {
+      readonly kind: "queued";
+      readonly remoteJobId: string;
+    }
+  | {
+      readonly kind: "rejected";
+      readonly httpStatus: number;
+      readonly code: string;
+    };
+
+export type MediaPollResult =
+  | { readonly status: "pending" }
+  | { readonly status: "ready"; readonly stored: StoredMediaArtifact }
+  | { readonly status: "ready_url"; readonly downloadUrl: string }
+  | { readonly status: "failed"; readonly code: string };
+
+export interface MediaAdapter {
+  readonly id: string;
+  readonly kinds: readonly MediaAdapterKind[];
+  quote?(
+    req: MediaAdapterRequest,
+    ctx: MediaAdapterContext,
+  ): Promise<{ readonly costMicros: number }>;
+  submit(
+    req: MediaAdapterRequest,
+    ctx: MediaAdapterContext,
+    sink: MediaArtifactSink,
+  ): Promise<MediaSubmitResult>;
+  poll(
+    job: MediaAdapterJob,
+    ctx: MediaAdapterContext,
+    sink: MediaArtifactSink,
+  ): Promise<MediaPollResult>;
+  complete?(job: MediaAdapterJob, ctx: MediaAdapterContext): Promise<void>;
+  cancel?(job: MediaAdapterJob, ctx: MediaAdapterContext): Promise<void>;
+}
+
+export class MediaAdapterRegistry {
+  private readonly adapters = new Map<string, MediaAdapter>();
+
+  register(adapter: MediaAdapter): void {
+    const id = ProviderAdapterIdSchema.parse(adapter.id);
+    if (adapter.kinds.length === 0) {
+      throw new RangeError(`MediaAdapter '${id}' must support at least one media kind`);
+    }
+    if (this.adapters.has(id)) {
+      throw new Error(`MediaAdapter '${id}' is already registered`);
+    }
+    this.adapters.set(id, adapter);
+  }
+
+  get(adapterId: string): MediaAdapter | null {
+    return this.adapters.get(adapterId) ?? null;
+  }
+
+  require(adapterId: string): MediaAdapter {
+    const found = this.get(adapterId);
+    if (!found) {
+      throw new Error(`Unknown media adapter '${adapterId}'`);
+    }
+    return found;
+  }
+
+  has(adapterId: string): boolean {
+    return this.adapters.has(adapterId);
+  }
+
+  list(): readonly MediaAdapter[] {
+    return [...this.adapters.values()];
+  }
+}
+
+function removeTempBestEffort(filePath: string): void {
+  try {
+    rmSync(filePath, { force: true });
+  } catch (err) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? String((err as { code?: unknown }).code)
+        : "unknown";
+    if (code !== "ENOENT") {
+      process.stderr.write(`media-adapter: temp cleanup error (${code})\n`);
+    }
+  }
+}
+
+interface ImageHeaderInfo {
+  readonly contentType: string;
+  readonly width?: number;
+  readonly height?: number;
+}
+
+function inspectImageHeader(header: Buffer): ImageHeaderInfo | null {
+  if (
+    header.length >= 24 &&
+    header[0] === 0x89 &&
+    header[1] === 0x50 &&
+    header[2] === 0x4e &&
+    header[3] === 0x47 &&
+    header.subarray(12, 16).toString("ascii") === "IHDR"
+  ) {
+    const width = header.readUInt32BE(16);
+    const height = header.readUInt32BE(20);
+    if (width > 0 && height > 0) {
+      return { contentType: "image/png", width, height };
+    }
+    return null;
+  }
+  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+    return { contentType: "image/jpeg" };
+  }
+  if (
+    header.length >= 12 &&
+    header.subarray(0, 4).toString("ascii") === "RIFF" &&
+    header.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return { contentType: "image/webp" };
+  }
+  return null;
+}
+
+async function readImageHeaderFromFile(filePath: string): Promise<ImageHeaderInfo | null> {
+  const handle = await open(filePath, "r");
+  try {
+    const buf = Buffer.alloc(64);
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+    return inspectImageHeader(buf.subarray(0, bytesRead));
+  } finally {
+    await handle.close();
+  }
+}
+
+export interface CreateMediaArtifactSinkOptions {
+  readonly vault: MediaVaultFileWriter;
+  readonly tmpDir?: string;
+  readonly maxBytes?: number;
+  readonly probeMp4?: (input: string | Uint8Array) => Promise<Mp4ProbeResult>;
+}
+
+export function createMediaArtifactSink(opts: CreateMediaArtifactSinkOptions): MediaArtifactSink {
+  const dir = opts.tmpDir ?? tmpdir();
+  const maxBytes = Math.max(1, opts.maxBytes ?? MEDIA_DOWNLOAD_MAX_BYTES);
+  const runProbeMp4 = opts.probeMp4 ?? probeMp4;
+
+  const commitTempFile: MediaArtifactSink["commitTempFile"] = async (input) => {
+    try {
+      if (input.kind === "video") {
+        const probe = await runProbeMp4(input.tmpPath);
+        if (probe.bytes > maxBytes) {
+          throw new Error(`Media artifact exceeds maxBytes (${maxBytes})`);
+        }
+        if (
+          input.expectedSha256 !== undefined &&
+          probe.sha256 !== input.expectedSha256.trim().toLowerCase()
+        ) {
+          throw new Error("Video artifact sha256 mismatch before vault commit");
+        }
+        const stored = await opts.vault.putFile(input.tmpPath, probe.sha256);
+        return {
+          kind: "video",
+          vaultRef: stored.vaultRef,
+          sha256: stored.sha256,
+          bytes: stored.bytes,
+          contentType:
+            input.contentType === "application/octet-stream" ? "video/mp4" : input.contentType,
+          probe,
+          width: probe.width,
+          height: probe.height,
+        };
+      }
+
+      const headerInfo = await readImageHeaderFromFile(input.tmpPath);
+      if (!headerInfo) {
+        throw new Error("Image artifact lacks valid PNG/JPEG/WebP header");
+      }
+      const stored = await opts.vault.putFile(input.tmpPath, input.expectedSha256);
+      if (stored.bytes === 0 || stored.bytes > maxBytes) {
+        throw new Error(`Image artifact byte length out of range (${stored.bytes})`);
+      }
+      return {
+        kind: "image",
+        vaultRef: stored.vaultRef,
+        sha256: stored.sha256,
+        bytes: stored.bytes,
+        contentType: headerInfo.contentType,
+        ...(headerInfo.width !== undefined ? { width: headerInfo.width } : {}),
+        ...(headerInfo.height !== undefined ? { height: headerInfo.height } : {}),
+      };
+    } catch (err) {
+      removeTempBestEffort(input.tmpPath);
+      throw err;
+    }
+  };
+
+  const commitBase64: MediaArtifactSink["commitBase64"] = async (input) => {
+    const trimmed = input.base64.trim();
+    if (trimmed.length === 0) {
+      throw new Error("Base64 media payload is empty");
+    }
+    let rawBase64 = trimmed;
+    let inferredMime = input.contentType ?? "image/png";
+    const dataUriMatch = DATA_URI_BASE64_RE.exec(trimmed);
+    if (dataUriMatch) {
+      inferredMime = (dataUriMatch[1] ?? inferredMime).toLowerCase();
+      rawBase64 = dataUriMatch[2] ?? "";
+    }
+    const compact = rawBase64.replace(/\s+/g, "");
+    if (compact.length === 0 || !RAW_BASE64_RE.test(compact)) {
+      throw new Error("Invalid base64 media payload");
+    }
+    const estimatedBytes = Math.floor((compact.length * 3) / 4);
+    if (estimatedBytes > maxBytes) {
+      throw new Error(`Base64 media payload exceeds maxBytes (${maxBytes})`);
+    }
+    const decoded = Buffer.from(compact, "base64");
+    if (decoded.byteLength === 0 || decoded.byteLength > maxBytes) {
+      throw new Error("Decoded base64 media payload has invalid byte length");
+    }
+    const sha256 = createHash("sha256").update(decoded).digest("hex");
+    mkdirSync(dir, { recursive: true });
+    const tmpPath = join(dir, `af-media-b64-${randomUUID()}.tmp`);
+    await writeFile(tmpPath, decoded, { flag: "wx", mode: 0o600 });
+    return commitTempFile({
+      kind: input.kind,
+      tmpPath,
+      expectedSha256: sha256,
+      contentType: inferredMime,
+    });
+  };
+
+  return { commitTempFile, commitBase64 };
+}
+
+export interface CreateMediaAdapterContextOptions {
+  readonly endpoint: string;
+  readonly authorization?: string;
+  readonly apiHost?: string;
+  readonly allowedHosts?: readonly string[] | ReadonlySet<string>;
+  readonly downloadAllowedHosts?: readonly string[] | ReadonlySet<string>;
+  readonly allowLoopback?: boolean;
+  readonly downloadAllowLoopback?: boolean;
+  readonly timeoutMs?: number;
+  readonly maxJsonBytes?: number;
+  readonly maxBytes?: number;
+  readonly signal?: AbortSignal;
+  readonly tmpDir?: string;
+  readonly knownSecrets?: readonly (string | Buffer)[];
+  readonly ssrfOptions?: SsrfPolicyOptions;
+  readonly transport?: PinnedHttpTransport;
+  readonly resolveReferenceImageBase64?: (sha256: string) => Promise<string | null>;
+}
+
+function serializeRequestBody(
+  rawBody: unknown,
+  rawHeaders: Readonly<Record<string, string>> | undefined,
+  defaultAccept: string | undefined,
+): {
+  readonly body?: Buffer | Uint8Array | string;
+  readonly headers: Record<string, string>;
+} {
+  const headers: Record<string, string> = {};
+  if (rawHeaders) {
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      headers[k.toLowerCase()] = v;
+    }
+  }
+  if (defaultAccept && !headers.accept) {
+    headers.accept = defaultAccept;
+  }
+  if (rawBody === undefined) {
+    return { headers };
+  }
+  if (typeof rawBody === "string" || Buffer.isBuffer(rawBody) || rawBody instanceof Uint8Array) {
+    return { body: rawBody, headers };
+  }
+  if (!headers["content-type"]) {
+    headers["content-type"] = "application/json";
+  }
+  return { body: JSON.stringify(rawBody), headers };
+}
+
+function deriveApiHost(endpoint: string, explicitApiHost: string | undefined): string {
+  if (explicitApiHost !== undefined && explicitApiHost.trim().length > 0) {
+    return explicitApiHost.trim();
+  }
+  const parsed = new URL(endpoint);
+  return parsed.host;
+}
+
+export function createMediaAdapterContext(
+  opts: CreateMediaAdapterContextOptions,
+): MediaAdapterContext {
+  const apiHost = deriveApiHost(opts.endpoint, opts.apiHost);
+  const tmpDir = opts.tmpDir ?? tmpdir();
+  const maxBytes = Math.max(1, opts.maxBytes ?? MEDIA_DOWNLOAD_MAX_BYTES);
+  const defaultMaxJsonBytes = Math.max(1, opts.maxJsonBytes ?? DEFAULT_JSON_MAX_BYTES);
+  const defaultTimeoutMs = Math.max(25, opts.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS);
+
+  const http: MediaAdapterHttpClient = {
+    async json(url, reqOpts) {
+      const { body, headers } = serializeRequestBody(
+        reqOpts?.body,
+        reqOpts?.headers,
+        "application/json",
+      );
+      const res = await pinnedHttpsRequest(url, {
+        method: reqOpts?.method ?? "GET",
+        headers,
+        authorization: opts.authorization,
+        apiHost,
+        allowedHosts: opts.allowedHosts,
+        allowLoopback: opts.allowLoopback,
+        body,
+        maxJsonBytes: reqOpts?.maxJsonBytes ?? defaultMaxJsonBytes,
+        maxBytes: reqOpts?.maxBytes ?? maxBytes,
+        timeoutMs: reqOpts?.timeoutMs ?? defaultTimeoutMs,
+        signal: reqOpts?.signal ?? opts.signal,
+        tmpDir,
+        knownSecrets: opts.knownSecrets,
+        ssrfOptions: opts.ssrfOptions,
+        transport: opts.transport,
+      });
+      if (res.kind !== "json") {
+        removeTempBestEffort(res.tmpPath);
+        throw new HttpEndpointGateError("invalid_json", "server", null, {
+          message: `Expected JSON response but received ${res.contentType}`,
+        });
+      }
+      return {
+        status: res.status,
+        headers: res.headers,
+        body: res.body,
+      };
+    },
+
+    async stream(url, reqOpts) {
+      const { body, headers } = serializeRequestBody(reqOpts?.body, reqOpts?.headers, undefined);
+      return pinnedHttpsRequest(url, {
+        method: reqOpts?.method ?? "GET",
+        headers,
+        authorization: opts.authorization,
+        apiHost,
+        allowedHosts: opts.allowedHosts,
+        allowLoopback: opts.allowLoopback,
+        body,
+        maxJsonBytes: reqOpts?.maxJsonBytes ?? defaultMaxJsonBytes,
+        maxBytes: reqOpts?.maxBytes ?? maxBytes,
+        timeoutMs: reqOpts?.timeoutMs ?? defaultTimeoutMs,
+        signal: reqOpts?.signal ?? opts.signal,
+        tmpDir,
+        knownSecrets: opts.knownSecrets,
+        ssrfOptions: opts.ssrfOptions,
+        transport: opts.transport,
+      });
+    },
+  };
+
+  const downloadExternal: MediaAdapterContext["downloadExternal"] = async (url, sink, dlOpts) => {
+    const res = await pinnedDownloadExternal(url, {
+      apiHost,
+      allowedHosts: opts.downloadAllowedHosts,
+      allowLoopback: opts.downloadAllowLoopback ?? false,
+      authorization: opts.authorization,
+      maxJsonBytes: defaultMaxJsonBytes,
+      maxBytes: dlOpts?.maxBytes ?? maxBytes,
+      timeoutMs: dlOpts?.timeoutMs ?? defaultTimeoutMs,
+      signal: dlOpts?.signal ?? opts.signal,
+      tmpDir,
+      knownSecrets: opts.knownSecrets,
+      ssrfOptions: opts.ssrfOptions,
+      transport: opts.transport,
+    });
+    if (res.kind !== "file") {
+      throw new HttpEndpointGateError("upstream_error", "server", null, {
+        message: "External media download unexpectedly returned JSON instead of binary media",
+      });
+    }
+    return sink.commitTempFile({
+      kind: dlOpts?.kind ?? "video",
+      tmpPath: res.tmpPath,
+      expectedSha256: res.sha256,
+      contentType: res.contentType,
+    });
+  };
+
+  return {
+    http,
+    downloadExternal,
+    probeMp4,
+    signal: opts.signal,
+    tmpDir,
+    maxBytes,
+    resolveReferenceImageBase64: opts.resolveReferenceImageBase64,
+  };
+}
