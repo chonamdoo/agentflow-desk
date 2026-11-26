@@ -70,8 +70,12 @@ export interface ValidatedDestination {
   readonly addresses: readonly ResolvedDestinationAddress[];
 }
 
+function trimAsciiWhitespace(raw: string): string {
+  return raw.replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/g, "");
+}
+
 export function inetAtonIPv4(rawHost: string): number | null {
-  return parseIpv4Aton(rawHost.trim());
+  return parseIpv4Aton(trimAsciiWhitespace(rawHost));
 }
 
 export { ipv4IntToString };
@@ -81,7 +85,7 @@ export function isBlockedIPv4Int(ip: number): boolean {
 }
 
 export function parseIPv6Bytes(raw: string): Uint8Array | null {
-  return parseIpv6Bytes(raw.trim());
+  return parseIpv6Bytes(trimAsciiWhitespace(raw));
 }
 
 export function isBlockedIPv6Bytes(bytes: Uint8Array): boolean {
@@ -104,7 +108,7 @@ function isLoopbackIPv6Bytes(bytes: Uint8Array): boolean {
 }
 
 export function assertIpAllowed(rawIp: string, allowLoopback = false): ResolvedDestinationAddress {
-  const trimmed = rawIp.trim();
+  const trimmed = trimAsciiWhitespace(rawIp);
   if (trimmed.includes("%")) {
     throw new SsrfBlockedError("scoped_ipv6");
   }

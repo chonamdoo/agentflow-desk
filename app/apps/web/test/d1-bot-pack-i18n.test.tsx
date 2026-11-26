@@ -398,7 +398,12 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     });
 
     const standalone = render(
-      <BotPackInstallerModal preview={preview} onConfirmInstall={() => {}} onCancel={() => {}} />,
+      <BotPackInstallerModal
+        preview={preview}
+        isBuiltinCatalog
+        onConfirmInstall={() => {}}
+        onCancel={() => {}}
+      />,
     );
 
     expect(screen.getByTestId("bot-pack-installer-modal").textContent).toContain(
@@ -420,6 +425,18 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     );
 
     standalone.unmount();
+
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+    });
+    const externalNative = render(
+      <BotPackInstallerModal preview={preview} onConfirmInstall={() => {}} onCancel={() => {}} />,
+    );
+    expect(screen.getByTestId("bot-pack-installer-modal").textContent).toContain(
+      "Coding Coordinator Bot",
+    );
+    expect(screen.queryByTestId("pack-installer-summary")).toBeNull();
+    externalNative.unmount();
 
     const pack = makePack(
       "coding_coordinator",

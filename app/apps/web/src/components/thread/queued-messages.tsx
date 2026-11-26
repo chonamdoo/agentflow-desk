@@ -246,7 +246,7 @@ function QueuedMessagesTray({
     : "";
   return (
     <section
-      aria-label="Queued messages"
+      aria-label={lang === "ko" ? "대기 중인 메시지" : "Queued messages"}
       data-testid="queued-messages"
       className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6"
     >
@@ -277,7 +277,7 @@ function QueuedMessagesTray({
               disabled={stopPending}
               onClick={onStop}
               className="h-5 shrink-0 gap-1 px-2 text-3xs text-[var(--failed,var(--destructive))] hover:bg-[color-mix(in_oklch,var(--failed,var(--destructive))_12%,transparent)] hover:text-[var(--failed,var(--destructive))]"
-              title="Stop current turn"
+              title={lang === "ko" ? "현재 턴 중지" : "Stop current turn"}
             >
               <Square className="size-2 fill-current" /> Stop
             </Button>
@@ -293,12 +293,6 @@ function QueuedMessagesTray({
   );
 }
 
-/**
- * Messages waiting for the running turn to end, just above the composer: each with its
- * position, sender, text and thumbnails, and edit, delete and send-now actions. Send-now
- * steers the running turn, so it shows only while a turn runs on a provider that can steer.
- * A delivered message leaves the tray and shows in the transcript.
- */
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
   const client = useClient();
   const { data: messages = [] } = useQueuedMessages(session.id);

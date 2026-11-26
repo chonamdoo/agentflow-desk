@@ -314,10 +314,10 @@ async function startServerWithLock(
     onExtensionLog: (record) => log(`ext: ${JSON.stringify(record)}`),
     resolveRepoPath: (repoId) => {
       const matched = services.projects
-        .list({ includeArchived: true })
-        .find((project) => project.id === repoId || project.name === repoId);
+        .list({ includeArchived: false })
+        .find((project) => project.id === repoId);
       if (!matched?.path) {
-        throw new Error(`Unknown registered project for repoId "${repoId}"`);
+        throw new Error(`Unknown active registered project for repoId "${repoId}"`);
       }
       return matched.path;
     },

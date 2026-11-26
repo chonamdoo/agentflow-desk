@@ -62,6 +62,7 @@ import {
 } from "../bots/core/bot-validation";
 import { consumeGenUiSubmission } from "../bots/genui/genui-store";
 import { validateSelectableExecHost } from "../bots/hosts/exec-hosts";
+import type { LinkFetchFn } from "../bots/import/from-link";
 import {
   type ActionRiskClass,
   ActionTicketActionSchema,
@@ -172,6 +173,8 @@ export interface BotsRoutesDeps {
   readonly mcpTokens?: Pick<McpTokenStore, "mint" | "revoke">;
   readonly secrets?: SecretStore;
   readonly ssrfOptions?: SsrfPolicyOptions;
+  readonly linkFetchFn?: LinkFetchFn;
+  readonly linkSsrfOptions?: SsrfPolicyOptions;
   readonly transport?: PinnedHttpTransport;
   readonly mediaOptions?: Partial<BotMediaExecutionOptions>;
   readonly resolveHostRunner?: (hostId: string) => RunnerPort | null | undefined;
@@ -1269,19 +1272,148 @@ const WorkspaceScanBodySchema = z.object({
 const RunBotCodingDelegationSchema = z
   .object({
     repoId: z.string().trim().min(1).max(128),
-    allowedRepoIds: z.array(z.string().trim().min(1).max(128)).optional(),
-    task: z.string().trim().min(1).max(10_000).optional(),
-    acceptance: z.string().trim().max(10_000).optional(),
+    task: z
+      .string()
+      .min(1)
+      .max(10_000)
+      .refine((s) => s.trim().length > 0, { message: "Delegation task cannot be blank" })
+      .optional(),
+    acceptance: z.string().max(10_000).optional(),
     composition: z.string().trim().min(1).max(128).optional(),
     workerProvider: z.enum(["claude", "codex"]).optional(),
     workerModel: z.string().trim().min(1).max(160).optional(),
     workerEffort: z.string().trim().min(1).max(64).optional(),
     managed: z.boolean().optional(),
     ownerApprovalId: z.string().trim().min(1).max(128).optional(),
-    runId: z.string().trim().min(1).max(128).optional(),
-    stepId: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
+
+const IMPORT_ORIGIN_TEMPLATE_RE = /^import:[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function isValidOriginTemplateId(originTemplateId: string): boolean {
+  return (
+    (BUILTIN_SCENARIO_PACK_IDS as readonly string[]).includes(originTemplateId) ||
+    getBuiltinTemplate(originTemplateId) !== null ||
+    IMPORT_ORIGIN_TEMPLATE_RE.test(originTemplateId)
+  );
+}
+
+function matchesCanonicalBuiltinPack(pack: {
+  readonly packId: string;
+  readonly title: string;
+  readonly instructionsMd: string;
+  readonly skills: ReadonlyArray<{
+    readonly skillId: string;
+    readonly gitCommit: string;
+    readonly treeSha256?: string | null;
+  }>;
+}): boolean {
+  const canonical =
+    BUILTIN_SCENARIO_PACKS.find((candidate) => candidate.packId === pack.packId) ??
+    getBuiltinTemplate(pack.packId)?.pack;
+  if (!canonical) return false;
+  if (canonical.title !== pack.title || canonical.instructionsMd !== pack.instructionsMd) {
+    return false;
+  }
+  if (canonical.skills.length !== pack.skills.length) return false;
+  for (let i = 0; i < canonical.skills.length; i += 1) {
+    const expected = canonical.skills[i];
+    const actual = pack.skills[i];
+    if (
+      !expected ||
+      !actual ||
+      expected.skillId !== actual.skillId ||
+      expected.gitCommit !== actual.gitCommit ||
+      expected.treeSha256 !== actual.treeSha256
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const DELEGATION_REPO_CAPABILITY_KEYS = new Set<string>([
+  "af_delegate",
+  "af.delegate",
+  "code.delegate",
+  "*",
+]);
+
+function resolveBotAllowedDelegationRepoIds(db: DatabaseSync, botId: string): string[] {
+  const activeProjectIds = new Set<string>();
+  const archivedProjectIds = new Set<string>();
+  if (hasTable(db, "projects")) {
+    const projectRows = db.prepare("SELECT id, archived_at FROM projects").all() as Array<{
+      readonly id: string;
+      readonly archived_at: string | null;
+    }>;
+    for (const row of projectRows) {
+      if (row.archived_at === null) {
+        activeProjectIds.add(row.id);
+      } else {
+        archivedProjectIds.add(row.id);
+      }
+    }
+  }
+
+  const explicitRepoIds = new Set<string>();
+  let hasExplicitPolicy = false;
+  if (hasTable(db, "bot_capabilities")) {
+    const capRows = db
+      .prepare("SELECT capability, scope_json FROM bot_capabilities WHERE bot_id = ?")
+      .all(botId) as Array<{
+      readonly capability: string;
+      readonly scope_json: string;
+    }>;
+    for (const row of capRows) {
+      if (!DELEGATION_REPO_CAPABILITY_KEYS.has(row.capability)) continue;
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        const raw = JSON.parse(row.scope_json) as unknown;
+        parsed =
+          raw && typeof raw === "object" && !Array.isArray(raw)
+            ? (raw as Record<string, unknown>)
+            : null;
+      } catch {
+        continue;
+      }
+      if (!parsed) continue;
+      if (
+        parsed.allowed === false ||
+        parsed.granted === false ||
+        parsed.enabled === false ||
+        parsed.revoked === true
+      ) {
+        continue;
+      }
+      const listCandidates = [parsed.allowedRepos, parsed.allowedRepoIds, parsed.repos];
+      for (const candidate of listCandidates) {
+        if (Array.isArray(candidate)) {
+          hasExplicitPolicy = true;
+          for (const item of candidate) {
+            if (typeof item === "string" && item.trim().length > 0) {
+              explicitRepoIds.add(item.trim());
+            }
+          }
+        }
+      }
+      for (const singleKey of [parsed.repoId, parsed.projectId]) {
+        if (typeof singleKey === "string" && singleKey.trim().length > 0) {
+          hasExplicitPolicy = true;
+          explicitRepoIds.add(singleKey.trim());
+        }
+      }
+    }
+  }
+
+  if (hasExplicitPolicy) {
+    const hasRegisteredProjects = activeProjectIds.size > 0 || archivedProjectIds.size > 0;
+    return [...explicitRepoIds].filter((id) =>
+      hasRegisteredProjects ? activeProjectIds.has(id) : !archivedProjectIds.has(id),
+    );
+  }
+  return [...activeProjectIds];
+}
 
 const RunBotBodySchema = z.object({
   prompt: z.string().trim().min(1).max(10_000),
@@ -1774,29 +1906,34 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             bindingId: null,
           });
           const nowMs = Date.now();
+          const installOriginKey = `install_origin:${req.idempotencyKey}`;
           const installOriginRow = hasTable(db, "desk_flags")
-            ? (db
-                .prepare("SELECT value FROM desk_flags WHERE key = ?")
-                .get(`install_origin:${req.idempotencyKey}`) as
+            ? (db.prepare("SELECT value FROM desk_flags WHERE key = ?").get(installOriginKey) as
                 | { readonly value?: string }
                 | undefined)
             : undefined;
+          if (installOriginRow && hasTable(db, "desk_flags")) {
+            db.prepare("DELETE FROM desk_flags WHERE key = ?").run(installOriginKey);
+          }
           const intentFormatRow = hasTable(db, "p45_install_intents")
             ? (db
                 .prepare("SELECT format FROM p45_install_intents WHERE intent_id = ?")
                 .get(req.idempotencyKey) as { readonly format?: string } | undefined)
             : undefined;
-          const isKnownBuiltinPackId =
-            (BUILTIN_SCENARIO_PACK_IDS as readonly string[]).includes(packRec.pack.packId) ||
-            getBuiltinTemplate(packRec.pack.packId) !== null;
+          const isCanonicalBuiltinPack = matchesCanonicalBuiltinPack(packRec.pack);
           const claimsBuiltinCommit = packRec.pack.skills.some(
             (skill) => skill.gitCommit === BUILTIN_SKILL_GIT_COMMIT,
           );
-          const shouldAutoPinBuiltin =
+          const isVerifiedBuiltinOrigin =
             installOriginRow?.value === "builtin_catalog" ||
             (installOriginRow?.value !== "external_link" &&
               intentFormatRow?.format === "native_recipe_v2" &&
-              (isKnownBuiltinPackId || claimsBuiltinCommit));
+              isCanonicalBuiltinPack);
+          const shouldAutoPinBuiltin =
+            isVerifiedBuiltinOrigin ||
+            (installOriginRow?.value !== "external_link" &&
+              intentFormatRow?.format === "native_recipe_v2" &&
+              claimsBuiltinCommit);
           if (shouldAutoPinBuiltin) {
             autoPinBuiltinPackSkills({
               db,
@@ -1807,7 +1944,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           }
           if (hasTableColumn(db, "bots", "origin_template_id")) {
             db.prepare("UPDATE bots SET origin_template_id = ? WHERE bot_id = ?").run(
-              packRec.pack.packId,
+              isVerifiedBuiltinOrigin ? packRec.pack.packId : null,
               created.bot.botId,
             );
           }
@@ -1955,6 +2092,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         resolveActor: deps.resolveActor,
         buildImporter: (database, targetBotId) =>
           buildImporter(database, null, targetBotId ?? null),
+        ...(deps.linkFetchFn ? { linkFetchFn: deps.linkFetchFn } : {}),
+        ...(deps.linkSsrfOptions ? { linkSsrfOptions: deps.linkSsrfOptions } : {}),
       }),
     )
     .get("/", (c) => {
@@ -2009,6 +2148,17 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         );
       }
       const effectiveOriginTemplateId = parsed.data.originTemplateId?.trim() || null;
+      if (effectiveOriginTemplateId && !isValidOriginTemplateId(effectiveOriginTemplateId)) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_origin_template_id",
+              message: `Unknown originTemplateId '${effectiveOriginTemplateId}'`,
+            },
+          },
+          400,
+        );
+      }
       const enforcedAutonomyLevel = effectiveOriginTemplateId ? 0 : parsed.data.autonomyLevel;
       const enforcedBindingId = effectiveOriginTemplateId ? null : (parsed.data.bindingId ?? null);
       const enforcedCapabilities = effectiveOriginTemplateId ? [] : parsed.data.capabilities;
@@ -3157,6 +3307,17 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       let workingPrompt = parsed.data.prompt.trim();
       let isDryRun = parsed.data.dryRun === true;
       const dryRunMatch = /^\/dry-run(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
+      if ((isDryRun || dryRunMatch) && parsed.data.codingDelegation) {
+        return c.json(
+          {
+            error: {
+              code: "dry_run_delegation_forbidden",
+              message: "Read-only dry-run cannot execute coding delegation",
+            },
+          },
+          400,
+        );
+      }
       if (dryRunMatch) {
         isDryRun = true;
         workingPrompt = (dryRunMatch[1] ?? "").trim();
@@ -3284,12 +3445,15 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           503,
         );
       }
+      const allowedDelegationRepoIds = delegationPayload
+        ? resolveBotAllowedDelegationRepoIds(deps.db, botId)
+        : [];
       const codingDelegationArg =
         delegationPayload && deps.botPlatform?.delegationManager
           ? {
               manager: deps.botPlatform.delegationManager,
               repoId: delegationPayload.repoId,
-              allowedRepoIds: delegationPayload.allowedRepoIds ?? [delegationPayload.repoId],
+              allowedRepoIds: allowedDelegationRepoIds,
               task: delegationPayload.task ?? workingPrompt,
               acceptance: delegationPayload.acceptance ?? "",
               ...(delegationPayload.composition !== undefined
@@ -3309,10 +3473,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 : {}),
               ...(delegationPayload.ownerApprovalId !== undefined
                 ? { ownerApprovalId: delegationPayload.ownerApprovalId }
-                : {}),
-              ...(delegationPayload.runId !== undefined ? { runId: delegationPayload.runId } : {}),
-              ...(delegationPayload.stepId !== undefined
-                ? { stepId: delegationPayload.stepId }
                 : {}),
             }
           : undefined;
@@ -3342,7 +3502,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           JSON.stringify({
             prompt: effectivePrompt,
             repoId: delegationPayload.repoId,
-            allowedRepoIds: delegationPayload.allowedRepoIds ?? [delegationPayload.repoId],
             task: delegationPayload.task ?? workingPrompt,
             acceptance: delegationPayload.acceptance ?? "",
             ...(delegationPayload.composition !== undefined
@@ -6053,52 +6212,80 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         const savedRow = deps.db
           .prepare("SELECT value FROM desk_flags WHERE key = ?")
           .get(flagKey) as { readonly value?: string } | undefined;
-        if (savedRow?.value) {
-          try {
-            const saved = JSON.parse(savedRow.value) as {
-              readonly prompt?: string;
-              readonly repoId: string;
-              readonly allowedRepoIds?: readonly string[];
-              readonly task: string;
-              readonly acceptance?: string;
-              readonly composition?: string;
-              readonly workerProvider?: "claude" | "codex";
-              readonly workerModel?: string;
-              readonly workerEffort?: string;
-              readonly managed?: boolean;
-            };
-            await executeBotRunLive({
-              db: deps.db,
-              botId: delegationApprovedRun.botId,
-              prompt: saved.prompt ?? saved.task,
-              actorId: actor.id,
-              vault: deps.botPlatform.ports.vault,
-              broadcaster: deps.broadcaster,
-              codingDelegation: {
-                manager: deps.botPlatform.delegationManager,
-                repoId: saved.repoId,
-                allowedRepoIds: saved.allowedRepoIds ?? [saved.repoId],
-                task: saved.task,
-                acceptance: saved.acceptance ?? "",
-                runId: delegationApprovedRun.runId,
-                stepId: delegationApprovedRun.stepId,
-                ownerApprovalId: delegationApprovedRun.approvalId,
-                ...(saved.composition !== undefined ? { composition: saved.composition } : {}),
-                ...(saved.workerProvider !== undefined
-                  ? { workerProvider: saved.workerProvider }
-                  : {}),
-                ...(saved.workerModel !== undefined ? { workerModel: saved.workerModel } : {}),
-                ...(saved.workerEffort !== undefined ? { workerEffort: saved.workerEffort } : {}),
-                ...(saved.managed !== undefined ? { managed: saved.managed } : {}),
+        if (!savedRow?.value) {
+          return c.json(
+            {
+              error: {
+                code: "delegation_payload_missing",
+                message: "Coding delegation payload not found for approved run",
               },
-            });
-            deps.db.prepare("DELETE FROM desk_flags WHERE key = ?").run(flagKey);
-          } catch (err) {
-            console.error(
-              "coding-delegation-approval resume failed",
-              err instanceof Error ? err.name : "error",
+            },
+            409,
+          );
+        }
+        try {
+          const saved = JSON.parse(savedRow.value) as {
+            readonly prompt?: string;
+            readonly repoId: string;
+            readonly task: string;
+            readonly acceptance?: string;
+            readonly composition?: string;
+            readonly workerProvider?: "claude" | "codex";
+            readonly workerModel?: string;
+            readonly workerEffort?: string;
+            readonly managed?: boolean;
+          };
+          const liveAllowedRepoIds = resolveBotAllowedDelegationRepoIds(
+            deps.db,
+            delegationApprovedRun.botId,
+          );
+          const resumeResult = await executeBotRunLive({
+            db: deps.db,
+            botId: delegationApprovedRun.botId,
+            prompt: saved.prompt ?? saved.task,
+            actorId: actor.id,
+            vault: deps.botPlatform.ports.vault,
+            broadcaster: deps.broadcaster,
+            codingDelegation: {
+              manager: deps.botPlatform.delegationManager,
+              repoId: saved.repoId,
+              allowedRepoIds: liveAllowedRepoIds,
+              task: saved.task,
+              acceptance: saved.acceptance ?? "",
+              runId: delegationApprovedRun.runId,
+              stepId: delegationApprovedRun.stepId,
+              ownerApprovalId: delegationApprovedRun.approvalId,
+              ...(saved.composition !== undefined ? { composition: saved.composition } : {}),
+              ...(saved.workerProvider !== undefined
+                ? { workerProvider: saved.workerProvider }
+                : {}),
+              ...(saved.workerModel !== undefined ? { workerModel: saved.workerModel } : {}),
+              ...(saved.workerEffort !== undefined ? { workerEffort: saved.workerEffort } : {}),
+              ...(saved.managed !== undefined ? { managed: saved.managed } : {}),
+            },
+          });
+          if (!resumeResult.ok) {
+            return c.json(
+              { error: { code: resumeResult.code, message: resumeResult.message } },
+              resumeResult.status,
             );
           }
+          deps.db.prepare("DELETE FROM desk_flags WHERE key = ?").run(flagKey);
+        } catch (err) {
+          console.error(
+            "coding-delegation-approval resume failed",
+            err instanceof Error ? err.name : "error",
+          );
+          return c.json(
+            {
+              error: {
+                code: "coding_delegation_resume_failed",
+                message:
+                  err instanceof Error ? err.message : "Coding delegation approval resume failed",
+              },
+            },
+            502,
+          );
         }
       }
       const answeredRunId = genUiDeliveredRunId ?? (reworkInstructionRecorded ? reworkRunId : null);

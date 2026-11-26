@@ -650,12 +650,9 @@ const AF_STDERR_CODE_RE = /\baf:\s*([a-z0-9_-]+)\s*:/i;
 const KNOWN_AF_START_REFUSAL_CODES = [
   "composition_required",
   "invalid_args",
-  "on_hold",
   "dirty_leader",
   "conflict_state",
-  "at_capacity",
   "start_cancelled",
-  "busy",
   "secret_shaped",
 ] as const;
 

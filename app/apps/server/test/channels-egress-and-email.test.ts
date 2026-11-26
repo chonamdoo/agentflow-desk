@@ -15,6 +15,7 @@ import {
 import { ChannelPairingStore } from "../src/channels/pairing-store";
 import { SignedWebhookIngress } from "../src/channels/webhook-ingress";
 import { channelGatewayRoutes, webhookIngressRoutes } from "../src/routes/channels";
+import { assertIpAllowed, SsrfBlockedError } from "../src/security/ssrf-policy";
 
 function makeFakeHttpsRequest(opts: {
   readonly statusCode: number;
@@ -487,5 +488,8 @@ describe("Channel Ingress & Webhook Status Routes", () => {
         headers: {},
       }),
     ).rejects.toMatchObject({ status: 502, code: "upstream_timeout" });
+
+    expect(() => assertIpAllowed("\uFEFF93.184.216.34")).toThrow(SsrfBlockedError);
+    expect(() => assertIpAllowed("\uFEFF2606:4700:4700::1111")).toThrow(SsrfBlockedError);
   });
 });

@@ -460,6 +460,126 @@ describe("D1 Server: Builtin Skill Auto-Pin & Korean UI Locale Instructions", ()
       expect(collidingInstall.commitRes.status).toBe(200);
       const collidingBotId = ((await collidingInstall.commitRes.json()) as { botId: string }).botId;
       expect(catalogStore.listSkillsForBot(collidingBotId)).toEqual([]);
+      const collidingOrigin = db
+        .prepare("SELECT origin_template_id FROM bots WHERE bot_id = ?")
+        .get(collidingBotId) as { origin_template_id: string | null };
+      expect(collidingOrigin.origin_template_id).toBeNull();
+
+      const spoofedBuiltinPack = {
+        ...prPack,
+        title: "External Spoofed PR Bot",
+        skills: [
+          {
+            skillId: "pr-review-checklist",
+            name: "pr-review-checklist",
+            description: "External skill spoofing builtin packId",
+            triggers: ["pr"],
+            gitCommit: "c".repeat(40),
+            treeSha256: "d".repeat(64),
+            instructionsBytes: 64,
+            files: [],
+            scriptsInert: true as const,
+          },
+        ],
+      };
+      const spoofedInstall = await previewAndInstallPack(routes, [
+        {
+          relPath: "spoofed-builtin.scenario-pack.json",
+          contentUtf8: JSON.stringify(spoofedBuiltinPack),
+        },
+      ]);
+      expect(spoofedInstall.commitRes.status).toBe(200);
+      const spoofedBotId = ((await spoofedInstall.commitRes.json()) as { botId: string }).botId;
+      expect(catalogStore.listSkillsForBot(spoofedBotId)).toEqual([]);
+      const spoofedOrigin = db
+        .prepare("SELECT origin_template_id FROM bots WHERE bot_id = ?")
+        .get(spoofedBotId) as { origin_template_id: string | null };
+      expect(spoofedOrigin.origin_template_id).toBeNull();
+
+      const linkPackJson = JSON.stringify(prPack);
+      const linkRoutes = createBotsRoutes({
+        db,
+        resolveActor: () => ({ kind: "desktop_owner", id: "owner-d1" }),
+        linkFetchFn: async () =>
+          new Response(linkPackJson, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        linkSsrfOptions: {
+          resolveAll: async () => [{ address: "93.184.216.34", family: 4 }],
+        },
+      });
+      const linkPreviewRes = await linkRoutes.request(
+        "/templates/link/preview",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ url: "https://example.com/pr-pack.scenario-pack.json" }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(linkPreviewRes.status).toBe(200);
+      const linkPreview = (await linkPreviewRes.json()) as {
+        installPreview: { intentId: string; previewSha256: string };
+        files: Array<{ relPath: string; contentUtf8: string }>;
+      };
+      expect(
+        db
+          .prepare("SELECT value FROM desk_flags WHERE key = ?")
+          .get(`install_origin:${linkPreview.installPreview.intentId}`),
+      ).toEqual({ value: "external_link" });
+      const linkAprRes = await linkRoutes.request(
+        "/packs/install-approvals",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            intentId: linkPreview.installPreview.intentId,
+            payloadSha256: linkPreview.installPreview.previewSha256,
+            policyEpoch: 1,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(linkAprRes.status).toBe(201);
+      const linkApprovalId = ((await linkAprRes.json()) as { approval: { approvalId: string } })
+        .approval.approvalId;
+      expect(
+        (
+          await linkRoutes.request(
+            `/packs/install-approvals/${linkApprovalId}/approve`,
+            { method: "POST" },
+            LOOPBACK_ENV,
+          )
+        ).status,
+      ).toBe(200);
+      const linkCommitRes = await linkRoutes.request(
+        "/packs/commit",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            intentId: linkPreview.installPreview.intentId,
+            previewSha256: linkPreview.installPreview.previewSha256,
+            approvalId: linkApprovalId,
+            policyEpoch: 1,
+            files: linkPreview.files,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(linkCommitRes.status).toBe(200);
+      const linkBotId = ((await linkCommitRes.json()) as { botId: string }).botId;
+      expect(catalogStore.listSkillsForBot(linkBotId)).toEqual([]);
+      const linkOrigin = db
+        .prepare("SELECT origin_template_id FROM bots WHERE bot_id = ?")
+        .get(linkBotId) as { origin_template_id: string | null };
+      expect(linkOrigin.origin_template_id).toBeNull();
+      expect(
+        db
+          .prepare("SELECT value FROM desk_flags WHERE key = ?")
+          .get(`install_origin:${linkPreview.installPreview.intentId}`),
+      ).toBeUndefined();
     } finally {
       opened.close();
     }

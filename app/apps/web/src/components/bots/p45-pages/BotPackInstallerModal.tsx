@@ -15,6 +15,7 @@ export interface BotPackInstallerModalProps {
   preview: PackInstallPreview;
   displayPackName?: string;
   packSummary?: string;
+  isBuiltinCatalog?: boolean;
   onConfirmInstall: (intentId: string) => void;
   onCancel: () => void;
 }
@@ -35,6 +36,7 @@ export function BotPackInstallerModal({
   preview,
   displayPackName,
   packSummary,
+  isBuiltinCatalog = false,
   onConfirmInstall,
   onCancel,
 }: BotPackInstallerModalProps) {
@@ -42,7 +44,7 @@ export function BotPackInstallerModal({
   const fallbackCopy = resolveLocalizedPackCopy(
     {
       title: preview.packName,
-      allowTitleAliasFallback: preview.sourceFormat.startsWith("native"),
+      allowTitleAliasFallback: isBuiltinCatalog === true,
     },
     lang,
   );

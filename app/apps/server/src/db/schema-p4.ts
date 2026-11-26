@@ -684,6 +684,8 @@ export const afDelegationFailedTasks = sqliteTable("af_delegation_failed_tasks",
 export const afDelegationApprovals = sqliteTable("af_delegation_approvals", {
   approvalId: text("approval_id").primaryKey(),
   botId: text("bot_id").notNull(),
+  runId: text("run_id"),
+  stepId: text("step_id"),
   repoId: text("repo_id").notNull(),
   taskSha256: text("task_sha256").notNull(),
   expiresAt: integer("expires_at"),

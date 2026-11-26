@@ -2096,6 +2096,18 @@ export class BotRunRuntime {
             }
             continue;
           }
+          if (hasDelegationsTable && step.kind === "af_delegate") {
+            this.db
+              .prepare(
+                `UPDATE af_delegations
+                    SET status = 'FAILED', observed_at = COALESCE(observed_at, ?)
+                  WHERE run_id = ?
+                    AND step_id = ?
+                    AND status = 'PENDING'
+                    AND (af_run_id IS NULL OR trim(af_run_id) = '')`,
+              )
+              .run(ts, step.runId, step.stepId);
+          }
           this.db
             .prepare("UPDATE bot_run_steps SET state = 'uncertain', ended_at = ? WHERE step_id = ?")
             .run(ts, step.stepId);

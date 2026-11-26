@@ -214,6 +214,7 @@ export function BotPackGallery({
       {templateSelection ? (
         <BotPackInstallerModal
           preview={templateSelection.preview}
+          isBuiltinCatalog
           onConfirmInstall={(intentId) => {
             void handleConfirmTemplateInstall(intentId);
           }}

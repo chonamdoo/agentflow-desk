@@ -1040,6 +1040,7 @@ export function BotsPage({
                   preview={installPreview}
                   displayPackName={pendingPackCopy?.title}
                   packSummary={pendingPackCopy?.summary}
+                  isBuiltinCatalog={Boolean(pendingPackCopy?.packId)}
                   onConfirmInstall={handleConfirmPackInstall}
                   onCancel={() => {
                     setInstallPreview(null);

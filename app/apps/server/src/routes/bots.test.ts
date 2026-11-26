@@ -23,7 +23,7 @@ import { BotStore } from "../bots/core/bot-store";
 import { ensureMemorySqliteSchema } from "../bots/memory/memory-sqlite-store";
 import { createBotPlatformWiring } from "../bots/p45-wiring/adapters";
 import { pollDueScheduledBotRoutines } from "../bots/p45-wiring/run-driver";
-import { createRunnerBotModelExecutor } from "../bots/runtime/bot-live-run";
+import { createRunnerBotModelExecutor, executeBotRunLive } from "../bots/runtime/bot-live-run";
 import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../bots/runtime/run-fsm";
 import { BUILTIN_SCENARIO_PACK_IDS, getBuiltinScenarioPack } from "../bots/scenarios/builtin-packs";
 import { SkillCatalogStore } from "../bots/scenarios/skill-catalog-store";
@@ -2793,7 +2793,95 @@ describe("bots HTTP routes & actor boundaries", () => {
         autonomyLevel: 1,
         execTier: 2,
       });
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at, archived_at)
+         VALUES (?, 'local', ?, ?, ?, ?, ?, NULL)`,
+      ).run("repo-http", "Repo HTTP Alias", "repo-http", homeDir, nowIso, nowIso);
+      db.prepare(
+        `INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at, archived_at)
+         VALUES (?, 'local', ?, ?, ?, ?, ?, ?)`,
+      ).run("repo-archived", "Archived Repo", "repo-archived", homeDir, nowIso, nowIso, nowIso);
 
+      const dryRunRes = await routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Fix router bug",
+            dryRun: true,
+            codingDelegation: {
+              repoId: "repo-http",
+              task: "Fix router bug",
+              acceptance: "vitest passes",
+              workerProvider: "codex",
+            },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dryRunRes.status).toBe(400);
+      expect(((await dryRunRes.json()) as { error: { code: string } }).error.code).toBe(
+        "dry_run_delegation_forbidden",
+      );
+
+      const slashDryRunRes = await routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "/dry-run Fix router bug",
+            codingDelegation: {
+              repoId: "repo-http",
+              task: "Fix router bug",
+            },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(slashDryRunRes.status).toBe(400);
+      expect(((await slashDryRunRes.json()) as { error: { code: string } }).error.code).toBe(
+        "dry_run_delegation_forbidden",
+      );
+
+      for (const forbiddenBody of [
+        { repoId: "repo-http", allowedRepoIds: ["repo-http"], task: "x" },
+        { repoId: "repo-http", runId: "forged-run", task: "x" },
+        { repoId: "repo-http", stepId: "forged-step", task: "x" },
+      ]) {
+        const strictRes = await routes.request(
+          `/${created.bot.botId}/runs`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ prompt: "x", codingDelegation: forbiddenBody }),
+          },
+          LOOPBACK_ENV,
+        );
+        expect(strictRes.status).toBe(400);
+      }
+
+      const archivedRepoRes = await routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Touch archived",
+            codingDelegation: { repoId: "repo-archived", task: "Touch archived" },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(archivedRepoRes.status).toBe(409);
+      expect(((await archivedRepoRes.json()) as { error: { code: string } }).error.code).toBe(
+        "repo_not_allowed",
+      );
+
+      const rawTask = "  Fix router bug\n";
+      const rawAcceptance = " vitest passes  ";
       const runRes = await routes.request(
         `/${created.bot.botId}/runs`,
         {
@@ -2803,9 +2891,8 @@ describe("bots HTTP routes & actor boundaries", () => {
             prompt: "Fix router bug",
             codingDelegation: {
               repoId: "repo-http",
-              allowedRepoIds: ["repo-http"],
-              task: "Fix router bug",
-              acceptance: "vitest passes",
+              task: rawTask,
+              acceptance: rawAcceptance,
               workerProvider: "codex",
             },
           }),
@@ -2827,6 +2914,10 @@ describe("bots HTTP routes & actor boundaries", () => {
         policy_epoch: number;
       };
       expect(approvalRow).toBeDefined();
+      const expectedRawSha = createHash("sha256")
+        .update(JSON.stringify(["repo-http", rawTask, rawAcceptance]), "utf8")
+        .digest("hex");
+      expect(approvalRow.payload_sha256).toBe(expectedRawSha);
 
       const issueRes = await routes.request(
         "/tickets/issue",
@@ -2861,6 +2952,163 @@ describe("bots HTTP routes & actor boundaries", () => {
         .prepare("SELECT state FROM bot_runs WHERE run_id = ?")
         .get(runJson.run.runId) as { state: string };
       expect(runAfter.state).toBe("WAITING_DELEGATION");
+      const deletedFlag = db
+        .prepare("SELECT value FROM desk_flags WHERE key = ?")
+        .get(`coding_delegation_req:${runJson.run.runId}`);
+      expect(deletedFlag).toBeUndefined();
+
+      const badOriginRes = await routes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            slug: "bad-origin-bot",
+            displayName: "Bad Origin",
+            role: "custom",
+            originTemplateId: "spoofed_non_builtin_template",
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(badOriginRes.status).toBe(400);
+      expect(((await badOriginRes.json()) as { error: { code: string } }).error.code).toBe(
+        "invalid_origin_template_id",
+      );
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("keeps coding delegation payload and returns error when ticket dispatch resume fails, and rejects cross-bot runId", async () => {
+    const homeDir = makeTempDir("afdesk-http-del-fail-");
+    const opened = openDatabase(":memory:");
+    const db = opened.client;
+    try {
+      const botPlatform = createBotPlatformWiring({
+        db,
+        homeDir,
+        afInvoker: async (call) => {
+          if (call.argv[0] === "start") {
+            return { code: 2, stdout: "", stderr: "af: dirty_leader: uncommitted changes" };
+          }
+          return { code: 0, stdout: "{}", stderr: "" };
+        },
+        resolveRepoPath: () => homeDir,
+        runners: singleRunner(runnerPort(() => undefined)),
+      });
+      const routes = createBotsRoutes({
+        db,
+        botPlatform,
+        resolveActor: resolveBotRouteActor,
+      });
+      const botStore = new BotStore(db, { skipSchemaInit: true });
+      const botA = botStore.createBot({
+        botId: "bot-del-a",
+        slug: "bot-del-a",
+        displayName: "Del Bot A",
+        kind: "specialist",
+        role: "coding_coordinator",
+        soulSha256: sha256Hex("soul-del-a"),
+        autonomyLevel: 1,
+        execTier: 2,
+      }).bot;
+      const botB = botStore.createBot({
+        botId: "bot-del-b",
+        slug: "bot-del-b",
+        displayName: "Del Bot B",
+        kind: "specialist",
+        role: "coding_coordinator",
+        soulSha256: sha256Hex("soul-del-b"),
+        autonomyLevel: 1,
+        execTier: 2,
+      }).bot;
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at, archived_at)
+         VALUES (?, 'local', ?, ?, ?, ?, ?, NULL)`,
+      ).run("repo-fail", "Repo Fail", "repo-fail", homeDir, nowIso, nowIso);
+
+      const runRes = await routes.request(
+        `/${botA.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Trigger dirty leader",
+            codingDelegation: { repoId: "repo-fail", task: "Trigger dirty leader" },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(runRes.status).toBe(201);
+      const { run } = (await runRes.json()) as { run: { runId: string } };
+
+      if (!botPlatform.delegationManager) {
+        throw new Error("Expected botPlatform.delegationManager");
+      }
+      const crossBotRes = await executeBotRunLive({
+        db,
+        botId: botB.botId,
+        prompt: "Hijack botA run",
+        actorId: "owner-1",
+        codingDelegation: {
+          manager: botPlatform.delegationManager,
+          repoId: "repo-fail",
+          allowedRepoIds: ["repo-fail"],
+          task: "Hijack botA run",
+          acceptance: "",
+          runId: run.runId,
+        },
+      });
+      expect(crossBotRes).toMatchObject({ ok: false, status: 409, code: "run_not_owned" });
+
+      const approvalRow = db
+        .prepare(
+          "SELECT approval_id, payload_sha256, policy_epoch FROM bot_approvals WHERE run_id = ?",
+        )
+        .get(run.runId) as {
+        approval_id: string;
+        payload_sha256: string;
+        policy_epoch: number;
+      };
+      const issueRes = await routes.request(
+        "/tickets/issue",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: approvalRow.approval_id,
+            action: "approve",
+            payloadSha256: approvalRow.payload_sha256,
+            policyEpoch: approvalRow.policy_epoch,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(issueRes.status).toBe(201);
+      const { ticket } = (await issueRes.json()) as { ticket: Record<string, unknown> };
+
+      const dispatchRes = await routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ticket", ticket }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dispatchRes.status).toBe(502);
+      const dispatchJson = (await dispatchRes.json()) as {
+        dispatched?: boolean;
+        error: { code: string };
+      };
+      expect(dispatchJson.dispatched).toBeUndefined();
+      expect(dispatchJson.error.code).toBe("af_start_dirty_leader");
+      const retainedFlag = db
+        .prepare("SELECT value FROM desk_flags WHERE key = ?")
+        .get(`coding_delegation_req:${run.runId}`) as { value?: string } | undefined;
+      expect(retainedFlag?.value).toBeTruthy();
     } finally {
       opened.close();
     }

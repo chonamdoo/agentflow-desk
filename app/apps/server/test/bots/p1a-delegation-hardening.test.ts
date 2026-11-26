@@ -1170,6 +1170,43 @@ describe("Phase 1a delegation hardening + D3-B / D4-Phase-1 bridge", () => {
       const recPre = runtime.recoverAfterCrash("run-cw-1");
       expect(recPre.markedUncertainStepIds).toContain("step-cw-1");
       expect(runtime.requireRun("run-cw-1").state).toBe("NEEDS_YOU");
+      const quarantinedDel = db
+        .prepare("SELECT status, af_run_id FROM af_delegations WHERE run_id = ? AND step_id = ?")
+        .get("run-cw-1", "step-cw-1") as { status: string; af_run_id: string | null };
+      expect(quarantinedDel.status).toBe("FAILED");
+      expect(quarantinedDel.af_run_id).toBeNull();
+      const resubmitAttempt = await crashBeforeRunIdManager.delegate({
+        botId: bot.botId,
+        runId: "run-cw-1",
+        stepId: "step-cw-1",
+        repoId: "repo-cw",
+        allowedRepoIds: ["repo-cw"],
+        task,
+        acceptance,
+        taint: 0,
+        autonomyLevel: 0,
+        ownerApprovalId: "apr-pre-runid",
+      });
+      expect(resubmitAttempt).toEqual({ outcome: "denied", reason: "idempotency_conflict" });
+
+      store.saveApprovalGrant({
+        approvalId: "apr-null-unbound",
+        botId: bot.botId,
+        repoId: "repo-cw",
+        taskSha256: taskSha,
+      });
+      expect(
+        store.consumeApprovalGrant({
+          approvalId: "apr-null-unbound",
+          botId: bot.botId,
+          runId: "run-any",
+          stepId: "step-any",
+          repoId: "repo-cw",
+          taskSha256: taskSha,
+          now: Date.now(),
+          requireRunStepBinding: true,
+        }),
+      ).toBe(false);
 
       store.saveApprovalGrant({
         approvalId: "apr-post-runid",
@@ -1179,26 +1216,21 @@ describe("Phase 1a delegation hardening + D3-B / D4-Phase-1 bridge", () => {
         repoId: "repo-cw",
         taskSha256: taskSha,
       });
+      let remoteDone = false;
+      const afInvoker = createFakeAfInvoker({
+        repoId: "repo-cw",
+        isDone: () => remoteDone,
+      });
+      const { controlBridge: cwBridge, tamperGate: cwTamper } = createRealAfControlBridgeAdapter({
+        invoker: afInvoker,
+        resolveRepoPath: () => homeDir,
+        resolveRunRepoId: () => "repo-cw",
+        readGitDiff: () => "diff --git a/src/fix.ts b/src/fix.ts\n+export const ok = true;\n",
+      });
       const crashAfterRunIdManager = new AfDelegationManager({
         store,
-        controlBridge: {
-          submitRun: async () => ({ afRunId: "af-live-after-crash" }),
-          readRunStatus: async (afRunId) => ({
-            afRunId,
-            repoId: "repo-cw",
-            fresh: true,
-            state: "running",
-          }),
-        },
-        tamperGate: {
-          evaluate: async ({ headCommit }) => ({
-            passed: true,
-            baseCommit: "1".repeat(40),
-            headCommit,
-            ruleVersion: "v1",
-            resultSha256: sha256Hex("ok"),
-          }),
-        },
+        controlBridge: cwBridge,
+        tamperGate: cwTamper,
       });
       runtime.createRun({
         runId: "run-cw-2",
@@ -1237,6 +1269,32 @@ describe("Phase 1a delegation hardening + D3-B / D4-Phase-1 bridge", () => {
       expect(recPost.markedUncertainStepIds).toEqual([]);
       expect(runtime.getStep("step-cw-2")?.state).toBe("executing");
       expect(runtime.requireRun("run-cw-2").state).toBe("WAITING_DELEGATION");
+
+      remoteDone = true;
+      const restartedWiring = createBotPlatformWiring({
+        db,
+        homeDir,
+        afInvoker,
+        resolveRepoPath: () => homeDir,
+        runners: createStubRunners(),
+      });
+      const driver = new P45RunDriver({
+        db,
+        botsRoot: join(homeDir, "bots"),
+        skillTreeFs: restartedWiring.ports.skillTreeFs,
+        grants: restartedWiring.ports.toolGrants,
+        jail: restartedWiring.jail,
+        workflowRunner: restartedWiring.workflowRunner,
+        approvals: restartedWiring.ports.approvals,
+        policy: restartedWiring.ports.policy,
+        secrets: restartedWiring.ports.secrets,
+        estop: restartedWiring.ports.estop,
+        vault: restartedWiring.ports.vault,
+        delegationManager: crashAfterRunIdManager,
+      });
+      await driver.drainOnce();
+      expect(runtime.requireRun("run-cw-2").state).toBe("DONE");
+      expect(runtime.getStep("step-cw-2")?.state).toBe("succeeded");
     } finally {
       opened.close();
       rmSync(homeDir, { recursive: true, force: true });
@@ -1253,6 +1311,17 @@ describe("Phase 1a delegation hardening + D3-B / D4-Phase-1 bridge", () => {
       },
       { code: 101, stderr: "thread 'main' panicked", expectedReason: "af_start_panic" },
       { code: 2, stderr: "write EPIPE", expectedReason: "af_start_epipe" },
+      { code: 2, stderr: "af: busy: runner busy", expectedReason: "af_start_uncertain_exit" },
+      {
+        code: 2,
+        stderr: "af: on_hold: project on hold",
+        expectedReason: "af_start_uncertain_exit",
+      },
+      {
+        code: 2,
+        stderr: "af: at_capacity: concurrency limit",
+        expectedReason: "af_start_uncertain_exit",
+      },
       { code: 2, stderr: "unrecognized failure text", expectedReason: "af_start_uncertain_exit" },
     ];
     for (const tc of uncertainCases) {

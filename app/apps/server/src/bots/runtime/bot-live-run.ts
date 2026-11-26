@@ -1729,13 +1729,59 @@ export async function executeBotCodingDelegation(opts: {
   const prompt = (opts.prompt ?? opts.delegation.task).trim();
 
   const existingRun = runtime.getRun(runId);
-  const existingStep = existingRun
-    ? runtime.listSteps(runId).find((s) => s.kind === "af_delegate")
-    : undefined;
+  if (existingRun && existingRun.botId !== bot.botId) {
+    return {
+      ok: false,
+      status: 409,
+      code: "run_not_owned",
+      message: `Run '${runId}' does not belong to bot '${bot.botId}'`,
+    };
+  }
+  if (existingRun && TERMINAL_BOT_RUN_STATES.has(existingRun.state)) {
+    return {
+      ok: false,
+      status: 409,
+      code: "run_already_terminal",
+      message: `Run '${runId}' is already in terminal state '${existingRun.state}'`,
+    };
+  }
+  const explicitStepId = opts.delegation.stepId?.trim() || undefined;
+  const explicitStep = explicitStepId ? runtime.getStep(explicitStepId) : null;
+  if (explicitStep) {
+    if (explicitStep.runId !== runId) {
+      return {
+        ok: false,
+        status: 409,
+        code: "step_not_owned",
+        message: `Step '${explicitStep.stepId}' does not belong to run '${runId}'`,
+      };
+    }
+    if (explicitStep.kind !== "af_delegate") {
+      return {
+        ok: false,
+        status: 409,
+        code: "invalid_step_kind",
+        message: `Step '${explicitStep.stepId}' is not an af_delegate step`,
+      };
+    }
+    if (
+      explicitStep.state === "succeeded" ||
+      explicitStep.state === "failed" ||
+      explicitStep.state === "uncertain"
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: "step_not_runnable",
+        message: `Step '${explicitStep.stepId}' is already '${explicitStep.state}'`,
+      };
+    }
+  }
+  const existingStep =
+    explicitStep ??
+    (existingRun ? runtime.listSteps(runId).find((s) => s.kind === "af_delegate") : undefined);
   const stepId =
-    opts.delegation.stepId?.trim() ||
-    existingStep?.stepId ||
-    `step_${randomUUID().replaceAll("-", "")}`;
+    explicitStepId || existingStep?.stepId || `step_${randomUUID().replaceAll("-", "")}`;
 
   const { taint: resolvedTaint, provenance } = resolveCodingDelegationProvenanceAndTaint({
     db: opts.db,
@@ -2163,6 +2209,14 @@ export async function executeBotRunLive(
   opts: ExecuteBotRunLiveOptions,
 ): Promise<ExecuteBotRunLiveResult> {
   if (opts.codingDelegation) {
+    if (opts.dryRun === true) {
+      return {
+        ok: false,
+        status: 400,
+        code: "dry_run_delegation_forbidden",
+        message: "Read-only dry-run cannot execute coding delegation",
+      };
+    }
     return executeBotCodingDelegation({
       db: opts.db,
       botId: opts.botId,
