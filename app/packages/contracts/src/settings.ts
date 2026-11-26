@@ -159,7 +159,7 @@ export const Settings = z.object({
       agent: RoleDefaults.prefault({}),
       reviewer: RoleDefaults.prefault({}),
       proposer: RoleDefaults.prefault({}),
-      fallbacks: z.partialRecord(RouteSlot, z.array(ModelRef).max(2)).default({}),
+      fallbacks: z.partialRecord(RouteSlot, z.array(ModelRef).max(6)).default({}),
       projects: z.record(z.string(), ProjectProvidersOverride).default({}),
       /**
        * "Switch provider automatically when a limit is hit" (§8.1): when the orchestrator's or a
@@ -168,6 +168,21 @@ export const Settings = z.object({
        * other. Agent sessions aren't moved; they wait for the reset (`sessions.autoRetry`).
        */
       autoSwitchOnLimit: z.boolean().default(true),
+      failoverChain: z.array(ModelRef).max(8).default([]),
+      autoFailoverScopes: z
+        .object({
+          roles: z.boolean().default(true),
+          bots: z.boolean().default(true),
+          sessions: z.boolean().default(true),
+          afPreStart: z.boolean().default(true),
+        })
+        .prefault({}),
+      failoverCooldownMs: z
+        .int()
+        .min(60_000)
+        .max(86_400_000)
+        .default(30 * 60_000),
+      returnOnReset: z.boolean().default(true),
       disabled: z
         .array(ProviderId)
         .default([])

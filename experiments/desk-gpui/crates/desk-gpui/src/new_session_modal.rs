@@ -1,6 +1,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use desk_protocol::ProviderAccountWithStatus;
+
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
@@ -26,6 +28,7 @@ pub struct ProjectOption {
 pub struct NewSessionSubmit {
     pub project_id: Option<String>,
     pub provider: Option<String>,
+    pub account_id: Option<String>,
     pub create_worktree: bool,
     pub text: String,
 }
@@ -36,6 +39,8 @@ pub struct NewSessionState {
     pub selected_project_id: Option<String>,
     pub providers: Vec<String>,
     pub selected_provider_id: Option<String>,
+    pub accounts: Vec<ProviderAccountWithStatus>,
+    pub selected_account_id: Option<String>,
     pub create_worktree: bool,
     pub composer: ComposerBuffer,
     pub submitting: bool,
@@ -94,6 +99,60 @@ impl NewSessionState {
         } else {
             Some(self.providers[next].clone())
         };
+        self.selected_account_id = None;
+    }
+
+    pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
+        self.accounts = accounts;
+        if let Some(aid) = &self.selected_account_id
+            && !self.accounts_for_selected_provider().iter().any(|a| &a.account.id == aid)
+        {
+            self.selected_account_id = None;
+        }
+    }
+
+    pub fn accounts_for_selected_provider(&self) -> Vec<&ProviderAccountWithStatus> {
+        self.accounts
+            .iter()
+            .filter(|item| {
+                item.account.enabled
+                    && item.account.archived_at.is_none()
+                    && self
+                        .selected_provider_id
+                        .as_deref()
+                        .is_none_or(|p| item.account.provider_kind == p)
+            })
+            .collect()
+    }
+
+    pub fn cycle_account(&mut self) {
+        let matching = self.accounts_for_selected_provider();
+        if matching.is_empty() {
+            self.selected_account_id = None;
+            return;
+        }
+        let ids: Vec<String> = matching.iter().map(|a| a.account.id.clone()).collect();
+        match &self.selected_account_id {
+            None => {
+                self.selected_account_id = Some(ids[0].clone());
+            }
+            Some(cur) => {
+                let pos = ids.iter().position(|id| id == cur);
+                self.selected_account_id = pos.and_then(|i| ids.get(i + 1).cloned());
+            }
+        }
+    }
+
+    pub fn selected_account_label(&self) -> String {
+        self.selected_account_id
+            .as_deref()
+            .and_then(|aid| {
+                self.accounts
+                    .iter()
+                    .find(|a| a.account.id == aid)
+                    .map(|a| a.account.label.clone())
+            })
+            .unwrap_or_else(|| "자동(우선순위)".to_string())
     }
 
     pub fn selected_project(&self) -> Option<&ProjectOption> {
@@ -110,6 +169,7 @@ impl NewSessionState {
         Some(NewSessionSubmit {
             project_id: self.selected_project().map(|p| p.id.clone()),
             provider: self.selected_provider_id.clone(),
+            account_id: self.selected_account_id.clone(),
             create_worktree: self.create_worktree,
             text,
         })
@@ -571,6 +631,8 @@ impl Render for NewSessionModal {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "default home".to_string());
         let provider_label = self.state.selected_provider_label().to_string();
+        let has_accounts = !self.state.accounts_for_selected_provider().is_empty();
+        let account_label = self.state.selected_account_label();
         let worktree_label = if self.state.create_worktree {
             "새 워크트리 · ON"
         } else {
@@ -689,6 +751,25 @@ impl Render for NewSessionModal {
                             }))
                             .child(format!("Provider: {provider_label}")),
                     )
+                    .when(has_accounts, |row| {
+                        row.child(
+                            div()
+                                .id("cycle-account-btn")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.cycle_account();
+                                    cx.notify();
+                                }))
+                                .child(format!("계정: {account_label}")),
+                        )
+                    })
                     .child(
                         div()
                             .id("toggle-worktree-btn")

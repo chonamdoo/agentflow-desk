@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { bootstrapBotSchemaIfMissing } from "./ddl-bootstrap";
 
 const BOT_CORE_TABLES = [
+  "provider_accounts",
   "provider_bindings",
   "bots",
   "bot_capabilities",
@@ -18,6 +19,27 @@ const HTTP_SCHEME_SQL = `'http:' || char(47) || char(47) || '%'`;
 const HTTPS_SCHEME_SQL = `'https:' || char(47) || char(47) || '%'`;
 
 export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS provider_accounts (
+    id TEXT PRIMARY KEY,
+    provider_kind TEXT NOT NULL,
+    label TEXT NOT NULL,
+    auth_mode TEXT NOT NULL CHECK (auth_mode IN ('subscription_cli','api_key','local_none')),
+    profile_isolation TEXT NOT NULL CHECK (profile_isolation IN ('host_default','isolated_dir')),
+    profile_dir TEXT,
+    vault_secret_ref TEXT,
+    endpoint_url TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 0,
+    default_model TEXT,
+    default_effort TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    archived_at TEXT,
+    CHECK ((auth_mode = 'api_key') = (vault_secret_ref IS NOT NULL)),
+    CHECK (vault_secret_ref IS NULL OR vault_secret_ref GLOB 'vault:*'),
+    CHECK (provider_kind NOT IN ('openai_compat','ollama','lmstudio') OR auth_mode != 'subscription_cli'),
+    CHECK ((profile_isolation = 'isolated_dir') = (profile_dir IS NOT NULL))
+  );`,
   `CREATE TABLE IF NOT EXISTS provider_bindings (
     binding_id TEXT PRIMARY KEY,
     harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','agy','gemini','grok','ollama','lmstudio','acp','openai-compat','http-media')),
@@ -26,6 +48,7 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
     vault_ref TEXT,
     endpoint TEXT,
     adapter TEXT,
+    account_id TEXT REFERENCES provider_accounts(id),
     CHECK (harness NOT IN ('openai-compat','http-media') OR auth_mode != 'host_cli_login'),
     CHECK ((auth_mode = 'vault_ref') = (vault_ref IS NOT NULL)),
     CHECK (vault_ref IS NULL OR vault_ref GLOB 'vault:*'),

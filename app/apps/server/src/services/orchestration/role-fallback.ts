@@ -1,4 +1,9 @@
-import type { ProviderInfo, ProviderSwitchData } from "@codeden/contracts";
+import type {
+  ModelRef,
+  ProviderInfo,
+  ProviderSwitchData,
+  ReasoningEffort,
+} from "@codeden/contracts";
 import { localDateTime } from "../automations/cron";
 import { autoOrder } from "../sessions/provider-order";
 
@@ -10,6 +15,7 @@ import { autoOrder } from "../sessions/provider-order";
 export interface RoleFallback {
   /** The provider the role ran on when it first hit a limit: where it goes back to. */
   home: string;
+  homeAccountId?: string;
   /**
    * When `home`'s limit resets. Null: the provider didn't say, so the role stays on the fallback
    * until its provider setting is changed.
@@ -20,6 +26,13 @@ export interface RoleFallback {
    * until, so a second limit never moves the role onto a provider still at its own.
    */
   limited: Record<string, string>;
+}
+
+export interface FallbackTarget {
+  readonly provider: string;
+  readonly model?: string;
+  readonly effort?: ReasoningEffort;
+  readonly accountId?: string;
 }
 
 /** How long after a usage limit resets the role goes back (as agent sessions' retries wait). */
@@ -63,6 +76,45 @@ export function afterLimit(
  * run read-only (`capabilities.readOnly`: the roles never write), is ready (installed and signed
  * in) and isn't at a limit of its own. Never decided by a provider's id. Pure.
  */
+export function pickFallbackTarget(opts: {
+  preferred: readonly (string | ModelRef | null | undefined)[];
+  providers: readonly ProviderInfo[];
+  ready: ReadonlySet<string> | null;
+  limited: Record<string, string>;
+  now: number;
+}): FallbackTarget | null {
+  const loaded = new Map(opts.providers.map((p) => [p.id, p]));
+  const usable = (ref: FallbackTarget) => {
+    const key = ref.accountId ?? ref.provider;
+    const accountUntil = opts.limited[key];
+    const providerUntil = opts.limited[ref.provider];
+    if (accountUntil && Date.parse(accountUntil) > opts.now) return false;
+    if (!ref.accountId && providerUntil && Date.parse(providerUntil) > opts.now) return false;
+    return (
+      loaded.get(ref.provider)?.capabilities.readOnly === true &&
+      (opts.ready?.has(ref.provider) ?? true)
+    );
+  };
+  const order: FallbackTarget[] = [];
+  for (const entry of opts.preferred) {
+    if (!entry) continue;
+    if (typeof entry === "string") {
+      if (entry !== "auto") order.push({ provider: entry });
+    } else if (entry.provider && entry.provider !== "auto") {
+      order.push({
+        provider: entry.provider,
+        model: entry.model,
+        effort: entry.effort,
+        accountId: entry.accountId,
+      });
+    }
+  }
+  for (const id of autoOrder([...loaded.keys()])) {
+    order.push({ provider: id });
+  }
+  return order.find(usable) ?? null;
+}
+
 export function pickFallback(opts: {
   preferred: readonly (string | null | undefined)[];
   /** The providers the home runner loaded. */
@@ -72,17 +124,7 @@ export function pickFallback(opts: {
   limited: Record<string, string>;
   now: number;
 }): string | null {
-  const loaded = new Map(opts.providers.map((p) => [p.id, p]));
-  const usable = (id: string) => {
-    const until = opts.limited[id];
-    if (until && Date.parse(until) > opts.now) return false;
-    return loaded.get(id)?.capabilities.readOnly === true && (opts.ready?.has(id) ?? true);
-  };
-  const order = [
-    ...opts.preferred.filter((id): id is string => !!id && id !== "auto"),
-    ...autoOrder([...loaded.keys()]),
-  ];
-  return order.find(usable) ?? null;
+  return pickFallbackTarget(opts)?.provider ?? null;
 }
 
 /** "Orchestrator" or "PM", to start a sentence about the role. */

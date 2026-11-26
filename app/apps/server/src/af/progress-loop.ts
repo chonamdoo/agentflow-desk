@@ -23,6 +23,11 @@ export interface AfProgressLoopDeps {
   readonly getRunningWorkerTurnStartedAt?: (project: string, run: string) => number | null;
   readonly onProgressCompleted?: () => void;
   readonly onDeadlineChanged?: () => void;
+  readonly onProviderBackoffHint?: (input: {
+    readonly projectId: string;
+    readonly run: string;
+    readonly retryAtSec: number;
+  }) => void;
   readonly log?: (message: string) => void;
 }
 
@@ -118,6 +123,7 @@ export class AfProgressLoop {
   private readonly inFlightRuns = new Map<string, Promise<void>>();
   private readonly attemptedRetries = new Map<string, string>();
   private readonly suppressedControllers = new Map<string, string>();
+  private readonly notifiedBackoffHints = new Set<string>();
   private lastDeadlineSignature = "";
   private inFlightTick: Promise<AfProgressTickResult> | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -342,6 +348,21 @@ export class AfProgressLoop {
 
         if (waiting.kind === "provider_backoff") {
           seenLiveBackoffKeys.add(compositeKey);
+          if (!bOff && this.deps.onProviderBackoffHint) {
+            const retryAtSec =
+              typeof waiting.retry_at === "number" && Number.isFinite(waiting.retry_at)
+                ? waiting.retry_at
+                : 0;
+            const hintKey = `${compositeKey}:${waiting.since ?? ""}:${retryAtSec}`;
+            if (!this.notifiedBackoffHints.has(hintKey)) {
+              this.notifiedBackoffHints.add(hintKey);
+              this.deps.onProviderBackoffHint({
+                projectId: project.id,
+                run: runRecord.run,
+                retryAtSec,
+              });
+            }
+          }
           const retries =
             typeof waiting.retries === "number" && Number.isFinite(waiting.retries)
               ? waiting.retries
@@ -406,6 +427,12 @@ export class AfProgressLoop {
       for (const key of this.attemptedRetries.keys()) {
         if (!seenLiveBackoffKeys.has(key) && !isUnreadableKey(key)) {
           this.attemptedRetries.delete(key);
+        }
+      }
+      for (const hintKey of this.notifiedBackoffHints) {
+        const prefix = hintKey.split(":").slice(0, 2).join(":");
+        if (!seenLiveBackoffKeys.has(prefix) && !isUnreadableKey(prefix)) {
+          this.notifiedBackoffHints.delete(hintKey);
         }
       }
       for (const key of this.suppressedControllers.keys()) {

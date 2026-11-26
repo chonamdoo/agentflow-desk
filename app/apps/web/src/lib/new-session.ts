@@ -20,6 +20,7 @@ export const LOCAL_CONFLICT_PREFIX = "local:";
 /** What the user picked in the draft; `null` means "the default". */
 export interface DraftChoice {
   provider: string | null;
+  accountId?: string | null;
   model: string | null;
   effort: ReasoningEffort | null;
   autonomy: AutonomyLevel | null;
@@ -75,6 +76,7 @@ export interface DraftDefaults {
 /** The draft's choice with its defaults filled in: what the pickers show and the start sends. */
 export interface ResolvedDraft {
   provider: ProviderInfo | undefined;
+  accountId?: string | null;
   model: string | null;
   /** Sent only when the provider reports `capabilities.reasoningEffort`. */
   effort: ReasoningEffort | null;
@@ -133,6 +135,7 @@ export function resolveDraftChoice(choice: DraftChoice, defaults: DraftDefaults)
   const autonomy = choice.autonomy ?? project?.autonomy ?? defaults.defaultAutonomy;
   return {
     provider,
+    ...(mine && choice.accountId ? { accountId: choice.accountId } : {}),
     model: (mine ? choice.model : null) ?? preset?.model ?? fallback?.id ?? null,
     effort: provider?.capabilities.reasoningEffort
       ? ((mine ? choice.effort : null) ?? preset?.effort ?? null)
@@ -152,7 +155,12 @@ export function resolveDraftChoice(choice: DraftChoice, defaults: DraftDefaults)
  */
 export function pickModel(
   choice: DraftChoice,
-  next: { provider: string; model: string | null; effort: ReasoningEffort | null },
+  next: {
+    provider: string;
+    accountId?: string | null;
+    model: string | null;
+    effort: ReasoningEffort | null;
+  },
 ): DraftChoice {
   return { ...choice, ...next };
 }
@@ -175,6 +183,7 @@ export function buildStartRequest(
       ? { untilChecksPass: true, checkRounds: resolved.checkRounds }
       : {}),
     ...(resolved.provider ? { provider: resolved.provider.id } : {}),
+    ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
     ...(resolved.model ? { model: resolved.model } : {}),
     ...(resolved.effort ? { effort: resolved.effort } : {}),
     ...(key ? { workKey: key } : {}),

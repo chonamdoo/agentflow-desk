@@ -322,6 +322,20 @@ async function startServerWithLock(
     extensionsDir: opts.extensionsDir,
     classBEnabled: opts.classBEnabled,
     onExtensionLog: (record) => log(`ext: ${JSON.stringify(record)}`),
+    getLimitedProviders: () => {
+      const out: Record<string, string> = {};
+      for (const w of services.usage.rateLimitWindows()) {
+        if (
+          !w.stale &&
+          (w.status === "limited" || (w.usedPercent !== null && w.usedPercent >= 100)) &&
+          w.resetsAt
+        ) {
+          out[w.provider] = w.resetsAt;
+        }
+      }
+      return out;
+    },
+    getReadyProviders: () => services.runner.providers().map((p) => p.id),
     resolveRepoPath: (repoId) => {
       const matched = services.projects
         .list({ includeArchived: false })
@@ -389,6 +403,9 @@ async function startServerWithLock(
           options: {
             mcpTokens: services.mcpTokens,
             settings: () => services.settings.get(),
+            quotaFailover: services.quotaFailover,
+            resolveAccountEnv: (accountId) =>
+              services.providerAccounts.resolveAccountEnvForExecution(accountId),
           },
         }),
         httpTextExecutor,

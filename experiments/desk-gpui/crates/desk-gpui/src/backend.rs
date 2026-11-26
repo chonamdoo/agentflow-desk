@@ -6,14 +6,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotChatMessage,
-    BotPatchRequest, BotRunSummary, BotSummary, ConnectionState, CreateBotRequest,
-    CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope,
-    DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse, Item, ItemStatus,
-    PtyBinding, PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RealtimeClient,
-    RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome,
-    StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy,
-    parse_af_abort_outcome,
+    AbortTarget, AccountLoginCommandResponse, AfAbortOutcome, ApprovalDecider, ApprovalDecision,
+    BotChatMessage, BotPatchRequest, BotRunSummary, BotSummary, ConnectionState, CreateBotRequest,
+    CreateProviderAccountRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError,
+    DeskState, DiffResult, DiffScope, DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse,
+    HostStatusResponse, Item, ItemStatus, ProviderAccountsListResponse, ProviderFailoverEvent,
+    PtyBinding, PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RateLimitsResponse,
+    RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot,
+    StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
+    UpdateProviderAccountRequest, WalkthroughGraph, WhenBusy, parse_af_abort_outcome,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -163,6 +164,16 @@ pub enum BackendMsg {
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
+    ProviderAccountsLoaded(Result<ProviderAccountsListResponse, String>),
+    UsageLimitsLoaded(Result<RateLimitsResponse, String>),
+    ProviderFailoverToast(ProviderFailoverEvent),
+    ProviderAccountCreated(Result<(), String>),
+    ProviderAccountActionResult(Result<(), String>),
+    AccountLoginCommandLoaded(Result<AccountLoginCommandResponse, String>),
+    OpenAddAccountModal,
+    CloseAddAccountModal,
+    OpenSettingsFromToast,
+    DismissFailoverToast,
 }
 
 pub enum PtyCommand {
@@ -805,6 +816,7 @@ impl BackendController {
             let req = StartSessionRequest {
                 project_id: submit.project_id,
                 provider: submit.provider,
+                account_id: submit.account_id,
                 purpose: None,
                 title: None,
                 text: Some(submit.text),
@@ -812,6 +824,172 @@ impl BackendController {
             };
             let res = client.start_session(&req).await.map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::SessionStarted(res)).await;
+        });
+    }
+
+    pub fn refresh_provider_accounts(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_provider_accounts()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::ProviderAccountsLoaded(res)).await;
+        });
+    }
+
+    pub fn refresh_usage_limits(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.get_usage_limits().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::UsageLimitsLoaded(res)).await;
+        });
+    }
+
+    pub fn create_provider_account(&self, req: CreateProviderAccountRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::ProviderAccountCreated(Err(
+                    "Desk 서버에 연결되지 않았습니다.".to_string(),
+                )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.create_provider_account(&req).await {
+                Ok(_) => {
+                    let list_res = client
+                        .list_provider_accounts()
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(BackendMsg::ProviderAccountsLoaded(list_res)).await;
+                    let _ = tx.send(BackendMsg::ProviderAccountCreated(Ok(()))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::ProviderAccountCreated(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn toggle_provider_account(&self, account_id: String, enabled: bool) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let req = UpdateProviderAccountRequest {
+                enabled: Some(enabled),
+                ..Default::default()
+            };
+            let res = client
+                .update_provider_account(&account_id, &req)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            if res.is_ok()
+                && let Ok(list) = client.list_provider_accounts().await
+            {
+                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(Ok(list))).await;
+            }
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+        });
+    }
+
+    pub fn reorder_provider_accounts(&self, account_ids: Vec<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .reorder_provider_accounts(&account_ids)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            if res.is_ok()
+                && let Ok(list) = client.list_provider_accounts().await
+            {
+                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(Ok(list))).await;
+            }
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+        });
+    }
+
+    pub fn delete_provider_account(&self, account_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .delete_provider_account(&account_id)
+                .await
+                .map_err(|e| e.to_string());
+            if res.is_ok()
+                && let Ok(list) = client.list_provider_accounts().await
+            {
+                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(Ok(list))).await;
+            }
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+        });
+    }
+
+    pub fn probe_provider_account(&self, account_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .probe_provider_account(&account_id)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            if res.is_ok()
+                && let Ok(list) = client.list_provider_accounts().await
+            {
+                let _ = tx.send(BackendMsg::ProviderAccountsLoaded(Ok(list))).await;
+            }
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
+        });
+    }
+
+    pub fn fetch_account_login_command(&self, account_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .account_login_command(&account_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::AccountLoginCommandLoaded(res)).await;
+        });
+    }
+
+    pub fn patch_provider_settings(&self, patch: serde_json::Value) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .patch_settings(&patch)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::ProviderAccountActionResult(res)).await;
         });
     }
 
@@ -1502,6 +1680,11 @@ async fn start_realtime_with_policy(
                             }
                             Ok(RealtimeNotice::HostModeChanged { mode, .. }) => {
                                 let _ = tx_notices.send(BackendMsg::HostModeChanged(mode)).await;
+                            }
+                            Ok(RealtimeNotice::ProviderFailover(event)) => {
+                                let _ = tx_notices
+                                    .send(BackendMsg::ProviderFailoverToast(event))
+                                    .await;
                             }
                             Ok(RealtimeNotice::QaResult {
                                 project_id, af_run, ..

@@ -91,6 +91,9 @@ export const dispatchBot = defineTool({
     const runnerExecutor = createRunnerBotModelExecutor(services.runner, {
       ...(services.settings ? { settings: () => services.settings.get() } : {}),
       mcpTokens: services.mcpTokens,
+      quotaFailover: services.quotaFailover,
+      resolveAccountEnv: (accountId) =>
+        services.providerAccounts.resolveAccountEnvForExecution(accountId),
     });
     const httpTextExecutor = services.secrets
       ? createHttpTextBotModelExecutor({

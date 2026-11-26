@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   CODEDEN_VERSION,
+  type ErrorKind,
   HOME_RUNNER_ID,
   RUNNER_PROTOCOL_VERSION,
   type RunnerCommand,
@@ -118,6 +119,8 @@ export class RunnerCommandError extends Error {
   constructor(
     readonly code: string | undefined,
     message: string,
+    readonly kind?: ErrorKind,
+    readonly retryAt?: string,
   ) {
     super(message);
     this.name = "RunnerCommandError";
@@ -337,7 +340,7 @@ export class RunnerClient {
     while (pid !== undefined && isProcessAlive(pid) && Date.now() < deadline) await sleep(50);
   }
 
-  // ---------------------------------------------------------------- connection
+  // Connection
 
   /** Connect, retrying until connected or stopped; the running attempt is kept for `stop()`. */
   private connectLoop(): Promise<void> {
@@ -527,7 +530,15 @@ export class RunnerClient {
         this.pending.delete(msg.id);
         clearTimeout(pending.timer);
         if (msg.ok) pending.resolve(msg.result);
-        else pending.reject(new RunnerCommandError(msg.error.code, msg.error.message));
+        else
+          pending.reject(
+            new RunnerCommandError(
+              msg.error.code,
+              msg.error.message,
+              msg.error.kind,
+              msg.error.retryAt,
+            ),
+          );
         return;
       }
       case "event":

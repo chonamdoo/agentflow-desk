@@ -28,6 +28,7 @@ export interface AgyDetectOptions extends DetectExeOptions {
   probe?: (exe: ResolvedCommand, version: string | null) => Promise<AgyProbe>;
   fetchModels?: (exe: ResolvedCommand) => Promise<AgyModelsFetchResult>;
   auth?: () => AgyAuth;
+  readonly env?: Record<string, string>;
 }
 
 export function agyConfigDir(
@@ -145,12 +146,13 @@ export async function detectAgy(opts: AgyDetectOptions = {}): Promise<ProviderSt
     });
   }
 
+  const mergedEnv = opts.env ? { ...opts.locate?.env, ...opts.env } : opts.locate?.env;
   const auth = (
     opts.auth ??
     (() =>
       readAgyAuth({
         ...(opts.locate?.home ? { home: opts.locate.home } : {}),
-        ...(opts.locate?.env ? { env: opts.locate.env } : {}),
+        ...(mergedEnv ? { env: mergedEnv } : {}),
       }))
   )();
   let loggedIn = auth.loggedIn;

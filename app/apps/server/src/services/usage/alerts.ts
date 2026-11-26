@@ -82,6 +82,8 @@ export function windowLabel(id: string): string {
 /** A stored window reading as shown to the UI; `stale` once its reset time has passed. */
 export function toWindow(
   row: {
+    accountId?: string;
+    accountLabel?: string;
     provider: string;
     windowId: string;
     status: RateLimitWindow["status"];
@@ -94,6 +96,8 @@ export function toWindow(
 ): RateLimitWindow {
   return {
     provider: row.provider,
+    ...(row.accountId ? { accountId: row.accountId } : {}),
+    ...(row.accountLabel ? { accountLabel: row.accountLabel } : {}),
     windowId: row.windowId,
     status: row.status,
     usedPercent: row.usedPercent,
@@ -123,11 +127,12 @@ export function rateLimitAlerts(windows: RateLimitWindow[], warnPercent: number)
     const used = w.usedPercent ?? (w.status === "limited" ? 100 : null);
     const near = (used !== null && used >= warnPercent) || w.status === "limited";
     if (!near) continue;
-    const who = PROVIDER_NAMES[w.provider] ?? w.provider;
+    const who = w.accountLabel ?? PROVIDER_NAMES[w.provider] ?? w.provider;
+    const scopeKey = w.accountId ?? w.provider;
     const limited = w.status === "limited" || (used ?? 0) >= 100;
     const reset = w.resetsAt ? ` It resets ${new Date(w.resetsAt).toUTCString()}.` : "";
     out.push({
-      id: `inbox:usage:limit:${w.provider}:${w.windowId}:${w.resetsAt ?? "unknown"}:${limited ? "limited" : "warning"}`,
+      id: `inbox:usage:limit:${scopeKey}:${w.windowId}:${w.resetsAt ?? "unknown"}:${limited ? "limited" : "warning"}`,
       title: limited
         ? `${who} ${w.label.toLowerCase()} limit reached`
         : `${who} ${w.label.toLowerCase()} at ${Math.round(used ?? 0)}%`,

@@ -66,6 +66,8 @@ export const FORBIDDEN_BACKUP_SEGMENTS = new Set([
   "chromium",
   "browser-profile",
   "browser-profiles",
+  "provider-profiles",
+  ".host-master.key",
 ]);
 
 export const SQLITE_SIDECAR_RE = /\.(?:db|sqlite|sqlite3)-(?:wal|shm|journal)$/i;

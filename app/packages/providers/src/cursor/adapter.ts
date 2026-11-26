@@ -2,7 +2,7 @@ import type { ModelInfo, ProviderCapabilities, ProviderStatus } from "@codeden/c
 import type { AcpModel } from "../acp/config";
 import type { AcpAgentSpec } from "../acp/extensions";
 import { AcpFlavorAdapter, type AcpSessionLaunch } from "../acp/flavor-adapter";
-import type { RefreshModelsOptions } from "../adapter";
+import type { DetectOptions, RefreshModelsOptions } from "../adapter";
 import { executableFingerprint, ModelFreshness } from "../freshness";
 import type { ResolvedCommand } from "../util/exec";
 import type { LocateOptions } from "../util/locate";
@@ -83,14 +83,19 @@ export class CursorAdapter extends AcpFlavorAdapter {
     return this.found;
   }
 
-  async detect(): Promise<ProviderStatus> {
+  async detect(opts?: DetectOptions): Promise<ProviderStatus> {
     this.found = undefined;
+    const allowKeys = [
+      ...(this.options.envAllowKeys ?? []),
+      ...(opts?.env?.CURSOR_API_KEY ? ["CURSOR_API_KEY"] : []),
+    ];
     return detectCursor({
       ...(this.options.executable ? { executable: this.options.executable } : {}),
       ...(this.options.locate ? { locate: this.options.locate } : {}),
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
-      ...(this.options.envAllowKeys ? { envAllowKeys: this.options.envAllowKeys } : {}),
+      ...(allowKeys.length > 0 ? { envAllowKeys: allowKeys } : {}),
       ...(this.options.envStripKeys ? { envStripKeys: this.options.envStripKeys } : {}),
+      ...(opts?.env ? { env: { ...process.env, ...opts.env } } : {}),
       probe: (exe, signedIn) => {
         this.found = exe;
         this.signedIn = signedIn;

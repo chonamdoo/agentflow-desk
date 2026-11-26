@@ -78,6 +78,7 @@ import { mobileRoutes } from "./mobile";
 import { authRoutes, type NetworkRouteContext, networkRoutes } from "./network";
 import { conflictRoutes, orchestrationRoutes } from "./orchestration";
 import { projectRoutes } from "./projects";
+import { providerAccountRoutes } from "./provider-accounts";
 import { createQaRoutes } from "./qa";
 import { remoteImageRoutes } from "./remote-image";
 import { searchRoutes } from "./search";
@@ -275,6 +276,8 @@ export function createApi(ctx: ApiContext) {
     homeDir: s.paths.home,
     testMode: ctx.testMode ?? process.env.AFDESK_TEST === "1",
     diagnostics,
+    resolvePreStartProvider: async (requested) =>
+      s.quotaFailover.pickAfPreStartProvider(requested).providerId,
     onAfterOp: (op, opCtx) => {
       if (
         op === "merge" &&
@@ -444,6 +447,9 @@ export function createApi(ctx: ApiContext) {
           mcpTokens: s.mcpTokens,
           secrets: s.secrets,
           settings: s.settings,
+          quotaFailover: s.quotaFailover,
+          resolveAccountEnv: (accountId) =>
+            s.providerAccounts.resolveAccountEnvForExecution(accountId),
           projectionDb: getProjectionDb,
           projectCatalog: createProjectCatalogPort({
             projects: s.projects,
@@ -509,6 +515,7 @@ export function createApi(ctx: ApiContext) {
       .route("/search", searchRoutes(s))
       .route("/setup", setupRoutes(s))
       .route("/providers", providerRoutes(s))
+      .route("/provider-accounts", providerAccountRoutes(s))
       .route("/updates", updateRoutes(s))
       .route("/artifacts", artifactRoutes(s))
       .route("/remote-image", remoteImageRoutes())

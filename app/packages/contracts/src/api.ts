@@ -26,6 +26,7 @@ import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
 import { FollowupsItem } from "./items";
 import { AfScope, BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
+import { ProviderAccountId } from "./provider-accounts";
 import { ConflictDecision, StartedBy, StartWorkResult, WorkKey } from "./work";
 import { SetupStep } from "./workbench";
 import { ClientSubscribe, ClientToServerMessage, ServerToClientMessage } from "./ws";
@@ -273,6 +274,7 @@ export const StartSessionRequest = z.object({
   lens: EverydayLens.optional(),
   /** Provider id; omitted or `auto` picks the role default / first ready provider. */
   provider: z.union([z.literal("auto"), ProviderId]).optional(),
+  accountId: ProviderAccountId.optional(),
   model: z.string().min(1).optional(),
   effort: ReasoningEffort.optional(),
   autonomy: AutonomyLevel.optional(),
@@ -396,6 +398,7 @@ export const HANDOFF_NOTE_MAX = 4_000;
 export const HandoffSessionRequest = z.object({
   /** The provider the work continues on; the source's own gives a fresh conversation. */
   provider: ProviderId,
+  accountId: ProviderAccountId.optional(),
   /**
    * The model; omitted or null: the source's model when the provider is the same, else the
    * provider's default.

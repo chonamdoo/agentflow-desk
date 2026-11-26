@@ -115,6 +115,8 @@ pub struct BotProviderBinding {
     pub harness: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 /// Provider preference override attached to a [`BotDetail`].
@@ -125,6 +127,8 @@ pub struct BotProviderPreference {
     pub harness: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 /// Child ephemeral bot session linked to a parent bot.

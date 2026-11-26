@@ -16,6 +16,7 @@ export const usageLedger = sqliteTable(
     threadId: text("thread_id").notNull(),
     projectId: text("project_id"),
     provider: text("provider").notNull(),
+    accountId: text("account_id"),
     model: text("model").notNull(),
     role: text("role").$type<Role>().notNull(),
     source: text("source").$type<UsageSource>().notNull(),
@@ -35,6 +36,7 @@ export const usageLedger = sqliteTable(
     primaryKey({ columns: [t.sessionId, t.turnId] }),
     index("usage_ledger_ts").on(t.ts),
     index("usage_ledger_project_ts").on(t.projectId, t.ts),
+    index("usage_ledger_account_ts").on(t.accountId, t.ts),
   ],
 );
 
@@ -42,6 +44,7 @@ export const usageLedger = sqliteTable(
 export const rateLimitWindows = sqliteTable(
   "rate_limit_windows",
   {
+    accountId: text("account_id").notNull(),
     provider: text("provider").notNull(),
     windowId: text("window_id").notNull(),
     status: text("status").$type<"ok" | "warning" | "limited">().notNull(),
@@ -54,5 +57,8 @@ export const rateLimitWindows = sqliteTable(
     /** Session whose provider reported it. */
     sessionId: text("session_id"),
   },
-  (t) => [primaryKey({ columns: [t.provider, t.windowId] })],
+  (t) => [
+    primaryKey({ columns: [t.accountId, t.windowId] }),
+    index("rate_limit_windows_provider").on(t.provider, t.windowId),
+  ],
 );

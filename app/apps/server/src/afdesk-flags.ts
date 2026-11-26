@@ -128,3 +128,9 @@ export function isAfdeskOrchestratorEnabled(
 export function disabledFeatureBody(feature: AfdeskFeature): FeatureDisabledBody {
   return { error: "feature_disabled", feature };
 }
+
+export function isAfdeskBOff(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return env.AFDESK_B_OFF?.trim() === "1";
+}

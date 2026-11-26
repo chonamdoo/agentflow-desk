@@ -79,6 +79,7 @@ export function sessionToRow(s: Session): Omit<SessionRow, "usage" | "startMeta"
   const { af_run, afScope, sessionMode: _sessionMode, lens: _lens, ...session } = s;
   return {
     ...session,
+    accountId: s.accountId ?? null,
     afRun: af_run ?? afScope?.run ?? null,
     afTask: afScope?.task ?? null,
     afAttempt: afScope?.attempt ?? null,

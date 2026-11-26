@@ -15,6 +15,7 @@ import {
 import { Item } from "../items";
 import { McpServerState } from "../mcp-status";
 import { AfScope } from "../provider";
+import { ProviderAccountId } from "../provider-accounts";
 import { StartedBy, workFields } from "../work";
 import { SessionResult } from "../workbench";
 
@@ -146,6 +147,7 @@ export const Session = z.object({
   ...workFields,
   title: z.string().nullable(),
   provider: ProviderId,
+  accountId: ProviderAccountId.nullable().optional(),
   model: z.string().nullable(),
   effort: ReasoningEffort.nullable(),
   autonomy: AutonomyLevel,

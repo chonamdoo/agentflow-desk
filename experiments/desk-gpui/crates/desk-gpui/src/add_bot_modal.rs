@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use desk_protocol::CreateBotRequest;
+use desk_protocol::{CreateBotRequest, ProviderAccountWithStatus};
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
@@ -107,6 +107,8 @@ pub struct AddBotModalState {
     pub active_field: AddBotField,
     pub selected_preset: Option<usize>,
     pub approval_tier: ApprovalTier,
+    pub accounts: Vec<ProviderAccountWithStatus>,
+    pub selected_account_id: Option<String>,
     pub submitting: bool,
     pub error_message: Option<String>,
 }
@@ -145,8 +147,53 @@ impl AddBotModalState {
         self.active_field = AddBotField::Name;
         self.selected_preset = None;
         self.approval_tier = ApprovalTier::AskEveryTime;
+        self.selected_account_id = None;
         self.submitting = false;
         self.error_message = None;
+    }
+
+    pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
+        self.accounts = accounts;
+        if let Some(aid) = &self.selected_account_id
+            && !self
+                .accounts
+                .iter()
+                .any(|a| a.account.enabled && a.account.archived_at.is_none() && &a.account.id == aid)
+        {
+            self.selected_account_id = None;
+        }
+    }
+
+    pub fn cycle_account(&mut self) {
+        let active: Vec<String> = self
+            .accounts
+            .iter()
+            .filter(|a| a.account.enabled && a.account.archived_at.is_none())
+            .map(|a| a.account.id.clone())
+            .collect();
+        if active.is_empty() {
+            self.selected_account_id = None;
+            return;
+        }
+        match &self.selected_account_id {
+            None => self.selected_account_id = Some(active[0].clone()),
+            Some(cur) => {
+                let pos = active.iter().position(|id| id == cur);
+                self.selected_account_id = pos.and_then(|i| active.get(i + 1).cloned());
+            }
+        }
+    }
+
+    pub fn selected_account_label(&self) -> String {
+        self.selected_account_id
+            .as_deref()
+            .and_then(|aid| {
+                self.accounts
+                    .iter()
+                    .find(|a| a.account.id == aid)
+                    .map(|a| a.account.label.clone())
+            })
+            .unwrap_or_else(|| "기본 자동 전환 체인".to_string())
     }
 
     pub fn build_request(&mut self) -> Result<CreateBotRequest, String> {
@@ -969,7 +1016,42 @@ impl Render for AddBotModal {
                             .child("확인 기준"),
                     )
                     .child(tier_row),
-            );
+            )
+            .when(!self.state.accounts.is_empty(), |card| {
+                let acct_label = self.state.selected_account_label();
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("기본 실행 계정"),
+                        )
+                        .child(
+                            div()
+                                .id("add-bot-cycle-account")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_xs()
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.cycle_account();
+                                    cx.notify();
+                                }))
+                                .child(acct_label),
+                        ),
+                )
+            });
 
         if let Some(err) = &self.state.error_message {
             card = card.child(

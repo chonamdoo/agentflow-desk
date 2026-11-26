@@ -9,6 +9,7 @@ export interface OneShotRequest {
   timeoutMs?: number;
   signal?: AbortSignal;
   allowedMcpTools?: readonly string[];
+  readonly env?: Record<string, string>;
 }
 
 /**

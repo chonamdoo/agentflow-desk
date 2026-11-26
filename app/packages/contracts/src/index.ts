@@ -56,6 +56,7 @@ export * from "./p45-templates";
 export * from "./project-config";
 export * from "./projects-api";
 export * from "./provider";
+export * from "./provider-accounts";
 export * from "./provider-history";
 export * from "./qa";
 export * from "./redact";

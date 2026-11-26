@@ -1,4 +1,4 @@
-import type { RateLimitWindow } from "@codeden/contracts";
+import type { ProviderFailoverPayload, RateLimitWindow } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useRouterState } from "@tanstack/react-router";
 import {
@@ -11,7 +11,7 @@ import {
   Shield,
   Square,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
 import { type BotsStatusPayload, postToggleEstop } from "@/components/bots/bots-api";
@@ -25,12 +25,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { usageKeys, useUsageApi } from "@/components/usage/api";
 import { PROVIDER_NAMES } from "@/components/usage/format";
 import { isMockMode, serverOrigin, useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
+import { onLiveEvent } from "@/lib/realtime";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
@@ -308,6 +310,8 @@ export function AmbientTopBar({
 }
 
 interface QuotaSummary {
+  accountKey: string;
+  accountId: string | null;
   provider: string;
   label: string;
   remainingPercent: number | null;
@@ -318,21 +322,26 @@ interface QuotaSummary {
 }
 
 function summarizeProviderQuotas(windows: readonly RateLimitWindow[]): QuotaSummary[] {
-  const byProvider = new Map<string, RateLimitWindow>();
+  const byAccount = new Map<string, RateLimitWindow>();
   for (const w of windows) {
     if (w.stale) continue;
-    const prev = byProvider.get(w.provider);
+    const key = w.accountId ?? `default:${w.provider}`;
+    const prev = byAccount.get(key);
     if (!prev) {
-      byProvider.set(w.provider, w);
+      byAccount.set(key, w);
       continue;
     }
     const prevUsed = prev.usedPercent ?? (prev.status === "limited" ? 100 : -1);
     const nextUsed = w.usedPercent ?? (w.status === "limited" ? 100 : -1);
     if (nextUsed > prevUsed) {
-      byProvider.set(w.provider, w);
+      byAccount.set(key, w);
     }
   }
-  return Array.from(byProvider.values()).map((w) => {
+  const providerCounts = new Map<string, number>();
+  for (const w of byAccount.values()) {
+    providerCounts.set(w.provider, (providerCounts.get(w.provider) ?? 0) + 1);
+  }
+  return Array.from(byAccount.entries()).map(([accountKey, w]) => {
     const usedPercent =
       w.usedPercent !== null
         ? Math.max(0, Math.min(100, Math.round(w.usedPercent)))
@@ -340,9 +349,17 @@ function summarizeProviderQuotas(windows: readonly RateLimitWindow[]): QuotaSumm
           ? 100
           : null;
     const remainingPercent = usedPercent !== null ? Math.max(0, 100 - usedPercent) : null;
+    const providerName = PROVIDER_NAMES[w.provider] ?? w.provider;
+    const hasMultiple = (providerCounts.get(w.provider) ?? 0) > 1;
+    const label =
+      w.accountLabel && hasMultiple
+        ? `${providerName} · ${w.accountLabel}`
+        : (w.accountLabel ?? providerName);
     return {
+      accountKey,
+      accountId: w.accountId ?? null,
       provider: w.provider,
-      label: PROVIDER_NAMES[w.provider] ?? w.provider,
+      label,
       remainingPercent,
       usedPercent,
       status: w.status,
@@ -366,7 +383,17 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const usageApi = useUsageApi();
   const { data: snapshot } = useSnapshot();
   const { t } = useI18n();
+  const queryClient = useQueryClient();
   const [showUsed, setShowUsed] = useState(false);
+  const [lastFailover, setLastFailover] = useState<ProviderFailoverPayload | null>(null);
+
+  useEffect(() => {
+    return onLiveEvent((env) => {
+      if (env.type !== "provider.failover") return;
+      setLastFailover(env.payload);
+      void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
+    });
+  }, [queryClient]);
 
   const shouldFetchQuota =
     enableLiveQuota ?? (import.meta.env.MODE !== "test" || client.kind === "mock");
@@ -440,56 +467,97 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
             <ArrowUpDown className="size-2.5" />
           </button>
 
-          {quotas.map((quota) => {
-            const isOut = quota.status === "limited" || quota.remainingPercent === 0;
-            const isWarn =
-              !isOut &&
-              (quota.status === "warning" ||
-                (quota.remainingPercent !== null &&
-                  quota.remainingPercent <= REMAINING_WARN_THRESHOLD));
-            const displayPct = showUsed ? quota.usedPercent : quota.remainingPercent;
-            const resetNote = quota.resetsAt
-              ? t("ambient.resets", { time: until(quota.resetsAt) })
-              : "";
-            const titleText =
-              quota.remainingPercent !== null
-                ? t("ambient.quotaRemainingTip", {
-                    label: quota.label,
-                    window: quota.windowLabel,
-                    pct: quota.remainingPercent,
-                    resetNote,
-                  })
-                : t("ambient.quotaStatusTip", {
-                    label: quota.label,
-                    window: quota.windowLabel,
-                    status: quota.status,
-                    resetNote,
-                  });
+          {(() => {
+            const seenProviders = new Set<string>();
+            return quotas.map((quota) => {
+              const firstForProvider = !seenProviders.has(quota.provider);
+              seenProviders.add(quota.provider);
+              const isOut = quota.status === "limited" || quota.remainingPercent === 0;
+              const isWarn =
+                !isOut &&
+                (quota.status === "warning" ||
+                  (quota.remainingPercent !== null &&
+                    quota.remainingPercent <= REMAINING_WARN_THRESHOLD));
+              const displayPct = showUsed ? quota.usedPercent : quota.remainingPercent;
+              const resetNote = quota.resetsAt
+                ? t("ambient.resets", { time: until(quota.resetsAt) })
+                : "";
+              const titleText =
+                quota.remainingPercent !== null
+                  ? t("ambient.quotaRemainingTip", {
+                      label: quota.label,
+                      window: quota.windowLabel,
+                      pct: quota.remainingPercent,
+                      resetNote,
+                    })
+                  : t("ambient.quotaStatusTip", {
+                      label: quota.label,
+                      window: quota.windowLabel,
+                      status: quota.status,
+                      resetNote,
+                    });
 
-            return (
-              <Link
-                key={quota.provider}
-                to="/reports"
-                data-testid={`statusbar-quota-${quota.provider}`}
-                data-warn={isWarn ? "" : undefined}
-                data-out={isOut ? "" : undefined}
-                title={titleText}
-                className="q transition-opacity hover:opacity-90"
-              >
-                <span className="nm">{quota.label}</span>
-                {displayPct !== null ? (
-                  <>
-                    <span className="bar">
-                      <i style={{ inlineSize: `${displayPct}%` }} />
-                    </span>
-                    <span className="tabular-nums">{displayPct}%</span>
-                  </>
-                ) : (
-                  <span>{isOut ? "0%" : "—"}</span>
-                )}
-              </Link>
-            );
-          })}
+              return (
+                <Popover key={quota.accountKey}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      data-testid={
+                        firstForProvider
+                          ? `statusbar-quota-${quota.provider}`
+                          : `statusbar-quota-account-${quota.accountKey}`
+                      }
+                      data-account-quota={quota.accountKey}
+                      data-warn={isWarn ? "" : undefined}
+                      data-out={isOut ? "" : undefined}
+                      title={titleText}
+                      className="q cursor-pointer border-0 bg-transparent p-0 transition-opacity hover:opacity-90"
+                    >
+                      <span className="nm">{quota.label}</span>
+                      {displayPct !== null ? (
+                        <>
+                          <span className="bar">
+                            <i style={{ inlineSize: `${displayPct}%` }} />
+                          </span>
+                          <span className="tabular-nums">{displayPct}%</span>
+                        </>
+                      ) : (
+                        <span>{isOut ? "0%" : "—"}</span>
+                      )}
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" className="w-72 p-3 text-xs">
+                    <div className="space-y-2">
+                      <div className="font-semibold text-foreground">{quota.label}</div>
+                      <p className="text-muted-foreground">{titleText}</p>
+                      <div className="flex items-center justify-between pt-1">
+                        <Link to="/reports" className="text-primary hover:underline">
+                          사용량 리포트
+                        </Link>
+                        <Link to="/settings" className="text-primary hover:underline">
+                          계정 · 전환 설정
+                        </Link>
+                      </div>
+                    </div>
+                  </PopoverContent>
+                </Popover>
+              );
+            });
+          })()}
+
+          {lastFailover?.to && (
+            <Link
+              to="/settings"
+              data-testid="statusbar-failover-pill"
+              className="sb text-status-waiting hover:opacity-90"
+              title={`${lastFailover.from.accountLabel ?? lastFailover.from.provider} → ${lastFailover.to.accountLabel ?? lastFailover.to.provider}`}
+            >
+              <span>
+                전환됨: {lastFailover.from.accountLabel ?? lastFailover.from.provider} →{" "}
+                {lastFailover.to.accountLabel ?? lastFailover.to.provider}
+              </span>
+            </Link>
+          )}
         </>
       )}
 

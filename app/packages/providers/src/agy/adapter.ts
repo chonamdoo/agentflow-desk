@@ -8,7 +8,7 @@ import type { AcpModel } from "../acp/config";
 import { classifyAcpError } from "../acp/errors";
 import type { AcpAgentSpec } from "../acp/extensions";
 import { AcpFlavorAdapter, type AcpSessionLaunch } from "../acp/flavor-adapter";
-import { ProviderSessionError, type RefreshModelsOptions } from "../adapter";
+import { type DetectOptions, ProviderSessionError, type RefreshModelsOptions } from "../adapter";
 import { executableFingerprint, ModelFreshness } from "../freshness";
 import type { ResolvedCommand } from "../util/exec";
 import { findExecutable, type LocateOptions, runsVersion } from "../util/locate";
@@ -112,19 +112,20 @@ export class AgyAdapter extends AcpFlavorAdapter {
     return { command: lookup.command, version: lookup.version };
   }
 
-  async detect(): Promise<ProviderStatus> {
+  async detect(opts?: DetectOptions): Promise<ProviderStatus> {
     this.found = undefined;
     this.foundVersion = undefined;
     return detectAgy({
       ...(this.options.executable ? { executable: this.options.executable } : {}),
       ...(this.options.locate ? { locate: this.options.locate } : {}),
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
+      ...(opts?.env ? { env: opts.env } : {}),
       probe: (exe, version) => {
         this.found = exe;
         this.foundVersion = version;
-        return this.probe(exe, version);
+        return this.probe(exe, version, opts?.env);
       },
-      fetchModels: (exe) => this.loadModels(exe),
+      fetchModels: (exe) => this.loadModels(exe, opts?.env),
     });
   }
 
@@ -175,18 +176,27 @@ export class AgyAdapter extends AcpFlavorAdapter {
     return signInError(error);
   }
 
-  private async probe(exe: ResolvedCommand, version: string | null): Promise<AgyProbe> {
+  private async probe(
+    exe: ResolvedCommand,
+    version: string | null,
+    env?: Record<string, string>,
+  ): Promise<AgyProbe> {
     const result = await probeAgy(exe, {
       version,
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
+      ...(env ? { env } : {}),
     });
     this.recordInitializeInfo(result.info);
     return result;
   }
 
-  private async loadModels(exe: ResolvedCommand): Promise<AgyModelsFetchResult> {
+  private async loadModels(
+    exe: ResolvedCommand,
+    env?: Record<string, string>,
+  ): Promise<AgyModelsFetchResult> {
     const result = await fetchAgyModels(exe, {
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
+      ...(env ? { env } : {}),
     });
     if (result.ok) {
       const parsed = parseAgyModelsOutput(result.stdout);

@@ -1,0 +1,130 @@
+import { describe, expect, it } from "vitest";
+import {
+  CreateProviderAccountRequest,
+  EventEnvelope,
+  ModelRef,
+  ProviderAccount,
+  ProviderAccountId,
+  ProviderFailoverPayload,
+  RouteSpec,
+  Settings,
+} from "../src/index";
+
+describe("provider-accounts and quota failover contracts", () => {
+  it("parses legacy Settings and ModelRef backward-compatibly", () => {
+    const legacyRef = ModelRef.parse({ provider: "claude", model: "claude-sonnet-4-6" });
+    expect(legacyRef.accountId).toBeUndefined();
+
+    const parsedSettings = Settings.parse({});
+    expect(parsedSettings.providers.autoSwitchOnLimit).toBe(true);
+    expect(parsedSettings.providers.failoverChain).toEqual([]);
+    expect(parsedSettings.providers.autoFailoverScopes).toEqual({
+      roles: true,
+      bots: true,
+      sessions: true,
+      afPreStart: true,
+    });
+    expect(parsedSettings.providers.failoverCooldownMs).toBe(30 * 60_000);
+    expect(parsedSettings.providers.returnOnReset).toBe(true);
+  });
+
+  it("accepts up to 6 fallback entries on RouteSpec and up to 8 on failoverChain", () => {
+    const refs = Array.from({ length: 6 }, (_, i) => ({
+      provider: i % 2 === 0 ? "claude" : "codex",
+      model: `model-${i}`,
+      accountId: i % 2 === 0 ? `acct_01abc${i}` : `default:codex`,
+    }));
+    const spec = RouteSpec.parse({
+      provider: "auto",
+      fallback: refs,
+    });
+    expect(spec.fallback).toHaveLength(6);
+
+    const chainRefs = Array.from({ length: 8 }, (_, i) => ({
+      provider: "claude",
+      model: `model-${i}`,
+      accountId: `acct_chain_${i}`,
+    }));
+    const settings = Settings.parse({
+      providers: { failoverChain: chainRefs },
+    });
+    expect(settings.providers.failoverChain).toHaveLength(8);
+  });
+
+  it("validates CreateProviderAccountRequest apiKey rules", () => {
+    expect(() =>
+      CreateProviderAccountRequest.parse({
+        providerKind: "claude",
+        label: "Claude API",
+        authMode: "api_key",
+      }),
+    ).toThrow();
+
+    expect(() =>
+      CreateProviderAccountRequest.parse({
+        providerKind: "claude",
+        label: "Claude Work",
+        authMode: "subscription_cli",
+        apiKey: "sk-ant-123",
+      }),
+    ).toThrow();
+
+    const okApi = CreateProviderAccountRequest.parse({
+      providerKind: "claude",
+      label: "Claude API",
+      authMode: "api_key",
+      apiKey: "sk-ant-test-key",
+    });
+    expect(okApi.authMode).toBe("api_key");
+  });
+
+  it("validates ProviderAccount and provider.failover event payloads", () => {
+    const id = ProviderAccountId.parse("default:claude");
+    const account = ProviderAccount.parse({
+      id,
+      providerKind: "claude",
+      label: "Claude (기본)",
+      authMode: "subscription_cli",
+      profileIsolation: "host_default",
+      profileDir: null,
+      vaultSecretRef: null,
+      endpointUrl: null,
+      enabled: true,
+      priority: 0,
+      defaultModel: null,
+      defaultEffort: null,
+      createdAt: "2026-11-27T00:00:00.000Z",
+      updatedAt: "2026-11-27T00:00:00.000Z",
+      archivedAt: null,
+    });
+    expect(account.id).toBe("default:claude");
+
+    const failover = ProviderFailoverPayload.parse({
+      scope: "bot",
+      reason: "usage_limit",
+      from: {
+        provider: "claude",
+        accountId: "default:claude",
+        accountLabel: "Claude 개인",
+        model: "claude-opus-4-6",
+      },
+      to: {
+        provider: "claude",
+        accountId: "acct_work01",
+        accountLabel: "Claude 회사",
+        model: "claude-opus-4-6",
+      },
+      resetsAt: "2026-11-27T09:00:00.000Z",
+      targetId: "bot-1",
+      projectId: null,
+    });
+    const env = EventEnvelope.parse({
+      seq: 1,
+      ts: "2026-11-27T00:00:00.000Z",
+      sessionId: null,
+      type: "provider.failover",
+      payload: failover,
+    });
+    expect(env.type).toBe("provider.failover");
+  });
+});

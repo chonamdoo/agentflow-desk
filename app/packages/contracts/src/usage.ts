@@ -42,6 +42,7 @@ export const UsageEntry = z.object({
   turnId: Id,
   projectId: Id.nullable(),
   provider: ProviderId,
+  accountId: z.string().min(1).max(80).optional(),
   model: z.string(),
   role: Role,
   source: UsageSource,
@@ -258,6 +259,8 @@ export type SessionUsage = z.infer<typeof SessionUsage>;
 /** A provider rate-limit window as last reported. */
 export const RateLimitWindow = z.object({
   provider: ProviderId,
+  accountId: z.string().min(1).max(80).optional(),
+  accountLabel: z.string().optional(),
   /** Window id from the provider: `5h`, `weekly`, `weekly-opus`, ... */
   windowId: z.string(),
   label: z.string(),

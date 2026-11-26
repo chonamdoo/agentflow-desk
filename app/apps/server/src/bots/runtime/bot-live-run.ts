@@ -19,6 +19,7 @@ import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import { isLoopbackEndpointHost } from "../../security/http-endpoint-gate";
 import type { PinnedHttpTransport } from "../../security/pinned-https-stream";
 import type { SsrfPolicyOptions } from "../../security/ssrf-policy";
+import type { QuotaFailoverCoordinator } from "../../services/routing/quota-failover";
 import { type RunnerPort, type RunnerRouter, runnerErrorCode } from "../../services/runner-port";
 import type { SecretStore } from "../../services/secrets";
 import { runnerOneShot } from "../../services/utility";
@@ -90,6 +91,7 @@ export interface BotModelBindingInfo {
   readonly endpoint: string | null;
   readonly vaultRef?: string | null;
   readonly adapter?: string | null;
+  readonly accountId?: string | null;
 }
 
 const HTTP_TEXT_HARNESS_SET = new Set<string>([
@@ -214,6 +216,11 @@ export interface CreateRunnerBotModelExecutorOptions {
     readonly providers?: { readonly disabled?: readonly string[] };
     readonly utilityModel?: BotModelUtilityConfig;
   };
+  readonly quotaFailover?: QuotaFailoverCoordinator;
+  readonly resolveAccountEnv?: (accountId: string) => Promise<{
+    readonly profileEnv: Record<string, string>;
+    readonly secretEnv: Record<string, string>;
+  } | null>;
 }
 
 export interface BotCodingDelegationOptions {
@@ -590,64 +597,113 @@ export function createRunnerBotModelExecutor(
         capabilitiesByProvider,
       });
       const timeoutMs = resolveBotOneShotTimeoutMs(req.timeoutMs);
-      const model = req.binding ? target.model : (target.model ?? undefined);
-      const oneShotRequestId = randomUUID();
-      const onAbort = () => {
-        void oneShot.abort?.(oneShotRequestId).catch((abortErr) => {
-          console.error("Failed to abort runner oneShot", abortErr);
-        });
-      };
-      if (req.signal) {
-        if (req.signal.aborted) {
-          onAbort();
-        } else {
-          req.signal.addEventListener("abort", onAbort, { once: true });
-        }
-      }
-      let response: string;
+      const primaryModel = req.binding ? target.model : (target.model ?? undefined);
       const allowedMcpTools = req.allowedMcpTools !== undefined ? [...req.allowedMcpTools] : [];
-      const mintedMcpToken =
-        allowedMcpTools.length > 0 && options?.mcpTokens
-          ? options.mcpTokens.mint({
-              role: "agent",
-              sessionId: `bot:${req.bot.botId}:${oneShotRequestId}`,
-              projectId: req.projectId ?? null,
+      let streamedAnyDelta = false;
+      let streamedLastProvider = target.providerId;
+
+      const runAttempt = async (
+        providerId: string,
+        attemptModel: string | undefined,
+        accountId: string | undefined,
+      ): Promise<string> => {
+        const oneShotRequestId = randomUUID();
+        const onAbort = () => {
+          void oneShot.abort?.(oneShotRequestId).catch((abortErr) => {
+            console.error("Failed to abort runner oneShot", abortErr);
+          });
+        };
+        if (req.signal) {
+          if (req.signal.aborted) {
+            onAbort();
+          } else {
+            req.signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }
+        const mintedMcpToken =
+          allowedMcpTools.length > 0 && options?.mcpTokens
+            ? options.mcpTokens.mint({
+                role: "agent",
+                sessionId: `bot:${req.bot.botId}:${oneShotRequestId}`,
+                projectId: req.projectId ?? null,
+              })
+            : undefined;
+        const unsubscribeDelta = req.onDelta
+          ? subscribeOneShotDelta(oneShotRequestId, (chunk) => {
+              streamedAnyDelta = true;
+              streamedLastProvider = providerId;
+              req.onDelta?.(chunk);
             })
           : undefined;
-      let streamedAnyDelta = false;
-      const unsubscribeDelta = req.onDelta
-        ? subscribeOneShotDelta(oneShotRequestId, (chunk) => {
-            streamedAnyDelta = true;
-            req.onDelta?.(chunk);
-          })
-        : undefined;
-      try {
-        response = await awaitWithAbort(
-          oneShot.oneShot(target.providerId, {
-            prompt: composeTurnPrompt(req.prompt, req.ownerMessages),
-            system: req.instructionsMd ?? req.bot.role,
-            ...(req.history && req.history.length > 0 ? { messages: req.history } : {}),
-            ...(req.stream ? { stream: true } : {}),
-            ...(model ? { model } : {}),
-            allowedMcpTools,
-            ...(mintedMcpToken ? { mcpToken: mintedMcpToken } : {}),
-            timeoutMs,
-            oneShotRequestId,
-          }),
-          req.signal,
-        );
-      } finally {
-        unsubscribeDelta?.();
-        if (mintedMcpToken) {
-          options?.mcpTokens?.revoke(mintedMcpToken);
+        try {
+          const acctEnv =
+            accountId && !accountId.startsWith("default:")
+              ? await options?.resolveAccountEnv?.(accountId)
+              : null;
+          const raw = await awaitWithAbort(
+            oneShot.oneShot(providerId, {
+              prompt: composeTurnPrompt(req.prompt, req.ownerMessages),
+              system: req.instructionsMd ?? req.bot.role,
+              ...(req.history && req.history.length > 0 ? { messages: req.history } : {}),
+              ...(req.stream ? { stream: true } : {}),
+              ...(attemptModel ? { model: attemptModel } : {}),
+              allowedMcpTools,
+              ...(mintedMcpToken ? { mcpToken: mintedMcpToken } : {}),
+              ...(acctEnv
+                ? {
+                    accountId,
+                    profileEnv: acctEnv.profileEnv,
+                    secretEnv: acctEnv.secretEnv,
+                  }
+                : {}),
+              timeoutMs,
+              oneShotRequestId,
+            }),
+            req.signal,
+          );
+          streamedLastProvider = providerId;
+          return raw;
+        } finally {
+          unsubscribeDelta?.();
+          if (mintedMcpToken) {
+            options?.mcpTokens?.revoke(mintedMcpToken);
+          }
+          req.signal?.removeEventListener("abort", onAbort);
         }
-        req.signal?.removeEventListener("abort", onAbort);
-      }
+      };
+
+      const boundAccountId = req.binding?.accountId ?? undefined;
+      const response =
+        options?.quotaFailover && !req.expectedBinding
+          ? await options.quotaFailover.runWithFailover({
+              scope: "bot",
+              targetId: req.bot.botId,
+              projectId: req.projectId ?? null,
+              primary: {
+                providerId: target.providerId,
+                accountId: boundAccountId,
+                model: primaryModel,
+              },
+              requiredCapabilities: req.requiredCapabilities as
+                | readonly (keyof ProviderCapabilities)[]
+                | undefined,
+              requireOneShot: true,
+              allowSwitch: true,
+              hasStreamedDelta: () => streamedAnyDelta,
+              execute: (candidate) =>
+                runAttempt(
+                  candidate.providerId,
+                  candidate.model ?? primaryModel,
+                  candidate.accountId,
+                ),
+            })
+          : await runAttempt(target.providerId, primaryModel, boundAccountId);
+
       const trimmed = response.trim();
       if (trimmed.length === 0) {
         throw new BotModelExecutionError(
           "empty_model_response",
-          `Provider '${target.providerId}' returned an empty response`,
+          `Provider '${streamedLastProvider}' returned an empty response`,
         );
       }
       if (req.onDelta && !streamedAnyDelta) {

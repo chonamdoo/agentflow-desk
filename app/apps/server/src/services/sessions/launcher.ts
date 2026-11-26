@@ -76,6 +76,10 @@ export interface LauncherDeps extends RunnerDeps {
   /** The token saver settings (`Settings.tokenSaver`, #602); absent means off. */
   tokenSaver?: () => TokenSaverSettings;
   allowFakeAfScope?: boolean;
+  resolveAccountEnv?: (accountId: string) => Promise<{
+    readonly profileEnv: Record<string, string>;
+    readonly secretEnv: Record<string, string>;
+  } | null>;
 }
 
 /**
@@ -396,7 +400,17 @@ export class SessionLauncher {
     const turnsBefore = this.deps.repo.turnCount(effectiveSession.id);
     let requestDispatched = false;
     try {
-      const options = this.sessionOptions(effectiveSession, token, afStateRoot, proxyUrl);
+      const baseOptions = this.sessionOptions(effectiveSession, token, afStateRoot, proxyUrl);
+      const acctEnv = effectiveSession.accountId
+        ? await this.deps.resolveAccountEnv?.(effectiveSession.accountId)
+        : null;
+      const options: SessionOptions =
+        acctEnv && Object.keys(acctEnv.profileEnv).length > 0
+          ? {
+              ...baseOptions,
+              env: { ...baseOptions.env, ...acctEnv.profileEnv },
+            }
+          : baseOptions;
       const lockedReadOnly =
         this.deps.repo.find(effectiveSession.id)?.startMeta?.lockedReadOnly === true;
       requestDispatched = true;
@@ -405,6 +419,10 @@ export class SessionLauncher {
           name: "session.start",
           sessionId: effectiveSession.id,
           providerId: effectiveSession.provider,
+          ...(effectiveSession.accountId ? { accountId: effectiveSession.accountId } : {}),
+          ...(acctEnv && Object.keys(acctEnv.secretEnv).length > 0
+            ? { secretEnv: acctEnv.secretEnv }
+            : {}),
           options,
           input,
           ...(isEverydaySession(effectiveSession) ||

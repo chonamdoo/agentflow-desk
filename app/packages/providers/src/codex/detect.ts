@@ -1,4 +1,5 @@
 import type { ProviderIssue, ProviderStatus } from "@codeden/contracts";
+import { agentEnv } from "../util/agent-env";
 import {
   brokenInstallMessage,
   type DetectExeOptions,
@@ -13,7 +14,9 @@ export const CODEX_MIN_VERSION = "0.160.0";
 
 const INSTALL = { kind: "install", command: "npm install -g @openai/codex" } as const;
 
-export type CodexDetectOptions = DetectExeOptions;
+export interface CodexDetectOptions extends DetectExeOptions {
+  readonly env?: Record<string, string>;
+}
 
 /**
  * Find a working `codex` (PATH, then the standalone installer's folders; a copy older than
@@ -72,8 +75,19 @@ export async function detectCodex(opts: CodexDetectOptions = {}): Promise<Provid
     });
     return { ...status, installed: true, version, executablePath, ...broken, issues };
   }
-  const login = await runCommand(exe, ["login", "status"], { timeoutMs });
-  const auth = parseCodexLoginStatus(`${login.stdout}\n${login.stderr}`, login.code);
+  const childEnv = opts.env
+    ? agentEnv(opts.env, process.env, { allowKeys: Object.keys(opts.env) })
+    : undefined;
+  const login = await runCommand(exe, ["login", "status"], {
+    timeoutMs,
+    ...(childEnv ? { env: childEnv } : {}),
+  });
+  const parsedAuth = parseCodexLoginStatus(`${login.stdout}\n${login.stderr}`, login.code);
+  const explicitApiKey = Boolean(opts.env?.OPENAI_API_KEY?.trim());
+  const auth =
+    explicitApiKey && parsedAuth.loggedIn !== true
+      ? { loggedIn: true, authMethod: parsedAuth.authMethod ?? "api_key" }
+      : parsedAuth;
   if (auth.loggedIn === false) {
     issues.push({
       code: "not_logged_in",

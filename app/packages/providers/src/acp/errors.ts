@@ -4,10 +4,21 @@ import { AcpRpcError } from "./rpc";
 const AUTH =
   /\bauth|unauthori[sz]ed|not logged in|log ?in required|sign ?in|api key|credential|forbidden/i;
 const CONTEXT = /context (window|length)|too long|maximum context|prompt is too long|token limit/i;
-const LIMIT =
-  /usage limit|rate limit|quota|too many requests|limit reached|exceeded|out of (credits|requests)/i;
+const QUOTA_EXHAUSTED =
+  /usage limit|quota(?: exceeded| exhausted| reached)?|usage.*exceeded|out of (?:credits|requests)|billing.*limit/i;
+const RATE_LIMIT = /rate limit(?: exceeded)?|too many requests|\b429\b/i;
+const LIMIT_REACHED = /\blimit (?:reached|exceeded)\b/i;
 const TRANSIENT =
   /overload|unavailable|timeout|timed out|econnreset|connection|network|socket|stream|temporar|try again/i;
+
+const ISO_TIMESTAMP_RE = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z)\b/;
+
+function extractAcpRetryAt(text: string): string | undefined {
+  const match = ISO_TIMESTAMP_RE.exec(text);
+  if (!match?.[1]) return undefined;
+  const parsed = Date.parse(match[1]);
+  return Number.isNaN(parsed) ? undefined : new Date(parsed).toISOString();
+}
 
 /** How a turn on an ACP agent ended. */
 export type AcpTurnOutcome =
@@ -19,7 +30,14 @@ export type AcpTurnOutcome =
       code?: string;
       detail?: string;
       kind?: ErrorKind;
+      retryAt?: string;
     };
+
+function errorText(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const data = error instanceof AcpRpcError && error.data !== undefined ? safeJson(error.data) : "";
+  return `${message} ${data}`;
+}
 
 /**
  * Classify a failed prompt (§7.3 `ErrorInfo.kind`) from the agent's JSON-RPC error: auth
@@ -28,14 +46,17 @@ export type AcpTurnOutcome =
  */
 export function classifyAcpError(error: unknown): ErrorKind {
   const message = error instanceof Error ? error.message : String(error ?? "");
-  const data = error instanceof AcpRpcError && error.data !== undefined ? safeJson(error.data) : "";
-  const text = `${message} ${data}`;
+  const text = errorText(error);
   if (error instanceof AcpRpcError && error.code === -32000 && /exited|not running/.test(message)) {
     return "transient";
   }
   if (AUTH.test(text)) return "auth";
   if (CONTEXT.test(text)) return "context_full";
-  if (LIMIT.test(text)) return "usage_limit";
+  if (QUOTA_EXHAUSTED.test(text)) return "usage_limit";
+  if (RATE_LIMIT.test(text)) {
+    return extractAcpRetryAt(text) ? "usage_limit" : "transient";
+  }
+  if (LIMIT_REACHED.test(text)) return "usage_limit";
   if (TRANSIENT.test(text)) return "transient";
   return "fatal";
 }
@@ -45,11 +66,14 @@ export function failedPrompt(error: unknown, label: string): AcpTurnOutcome {
   const message = error instanceof Error ? error.message : String(error);
   const data =
     error instanceof AcpRpcError && error.data !== undefined ? safeJson(error.data) : undefined;
+  const kind = classifyAcpError(error);
+  const retryAt = kind === "usage_limit" ? extractAcpRetryAt(errorText(error)) : undefined;
   return {
     type: "failed",
     code: "prompt_failed",
     message: message || `${label} turn failed`,
-    kind: classifyAcpError(error),
+    kind,
+    ...(retryAt ? { retryAt } : {}),
     ...(data ? { detail: data.slice(0, 2000) } : {}),
   };
 }

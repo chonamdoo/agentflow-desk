@@ -7,6 +7,7 @@ import type {
   SessionOptions,
 } from "@codeden/contracts";
 import {
+  type DetectOptions,
   type ForkConversationOptions,
   type ProviderAdapter,
   type ProviderSession,
@@ -119,14 +120,12 @@ export class CodexAdapter implements ProviderAdapter {
   }
 
   /** Finds a working copy (validating each one), so a broken shim never wins. */
-  detect(): Promise<ProviderStatus> {
-    return detectCodex(
-      this.options.executable
-        ? { executable: this.options.executable }
-        : this.options.locate
-          ? { locate: this.options.locate }
-          : {},
-    );
+  detect(opts?: DetectOptions): Promise<ProviderStatus> {
+    return detectCodex({
+      ...(this.options.executable ? { executable: this.options.executable } : {}),
+      ...(this.options.locate ? { locate: this.options.locate } : {}),
+      ...(opts?.env ? { env: opts.env } : {}),
+    });
   }
 
   capabilities(): ProviderCapabilities {

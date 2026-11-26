@@ -44,6 +44,7 @@ export interface AfRouteDeps {
     },
   ) => void;
   diagnostics?: AfDiagnosticsTracker;
+  resolvePreStartProvider?: (requested: string, cwd: string) => Promise<string>;
   log?: AfLogger;
 }
 
@@ -346,6 +347,7 @@ export function afRoutes(deps: AfRouteDeps) {
             return [];
           }
         },
+        resolvePreStartProvider: deps.resolvePreStartProvider,
       };
       const call = await entry.buildCall(parsed.data, ctx);
       const preTarget =

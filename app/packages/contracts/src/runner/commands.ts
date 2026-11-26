@@ -74,6 +74,9 @@ export const RunnerCommand = z.discriminatedUnion("name", [
   z.object({
     name: z.literal("provider.detect"),
     providerId: ProviderId.optional(),
+    accountId: z.string().min(1).max(80).optional(),
+    profileEnv: z.record(z.string(), z.string()).optional(),
+    secretEnv: z.record(z.string(), z.string()).optional(),
     /** Answer only once the model lists are refreshed, and include them as `providers`. */
     waitForModels: z.boolean().optional(),
     /**
@@ -86,6 +89,9 @@ export const RunnerCommand = z.discriminatedUnion("name", [
   z.object({
     name: z.literal("provider.oneShot"),
     providerId: ProviderId,
+    accountId: z.string().min(1).max(80).optional(),
+    profileEnv: z.record(z.string(), z.string()).optional(),
+    secretEnv: z.record(z.string(), z.string()).optional(),
     prompt: z.string().min(1),
     system: z.string().optional(),
     messages: z
@@ -115,6 +121,9 @@ export const RunnerCommand = z.discriminatedUnion("name", [
   z.object({
     name: z.literal("provider.fork"),
     providerId: ProviderId,
+    accountId: z.string().min(1).max(80).optional(),
+    profileEnv: z.record(z.string(), z.string()).optional(),
+    secretEnv: z.record(z.string(), z.string()).optional(),
     /** The resume token of the conversation to copy. */
     resumeToken: z.string().min(1),
     /** An existing folder of the project, for providers that run a process to fork. */
@@ -233,6 +242,8 @@ export const RunnerCommand = z.discriminatedUnion("name", [
     name: z.literal("session.start"),
     sessionId: Id,
     providerId: ProviderId,
+    accountId: z.string().min(1).max(80).optional(),
+    secretEnv: z.record(z.string(), z.string()).optional(),
     options: SessionOptions,
     input: UserInput.optional(),
     /** Snapshot the cwd at session start and every turn end (§9). Default true in git repos. */

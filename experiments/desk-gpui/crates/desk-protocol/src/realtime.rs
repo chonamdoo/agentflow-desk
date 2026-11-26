@@ -10,6 +10,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::client::DeskClient;
 use crate::digest::sha256_u64;
 use crate::error::DeskError;
+use crate::provider_accounts::{ProviderFailoverEvent, parse_provider_failover_event};
 use crate::qa::{QaPlatform, QaVerdict};
 use crate::resilience::jittered_backoff_for_attempt;
 use crate::state::{ConnectionState, DeskState, apply_domain_event};
@@ -103,6 +104,7 @@ pub enum RealtimeNotice {
         mode: HostMode,
         instance_id: Option<String>,
     },
+    ProviderFailover(ProviderFailoverEvent),
     HeartbeatAck,
     HeartbeatMissed,
     ConnectionChanged(ConnectionState),
@@ -727,6 +729,9 @@ fn parse_qa_or_host_event(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
                 .and_then(Value::as_str)
                 .map(str::to_string);
             Some(RealtimeNotice::HostModeChanged { mode, instance_id })
+        }
+        "provider.failover" => {
+            parse_provider_failover_event(raw).map(RealtimeNotice::ProviderFailover)
         }
         _ => None,
     }

@@ -60,6 +60,24 @@ describe("routing contracts", () => {
           { provider: "codex", model: "m1" },
           { provider: "agy", model: "m2" },
           { provider: "opencode", model: "m3" },
+          { provider: "cursor", model: "m4" },
+          { provider: "grok", model: "m5" },
+          { provider: "claude", model: "m6" },
+        ],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      RouteSpec.safeParse({
+        provider: "claude",
+        fallback: [
+          { provider: "codex", model: "m1" },
+          { provider: "agy", model: "m2" },
+          { provider: "opencode", model: "m3" },
+          { provider: "cursor", model: "m4" },
+          { provider: "grok", model: "m5" },
+          { provider: "claude", model: "m6" },
+          { provider: "codex", model: "m7" },
         ],
       }).success,
     ).toBe(false);

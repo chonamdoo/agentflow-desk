@@ -32,7 +32,7 @@ const MISSING = /\bno rollout found\b|\b(thread|turn|rollout) not found\b/i;
 export async function forkCodexThread(
   exe: ResolvedCommand,
   threadId: string,
-  opts: { cwd: string; upTo?: string },
+  opts: { cwd: string; upTo?: string; env?: Record<string, string> },
 ): Promise<string> {
   const { rpc } = await startAppServer(
     exe,
@@ -42,7 +42,7 @@ export async function forkCodexThread(
       onRequest: async () => ({ decision: "decline" }),
       onExit: () => {},
     },
-    { cwd: opts.cwd },
+    { cwd: opts.cwd, ...(opts.env ? { env: opts.env } : {}) },
   );
   // CodeDen keeps idle threads archived (`./history`), and Codex forks no archived thread.
   const unarchived = await unarchiveThread(rpc, threadId);

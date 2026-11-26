@@ -7,6 +7,7 @@ import { DraftOptions } from "@/components/composer/draft-options";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import { useStartDraft } from "@/components/project/use-start-draft";
+import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
 import { resolveDraftChoice } from "@/lib/new-session";
 import {
@@ -28,6 +29,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const loaded = useSnapshot().data !== undefined;
   const project = useProject(projectId);
   const providers = useEnabledProviders();
+  const { data: accountsData } = useProviderAccountsList();
   const { t } = useI18n();
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
@@ -143,6 +145,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         options={
           <DraftOptions
             providers={providers}
+            accounts={accountsData?.accounts}
             choice={draft.choice}
             resolved={resolved}
             checks={checks}

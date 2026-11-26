@@ -1,10 +1,12 @@
 import { tmpdir } from "node:os";
+import { ProviderSessionError } from "../adapter";
 import type { ResolvedCommand } from "../util/exec";
 import { explicitModel } from "../util/model";
 import { type OneShotRequest, oneShotSignal, type UtilityModel } from "../utility";
+import { classifyCodexError, codexErrorCode, usageLimitResetsAt } from "./errors";
 import { startAppServer } from "./process";
 import type { ServerNotification } from "./protocol";
-import type { ThreadStartResponse } from "./protocol/v2";
+import type { RateLimitSnapshot, ThreadStartResponse } from "./protocol/v2";
 
 /** Empty string = the user's configured Codex model. */
 export const CODEX_UTILITY_MODEL = "";
@@ -40,17 +42,33 @@ export class CodexUtilityModel implements UtilityModel {
     });
     let threadId: string | undefined;
     let last = "";
+    let lastRateLimits: RateLimitSnapshot | undefined;
     const onNotification = (n: ServerNotification) => {
-      if (
+      if (n.method === "account/rateLimits/updated") {
+        lastRateLimits = n.params.rateLimits;
+      } else if (
         n.method === "item/completed" &&
         n.params.item.type === "agentMessage" &&
         n.params.threadId === threadId
       ) {
         last = n.params.item.text;
       } else if (n.method === "turn/completed" && n.params.threadId === threadId) {
-        if (n.params.turn.status === "completed") finish(last.trim());
-        else
-          fail(new Error(n.params.turn.error?.message ?? `Utility turn ${n.params.turn.status}`));
+        if (n.params.turn.status === "completed") {
+          finish(last.trim());
+        } else {
+          const err = n.params.turn.error;
+          const kind = classifyCodexError(err?.codexErrorInfo);
+          const code = codexErrorCode(err?.codexErrorInfo) ?? "utility_turn_failed";
+          const retryAt = kind === "usage_limit" ? usageLimitResetsAt(lastRateLimits) : undefined;
+          fail(
+            new ProviderSessionError(
+              code,
+              err?.message ?? `Utility turn ${n.params.turn.status}`,
+              kind,
+              retryAt,
+            ),
+          );
+        }
       }
     };
     const { rpc } = await startAppServer(
@@ -60,7 +78,7 @@ export class CodexUtilityModel implements UtilityModel {
         onRequest: async () => ({ decision: "decline" }),
         onExit: (code) => fail(new Error(`codex app-server exited (code ${code ?? "unknown"})`)),
       },
-      { cwd: tmpdir() },
+      { cwd: tmpdir(), ...(request.env ? { env: request.env } : {}) },
     );
     const onAbort = () =>
       fail(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
