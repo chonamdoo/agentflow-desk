@@ -979,6 +979,7 @@ async fn realtime_catchup_reconnect_and_resync_without_drops_or_dupes() {
             initial_backoff: Duration::from_millis(20),
             max_backoff: Duration::from_millis(50),
             agent_events: None,
+            ..RealtimeOptions::default()
         },
     );
 

@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use desk_protocol::{BotResponseStreamCleaner, GenUiBlock, clean_bot_response};
+use desk_protocol::{BotResponseStreamCleaner, GenUiBlock, HostMode, clean_bot_response};
 use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
@@ -930,6 +930,9 @@ pub struct BotsPane {
     search_focused: bool,
     search_composer: ComposerBuffer,
     context_menu: Option<ContextMenuTarget>,
+    remote_destination: Option<String>,
+    host_mode: HostMode,
+    connected: bool,
     callbacks: BotsPaneCallbacks,
 }
 
@@ -967,7 +970,28 @@ impl BotsPane {
             search_focused: false,
             search_composer: ComposerBuffer::new(),
             context_menu: None,
+            remote_destination: None,
+            host_mode: HostMode::Normal,
+            connected: true,
             callbacks,
+        }
+    }
+
+    pub fn set_cloud_context(
+        &mut self,
+        remote_destination: Option<String>,
+        host_mode: HostMode,
+        connected: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_destination != remote_destination
+            || self.host_mode != host_mode
+            || self.connected != connected
+        {
+            self.remote_destination = remote_destination;
+            self.host_mode = host_mode;
+            self.connected = connected;
+            cx.notify();
         }
     }
 
@@ -1403,7 +1427,11 @@ impl BotsPane {
         let Some(bot) = self.active_bot() else {
             return true;
         };
-        self.estop_active || self.busy || is_bot_paused(bot)
+        !self.connected
+            || self.host_mode != HostMode::Normal
+            || self.estop_active
+            || self.busy
+            || is_bot_paused(bot)
     }
 
     fn sync_auto_fill(&mut self) {
@@ -2101,6 +2129,19 @@ impl Render for BotsPane {
             .flex_col()
             .size_full()
             .bg(rgb(palette.bg));
+
+        if self.remote_destination.is_some() || self.host_mode != HostMode::Normal {
+            let dest = self
+                .remote_destination
+                .as_deref()
+                .unwrap_or("헤드리스 VM");
+            root = root.child(crate::banners::render_vm_runtime_notice(
+                "봇",
+                dest,
+                self.host_mode,
+                palette,
+            ));
+        }
 
         if let Some(err) = &self.error_message {
             root = root.child(
@@ -3200,7 +3241,14 @@ impl BotsPane {
         let (submit_bg, submit_fg) = primary_action_style(palette, can_submit);
         let current_text = self.composer.text().to_string();
 
-        let placeholder: SharedString = if self.estop_active || is_bot_estopped(bot) {
+        let placeholder: SharedString = if !self.connected {
+            "원격 연결이 끊겨 새 봇 요청이 잠겨 있습니다.".into()
+        } else if self.host_mode == HostMode::BootHold {
+            "재개 대기(boot-hold) 중이라 새 봇 실행이 잠겨 있습니다. 상단에서 먼저 재개해 주세요."
+                .into()
+        } else if matches!(self.host_mode, HostMode::Quarantine | HostMode::Adopting) {
+            "격리 모드(읽기 전용)에서는 봇을 실행할 수 없습니다.".into()
+        } else if self.estop_active || is_bot_estopped(bot) {
             "전체 봇 멈춤이 켜져 있어 요청이 잠겨 있습니다.".into()
         } else if is_bot_archived(bot) {
             "숨김 상태의 봇입니다. 상단에서 다시 켠 뒤 말씀해 주세요.".into()

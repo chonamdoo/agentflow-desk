@@ -1,4 +1,7 @@
+#![forbid(unsafe_code)]
+
 mod backend;
+mod banners;
 mod bench;
 mod bots_pane;
 mod cli;
@@ -9,22 +12,27 @@ mod icons;
 mod ime;
 mod inbox_pane;
 mod new_session_modal;
+mod qa_pane;
+mod qa_state;
+mod remote_attach;
 mod selectable_text;
 mod server_host;
+mod surface_state;
 mod task_pane;
 mod terminal;
 mod theme;
 mod thread_pane;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use clap::Parser;
 use desk_protocol::{
-    BotChatMessage, BotRunSummary, BotSummary, ConnectionState, DeskState, DiffScope,
-    InboxItemStatus, PtyEvent, StartSessionOutcome, WalkthroughGraph,
+    AbortTarget, BotChatMessage, BotRunSummary, BotSummary, ConnectionState, DeskState, DiffScope,
+    HostMode, InboxItemStatus, PtyEvent, StartSessionOutcome, WalkthroughGraph,
 };
 use gpui::{
     Animation, AnimationExt, App, Application, Bounds, Context, Entity, FontWeight, Hsla,
@@ -33,8 +41,13 @@ use gpui::{
 };
 
 use crate::backend::{
-    BackendController, BackendMsg, PtyCommand, ResolvedConnection, open_in_browser,
+    BackendController, BackendMsg, ConnectionMode, PtyCommand, ResolvedConnection, open_in_browser,
     resolve_connection_sync,
+};
+use crate::banners::{
+    REMOTE_LOCAL_ONLY_BADGE, render_abort_request_banner, render_disconnect_banner,
+    render_host_mode_banner, render_remote_attach_card, render_remote_local_only_badge,
+    render_vm_runtime_notice,
 };
 use crate::bench::BenchTracker;
 use crate::bots_pane::{
@@ -49,6 +62,10 @@ use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::new_session_modal::{
     NewSessionModal, NewSessionPaste, ProjectOption, format_conflict_feedback,
 };
+use crate::qa_pane::{QaPane, QaPaneCallbacks};
+use crate::qa_state::{OverallQaVerdict, compute_qa_overall_verdict};
+use crate::remote_attach::RemoteAttachProgress;
+use crate::surface_state::SurfaceState;
 use crate::task_pane::{
     BotSidebarItem, ProjectSidebarItem, SidebarCallbacks, SidebarSelection, TaskFilterPaste,
     TaskListPane, TaskRunItem, TaskSessionItem, normalize_session_title,
@@ -98,6 +115,7 @@ enum CenterMode {
 enum ProjectTab {
     Chat,
     TasksPr,
+    Qa,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +129,8 @@ struct ProjectTaskItem {
     status_key: String,
     is_card_state: bool,
     branch_or_worktree: Option<String>,
+    af_run: Option<String>,
+    af_request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,7 +168,14 @@ struct DeskApp {
     inbox_pane: Entity<InboxPane>,
     bots_pane: Entity<BotsPane>,
     diff_pane: Entity<DiffPane>,
+    qa_pane: Entity<QaPane>,
     new_session_modal: Entity<NewSessionModal>,
+    surface_state: SurfaceState,
+    connection_mode: ConnectionMode,
+    remote_attach_progress: Option<RemoteAttachProgress>,
+    qa_verdicts_by_run: HashMap<String, OverallQaVerdict>,
+    pr_sha_by_run: HashMap<String, String>,
+    active_qa_run: Option<String>,
     show_new_session_modal: bool,
     pending_modal_focus: bool,
     pending_bot_focus: bool,
@@ -203,8 +230,16 @@ impl DeskApp {
         bench: Arc<Mutex<BenchTracker>>,
         ui_rx: async_channel::Receiver<BackendMsg>,
         initial_server_error: Option<String>,
-        initial_is_standalone: bool,
+        initial_connection_mode: ConnectionMode,
+        initial_host_mode: Option<HostMode>,
+        initial_remote_attach_progress: Option<RemoteAttachProgress>,
     ) -> Self {
+        let initial_is_standalone = matches!(
+            initial_connection_mode,
+            ConnectionMode::Local {
+                is_standalone: true
+            }
+        );
         let initial_diff_scope = match args.diff_scope {
             CliDiffScope::Session => DiffScopeChoice::Session,
             CliDiffScope::Uncommitted => DiffScopeChoice::Uncommitted,
@@ -220,6 +255,7 @@ impl DeskApp {
         let task_settings_tx = backend.ui_tx.clone();
         let task_web_tx = backend.ui_tx.clone();
         let task_theme_tx = backend.ui_tx.clone();
+        let task_qa_tx = backend.ui_tx.clone();
         let task_pane = cx.new(|cx| {
             TaskListPane::new(
                 cx,
@@ -254,6 +290,9 @@ impl DeskApp {
                     }),
                     on_toggle_theme: Arc::new(move || {
                         let _ = task_theme_tx.try_send(BackendMsg::ToggleTheme);
+                    }),
+                    on_open_task_qa: Arc::new(move |af_run| {
+                        let _ = task_qa_tx.try_send(BackendMsg::OpenTaskQa(af_run));
                     }),
                 },
             )
@@ -410,6 +449,45 @@ impl DeskApp {
             )
         });
 
+        let qa_backend_refresh = backend.clone();
+        let qa_backend_create = backend.clone();
+        let qa_backend_approve = backend.clone();
+        let qa_backend_cancel = backend.clone();
+        let qa_backend_rerun = backend.clone();
+        let qa_pane = cx.new(|_| {
+            QaPane::new(QaPaneCallbacks {
+                on_refresh: Arc::new(move |pid, run| {
+                    qa_backend_refresh.refresh_qa_requests(pid, run);
+                }),
+                on_create_request: Arc::new(move |pid, run, platforms| {
+                    qa_backend_create.create_qa_request(pid, run, platforms);
+                }),
+                on_approve_request: Arc::new(move |req_id, sha| {
+                    qa_backend_approve.approve_qa_request(req_id, sha);
+                }),
+                on_cancel_job: Arc::new(move |req_id, platform, attempt| {
+                    qa_backend_cancel.cancel_qa_job(req_id, platform, attempt);
+                }),
+                on_rerun_job: Arc::new(move |req_id, platform| {
+                    qa_backend_rerun.rerun_qa_job(req_id, platform);
+                }),
+            })
+        });
+
+        let mut surface_state = SurfaceState::default();
+        if initial_server_error.is_some() || initial_remote_attach_progress.is_some() {
+            surface_state.on_transport_closed(
+                initial_server_error
+                    .clone()
+                    .unwrap_or_else(|| "원격 서버에 붙지 못했습니다".to_string()),
+            );
+        } else {
+            surface_state.on_heartbeat_ok(current_hms());
+        }
+        if let Some(mode) = initial_host_mode {
+            surface_state.set_host_mode(mode, initial_connection_mode.is_remote(), None);
+        }
+
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
         } else {
@@ -427,7 +505,14 @@ impl DeskApp {
             inbox_pane,
             bots_pane,
             diff_pane,
+            qa_pane,
             new_session_modal,
+            surface_state,
+            connection_mode: initial_connection_mode,
+            remote_attach_progress: initial_remote_attach_progress,
+            qa_verdicts_by_run: HashMap::new(),
+            pr_sha_by_run: HashMap::new(),
+            active_qa_run: None,
             show_new_session_modal: false,
             pending_modal_focus: false,
             pending_bot_focus: false,
@@ -478,8 +563,10 @@ impl DeskApp {
             app.load_session_surfaces(&sid, cx);
         }
 
-        if initial_server_error.is_none() {
+        if initial_server_error.is_none() && app.remote_attach_progress.is_none() {
             app.backend.refresh_bots();
+            app.backend.fetch_host_status();
+            app.backend.refresh_qa_requests(None, None);
         }
 
         if initial_server_error.is_none()
@@ -513,6 +600,23 @@ impl DeskApp {
                     app.handle_backend_msg(msg, &session_slot, cx);
                 });
                 if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |app, cx| {
+                    let before = app.surface_state.abort_entries.clone();
+                    app.surface_state.on_tick(now_epoch_ms());
+                    if app.surface_state.abort_entries != before {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
                     break;
                 }
             }
@@ -820,6 +924,16 @@ impl DeskApp {
     }
 
     fn open_new_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.surface_state.can_start_work() {
+            self.server_error = Some(if !self.surface_state.connection.connected {
+                "연결이 끊겨 새 작업을 시작할 수 없습니다.".to_string()
+            } else {
+                "재개 대기(boot-hold) 또는 격리 모드에서는 새 작업을 시작할 수 없습니다. 먼저 재개해 주세요."
+                    .to_string()
+            });
+            cx.notify();
+            return;
+        }
         self.show_new_session_modal = true;
         self.new_session_modal.update(cx, |modal, cx| {
             modal.state.error_message = None;
@@ -861,10 +975,27 @@ impl DeskApp {
         match msg {
             BackendMsg::ServerReady {
                 auto_discovered,
-                is_standalone,
+                connection_mode,
+                initial_host_mode,
             } => {
                 self.server_error = None;
-                self.is_standalone_server = is_standalone;
+                self.remote_attach_progress = None;
+                self.is_standalone_server = matches!(
+                    connection_mode,
+                    ConnectionMode::Local {
+                        is_standalone: true
+                    }
+                );
+                let is_remote = connection_mode.is_remote();
+                self.connection_mode = connection_mode;
+                self.surface_state.on_heartbeat_ok(current_hms());
+                if let Some(mode) = initial_host_mode {
+                    self.surface_state.set_host_mode(mode, is_remote, None);
+                }
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.connected = true;
+                    cx.notify();
+                });
                 self.bench
                     .lock()
                     .expect("bench")
@@ -872,10 +1003,194 @@ impl DeskApp {
                 let sid_copy = self.active_session_id.clone();
                 self.bootstrap_terminal_tabs(sid_copy.as_deref(), cx);
                 self.backend.refresh_bots();
+                self.backend.fetch_host_status();
+                self.backend.refresh_qa_requests(None, None);
                 cx.notify();
             }
             BackendMsg::ServerDiscoveryFailed(err) => {
-                self.server_error = Some(err);
+                self.server_error = Some(err.clone());
+                self.surface_state.on_transport_closed(err);
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.connected = false;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::RemoteTunnelExited { reason } => {
+                self.surface_state.on_transport_closed(reason.clone());
+                let (dest, port) = match &self.connection_mode {
+                    ConnectionMode::Remote {
+                        destination,
+                        local_port,
+                        ..
+                    } => (destination.clone(), Some(*local_port)),
+                    ConnectionMode::Local { .. } => {
+                        (self.args.remote_ssh.clone().unwrap_or_default(), None)
+                    }
+                };
+                self.remote_attach_progress =
+                    Some(RemoteAttachProgress::forward_failed(dest, port, reason));
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.connected = false;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::RemoteAttachFailed {
+                destination,
+                reason,
+            } => {
+                self.surface_state.on_transport_closed(reason.clone());
+                self.remote_attach_progress =
+                    Some(RemoteAttachProgress::forward_failed(destination, None, reason));
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.connected = false;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::HeartbeatAck => {
+                self.surface_state.on_heartbeat_ok(current_hms());
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.connected = true;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::HeartbeatMissed => {
+                self.surface_state.on_heartbeat_missed();
+                let is_connected = self.surface_state.connection.connected;
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.connected = is_connected;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::RealtimeConnectionChanged(conn_state) => {
+                match conn_state {
+                    ConnectionState::Open => {
+                        self.surface_state.on_heartbeat_ok(current_hms());
+                    }
+                    ConnectionState::Disconnected => {
+                        self.surface_state.on_transport_closed("realtime disconnected");
+                    }
+                    ConnectionState::Connecting => {}
+                }
+                let is_connected = self.surface_state.connection.connected;
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.connected = is_connected;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::QaResultUpdated { project_id, af_run } => {
+                let target_pid = project_id.or_else(|| self.active_project_id.clone());
+                self.backend.refresh_qa_requests(target_pid, Some(af_run));
+            }
+            BackendMsg::HostStatusLoaded(res) => {
+                if let Ok(st) = res {
+                    self.surface_state
+                        .set_host_mode(st.mode, st.headless_host, st.reason);
+                    cx.notify();
+                }
+            }
+            BackendMsg::HostModeChanged(mode) => {
+                let headless = self.surface_state.host_mode.headless_host
+                    || self.connection_mode.is_remote();
+                self.surface_state.set_host_mode(mode, headless, None);
+                cx.notify();
+            }
+            BackendMsg::HostResumeResult(res) => {
+                match res {
+                    Ok(resp) => {
+                        self.surface_state.host_mode.resume_in_flight = false;
+                        self.surface_state.host_mode.resume_error = None;
+                        self.surface_state.set_host_mode(
+                            resp.mode,
+                            self.surface_state.host_mode.headless_host,
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        self.surface_state.host_mode.resume_in_flight = false;
+                        self.surface_state.host_mode.resume_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::AbortOutcome { card_key, outcome } => {
+                self.surface_state.on_abort_response(&card_key, outcome);
+                cx.notify();
+            }
+            BackendMsg::RetryPinnedAbort(card_key) => {
+                if let Some(target) = self.surface_state.retry_abort(&card_key, now_epoch_ms()) {
+                    self.backend.post_af_abort(card_key, target);
+                }
+                cx.notify();
+            }
+            BackendMsg::RetryRemoteAttach => {
+                if let Some(dest) = self
+                    .connection_mode
+                    .remote_destination()
+                    .map(str::to_string)
+                    .or_else(|| self.args.remote_ssh.clone())
+                {
+                    self.remote_attach_progress = Some(RemoteAttachProgress::connecting(dest));
+                }
+                self.backend.retry_discovery(self.args.clone());
+                cx.notify();
+            }
+            BackendMsg::QaRequestsLoaded(res) => {
+                match res {
+                    Ok(reqs) => {
+                        let mut by_run: HashMap<String, OverallQaVerdict> = HashMap::new();
+                        for req in &reqs {
+                            let v =
+                                compute_qa_overall_verdict(&req.required_platforms, &req.attempts);
+                            by_run.insert(req.af_run.clone(), v);
+                        }
+                        self.qa_verdicts_by_run = by_run.clone();
+                        self.task_pane.update(cx, |pane, cx| {
+                            for run in &mut pane.runs {
+                                run.qa_verdict = by_run.get(&run.run_id).copied();
+                            }
+                            cx.notify();
+                        });
+                        self.qa_pane.update(cx, |pane, cx| {
+                            pane.error_message = None;
+                            pane.set_requests(reqs, cx);
+                        });
+                    }
+                    Err(err) => {
+                        self.qa_pane.update(cx, |pane, cx| {
+                            pane.busy = false;
+                            pane.error_message = Some(err);
+                            cx.notify();
+                        });
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::QaActionResult(res) => {
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    pane.error_message = res.err();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::OpenTaskQa(af_run) => {
+                self.active_qa_run = Some(af_run.clone());
+                self.center_mode = CenterMode::Project;
+                self.last_workspace_mode = CenterMode::Project;
+                self.project_tab = ProjectTab::Qa;
+                let pid = self.active_project_id.clone();
+                let pr_sha = self.pr_sha_by_run.get(&af_run).cloned();
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.set_context(pid.clone(), Some(af_run.clone()), pr_sha, cx);
+                });
+                self.backend.refresh_qa_requests(pid, Some(af_run));
+                self.sync_sidebar_selection(cx);
                 cx.notify();
             }
             BackendMsg::StateUpdated(state) => {
@@ -1418,16 +1733,33 @@ impl DeskApp {
         let mut project_overviews = Vec::new();
 
         if let Some(snap) = &state.snapshot {
+            if let Some(mode) = snap.host_mode {
+                let headless = self.surface_state.host_mode.headless_host
+                    || self.connection_mode.is_remote();
+                self.surface_state.set_host_mode(mode, headless, None);
+            }
             for prov in &snap.runner.providers {
                 provider_ids.push(prov.id.clone());
             }
             if let Some(af) = &snap.af {
+                self.surface_state.apply_board_snapshot(af);
+                self.pr_sha_by_run.clear();
+                for proj in &af.projects {
+                    for pr in proj.pr_rows() {
+                        if let (Some(run_id), Some(sha)) = (pr.run, pr.sha)
+                            && !sha.trim().is_empty()
+                        {
+                            self.pr_sha_by_run.insert(run_id, sha);
+                        }
+                    }
+                }
                 for r in &af.runs {
                     runs.push(TaskRunItem {
                         run_id: r.run.clone(),
                         card_state: r.card_state.clone(),
                         desired: r.desired.clone().unwrap_or_else(|| "-".to_string()),
                         worktree: r.worktree.clone().unwrap_or_else(|| "-".to_string()),
+                        qa_verdict: self.qa_verdicts_by_run.get(&r.run).copied(),
                     });
                 }
             }
@@ -1510,6 +1842,8 @@ impl DeskApp {
                             status_key: card.card_state.clone(),
                             is_card_state: true,
                             branch_or_worktree: card.run.clone(),
+                            af_run: card.run.clone(),
+                            af_request_id: card.request_id.clone(),
                         });
                     }
                     for run in &ap.runs {
@@ -1536,6 +1870,8 @@ impl DeskApp {
                             status_key: run.card_state.clone(),
                             is_card_state: true,
                             branch_or_worktree: run.worktree.clone(),
+                            af_run: Some(run.run.clone()),
+                            af_request_id: None,
                         });
                     }
                 }
@@ -1578,6 +1914,8 @@ impl DeskApp {
                         status_key: status_str,
                         is_card_state: false,
                         branch_or_worktree: s.branch.clone().or_else(|| s.worktree_path.clone()),
+                        af_run: s.af_run.clone(),
+                        af_request_id: None,
                     });
                 }
 
@@ -2003,6 +2341,13 @@ impl DeskApp {
     }
 
     fn open_web_ui(&mut self, path_suffix: Option<&str>, cx: &mut Context<Self>) {
+        if self.connection_mode.is_remote() {
+            self.server_error = Some(format!(
+                "로컬 브라우저 열기: {REMOTE_LOCAL_ONLY_BADGE}"
+            ));
+            cx.notify();
+            return;
+        }
         let Some(base_url) = self.backend.current_base_url() else {
             self.server_error = Some("Not connected to Desk server".to_string());
             cx.notify();
@@ -2037,6 +2382,10 @@ impl DeskApp {
             p.set_theme(mode, cx);
         });
         self.diff_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.qa_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
         });
@@ -2528,7 +2877,9 @@ impl DeskApp {
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, _| {
-                        this.backend.toggle_bots_estop(!estop_active);
+                        if this.surface_state.can_mutate() {
+                            this.backend.toggle_bots_estop(!estop_active);
+                        }
                     }))
                     .child(if estop_active {
                         "⊘ 전체 봇 다시 켜기"
@@ -2723,6 +3074,15 @@ impl DeskApp {
             .overflow_hidden()
             .bg(rgb(palette.bg));
 
+        if let Some(dest) = self.connection_mode.remote_destination() {
+            col = col.child(render_vm_runtime_notice(
+                "홈 조정",
+                dest,
+                self.surface_state.host_mode.mode,
+                palette,
+            ));
+        }
+
         if !self.projects.is_empty() || confirm_count > 0 {
             let mut pills = div()
                 .w_full()
@@ -2883,7 +3243,9 @@ impl DeskApp {
         let task_count = project.as_ref().map(|p| p.tasks.len()).unwrap_or(0);
         let chat_active = self.project_tab == ProjectTab::Chat;
         let tasks_active = self.project_tab == ProjectTab::TasksPr;
-        let (action_bg, action_fg) = primary_action_style(palette, true);
+        let qa_active = self.project_tab == ProjectTab::Qa;
+        let can_start = self.surface_state.can_start_work();
+        let (action_bg, action_fg) = primary_action_style(palette, can_start);
 
         let tab_bar = div()
             .w_full()
@@ -2990,6 +3352,54 @@ impl DeskApp {
                                         .child(task_count.to_string()),
                                 )
                             }),
+                    )
+                    .child(
+                        div()
+                            .id("project-tab-qa")
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded(px(radius::SM))
+                            .cursor_pointer()
+                            .bg(if qa_active {
+                                rgb(palette.surface_popover)
+                            } else {
+                                rgb(palette.surface_elevated)
+                            })
+                            .hover(|s| s.bg(rgb(palette.surface_popover)))
+                            .border_1()
+                            .border_color(if qa_active {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.border_subtle)
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(if qa_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if qa_active {
+                                rgb(palette.text_primary)
+                            } else {
+                                rgb(palette.text_secondary)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.project_tab = ProjectTab::Qa;
+                                let pid = this.active_project_id.clone();
+                                let run = this.active_qa_run.clone().or_else(|| {
+                                    this.active_project()
+                                        .and_then(|p| p.tasks.iter().find_map(|t| t.af_run.clone()))
+                                });
+                                let pr_sha = run
+                                    .as_deref()
+                                    .and_then(|r| this.pr_sha_by_run.get(r).cloned());
+                                this.qa_pane.update(cx, |pane, cx| {
+                                    pane.set_context(pid.clone(), run.clone(), pr_sha, cx);
+                                });
+                                this.backend.refresh_qa_requests(pid, run);
+                                cx.notify();
+                            }))
+                            .child("QA"),
                     ),
             )
             .child(
@@ -3093,11 +3503,107 @@ impl DeskApp {
                         };
                         let pid = task.project_id.clone();
                         let sid = task.session_id.clone();
+                        let card_key_for_abort = task.id.clone();
+                        let pinned_abort_target = if task.is_card_state {
+                            if let Some(run_id) = task.af_run.clone() {
+                                Some(AbortTarget::Run {
+                                    project: task.project_id.clone(),
+                                    run: run_id,
+                                })
+                            } else {
+                                task.af_request_id.clone().map(|request_id| AbortTarget::Request {
+                                    project: task.project_id.clone(),
+                                    request_id,
+                                })
+                            }
+                        } else {
+                            None
+                        };
+                        let run_for_qa = task.af_run.clone();
+                        let can_abort_row = self.surface_state.can_abort()
+                            && pinned_abort_target.is_some()
+                            && !matches!(
+                                task.status_key.trim().to_ascii_uppercase().as_str(),
+                                "CANCELLED" | "DONE" | "COMPLETED"
+                            );
+                        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
                         let is_selected = self
                             .active_session_id
                             .as_deref()
                             .is_some_and(|active| sid.as_deref() == Some(active));
                         let has_bottom_divider = ix + 1 < task_len;
+
+                        let mut trailing = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_shrink_0()
+                            .child(status_badge(palette, badge));
+
+                        if let Some(run_id) = run_for_qa {
+                            trailing = trailing.child(
+                                div()
+                                    .id(("project-task-qa-btn", ix))
+                                    .px(px(8.0))
+                                    .py(px(3.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this
+                                            .backend
+                                            .ui_tx
+                                            .try_send(BackendMsg::OpenTaskQa(run_id.clone()));
+                                    }))
+                                    .child("QA"),
+                            );
+                        }
+
+                        if can_abort_row
+                            && let Some(target) = pinned_abort_target
+                        {
+                            trailing = trailing.child(
+                                div()
+                                    .id(("project-task-abort-btn", ix))
+                                    .px(px(8.0))
+                                    .py(px(3.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(danger_bg)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(danger_fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.surface_state.begin_abort(
+                                            &card_key_for_abort,
+                                            target.clone(),
+                                            now_epoch_ms(),
+                                        );
+                                        this.backend.post_af_abort(
+                                            card_key_for_abort.clone(),
+                                            target.clone(),
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child("취소"),
+                            );
+                        }
+
+                        trailing = trailing.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.text_tertiary))
+                                .child("Diff · PR →"),
+                        );
 
                         grouped = grouped.child(
                             div()
@@ -3159,20 +3665,7 @@ impl DeskApp {
                                                 }),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .flex_shrink_0()
-                                        .child(status_badge(palette, badge))
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(palette.text_tertiary))
-                                                .child("Diff · PR →"),
-                                        ),
-                                ),
+                                .child(trailing),
                         );
                     }
 
@@ -3199,17 +3692,32 @@ impl DeskApp {
                         .child(list)
                 }
             }
+            ProjectTab::Qa => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.qa_pane.clone()),
         };
 
-        div()
+        let mut col = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(tab_bar)
-            .child(content)
+            .child(tab_bar);
+
+        if let Some(dest) = self.connection_mode.remote_destination() {
+            col = col.child(render_vm_runtime_notice(
+                "프로젝트 PM",
+                dest,
+                self.surface_state.host_mode.mode,
+                palette,
+            ));
+        }
+
+        col.child(content)
     }
 
     fn render_settings_body(
@@ -3663,15 +4171,23 @@ impl DeskApp {
         palette: &'static ThemePalette,
         confirm_count: usize,
     ) -> gpui::Div {
-        let has_error = self.server_error.is_some();
-        let dot_color = if self.bots_estop {
+        let has_error = self.server_error.is_some() || !self.surface_state.connection.connected;
+        let dot_color = if self.bots_estop || self.surface_state.show_quarantine_banner() {
             rgb(palette.failed)
-        } else if has_error {
+        } else if has_error || self.surface_state.show_boot_hold_banner() {
             rgb(palette.needs)
         } else {
             rgb(palette.done)
         };
-        let status_copy = status_bar_connection_copy(has_error, self.is_standalone_server);
+        let status_copy = if let Some(dest) = self.connection_mode.remote_destination() {
+            if has_error {
+                format!("원격 · {dest} (끊김)")
+            } else {
+                format!("원격 · {dest}")
+            }
+        } else {
+            status_bar_connection_copy(has_error, self.is_standalone_server).to_string()
+        };
         let working_count = self.total_working_count();
 
         div()
@@ -3874,6 +4390,14 @@ impl Render for DeskApp {
                 bench_ref.lock().expect("bench").mark_diff_loaded(fc, lc);
             });
         }
+        self.bots_pane.update(cx, |pane, cx| {
+            pane.set_cloud_context(
+                self.connection_mode.remote_destination().map(str::to_string),
+                self.surface_state.host_mode.mode,
+                self.surface_state.connection.connected,
+                cx,
+            );
+        });
         let palette = ThemePalette::for_mode(self.theme_mode);
         let active_pane = self.active_tab().map(|t| t.pane.clone());
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
@@ -3887,8 +4411,86 @@ impl Render for DeskApp {
             .overflow_hidden()
             .child(self.render_top_header(palette, confirm_count, cx));
 
+        if let Some(banner) = render_disconnect_banner(&self.surface_state.connection, palette, {
+            let backend = self.backend.clone();
+            let args = self.args.clone();
+            move || backend.retry_discovery(args.clone())
+        }) {
+            workspace_col = workspace_col.child(banner);
+        }
+
+        if let Some(host_banner) = render_host_mode_banner(
+            &self.surface_state.host_mode,
+            self.surface_state.connection.connected,
+            palette,
+            {
+                let backend = self.backend.clone();
+                move || backend.resume_host()
+            },
+        ) {
+            workspace_col = workspace_col.child(host_banner);
+        }
+
         if let Some(err) = self.server_error.clone() {
             workspace_col = workspace_col.child(self.render_server_error_banner(&err, palette, cx));
+        }
+
+        let active_abort_banners: Vec<_> = self
+            .surface_state
+            .active_banners()
+            .into_iter()
+            .cloned()
+            .collect();
+        if !active_abort_banners.is_empty() {
+            let connected = self.surface_state.connection.connected;
+            let mut strip = div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(14.0))
+                .py(px(8.0))
+                .bg(rgb(palette.sunk))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+            for entry in active_abort_banners {
+                let ui_tx = self.backend.ui_tx.clone();
+                if let Some(b) = render_abort_request_banner(
+                    &entry,
+                    connected,
+                    palette,
+                    move |card_key, _target| {
+                        let _ = ui_tx.try_send(BackendMsg::RetryPinnedAbort(card_key));
+                    },
+                ) {
+                    strip = strip.child(b);
+                }
+            }
+            workspace_col = workspace_col.child(strip);
+        }
+
+        if self.connection_mode.is_remote() && self.center_mode == CenterMode::Settings {
+            workspace_col = workspace_col.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .bg(rgb(palette.s2))
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg2))
+                            .child("네이티브 폴더 선택 · 로컬 키체인 · Mac 로컬 브라우저 연동이 비활성화되어 있습니다."),
+                    )
+                    .child(render_remote_local_only_badge(palette)),
+            );
         }
 
         workspace_col =
@@ -4003,6 +4605,22 @@ impl Render for DeskApp {
             );
         }
 
+        if let Some(progress) = &self.remote_attach_progress {
+            let ui_tx = self.backend.ui_tx.clone();
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(palette.scrim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(render_remote_attach_card(progress, palette, move || {
+                        let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
+                    })),
+            );
+        }
+
         root
     }
 }
@@ -4086,9 +4704,28 @@ fn platform_titlebar_options() -> TitlebarOptions {
     }
 }
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn current_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() % 86_400)
+        .unwrap_or(0);
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
 fn main() -> Result<()> {
     let app_started_at = Instant::now();
     let args = Args::parse();
+    args.validate_mode()?;
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -4096,33 +4733,64 @@ fn main() -> Result<()> {
             .build()?,
     );
 
-    let resolved = resolve_connection_sync(&runtime, &args)?;
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let resolved = resolve_connection_sync(&runtime, &args, Some(ui_tx.clone()))?;
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
         app_started_at,
         args.bench_report.clone(),
         args.pty_marker.clone(),
     )));
 
-    let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(runtime, ui_tx));
 
-    let (initial_server_error, initial_is_standalone) = match resolved {
+    let (
+        initial_server_error,
+        initial_connection_mode,
+        initial_host_mode,
+        initial_remote_attach_progress,
+    ) = match resolved {
         ResolvedConnection::Connected(conn) => {
-            let is_standalone = conn.managed_pid.is_some();
             bench
                 .lock()
                 .expect("bench")
                 .mark_auto_discovered(conn.auto_discovered);
             backend.set_managed_server(conn.managed_server);
+            backend.set_remote_tunnel(conn.remote_tunnel);
             backend.bind_store(conn.state_file.as_deref())?;
             backend.connect_client(conn.client);
-            (None, is_standalone)
+            (None, conn.connection_mode, conn.initial_host_mode, None)
         }
         ResolvedConnection::DiscoveryFailed { error } => {
             if args.bench_report.is_some() {
                 bail!("No running Desk server found: {error}");
             }
-            (Some(error), false)
+            (
+                Some(error),
+                ConnectionMode::Local {
+                    is_standalone: false,
+                },
+                None,
+                None,
+            )
+        }
+        ResolvedConnection::RemoteAttachFailed { destination, error } => {
+            if args.bench_report.is_some() {
+                bail!("Remote attach failed for {destination}: {error}");
+            }
+            (
+                None,
+                ConnectionMode::Remote {
+                    destination: destination.clone(),
+                    instance_id: String::new(),
+                    local_port: 0,
+                },
+                None,
+                Some(RemoteAttachProgress::forward_failed(
+                    destination,
+                    None,
+                    error,
+                )),
+            )
         }
     };
 
@@ -4181,7 +4849,9 @@ fn main() -> Result<()> {
                             bench_win,
                             ui_rx,
                             initial_server_error,
-                            initial_is_standalone,
+                            initial_connection_mode,
+                            initial_host_mode,
+                            initial_remote_attach_progress,
                         )
                     })
                 },

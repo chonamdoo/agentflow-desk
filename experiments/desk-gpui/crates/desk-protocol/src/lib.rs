@@ -10,6 +10,8 @@
 //! - [`PtyBindingStore`] manages optional non-secret client-side slot-to-`ptyId` bindings.
 //! - [`diff`] parses unified patches into structured hunks and virtualized UI rows.
 
+pub mod af_ops;
+pub mod auth;
 pub mod bindings;
 pub mod bot_guard;
 pub mod bots;
@@ -21,6 +23,7 @@ pub mod error;
 pub mod genui;
 pub mod inbox;
 pub mod pty;
+pub mod qa;
 pub mod realtime;
 pub mod search;
 pub mod sessions;
@@ -28,6 +31,8 @@ pub mod state;
 pub mod transcript;
 pub mod types;
 
+pub use af_ops::{AbortTarget, AfAbortOutcome, AfOperationResult, parse_af_abort_outcome};
+pub use auth::{DeviceExchangeRequest, DeviceExchangeResponse, SshSessionIssueOutput};
 pub use bindings::{PtyBinding, PtyBindingStore};
 pub use bot_guard::{
     BotMemoryRecord, BotResponseStreamCleaner, DEFAULT_MAX_PROMPT_GROWTH_CHARS, LeakageFinding,
@@ -46,7 +51,7 @@ pub use bots::{
     WalkthroughNode, WalkthroughResponse,
 };
 pub use client::DeskClient;
-pub use config::DeskConfig;
+pub use config::{AuthCredential, DeskConfig, SessionGate};
 pub use diff::{
     DiffHunk, DiffLine, DiffLineKind, ParsedFilePatch, VirtualDiffRow, flatten_diff,
     parse_diff_file, parse_diff_result, parse_unified_patch,
@@ -69,6 +74,10 @@ pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,
     PtyEvent, ScrollbackTracker, TERMINAL_CONTROL_PREFIX, parse_pty_text_frame,
 };
+pub use qa::{
+    CreateQaRequestBody, QaArtifact, QaAttempt, QaJobResult, QaJobState, QaPlatform, QaRequest,
+    QaRequestState, QaTestOutcome, QaVerdict,
+};
 pub use realtime::{RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions};
 pub use search::{
     SnippetPart, TranscriptSearchHit, TranscriptSearchQuery, TranscriptSearchResponse,
@@ -86,9 +95,10 @@ pub use transcript::{
     UserMessageFields, WhenBusy,
 };
 pub use types::{
-    AfAttempt, AfCard, AfHoldState, AfProjectState, AfRun, AfRunLock, AfRunWaiting, AfState,
-    DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn, GitHubRepo, HealthResponse,
+    AfAttempt, AfCard, AfHoldState, AfPrRow, AfProjectState, AfRequestRow, AfRun, AfRunLock,
+    AfRunWaiting, AfState, DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn,
+    GitHubRepo, HealthResponse, HostMode, HostResumeResponse, HostStatusResponse, IngressKind,
     Project, ProviderInfo, RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord,
-    RunnerState, ServerErrorInfo, Session, SessionStatus, Snapshot, WsClientMessage,
+    RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot, WsClientMessage,
     WsServerMessage,
 };

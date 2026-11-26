@@ -9,8 +9,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::client::DeskClient;
 use crate::error::DeskError;
+use crate::qa::{QaPlatform, QaVerdict};
 use crate::state::{ConnectionState, DeskState, apply_domain_event};
-use crate::types::{RawEventEnvelope, ResyncReason, WsClientMessage, WsServerMessage};
+use crate::types::{HostMode, RawEventEnvelope, ResyncReason, WsClientMessage, WsServerMessage};
 
 /// Tuning options for the `/ws` realtime loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub struct RealtimeOptions {
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub agent_events: Option<bool>,
+    pub heartbeat_interval: Duration,
 }
 
 impl Default for RealtimeOptions {
@@ -26,6 +28,7 @@ impl Default for RealtimeOptions {
             initial_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(10),
             agent_events: None,
+            heartbeat_interval: Duration::from_secs(5),
         }
     }
 }
@@ -75,6 +78,24 @@ pub enum RealtimeNotice {
         conversation_id: Option<String>,
         event_type: String,
     },
+    QaResult {
+        request_id: String,
+        project_id: Option<String>,
+        af_run: String,
+        card_key: Option<String>,
+        platform: QaPlatform,
+        attempt: u32,
+        status: QaVerdict,
+        code: Option<String>,
+        failed_step: Option<String>,
+        evidence_path: Option<String>,
+    },
+    HostModeChanged {
+        mode: HostMode,
+        instance_id: Option<String>,
+    },
+    HeartbeatAck,
+    HeartbeatMissed,
     ConnectionChanged(ConnectionState),
     ServerError {
         code: Option<String>,
@@ -189,13 +210,13 @@ impl RealtimeLoop {
         let mut backoff = self.options.initial_backoff;
 
         loop {
-            if *self.shutdown_rx.borrow() {
+            if *self.shutdown_rx.borrow() || self.client.gate().is_revoked() {
                 break;
             }
 
             self.set_connection(ConnectionState::Connecting);
             let connected = self.run_single_connection().await;
-            if *self.shutdown_rx.borrow() {
+            if *self.shutdown_rx.borrow() || self.client.gate().is_revoked() {
                 break;
             }
 
@@ -237,10 +258,36 @@ impl RealtimeLoop {
 
         let (mut write, mut read) = ws_stream.split();
         let mut subscribed = false;
+        let mut heartbeat_ticker = tokio::time::interval(self.options.heartbeat_interval);
+        heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat_ticker.tick().await;
+        let mut ping_seq: u64 = 0;
+        let mut pending_ping_id: Option<String> = None;
 
         loop {
+            if self.client.gate().is_revoked() {
+                let _ = write.send(Message::Close(None)).await;
+                return false;
+            }
             let incoming = tokio::select! {
                 msg = read.next() => msg,
+                _ = heartbeat_ticker.tick() => {
+                    if subscribed {
+                        if pending_ping_id.is_some() {
+                            let _ = self.notice_tx.send(RealtimeNotice::HeartbeatMissed);
+                        }
+                        ping_seq += 1;
+                        let id = format!("hb-{ping_seq}");
+                        let ping = WsClientMessage::Ping { id: id.clone() };
+                        if let Ok(payload) = serde_json::to_string(&ping) {
+                            if write.send(Message::Text(payload.into())).await.is_err() {
+                                return subscribed;
+                            }
+                            pending_ping_id = Some(id);
+                        }
+                    }
+                    continue;
+                }
                 _ = self.shutdown_rx.changed() => {
                     if *self.shutdown_rx.borrow() {
                         let _ = write.send(Message::Close(None)).await;
@@ -267,6 +314,13 @@ impl RealtimeLoop {
                     let Ok(parsed) = serde_json::from_str::<WsServerMessage>(text.as_str()) else {
                         continue;
                     };
+                    if let WsServerMessage::Pong { id } = &parsed {
+                        if pending_ping_id.as_deref() == Some(id.as_str()) {
+                            pending_ping_id = None;
+                        }
+                        let _ = self.notice_tx.send(RealtimeNotice::HeartbeatAck);
+                        continue;
+                    }
                     if let Err(err) = self
                         .handle_server_message(parsed, &mut write, &mut subscribed)
                         .await
@@ -309,6 +363,7 @@ impl RealtimeLoop {
                 let mut changed_sessions = BTreeSet::new();
                 let mut inbox_changed = false;
                 let mut open_inbox_count = 0usize;
+                let mut extra_notices: Vec<RealtimeNotice> = Vec::new();
                 self.state_tx.send_modify(|state| {
                     for raw in &events {
                         state.last_seq = state.last_seq.max(raw.seq);
@@ -317,6 +372,9 @@ impl RealtimeLoop {
                         }
                         if let Some(snapshot) = state.snapshot.as_mut() {
                             apply_domain_event(snapshot, raw);
+                        }
+                        if let Some(notice) = parse_qa_or_host_event(raw) {
+                            extra_notices.push(notice);
                         }
                         if matches!(
                             raw.event_type.as_str(),
@@ -339,6 +397,9 @@ impl RealtimeLoop {
                     last_seq: next_last_seq,
                     count,
                 });
+                for notice in extra_notices {
+                    let _ = self.notice_tx.send(notice);
+                }
                 for session_id in changed_sessions {
                     let _ = self
                         .notice_tx
@@ -607,4 +668,53 @@ fn parse_bot_chat_ws_event(event: &Value) -> Option<(String, Option<String>, Str
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     Some((bot_id, conversation_id, event_type.to_string()))
+}
+
+fn parse_qa_or_host_event(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
+    match raw.event_type.as_str() {
+        "qa.result" => {
+            let p = &raw.payload;
+            let request_id = p.get("requestId").and_then(Value::as_str)?.to_string();
+            let af_run = p.get("afRun").and_then(Value::as_str)?.to_string();
+            let platform: QaPlatform =
+                serde_json::from_value(p.get("platform")?.clone()).ok()?;
+            let attempt = p.get("attempt").and_then(Value::as_u64)? as u32;
+            let status: QaVerdict = serde_json::from_value(p.get("status")?.clone()).ok()?;
+            Some(RealtimeNotice::QaResult {
+                request_id,
+                project_id: p
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                af_run,
+                card_key: p
+                    .get("cardKey")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                platform,
+                attempt,
+                status,
+                code: p.get("code").and_then(Value::as_str).map(str::to_string),
+                failed_step: p
+                    .get("failedStep")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                evidence_path: p
+                    .get("evidencePath")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+        }
+        "host.mode_changed" => {
+            let mode: HostMode =
+                serde_json::from_value(raw.payload.get("mode")?.clone()).ok()?;
+            let instance_id = raw
+                .payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some(RealtimeNotice::HostModeChanged { mode, instance_id })
+        }
+        _ => None,
+    }
 }

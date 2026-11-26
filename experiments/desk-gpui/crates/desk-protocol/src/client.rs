@@ -1,12 +1,15 @@
 use std::time::Duration;
 
-use http::header::{AUTHORIZATION, HOST};
-use reqwest::Client;
+use http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
+use reqwest::{Client, Method, RequestBuilder};
 use serde::Serialize;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Request;
+use url::Url;
 
-use crate::config::{DeskConfig, host_header_for_url, parse_loopback_http_url};
+use crate::config::{
+    AuthCredential, DeskConfig, SessionGate, host_header_for_url, parse_loopback_http_url,
+};
 use crate::error::DeskError;
 use crate::inbox::{DismissInboxResponse, InboxItem, RuntimeResponse};
 use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
@@ -14,7 +17,9 @@ use crate::sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, StartSessionOutcome, StartSessionRequest,
 };
 use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
-use crate::types::{DiffResult, DiffScope, HealthResponse, Snapshot};
+use crate::types::{
+    DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse, Snapshot,
+};
 
 #[derive(Serialize)]
 struct SendMessageInput<'a> {
@@ -43,21 +48,27 @@ struct DismissInboxBody {
     note: Option<String>,
 }
 
-/// Authenticated loopback HTTP and WebSocket request builder for AgentFlow Desk.
+/// Authenticated loopback HTTP and WebSocket client for AgentFlow Desk.
 #[derive(Debug, Clone)]
 pub struct DeskClient {
     config: DeskConfig,
     http: Client,
+    gate: SessionGate,
 }
 
 impl DeskClient {
     /// Creates a new client bound to a validated loopback [`DeskConfig`].
     pub fn new(config: DeskConfig) -> Result<Self, DeskError> {
-        let http = build_loopback_http_client()?;
-        Ok(Self { config, http })
+        Self::new_with_gate(config, SessionGate::open())
     }
 
-    /// Probes `GET /api/health` on a loopback URL without reading or sending a bearer token.
+    /// Creates a new client paired with an explicit [`SessionGate`] kill-switch.
+    pub fn new_with_gate(config: DeskConfig, gate: SessionGate) -> Result<Self, DeskError> {
+        let http = build_loopback_http_client()?;
+        Ok(Self { config, http, gate })
+    }
+
+    /// Probes `GET /api/health` on a loopback URL without reading or sending credentials.
     pub async fn probe_health(base_url: &str) -> Result<HealthResponse, DeskError> {
         let base = parse_loopback_http_url(base_url)?;
         let url = base
@@ -73,14 +84,62 @@ impl DeskClient {
         &self.config
     }
 
-    /// Calls `GET /api/health` on the configured loopback server without sending `Authorization`.
+    /// Returns the [`SessionGate`] controlling this client.
+    pub fn gate(&self) -> &SessionGate {
+        &self.gate
+    }
+
+    /// Builds an authenticated HTTP request enforcing the [`SessionGate`] and credential mode.
+    pub(crate) fn authorized_request(
+        &self,
+        method: Method,
+        url: Url,
+    ) -> Result<RequestBuilder, DeskError> {
+        if self.gate.is_revoked() {
+            return Err(DeskError::SessionRevoked);
+        }
+        let host = self.config.host_header_value()?;
+        let builder = self.http.request(method, url).header(HOST, host);
+        let builder = match self.config.credential() {
+            AuthCredential::InstallToken(_) => {
+                builder.header(AUTHORIZATION, self.config.bearer_header_value())
+            }
+            AuthCredential::AttachSessionCookie {
+                cookie_header,
+                origin,
+            } => builder.header(COOKIE, cookie_header).header(ORIGIN, origin),
+        };
+        Ok(builder)
+    }
+
+    /// Calls `GET /api/health` on the configured server without sending credentials.
     pub async fn health(&self) -> Result<HealthResponse, DeskError> {
+        if self.gate.is_revoked() {
+            return Err(DeskError::SessionRevoked);
+        }
         let url = self.config.http_url("api/health")?;
         let host = self.config.host_header_value()?;
         get_unauthenticated_json(&self.http, url, &host).await
     }
 
-    /// Calls `GET /api/snapshot` with `Authorization: Bearer <token>`.
+    /// Calls `GET /api/host/status`.
+    pub async fn get_host_status(&self) -> Result<HostStatusResponse, DeskError> {
+        self.get_json("api/host/status").await
+    }
+
+    /// Calls `POST /api/host/resume` to transition a `boot-hold` host back to `normal`.
+    pub async fn resume_host(&self) -> Result<HostResumeResponse, DeskError> {
+        let url = self.config.http_url("api/host/resume")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    /// Calls `GET /api/snapshot` with the active credential.
     pub async fn get_snapshot(&self) -> Result<Snapshot, DeskError> {
         self.get_json("api/snapshot").await
     }
@@ -103,10 +162,7 @@ impl DeskClient {
             .push("diff");
 
         let response = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::POST, url)?
             .json(scope)
             .send()
             .await
@@ -127,10 +183,7 @@ impl DeskClient {
                 .append_pair("turns", &count.to_string());
         }
         let response = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::GET, url)?
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -154,10 +207,7 @@ impl DeskClient {
             when_busy,
         };
         let response = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::POST, url)?
             .json(&body)
             .send()
             .await
@@ -170,10 +220,7 @@ impl DeskClient {
     pub async fn interrupt_session(&self, session_id: &str) -> Result<(), DeskError> {
         let url = self.session_url(session_id, "interrupt")?;
         let response = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::POST, url)?
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -205,10 +252,7 @@ impl DeskClient {
             response: &response_payload,
         };
         let response = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::POST, url)?
             .json(&body)
             .send()
             .await
@@ -236,10 +280,7 @@ impl DeskClient {
             .push("resolve");
 
         let response = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::POST, url)?
             .json(&resolution)
             .send()
             .await
@@ -262,10 +303,7 @@ impl DeskClient {
         let url = self.config.http_url("api/inbox/dismiss")?;
         let body = DismissInboxBody { ids, note };
         let response = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::POST, url)?
             .json(&body)
             .send()
             .await
@@ -281,10 +319,7 @@ impl DeskClient {
     ) -> Result<StartSessionOutcome, DeskError> {
         let url = self.config.http_url("api/sessions")?;
         let response = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::POST, url)?
             .json(req)
             .send()
             .await
@@ -295,7 +330,17 @@ impl DeskClient {
             .bytes()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        if status.is_success() || status.as_u16() == 409 {
+        if status.is_success() {
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        if status.as_u16() == 409 {
+            let body_text = String::from_utf8_lossy(&bytes);
+            if body_text.contains("host_boot_hold") {
+                return Err(DeskError::HttpStatus {
+                    status: 409,
+                    message: body_text.into_owned(),
+                });
+            }
             return Ok(serde_json::from_slice(&bytes)?);
         }
         Err(DeskError::HttpStatus {
@@ -308,10 +353,7 @@ impl DeskClient {
     pub async fn stop_session(&self, session_id: &str) -> Result<(), DeskError> {
         let url = self.session_url(session_id, "stop")?;
         let response = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::POST, url)?
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -328,10 +370,7 @@ impl DeskClient {
     ) -> Result<ArchiveSessionResponse, DeskError> {
         let url = self.session_url(session_id, "archive")?;
         let response = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::POST, url)?
             .json(&ArchiveSessionRequest { force })
             .send()
             .await
@@ -350,7 +389,7 @@ impl DeskClient {
         self.get_url_json(url).await
     }
 
-    fn session_url(&self, session_id: &str, suffix: &str) -> Result<url::Url, DeskError> {
+    fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
         if session_id.trim().is_empty() {
             return Err(DeskError::InvalidConfig(
                 "session_id must not be empty".to_string(),
@@ -366,24 +405,47 @@ impl DeskClient {
 
     /// Builds an authenticated WebSocket upgrade request for a relative path and query.
     pub fn build_ws_request(&self, path_and_query: &str) -> Result<Request<()>, DeskError> {
+        if self.gate.is_revoked() {
+            return Err(DeskError::SessionRevoked);
+        }
         let relative = path_and_query.trim_start_matches('/');
         let ws_url = self.config.ws_url(relative)?;
         let mut request = ws_url
             .as_str()
             .into_client_request()
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        let bearer = self
-            .config
-            .bearer_header_value()
-            .parse()
-            .map_err(|err| DeskError::InvalidConfig(format!("invalid bearer header: {err}")))?;
         let host = self
             .config
             .host_header_value()?
             .parse()
             .map_err(|err| DeskError::InvalidConfig(format!("invalid host header: {err}")))?;
-        request.headers_mut().insert(AUTHORIZATION, bearer);
         request.headers_mut().insert(HOST, host);
+
+        match self.config.credential() {
+            AuthCredential::InstallToken(_) => {
+                let bearer = self
+                    .config
+                    .bearer_header_value()
+                    .parse()
+                    .map_err(|err| {
+                        DeskError::InvalidConfig(format!("invalid bearer header: {err}"))
+                    })?;
+                request.headers_mut().insert(AUTHORIZATION, bearer);
+            }
+            AuthCredential::AttachSessionCookie {
+                cookie_header,
+                origin,
+            } => {
+                let cookie_val = cookie_header.parse().map_err(|err| {
+                    DeskError::InvalidConfig(format!("invalid cookie header: {err}"))
+                })?;
+                let origin_val = origin.parse().map_err(|err| {
+                    DeskError::InvalidConfig(format!("invalid origin header: {err}"))
+                })?;
+                request.headers_mut().insert(COOKIE, cookie_val);
+                request.headers_mut().insert(ORIGIN, origin_val);
+            }
+        }
         Ok(request)
     }
 
@@ -394,13 +456,10 @@ impl DeskClient {
 
     async fn get_url_json<T: serde::de::DeserializeOwned>(
         &self,
-        url: url::Url,
+        url: Url,
     ) -> Result<T, DeskError> {
         let response = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.config.bearer_header_value())
-            .header(HOST, self.config.host_header_value()?)
+            .authorized_request(Method::GET, url)?
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -409,7 +468,7 @@ impl DeskClient {
     }
 }
 
-fn build_loopback_http_client() -> Result<Client, DeskError> {
+pub(crate) fn build_loopback_http_client() -> Result<Client, DeskError> {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -421,7 +480,7 @@ fn build_loopback_http_client() -> Result<Client, DeskError> {
 
 async fn get_unauthenticated_json<T: serde::de::DeserializeOwned>(
     http: &Client,
-    url: url::Url,
+    url: Url,
     host: &str,
 ) -> Result<T, DeskError> {
     let response = http
@@ -434,7 +493,7 @@ async fn get_unauthenticated_json<T: serde::de::DeserializeOwned>(
     decode_json_response(response).await
 }
 
-async fn decode_json_response<T: serde::de::DeserializeOwned>(
+pub(crate) async fn decode_json_response<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> Result<T, DeskError> {
     let status = response.status();
