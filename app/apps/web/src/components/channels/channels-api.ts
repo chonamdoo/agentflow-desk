@@ -277,6 +277,77 @@ export function revokeChannelTicket(actionId: string) {
   });
 }
 
+export interface WebhookIngressSummary {
+  readonly configured: boolean;
+  readonly endpointBasePath: string;
+  readonly supportedProviders: readonly string[];
+  readonly configuredProviders: readonly string[];
+  readonly signatureHeader: string;
+  readonly signatureAlgorithm: string;
+  readonly maxBodyBytes: number;
+  readonly maxReplaySkewSeconds: number;
+  readonly allowedActions: readonly string[];
+}
+
+export interface InboundEmailTriggerSummary {
+  readonly mode: "read_only_trigger";
+  readonly previewPath: string;
+  readonly taint: 1;
+  readonly authorityCeiling: 1;
+  readonly maxAutonomyMode: "read_and_draft";
+  readonly approvalAllowed: false;
+  readonly outboundSendAllowed: false;
+  readonly maxBodyBytes: number;
+  readonly allowedActions: readonly string[];
+  readonly rejectedCommandClasses: readonly string[];
+}
+
+export interface ChannelIngressSummaryResponse {
+  readonly webhookIngress: WebhookIngressSummary;
+  readonly inboundEmail: InboundEmailTriggerSummary;
+}
+
+export interface InboundEmailPreviewRequest {
+  readonly messageId: string;
+  readonly from: string;
+  readonly to: string;
+  readonly subject: string;
+  readonly bodyText: string;
+}
+
+export interface NormalizedInboundEmailTriggerView {
+  readonly source: "inbound_email";
+  readonly messageId: string;
+  readonly from: string;
+  readonly to: string;
+  readonly subject: string;
+  readonly receivedAt: string;
+  readonly payloadSha256: string;
+  readonly untrusted: true;
+  readonly taint: 1;
+  readonly authorityCeiling: 1;
+  readonly maxAutonomyMode: "read_and_draft";
+  readonly canApprove: false;
+  readonly canConsumeTickets: false;
+  readonly canResumeRuns: false;
+  readonly canSignOff: false;
+  readonly canSendOutbound: false;
+  readonly canMutateAfLedger: false;
+}
+
+export function fetchChannelIngressSummary(signal?: AbortSignal) {
+  return requestJson<ChannelIngressSummaryResponse>("/ingress", {
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function previewInboundEmailTrigger(input: InboundEmailPreviewRequest) {
+  return requestJson<{ trigger: NormalizedInboundEmailTriggerView }>("/inbound/email/preview", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
 export function simulateChannelInbound(input: {
   provider: ChannelProvider;
   senderId: string;

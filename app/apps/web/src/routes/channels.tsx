@@ -1,6 +1,7 @@
 import { MessageSquare, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { ActionTicketsPanel } from "@/components/channels/action-tickets-panel";
+import { getCatalogCopy } from "@/components/channels/catalog-i18n";
 import {
   type ChannelActionTicket,
   type ChannelConnectorEvent,
@@ -22,6 +23,7 @@ import {
   testChannelConnector,
 } from "@/components/channels/channels-api";
 import { ConnectorCards } from "@/components/channels/connector-cards";
+import { ConnectorCatalog } from "@/components/channels/connector-catalog";
 import { InboundInspectorPanel } from "@/components/channels/inbound-inspector-panel";
 import { PairingsPanel } from "@/components/channels/pairings-panel";
 import { Button } from "@/components/ui/button";
@@ -29,13 +31,18 @@ import { type MessageKey, t as translateGlobal, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "@/routes/page-header";
 
-export type ChannelsTab = "connectors" | "pairings" | "tickets" | "inbound";
+export type ChannelsTab = "connectors" | "pairings" | "tickets" | "inbound" | "catalog";
 
-const CHANNEL_TABS: readonly { readonly id: ChannelsTab; readonly labelKey: MessageKey }[] = [
+type ChannelTabSpec =
+  | { readonly id: Exclude<ChannelsTab, "catalog">; readonly labelKey: MessageKey }
+  | { readonly id: "catalog" };
+
+const CHANNEL_TABS: readonly ChannelTabSpec[] = [
   { id: "connectors", labelKey: "channels.tab.connectors" },
   { id: "pairings", labelKey: "channels.tab.pairings" },
   { id: "tickets", labelKey: "channels.tab.tickets" },
   { id: "inbound", labelKey: "channels.tab.inbound" },
+  { id: "catalog" },
 ];
 
 export interface ChannelsPageProps {
@@ -43,7 +50,8 @@ export interface ChannelsPageProps {
 }
 
 export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = {}) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const catalogCopy = getCatalogCopy(lang);
   const [activeTab, setActiveTab] = useState<ChannelsTab>(initialTab);
   const [connectors, setConnectors] = useState<MessengerAdapterStatus[]>([]);
   const [recentEvents, setRecentEvents] = useState<ChannelConnectorEvent[]>([]);
@@ -128,7 +136,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
                 active ? "font-semibold text-fg" : "font-normal text-fg3",
               )}
             >
-              {t(tab.labelKey)}
+              {tab.id === "catalog" ? catalogCopy.tabLabel : t(tab.labelKey)}
             </button>
           );
         })}
@@ -210,6 +218,8 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
             onSimulateInbound={(input) => simulateChannelInbound(input)}
           />
         ) : null}
+
+        {activeTab === "catalog" ? <ConnectorCatalog /> : null}
       </div>
     </div>
   );

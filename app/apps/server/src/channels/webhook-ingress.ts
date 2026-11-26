@@ -149,6 +149,32 @@ export function assertExternalProvenanceAllowsAction(
   }
 }
 
+export interface SignedWebhookPublicStatus {
+  readonly configured: boolean;
+  readonly endpointBasePath: string;
+  readonly supportedProviders: readonly WebhookProvider[];
+  readonly configuredProviders: readonly WebhookProvider[];
+  readonly signatureHeader: string;
+  readonly signatureAlgorithm: string;
+  readonly maxBodyBytes: number;
+  readonly maxReplaySkewSeconds: number;
+  readonly allowedActions: readonly ExternalAllowedAction[];
+}
+
+export function getDefaultWebhookIngressPublicStatus(): SignedWebhookPublicStatus {
+  return Object.freeze({
+    configured: false,
+    endpointBasePath: "/api/webhooks",
+    supportedProviders: WEBHOOK_PROVIDERS,
+    configuredProviders: Object.freeze([]),
+    signatureHeader: "x-webhook-signature",
+    signatureAlgorithm: "HMAC-SHA256 (v1 canonical envelope)",
+    maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
+    maxReplaySkewSeconds: DEFAULT_MAX_REPLAY_SKEW_SECONDS,
+    allowedActions: EXTERNAL_ALLOWED_ACTIONS,
+  });
+}
+
 export class SignedWebhookIngress {
   private readonly sourcesByProvider = new Map<WebhookProvider, WebhookSourceConfig>();
   private readonly maxBodyBytes: number;
@@ -223,6 +249,23 @@ export class SignedWebhookIngress {
     this.preFilter = opts.preFilter;
     this.onAccepted = opts.onAccepted;
     this.now = opts.now ?? Date.now;
+  }
+
+  getPublicStatus(): SignedWebhookPublicStatus {
+    const configuredProviders = WEBHOOK_PROVIDERS.filter((provider) =>
+      this.sourcesByProvider.has(provider),
+    );
+    return Object.freeze({
+      configured: configuredProviders.length > 0,
+      endpointBasePath: "/api/webhooks",
+      supportedProviders: WEBHOOK_PROVIDERS,
+      configuredProviders: Object.freeze(configuredProviders),
+      signatureHeader: "x-webhook-signature",
+      signatureAlgorithm: "HMAC-SHA256 (v1 canonical envelope)",
+      maxBodyBytes: this.maxBodyBytes,
+      maxReplaySkewSeconds: this.maxReplaySkewSeconds,
+      allowedActions: EXTERNAL_ALLOWED_ACTIONS,
+    });
   }
 
   async ingest(request: RawSignedWebhookRequest): Promise<WebhookIngressResult> {

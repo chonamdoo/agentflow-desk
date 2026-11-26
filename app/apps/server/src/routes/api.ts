@@ -443,6 +443,7 @@ export function createApi(ctx: ApiContext) {
         channelGatewayRoutes({
           pairingStore: channelPairingStore,
           gateway: ctx.channelGateway,
+          webhookIngress: ctx.webhookIngress,
           db: ctx.botDb,
           flags: s.flags,
           getProjectionDb,
