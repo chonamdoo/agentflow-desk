@@ -11,6 +11,7 @@
 //! - [`diff`] parses unified patches into structured hunks and virtualized UI rows.
 
 pub mod bindings;
+pub mod bots;
 pub mod client;
 pub mod config;
 pub mod diff;
@@ -26,6 +27,13 @@ pub mod transcript;
 pub mod types;
 
 pub use bindings::{PtyBinding, PtyBindingStore};
+pub use bots::{
+    BotApprovalAction, BotApprovalCard, BotApprovalDescriptor, BotCapability,
+    BotDeliverableSummary, BotDetail, BotEphemeralSession, BotGuard, BotMemoryNote,
+    BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunRequest,
+    BotRunSummary, BotSummary, BotUsageSummary, BotVaultCredentialRef, BotsStatus, WalkthroughEdge,
+    WalkthroughGraph, WalkthroughNode, WalkthroughResponse,
+};
 pub use client::DeskClient;
 pub use config::DeskConfig;
 pub use diff::{
