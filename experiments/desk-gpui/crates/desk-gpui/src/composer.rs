@@ -183,6 +183,29 @@ impl ComposerBuffer {
         Some(out)
     }
 
+    pub fn clone_for_send(&mut self) -> Option<String> {
+        self.unmark_text();
+        if self.text.trim().is_empty() {
+            return None;
+        }
+        Some(self.text.clone())
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.selected_range = 0..0;
+        self.marked_range = None;
+    }
+
+    pub fn restore_if_empty(&mut self, draft: &str) {
+        if self.text.trim().is_empty() && !draft.trim().is_empty() {
+            self.text = draft.to_string();
+            let end = self.text.len();
+            self.selected_range = end..end;
+            self.marked_range = None;
+        }
+    }
+
     pub fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
         let start = offset_to_utf16(&self.text, range.start.min(self.text.len()));
         let end = offset_to_utf16(&self.text, range.end.min(self.text.len()));

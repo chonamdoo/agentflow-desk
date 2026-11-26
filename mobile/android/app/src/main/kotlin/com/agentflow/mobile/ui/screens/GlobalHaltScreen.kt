@@ -23,6 +23,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.GlobalHaltUiState
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ScreenList
@@ -59,7 +60,7 @@ fun GlobalHaltScreen(
                     size = 96.dp,
                     ground = tokens.bg,
                 )
-                StatusPill(if (active) "정지 고정됨" else "정지 아님", if (active) tokens.failed else tokens.fg3)
+                if (active) StatusPill("정지 고정됨", StatusTone.FAILED) else StatusPill("정지 아님", tokens.fg3)
             }
         }
         item {

@@ -33,9 +33,9 @@ pub struct NewSessionSubmit {
 #[derive(Debug, Clone, Default)]
 pub struct NewSessionState {
     pub projects: Vec<ProjectOption>,
-    pub project_index: usize,
+    pub selected_project_id: Option<String>,
     pub providers: Vec<String>,
-    pub provider_index: usize,
+    pub selected_provider_id: Option<String>,
     pub create_worktree: bool,
     pub composer: ComposerBuffer,
     pub submitting: bool,
@@ -45,8 +45,12 @@ pub struct NewSessionState {
 impl NewSessionState {
     pub fn sync_options(&mut self, projects: Vec<ProjectOption>, providers: Vec<String>) {
         self.projects = projects;
-        if self.project_index >= self.projects.len() {
-            self.project_index = 0;
+        let project_still_valid = self
+            .selected_project_id
+            .as_ref()
+            .is_some_and(|id| self.projects.iter().any(|p| &p.id == id));
+        if !project_still_valid {
+            self.selected_project_id = self.projects.first().map(|p| p.id.clone());
         }
         let mut all_providers = vec!["auto".to_string()];
         for p in providers {
@@ -55,47 +59,66 @@ impl NewSessionState {
             }
         }
         self.providers = all_providers;
-        if self.provider_index >= self.providers.len() {
-            self.provider_index = 0;
+        if let Some(pid) = &self.selected_provider_id
+            && !self.providers.iter().any(|p| p == pid)
+        {
+            self.selected_provider_id = None;
         }
     }
 
     pub fn cycle_project(&mut self) {
-        if !self.projects.is_empty() {
-            self.project_index = (self.project_index + 1) % self.projects.len();
+        if self.projects.is_empty() {
+            return;
         }
+        let cur = self
+            .selected_project_id
+            .as_ref()
+            .and_then(|id| self.projects.iter().position(|p| &p.id == id))
+            .unwrap_or(0);
+        let next = (cur + 1) % self.projects.len();
+        self.selected_project_id = Some(self.projects[next].id.clone());
     }
 
     pub fn cycle_provider(&mut self) {
-        if !self.providers.is_empty() {
-            self.provider_index = (self.provider_index + 1) % self.providers.len();
+        if self.providers.is_empty() {
+            return;
         }
+        let cur = self
+            .selected_provider_id
+            .as_ref()
+            .and_then(|id| self.providers.iter().position(|p| p == id))
+            .unwrap_or(0);
+        let next = (cur + 1) % self.providers.len();
+        self.selected_provider_id = if self.providers[next] == "auto" {
+            None
+        } else {
+            Some(self.providers[next].clone())
+        };
     }
 
     pub fn selected_project(&self) -> Option<&ProjectOption> {
-        self.projects.get(self.project_index)
+        let id = self.selected_project_id.as_deref()?;
+        self.projects.iter().find(|p| p.id == id)
     }
 
     pub fn selected_provider_label(&self) -> &str {
-        self.providers
-            .get(self.provider_index)
-            .map(String::as_str)
-            .unwrap_or("auto")
+        self.selected_provider_id.as_deref().unwrap_or("auto")
     }
 
     pub fn build_submit(&mut self) -> Option<NewSessionSubmit> {
-        let text = self.composer.take_for_send()?;
-        let provider = self
-            .providers
-            .get(self.provider_index)
-            .filter(|p| p.as_str() != "auto")
-            .cloned();
+        let text = self.composer.clone_for_send()?;
         Some(NewSessionSubmit {
             project_id: self.selected_project().map(|p| p.id.clone()),
-            provider,
+            provider: self.selected_provider_id.clone(),
             create_worktree: self.create_worktree,
             text,
         })
+    }
+
+    pub fn clear_after_submit(&mut self) {
+        self.composer.clear();
+        self.submitting = false;
+        self.error_message = None;
     }
 }
 
@@ -122,6 +145,7 @@ pub struct NewSessionModal {
     pub theme_mode: ThemeMode,
     pub state: NewSessionState,
     input_bounds: Option<Bounds<Pixels>>,
+    input_caret_x: Option<Pixels>,
     on_submit: SubmitSessionHandler,
     on_close: CloseModalHandler,
 }
@@ -139,6 +163,7 @@ impl NewSessionModal {
             theme_mode: ThemeMode::Dark,
             state,
             input_bounds: None,
+            input_caret_x: None,
             on_submit,
             on_close,
         }
@@ -305,8 +330,9 @@ impl EntityInputHandler for NewSessionModal {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let base = self.input_bounds.unwrap_or(element_bounds);
+        let x = self.input_caret_x.unwrap_or_else(|| base.left() + px(12.0));
         Some(Bounds::new(
-            gpui::point(base.left() + px(10.0), base.top() + px(10.0)),
+            gpui::point(x, base.top() + px(16.0)),
             size(px(12.0), px(20.0)),
         ))
     }
@@ -372,9 +398,6 @@ impl gpui::Element for ModalPromptHook {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.modal.update(cx, |m, _| {
-            m.input_bounds = Some(bounds);
-        });
         let single_line = self.text.replace('\n', " ↵ ");
         let display: SharedString = if single_line.is_empty() {
             "할 일을 적어 주세요 (Enter 시작 · Shift+Enter 줄바꿈 · Esc 닫기)".into()
@@ -438,11 +461,20 @@ impl gpui::Element for ModalPromptHook {
                 strikethrough: None,
             }]
         };
-        Some(
-            window
-                .text_system()
-                .shape_line(display, px(13.5), &runs, None),
-        )
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(13.5), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            map_newline_offset(&self.text, self.selected.end)
+        };
+        let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_utf8);
+        self.modal.update(cx, |m, _| {
+            m.input_bounds = Some(bounds);
+            m.input_caret_x = Some(caret_x);
+        });
+        Some(shaped)
     }
 
     fn paint(
@@ -744,6 +776,24 @@ mod tests {
         assert_eq!(sub.provider.as_deref(), Some("claude"));
         assert!(sub.create_worktree);
         assert_eq!(sub.text, "하\n테스트");
+        // Draft stays preserved across failed/409 attempts until clear_after_submit().
+        assert_eq!(state.composer.text(), "하\n테스트");
+        state.sync_options(
+            vec![
+                ProjectOption {
+                    id: "p0".to_string(),
+                    name: "Zero".to_string(),
+                },
+                ProjectOption {
+                    id: "p2".to_string(),
+                    name: "Beta".to_string(),
+                },
+            ],
+            vec!["codex".to_string(), "claude".to_string()],
+        );
+        assert_eq!(state.selected_project().map(|p| p.id.as_str()), Some("p2"));
+        assert_eq!(state.selected_provider_label(), "claude");
+        state.clear_after_submit();
         assert_eq!(state.composer.text(), "");
     }
 

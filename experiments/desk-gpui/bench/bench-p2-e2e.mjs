@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sanitizeHomePaths } from "./metrics.mjs";
 import {
   createSeededFixture,
   openFixedBenchPty,
@@ -227,6 +228,8 @@ async function runThreadSendAndReloadCheck(gpuiBin, fx, srv) {
       report.thread_item_count === afterItemCount;
     return {
       passed,
+      verificationScope: "server_api_mutation_plus_gpui_initial_load",
+      simulatedUiInteractions: false,
       markerText,
       sendResponse: sendBody,
       beforeItemCount,
@@ -425,7 +428,7 @@ async function main() {
     };
 
     mkdirSync(dirname(outFile), { recursive: true });
-    writeFileSync(outFile, `${JSON.stringify(results, null, 2)}\n`);
+    writeFileSync(outFile, `${JSON.stringify(sanitizeHomePaths(results), null, 2)}\n`);
     process.stdout.write(
       `P2 E2E summary: passed=${allPassed} zeroFlag=${zeroFlagAutoDiscovery.passed} threadSend=${threadSendAndReload.passed} ptyReattach=${autoDiscoveryPtyReattach.passed}\n`,
     );

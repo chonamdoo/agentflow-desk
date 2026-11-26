@@ -90,14 +90,12 @@ public struct ApprovalDetailView: View {
                 ? AuthoritySummary(
                     title: "",
                     runId: approval.runId,
-                    cardState: .needsYou,
                     sha256: "",
                     facts: [AuthorityFact(label: "세션", value: approval.authorityTarget)]
                 )
                 : AuthoritySummary(
                     title: "",
                     runId: approval.runId,
-                    cardState: .needsYou,
                     sha256: approval.payloadSha256,
                     facts: Self.verifiedFacts(approval)
                 )

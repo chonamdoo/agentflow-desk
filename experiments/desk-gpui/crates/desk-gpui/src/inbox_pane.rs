@@ -58,6 +58,7 @@ pub struct InboxPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub open_items: Vec<InboxItemView>,
+    pub selected_item_id: Option<String>,
     pub error_message: Option<String>,
     pub busy_item_id: Option<String>,
     scroll_handle: UniformListScrollHandle,
@@ -77,6 +78,7 @@ impl InboxPane {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             open_items: Vec::new(),
+            selected_item_id: None,
             error_message: None,
             busy_item_id: None,
             scroll_handle: UniformListScrollHandle::new(),
@@ -88,6 +90,11 @@ impl InboxPane {
 
     pub fn set_items(&mut self, items: Vec<InboxItemView>) {
         self.open_items = filter_open_inbox_items(items);
+        if let Some(sel) = &self.selected_item_id
+            && !self.open_items.iter().any(|it| &it.id == sel)
+        {
+            self.selected_item_id = None;
+        }
         self.busy_item_id = None;
     }
 
@@ -186,7 +193,12 @@ impl Render for InboxPane {
             );
         }
 
-        root.child(
+        let selected_detail = self
+            .selected_item_id
+            .as_deref()
+            .and_then(|sel| self.open_items.iter().find(|it| it.id == sel).cloned());
+
+        let mut body = root.child(
             div().flex_1().size_full().px_3().py_2().child(
                 uniform_list(
                     "inbox-items-list",
@@ -205,8 +217,205 @@ impl Render for InboxPane {
                 .track_scroll(self.scroll_handle.clone())
                 .size_full(),
             ),
-        )
+        );
+
+        if let Some(detail) = selected_detail {
+            body = body.child(render_inbox_detail(detail, self, palette, cx));
+        }
+
+        body
     }
+}
+
+fn render_inbox_detail(
+    item: InboxItemView,
+    pane: &InboxPane,
+    palette: &'static ThemePalette,
+    cx: &mut Context<InboxPane>,
+) -> gpui::Div {
+    let is_busy = pane.busy_item_id.as_deref() == Some(item.id.as_str());
+    let af_managed = item.is_af_managed();
+    let can_decide = item.can_approve_deny() && !is_busy;
+    let can_dismiss = item.can_dismiss() && !is_busy;
+    let spec = badge_for_inbox_kind(&item.kind, af_managed);
+    let (action_bg, action_fg) = primary_action_style(palette, true);
+    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+    let item_for_approve = item.clone();
+    let item_for_deny = item.clone();
+    let id_for_dismiss = item.id.clone();
+    let session_id = item.session_id.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .bg(rgb(palette.s2))
+        .border_t_1()
+        .border_color(rgba(palette.line2))
+        .text_xs()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(status_badge(palette, spec))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(item.title.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("inbox-detail-close")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_color(rgb(palette.fg3))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selected_item_id = None;
+                            cx.notify();
+                        }))
+                        .child("Close"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .font_family("Menlo")
+                .text_color(rgb(palette.fg3))
+                .child(format!("id: {}", item.id))
+                .child(format!("kind: {}", item.kind))
+                .child(format!("priority: {}", item.priority))
+                .when_some(item.request_id.clone(), |d, req_id| {
+                    d.child(format!("requestId: {req_id}"))
+                })
+                .when_some(session_id.clone(), |d, sid| {
+                    d.child(format!("sessionId: {sid}"))
+                }),
+        )
+        .child(
+            div()
+                .p_2p5()
+                .rounded_lg()
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_color(rgb(palette.fg))
+                .max_h(px(140.0))
+                .overflow_hidden()
+                .child(if item.body.trim().is_empty() {
+                    "(본문 없음)".to_string()
+                } else {
+                    item.body.clone()
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_color(rgb(palette.fg3)).child(if af_managed {
+                    "af: 항목은 원장이 직접 관리하며 읽기 전용입니다."
+                } else {
+                    "세부 내용을 확인한 뒤 승인 또는 거절을 선택하세요."
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when_some(session_id, |d, sid| {
+                            d.child(
+                                div()
+                                    .id("inbox-detail-jump")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s1))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        (this.on_jump_session)(sid.clone());
+                                    }))
+                                    .child("Session"),
+                            )
+                        })
+                        .when(can_decide, |d| {
+                            d.child(
+                                div()
+                                    .id("inbox-detail-approve")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(action_bg)
+                                    .text_color(action_fg)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.busy_item_id = Some(item_for_approve.id.clone());
+                                        (this.on_decide)(item_for_approve.clone(), true);
+                                        cx.notify();
+                                    }))
+                                    .child("Approve"),
+                            )
+                            .child(
+                                div()
+                                    .id("inbox-detail-deny")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(danger_bg)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .text_color(danger_fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.busy_item_id = Some(item_for_deny.id.clone());
+                                        (this.on_decide)(item_for_deny.clone(), false);
+                                        cx.notify();
+                                    }))
+                                    .child("Deny"),
+                            )
+                        })
+                        .when(can_dismiss, |d| {
+                            d.child(
+                                div()
+                                    .id("inbox-detail-dismiss")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s1))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_color(rgb(palette.fg3))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.busy_item_id = Some(id_for_dismiss.clone());
+                                        (this.on_dismiss)(id_for_dismiss.clone());
+                                        cx.notify();
+                                    }))
+                                    .child("Dismiss"),
+                            )
+                        }),
+                ),
+        )
 }
 
 fn render_inbox_row(
@@ -217,20 +426,25 @@ fn render_inbox_row(
     cx: &mut Context<InboxPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let is_busy = pane.busy_item_id.as_deref() == Some(item.id.as_str());
+    let is_selected = pane.selected_item_id.as_deref() == Some(item.id.as_str());
     let af_managed = item.is_af_managed();
     let can_decide = item.can_approve_deny() && !is_busy;
     let can_dismiss = item.can_dismiss() && !is_busy;
     let session_id = item.session_id.clone();
 
     let spec = badge_for_inbox_kind(&item.kind, af_managed);
-    let card_border = if !af_managed && item.is_approval() {
+    let card_border = if is_selected {
+        palette.active_border()
+    } else if !af_managed && item.is_approval() {
         palette.tint_border(palette.needs)
     } else {
         rgba(palette.line)
     };
+    let card_bg = if is_selected { palette.s2 } else { palette.s1 };
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
+    let item_for_select = item.id.clone();
     let item_for_approve = item.clone();
     let item_for_deny = item.clone();
     let id_for_dismiss = item.id.clone();
@@ -253,9 +467,20 @@ fn render_inbox_row(
                 .px_3()
                 .py_2()
                 .rounded_lg()
-                .bg(rgb(palette.s1))
+                .bg(rgb(card_bg))
                 .border_1()
                 .border_color(card_border)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_item_id = if this.selected_item_id.as_deref()
+                        == Some(item_for_select.as_str())
+                    {
+                        None
+                    } else {
+                        Some(item_for_select.clone())
+                    };
+                    cx.notify();
+                }))
                 .text_xs()
                 .child(
                     div()

@@ -44,15 +44,18 @@ pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub session_id: Option<String>,
+    pub displayed_session_id: Option<String>,
     pub session_title: String,
     pub session_status: String,
     pub items: Vec<ThreadItemView>,
+    pub selected_item_id: Option<String>,
     pub composer: ComposerBuffer,
     pub loading: bool,
     pub sending: bool,
     pub error_message: Option<String>,
     list_scroll: UniformListScrollHandle,
     composer_bounds: Option<Bounds<Pixels>>,
+    composer_caret_x: Option<Pixels>,
     on_send: SendMessageHandler,
     on_interrupt: InterruptHandler,
     on_stop_session: StopSessionHandler,
@@ -69,32 +72,75 @@ impl ThreadPane {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             session_id: None,
+            displayed_session_id: None,
             session_title: "선택된 세션 없음".to_string(),
             session_status: "idle".to_string(),
             items: Vec::new(),
+            selected_item_id: None,
             composer: ComposerBuffer::new(),
             loading: false,
             sending: false,
             error_message: None,
             list_scroll: UniformListScrollHandle::new(),
             composer_bounds: None,
+            composer_caret_x: None,
             on_send,
             on_interrupt,
             on_stop_session,
         }
     }
 
-    pub fn set_items(&mut self, items: Vec<ThreadItemView>) {
+    pub fn begin_session_load(&mut self, sid: &str) {
+        let changed = self.session_id.as_deref() != Some(sid);
+        self.session_id = Some(sid.to_string());
+        if changed {
+            self.displayed_session_id = None;
+            self.items.clear();
+            self.selected_item_id = None;
+            self.session_title = sid.to_string();
+            self.session_status = "loading".to_string();
+        }
+        self.loading = true;
+        self.error_message = None;
+    }
+
+    pub fn controls_ready(&self) -> bool {
+        self.session_id.is_some() && self.displayed_session_id == self.session_id
+    }
+
+    pub fn restore_failed_draft(&mut self, text: &str) {
+        self.composer.restore_if_empty(text);
+    }
+
+    fn is_near_bottom(&self) -> bool {
+        let base = &self.list_scroll.0.borrow().base_handle;
+        let max_y = f32::from(base.max_offset().height);
+        let cur_y = (-f32::from(base.offset().y)).max(0.0);
+        max_y <= 1.0 || (max_y - cur_y) <= 96.0
+    }
+
+    pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
         let count = items.len();
+        let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
+        let should_scroll = !was_same_session || self.is_near_bottom();
+        self.displayed_session_id = Some(sid);
         self.items = items;
+        if let Some(sel) = &self.selected_item_id
+            && !self.items.iter().any(|it| &it.id == sel)
+        {
+            self.selected_item_id = None;
+        }
         self.loading = false;
-        if count > 0 {
+        if count > 0 && should_scroll {
             self.list_scroll
                 .scroll_to_item(count - 1, ScrollStrategy::Bottom);
         }
     }
 
     fn trigger_send(&mut self, cx: &mut Context<Self>) {
+        if self.sending || !self.controls_ready() {
+            return;
+        }
         if let Some(text) = self.composer.take_for_send() {
             self.sending = true;
             self.error_message = None;
@@ -243,8 +289,11 @@ impl EntityInputHandler for ThreadPane {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let base = self.composer_bounds.unwrap_or(element_bounds);
+        let x = self
+            .composer_caret_x
+            .unwrap_or_else(|| base.left() + px(10.0));
         Some(Bounds::new(
-            gpui::point(base.left() + px(8.0), base.top() + px(8.0)),
+            gpui::point(x, base.top() + px(11.0)),
             size(px(12.0), px(20.0)),
         ))
     }
@@ -310,9 +359,6 @@ impl gpui::Element for ComposerInputHook {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.pane.update(cx, |pane, _| {
-            pane.composer_bounds = Some(bounds);
-        });
         let single_line = self.text.replace('\n', " ↵ ");
         let display: SharedString = if single_line.is_empty() {
             "에이전트에게 지시 보내기 (Enter 전송 · Shift+Enter 줄바꿈)".into()
@@ -376,11 +422,20 @@ impl gpui::Element for ComposerInputHook {
                 strikethrough: None,
             }]
         };
-        Some(
-            window
-                .text_system()
-                .shape_line(display, px(13.0), &runs, None),
-        )
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(13.0), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            map_newline_offset(&self.text, self.selected.end)
+        };
+        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+        self.pane.update(cx, |pane, _| {
+            pane.composer_bounds = Some(bounds);
+            pane.composer_caret_x = Some(caret_x);
+        });
+        Some(shaped)
     }
 
     fn paint(
@@ -432,8 +487,13 @@ impl Render for ThreadPane {
         let on_stop_session = self.on_stop_session.clone();
         let status_spec = badge_for_session_status(&self.session_status);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let send_disabled = self.sending || self.session_id.is_none();
+        let controls_ready = self.controls_ready();
+        let send_disabled = self.sending || !controls_ready;
         let (send_bg, send_fg) = primary_action_style(palette, !send_disabled);
+        let selected_detail = self
+            .selected_item_id
+            .as_deref()
+            .and_then(|sel| self.items.iter().find(|it| it.id == sel).cloned());
 
         let mut root = div()
             .id("thread-pane")
@@ -485,38 +545,40 @@ impl Render for ThreadPane {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(
-                                div()
-                                    .id("thread-interrupt-btn")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .text_color(rgb(palette.fg2))
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        on_interrupt();
-                                    })
-                                    .child("Interrupt"),
-                            )
-                            .child(
-                                div()
-                                    .id("thread-stop-session-btn")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(danger_bg)
-                                    .border_1()
-                                    .border_color(danger_border)
-                                    .text_color(danger_fg)
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        on_stop_session();
-                                    })
-                                    .child("Stop Session"),
-                            ),
+                            .when(controls_ready, |d| {
+                                d.child(
+                                    div()
+                                        .id("thread-interrupt-btn")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .text_color(rgb(palette.fg2))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            on_interrupt();
+                                        })
+                                        .child("Interrupt"),
+                                )
+                                .child(
+                                    div()
+                                        .id("thread-stop-session-btn")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(danger_bg)
+                                        .border_1()
+                                        .border_color(danger_border)
+                                        .text_color(danger_fg)
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            on_stop_session();
+                                        })
+                                        .child("Stop Session"),
+                                )
+                            }),
                     ),
             );
 
@@ -553,17 +615,19 @@ impl Render for ThreadPane {
                 .text_color(rgb(palette.fg3))
                 .child("대화 기록이 아직 없습니다")
         } else {
+            let selected_id = self.selected_item_id.clone();
             div().flex_1().size_full().px_3().py_2().child(
                 uniform_list(
                     "thread-items-list",
                     item_count,
-                    cx.processor(move |this: &mut Self, range: Range<usize>, _window, _cx| {
+                    cx.processor(move |this: &mut Self, range: Range<usize>, _window, cx| {
                         let mut rows = Vec::with_capacity(range.len());
                         for ix in range {
                             let Some(item) = this.items.get(ix) else {
                                 continue;
                             };
-                            rows.push(render_thread_item(ix, item, palette));
+                            let is_sel = selected_id.as_deref() == Some(item.id.as_str());
+                            rows.push(render_thread_item(ix, item, is_sel, palette, cx));
                         }
                         rows
                     }),
@@ -573,7 +637,63 @@ impl Render for ThreadPane {
             )
         };
 
-        root.child(body).child(
+        let mut root = root.child(body);
+        if let Some(detail) = selected_detail {
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .p_3()
+                    .bg(rgb(palette.s2))
+                    .border_t_1()
+                    .border_color(rgba(palette.line2))
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(detail.badge),
+                            )
+                            .child(
+                                div()
+                                    .id("thread-detail-close")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s1))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_color(rgb(palette.fg3))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.selected_item_id = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Close"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_2p5()
+                            .rounded_lg()
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_color(rgb(palette.fg))
+                            .max_h(px(180.0))
+                            .overflow_hidden()
+                            .child(detail.body),
+                    ),
+            );
+        }
+
+        root.child(
             div()
                 .flex()
                 .items_center()
@@ -626,7 +746,9 @@ impl Render for ThreadPane {
 fn render_thread_item(
     ix: usize,
     item: &ThreadItemView,
+    is_selected: bool,
     palette: &'static ThemePalette,
+    cx: &mut Context<ThreadPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let (card_bg, role_spec, border_col) = match item.role_kind {
         ThreadRoleKind::TurnHeader => (
@@ -696,6 +818,8 @@ fn render_thread_item(
         status_pill(palette, role_spec.glyph, label, role_spec.tone)
     };
 
+    let item_for_select = item.id.clone();
+
     div()
         .id(("thread-item-wrap", ix))
         .h(px(72.0))
@@ -716,7 +840,21 @@ fn render_thread_item(
                 .rounded_lg()
                 .bg(rgb(card_bg))
                 .border_1()
-                .border_color(border_col)
+                .border_color(if is_selected {
+                    palette.active_border()
+                } else {
+                    border_col
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_item_id =
+                        if this.selected_item_id.as_deref() == Some(item_for_select.as_str()) {
+                            None
+                        } else {
+                            Some(item_for_select.clone())
+                        };
+                    cx.notify();
+                }))
                 .text_xs()
                 .child(
                     div()

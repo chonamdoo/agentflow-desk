@@ -293,9 +293,8 @@ public struct EvidenceDetailView: View {
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             AuthoritySummaryCard(
                 summary: AuthoritySummary(
-                    title: item.isRunDoneVerified ? "run.done VERIFIED" : "run.done",
+                    title: item.isRunDoneVerified ? "run.done VERIFIED" : "run.done UNVERIFIED",
                     runId: item.runId,
-                    cardState: item.cardState,
                     sha256: "",
                     facts: facts
                 )

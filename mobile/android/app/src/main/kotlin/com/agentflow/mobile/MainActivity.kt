@@ -7,7 +7,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -34,7 +34,7 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val darkTheme = isSystemInDarkTheme()
-            SideEffect {
+            LaunchedEffect(darkTheme) {
                 val style = if (darkTheme) {
                     SystemBarStyle.dark(Color.TRANSPARENT)
                 } else {

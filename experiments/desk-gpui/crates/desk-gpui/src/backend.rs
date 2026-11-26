@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use desk_protocol::{
@@ -10,7 +11,7 @@ use desk_protocol::{
     StartSessionRequest, WhenBusy, discover_local_desk,
 };
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use crate::cli::Args;
 use crate::inbox_pane::InboxItemView;
@@ -25,32 +26,44 @@ pub enum BackendMsg {
     ServerDiscoveryFailed(String),
     StateUpdated(Box<DeskState>),
     StateError(String),
+    RealtimeResynced,
     SelectSession(String),
     SessionTranscriptChanged(String),
     ThreadLoaded {
         session_id: String,
+        generation: u64,
         result: Result<(String, String, Vec<ThreadItemView>, usize), String>,
     },
     MessageSent {
         session_id: String,
+        draft: String,
         result: Result<(), String>,
     },
     InboxActionResult(Result<(), String>),
     OpenNewSessionModal,
     SessionStarted(Result<StartSessionOutcome, String>),
+    RetryTerminalTab(u64),
     PtyConnecting {
         tab_id: u64,
+        attach_gen: u64,
     },
     PtyEvent {
         tab_id: u64,
+        attach_gen: u64,
         event: PtyEvent,
     },
     PtyAttachFailed {
         tab_id: u64,
+        attach_gen: u64,
         error: String,
+    },
+    PtyKillCompleted {
+        tab_id: u64,
+        error: Option<String>,
     },
     DiffLoaded {
         session_id: String,
+        generation: u64,
         result: Result<DiffResult, String>,
     },
 }
@@ -67,6 +80,7 @@ pub enum PtyCommand {
     },
     AttachExisting {
         tab_id: u64,
+        attach_gen: u64,
         pty_id: String,
         slot_key: Option<String>,
         session_id: Option<String>,
@@ -74,16 +88,19 @@ pub enum PtyCommand {
     },
     OpenNew {
         tab_id: u64,
+        attach_gen: u64,
         session_id: Option<String>,
         slot_key: Option<String>,
         save_default: bool,
     },
     DetachTab {
         tab_id: u64,
+        attach_gen: u64,
         remove_slot: Option<String>,
     },
     KillTab {
         tab_id: u64,
+        attach_gen: u64,
         remove_slot: Option<String>,
     },
     Shutdown,
@@ -246,6 +263,10 @@ impl BackendController {
                             *store_slot.lock().expect("binding store") = Some(store);
                         }
                         *client_slot.lock().expect("client slot") = Some(client.clone());
+                        let old_rt = rt_slot.lock().expect("realtime slot").take();
+                        if let Some(prev) = old_rt {
+                            prev.shutdown().await;
+                        }
                         let _ = tx
                             .send(BackendMsg::ServerReady {
                                 auto_discovered,
@@ -272,7 +293,7 @@ impl BackendController {
         });
     }
 
-    pub fn request_diff(&self, session_id: String, scope: DiffScope) {
+    pub fn request_diff(&self, session_id: String, generation: u64, scope: DiffScope) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
@@ -285,13 +306,14 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::DiffLoaded {
                     session_id,
+                    generation,
                     result: res,
                 })
                 .await;
         });
     }
 
-    pub fn request_thread(&self, session_id: String) {
+    pub fn request_thread(&self, session_id: String, generation: u64) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
@@ -321,6 +343,7 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::ThreadLoaded {
                     session_id,
+                    generation,
                     result: res,
                 })
                 .await;
@@ -329,9 +352,15 @@ impl BackendController {
 
     pub fn send_message(&self, session_id: String, text: String) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::MessageSent {
+                session_id,
+                draft: text,
+                result: Err("Not connected to Desk server".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
+        let draft = text.clone();
         self.runtime.spawn(async move {
             let res = client
                 .send_session_message(&session_id, &text, WhenBusy::Queue)
@@ -341,6 +370,7 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::MessageSent {
                     session_id,
+                    draft,
                     result: res,
                 })
                 .await;
@@ -488,6 +518,9 @@ async fn start_realtime_on(
                                 .send(BackendMsg::SessionTranscriptChanged(session_id))
                                 .await;
                         }
+                        Ok(RealtimeNotice::Resynced { .. }) => {
+                            let _ = tx_notices.send(BackendMsg::RealtimeResynced).await;
+                        }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -507,6 +540,11 @@ async fn start_realtime_on(
     }
 }
 
+struct ActivePtyEntry {
+    client: PtyClient,
+    done_rx: Arc<AsyncMutex<Option<oneshot::Receiver<()>>>>,
+}
+
 fn spawn_pty_loop(
     runtime: &Runtime,
     mut pty_cmd_rx: mpsc::UnboundedReceiver<PtyCommand>,
@@ -515,113 +553,203 @@ fn spawn_pty_loop(
     ui_tx: async_channel::Sender<BackendMsg>,
 ) {
     runtime.spawn(async move {
-        let mut active_ptys: HashMap<u64, PtyClient> = HashMap::new();
-        let mut tab_dims: HashMap<u64, (u16, u16)> = HashMap::new();
+        let active_ptys: Arc<AsyncMutex<HashMap<u64, ActivePtyEntry>>> =
+            Arc::new(AsyncMutex::new(HashMap::new()));
+        let latest_gens: Arc<AsyncMutex<HashMap<u64, u64>>> =
+            Arc::new(AsyncMutex::new(HashMap::new()));
+        let tab_dims: Arc<AsyncMutex<HashMap<u64, (u16, u16)>>> =
+            Arc::new(AsyncMutex::new(HashMap::new()));
+        let mut resize_tasks: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
 
         while let Some(cmd) = pty_cmd_rx.recv().await {
             match cmd {
                 PtyCommand::Input { tab_id, data } => {
-                    if let Some(pty) = active_ptys.get(&tab_id) {
-                        let _ = pty.send_input(data);
+                    let ptys = active_ptys.lock().await;
+                    if let Some(entry) = ptys.get(&tab_id) {
+                        let _ = entry.client.send_input(data);
                     }
                 }
                 PtyCommand::Resize { tab_id, cols, rows } => {
-                    tab_dims.insert(tab_id, (cols, rows));
-                    if let Some(pty) = active_ptys.get(&tab_id) {
-                        let _ = pty.resize(cols, rows);
+                    {
+                        let mut dims = tab_dims.lock().await;
+                        if dims.get(&tab_id).copied() == Some((cols, rows)) {
+                            continue;
+                        }
+                        dims.insert(tab_id, (cols, rows));
                     }
+                    if let Some(handle) = resize_tasks.remove(&tab_id) {
+                        handle.abort();
+                    }
+                    let ptys_clone = active_ptys.clone();
+                    let dims_clone = tab_dims.clone();
+                    resize_tasks.insert(
+                        tab_id,
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let Some((c, r)) = dims_clone.lock().await.get(&tab_id).copied() else {
+                                return;
+                            };
+                            let ptys = ptys_clone.lock().await;
+                            if let Some(entry) = ptys.get(&tab_id) {
+                                let _ = entry.client.resize(c, r);
+                            }
+                        }),
+                    );
                 }
                 PtyCommand::AttachExisting {
                     tab_id,
+                    attach_gen,
                     pty_id,
                     slot_key,
                     session_id,
                     save_default,
                 } => {
+                    latest_gens.lock().await.insert(tab_id, attach_gen);
+                    if let Some(prev) = active_ptys.lock().await.remove(&tab_id) {
+                        tokio::spawn(async move {
+                            prev.client.detach().await;
+                        });
+                    }
                     let Some(client) = client_slot.lock().expect("client").clone() else {
                         let _ = ui_tx
                             .send(BackendMsg::PtyAttachFailed {
                                 tab_id,
+                                attach_gen,
                                 error: "Not connected to Desk server".to_string(),
                             })
                             .await;
                         continue;
                     };
-                    if let Some(prev) = active_ptys.remove(&tab_id) {
-                        prev.detach().await;
-                    }
-                    let (cols, rows) = tab_dims.get(&tab_id).copied().unwrap_or((100, 30));
-                    let _ = ui_tx.send(BackendMsg::PtyConnecting { tab_id }).await;
-                    match PtyClient::attach_existing(&client, &pty_id, cols, rows).await {
-                        Ok((pty, rx)) => {
-                            persist_tab_binding(
-                                &binding_store_slot,
-                                &pty.info().pty_id,
-                                slot_key.as_deref(),
-                                session_id.as_deref(),
-                                save_default,
-                            );
-                            active_ptys.insert(tab_id, pty);
-                            forward_pty_events(tab_id, rx, ui_tx.clone());
-                        }
-                        Err(err) => {
-                            let _ = ui_tx
-                                .send(BackendMsg::PtyAttachFailed {
+                    let active_ptys_ref = active_ptys.clone();
+                    let latest_gens_ref = latest_gens.clone();
+                    let dims_ref = tab_dims.clone();
+                    let store_ref = binding_store_slot.clone();
+                    let tx_ref = ui_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx_ref.send(BackendMsg::PtyConnecting { tab_id, attach_gen }).await;
+                        let (cols, rows) =
+                            dims_ref.lock().await.get(&tab_id).copied().unwrap_or((100, 30));
+                        match PtyClient::attach_existing(&client, &pty_id, cols, rows).await {
+                            Ok((pty, rx)) => {
+                                if latest_gens_ref.lock().await.get(&tab_id).copied() != Some(attach_gen) {
+                                    pty.detach().await;
+                                    return;
+                                }
+                                persist_tab_binding(
+                                    &store_ref,
+                                    &pty.info().pty_id,
+                                    slot_key.as_deref(),
+                                    session_id.as_deref(),
+                                    save_default,
+                                );
+                                let (done_tx, done_rx) = oneshot::channel();
+                                active_ptys_ref.lock().await.insert(
                                     tab_id,
-                                    error: err.to_string(),
-                                })
-                                .await;
+                                    ActivePtyEntry {
+                                        client: pty,
+                                        done_rx: Arc::new(AsyncMutex::new(Some(done_rx))),
+                                    },
+                                );
+                                forward_pty_events(tab_id, attach_gen, rx, tx_ref, done_tx);
+                            }
+                            Err(err) => {
+                                if latest_gens_ref.lock().await.get(&tab_id).copied() == Some(attach_gen) {
+                                    let _ = tx_ref
+                                        .send(BackendMsg::PtyAttachFailed {
+                                            tab_id,
+                                            attach_gen,
+                                            error: err.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
                         }
-                    }
+                    });
                 }
                 PtyCommand::OpenNew {
                     tab_id,
+                    attach_gen,
                     session_id,
                     slot_key,
                     save_default,
                 } => {
+                    latest_gens.lock().await.insert(tab_id, attach_gen);
+                    if let Some(prev) = active_ptys.lock().await.remove(&tab_id) {
+                        tokio::spawn(async move {
+                            prev.client.detach().await;
+                        });
+                    }
                     let Some(client) = client_slot.lock().expect("client").clone() else {
                         let _ = ui_tx
                             .send(BackendMsg::PtyAttachFailed {
                                 tab_id,
+                                attach_gen,
                                 error: "Not connected to Desk server".to_string(),
                             })
                             .await;
                         continue;
                     };
-                    if let Some(prev) = active_ptys.remove(&tab_id) {
-                        prev.detach().await;
-                    }
-                    let (cols, rows) = tab_dims.get(&tab_id).copied().unwrap_or((100, 30));
-                    let _ = ui_tx.send(BackendMsg::PtyConnecting { tab_id }).await;
-                    match PtyClient::open_new(&client, session_id.as_deref(), cols, rows).await {
-                        Ok((pty, rx)) => {
-                            persist_tab_binding(
-                                &binding_store_slot,
-                                &pty.info().pty_id,
-                                slot_key.as_deref(),
-                                session_id.as_deref(),
-                                save_default,
-                            );
-                            active_ptys.insert(tab_id, pty);
-                            forward_pty_events(tab_id, rx, ui_tx.clone());
-                        }
-                        Err(err) => {
-                            let _ = ui_tx
-                                .send(BackendMsg::PtyAttachFailed {
+                    let active_ptys_ref = active_ptys.clone();
+                    let latest_gens_ref = latest_gens.clone();
+                    let dims_ref = tab_dims.clone();
+                    let store_ref = binding_store_slot.clone();
+                    let tx_ref = ui_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx_ref.send(BackendMsg::PtyConnecting { tab_id, attach_gen }).await;
+                        let (cols, rows) =
+                            dims_ref.lock().await.get(&tab_id).copied().unwrap_or((100, 30));
+                        match PtyClient::open_new(&client, session_id.as_deref(), cols, rows).await
+                        {
+                            Ok((pty, rx)) => {
+                                if latest_gens_ref.lock().await.get(&tab_id).copied() != Some(attach_gen) {
+                                    pty.detach().await;
+                                    return;
+                                }
+                                persist_tab_binding(
+                                    &store_ref,
+                                    &pty.info().pty_id,
+                                    slot_key.as_deref(),
+                                    session_id.as_deref(),
+                                    save_default,
+                                );
+                                let (done_tx, done_rx) = oneshot::channel();
+                                active_ptys_ref.lock().await.insert(
                                     tab_id,
-                                    error: err.to_string(),
-                                })
-                                .await;
+                                    ActivePtyEntry {
+                                        client: pty,
+                                        done_rx: Arc::new(AsyncMutex::new(Some(done_rx))),
+                                    },
+                                );
+                                forward_pty_events(tab_id, attach_gen, rx, tx_ref, done_tx);
+                            }
+                            Err(err) => {
+                                if latest_gens_ref.lock().await.get(&tab_id).copied() == Some(attach_gen) {
+                                    let _ = tx_ref
+                                        .send(BackendMsg::PtyAttachFailed {
+                                            tab_id,
+                                            attach_gen,
+                                            error: err.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
                         }
-                    }
+                    });
                 }
                 PtyCommand::DetachTab {
                     tab_id,
+                    attach_gen,
                     remove_slot,
                 } => {
-                    if let Some(pty) = active_ptys.remove(&tab_id) {
-                        pty.detach().await;
+                    latest_gens.lock().await.insert(tab_id, attach_gen);
+                    tab_dims.lock().await.remove(&tab_id);
+                    if let Some(handle) = resize_tasks.remove(&tab_id) {
+                        handle.abort();
+                    }
+                    if let Some(entry) = active_ptys.lock().await.remove(&tab_id) {
+                        tokio::spawn(async move {
+                            entry.client.detach().await;
+                        });
                     }
                     if let Some(slot) = remove_slot
                         && let Some(store) = binding_store_slot.lock().expect("store").clone()
@@ -631,20 +759,54 @@ fn spawn_pty_loop(
                 }
                 PtyCommand::KillTab {
                     tab_id,
+                    attach_gen,
                     remove_slot,
                 } => {
-                    if let Some(pty) = active_ptys.remove(&tab_id) {
-                        let _ = pty.kill();
+                    latest_gens.lock().await.insert(tab_id, attach_gen);
+                    if let Some(handle) = resize_tasks.remove(&tab_id) {
+                        handle.abort();
                     }
-                    if let Some(slot) = remove_slot
-                        && let Some(store) = binding_store_slot.lock().expect("store").clone()
-                    {
-                        let _ = store.remove(&slot);
-                    }
+                    let entry = active_ptys.lock().await.remove(&tab_id);
+                    let store_ref = binding_store_slot.clone();
+                    let tx_ref = ui_tx.clone();
+                    tokio::spawn(async move {
+                        let error = if let Some(entry) = entry {
+                            match entry.client.kill() {
+                                Ok(()) => {
+                                    let done_rx = entry.done_rx.lock().await.take();
+                                    if let Some(rx) = done_rx {
+                                        let _ =
+                                            tokio::time::timeout(Duration::from_secs(3), rx).await;
+                                    }
+                                    drop(entry.client);
+                                    None
+                                }
+                                Err(err) => Some(err.to_string()),
+                            }
+                        } else {
+                            None
+                        };
+                        if error.is_none()
+                            && let Some(slot) = &remove_slot
+                            && let Some(store) = store_ref.lock().expect("store").clone()
+                        {
+                            let _ = store.remove(slot);
+                        }
+                        let _ = tx_ref
+                            .send(BackendMsg::PtyKillCompleted {
+                                tab_id,
+                                error,
+                            })
+                            .await;
+                    });
                 }
                 PtyCommand::Shutdown => {
-                    for (_, pty) in active_ptys.drain() {
-                        pty.detach().await;
+                    for (_, handle) in resize_tasks.drain() {
+                        handle.abort();
+                    }
+                    let mut ptys = active_ptys.lock().await;
+                    for (_, entry) in ptys.drain() {
+                        entry.client.detach().await;
                     }
                     break;
                 }
@@ -678,18 +840,30 @@ fn persist_tab_binding(
 
 fn forward_pty_events(
     tab_id: u64,
-    mut rx: mpsc::UnboundedReceiver<PtyEvent>,
+    attach_gen: u64,
+    mut rx: mpsc::Receiver<PtyEvent>,
     ui_tx: async_channel::Sender<BackendMsg>,
+    done_tx: oneshot::Sender<()>,
 ) {
     tokio::spawn(async move {
+        let mut done = Some(done_tx);
         while let Some(event) = rx.recv().await {
+            let is_terminal = matches!(event, PtyEvent::Exited { .. } | PtyEvent::Closed);
             if ui_tx
-                .send(BackendMsg::PtyEvent { tab_id, event })
+                .send(BackendMsg::PtyEvent { tab_id, attach_gen, event })
                 .await
                 .is_err()
             {
                 break;
             }
+            if is_terminal
+                && let Some(tx) = done.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+        if let Some(tx) = done.take() {
+            let _ = tx.send(());
         }
     });
 }

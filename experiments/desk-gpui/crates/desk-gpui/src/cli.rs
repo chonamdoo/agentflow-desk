@@ -14,7 +14,7 @@ pub struct Args {
     #[arg(long)]
     pub url: Option<String>,
 
-    #[arg(long, env = "DESK_TOKEN")]
+    #[arg(long, env = "DESK_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
 
     #[arg(long)]
@@ -63,5 +63,26 @@ impl Args {
             return Ok(Some(trimmed.to_string()));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn hides_desk_token_env_value_in_help() {
+        let cmd = Args::command();
+        let token_arg = cmd
+            .get_arguments()
+            .find(|arg| arg.get_id() == "token")
+            .expect("token arg");
+        assert!(token_arg.is_hide_env_values_set());
+
+        let mut test_cmd = Args::command();
+        let help = test_cmd.render_help().to_string();
+        assert!(help.contains("[env: DESK_TOKEN]"));
+        assert!(!help.contains("DESK_TOKEN="));
     }
 }

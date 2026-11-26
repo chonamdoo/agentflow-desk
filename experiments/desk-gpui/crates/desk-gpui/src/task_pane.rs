@@ -55,6 +55,7 @@ pub struct TaskListPane {
     pub filter_composer: ComposerBuffer,
     pub filter_focused: bool,
     filter_bounds: Option<Bounds<Pixels>>,
+    filter_caret_x: Option<Pixels>,
     scroll_handle: UniformListScrollHandle,
     on_select_session: SessionSelectHandler,
     on_new_session: NewSessionHandler,
@@ -80,6 +81,7 @@ impl TaskListPane {
             filter_composer: ComposerBuffer::new(),
             filter_focused: false,
             filter_bounds: None,
+            filter_caret_x: None,
             scroll_handle: UniformListScrollHandle::new(),
             on_select_session,
             on_new_session,
@@ -341,8 +343,9 @@ impl EntityInputHandler for TaskListPane {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let base = self.filter_bounds.unwrap_or(element_bounds);
+        let x = self.filter_caret_x.unwrap_or_else(|| base.left() + px(8.0));
         Some(Bounds::new(
-            gpui::point(base.left() + px(8.0), base.top() + px(6.0)),
+            gpui::point(x, base.top() + px(6.0)),
             size(px(12.0), px(18.0)),
         ))
     }
@@ -408,9 +411,6 @@ impl gpui::Element for SidebarFilterHook {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.pane.update(cx, |pane, _| {
-            pane.filter_bounds = Some(bounds);
-        });
         let display: SharedString = if self.text.is_empty() {
             "검색 또는 필터…  (⌘K)".into()
         } else {
@@ -473,11 +473,20 @@ impl gpui::Element for SidebarFilterHook {
                 strikethrough: None,
             }]
         };
-        Some(
-            window
-                .text_system()
-                .shape_line(display, px(12.0), &runs, None),
-        )
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(12.0), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + px(8.0) + shaped.x_for_index(cursor_utf8);
+        self.pane.update(cx, |pane, _| {
+            pane.filter_bounds = Some(bounds);
+            pane.filter_caret_x = Some(caret_x);
+        });
+        Some(shaped)
     }
 
     fn paint(

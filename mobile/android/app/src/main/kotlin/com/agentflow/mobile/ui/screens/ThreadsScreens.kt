@@ -53,6 +53,7 @@ import com.agentflow.mobile.core.model.GenUiFormPlacement
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.GenUiLayout
 import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ThreadBot
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.FormSubmitState
@@ -93,7 +94,7 @@ fun ThreadsScreen(
                             color = tokens.fg3,
                         )
                     }
-                    if (bot.pendingCount > 0) StatusPill("승인 ${bot.pendingCount}", tokens.needs)
+                    if (bot.pendingCount > 0) StatusPill("승인 ${bot.pendingCount}", StatusTone.NEEDS)
                 }
                 CardStateBadge(bot.cardState)
             }
@@ -170,14 +171,13 @@ fun BotThreadScreen(
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CardStateBadge(bot.cardState)
-                    val (label, color) = when (stream.connectionStatus) {
-                        AgUiConnectionStatus.LIVE -> "실시간" to tokens.done
-                        AgUiConnectionStatus.RECONNECTING -> "다시 연결 중" to tokens.needs
-                        AgUiConnectionStatus.FAILED -> "연결 끊김" to tokens.refusal
-                        AgUiConnectionStatus.CONNECTING -> "연결 중" to tokens.fg3
-                        AgUiConnectionStatus.IDLE -> "대기" to tokens.fg3
+                    when (stream.connectionStatus) {
+                        AgUiConnectionStatus.LIVE -> StatusPill("실시간", StatusTone.DONE)
+                        AgUiConnectionStatus.RECONNECTING -> StatusPill("다시 연결 중", StatusTone.NEEDS)
+                        AgUiConnectionStatus.FAILED -> StatusPill("연결 끊김", StatusTone.REFUSAL)
+                        AgUiConnectionStatus.CONNECTING -> StatusPill("연결 중", tokens.fg3)
+                        AgUiConnectionStatus.IDLE -> StatusPill("대기", tokens.fg3)
                     }
-                    StatusPill(label, color)
                 }
             }
             stream.lastError?.let { item { NoticeBox("스트림 알림", it, tone = NoticeTone.WARN, emphasized = false) } }

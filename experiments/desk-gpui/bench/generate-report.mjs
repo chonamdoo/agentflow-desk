@@ -1,11 +1,21 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { cpus, totalmem } from "node:os";
+import { cpus, homedir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { roundNum } from "./metrics.mjs";
+import { roundNum, sanitizeHomePaths } from "./metrics.mjs";
 
 const BENCH_DIR = dirname(fileURLToPath(import.meta.url));
+
+function resolveBinarySizeMb(binPath) {
+  const expanded =
+    typeof binPath === "string" && binPath.startsWith("$HOME/")
+      ? join(homedir(), binPath.slice("$HOME/".length))
+      : binPath;
+  const fallback = join(BENCH_DIR, "../target/release/desk-gpui");
+  const target = expanded && existsSync(expanded) ? expanded : fallback;
+  return roundNum(statSync(target).size / (1024 * 1024), 2);
+}
 
 function pctDelta(p0, p1) {
   if (p0 === null || p1 === null || p0 === 0) return "n/a";
@@ -58,7 +68,7 @@ function main() {
   const p4 = existsSync(p4Path) ? JSON.parse(readFileSync(p4Path, "utf8")) : null;
   const p4E2e = existsSync(p4E2ePath) ? JSON.parse(readFileSync(p4E2ePath, "utf8")) : null;
 
-  const gpuiSizeMb = roundNum(statSync(p1.gpuiBinary).size / (1024 * 1024), 2);
+  const gpuiSizeMb = resolveBinarySizeMb(p1.gpuiBinary);
   const electronVer = (() => {
     try {
       const pkg = JSON.parse(
@@ -184,7 +194,7 @@ function main() {
 
   const p2NonRegression = p2
     ? {
-        gpuiBinarySizeMb: roundNum(statSync(p2.gpuiBinary).size / (1024 * 1024), 2),
+        gpuiBinarySizeMb: resolveBinarySizeMb(p2.gpuiBinary),
         runs: p2.runs,
         comparisons: {
           windowOpenMs: {
@@ -266,7 +276,7 @@ function main() {
 
   const p3NonRegression = p3
     ? {
-        gpuiBinarySizeMb: roundNum(statSync(p3.gpuiBinary).size / (1024 * 1024), 2),
+        gpuiBinarySizeMb: resolveBinarySizeMb(p3.gpuiBinary),
         runs: p3.runs,
         comparisons: {
           windowOpenMs: {
@@ -338,7 +348,7 @@ function main() {
 
   const p4NonRegression = p4
     ? {
-        gpuiBinarySizeMb: roundNum(statSync(p4.gpuiBinary).size / (1024 * 1024), 2),
+        gpuiBinarySizeMb: resolveBinarySizeMb(p4.gpuiBinary),
         runs: p4.runs,
         comparisons: {
           windowOpenMs: {
@@ -424,7 +434,10 @@ function main() {
     ...(p4E2e ? { p4V2E2e: p4E2e } : {}),
   };
 
-  writeFileSync(join(BENCH_DIR, "raw-samples.json"), `${JSON.stringify(rawSamples, null, 2)}\n`);
+  writeFileSync(
+    join(BENCH_DIR, "raw-samples.json"),
+    `${JSON.stringify(sanitizeHomePaths(rawSamples), null, 2)}\n`,
+  );
 
   const e2e = p1.e2eReattach;
   const md = `# Issue #139 Benchmark Report: Electron Desk (P0) vs Rust + GPUI Thin Client (P1)
@@ -565,6 +578,9 @@ function main() {
 3. **Terminal Input Echo Measurement Difference:** In Electron (P0), Playwright typed \`echo AF_ECHO_...\` into \`.xterm-helper-textarea\` and awaited \`.xterm-rows\` DOM update. Because macOS Accessibility keystroke injection is unavailable in headless/non-TCC CLI runs, P1 GPUI input echo was measured by sending \`pty.input\` to the runner while \`desk-gpui\` was attached over \`/ws/pty\` and timing until \`desk-gpui\` updated \`alacritty_terminal\`'s \`visible_text()\` and flushed \`pty_marker_seen: true\`. Both measure runner→WS→terminal-emulator-render round-trip, while P0 additionally includes local Chromium keyboard event dispatch.
 4. **Hide Dwell Duration:** Automated hide dwell was **~5.0 s** per run (\`${p0s.hideDwell.actualDwellMs.median} ms\` median P0, \`${p1s.hideDwell.actualDwellMs.median} ms\` median P1) — never claimed as 30 minutes. Electron's \`RendererLifecycleController\` idle recycle triggers after 30 minutes (\`DEFAULT_IDLE_RECYCLE_MS\`).
 5. **macOS TCC Permissions:** Screen Recording TCC permission for \`screencapture\` was not granted in this session (reported by \`@gpui-ui\`); \`System Events\` window-hiding succeeded in ${p1s.hideDwell.osHideSuccessCount}/${p1.runs} P1 GPUI runs, and \`desk-gpui\` Metal window launch and rendering were verified via GPUI \`window_open_ms\` telemetry and \`phys_footprint\`/RSS measurements.
+6. **Exact Start/End Measurement Points:**
+   - **P0 Electron (\`bench-electron.mjs\`):** \`performance.now()\` starts right before Playwright \`_electron.launch(...)\` and stops when \`firstWindow()\` resolves (\`warmFirstWindowMs\`), \`[data-project-id="bench-proj-01"] button[aria-expanded]\` is visible (\`warmInteractiveMs\`), session click → all 20 \`[data-file]\` diff cards have \`height > 20\` (\`largeDiffOpenMs\`), Terminal tab click → \`.xterm-rows\` non-empty output (\`terminalFirstOutputMs\`), and \`.xterm-helper-textarea\` typing → \`.xterm-rows\` DOM match (\`terminalInputEchoMs\`).
+   - **GPUI P1–P3 vs P4 (post-review parity):** Earlier P1–P3 runs started GPUI timing after initial HTTP discovery / \`BenchTracker::new()\` before frame commit. P4 post-review \`desk-gpui\` starts \`BenchTracker::start_from(Instant::now(), ...)\` at the first line of \`main()\` (including CLI parsing and connection/health discovery) and records \`window_open_ms\`, \`task_list_ready_ms\`, and \`diff_loaded_ms\` inside \`window.on_next_frame(...)\` after \`cx.notify()\` so GPUI reflects full startup + post-render frame commit parity. (\`bench-gpui.mjs\` additionally records outer wall-clock \`wallToReadyMs\` and \`relaunchRestoreMs\` from Node \`spawn()\`.)
 
 ---
 
@@ -603,7 +619,7 @@ ${
     ? `### P2 Automated Daily-Driver E2E Checks (\`bench-p2-e2e.mjs\`)
 - **Overall Status:** **${p2E2e.passed ? "PASS" : "FAIL"}**
 - **Zero-flag \`AFDESK_HOME\` Auto-Discovery:** \`passed=${p2E2e.zeroFlagAutoDiscovery.passed}\`, \`auto_discovered=${p2E2e.zeroFlagAutoDiscovery.report.auto_discovered}\`, \`task_list_ready_ms=${roundNum(p2E2e.zeroFlagAutoDiscovery.report.task_list_ready_ms)}\`, \`thread_item_count=${p2E2e.zeroFlagAutoDiscovery.report.thread_item_count}\`, \`diff_file_count=${p2E2e.zeroFlagAutoDiscovery.report.diff_file_count}\`.
-- **Thread Message Send & Reload:** \`passed=${p2E2e.threadSendAndReload.passed}\` (\`beforeItems=${p2E2e.threadSendAndReload.beforeItemCount}\` → \`afterItems=${p2E2e.threadSendAndReload.afterItemCount}\`, \`turns=${p2E2e.threadSendAndReload.beforeTurnCount}\` → \`${p2E2e.threadSendAndReload.afterTurnCount}\`, GPUI reload \`thread_item_count=${p2E2e.threadSendAndReload.gpuiReloadReport.thread_item_count}\`).
+- **Thread Message Send & Reload (Server API Mutation + GPUI Initial-Load Verification, no GUI click):** \`passed=${p2E2e.threadSendAndReload.passed}\` (\`POST /api/sessions/:id/messages\` persisted \`beforeItems=${p2E2e.threadSendAndReload.beforeItemCount}\` → \`afterItems=${p2E2e.threadSendAndReload.afterItemCount}\`, \`turns=${p2E2e.threadSendAndReload.beforeTurnCount}\` → \`${p2E2e.threadSendAndReload.afterTurnCount}\`, then freshly launched GPUI loaded \`thread_item_count=${p2E2e.threadSendAndReload.gpuiReloadReport.thread_item_count}\`).
 - **Zero-flag Window-Close & Relaunch PTY Reattach:** \`passed=${p2E2e.autoDiscoveryPtyReattach.passed}\` (PID ${p2E2e.autoDiscoveryPtyReattach.pid1} killed → PID ${p2E2e.autoDiscoveryPtyReattach.pid2} zero-flag relaunched via \`gpui-pty-bindings.json\` to \`ptyId=${p2E2e.autoDiscoveryPtyReattach.ptyId}\`, \`runnerPtyPid=${p2E2e.autoDiscoveryPtyReattach.runnerPtyPid}\`, pre/post markers \`1\`/\`1\`, negative invalid-\`ptyId\` check \`passed=${p2E2e.autoDiscoveryPtyReattach.negativeInvalidPtyCheck.passed}\`).`
     : ""
 }
@@ -633,7 +649,7 @@ ${
     ? `### P3 Automated Daily-Driver E2E Checks (\`bench-p3-e2e.mjs\`)
 - **Overall Status:** **${p3E2e.passed ? "PASS" : "FAIL"}**
 - **Zero-flag \`AFDESK_HOME\` + INBOX + PTY:** \`passed=${p3E2e.zeroFlagInboxAndPty.passed}\`, \`auto_discovered=${p3E2e.zeroFlagInboxAndPty.report.auto_discovered}\`, \`inbox_open_count=${p3E2e.zeroFlagInboxAndPty.report.inbox_open_count}\`, \`thread_item_count=${p3E2e.zeroFlagInboxAndPty.report.thread_item_count}\`, \`diff_file_count=${p3E2e.zeroFlagInboxAndPty.report.diff_file_count}\`, \`pty_attached=${p3E2e.zeroFlagInboxAndPty.report.pty_attached}\`.
-- **New Session & Inbox Dismiss:** \`passed=${p3E2e.newSessionAndInboxDismiss.passed}\` (\`sessions=${p3E2e.newSessionAndInboxDismiss.beforeSessions}\` → \`${p3E2e.newSessionAndInboxDismiss.afterSessions}\`, \`inbox=${p3E2e.newSessionAndInboxDismiss.beforeInbox}\` → \`${p3E2e.newSessionAndInboxDismiss.afterInbox}\`, GPUI \`inbox_open_count=${p3E2e.newSessionAndInboxDismiss.gpuiAfterDismissReport.inbox_open_count}\`).
+- **New Session & Inbox Dismiss (Server API Mutation + GPUI Initial-Load Verification, no GUI button click):** \`passed=${p3E2e.newSessionAndInboxDismiss.passed}\` (\`POST /api/sessions\` \`sessions=${p3E2e.newSessionAndInboxDismiss.beforeSessions}\` → \`${p3E2e.newSessionAndInboxDismiss.afterSessions}\`, \`POST /api/inbox/dismiss\` \`inbox=${p3E2e.newSessionAndInboxDismiss.beforeInbox}\` → \`${p3E2e.newSessionAndInboxDismiss.afterInbox}\`, then freshly launched GPUI loaded \`inbox_open_count=${p3E2e.newSessionAndInboxDismiss.gpuiAfterDismissReport.inbox_open_count}\`).
 - **PTY Reattach & Negative Invalid-\`ptyId\`:** \`passed=${p3E2e.ptyReattach.passed}\` (PID ${p3E2e.ptyReattach.pid1} killed → PID ${p3E2e.ptyReattach.pid2} zero-flag relaunched to \`ptyId=${p3E2e.ptyReattach.ptyId}\`, \`runnerPtyPid=${p3E2e.ptyReattach.runnerPtyPid}\`, pre/post markers \`1\`/\`1\`, negative check \`passed=${p3E2e.ptyReattach.negativeInvalidPtyCheck.passed}\`).
 - **macOS \`.app\` Bundle Smoke:** \`passed=${p3E2e.macAppBundle.passed}\` (\`--help\` exited 0, zero-flag \`auto_discovered=${p3E2e.macAppBundle.smokeReport.auto_discovered}\`, \`inbox_open_count=${p3E2e.macAppBundle.smokeReport.inbox_open_count}\`, \`diff_file_count=${p3E2e.macAppBundle.smokeReport.diff_file_count}\`).`
     : ""
@@ -664,16 +680,21 @@ ${
     ? `### P4 v2 Automated E2E Verification (\`bench-p3-e2e.mjs\`)
 - **Overall Status:** **${p4E2e.passed ? "PASS" : "FAIL"}**
 - **Zero-flag \`AFDESK_HOME\` + INBOX + PTY:** \`passed=${p4E2e.zeroFlagInboxAndPty.passed}\`, \`auto_discovered=${p4E2e.zeroFlagInboxAndPty.report.auto_discovered}\`, \`inbox_open_count=${p4E2e.zeroFlagInboxAndPty.report.inbox_open_count}\`, \`thread_item_count=${p4E2e.zeroFlagInboxAndPty.report.thread_item_count}\`, \`diff_file_count=${p4E2e.zeroFlagInboxAndPty.report.diff_file_count}\`, \`pty_attached=${p4E2e.zeroFlagInboxAndPty.report.pty_attached}\`.
-- **New Session & Inbox Dismiss:** \`passed=${p4E2e.newSessionAndInboxDismiss.passed}\` (\`sessions=${p4E2e.newSessionAndInboxDismiss.beforeSessions}\` → \`${p4E2e.newSessionAndInboxDismiss.afterSessions}\`, \`inbox=${p4E2e.newSessionAndInboxDismiss.beforeInbox}\` → \`${p4E2e.newSessionAndInboxDismiss.afterInbox}\`).
-- **PTY Reattach & Negative Invalid-\`ptyId\`:** \`passed=${p4E2e.ptyReattach.passed}\` (PID ${p4E2e.ptyReattach.pid1} killed → PID ${p4E2e.ptyReattach.pid2} zero-flag relaunched to \`ptyId=${p4E2e.ptyReattach.ptyId}\`, \`runnerPtyPid=${p4E2e.ptyReattach.runnerPtyPid}\`, pre/post markers \`1\`/\`1\`, negative check \`passed=${p4E2e.ptyReattach.negativeInvalidPtyCheck.passed}\`).
-- **macOS \`.app\` Bundle Smoke:** \`passed=${p4E2e.macAppBundle.passed}\` (\`--help\` exited 0, zero-flag \`auto_discovered=${p4E2e.macAppBundle.smokeReport.auto_discovered}\`, \`inbox_open_count=${p4E2e.macAppBundle.smokeReport.inbox_open_count}\`, \`diff_file_count=${p4E2e.macAppBundle.smokeReport.diff_file_count}\`).`
+- **New Session & Inbox Dismiss (Server API Mutation + GPUI Initial-Load Verification, no GUI button click):** \`passed=${p4E2e.newSessionAndInboxDismiss.passed}\` (\`POST /api/sessions\` \`sessions=${p4E2e.newSessionAndInboxDismiss.beforeSessions}\` → \`${p4E2e.newSessionAndInboxDismiss.afterSessions}\`, \`POST /api/inbox/dismiss\` \`inbox=${p4E2e.newSessionAndInboxDismiss.beforeInbox}\` → \`${p4E2e.newSessionAndInboxDismiss.afterInbox}\`, then freshly launched GPUI loaded \`inbox_open_count=${p4E2e.newSessionAndInboxDismiss.gpuiAfterDismissReport.inbox_open_count}\`).
+- **PTY Reattach & Negative Invalid-\`ptyId\`:** \`passed=${p4E2e.ptyReattach.passed}\` (PID ${p4E2e.ptyReattach.pid1} killed → PID ${p4E2e.ptyReattach.pid2} zero-flag relaunched to \`ptyId=${p4E2e.ptyReattach.ptyId}\`, \`runnerPtyPid=${p4E2e.ptyReattach.runnerPtyPid}\`, pre/post markers \`1\`/\`1\`, negative check \`passed=${p4E2e.ptyReattach.negativeInvalidPtyCheck.passed}\`).${
+      p4E2e.cliHelpTokenRedaction
+        ? `
+- **CLI \`--help\` Token Redaction (\`DESK_TOKEN\` hidden):** \`passed=${p4E2e.cliHelpTokenRedaction.passed}\` (\`exitedZero=${p4E2e.cliHelpTokenRedaction.exitedZero}\`, \`tokenRedacted=${p4E2e.cliHelpTokenRedaction.tokenRedacted}\`).`
+        : ""
+    }
+- **macOS \`.app\` Bundle Smoke:** \`passed=${p4E2e.macAppBundle.passed}\` (\`--help\` exited 0${p4E2e.macAppBundle.helpTokenRedacted !== undefined ? `, \`helpTokenRedacted=${p4E2e.macAppBundle.helpTokenRedacted}\`` : ""}, zero-flag \`auto_discovered=${p4E2e.macAppBundle.smokeReport.auto_discovered}\`, \`inbox_open_count=${p4E2e.macAppBundle.smokeReport.inbox_open_count}\`, \`diff_file_count=${p4E2e.macAppBundle.smokeReport.diff_file_count}\`).`
     : ""
 }
 `
     : ""
 }`;
 
-  writeFileSync(join(BENCH_DIR, "REPORT.md"), md);
+  writeFileSync(join(BENCH_DIR, "REPORT.md"), sanitizeHomePaths(md));
   process.stdout.write("Generated raw-samples.json and REPORT.md cleanly.\n");
 }
 

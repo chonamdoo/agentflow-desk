@@ -1,12 +1,17 @@
+use std::time::Duration;
+
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use url::form_urlencoded;
 
 use crate::client::DeskClient;
 use crate::error::DeskError;
+
+const PTY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PTY_EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 /// Control frame prefix defined in `@codeden/contracts` `TERMINAL_CONTROL_PREFIX`.
 pub const TERMINAL_CONTROL_PREFIX: char = '\u{0000}';
@@ -169,7 +174,6 @@ pub struct AttachedPtyInfo {
 pub struct PtyClient {
     info: AttachedPtyInfo,
     cmd_tx: mpsc::UnboundedSender<OutboundAction>,
-    shutdown_tx: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -188,8 +192,33 @@ impl PtyClient {
         pty_id: &str,
         cols: u16,
         rows: u16,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>), DeskError> {
-        Self::connect(client, OpenMode::AttachExisting(pty_id), cols, rows).await
+    ) -> Result<(Self, mpsc::Receiver<PtyEvent>), DeskError> {
+        Self::connect_with_timeout(
+            client,
+            OpenMode::AttachExisting(pty_id),
+            cols,
+            rows,
+            PTY_CONNECT_TIMEOUT,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn attach_existing_with_timeout(
+        client: &DeskClient,
+        pty_id: &str,
+        cols: u16,
+        rows: u16,
+        timeout: Duration,
+    ) -> Result<(Self, mpsc::Receiver<PtyEvent>), DeskError> {
+        Self::connect_with_timeout(
+            client,
+            OpenMode::AttachExisting(pty_id),
+            cols,
+            rows,
+            timeout,
+        )
+        .await
     }
 
     /// Explicitly opens a brand-new runner PTY (ONLY for user-initiated "+ New Terminal").
@@ -198,16 +227,24 @@ impl PtyClient {
         session_id: Option<&str>,
         cols: u16,
         rows: u16,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>), DeskError> {
-        Self::connect(client, OpenMode::OpenNew { session_id }, cols, rows).await
+    ) -> Result<(Self, mpsc::Receiver<PtyEvent>), DeskError> {
+        Self::connect_with_timeout(
+            client,
+            OpenMode::OpenNew { session_id },
+            cols,
+            rows,
+            PTY_CONNECT_TIMEOUT,
+        )
+        .await
     }
 
-    async fn connect(
+    async fn connect_with_timeout(
         client: &DeskClient,
         mode: OpenMode<'_>,
         cols: u16,
         rows: u16,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>), DeskError> {
+        connect_timeout: Duration,
+    ) -> Result<(Self, mpsc::Receiver<PtyEvent>), DeskError> {
         validate_dimensions(cols, rows)?;
 
         let (expected_pty_id, query) = {
@@ -244,37 +281,57 @@ impl PtyClient {
             }
         })?;
 
-        let (ws_stream, _) = connect_async(request)
-            .await
-            .map_err(|err| DeskError::PtyAttachFailed {
-                pty_id: err_id.to_string(),
-                message: err.to_string(),
+        let (mut write, mut read, info) = tokio::time::timeout(connect_timeout, async {
+            let (ws_stream, _) = connect_async(request).await.map_err(|err| {
+                DeskError::PtyAttachFailed {
+                    pty_id: err_id.to_string(),
+                    message: err.to_string(),
+                }
             })?;
+            let (write, mut read) = ws_stream.split();
+            let info = read_opened(expected_pty_id, &mut read).await?;
+            Ok::<_, DeskError>((write, read, info))
+        })
+        .await
+        .map_err(|_| DeskError::PtyAttachFailed {
+            pty_id: err_id.to_string(),
+            message: format!(
+                "timed out after {}ms waiting for PTY attach",
+                connect_timeout.as_millis()
+            ),
+        })??;
 
-        let (mut write, mut read) = ws_stream.split();
-        let info = read_opened(expected_pty_id, &mut read).await?;
-
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let _ = event_tx.send(PtyEvent::Opened {
-            pty_id: info.pty_id.clone(),
-            pid: info.pid,
-            attached: info.attached,
-        });
+        let (event_tx, event_rx) = mpsc::channel(PTY_EVENT_CHANNEL_CAPACITY);
+        let _ = event_tx
+            .send(PtyEvent::Opened {
+                pty_id: info.pty_id.clone(),
+                pid: info.pid,
+                attached: info.attached,
+            })
+            .await;
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let mut tracker = ScrollbackTracker::new(info.attached);
+        let strict_attach = expected_pty_id.is_some();
+        let initial_pty_id = info.pty_id.clone();
 
         let task = tokio::spawn(async move {
+            let mut utf8_tail = Vec::new();
             loop {
                 tokio::select! {
+                    biased;
                     action = cmd_rx.recv() => {
                         match action {
                             Some(OutboundAction::Input(data)) => {
-                                if let Some(bytes) = tracker.mark_live() {
-                                    let _ = event_tx.send(PtyEvent::ScrollbackBoundary {
-                                        scrollback_bytes: bytes,
-                                    });
+                                if let Some(bytes) = tracker.mark_live()
+                                    && event_tx
+                                        .send(PtyEvent::ScrollbackBoundary {
+                                            scrollback_bytes: bytes,
+                                        })
+                                        .await
+                                        .is_err()
+                                {
+                                    break;
                                 }
                                 let msg = PtyClientCommand::Input { data };
                                 if send_pty_command(&mut write, &msg).await.is_err() {
@@ -291,6 +348,7 @@ impl PtyClient {
                                 let _ = send_pty_command(&mut write, &PtyClientCommand::Kill).await;
                             }
                             Some(OutboundAction::Detach) | None => {
+                                let _ = flush_utf8_tail(&mut utf8_tail, &mut tracker, &event_tx).await;
                                 let _ = write.send(Message::Close(None)).await;
                                 break;
                             }
@@ -298,38 +356,52 @@ impl PtyClient {
                     }
                     incoming = read.next() => {
                         let Some(frame) = incoming else {
+                            let _ = flush_utf8_tail(&mut utf8_tail, &mut tracker, &event_tx).await;
                             break;
                         };
                         match frame {
                             Ok(Message::Text(text)) => {
+                                if !flush_utf8_tail(&mut utf8_tail, &mut tracker, &event_tx).await {
+                                    break;
+                                }
                                 match parse_pty_text_frame(text.as_str()) {
                                     Ok(ParsedPtyFrame::Control(ctrl)) => {
-                                        handle_control_frame(ctrl, &mut tracker, &event_tx);
+                                        if !handle_control_frame(
+                                            ctrl,
+                                            &initial_pty_id,
+                                            strict_attach,
+                                            &mut tracker,
+                                            &event_tx,
+                                        )
+                                        .await
+                                        {
+                                            break;
+                                        }
                                     }
                                     Ok(ParsedPtyFrame::Output(data)) => {
-                                        let (origin, boundary) = tracker.record_output(&data);
-                                        let _ = event_tx.send(PtyEvent::Output { data, origin });
-                                        if let Some(bytes) = boundary {
-                                            let _ = event_tx.send(PtyEvent::ScrollbackBoundary {
-                                                scrollback_bytes: bytes,
-                                            });
+                                        if !emit_pty_output(data, &mut tracker, &event_tx).await {
+                                            break;
                                         }
                                     }
                                     Err(err) => {
-                                        let _ = event_tx.send(PtyEvent::Error {
-                                            message: err.to_string(),
-                                        });
+                                        if event_tx
+                                            .send(PtyEvent::Error {
+                                                message: err.to_string(),
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
                                     }
                                 }
                             }
                             Ok(Message::Binary(bytes)) => {
-                                let text = String::from_utf8_lossy(&bytes).into_owned();
-                                let (origin, boundary) = tracker.record_output(&text);
-                                let _ = event_tx.send(PtyEvent::Output { data: text, origin });
-                                if let Some(sb_bytes) = boundary {
-                                    let _ = event_tx.send(PtyEvent::ScrollbackBoundary {
-                                        scrollback_bytes: sb_bytes,
-                                    });
+                                let text = decode_utf8_streaming(&mut utf8_tail, &bytes);
+                                if !text.is_empty()
+                                    && !emit_pty_output(text, &mut tracker, &event_tx).await
+                                {
+                                    break;
                                 }
                             }
                             Ok(Message::Ping(payload)) => {
@@ -337,32 +409,31 @@ impl PtyClient {
                                     break;
                                 }
                             }
-                            Ok(Message::Close(_)) => break,
+                            Ok(Message::Close(_)) => {
+                                let _ = flush_utf8_tail(&mut utf8_tail, &mut tracker, &event_tx).await;
+                                break;
+                            }
                             Ok(_) => {}
                             Err(err) => {
-                                let _ = event_tx.send(PtyEvent::Error {
-                                    message: err.to_string(),
-                                });
+                                let _ = flush_utf8_tail(&mut utf8_tail, &mut tracker, &event_tx).await;
+                                let _ = event_tx
+                                    .send(PtyEvent::Error {
+                                        message: err.to_string(),
+                                    })
+                                    .await;
                                 break;
                             }
                         }
                     }
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            let _ = write.send(Message::Close(None)).await;
-                            break;
-                        }
-                    }
                 }
             }
-            let _ = event_tx.send(PtyEvent::Closed);
+            let _ = event_tx.send(PtyEvent::Closed).await;
         });
 
         Ok((
             Self {
                 info,
                 cmd_tx,
-                shutdown_tx,
                 task: Some(task),
             },
             event_rx,
@@ -401,7 +472,6 @@ impl PtyClient {
     /// Detaches by closing the WebSocket without killing the runner PTY.
     pub async fn detach(mut self) {
         let _ = self.cmd_tx.send(OutboundAction::Detach);
-        let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
@@ -410,8 +480,9 @@ impl PtyClient {
 
 impl Drop for PtyClient {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(OutboundAction::Detach);
-        let _ = self.shutdown_tx.send(true);
+        if self.task.is_some() {
+            let _ = self.cmd_tx.send(OutboundAction::Detach);
+        }
     }
 }
 
@@ -508,35 +579,140 @@ where
     })
 }
 
-fn handle_control_frame(
+async fn handle_control_frame(
     ctrl: PtyControlFrame,
+    expected_pty_id: &str,
+    strict_attach: bool,
     tracker: &mut ScrollbackTracker,
-    event_tx: &mpsc::UnboundedSender<PtyEvent>,
-) {
+    event_tx: &mpsc::Sender<PtyEvent>,
+) -> bool {
     match ctrl {
         PtyControlFrame::Opened {
             pty_id,
             pid,
             attached,
         } => {
-            let _ = event_tx.send(PtyEvent::Opened {
-                pty_id,
-                pid,
-                attached,
-            });
+            if pty_id != expected_pty_id || (strict_attach && !attached) {
+                let _ = event_tx
+                    .send(PtyEvent::Error {
+                        message: format!(
+                            "unexpected opened control frame (expected '{expected_pty_id}', got '{pty_id}', attached={attached})"
+                        ),
+                    })
+                    .await;
+                return false;
+            }
+            event_tx
+                .send(PtyEvent::Opened {
+                    pty_id,
+                    pid,
+                    attached,
+                })
+                .await
+                .is_ok()
         }
         PtyControlFrame::Exited { pty_id, exit_code } => {
-            if let Some(bytes) = tracker.mark_live() {
-                let _ = event_tx.send(PtyEvent::ScrollbackBoundary {
-                    scrollback_bytes: bytes,
-                });
+            if let Some(bytes) = tracker.mark_live()
+                && event_tx
+                    .send(PtyEvent::ScrollbackBoundary {
+                        scrollback_bytes: bytes,
+                    })
+                    .await
+                    .is_err()
+            {
+                return false;
             }
-            let _ = event_tx.send(PtyEvent::Exited { pty_id, exit_code });
+            event_tx
+                .send(PtyEvent::Exited { pty_id, exit_code })
+                .await
+                .is_ok()
         }
-        PtyControlFrame::Error { message } => {
-            let _ = event_tx.send(PtyEvent::Error { message });
+        PtyControlFrame::Error { message } => event_tx.send(PtyEvent::Error { message }).await.is_ok(),
+    }
+}
+
+async fn emit_pty_output(
+    data: String,
+    tracker: &mut ScrollbackTracker,
+    event_tx: &mpsc::Sender<PtyEvent>,
+) -> bool {
+    let (origin, boundary) = tracker.record_output(&data);
+    if event_tx
+        .send(PtyEvent::Output { data, origin })
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    if let Some(bytes) = boundary
+        && event_tx
+            .send(PtyEvent::ScrollbackBoundary {
+                scrollback_bytes: bytes,
+            })
+            .await
+            .is_err()
+    {
+        return false;
+    }
+    true
+}
+
+async fn flush_utf8_tail(
+    pending: &mut Vec<u8>,
+    tracker: &mut ScrollbackTracker,
+    event_tx: &mpsc::Sender<PtyEvent>,
+) -> bool {
+    if pending.is_empty() {
+        return true;
+    }
+    let flushed = String::from_utf8_lossy(pending).into_owned();
+    pending.clear();
+    emit_pty_output(flushed, tracker, event_tx).await
+}
+
+fn decode_utf8_streaming(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    if chunk.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let combined;
+    let slice: &[u8] = if pending.is_empty() {
+        chunk
+    } else {
+        pending.extend_from_slice(chunk);
+        combined = std::mem::take(pending);
+        &combined
+    };
+
+    let mut pos = 0;
+    while pos < slice.len() {
+        match std::str::from_utf8(&slice[pos..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pos = slice.len();
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid = std::str::from_utf8(&slice[pos..pos + valid_up_to])
+                        .unwrap_or_default();
+                    out.push_str(valid);
+                    pos += valid_up_to;
+                }
+                match err.error_len() {
+                    None => {
+                        pending.extend_from_slice(&slice[pos..]);
+                        break;
+                    }
+                    Some(invalid_len) => {
+                        out.push('\u{FFFD}');
+                        pos += invalid_len;
+                    }
+                }
+            }
         }
     }
+    out
 }
 
 async fn send_pty_command<S>(write: &mut S, cmd: &PtyClientCommand) -> Result<(), DeskError>
@@ -577,4 +753,36 @@ fn validate_dimensions(cols: u16, rows: u16) -> Result<(), DeskError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_utf8_streaming;
+
+    #[test]
+    fn decode_utf8_streaming_preserves_split_korean_multibyte_chars() {
+        let sample = "안녕 한글\n".as_bytes();
+        let mut pending = Vec::new();
+        let mut reconstructed = String::new();
+
+        for byte in sample {
+            reconstructed.push_str(&decode_utf8_streaming(&mut pending, std::slice::from_ref(byte)));
+        }
+
+        assert!(pending.is_empty());
+        assert_eq!(reconstructed, "안녕 한글\n");
+        assert!(!reconstructed.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn decode_utf8_streaming_replaces_only_invalid_bytes_and_keeps_tail() {
+        let mut pending = Vec::new();
+        let first = decode_utf8_streaming(&mut pending, &[0xFF, 0xED, 0x95]);
+        assert_eq!(first, "\u{FFFD}");
+        assert_eq!(pending, vec![0xED, 0x95]);
+
+        let second = decode_utf8_streaming(&mut pending, &[0x9C, b'!']);
+        assert_eq!(second, "한!");
+        assert!(pending.is_empty());
+    }
 }

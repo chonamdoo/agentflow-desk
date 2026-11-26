@@ -49,6 +49,7 @@ import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.RunDiffFile
 import com.agentflow.mobile.core.model.RunDiffLine
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.UnifiedPatchParser
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.domain.mvi.ActionButtonState
@@ -196,7 +197,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
                         contentScale = ContentScale.FillWidth,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StatusPill("sha256 일치", AgentFlowTokens.colors.done)
+                        StatusPill("sha256 일치", StatusTone.DONE)
                     }
                 }
                 is EvidenceViewModel.ImageState.Failed ->
@@ -241,7 +242,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 (state.action as? ActionButtonState.Refused)?.let {
-                    StatusPill("${it.exitCode.code} · ${it.detail}", AgentFlowTokens.colors.refusal)
+                    StatusPill("${it.exitCode.code} · ${it.detail}", StatusTone.REFUSAL)
                 }
                 Text(
                     "모바일은 argv를 만들지 않고 원장이 준 값을 그대로 보냅니다.",

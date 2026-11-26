@@ -78,14 +78,7 @@ impl DeskConfig {
 
     /// Formats the HTTP `Host` header value matching the configured loopback authority.
     pub fn host_header_value(&self) -> Result<String, DeskError> {
-        let host = self
-            .base_url
-            .host_str()
-            .ok_or_else(|| DeskError::InvalidConfig("missing host".to_string()))?;
-        match self.base_url.port() {
-            Some(port) => Ok(format!("{host}:{port}")),
-            None => Ok(host.to_string()),
-        }
+        host_header_for_url(&self.base_url)
     }
 
     /// Resolves a relative API path against the validated loopback base URL.
@@ -145,7 +138,17 @@ fn validate_token(raw: &str) -> Result<String, DeskError> {
     Ok(trimmed.to_string())
 }
 
-fn parse_loopback_http_url(raw: &str) -> Result<Url, DeskError> {
+pub(crate) fn host_header_for_url(url: &Url) -> Result<String, DeskError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| DeskError::InvalidConfig("missing host".to_string()))?;
+    match url.port() {
+        Some(port) => Ok(format!("{host}:{port}")),
+        None => Ok(host.to_string()),
+    }
+}
+
+pub(crate) fn parse_loopback_http_url(raw: &str) -> Result<Url, DeskError> {
     let mut url = Url::parse(raw.trim())
         .map_err(|err| DeskError::InvalidConfig(format!("invalid base_url: {err}")))?;
     if url.scheme() != "http" {

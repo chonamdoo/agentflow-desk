@@ -82,8 +82,8 @@ public struct BriefingView: View {
                             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
                     }
                     .buttonStyle(.plain)
-                    .opacity(state.isSending || state.composerText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.36 : 1.0)
-                    .disabled(state.isSending || state.composerText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .opacity(state.isSending || state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.36 : 1.0)
+                    .disabled(state.isSending || state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityLabel("보내기")
                 }
                 InlineNotice(

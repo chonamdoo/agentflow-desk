@@ -226,7 +226,8 @@ impl ThemePalette {
     pub fn badge_colors(&self, tone: StatusTone) -> (Hsla, Rgba, Rgba) {
         let hex = self.tone_hex(tone);
         let text_hex = match (self.mode, tone) {
-            (ThemeMode::Light, StatusTone::Needs | StatusTone::Idle) => self.fg2,
+            (ThemeMode::Dark, StatusTone::Idle) => self.fg2,
+            (ThemeMode::Light, StatusTone::Needs | StatusTone::Idle | StatusTone::Done) => self.fg2,
             _ => hex,
         };
         (rgb(text_hex).into(), self.tint_bg(hex), self.tint_border(hex))

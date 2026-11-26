@@ -11,8 +11,9 @@ mod terminal;
 mod theme;
 mod thread_pane;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -36,7 +37,7 @@ use crate::new_session_modal::{
 };
 use crate::task_pane::{TaskFilterPaste, TaskListPane, TaskRunItem, TaskSessionItem};
 use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
-use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style};
+use crate::theme::{StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style};
 use crate::thread_pane::{ComposerPaste, ThreadPane};
 
 actions!(
@@ -64,6 +65,7 @@ enum CenterMode {
 
 struct TerminalTabEntry {
     tab_id: u64,
+    attach_gen: u64,
     label: String,
     slot_key: Option<String>,
     save_default: bool,
@@ -83,10 +85,20 @@ struct DeskApp {
     terminal_tabs: Vec<TerminalTabEntry>,
     active_tab_id: Option<u64>,
     next_tab_id: u64,
+    next_attach_gen: u64,
+    thread_gen: Arc<AtomicU64>,
+    diff_gen: Arc<AtomicU64>,
     center_mode: CenterMode,
     theme_mode: ThemeMode,
     backend: Arc<BackendController>,
     bench: Arc<Mutex<BenchTracker>>,
+    bench_enabled: bool,
+    first_pty_output_marked: bool,
+    pty_marker_marked: bool,
+    task_ready_scheduled: bool,
+    pending_task_ready_seq: Option<u64>,
+    diff_loaded_scheduled: bool,
+    pending_diff_loaded: Option<(usize, usize)>,
     active_session_id: Option<String>,
     initial_session_loaded: bool,
     pty_bootstrap_done: bool,
@@ -175,14 +187,17 @@ impl DeskApp {
 
         let diff_backend = backend.clone();
         let sid_for_diff = session_slot.clone();
+        let diff_gen = Arc::new(AtomicU64::new(0));
+        let diff_gen_cb = diff_gen.clone();
         let diff_pane = cx.new(|cx| {
             DiffPane::new(
                 cx,
                 initial_diff_scope,
                 Arc::new(move |scope_choice, turn_id| {
                     if let Some(sid) = sid_for_diff.lock().expect("sid").clone() {
+                        let attach_gen = diff_gen_cb.fetch_add(1, Ordering::Relaxed) + 1;
                         let scope = to_proto_scope(scope_choice, turn_id);
-                        diff_backend.request_diff(sid, scope);
+                        diff_backend.request_diff(sid, attach_gen, scope);
                     }
                 }),
             )
@@ -210,6 +225,9 @@ impl DeskApp {
             CenterMode::Thread
         };
 
+        let bench_enabled = bench.lock().expect("bench").has_output_path();
+        let thread_gen = Arc::new(AtomicU64::new(0));
+
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -222,10 +240,20 @@ impl DeskApp {
             terminal_tabs: Vec::new(),
             active_tab_id: None,
             next_tab_id: 1,
+            next_attach_gen: 1,
+            thread_gen,
+            diff_gen,
             center_mode,
             theme_mode: ThemeMode::Dark,
             backend: backend.clone(),
             bench: bench.clone(),
+            bench_enabled,
+            first_pty_output_marked: false,
+            pty_marker_marked: false,
+            task_ready_scheduled: false,
+            pending_task_ready_seq: None,
+            diff_loaded_scheduled: false,
+            pending_diff_loaded: None,
             active_session_id: args.session_id.clone(),
             initial_session_loaded: args.session_id.is_some(),
             pty_bootstrap_done: false,
@@ -286,12 +314,19 @@ impl DeskApp {
         app
     }
 
+    fn alloc_pty_gen(&mut self) -> u64 {
+        let attach_gen = self.next_attach_gen;
+        self.next_attach_gen += 1;
+        attach_gen
+    }
+
     fn alloc_tab(
         &mut self,
         label: String,
         slot_key: Option<String>,
         save_default: bool,
         target_pty_id: Option<String>,
+        attach_gen: u64,
         cx: &mut Context<Self>,
     ) -> u64 {
         let tab_id = self.next_tab_id;
@@ -299,10 +334,7 @@ impl DeskApp {
 
         let pty_input_tx = self.backend.pty_cmd_tx.clone();
         let pty_resize_tx = self.backend.pty_cmd_tx.clone();
-        let pty_retry_tx = self.backend.pty_cmd_tx.clone();
-        let retry_pty_id = target_pty_id.clone();
-        let retry_slot = slot_key.clone();
-        let retry_sid = self.active_session_id.clone();
+        let retry_ui_tx = self.backend.ui_tx.clone();
         let theme_mode = self.theme_mode;
 
         let pane = cx.new(|cx| {
@@ -315,15 +347,7 @@ impl DeskApp {
                     let _ = pty_resize_tx.send(PtyCommand::Resize { tab_id, cols, rows });
                 }),
                 Arc::new(move || {
-                    if let Some(pty_id) = &retry_pty_id {
-                        let _ = pty_retry_tx.send(PtyCommand::AttachExisting {
-                            tab_id,
-                            pty_id: pty_id.clone(),
-                            slot_key: retry_slot.clone(),
-                            session_id: retry_sid.clone(),
-                            save_default,
-                        });
-                    }
+                    let _ = retry_ui_tx.try_send(BackendMsg::RetryTerminalTab(tab_id));
                 }),
             );
             pane.theme_mode = theme_mode;
@@ -332,6 +356,7 @@ impl DeskApp {
 
         self.terminal_tabs.push(TerminalTabEntry {
             tab_id,
+            attach_gen,
             label,
             slot_key,
             save_default,
@@ -349,6 +374,9 @@ impl DeskApp {
     }
 
     fn has_default_binding(&self) -> bool {
+        if self.args.session_id.is_some() {
+            return false;
+        }
         self.backend
             .binding_store()
             .and_then(|s| s.get("default").ok().flatten())
@@ -357,7 +385,8 @@ impl DeskApp {
 
     fn ensure_placeholder_tab(&mut self, cx: &mut Context<Self>) {
         if self.terminal_tabs.is_empty() {
-            let tab_id = self.alloc_tab("PTY 1".to_string(), None, false, None, cx);
+            let attach_gen = self.alloc_pty_gen();
+            let tab_id = self.alloc_tab("PTY 1".to_string(), None, false, None, attach_gen, cx);
             self.active_tab_id = Some(tab_id);
         }
     }
@@ -380,17 +409,20 @@ impl DeskApp {
 
         if let Some(explicit_pty_id) = self.args.pty_id.clone() {
             self.clear_empty_placeholder(cx);
+            let attach_gen = self.alloc_pty_gen();
             let slot_key = session_id.map(|sid| format!("session:{sid}:tab-0"));
             let tab_id = self.alloc_tab(
                 short_pty_label(&explicit_pty_id),
                 slot_key.clone(),
                 true,
                 Some(explicit_pty_id.clone()),
+                attach_gen,
                 cx,
             );
             self.active_tab_id = Some(tab_id);
             let _ = self.backend.pty_cmd_tx.send(PtyCommand::AttachExisting {
                 tab_id,
+                attach_gen,
                 pty_id: explicit_pty_id,
                 slot_key,
                 session_id: session_id.map(str::to_string),
@@ -412,6 +444,7 @@ impl DeskApp {
                 }
             }
             if matched.is_empty()
+                && self.args.session_id.is_none()
                 && let Some(def) = all.get("default")
             {
                 let slot = session_id
@@ -424,11 +457,13 @@ impl DeskApp {
                 self.clear_empty_placeholder(cx);
                 for (ix, (slot_key, binding)) in matched.into_iter().enumerate() {
                     let save_default = ix == 0;
+                    let attach_gen = self.alloc_pty_gen();
                     let tab_id = self.alloc_tab(
                         short_pty_label(&binding.pty_id),
                         Some(slot_key.clone()),
                         save_default,
                         Some(binding.pty_id.clone()),
+                        attach_gen,
                         cx,
                     );
                     if ix == 0 {
@@ -436,6 +471,7 @@ impl DeskApp {
                     }
                     let _ = self.backend.pty_cmd_tx.send(PtyCommand::AttachExisting {
                         tab_id,
+                        attach_gen,
                         pty_id: binding.pty_id,
                         slot_key: Some(slot_key),
                         session_id: binding.session_id.or_else(|| session_id.map(str::to_string)),
@@ -454,16 +490,19 @@ impl DeskApp {
             && self.terminal_tabs[0].target_pty_id.is_none()
             && self.terminal_tabs[0].pane.read(cx).state.pty_id.is_none()
         {
+            let attach_gen = self.alloc_pty_gen();
             let tab_id = self.terminal_tabs[0].tab_id;
             let sid = self.active_session_id.clone();
             let slot_key = sid
                 .as_deref()
-                .map(|s| format!("session:{s}:tab-0"))
+                .map(|s| format!("session:{s}:tab-{tab_id}"))
                 .or_else(|| Some("default".to_string()));
+            self.terminal_tabs[0].attach_gen = attach_gen;
             self.terminal_tabs[0].slot_key = slot_key.clone();
             self.terminal_tabs[0].save_default = true;
             let _ = self.backend.pty_cmd_tx.send(PtyCommand::OpenNew {
                 tab_id,
+                attach_gen,
                 session_id: sid,
                 slot_key,
                 save_default: true,
@@ -474,14 +513,16 @@ impl DeskApp {
             return;
         }
 
-        let idx = self.terminal_tabs.len();
         let sid = self.active_session_id.clone();
-        let slot_key = sid.as_deref().map(|s| format!("session:{s}:tab-{idx}"));
-        let tab_id = self.alloc_tab(format!("PTY {}", idx + 1), slot_key.clone(), false, None, cx);
+        let next_id = self.next_tab_id;
+        let attach_gen = self.alloc_pty_gen();
+        let slot_key = sid.as_deref().map(|s| format!("session:{s}:tab-{next_id}"));
+        let tab_id = self.alloc_tab(format!("PTY {next_id}"), slot_key.clone(), false, None, attach_gen, cx);
         self.active_tab_id = Some(tab_id);
         self.center_mode = CenterMode::Terminal;
         let _ = self.backend.pty_cmd_tx.send(PtyCommand::OpenNew {
             tab_id,
+            attach_gen,
             session_id: sid,
             slot_key,
             save_default: false,
@@ -497,8 +538,10 @@ impl DeskApp {
             return;
         };
         let removed = self.terminal_tabs.remove(pos);
+        let attach_gen = self.alloc_pty_gen();
         let _ = self.backend.pty_cmd_tx.send(PtyCommand::DetachTab {
             tab_id,
+            attach_gen,
             remove_slot: removed.slot_key,
         });
         if self.active_tab_id == Some(tab_id) {
@@ -516,17 +559,21 @@ impl DeskApp {
         let Some(tab_id) = self.active_tab_id else {
             return;
         };
-        let Some(tab) = self.terminal_tabs.iter().find(|t| t.tab_id == tab_id) else {
+        let attach_gen = self.alloc_pty_gen();
+        let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.tab_id == tab_id) else {
             return;
         };
-        let _ = self.backend.pty_cmd_tx.send(PtyCommand::KillTab {
-            tab_id,
-            remove_slot: tab.slot_key.clone(),
-        });
+        tab.attach_gen = attach_gen;
+        let remove_slot = tab.slot_key.clone();
         tab.pane.update(cx, |pane, cx| {
             pane.state.conn_state = TerminalConnState::Disconnected;
             pane.state.attached = false;
             cx.notify();
+        });
+        let _ = self.backend.pty_cmd_tx.send(PtyCommand::KillTab {
+            tab_id,
+            attach_gen,
+            remove_slot,
         });
     }
 
@@ -547,22 +594,20 @@ impl DeskApp {
     }
 
     fn load_session_surfaces(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let scope_choice = self.diff_pane.update(cx, |pane, cx| {
-            pane.session_id = Some(sid.to_string());
-            pane.loading = true;
-            pane.error_message = None;
+            pane.begin_session_load(sid);
             cx.notify();
             pane.scope
         });
         self.thread_pane.update(cx, |pane, cx| {
-            pane.session_id = Some(sid.to_string());
-            pane.loading = true;
-            pane.error_message = None;
+            pane.begin_session_load(sid);
             cx.notify();
         });
         self.backend
-            .request_diff(sid.to_string(), to_proto_scope(scope_choice, None));
-        self.backend.request_thread(sid.to_string());
+            .request_diff(sid.to_string(), d_gen, to_proto_scope(scope_choice, None));
+        self.backend.request_thread(sid.to_string(), t_gen);
     }
 
     fn handle_backend_msg(
@@ -599,6 +644,12 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::RealtimeResynced => {
+                if let Some(sid) = self.active_session_id.clone() {
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(sid, t_gen);
+                }
+            }
             BackendMsg::SelectSession(sid) => {
                 let changed = self.active_session_id.as_deref() != Some(sid.as_str());
                 self.active_session_id = Some(sid.clone());
@@ -609,7 +660,8 @@ impl DeskApp {
                         self.bootstrap_terminal_tabs(Some(&sid), cx);
                     }
                 } else {
-                    self.backend.request_thread(sid);
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(sid, t_gen);
                 }
                 if self.center_mode == CenterMode::Inbox {
                     self.center_mode = CenterMode::Thread;
@@ -618,20 +670,27 @@ impl DeskApp {
             }
             BackendMsg::SessionTranscriptChanged(sid) => {
                 if self.active_session_id.as_deref() == Some(sid.as_str()) {
-                    self.backend.request_thread(sid);
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(sid, t_gen);
                 }
             }
-            BackendMsg::ThreadLoaded { session_id, result } => {
-                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+            BackendMsg::ThreadLoaded {
+                session_id,
+                generation,
+                result,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str())
+                    || generation != self.thread_gen.load(Ordering::Relaxed)
+                {
                     return;
                 }
                 match result {
                     Ok((title, status, items, raw_count)) => {
                         self.thread_pane.update(cx, |pane, cx| {
-                            pane.session_id = Some(session_id);
+                            pane.session_id = Some(session_id.clone());
                             pane.session_title = title;
                             pane.session_status = status;
-                            pane.set_items(items);
+                            pane.set_items(session_id, items);
                             pane.error_message = None;
                             cx.notify();
                         });
@@ -649,16 +708,25 @@ impl DeskApp {
                     }
                 }
             }
-            BackendMsg::MessageSent { session_id, result } => {
+            BackendMsg::MessageSent {
+                session_id,
+                draft,
+                result,
+            } => {
+                let is_active = self.active_session_id.as_deref() == Some(session_id.as_str());
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.sending = false;
                     if let Err(err) = &result {
+                        if is_active {
+                            pane.restore_failed_draft(&draft);
+                        }
                         pane.error_message = Some(err.clone());
                     }
                     cx.notify();
                 });
-                if result.is_ok() {
-                    self.backend.request_thread(session_id);
+                if result.is_ok() && is_active {
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(session_id, t_gen);
                 }
             }
             BackendMsg::InboxActionResult(result) => {
@@ -684,8 +752,7 @@ impl DeskApp {
                 | Ok(StartSessionOutcome::Joined { session_id }) => {
                     self.show_new_session_modal = false;
                     self.new_session_modal.update(cx, |m, _| {
-                        m.state.submitting = false;
-                        m.state.error_message = None;
+                        m.state.clear_after_submit();
                     });
                     self.active_session_id = Some(session_id.clone());
                     *session_slot.lock().expect("sid") = Some(session_id.clone());
@@ -724,16 +791,56 @@ impl DeskApp {
                     });
                 }
             },
-            BackendMsg::PtyConnecting { tab_id } => {
-                if let Some(tab) = self.terminal_tabs.iter().find(|t| t.tab_id == tab_id) {
+            BackendMsg::RetryTerminalTab(tab_id) => {
+                let attach_gen = self.alloc_pty_gen();
+                let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.tab_id == tab_id) else {
+                    return;
+                };
+                let Some(pty_id) = tab.target_pty_id.clone() else {
+                    tab.pane.update(cx, |pane, cx| {
+                        pane.state.conn_state = TerminalConnState::Error(
+                            "No target ptyId bound to this tab".to_string(),
+                        );
+                        cx.notify();
+                    });
+                    return;
+                };
+                tab.attach_gen = attach_gen;
+                let slot_key = tab.slot_key.clone();
+                let save_default = tab.save_default;
+                let session_id = self.active_session_id.clone();
+                tab.pane.update(cx, |pane, cx| {
+                    pane.state.reset_terminal();
+                    pane.state.conn_state = TerminalConnState::Connecting;
+                    cx.notify();
+                });
+                let _ = self.backend.pty_cmd_tx.send(PtyCommand::AttachExisting {
+                    tab_id,
+                    attach_gen,
+                    pty_id,
+                    slot_key,
+                    session_id,
+                    save_default,
+                });
+            }
+            BackendMsg::PtyConnecting { tab_id, attach_gen } => {
+                if let Some(tab) = self
+                    .terminal_tabs
+                    .iter()
+                    .find(|t| t.tab_id == tab_id && t.attach_gen == attach_gen)
+                {
                     tab.pane.update(cx, |pane, cx| {
                         pane.state.conn_state = TerminalConnState::Connecting;
                         cx.notify();
                     });
                 }
             }
-            BackendMsg::PtyAttachFailed { tab_id, error } => {
-                if let Some(tab) = self.terminal_tabs.iter().find(|t| t.tab_id == tab_id) {
+            BackendMsg::PtyAttachFailed { tab_id, attach_gen, error } => {
+                if let Some(tab) = self
+                    .terminal_tabs
+                    .iter()
+                    .find(|t| t.tab_id == tab_id && t.attach_gen == attach_gen)
+                {
                     tab.pane.update(cx, |pane, cx| {
                         pane.state.attached = false;
                         pane.state.conn_state = TerminalConnState::Error(error);
@@ -741,32 +848,66 @@ impl DeskApp {
                     });
                 }
             }
-            BackendMsg::PtyEvent { tab_id, event } => {
-                self.handle_pty_event(tab_id, event, cx);
+            BackendMsg::PtyEvent { tab_id, attach_gen, event } => {
+                self.handle_pty_event(tab_id, attach_gen, event, cx);
             }
-            BackendMsg::DiffLoaded { session_id, result } => match result {
-                Ok(diff) => {
-                    let (file_count, line_count) = self.diff_pane.update(cx, |pane, cx| {
-                        pane.session_id = Some(session_id);
-                        pane.apply_result(diff);
-                        let fc = pane.files.len();
-                        let lc = pane.line_count;
-                        cx.notify();
-                        (fc, lc)
-                    });
+            BackendMsg::PtyKillCompleted { tab_id, error } => {
+                if let Some(err) = error {
+                    if let Some(tab) = self.terminal_tabs.iter().find(|t| t.tab_id == tab_id) {
+                        tab.pane.update(cx, |pane, cx| {
+                            pane.state.conn_state = TerminalConnState::Error(err);
+                            cx.notify();
+                        });
+                    }
+                    return;
+                }
+                if let Some(pos) = self.terminal_tabs.iter().position(|t| t.tab_id == tab_id) {
+                    self.terminal_tabs.remove(pos);
+                    if self.active_tab_id == Some(tab_id) {
+                        self.active_tab_id = self.terminal_tabs.first().map(|t| t.tab_id);
+                    }
+                    self.ensure_placeholder_tab(cx);
                     self.bench
                         .lock()
                         .expect("bench")
-                        .mark_diff_loaded(file_count, line_count);
+                        .set_terminal_tab_count(self.terminal_tabs.len());
+                    cx.notify();
                 }
-                Err(err) => {
-                    self.diff_pane.update(cx, |pane, cx| {
-                        pane.loading = false;
-                        pane.error_message = Some(err);
-                        cx.notify();
-                    });
+            }
+            BackendMsg::DiffLoaded {
+                session_id,
+                generation,
+                result,
+            } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str())
+                    || generation != self.diff_gen.load(Ordering::Relaxed)
+                {
+                    return;
                 }
-            },
+                match result {
+                    Ok(diff) => {
+                        let (file_count, line_count) = self.diff_pane.update(cx, |pane, cx| {
+                            pane.apply_result(session_id, diff);
+                            let fc = pane.files.len();
+                            let lc = pane.line_count;
+                            cx.notify();
+                            (fc, lc)
+                        });
+                        if !self.diff_loaded_scheduled {
+                            self.diff_loaded_scheduled = true;
+                            self.pending_diff_loaded = Some((file_count, line_count));
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        self.diff_pane.update(cx, |pane, cx| {
+                            pane.loading = false;
+                            pane.error_message = Some(err);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -896,15 +1037,24 @@ impl DeskApp {
         });
 
         if state.snapshot.is_some() {
-            self.bench.lock().expect("bench").mark_task_list_ready(seq);
+            if !self.task_ready_scheduled {
+                self.task_ready_scheduled = true;
+                self.pending_task_ready_seq = Some(seq);
+            } else {
+                self.bench.lock().expect("bench").update_seq(seq);
+            }
         } else {
             self.bench.lock().expect("bench").update_seq(seq);
         }
         cx.notify();
     }
 
-    fn handle_pty_event(&mut self, tab_id: u64, event: PtyEvent, cx: &mut Context<Self>) {
-        let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.tab_id == tab_id) else {
+    fn handle_pty_event(&mut self, tab_id: u64, attach_gen: u64, event: PtyEvent, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .terminal_tabs
+            .iter_mut()
+            .find(|t| t.tab_id == tab_id && t.attach_gen == attach_gen)
+        else {
             return;
         };
         match event {
@@ -920,25 +1070,30 @@ impl DeskApp {
                     .expect("bench")
                     .mark_pty_attached(&pty_id, pid as i64, attached);
                 tab.pane.update(cx, |pane, cx| {
-                    pane.state.ime.cancel_composition();
+                    pane.state.reset_terminal();
                     pane.state.pty_id = Some(pty_id);
                     pane.state.pid = Some(pid as i64);
                     pane.state.attached = attached;
                     pane.state.conn_state = TerminalConnState::Attached;
-                    pane.state.exited_code = None;
                     cx.notify();
                 });
             }
             PtyEvent::Output { data, .. } => {
-                let visible_after = tab.pane.update(cx, |pane, cx| {
+                tab.pane.update(cx, |pane, cx| {
                     pane.state.feed_output(&data);
                     cx.notify();
-                    pane.state.visible_text()
                 });
-                let mut tracker = self.bench.lock().expect("bench");
-                let found = tracker.check_marker_in_text(&data)
-                    || tracker.check_marker_in_text(&visible_after);
-                tracker.mark_pty_output(found);
+                if self.bench_enabled
+                    && (!self.first_pty_output_marked || !self.pty_marker_marked)
+                {
+                    let mut tracker = self.bench.lock().expect("bench");
+                    let found = tracker.check_marker_in_text(&data);
+                    tracker.mark_pty_output(found);
+                    self.first_pty_output_marked = true;
+                    if found || tracker.is_marker_seen() {
+                        self.pty_marker_marked = true;
+                    }
+                }
             }
             PtyEvent::ScrollbackBoundary { .. } => {}
             PtyEvent::Exited { exit_code, .. } => {
@@ -966,10 +1121,11 @@ impl DeskApp {
 }
 
 fn short_pty_label(pty_id: &str) -> String {
-    if pty_id.len() <= 14 {
+    if pty_id.chars().count() <= 14 {
         pty_id.to_string()
     } else {
-        format!("{}…", &pty_id[..13])
+        let prefix: String = pty_id.chars().take(13).collect();
+        format!("{prefix}…")
     }
 }
 
@@ -1023,6 +1179,18 @@ impl Render for DeskApp {
         if self.pending_modal_focus {
             self.pending_modal_focus = false;
             self.new_session_modal.read(cx).focus_handle.focus(window);
+        }
+        if let Some(seq) = self.pending_task_ready_seq.take() {
+            let bench_ref = self.bench.clone();
+            window.on_next_frame(move |_, _| {
+                bench_ref.lock().expect("bench").mark_task_list_ready(seq);
+            });
+        }
+        if let Some((fc, lc)) = self.pending_diff_loaded.take() {
+            let bench_ref = self.bench.clone();
+            window.on_next_frame(move |_, _| {
+                bench_ref.lock().expect("bench").mark_diff_loaded(fc, lc);
+            });
         }
         let palette = ThemePalette::for_mode(self.theme_mode);
         let center_mode = self.center_mode;
@@ -1354,7 +1522,9 @@ impl Render for DeskApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
+                            .child({
+                                let (needs_fg, needs_bg, needs_border) =
+                                    palette.badge_colors(StatusTone::Needs);
                                 div()
                                     .id("topbar-inbox-pill")
                                     .px_2p5()
@@ -1362,28 +1532,28 @@ impl Render for DeskApp {
                                     .rounded_full()
                                     .cursor_pointer()
                                     .bg(if inbox_count > 0 {
-                                        palette.tint_bg(palette.needs)
+                                        needs_bg
                                     } else {
                                         rgb(palette.s2)
                                     })
                                     .border_1()
                                     .border_color(if inbox_count > 0 {
-                                        palette.tint_border(palette.needs)
+                                        needs_border
                                     } else {
                                         rgba(palette.line)
                                     })
                                     .text_color(if inbox_count > 0 {
-                                        rgb(palette.needs)
+                                        needs_fg
                                     } else {
-                                        rgb(palette.fg3)
+                                        gpui::Hsla::from(rgb(palette.fg3))
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.center_mode = CenterMode::Inbox;
                                         this.inbox_pane.read(cx).focus_handle.focus(window);
                                         cx.notify();
                                     }))
-                                    .child(format!("◉ 대기함 ({inbox_count})")),
-                            )
+                                    .child(format!("◉ 대기함 ({inbox_count})"))
+                            })
                             .child(
                                 div()
                                     .id("topbar-theme-btn")
@@ -1492,6 +1662,7 @@ impl Render for DeskApp {
 }
 
 fn main() -> Result<()> {
+    let app_started_at = Instant::now();
     let args = Args::parse();
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -1501,7 +1672,8 @@ fn main() -> Result<()> {
     );
 
     let resolved = resolve_connection_sync(&runtime, &args)?;
-    let bench = Arc::new(Mutex::new(BenchTracker::new(
+    let bench = Arc::new(Mutex::new(BenchTracker::start_from(
+        app_started_at,
         args.bench_report.clone(),
         args.pty_marker.clone(),
     )));
@@ -1575,7 +1747,10 @@ fn main() -> Result<()> {
             },
             move |window, cx| {
                 cx.activate(true);
-                bench_win.lock().expect("bench").mark_window_open();
+                let bench_for_frame = bench_win.clone();
+                window.on_next_frame(move |_, _| {
+                    bench_for_frame.lock().expect("bench").mark_window_open();
+                });
                 cx.new(|cx| {
                     DeskApp::new(
                         window,

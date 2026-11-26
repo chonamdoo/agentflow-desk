@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { sampleDeskMemory, summarizeSamples } from "./metrics.mjs";
+import { sampleDeskMemory, sanitizeHomePaths, summarizeSamples } from "./metrics.mjs";
 import {
   createSeededFixture,
   DESKTOP_DIR,
@@ -477,7 +477,7 @@ async function main() {
     };
 
     mkdirSync(dirname(outFile), { recursive: true });
-    writeFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`);
+    writeFileSync(outFile, `${JSON.stringify(sanitizeHomePaths(report), null, 2)}\n`);
     process.stdout.write(`Wrote P0 Electron benchmark to ${outFile}\n`);
   } finally {
     await fx.cleanup();

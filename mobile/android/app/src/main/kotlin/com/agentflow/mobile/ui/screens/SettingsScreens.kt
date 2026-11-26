@@ -51,6 +51,7 @@ import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.IncidentDraftRow
 import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.BudgetLevel
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -114,8 +115,8 @@ fun SettingsScreen(
                 subtitle = "결제·영구 삭제 승인과 전체 정지 해제에 필수",
                 trailing = {
                     when (keyRegistered) {
-                        true -> StatusPill("등록됨", tokens.done)
-                        false -> StatusPill("미등록", tokens.needs)
+                        true -> StatusPill("등록됨", StatusTone.DONE)
+                        false -> StatusPill("미등록", StatusTone.NEEDS)
                         null -> StatusPill("확인 중", tokens.fg3)
                     }
                 },
@@ -155,7 +156,7 @@ fun SettingsScreen(
                     title = "호스트",
                     subtitle = host.baseUrl.substringAfter("://"),
                     subtitleMono = true,
-                    trailing = { StatusPill(if (reachable) "연결됨" else "응답 없음", if (reachable) tokens.done else tokens.needs) },
+                    trailing = { StatusPill(if (reachable) "연결됨" else "응답 없음", if (reachable) StatusTone.DONE else StatusTone.NEEDS) },
                 )
             }
             item { SettingsRow(title = "권한 범위", subtitle = host.scope, subtitleMono = true, onClick = onOpenScope) }
@@ -266,12 +267,12 @@ fun UsageScreen(
                     DsCard {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(w.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                            val (text, color) = when {
-                                w.level == LimitLevel.LIMITED -> "한도 도달" to tokens.failed
-                                w.usedPercent != null -> "${w.usedPercent}% 사용" to if (w.level == LimitLevel.WARNING) tokens.needs else tokens.fg3
+                            val (text, textColor) = when {
+                                w.level == LimitLevel.LIMITED -> "한도 도달" to tokens.accessibleToneTextColor(StatusTone.FAILED)
+                                w.usedPercent != null -> "${w.usedPercent}% 사용" to if (w.level == LimitLevel.WARNING) tokens.accessibleToneTextColor(StatusTone.NEEDS) else tokens.fg3
                                 else -> "미관측" to tokens.fg3
                             }
-                            Text(text, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.accessibleToneTextColor(color))
+                            Text(text, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = textColor)
                         }
                         ProgressBar(
                             fraction = (w.usedPercent ?: 0) / 100f,
@@ -300,9 +301,9 @@ fun UsageScreen(
                             StatusPill(
                                 b.level.labelKo,
                                 when (b.level) {
-                                    BudgetLevel.OK -> tokens.done
-                                    BudgetLevel.WARNING -> tokens.needs
-                                    BudgetLevel.EXCEEDED -> tokens.failed
+                                    BudgetLevel.OK -> StatusTone.DONE
+                                    BudgetLevel.WARNING -> StatusTone.NEEDS
+                                    BudgetLevel.EXCEEDED -> StatusTone.FAILED
                                 },
                             )
                         }
@@ -411,7 +412,7 @@ private fun IncidentCard(row: IncidentDraftRow) {
     DsCard {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(row.draftId, style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg2)
-            StatusPill(row.statusLabel, if (row.isPrivate) tokens.failed else tokens.fg2)
+            if (row.isPrivate) StatusPill(row.statusLabel, StatusTone.FAILED) else StatusPill(row.statusLabel, tokens.fg2)
         }
         Text("${row.contractId} · ${row.reasonCode}", style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg)
         Text("${row.ownerRepoLabel} · 발생 ${row.occurrenceCount}건", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)

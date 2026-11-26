@@ -44,7 +44,7 @@ fun CardStateBadge(
 ) {
     val tokens = AgentFlowTokens.colors
     val toneColor = tokens.toneColor(state.tone)
-    val textColor = tokens.accessibleToneTextColor(toneColor)
+    val textColor = tokens.accessibleToneTextColor(state.tone)
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     Row(
         modifier = modifier
@@ -122,7 +122,7 @@ fun WaitingKindChip(
 ) {
     val tokens = AgentFlowTokens.colors
     val tone = tokens.toneColor(kind.tone)
-    val textColor = tokens.accessibleToneTextColor(tone)
+    val textColor = tokens.accessibleToneTextColor(kind.tone)
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     Row(
         modifier = modifier

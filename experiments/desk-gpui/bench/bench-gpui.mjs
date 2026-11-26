@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { sampleDeskMemory, summarizeSamples } from "./metrics.mjs";
+import { sampleDeskMemory, sanitizeHomePaths, summarizeSamples } from "./metrics.mjs";
 import {
   createSeededFixture,
   openFixedBenchPty,
@@ -674,7 +674,7 @@ async function main() {
     };
 
     mkdirSync(dirname(outFile), { recursive: true });
-    writeFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`);
+    writeFileSync(outFile, `${JSON.stringify(sanitizeHomePaths(report), null, 2)}\n`);
     process.stdout.write(`Wrote P1 GPUI benchmark to ${outFile}\n`);
     if (!e2eReattach.passed) {
       throw new Error("PTY reattach E2E verification failed!");

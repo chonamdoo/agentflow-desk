@@ -85,8 +85,17 @@ data class AgentFlowColors(
     val action: Color get() = fg
     val actionInk: Color get() = bg
 
-    fun accessibleToneTextColor(toneColor: Color): Color =
-        if (toneColor == idle || (!isDark && toneColor == needs)) fg2 else toneColor
+    fun accessibleToneTextColor(tone: StatusTone): Color = when {
+        tone == StatusTone.IDLE -> fg2
+        !isDark && tone in setOf(
+            StatusTone.RUNNING,
+            StatusTone.NEEDS,
+            StatusTone.DONE,
+            StatusTone.FAILED,
+            StatusTone.HUMAN,
+        ) -> fg2
+        else -> toneColor(tone)
+    }
 
     fun toneColor(tone: StatusTone): Color = when (tone) {
         StatusTone.IDLE -> idle

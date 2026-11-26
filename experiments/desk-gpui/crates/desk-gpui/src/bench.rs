@@ -28,20 +28,39 @@ pub struct BenchTracker {
     started_at: Instant,
     output_path: Option<PathBuf>,
     marker_needle: String,
+    marker_tail: String,
     pub report: BenchReport,
 }
 
 impl BenchTracker {
-    pub fn new(output_path: Option<PathBuf>, marker_needle: Option<String>) -> Self {
+    pub fn start_from(
+        started_at: Instant,
+        output_path: Option<PathBuf>,
+        marker_needle: Option<String>,
+    ) -> Self {
         Self {
-            started_at: Instant::now(),
+            started_at,
             output_path,
             marker_needle: marker_needle.unwrap_or_else(|| "AF_BENCH_MARKER_".to_string()),
+            marker_tail: String::new(),
             report: BenchReport {
                 pid: std::process::id(),
                 ..Default::default()
             },
         }
+    }
+
+    #[cfg(test)]
+    pub fn new(output_path: Option<PathBuf>, marker_needle: Option<String>) -> Self {
+        Self::start_from(Instant::now(), output_path, marker_needle)
+    }
+
+    pub fn has_output_path(&self) -> bool {
+        self.output_path.is_some()
+    }
+
+    pub fn is_marker_seen(&self) -> bool {
+        self.report.pty_marker_seen
     }
 
     pub fn elapsed_ms(&self) -> f64 {
@@ -99,23 +118,54 @@ impl BenchTracker {
         self.flush();
     }
 
-    pub fn mark_pty_output(&mut self, screen_or_chunk_has_marker: bool) {
-        if self.report.first_pty_output_ms.is_none() {
+    pub fn mark_pty_output(&mut self, chunk_has_marker: bool) {
+        let was_first = self.report.first_pty_output_ms.is_none();
+        if was_first {
             self.report.first_pty_output_ms = Some(self.elapsed_ms());
         }
-        if screen_or_chunk_has_marker {
+        let was_marker_seen = self.report.pty_marker_seen;
+        if chunk_has_marker {
             self.report.pty_marker_seen = true;
         }
-        self.flush();
+        if was_first || (!was_marker_seen && self.report.pty_marker_seen) {
+            self.flush();
+        }
     }
 
     pub fn check_marker_in_text(&mut self, text: &str) -> bool {
-        if text.contains(&self.marker_needle) {
-            self.report.pty_marker_seen = true;
+        if self.report.pty_marker_seen || self.marker_needle.is_empty() {
+            return self.report.pty_marker_seen;
+        }
+        let found = if text.contains(&self.marker_needle) {
             true
+        } else if !self.marker_tail.is_empty() {
+            let mut joined =
+                String::with_capacity(self.marker_tail.len() + text.len());
+            joined.push_str(&self.marker_tail);
+            joined.push_str(text);
+            joined.contains(&self.marker_needle)
         } else {
             false
+        };
+
+        let keep = self.marker_needle.len().saturating_sub(1);
+        if keep == 0 || found {
+            self.marker_tail.clear();
+        } else {
+            let mut combined =
+                String::with_capacity(self.marker_tail.len() + text.len());
+            combined.push_str(&self.marker_tail);
+            combined.push_str(text);
+            let tail_start = combined
+                .char_indices()
+                .rev()
+                .take(keep)
+                .last()
+                .map(|(ix, _)| ix)
+                .unwrap_or(0);
+            self.marker_tail = combined[tail_start..].to_string();
         }
+        found
     }
 
     pub fn mark_diff_loaded(&mut self, file_count: usize, line_count: usize) {
@@ -181,6 +231,35 @@ mod tests {
         assert_eq!(parsed.diff_file_count, 20);
         assert_eq!(parsed.diff_line_count, 10500);
         assert_eq!(parsed.snapshot_seq, Some(12));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flushes_marker_when_seen_on_later_or_split_output_chunk() {
+        let dir = std::env::temp_dir().join(format!(
+            "desk-gpui-bench-split-{}",
+            std::process::id()
+        ));
+        let path = dir.join("report.json");
+        let mut tracker = BenchTracker::new(Some(path.clone()), None);
+
+        let f1 = tracker.check_marker_in_text("prompt$ ");
+        tracker.mark_pty_output(f1);
+        let parsed1: BenchReport =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("r1")).expect("p1");
+        assert!(parsed1.first_pty_output_ms.is_some());
+        assert!(!parsed1.pty_marker_seen);
+
+        let f2 = tracker.check_marker_in_text("echo AF_BENCH_");
+        tracker.mark_pty_output(f2);
+        assert!(!tracker.is_marker_seen());
+
+        let f3 = tracker.check_marker_in_text("MARKER_split_ok\n");
+        tracker.mark_pty_output(f3);
+        let parsed3: BenchReport =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("r3")).expect("p3");
+        assert!(parsed3.pty_marker_seen);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

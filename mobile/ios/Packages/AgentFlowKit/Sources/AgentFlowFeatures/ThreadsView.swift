@@ -268,8 +268,8 @@ public struct BotLiveRunView: View {
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
                 }
                 .buttonStyle(.plain)
-                .opacity(draft.trimmingCharacters(in: .whitespaces).isEmpty ? 0.36 : 1.0)
-                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                .opacity(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.36 : 1.0)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityLabel("보내기")
             }
             .padding(.horizontal, AgentFlowSpace.u4)

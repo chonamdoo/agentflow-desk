@@ -35,6 +35,7 @@ pub struct DiffPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub session_id: Option<String>,
+    pub displayed_session_id: Option<String>,
     pub scope: DiffScopeChoice,
     pub selected_turn_id: Option<String>,
     pub turns: Vec<DiffTurn>,
@@ -59,6 +60,7 @@ impl DiffPane {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             session_id: None,
+            displayed_session_id: None,
             scope: initial_scope,
             selected_turn_id: None,
             turns: Vec::new(),
@@ -74,7 +76,23 @@ impl DiffPane {
         }
     }
 
-    pub fn apply_result(&mut self, result: DiffResult) {
+    pub fn begin_session_load(&mut self, sid: &str) {
+        let changed = self.session_id.as_deref() != Some(sid);
+        self.session_id = Some(sid.to_string());
+        if changed {
+            self.displayed_session_id = None;
+            self.files.clear();
+            self.rows.clear();
+            self.turns.clear();
+            self.line_count = 0;
+            self.selected_file_index = 0;
+            self.selected_turn_id = None;
+        }
+        self.loading = true;
+        self.error_message = None;
+    }
+
+    pub fn apply_result(&mut self, sid: String, result: DiffResult) {
         let rows = flatten_diff(&result);
         let mut first_row_by_file = vec![0usize; result.files.len()];
         let mut diff_lines = 0usize;
@@ -109,6 +127,7 @@ impl DiffPane {
         self.turns = result.turns;
         self.rows = rows;
         self.line_count = diff_lines;
+        self.displayed_session_id = Some(sid);
         self.selected_file_index = 0;
         self.loading = false;
         self.error_message = None;

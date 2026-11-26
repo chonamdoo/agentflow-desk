@@ -48,6 +48,7 @@ struct MockServerState {
     stop_requests: Vec<String>,
     archive_requests: Vec<(String, Value)>,
     search_requests: Vec<String>,
+    health_auth_headers: Vec<Option<String>>,
 }
 
 impl Default for MockServerState {
@@ -78,6 +79,7 @@ impl Default for MockServerState {
             stop_requests: Vec::new(),
             archive_requests: Vec::new(),
             search_requests: Vec::new(),
+            health_auth_headers: Vec::new(),
         }
     }
 }
@@ -166,6 +168,11 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
     let expected_auth = format!("Bearer {TEST_TOKEN}");
     let mut stream = reader.into_inner();
     if method == "GET" && path == "/api/health" {
+        state
+            .lock()
+            .await
+            .health_auth_headers
+            .push(headers.get("authorization").cloned());
         let _ = write_http_response(
             &mut stream,
             200,
@@ -880,6 +887,40 @@ async fn handle_pty_ws(
         return;
     }
 
+    if pty_id == "pty-stall-opened" {
+        while let Some(Ok(_)) = read.next().await {}
+        return;
+    }
+
+    if pty_id == "pty-loop-mismatch" {
+        let opened = format!(
+            "\u{0000}{{\"type\":\"opened\",\"ptyId\":\"{pty_id}\",\"pid\":4242,\"attached\":true}}"
+        );
+        let _ = write.send(Message::Text(opened.into())).await;
+        let hijacked = "\u{0000}{\"type\":\"opened\",\"ptyId\":\"pty-hijacked\",\"pid\":7777,\"attached\":false}";
+        let _ = write.send(Message::Text(hijacked.into())).await;
+        while let Some(Ok(_)) = read.next().await {}
+        return;
+    }
+
+    if pty_id == "pty-split-utf8" {
+        let opened = format!(
+            "\u{0000}{{\"type\":\"opened\",\"ptyId\":\"{pty_id}\",\"pid\":4242,\"attached\":true}}"
+        );
+        let _ = write.send(Message::Text(opened.into())).await;
+        let chunks: [&[u8]; 4] = [
+            b"\xED\x95",
+            b"\x9C\xEA\xB8",
+            b"\x80 \xED\x85\x8C",
+            b"\xEC\x8A\xA4\xED\x8A\xB8",
+        ];
+        for chunk in chunks {
+            let _ = write.send(Message::Binary(chunk.to_vec().into())).await;
+        }
+        let _ = write.close().await;
+        return;
+    }
+
     let opened = format!(
         "\u{0000}{{\"type\":\"opened\",\"ptyId\":\"{pty_id}\",\"pid\":4242,\"attached\":true}}"
     );
@@ -1292,9 +1333,10 @@ async fn unauthorized_requests_fail_explicitly() {
 #[tokio::test]
 async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
     let state = Arc::new(Mutex::new(MockServerState::default()));
-    let (url, _) = spawn_mock_server(state).await;
+    let (url, _) = spawn_mock_server(state.clone()).await;
     let parsed = url::Url::parse(&url).unwrap();
     let live_port = parsed.port().unwrap();
+    let live_pid = std::process::id();
 
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1309,7 +1351,7 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
     std::fs::write(
         home.join("server.json"),
         json!({
-            "pid": 12345,
+            "pid": live_pid,
             "port": live_port,
             "version": "0.7.7",
             "startedAt": "2026-11-26T09:00:00.000Z"
@@ -1323,7 +1365,7 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
 
     std::fs::write(home.join("install-token"), format!("{TEST_TOKEN}\n")).unwrap();
     let discovered = discover_local_desk(Some(&home)).await.unwrap();
-    assert_eq!(discovered.server_pid, 12345);
+    assert_eq!(discovered.server_pid, live_pid);
     assert_eq!(discovered.server_version, "0.7.7-test");
     assert_eq!(
         discovered.default_state_file,
@@ -1335,6 +1377,63 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
     let snap = client.get_snapshot().await.unwrap();
     assert_eq!(snap.seq, 10);
 
+    let health_calls_before_pid_reject = state.lock().await.health_auth_headers.len();
+    assert!(
+        state
+            .lock()
+            .await
+            .health_auth_headers
+            .iter()
+            .all(Option::is_none),
+        "GET /api/health must not send Authorization header"
+    );
+
+    std::fs::write(
+        home.join("server.json"),
+        json!({
+            "pid": 999_999_999u32,
+            "port": live_port,
+            "version": "0.7.7",
+            "startedAt": "2026-11-26T09:00:00.000Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dead_pid_err = discover_local_desk(Some(&home)).await.unwrap_err();
+    assert!(matches!(dead_pid_err, DeskError::Transport(_)));
+    assert_eq!(
+        state.lock().await.health_auth_headers.len(),
+        health_calls_before_pid_reject
+    );
+
+    #[cfg(unix)]
+    {
+        let uid_out = std::process::Command::new("id").arg("-u").output().unwrap();
+        let uid: u32 = String::from_utf8_lossy(&uid_out.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        if uid != 0 {
+            std::fs::write(
+                home.join("server.json"),
+                json!({
+                    "pid": 1u32,
+                    "port": live_port,
+                    "version": "0.7.7",
+                    "startedAt": "2026-11-26T09:00:00.000Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let foreign_pid_err = discover_local_desk(Some(&home)).await.unwrap_err();
+            assert!(matches!(foreign_pid_err, DeskError::Transport(_)));
+            assert_eq!(
+                state.lock().await.health_auth_headers.len(),
+                health_calls_before_pid_reject
+            );
+        }
+    }
+
     // Stale closed port must fail discovery without leaking token.
     let stale_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stale_port = stale_listener.local_addr().unwrap().port();
@@ -1342,7 +1441,7 @@ async fn discovery_validates_live_server_and_rejects_stale_or_missing() {
     std::fs::write(
         home.join("server.json"),
         json!({
-            "pid": 99999,
+            "pid": live_pid,
             "port": stale_port,
             "version": "0.7.7",
             "startedAt": "2026-11-26T09:00:00.000Z"
@@ -1660,4 +1759,82 @@ async fn search_transcripts_and_archive_session_roundtrip() {
             ("sess-1".to_string(), json!({ "force": true })),
         ]
     );
+}
+
+#[tokio::test]
+async fn pty_kill_then_drop_is_not_preempted_and_timeout_strict_attach_and_utf8_work() {
+    let state = Arc::new(Mutex::new(MockServerState::default()));
+    let (url, notify) = spawn_mock_server(state.clone()).await;
+    let cfg = DeskConfig::new(&url, TEST_TOKEN).unwrap();
+    let client = DeskClient::new(cfg).unwrap();
+
+    let (pty, _rx) = PtyClient::attach_existing(&client, "pty-kill-drop", 80, 24)
+        .await
+        .unwrap();
+    pty.kill().unwrap();
+    drop(pty);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if state.lock().await.pty_close_count >= 1 {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(50), notify.notified()).await;
+    }
+    assert_eq!(state.lock().await.pty_kill_count, 1);
+    assert_eq!(state.lock().await.pty_close_count, 1);
+
+    let timeout_err = PtyClient::attach_existing_with_timeout(
+        &client,
+        "pty-stall-opened",
+        80,
+        24,
+        Duration::from_millis(120),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        timeout_err,
+        DeskError::PtyAttachFailed { ref pty_id, .. } if pty_id == "pty-stall-opened"
+    ));
+
+    let (_pty_mismatch, mut mismatch_rx) =
+        PtyClient::attach_existing(&client, "pty-loop-mismatch", 80, 24)
+            .await
+            .unwrap();
+    let mut saw_error = false;
+    let mut saw_closed = false;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), mismatch_rx.recv())
+        .await
+        .unwrap()
+    {
+        match ev {
+            PtyEvent::Error { message } if message.contains("unexpected opened") => {
+                saw_error = true;
+            }
+            PtyEvent::Closed => {
+                saw_closed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_error && saw_closed);
+
+    let (_pty_utf8, mut utf8_rx) = PtyClient::attach_existing(&client, "pty-split-utf8", 80, 24)
+        .await
+        .unwrap();
+    let mut combined = String::new();
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), utf8_rx.recv())
+        .await
+        .unwrap()
+    {
+        match ev {
+            PtyEvent::Output { data, .. } => combined.push_str(&data),
+            PtyEvent::Closed => break,
+            _ => {}
+        }
+    }
+    assert_eq!(combined, "한글 테스트");
+    assert!(!combined.contains('\u{FFFD}'));
 }

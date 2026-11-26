@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { readProcessTable } from "./metrics.mjs";
 
 const BENCH_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(BENCH_DIR, "../../..");
@@ -26,8 +27,19 @@ export const WebSocketImpl = req("ws");
 export const electronBinary = req("electron");
 
 const activeChildren = new Set();
+const ownedPidsByHome = new Map();
 const activeTempDirs = new Set();
 let cleanupInstalled = false;
+
+export function registerOwnedPid(homeDir, pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+  let set = ownedPidsByHome.get(homeDir);
+  if (!set) {
+    set = new Set();
+    ownedPidsByHome.set(homeDir, set);
+  }
+  set.add(pid);
+}
 
 export function installProcessCleanup() {
   if (cleanupInstalled) return;
@@ -221,7 +233,14 @@ export async function startIsolatedServer(homeDir, opts = {}) {
     stdio: ["ignore", "pipe", "pipe"],
     env: isolatedEnv(homeDir, { ELECTRON_RUN_AS_NODE: "1" }),
   });
-  if (child.pid) activeChildren.add(child.pid);
+  if (child.pid) {
+    activeChildren.add(child.pid);
+    registerOwnedPid(homeDir, child.pid);
+    child.once("exit", () => {
+      activeChildren.delete(child.pid);
+      ownedPidsByHome.get(homeDir)?.delete(child.pid);
+    });
+  }
 
   const logs = [];
   child.stdout.on("data", (d) => logs.push(String(d)));
@@ -243,33 +262,71 @@ export async function startIsolatedServer(homeDir, opts = {}) {
   }
 }
 
-export function findProcessesMentioning(needle) {
-  const out = execFileSync("ps", ["-axo", "pid=,ppid=,command="], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-  });
-  const hits = [];
-  for (const line of out.split(/\r?\n/)) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
-    if (!m) continue;
-    const pid = Number(m[1]);
-    const ppid = Number(m[2]);
-    const command = m[3];
-    if (pid !== process.pid && command.includes(needle)) {
-      hits.push({ pid, ppid, command });
+/**
+ * Collect ONLY process IDs directly spawned by this harness or recorded in this
+ * isolated `homeDir` lockfiles (`server.json` / `runner.json`) whose live
+ * `ps` command/ppid strictly matches this isolated `homeDir`.
+ * Never sweeps arbitrary processes on the host.
+ */
+function collectOwnedHomeProcesses(homeDir, preLock, { stopRunner = true } = {}) {
+  const table = readProcessTable();
+  const currentLock = readHomeLock(homeDir);
+  const trackedPids = new Set(ownedPidsByHome.get(homeDir) ?? []);
+
+  const serverCandidates = new Set();
+  for (const pid of trackedPids) serverCandidates.add(pid);
+  if (preLock?.server?.pid) serverCandidates.add(preLock.server.pid);
+  if (currentLock?.server?.pid) serverCandidates.add(currentLock.server.pid);
+
+  const verifiedServers = [];
+  const verifiedServerPidSet = new Set();
+  for (const pid of serverCandidates) {
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    const info = table.byPid.get(pid);
+    if (!info) continue;
+    const matchesServer =
+      info.command.includes(homeDir) && info.command.includes("server.js");
+    if (matchesServer) {
+      verifiedServers.push(info);
+      verifiedServerPidSet.add(pid);
     }
   }
-  return hits;
+
+  const verifiedRunners = [];
+  if (stopRunner) {
+    const runnerCandidates = new Set();
+    if (preLock?.runner?.pid) runnerCandidates.add(preLock.runner.pid);
+    if (currentLock?.runner?.pid) runnerCandidates.add(currentLock.runner.pid);
+    for (const sPid of verifiedServerPidSet) {
+      for (const childPid of table.childrenOf.get(sPid) ?? []) {
+        runnerCandidates.add(childPid);
+      }
+    }
+    for (const pid of runnerCandidates) {
+      if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+      if (verifiedServerPidSet.has(pid)) continue;
+      const info = table.byPid.get(pid);
+      if (!info) continue;
+      const matchesRunner =
+        info.command.includes("runner.js") &&
+        (info.command.includes(homeDir) || verifiedServerPidSet.has(info.ppid));
+      if (matchesRunner) {
+        verifiedRunners.push(info);
+      }
+    }
+  }
+
+  return [...verifiedServers, ...verifiedRunners];
 }
 
 export async function stopProcessesForHome(homeDir, { stopRunner = true } = {}) {
-  const lock = readHomeLock(homeDir);
-  if (lock) {
+  const preLock = readHomeLock(homeDir);
+  if (preLock) {
     try {
-      await fetch(`${lock.url}/api/shutdown`, {
+      await fetch(`${preLock.url}/api/shutdown`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${lock.token}`,
+          authorization: `Bearer ${preLock.token}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({ stopRunner }),
@@ -280,27 +337,26 @@ export async function stopProcessesForHome(homeDir, { stopRunner = true } = {}) 
 
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
-    const remaining = findProcessesMentioning(homeDir);
-    const filtered = stopRunner
-      ? remaining
-      : remaining.filter((p) => !p.command.includes("runner.js"));
-    if (filtered.length === 0) return;
+    const remaining = collectOwnedHomeProcesses(homeDir, preLock, { stopRunner });
+    if (remaining.length === 0) {
+      ownedPidsByHome.delete(homeDir);
+      return;
+    }
     await sleep(100);
   }
 
-  for (const p of findProcessesMentioning(homeDir)) {
-    if (!stopRunner && p.command.includes("runner.js")) continue;
+  for (const p of collectOwnedHomeProcesses(homeDir, preLock, { stopRunner })) {
     try {
       process.kill(p.pid, "SIGTERM");
     } catch {}
   }
   await sleep(300);
-  for (const p of findProcessesMentioning(homeDir)) {
-    if (!stopRunner && p.command.includes("runner.js")) continue;
+  for (const p of collectOwnedHomeProcesses(homeDir, preLock, { stopRunner })) {
     try {
       process.kill(p.pid, "SIGKILL");
     } catch {}
   }
+  ownedPidsByHome.delete(homeDir);
 }
 
 /**

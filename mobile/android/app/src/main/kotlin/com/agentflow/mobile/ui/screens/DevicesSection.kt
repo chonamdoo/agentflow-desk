@@ -27,6 +27,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.PairedDevice
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.UiFormat
 
@@ -104,7 +105,7 @@ private fun DeviceCard(device: PairedDevice, nowMs: Long) {
                     color = tokens.fg3,
                 )
             }
-            if (device.isCurrent) StatusPill("현재", tokens.done)
+            if (device.isCurrent) StatusPill("현재", StatusTone.DONE)
         }
     }
 }

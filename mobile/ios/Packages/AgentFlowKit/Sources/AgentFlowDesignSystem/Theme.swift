@@ -62,12 +62,17 @@ public struct AgentFlowPalette: Sendable {
         return agents[clamped - 1]
     }
 
-    /// Status text colour that preserves WCAG >= 4.5:1 contrast (`idle` and light `needs` fall back to `fg2`).
+    /// Status text colour that preserves WCAG >= 4.5:1 contrast against the 15%-tinted pill over `s1`.
     public func badgeTextColor(for tone: StatusTone, isDark: Bool) -> Color {
-        if tone == .idle || (!isDark && tone == .needs) {
+        if isDark {
+            return tone == .idle ? fg2 : color(for: tone)
+        }
+        switch tone {
+        case .refusal, .sealed, .merged, .taint:
+            return color(for: tone)
+        case .running, .needs, .done, .failed, .idle, .human:
             return fg2
         }
-        return color(for: tone)
     }
 
     public static let dark = AgentFlowPalette(
@@ -203,6 +208,7 @@ public struct AchromaticPrimaryButtonStyle: ButtonStyle {
 
     public func makeBody(configuration: Configuration) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shadowColor = Color.black.opacity(colorScheme == .dark ? 0.34 : 0.07)
         configuration.label
             .font(AgentFlowFont.ui.weight(.semibold))
             .foregroundStyle(palette.actionInk)
@@ -211,13 +217,11 @@ public struct AchromaticPrimaryButtonStyle: ButtonStyle {
             .frame(maxWidth: .infinity, minHeight: 44)
             .background(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .fill(palette.action.opacity(isEnabled ? (configuration.isPressed ? 0.88 : 1.0) : 0.36))
-            )
-            .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.07),
-                radius: 2,
-                x: 0,
-                y: 1
+                    .fill(
+                        palette.action
+                            .opacity(isEnabled ? (configuration.isPressed ? 0.88 : 1.0) : 0.36)
+                            .shadow(.drop(color: shadowColor, radius: 2, x: 0, y: 1))
+                    )
             )
     }
 }
@@ -231,21 +235,21 @@ public struct SurfaceSecondaryButtonStyle: ButtonStyle {
     public func makeBody(configuration: Configuration) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+        let shadowColor = Color.black.opacity(colorScheme == .dark ? 0.34 : 0.07)
         configuration.label
             .font(AgentFlowFont.ui.weight(.semibold))
             .foregroundStyle(palette.fg)
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, 9)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(shape.fill(configuration.isPressed ? palette.s3 : palette.s2))
+            .background(
+                shape.fill(
+                    (configuration.isPressed ? palette.s3 : palette.s2)
+                        .shadow(.drop(color: shadowColor, radius: 2, x: 0, y: 1))
+                )
+            )
             .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl))
             .overlay(shape.strokeBorder(palette.line2, lineWidth: 1))
-            .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.07),
-                radius: 2,
-                x: 0,
-                y: 1
-            )
             .opacity(isEnabled ? 1.0 : 0.36)
     }
 }
@@ -311,20 +315,19 @@ public struct SurfaceCardModifier: ViewModifier {
     public func body(content: Content) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let shadowColor = elevated ? Color.black.opacity(colorScheme == .dark ? 0.34 : 0.07) : .clear
         content
-            .background(shape.fill(palette.s1))
+            .background(
+                shape.fill(
+                    palette.s1.shadow(.drop(color: shadowColor, radius: elevated ? 2 : 0, x: 0, y: elevated ? 1 : 0))
+                )
+            )
             .overlay {
                 if elevated {
                     TopHighlightOverlay(cornerRadius: cornerRadius, color: palette.hl)
                 }
             }
             .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
-            .shadow(
-                color: elevated ? Color.black.opacity(colorScheme == .dark ? 0.34 : 0.07) : .clear,
-                radius: elevated ? 2 : 0,
-                x: 0,
-                y: elevated ? 1 : 0
-            )
     }
 }
 

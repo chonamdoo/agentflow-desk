@@ -6,7 +6,7 @@ use serde::Serialize;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Request;
 
-use crate::config::DeskConfig;
+use crate::config::{DeskConfig, host_header_for_url, parse_loopback_http_url};
 use crate::error::DeskError;
 use crate::inbox::{DismissInboxResponse, InboxItem, RuntimeResponse};
 use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
@@ -53,14 +53,19 @@ pub struct DeskClient {
 impl DeskClient {
     /// Creates a new client bound to a validated loopback [`DeskConfig`].
     pub fn new(config: DeskConfig) -> Result<Self, DeskError> {
-        let http = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let http = build_loopback_http_client()?;
         Ok(Self { config, http })
+    }
+
+    /// Probes `GET /api/health` on a loopback URL without reading or sending a bearer token.
+    pub async fn probe_health(base_url: &str) -> Result<HealthResponse, DeskError> {
+        let base = parse_loopback_http_url(base_url)?;
+        let url = base
+            .join("api/health")
+            .map_err(|err| DeskError::InvalidConfig(format!("invalid health path: {err}")))?;
+        let host = host_header_for_url(&base)?;
+        let http = build_loopback_http_client()?;
+        get_unauthenticated_json(&http, url, &host).await
     }
 
     /// Returns the validated configuration.
@@ -68,9 +73,11 @@ impl DeskClient {
         &self.config
     }
 
-    /// Calls `GET /api/health` on the configured loopback server.
+    /// Calls `GET /api/health` on the configured loopback server without sending `Authorization`.
     pub async fn health(&self) -> Result<HealthResponse, DeskError> {
-        self.get_json("api/health").await
+        let url = self.config.http_url("api/health")?;
+        let host = self.config.host_header_value()?;
+        get_unauthenticated_json(&self.http, url, &host).await
     }
 
     /// Calls `GET /api/snapshot` with `Authorization: Bearer <token>`.
@@ -400,6 +407,31 @@ impl DeskClient {
 
         decode_json_response(response).await
     }
+}
+
+fn build_loopback_http_client() -> Result<Client, DeskError> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|err| DeskError::Transport(err.to_string()))
+}
+
+async fn get_unauthenticated_json<T: serde::de::DeserializeOwned>(
+    http: &Client,
+    url: url::Url,
+    host: &str,
+) -> Result<T, DeskError> {
+    let response = http
+        .get(url)
+        .header(HOST, host)
+        .send()
+        .await
+        .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+    decode_json_response(response).await
 }
 
 async fn decode_json_response<T: serde::de::DeserializeOwned>(

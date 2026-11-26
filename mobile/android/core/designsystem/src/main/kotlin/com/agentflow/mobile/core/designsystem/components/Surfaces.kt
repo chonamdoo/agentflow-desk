@@ -27,16 +27,18 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
@@ -47,23 +49,25 @@ import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.StatusTone
 
 fun Modifier.innerTopHighlight(
     highlightColor: Color,
     shape: Shape = RoundedCornerShape(AgentFlowRadius.lg),
     borderColor: Color? = null,
     borderWidth: Dp = 1.dp,
-): Modifier = clip(shape)
-    .drawWithContent {
-        drawContent()
-        val inset = borderWidth.toPx()
+): Modifier = drawWithContent {
+    drawContent()
+    val inset = borderWidth.toPx()
+    val path = Path().apply { addOutline(shape.createOutline(size, layoutDirection, this@drawWithContent)) }
+    clipPath(path) {
         drawRect(
             color = highlightColor,
             topLeft = Offset(0f, inset),
             size = Size(size.width, inset),
         )
     }
-    .let { if (borderColor != null) it.border(borderWidth, borderColor, shape) else it }
+}.let { if (borderColor != null) it.border(borderWidth, borderColor, shape) else it }
 
 @Composable
 fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? = null) {
@@ -202,6 +206,11 @@ fun NoticeBox(
             shape,
         )
     }
+    val resolvedTint = when (tone) {
+        NoticeTone.DANGER -> tokens.accessibleToneTextColor(StatusTone.FAILED)
+        NoticeTone.WARN -> tokens.accessibleToneTextColor(StatusTone.NEEDS)
+        NoticeTone.INFO -> tokens.fg2
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -210,7 +219,7 @@ fun NoticeBox(
             .padding(14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(resolvedIcon, null, tint = tokens.accessibleToneTextColor(color), modifier = Modifier.size(22.dp))
+        Icon(resolvedIcon, null, tint = resolvedTint, modifier = Modifier.size(22.dp))
         Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
             if (body.isNotBlank()) Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
@@ -278,16 +287,43 @@ fun SettingsRow(
 }
 
 @Composable
+fun StatusPill(text: String, tone: StatusTone, modifier: Modifier = Modifier) {
+    val tokens = AgentFlowTokens.colors
+    StatusPillInternal(
+        text = text,
+        containerTone = tokens.toneColor(tone),
+        textColor = tokens.accessibleToneTextColor(tone),
+        modifier = modifier,
+    )
+}
+
+@Composable
 fun StatusPill(text: String, color: Color, modifier: Modifier = Modifier) {
     val tokens = AgentFlowTokens.colors
+    val matchedTone = StatusTone.entries.firstOrNull { tokens.toneColor(it) == color }
+    StatusPillInternal(
+        text = text,
+        containerTone = color,
+        textColor = if (matchedTone != null) tokens.accessibleToneTextColor(matchedTone) else color,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun StatusPillInternal(
+    text: String,
+    containerTone: Color,
+    textColor: Color,
+    modifier: Modifier = Modifier,
+) {
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     Text(
         text,
         style = MaterialTheme.typography.labelLarge,
-        color = tokens.accessibleToneTextColor(color),
+        color = textColor,
         modifier = modifier
-            .background(color.copy(alpha = 0.14f), pillShape)
-            .border(1.dp, color.copy(alpha = 0.30f), pillShape)
+            .background(containerTone.copy(alpha = 0.15f), pillShape)
+            .border(1.dp, containerTone.copy(alpha = 0.30f), pillShape)
             .padding(horizontal = 10.dp, vertical = 4.dp),
     )
 }

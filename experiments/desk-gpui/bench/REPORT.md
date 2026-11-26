@@ -1,10 +1,10 @@
 # Issue #139 Benchmark Report: Electron Desk (P0) vs Rust + GPUI Thin Client (P1)
 
-**Generated:** 2026-11-26T11:17:36.288Z
+**Generated:** 2026-11-26T11:39:36.474Z
 **Host:** macOS 27.2.1 (26B131) · Apple M5 Pro (18 cores, 48 GB RAM)
 **Clients Compared:**
 - **P0 (Baseline):** Real `@codeden/desktop` (Electron 45.2.3) loading real built `@codeden/web` UI (`app/apps/desktop/dist`)
-- **P1 (Prototype):** `experiments/desk-gpui/target/release/desk-gpui` (7.84 MB release binary)
+- **P1 (Prototype):** `experiments/desk-gpui/target/release/desk-gpui` (8.01 MB release binary)
 - **Feature Subset:** Task/session list + Terminal PTY + Read-only Large Diff (embedded native browser / CDP excluded from both clients)
 
 ---
@@ -136,6 +136,9 @@
 3. **Terminal Input Echo Measurement Difference:** In Electron (P0), Playwright typed `echo AF_ECHO_...` into `.xterm-helper-textarea` and awaited `.xterm-rows` DOM update. Because macOS Accessibility keystroke injection is unavailable in headless/non-TCC CLI runs, P1 GPUI input echo was measured by sending `pty.input` to the runner while `desk-gpui` was attached over `/ws/pty` and timing until `desk-gpui` updated `alacritty_terminal`'s `visible_text()` and flushed `pty_marker_seen: true`. Both measure runner→WS→terminal-emulator-render round-trip, while P0 additionally includes local Chromium keyboard event dispatch.
 4. **Hide Dwell Duration:** Automated hide dwell was **~5.0 s** per run (`5001.22 ms` median P0, `5000.53 ms` median P1) — never claimed as 30 minutes. Electron's `RendererLifecycleController` idle recycle triggers after 30 minutes (`DEFAULT_IDLE_RECYCLE_MS`).
 5. **macOS TCC Permissions:** Screen Recording TCC permission for `screencapture` was not granted in this session (reported by `@gpui-ui`); `System Events` window-hiding succeeded in 10/10 P1 GPUI runs, and `desk-gpui` Metal window launch and rendering were verified via GPUI `window_open_ms` telemetry and `phys_footprint`/RSS measurements.
+6. **Exact Start/End Measurement Points:**
+   - **P0 Electron (`bench-electron.mjs`):** `performance.now()` starts right before Playwright `_electron.launch(...)` and stops when `firstWindow()` resolves (`warmFirstWindowMs`), `[data-project-id="bench-proj-01"] button[aria-expanded]` is visible (`warmInteractiveMs`), session click → all 20 `[data-file]` diff cards have `height > 20` (`largeDiffOpenMs`), Terminal tab click → `.xterm-rows` non-empty output (`terminalFirstOutputMs`), and `.xterm-helper-textarea` typing → `.xterm-rows` DOM match (`terminalInputEchoMs`).
+   - **GPUI P1–P3 vs P4 (post-review parity):** Earlier P1–P3 runs started GPUI timing after initial HTTP discovery / `BenchTracker::new()` before frame commit. P4 post-review `desk-gpui` starts `BenchTracker::start_from(Instant::now(), ...)` at the first line of `main()` (including CLI parsing and connection/health discovery) and records `window_open_ms`, `task_list_ready_ms`, and `diff_loaded_ms` inside `window.on_next_frame(...)` after `cx.notify()` so GPUI reflects full startup + post-render frame commit parity. (`bench-gpui.mjs` additionally records outer wall-clock `wallToReadyMs` and `relaunchRestoreMs` from Node `spawn()`.)
 
 ---
 
@@ -155,7 +158,7 @@ The following checks require an interactive human desktop session on macOS and w
 
 ## 8. P2 Daily-Driver Non-Regression Comparison (P0 Electron vs P1 GPUI vs P2 GPUI, n = 10 runs)
 
-P2 adds zero-flag `AFDESK_HOME` auto-discovery, live `ThreadPane` transcript + `POST /api/sessions/:id/messages` composer + interrupt, and multi-tab PTY terminal bar (`+ New Terminal` / detach-only tab close). Binary size: **7.84 MB**.
+P2 adds zero-flag `AFDESK_HOME` auto-discovery, live `ThreadPane` transcript + `POST /api/sessions/:id/messages` composer + interrupt, and multi-tab PTY terminal bar (`+ New Terminal` / detach-only tab close). Binary size: **8.01 MB**.
 
 | Metric | P0 Electron (Median) | P1 GPUI (Median) | P2 GPUI (Median) | P2 vs P1 | P2 vs P0 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -170,14 +173,14 @@ P2 adds zero-flag `AFDESK_HOME` auto-discovery, live `ThreadPane` transcript + `
 ### P2 Automated Daily-Driver E2E Checks (`bench-p2-e2e.mjs`)
 - **Overall Status:** **PASS**
 - **Zero-flag `AFDESK_HOME` Auto-Discovery:** `passed=true`, `auto_discovered=true`, `task_list_ready_ms=166.73`, `thread_item_count=2`, `diff_file_count=20`.
-- **Thread Message Send & Reload:** `passed=true` (`beforeItems=2` → `afterItems=7`, `turns=1` → `2`, GPUI reload `thread_item_count=7`).
+- **Thread Message Send & Reload (Server API Mutation + GPUI Initial-Load Verification, no GUI click):** `passed=true` (`POST /api/sessions/:id/messages` persisted `beforeItems=2` → `afterItems=7`, `turns=1` → `2`, then freshly launched GPUI loaded `thread_item_count=7`).
 - **Zero-flag Window-Close & Relaunch PTY Reattach:** `passed=true` (PID 63670 killed → PID 63695 zero-flag relaunched via `gpui-pty-bindings.json` to `ptyId=bench-pty-fixed-01`, `runnerPtyPid=63666`, pre/post markers `1`/`1`, negative invalid-`ptyId` check `passed=true`).
 
 ---
 
 ## 9. P3 Daily-Driver Non-Regression Comparison (P0 Electron vs P1 GPUI vs P2 GPUI vs P3 GPUI, n = 10 runs)
 
-P3 adds the live `InboxPane` (`Cmd+5`, approvals/questions/dismiss/resolve with `af:` read-only guard), `NewSessionModal` (`Cmd+N`, Korean IME composer + conflict resolution), Stop button, and the unsigned macOS `AgentFlow Desk GPUI.app` bundle + `launch-real-desk.sh`. Binary size: **7.84 MB**.
+P3 adds the live `InboxPane` (`Cmd+5`, approvals/questions/dismiss/resolve with `af:` read-only guard), `NewSessionModal` (`Cmd+N`, Korean IME composer + conflict resolution), Stop button, and the unsigned macOS `AgentFlow Desk GPUI.app` bundle + `launch-real-desk.sh`. Binary size: **8.01 MB**.
 
 | Metric | P0 Electron (Median) | P1 GPUI (Median) | P2 GPUI (Median) | P3 GPUI (Median) | P3 vs P2 | P3 vs P0 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -192,29 +195,30 @@ P3 adds the live `InboxPane` (`Cmd+5`, approvals/questions/dismiss/resolve with 
 ### P3 Automated Daily-Driver E2E Checks (`bench-p3-e2e.mjs`)
 - **Overall Status:** **PASS**
 - **Zero-flag `AFDESK_HOME` + INBOX + PTY:** `passed=true`, `auto_discovered=true`, `inbox_open_count=2`, `thread_item_count=2`, `diff_file_count=20`, `pty_attached=true`.
-- **New Session & Inbox Dismiss:** `passed=true` (`sessions=6` → `7`, `inbox=2` → `1`, GPUI `inbox_open_count=1`).
-- **PTY Reattach & Negative Invalid-`ptyId`:** `passed=true` (PID 9978 killed → PID 10053 zero-flag relaunched to `ptyId=bench-pty-fixed-01`, `runnerPtyPid=9856`, pre/post markers `1`/`1`, negative check `passed=true`).
+- **New Session & Inbox Dismiss (Server API Mutation + GPUI Initial-Load Verification, no GUI button click):** `passed=true` (`POST /api/sessions` `sessions=6` → `7`, `POST /api/inbox/dismiss` `inbox=2` → `1`, then freshly launched GPUI loaded `inbox_open_count=1`).
+- **PTY Reattach & Negative Invalid-`ptyId`:** `passed=true` (PID 65608 killed → PID 65678 zero-flag relaunched to `ptyId=bench-pty-fixed-01`, `runnerPtyPid=65537`, pre/post markers `1`/`1`, negative check `passed=true`).
 - **macOS `.app` Bundle Smoke:** `passed=true` (`--help` exited 0, zero-flag `auto_discovered=true`, `inbox_open_count=1`, `diff_file_count=20`).
 
 ---
 
 ## 10. P4 AgentFlow v2 Design Sync Non-Regression Comparison (P0 Electron vs P1 vs P2 vs P3 vs P4 AgentFlow v2 GPUI, n = 10 runs)
 
-P4 applies the AgentFlow v2 visual design system (Warm Charcoal Dark + Warm Stone Light themes, `Cmd+K` Korean-IME-safe quick filter, status badges with glyphs, card hierarchy fixes, and macOS `AppIcon.icns` bundle). Binary size: **7.84 MB**.
+P4 applies the AgentFlow v2 visual design system (Warm Charcoal Dark + Warm Stone Light themes, `Cmd+K` Korean-IME-safe quick filter, status badges with glyphs, card hierarchy fixes, and macOS `AppIcon.icns` bundle). Binary size: **8.01 MB**.
 
 | Metric | P0 Electron | P1 GPUI | P2 GPUI | P3 GPUI | P4 v2 GPUI | P4 vs P3 | P4 vs P0 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Warm startup → window open | 268.81 ms | 81.74 ms | 91.51 ms | 123.08 ms | 85.46 ms | -30.6% | -68.2% |
-| Warm startup → task-list interactive | 446.3 ms | 134.31 ms | 142.51 ms | 194.99 ms | 144.74 ms | -25.8% | -67.6% |
-| Large diff open (20 files, 5,400+ lines) | 1538.22 ms | 303.36 ms | 331.21 ms | 463.98 ms | 314.33 ms | -32.3% | -79.6% |
-| Terminal first output | 911.67 ms | 135.43 ms | 150.36 ms | 200.05 ms | 149.94 ms | -25% | -83.6% |
-| Terminal input echo | 58.52 ms | 17.7 ms | 17.02 ms | 18.15 ms | 18.55 ms | +2.2% | -68.3% |
-| Active Desktop Client RSS (`ps`) | 1245.61 MB | 106.71 MB | 107.64 MB | 110.64 MB | 111.21 MB | +0.5% | -91.1% |
-| Active Desktop Client `phys_footprint` | 1246.74 MB | 192.92 MB | 196.58 MB | 198.51 MB | 198.41 MB | -0.1% | -84.1% |
+| Warm startup → window open | 268.81 ms | 81.74 ms | 91.51 ms | 123.08 ms | 109.33 ms | -11.2% | -59.3% |
+| Warm startup → task-list interactive | 446.3 ms | 134.31 ms | 142.51 ms | 194.99 ms | 189.23 ms | -3% | -57.6% |
+| Large diff open (20 files, 5,400+ lines) | 1538.22 ms | 303.36 ms | 331.21 ms | 463.98 ms | 338.23 ms | -27.1% | -78% |
+| Terminal first output | 911.67 ms | 135.43 ms | 150.36 ms | 200.05 ms | 147.21 ms | -26.4% | -83.9% |
+| Terminal input echo | 58.52 ms | 17.7 ms | 17.02 ms | 18.15 ms | 18.03 ms | -0.7% | -69.2% |
+| Active Desktop Client RSS (`ps`) | 1245.61 MB | 106.71 MB | 107.64 MB | 110.64 MB | 111.76 MB | +1% | -91% |
+| Active Desktop Client `phys_footprint` | 1246.74 MB | 192.92 MB | 196.58 MB | 198.51 MB | 198.93 MB | +0.2% | -84% |
 
 ### P4 v2 Automated E2E Verification (`bench-p3-e2e.mjs`)
 - **Overall Status:** **PASS**
 - **Zero-flag `AFDESK_HOME` + INBOX + PTY:** `passed=true`, `auto_discovered=true`, `inbox_open_count=2`, `thread_item_count=2`, `diff_file_count=20`, `pty_attached=true`.
-- **New Session & Inbox Dismiss:** `passed=true` (`sessions=6` → `7`, `inbox=2` → `1`).
-- **PTY Reattach & Negative Invalid-`ptyId`:** `passed=true` (PID 54922 killed → PID 54994 zero-flag relaunched to `ptyId=bench-pty-fixed-01`, `runnerPtyPid=54805`, pre/post markers `1`/`1`, negative check `passed=true`).
-- **macOS `.app` Bundle Smoke:** `passed=true` (`--help` exited 0, zero-flag `auto_discovered=true`, `inbox_open_count=1`, `diff_file_count=20`).
+- **New Session & Inbox Dismiss (Server API Mutation + GPUI Initial-Load Verification, no GUI button click):** `passed=true` (`POST /api/sessions` `sessions=6` → `7`, `POST /api/inbox/dismiss` `inbox=2` → `1`, then freshly launched GPUI loaded `inbox_open_count=1`).
+- **PTY Reattach & Negative Invalid-`ptyId`:** `passed=true` (PID 94697 killed → PID 94781 zero-flag relaunched to `ptyId=bench-pty-fixed-01`, `runnerPtyPid=94388`, pre/post markers `1`/`1`, negative check `passed=true`).
+- **CLI `--help` Token Redaction (`DESK_TOKEN` hidden):** `passed=true` (`exitedZero=true`, `tokenRedacted=true`).
+- **macOS `.app` Bundle Smoke:** `passed=true` (`--help` exited 0, `helpTokenRedacted=true`, zero-flag `auto_discovered=true`, `inbox_open_count=1`, `diff_file_count=20`).

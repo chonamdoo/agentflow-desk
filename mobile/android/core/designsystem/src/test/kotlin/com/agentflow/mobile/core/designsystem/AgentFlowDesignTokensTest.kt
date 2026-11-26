@@ -1,11 +1,15 @@
 package com.agentflow.mobile.core.designsystem
 
 import androidx.compose.ui.graphics.Color
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.StatusTone
+import kotlin.math.pow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentFlowDesignTokensTest {
@@ -86,10 +90,19 @@ class AgentFlowDesignTokensTest {
 
     @Test
     fun avoidsLowContrastStatusColorsOnBodyText() {
-        assertEquals(AgentFlowDarkColors.fg2, AgentFlowDarkColors.accessibleToneTextColor(AgentFlowDarkColors.idle))
-        assertEquals(AgentFlowDarkColors.needs, AgentFlowDarkColors.accessibleToneTextColor(AgentFlowDarkColors.needs))
-        assertEquals(AgentFlowLightColors.fg2, AgentFlowLightColors.accessibleToneTextColor(AgentFlowLightColors.idle))
-        assertEquals(AgentFlowLightColors.fg2, AgentFlowLightColors.accessibleToneTextColor(AgentFlowLightColors.needs))
+        assertEquals(AgentFlowDarkColors.fg2, AgentFlowDarkColors.accessibleToneTextColor(StatusTone.IDLE))
+        assertEquals(AgentFlowDarkColors.needs, AgentFlowDarkColors.accessibleToneTextColor(StatusTone.NEEDS))
+        assertEquals(AgentFlowLightColors.fg2, AgentFlowLightColors.accessibleToneTextColor(StatusTone.IDLE))
+        assertEquals(AgentFlowLightColors.fg2, AgentFlowLightColors.accessibleToneTextColor(StatusTone.NEEDS))
+        assertEquals(AgentFlowLightColors.fg2, AgentFlowLightColors.accessibleToneTextColor(StatusTone.DONE))
+
+        for (palette in listOf(AgentFlowDarkColors, AgentFlowLightColors)) {
+            for (tone in StatusTone.entries) {
+                val pillBg = blendOver(palette.toneColor(tone), palette.s1, 0.15f)
+                val ratio = wcagContrast(palette.accessibleToneTextColor(tone), pillBg)
+                assertTrue("Expected >= 4.5:1 contrast for $tone (isDark=${palette.isDark}), got $ratio", ratio >= 4.5)
+            }
+        }
     }
 
     @Test
@@ -97,5 +110,28 @@ class AgentFlowDesignTokensTest {
         assertEquals(11, CardState.entries.size)
         assertEquals(11, CardState.entries.map { it.glyph }.toSet().size)
         assertEquals(11, CardState.entries.map { it.labelKo }.toSet().size)
+    }
+
+    private fun blendOver(fg: Color, bg: Color, alpha: Float): Color = Color(
+        red = alpha * fg.red + (1f - alpha) * bg.red,
+        green = alpha * fg.green + (1f - alpha) * bg.green,
+        blue = alpha * fg.blue + (1f - alpha) * bg.blue,
+        alpha = 1f,
+    )
+
+    private fun relativeLuminance(c: Color): Double {
+        fun lin(v: Float): Double {
+            val d = v.toDouble()
+            return if (d <= 0.04045) d / 12.92 else ((d + 0.055) / 1.055).pow(2.4)
+        }
+        return 0.2126 * lin(c.red) + 0.7152 * lin(c.green) + 0.0722 * lin(c.blue)
+    }
+
+    private fun wcagContrast(a: Color, b: Color): Double {
+        val la = relativeLuminance(a)
+        val lb = relativeLuminance(b)
+        val hi = maxOf(la, lb)
+        val lo = minOf(la, lb)
+        return (hi + 0.05) / (lo + 0.05)
     }
 }

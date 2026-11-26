@@ -1,9 +1,32 @@
 import { execFile, execFileSync } from "node:child_process";
-import { platform } from "node:os";
+import { homedir, platform } from "node:os";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const BYTES_PER_MIB = 1024 * 1024;
+const USER_HOME_DIR = homedir();
+
+/**
+ * Recursively sanitize local user home directory paths (`/Users/<user>/...` -> `$HOME/...`)
+ * in strings, arrays, and plain objects before persisting benchmark artifacts.
+ */
+export function sanitizeHomePaths(value) {
+  if (!USER_HOME_DIR || USER_HOME_DIR === "/") return value;
+  if (typeof value === "string") {
+    return value.replaceAll(USER_HOME_DIR, "$HOME");
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeHomePaths(item));
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = sanitizeHomePaths(v);
+    }
+    return out;
+  }
+  return value;
+}
 
 export function toMb(bytes) {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return null;
@@ -204,7 +227,7 @@ export async function sampleDeskMemory({
       rssMb: toMb(info.rssBytes),
       physFootprintBytes: fp,
       physFootprintMb: toMb(fp),
-      command: info.command.slice(0, 180),
+      command: sanitizeHomePaths(info.command).slice(0, 180),
     });
   }
 

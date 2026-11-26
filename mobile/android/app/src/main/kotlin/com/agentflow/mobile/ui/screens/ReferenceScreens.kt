@@ -44,6 +44,7 @@ import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.ui.components.BotAvatar
@@ -212,7 +213,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.badges() {
 
 private fun androidx.compose.foundation.lazy.LazyListScope.buttons() {
     item { ScreenTitle("버튼·결과 코드") }
-    item { StatusPill("낙관적 표시 금지", AgentFlowTokens.colors.needs) }
+    item { StatusPill("낙관적 표시 금지", StatusTone.NEEDS) }
     item {
         Text(
             "모바일은 네트워크 왕복이 끼므로 이 상태가 데스크톱보다 자주 보입니다.",
@@ -223,7 +224,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.buttons() {
     item { PhasedActionButton("승인", ButtonPhase.IDLE, {}, Modifier.fillMaxWidth()) }
     item { PhasedActionButton("승인", ButtonPhase.SUBMITTING, {}, Modifier.fillMaxWidth()) }
     item { PhasedActionButton("승인", ButtonPhase.WAITING_SNAPSHOT, {}, Modifier.fillMaxWidth()) }
-    item { StatusPill("busy · 잠시 후 다시", AgentFlowTokens.colors.refusal) }
+    item { StatusPill("busy · 잠시 후 다시", StatusTone.REFUSAL) }
     item { SectionLabel("종료 코드") }
     item {
         val tokens = AgentFlowTokens.colors
@@ -233,7 +234,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.buttons() {
                     Text(
                         code.code.toString(),
                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                        color = tokens.accessibleToneTextColor(tokens.toneColor(code.tone)),
+                        color = tokens.accessibleToneTextColor(code.tone),
                         modifier = Modifier.width(28.dp),
                     )
                     Text(code.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)

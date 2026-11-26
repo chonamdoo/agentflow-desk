@@ -112,20 +112,30 @@ pub async fn discover_local_desk(explicit_home: Option<&Path>) -> Result<Discove
             lock_path.display()
         )));
     }
+    if lock.pid == 0 {
+        return Err(DeskError::Transport(format!(
+            "invalid server PID 0 in {}",
+            lock_path.display()
+        )));
+    }
+
+    let pid = lock.pid;
+    tokio::task::spawn_blocking(move || verify_server_pid_owned(pid))
+        .await
+        .map_err(|err| DeskError::Transport(format!("failed to verify server PID {pid}: {err}")))??;
 
     let base_url = format!("http://127.0.0.1:{}", lock.port);
-    let token_path = home_dir.join("install-token");
-    let default_state_file = home_dir.join(DEFAULT_BINDINGS_FILENAME);
-    let config = DeskConfig::from_token_file(&base_url, &token_path)?
-        .with_pty_bindings_path(&default_state_file)?;
-
-    let client = DeskClient::new(config.clone())?;
-    let health = client.health().await?;
+    let health = DeskClient::probe_health(&base_url).await?;
     if !health.ok {
         return Err(DeskError::Transport(format!(
             "Desk server at {base_url} reported ok=false"
         )));
     }
+
+    let token_path = home_dir.join("install-token");
+    let default_state_file = home_dir.join(DEFAULT_BINDINGS_FILENAME);
+    let config = DeskConfig::from_token_file(&base_url, &token_path)?
+        .with_pty_bindings_path(&default_state_file)?;
 
     Ok(DiscoveredDesk {
         config,
@@ -151,4 +161,52 @@ fn absolutize(path: &Path) -> Result<PathBuf, DeskError> {
     } else {
         Ok(std::env::current_dir()?.join(path))
     }
+}
+
+#[cfg(unix)]
+fn verify_server_pid_owned(pid: u32) -> Result<(), DeskError> {
+    let self_uid_out = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map_err(|err| DeskError::Transport(format!("failed to resolve current uid: {err}")))?;
+    if !self_uid_out.status.success() {
+        return Err(DeskError::Transport(
+            "failed to resolve current uid via `id -u`".to_string(),
+        ));
+    }
+    let self_uid: u32 = String::from_utf8_lossy(&self_uid_out.stdout)
+        .trim()
+        .parse()
+        .map_err(|err| DeskError::Transport(format!("invalid current uid output: {err}")))?;
+
+    let ps_out = std::process::Command::new("ps")
+        .args(["-o", "uid=", "-p", &pid.to_string()])
+        .output()
+        .map_err(|err| DeskError::Transport(format!("failed to inspect server PID {pid}: {err}")))?;
+    if !ps_out.status.success() {
+        return Err(DeskError::Transport(format!(
+            "Desk server PID {pid} is not running"
+        )));
+    }
+    let uid_text = String::from_utf8_lossy(&ps_out.stdout);
+    let trimmed_uid = uid_text.trim();
+    if trimmed_uid.is_empty() {
+        return Err(DeskError::Transport(format!(
+            "Desk server PID {pid} is not running"
+        )));
+    }
+    let proc_uid: u32 = trimmed_uid.parse().map_err(|err| {
+        DeskError::Transport(format!("invalid process uid for PID {pid}: {err}"))
+    })?;
+    if proc_uid != self_uid {
+        return Err(DeskError::Transport(format!(
+            "Desk server PID {pid} is owned by uid {proc_uid}, expected {self_uid}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_server_pid_owned(_pid: u32) -> Result<(), DeskError> {
+    Ok(())
 }

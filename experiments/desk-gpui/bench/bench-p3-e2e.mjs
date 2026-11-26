@@ -1,8 +1,9 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sanitizeHomePaths } from "./metrics.mjs";
 import {
   createSeededFixture,
   openFixedBenchPty,
@@ -258,6 +259,8 @@ async function runNewSessionAndInboxDismissCheck(gpuiBin, fx, srv) {
       report.inbox_open_count === afterInbox;
     return {
       passed,
+      verificationScope: "server_api_mutation_plus_gpui_initial_load",
+      simulatedUiInteractions: false,
       beforeSessions,
       afterSessions: afterCreateSnap.sessions?.length ?? 0,
       createdSessionId: createBody.sessionId ?? null,
@@ -408,12 +411,41 @@ async function runPtyReattachAndNegativeCheck(gpuiBin, fx, fixedPty) {
   };
 }
 
+async function runCliHelpTokenRedactionCheck(gpuiBin) {
+  const secretToken = "secret_test_token";
+  const res = spawnSync(gpuiBin, ["--help"], {
+    encoding: "utf8",
+    timeout: 5000,
+    env: {
+      ...process.env,
+      DESK_TOKEN: secretToken,
+    },
+  });
+  const stdout = res.stdout ?? "";
+  const stderr = res.stderr ?? "";
+  const exitedZero = res.status === 0;
+  const hasExpectedFlags = stdout.includes("--home") && stdout.includes("--token");
+  const tokenRedacted = !stdout.includes(secretToken) && !stderr.includes(secretToken);
+  return {
+    passed: exitedZero && hasExpectedFlags && tokenRedacted,
+    exitedZero,
+    hasExpectedFlags,
+    tokenRedacted,
+  };
+}
+
 async function runMacAppBundleCheck(appBin, fx) {
+  const secretToken = "secret_test_token";
   const helpOut = execFileSync(appBin, ["--help"], {
     encoding: "utf8",
     timeout: 5000,
+    env: {
+      ...process.env,
+      DESK_TOKEN: secretToken,
+    },
   });
-  const helpOk = helpOut.includes("--home") && helpOut.includes("--bench-report");
+  const helpTokenRedacted = !helpOut.includes(secretToken);
+  const helpOk = helpOut.includes("--home") && helpOut.includes("--bench-report") && helpTokenRedacted;
 
   const reportPath = join(fx.baseDir, "p3-app-bundle-smoke.json");
   const proc = spawnGpuiWithEnv(
@@ -438,6 +470,7 @@ async function runMacAppBundleCheck(appBin, fx) {
       passed,
       appBinary: appBin,
       helpExitedZero: helpOk,
+      helpTokenRedacted,
       smokeReport: report,
     };
   } finally {
@@ -455,6 +488,7 @@ async function main() {
     const zeroFlagInboxAndPty = await runZeroFlagWithInboxAndPtyCheck(gpuiBin, fx, fixedPty);
     const newSessionAndInboxDismiss = await runNewSessionAndInboxDismissCheck(gpuiBin, fx, srv);
     const ptyReattach = await runPtyReattachAndNegativeCheck(gpuiBin, fx, fixedPty);
+    const cliHelpTokenRedaction = await runCliHelpTokenRedactionCheck(gpuiBin);
     const macAppBundle = await runMacAppBundleCheck(appBin, fx);
 
     await stopProcessesForHome(fx.homeDir, { stopRunner: true });
@@ -463,6 +497,7 @@ async function main() {
       zeroFlagInboxAndPty.passed &&
       newSessionAndInboxDismiss.passed &&
       ptyReattach.passed &&
+      cliHelpTokenRedaction.passed &&
       macAppBundle.passed;
 
     const results = {
@@ -474,13 +509,14 @@ async function main() {
       zeroFlagInboxAndPty,
       newSessionAndInboxDismiss,
       ptyReattach,
+      cliHelpTokenRedaction,
       macAppBundle,
     };
 
     mkdirSync(dirname(outFile), { recursive: true });
-    writeFileSync(outFile, `${JSON.stringify(results, null, 2)}\n`);
+    writeFileSync(outFile, `${JSON.stringify(sanitizeHomePaths(results), null, 2)}\n`);
     process.stdout.write(
-      `P3 E2E summary: passed=${allPassed} zeroFlag=${zeroFlagInboxAndPty.passed} newSessionInbox=${newSessionAndInboxDismiss.passed} ptyReattach=${ptyReattach.passed} macAppBundle=${macAppBundle.passed}\n`,
+      `P3 E2E summary: passed=${allPassed} zeroFlag=${zeroFlagInboxAndPty.passed} newSessionInbox=${newSessionAndInboxDismiss.passed} ptyReattach=${ptyReattach.passed} cliTokenRedaction=${cliHelpTokenRedaction.passed} macAppBundle=${macAppBundle.passed}\n`,
     );
     if (!allPassed) {
       throw new Error(`One or more P3 E2E checks failed; inspect ${outFile}`);

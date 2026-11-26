@@ -71,7 +71,7 @@ impl TerminalState {
         let cols = cols.max(2);
         let rows = rows.max(1);
         let config = Config {
-            scrolling_history: 10_000,
+            scrolling_history: 5_000,
             ..Config::default()
         };
         let term = Term::new(config, &TermSize::new(cols, rows), VoidListener);
@@ -93,6 +93,18 @@ impl TerminalState {
     pub fn feed_output(&mut self, data: &str) {
         self.total_output_bytes += data.len();
         self.processor.advance(&mut self.term, data.as_bytes());
+    }
+
+    pub fn reset_terminal(&mut self) {
+        let config = Config {
+            scrolling_history: 5_000,
+            ..Config::default()
+        };
+        self.term = Term::new(config, &TermSize::new(self.cols, self.rows), VoidListener);
+        self.processor = ansi::Processor::new();
+        self.ime.cancel_composition();
+        self.exited_code = None;
+        self.total_output_bytes = 0;
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) -> bool {
@@ -121,6 +133,7 @@ impl TerminalState {
         self.term.grid().display_offset()
     }
 
+    #[cfg(test)]
     pub fn visible_text(&self) -> String {
         let content = self.term.renderable_content();
         let mut lines = vec![vec![' '; self.cols]; self.rows];
