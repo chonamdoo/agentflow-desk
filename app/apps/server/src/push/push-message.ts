@@ -1,3 +1,5 @@
+import type { QaPlatform, QaResultEvent, QaVerdict } from "@codeden/contracts";
+
 /**
  * The only notification text the server ever sends. It names the bot and the kind of decision
  * and nothing else: no amount, recipient, hash or bot prose, so a lock-screen preview or a push
@@ -9,9 +11,22 @@ export interface ApprovalPushInput {
   readonly cardId: string;
 }
 
+export type QaResultPushStatus = Extract<QaVerdict, "FAIL" | "BLOCKED" | "unknown">;
+
+export interface QaResultPushData {
+  readonly kind: "qa.result";
+  readonly afRun: string;
+  readonly requestId: string;
+  readonly platform: QaPlatform;
+  readonly status: QaResultPushStatus;
+  readonly failedStep: string | null;
+  readonly evidencePath: string;
+}
+
 export interface ApprovalPush {
   readonly body: string;
   readonly cardId: string;
+  readonly data?: QaResultPushData;
 }
 
 const KIND_LABEL_KO: Readonly<Record<string, string>> = {
@@ -39,5 +54,36 @@ export function buildApprovalPush(input: ApprovalPushInput): ApprovalPush {
   return {
     body: `${botName.length > 0 ? botName : "봇"}: ${approvalKindLabel(input.actionClass)} 승인 필요`,
     cardId: input.cardId,
+  };
+}
+
+export function isNotifiableQaResultStatus(status: QaVerdict): status is QaResultPushStatus {
+  return status === "FAIL" || status === "BLOCKED" || status === "unknown";
+}
+
+export function buildQaResultPush(
+  event: QaResultEvent & { readonly status: QaResultPushStatus },
+): ApprovalPush {
+  const cleanStep =
+    event.failedStep
+      ?.replace(/\p{Cc}/gu, " ")
+      .trim()
+      .slice(0, 80) || null;
+  const evidencePath =
+    event.evidencePath?.trim() ||
+    `/api/qa/requests/${encodeURIComponent(event.requestId)}?platform=${event.platform}&attempt=${event.attempt}`;
+  const stepSuffix = cleanStep ? ` (${cleanStep})` : "";
+  return {
+    body: `QA ${event.platform} ${event.status}: ${event.afRun}${stepSuffix}`,
+    cardId: `qa:${event.requestId}:${event.platform}:${event.attempt}`,
+    data: {
+      kind: "qa.result",
+      afRun: event.afRun,
+      requestId: event.requestId,
+      platform: event.platform,
+      status: event.status,
+      failedStep: cleanStep,
+      evidencePath,
+    },
   };
 }

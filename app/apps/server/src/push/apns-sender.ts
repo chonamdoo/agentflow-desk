@@ -84,6 +84,7 @@ export class ApnsSender implements PushSender {
       JSON.stringify({
         aps: { alert: { body: push.body }, sound: "default" },
         cardId: push.cardId,
+        ...(push.data ? push.data : {}),
       }),
     );
     if (response.status === 200) return "sent";

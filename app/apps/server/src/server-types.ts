@@ -19,6 +19,7 @@ import type { InterfaceMap } from "./network/addresses";
 import type { TailscaleServeAdapterOptions } from "./network/tailscale";
 import type { TailscaleMobileManager } from "./network/tailscale-mobile";
 import type { HomePaths } from "./paths";
+import type { QaP0Executor, QaP0LocalRunner, QaService, QaSuiteCatalog } from "./qa";
 import type { createApi } from "./routes/api";
 import type { RunnerClient } from "./runner/client";
 import type { RunnerHub } from "./runner/hub";
@@ -159,6 +160,12 @@ export interface StartServerOptions {
   hostId?: string | (() => string | Promise<string>);
   extensionsDir?: string;
   classBEnabled?: boolean;
+  qa?: {
+    dispatchEnabled?: boolean | (() => boolean);
+    executor?: QaP0Executor;
+    catalog?: QaSuiteCatalog;
+    appQaSha?: string;
+  };
   testMode?: boolean;
   log?: (message: string) => void;
 }
@@ -187,6 +194,8 @@ export interface RunningServer {
   botRunDriver?: P45RunDriver;
   extensionHost?: ExtensionHost;
   projector?: Projector;
+  qaService?: QaService;
+  qaRunner?: QaP0LocalRunner;
   broadcastResync?: (
     reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",
   ) => void;

@@ -39,7 +39,7 @@ import { automations, sessions } from "../db/schema";
 import { getRequestMobileSession } from "../network/ingress";
 import type { PushDispatcher } from "../push/push-dispatcher";
 import type { PushTokenStore } from "../push/push-store";
-import { QaArtifactStore } from "../qa";
+import { QaArtifactStore, QaService } from "../qa";
 import { QaEvidenceCollector } from "../qa-evidence";
 import {
   type BotRealtimeBroadcaster,
@@ -78,6 +78,7 @@ import { mobileRoutes } from "./mobile";
 import { authRoutes, type NetworkRouteContext, networkRoutes } from "./network";
 import { conflictRoutes, orchestrationRoutes } from "./orchestration";
 import { projectRoutes } from "./projects";
+import { createQaRoutes } from "./qa";
 import { remoteImageRoutes } from "./remote-image";
 import { searchRoutes } from "./search";
 import { sessionFileRoutes } from "./session-files";
@@ -94,9 +95,16 @@ export function resolveBotRouteActor(
 ): BotRouteActor | undefined {
   const mobile = getRequestMobileSession(c.req.raw);
   if (mobile) {
-    return mobile.scope === "mobile:readonly"
-      ? { kind: "mobile_readonly", id: mobile.id ?? "mobile-readonly" }
-      : { kind: "mobile_owner", id: mobile.id ?? "mobile-human" };
+    if (mobile.scope === "mobile:standard") {
+      return { kind: "mobile_owner", id: mobile.id ?? "mobile-human" };
+    }
+    if (mobile.scope === "mobile:readonly") {
+      return { kind: "mobile_readonly", id: mobile.id ?? "mobile-readonly" };
+    }
+    if (mobile.scope === "desktop:attach") {
+      return { kind: "desktop_owner", id: mobile.id ?? "desktop-attach" };
+    }
+    return undefined;
   }
   if (isRemoteRequest(c)) return undefined;
   return { kind: "desktop_owner", id: "local-human" };
@@ -131,6 +139,9 @@ export interface ApiContext {
   /** Paired-phone push registrations and the sender behind them (off unless configured). */
   pushStore?: PushTokenStore;
   push?: PushDispatcher;
+  qaService?: QaService;
+  qaArtifactStore?: QaArtifactStore;
+  qaDispatchEnabled?: boolean | (() => boolean);
   runner?: RunnerPort;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
@@ -195,9 +206,20 @@ export function createApi(ctx: ApiContext) {
     db: s.db,
     ...(qaArtifactRootExists ? { artifactRootDir: qaArtifactRoot } : {}),
   });
-  if (qaArtifactRootExists) {
-    new QaArtifactStore({ db: s.db, artifactRootDir: qaArtifactRoot }).cleanupOrphans();
+  const qaArtifactStore =
+    ctx.qaArtifactStore ?? new QaArtifactStore({ db: s.db, artifactRootDir: qaArtifactRoot });
+  if (qaArtifactRootExists && !ctx.qaArtifactStore) {
+    qaArtifactStore.cleanupOrphans();
   }
+  const qaService =
+    ctx.qaService ??
+    new QaService({
+      db: s.db,
+      artifactStore: qaArtifactStore,
+      getProjectionDb,
+      eventStore: s.store,
+      dispatchEnabled: ctx.qaDispatchEnabled,
+    });
   const botBroadcaster =
     ctx.botBroadcaster ??
     (ctx.botRealtimeHub
@@ -463,6 +485,14 @@ export function createApi(ctx: ApiContext) {
           resolveProjectPath,
           af: afInvokeFn,
           deliverPairingCode: ctx.deliverChannelPairingCode,
+          log: ctx.log,
+        }),
+      )
+      .route(
+        "/qa",
+        createQaRoutes({
+          service: qaService,
+          artifactStore: qaArtifactStore,
           log: ctx.log,
         }),
       )

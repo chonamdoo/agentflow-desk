@@ -43,6 +43,13 @@ import { ensureHome } from "./paths";
 import { readPushConfig } from "./push/push-config";
 import { createPushSenders, PushDispatcher } from "./push/push-dispatcher";
 import { PushTokenStore } from "./push/push-store";
+import {
+  createAppQaCliExecutor,
+  loadQaSuiteCatalog,
+  QaArtifactStore,
+  QaP0LocalRunner,
+  QaService,
+} from "./qa";
 import { createBotRealtimeBroadcaster } from "./realtime/bot-events";
 import { mountBrowserSockets } from "./realtime/browser-routes";
 import { WsHub } from "./realtime/hub";
@@ -496,10 +503,49 @@ async function startServerWithLock(
     log,
   });
   const detachPush = pushSenders.length > 0 ? push.attach(botBroadcaster) : () => {};
+  const detachQaPush = pushSenders.length > 0 ? push.attachEventStore(store) : () => {};
+  const qaArtifactRoot =
+    process.env.AFDESK_QA_ARTIFACT_ROOT?.trim() || join(paths.home, "qa-evidence");
+  const qaArtifactStore = new QaArtifactStore({
+    db: database.db,
+    artifactRootDir: qaArtifactRoot,
+  });
+  qaArtifactStore.cleanupOrphans();
+  const qaAppQaBin = process.env.AFDESK_APP_QA_BIN?.trim();
+  const qaExecutor =
+    opts.qa?.executor ??
+    (qaAppQaBin ? createAppQaCliExecutor({ appQaBin: qaAppQaBin }) : undefined);
+  const qaCatalog = opts.qa?.catalog ?? loadQaSuiteCatalog(join(paths.home, "qa-suites.json"));
+  let qaRunner: QaP0LocalRunner | undefined;
+  const qaService = new QaService({
+    db: database.db,
+    artifactStore: qaArtifactStore,
+    getProjectionDb: () => (af.projectionStatus() === "ready" ? projectionDb : null),
+    catalog: qaCatalog,
+    eventStore: store,
+    dispatchEnabled: opts.qa?.dispatchEnabled ?? true,
+    onDispatchRequested: (target) => {
+      qaRunner?.enqueue(target);
+    },
+    onCancelRunning: (target) => {
+      void qaRunner?.cancelRunning(target);
+    },
+  });
+  qaRunner = new QaP0LocalRunner({
+    service: qaService,
+    artifactStore: qaArtifactStore,
+    journalDir: join(paths.home, "qa-journal"),
+    executor: qaExecutor,
+    appQaSha: opts.qa?.appQaSha,
+    log,
+  });
+  await qaRunner.reconcileOnStartup();
   const api = createApi({
     services,
     pushStore,
     push,
+    qaService,
+    qaArtifactStore,
     botDb: database.client,
     botRunDriver,
     botPlatform,
@@ -701,6 +747,8 @@ async function startServerWithLock(
       await redetectorStopped;
       stopUpdateEvents();
       detachPush();
+      detachQaPush();
+      qaRunner?.stop();
       stopTerminalEvents();
       await runners.close({ stopHome: closeOpts.stopRunner });
       await afStopped;
@@ -741,6 +789,8 @@ async function startServerWithLock(
     botRunDriver,
     extensionHost: botPlatform.extensionHost,
     projector,
+    qaService,
+    qaRunner,
     broadcastResync: (
       reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",
     ) => hub.broadcastResync(reason),
