@@ -331,6 +331,7 @@ impl DeskApp {
         let backend_for_bot_approval = backend.clone();
         let backend_for_bot_estop = backend.clone();
         let backend_for_bot_refresh = backend.clone();
+        let backend_for_bot_resync = backend.clone();
         let backend_for_bot_genui = backend.clone();
         let bot_add_modal_tx = backend.ui_tx.clone();
         let bot_confirm_tx = backend.ui_tx.clone();
@@ -357,6 +358,10 @@ impl DeskApp {
                     }),
                     on_refresh: Arc::new(move || {
                         backend_for_bot_refresh.refresh_bots();
+                    }),
+                    on_resync_bot: Arc::new(move |bot_id| {
+                        backend_for_bot_resync.refresh_bots();
+                        backend_for_bot_resync.refresh_bot_scope(bot_id);
                     }),
                     on_open_web_bots: Arc::new(move || {
                         let _ = bot_add_modal_tx.try_send(BackendMsg::OpenAddBotModal);
@@ -919,6 +924,9 @@ impl DeskApp {
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid, t_gen);
                 }
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.notify_wake(cx);
+                });
                 if let Some(bot_id) = self.active_bot_id.clone() {
                     self.backend.load_bot_scope(bot_id);
                 }
@@ -1082,6 +1090,7 @@ impl DeskApp {
                 });
                 if let Some(err) = err_msg {
                     self.thread_pane.update(cx, |pane, cx| {
+                        pane.mark_last_approval_outcome(desk_protocol::ApprovalOutcome::OutcomeUnknown);
                         pane.error_message = Some(err);
                         cx.notify();
                     });

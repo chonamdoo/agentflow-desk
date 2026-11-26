@@ -10,6 +10,7 @@
 //! - [`PtyBindingStore`] manages optional non-secret client-side slot-to-`ptyId` bindings.
 //! - [`diff`] parses unified patches into structured hunks and virtualized UI rows.
 
+pub mod approval_outcomes;
 pub mod bindings;
 pub mod bot_guard;
 pub mod bots;
@@ -20,6 +21,7 @@ pub mod discovery;
 pub mod error;
 pub mod genui;
 pub mod inbox;
+pub mod liveness;
 pub mod pty;
 pub mod realtime;
 pub mod search;
@@ -28,6 +30,10 @@ pub mod state;
 pub mod transcript;
 pub mod types;
 
+pub use approval_outcomes::{
+    ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord,
+    contains_model_instruction_leakage,
+};
 pub use bindings::{PtyBinding, PtyBindingStore};
 pub use bot_guard::{
     BotMemoryRecord, BotResponseStreamCleaner, DEFAULT_MAX_PROMPT_GROWTH_CHARS, LeakageFinding,
@@ -63,6 +69,12 @@ pub use genui::{
 pub use inbox::{
     ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem, InboxItemKind,
     InboxItemStatus, InboxNotify, InboxPriority, RuntimeResponse,
+};
+pub use liveness::{
+    BotWorkloadScope, BrokenStreamKind, NON_CODING_MAX_RECOVERY_ATTEMPTS, PROBE_INTERVAL_MS,
+    QUIET_RUN_MS, QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryEscalationReason,
+    RecoveryFailureKind, RecoveryPolicy, SessionLiveness, UNANSWERED_TRIES, classify_broken_stream,
+    is_broken_stream, project_bot_liveness,
 };
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,
