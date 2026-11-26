@@ -1,0 +1,127 @@
+import AgentFlowAGUI
+import AgentFlowDomain
+import Foundation
+import XCTest
+@testable import AgentFlowData
+
+final class SurfaceMapperTests: XCTestCase {
+    private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        try JSONDecoder().decode(type, from: Data(json.utf8))
+    }
+
+    func testAfStateBecomesBoardCardsWithApprovalsAndBackoffSection() throws {
+        let state = try decode(AfStateDTO.self, """
+        {"projects":[{"id":"p1","path":"/Users/me/desk","cards":[
+          {"key":"k1","title":"#142 게이트 통과","run":"run_a","card_state":"READY_TO_MERGE"}],
+         "runs":[
+          {"run":"run_a","project":"p1","card_state":"READY_TO_MERGE","waiting":{"kind":"human","since":1000},
+           "actions":[{"op":"approve","label":"병합 승인","argv":["af","merge","run_a"]},{"op":"decide","decision":"x"}]},
+          {"run":"run_b","project":"p1","card_state":"WORKING","waiting":{"kind":"provider_backoff","since":2000,"retry_at":3600000,"retries":2}},
+          {"run":"run_done","project":"p1","card_state":"MERGED"}],
+         "prs":[{"run":"run_a","sha":"9f2a18c4d1","url":"https://x/pr/142","merged":false}]}]}
+        """)
+        let approval = ApprovalRequest(
+            id: "ap1", botId: "b1", botName: "Finance", runId: "r", actionId: "a", actionClass: .financial,
+            title: "결제", authorityTool: "pay.invoice", authorityTarget: "Vendor A", payloadSha256: "sha",
+            botExplanation: "x", reversible: false, tainted: false, policyEpoch: 7,
+            createdAt: Date(timeIntervalSince1970: 0), expiresAt: Date(timeIntervalSince1970: 300)
+        )
+        let snapshot = SurfaceMapper.board(state: state, approvals: [approval])
+
+        XCTAssertEqual(snapshot.cards.map(\.id), ["run:run_a", "run:run_b", "approval:ap1"], "merged runs are not on the board")
+        XCTAssertEqual(snapshot.cards[0].title, "#142 게이트 통과")
+        XCTAssertEqual(snapshot.cards[0].projectName, "desk")
+        XCTAssertEqual(snapshot.cards[0].waitingKind, .human)
+        XCTAssertEqual(snapshot.cards[1].waitingKind, .providerBackoff)
+        XCTAssertEqual(snapshot.cards[1].retries, 2)
+        XCTAssertEqual(snapshot.cards[1].retryAt, Date(timeIntervalSince1970: 3600))
+        XCTAssertEqual(snapshot.cards[2].cardState, .needsYou)
+        XCTAssertTrue(snapshot.cards[2].requiresBiometric)
+        XCTAssertEqual(snapshot.cards[2].kindTag, "approval")
+        XCTAssertEqual(snapshot.pullRequests, [RunPullRequest(run: "run_a", sha: "9f2a18c4d1", url: "https://x/pr/142", merged: false)])
+
+        // Only server-listed approve-style actions become `af act` buttons; argv is never built here.
+        let actions = SurfaceMapper.actions(from: state.projects?.first?.runs?.first)
+        XCTAssertEqual(actions.map(\.label), ["병합 승인"])
+        XCTAssertEqual(actions.first?.index, 0)
+        XCTAssertEqual(actions.first?.op, "approve")
+    }
+
+    func testInboxItemsMapToNotificationKindsAndErrors() throws {
+        func map(_ kind: String) throws -> NotificationItem {
+            let dto = try decode(InboxItemDTO.self, #"{"id":"i","kind":"\#(kind)","status":"open","title":"t","createdAt":1000}"#)
+            return SurfaceMapper.notification(dto)
+        }
+        XCTAssertEqual(try map("approval").kind, .needsYou)
+        XCTAssertEqual(try map("pr_review").kind, .ready)
+        let failed = try map("run_failed")
+        XCTAssertEqual(failed.kind, .blocked)
+        XCTAssertTrue(failed.isError)
+        let cleanup = try map("cleanup_failed")
+        XCTAssertEqual(cleanup.kind, .cleanup)
+        XCTAssertTrue(cleanup.isError)
+        XCTAssertFalse(try map("approval").isError)
+    }
+
+    func testUsageResponsesMapToOverviewWithoutInventingNumbers() throws {
+        let report = try decode(UsageReportDTO.self, """
+        {"timezone":"UTC","days":["2026-11-20","2026-11-21"],"totals":{"costUsd":22},
+         "series":{"provider":[{"dailyCostUsd":[10,12]},{"dailyCostUsd":[0,0]}]},"billing":{"claude":"subscription"}}
+        """)
+        let limits = try decode(UsageLimitsDTO.self, """
+        {"windows":[{"provider":"claude","windowId":"5h","label":"5시간 창","status":"warning","usedPercent":88.4,"resetsAt":1000}]}
+        """)
+        let budgets = try decode(UsageBudgetsDTO.self, """
+        {"budgets":[{"budget":{"id":"b1","projectId":"p1","period":"daily","limitUsd":25,"warnAtPercent":80},"spentUsd":18.4,"state":"ok"},
+                    {"budget":{"id":"b2","period":"monthly","limitUsd":300},"spentUsd":310,"state":"exceeded"}]}
+        """)
+        let usage = SurfaceMapper.usage(report: report, limits: limits, budgets: budgets, projectNames: ["p1": "storefront"])
+
+        XCTAssertEqual(usage.totalCostUsd, 22)
+        XCTAssertEqual(usage.averagePerDayUsd, 11)
+        XCTAssertEqual(usage.dailyUsd, [10, 12])
+        XCTAssertTrue(usage.billedBySubscription)
+        XCTAssertEqual(usage.limits.first?.usedPercent, 88)
+        XCTAssertEqual(usage.limits.first?.status, .warning)
+        XCTAssertEqual(usage.budgets[0].scopeName, "storefront")
+        XCTAssertEqual(usage.budgets[0].periodLabelKo, "하루 · 80%에서 알림")
+        XCTAssertEqual(usage.budgets[1].scopeName, "전체 프로젝트")
+        XCTAssertEqual(usage.budgets[1].state, .exceeded)
+        XCTAssertEqual(usage.budgets[1].fraction, 1)
+    }
+
+    func testIncidentsRoomsDevicesAndAfActDecode() throws {
+        let incidents = try decode(IncidentsOverviewDTO.self, """
+        {"drafts":[{"draft_id":"drf_1","contract_id":"ctr_a","reason_code":"cleanup_timeout","status":"linked_issue","owner_repo":"core","unique_occurrence_count":12}],
+         "privateDrafts":[{"draft_id":"drf_2","contract_id":"ctr_b","reason_code":"secret_in_log","status":"draft","owner_repo":"desk","unique_occurrence_count":1}],
+         "unobserved":[{"occurrence_id":"o"}],"envOnly":[]}
+        """)
+        let overview = SurfaceMapper.incidents(incidents)
+        XCTAssertEqual(overview.sharedDrafts.first?.statusLabelKo, "이슈 연결")
+        XCTAssertEqual(overview.sharedDrafts.first?.occurrenceCount, 12)
+        XCTAssertEqual(overview.privateDrafts.first?.isPrivate, true)
+        XCTAssertEqual(overview.unobservedCount, 1)
+
+        let devices = try decode(NetworkStatusDTO.self, """
+        {"devices":[{"id":"d1","label":"iPhone","lastSeenAt":"2026-11-26T00:00:00Z","current":true}]}
+        """)
+        XCTAssertEqual(devices.devices.first?.current, true)
+        XCTAssertNotNil(devices.devices.first?.lastSeenAt.date)
+
+        let rooms = try decode(RoomsResponseDTO.self, """
+        {"rooms":[{"roomId":"r1","name":"#launch","mode":"coordinator","state":"active","memberCount":3,"maxHops":6}]}
+        """)
+        XCTAssertEqual(rooms.rooms.first?.maxHops, 6)
+
+        let act = try decode(AfOperationResultDTO.self, #"{"code":3,"stdout":"","stderr":"lock busy","timedOut":false}"#)
+        XCTAssertEqual(ActionResult(exitCode: act.code, stderr: act.stderr ?? "").afExit, .busy)
+    }
+
+    func testOrchestratorMessageUsesServerInputShape() throws {
+        let body = OrchestratorMessageRequestDTO(input: OrchestratorInput(text: "상태 알려줘"), whenBusy: "queue")
+        let data = try JSONEncoder().encode(body)
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        XCTAssertEqual((json?["input"] as? [String: String])?["text"], "상태 알려줘")
+        XCTAssertEqual(json?["whenBusy"] as? String, "queue")
+    }
+}

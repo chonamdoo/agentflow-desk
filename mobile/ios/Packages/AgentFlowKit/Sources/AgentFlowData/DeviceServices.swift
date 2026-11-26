@@ -1,0 +1,145 @@
+import AgentFlowDomain
+import Foundation
+#if canImport(UserNotifications)
+import UserNotifications
+#endif
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
+
+/// This device's own preferences (읽어 주기, 조용한 시간). Local only; nothing is sent to the host.
+public enum DevicePreferences {
+    public static let readAloudKey = "agentflow.pref.readAloud.v1"
+    public static let quietEnabledKey = "agentflow.pref.quiet.enabled.v1"
+    public static let quietStartKey = "agentflow.pref.quiet.start.v1"
+    public static let quietEndKey = "agentflow.pref.quiet.end.v1"
+
+    public static func readAloud(_ defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: readAloudKey)
+    }
+
+    public static func quietHours(_ defaults: UserDefaults = .standard) -> QuietHours {
+        QuietHours(
+            isEnabled: defaults.object(forKey: quietEnabledKey) as? Bool ?? true,
+            startMinute: defaults.object(forKey: quietStartKey) as? Int ?? QuietHours.defaultStartMinute,
+            endMinute: defaults.object(forKey: quietEndKey) as? Int ?? QuietHours.defaultEndMinute
+        )
+    }
+}
+
+#if canImport(AVFoundation)
+/// 읽어 주기: speaks a bot's last message when its turn ends.
+@MainActor
+public final class SpeechReader {
+    public static let shared = SpeechReader()
+    private let synthesizer = AVSpeechSynthesizer()
+
+    public func speak(_ text: String) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
+        let utterance = AVSpeechUtterance(string: cleaned)
+        utterance.voice = AVSpeechSynthesisVoice(language: "ko-KR")
+        synthesizer.speak(utterance)
+    }
+
+    public func stop() {
+        synthesizer.stopSpeaking(at: .immediate)
+    }
+}
+#endif
+
+/// Posts one local notification for each newly seen approval, in the fixed format
+/// "봇 이름: 종류 승인 필요" (no amount, recipient or hash). Silent inside 조용한 시간.
+/// The first observation only records what is already pending.
+public actor ApprovalAlertService {
+    private var seen: Set<String>?
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    public func observe(_ approvals: [ApprovalRequest], now: Date = Date()) async {
+        let ids = Set(approvals.map(\.id))
+        defer { seen = (seen ?? []).union(ids) }
+        guard let previous = seen else { return }
+        let fresh = approvals.filter { !previous.contains($0.id) }
+        guard !fresh.isEmpty, !DevicePreferences.quietHours(defaults).contains(now) else { return }
+        guard await NotificationPermission.isAuthorized() else { return }
+        #if canImport(UserNotifications)
+        let center = UNUserNotificationCenter.current()
+        for approval in fresh {
+            let content = UNMutableNotificationContent()
+            content.body = "\(approval.botName): \(Self.kindLabel(approval.actionClass)) 승인 필요"
+            content.sound = .default
+            let request = UNNotificationRequest(identifier: "approval-\(approval.id)", content: content, trigger: nil)
+            // A refused local alert has nothing the user could act on; the approval itself stays in the inbox.
+            try? await center.add(request)
+        }
+        #endif
+    }
+
+    static func kindLabel(_ actionClass: ActionClass) -> String {
+        switch actionClass {
+        case .financial: return "결제"
+        case .destructive: return "영구 삭제"
+        case .send: return "발송"
+        case .writeExternal: return "바깥 쓰기"
+        case .publish: return "게시"
+        case .credential: return "시크릿"
+        case .shell: return "셸"
+        case .afDelegate: return "af 위임"
+        default: return actionClass.rawValue
+        }
+    }
+}
+
+#if canImport(UserNotifications)
+/// Lets an approval alert show while the app is open.
+public final class ForegroundAlertDelegate: NSObject, UNUserNotificationCenterDelegate, Sendable {
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+}
+#endif
+
+/// Which notification ids the user has seen. Read state is local to this device.
+public struct ReadNotificationStore: Sendable {
+    private let key = "agentflow.notifications.readIds.v1"
+
+    public init() {}
+
+    public func load() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+    }
+
+    public func save(_ ids: Set<String>) {
+        UserDefaults.standard.set(Array(ids).sorted(), forKey: key)
+    }
+}
+
+public enum NotificationPermission {
+    /// Asks iOS for alert/badge/sound permission and reports whether it was granted.
+    public static func request() async -> Bool {
+        #if canImport(UserNotifications)
+        let center = UNUserNotificationCenter.current()
+        let granted = try? await center.requestAuthorization(options: [.alert, .badge, .sound])
+        return granted ?? false
+        #else
+        return false
+        #endif
+    }
+
+    public static func isAuthorized() async -> Bool {
+        #if canImport(UserNotifications)
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        return settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+        #else
+        return false
+        #endif
+    }
+}

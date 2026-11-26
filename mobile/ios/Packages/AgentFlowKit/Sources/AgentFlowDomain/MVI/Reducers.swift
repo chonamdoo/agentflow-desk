@@ -1,10 +1,23 @@
 import Foundation
 
+public struct ApprovalRefusal: Sendable, Equatable {
+    public let code: String
+    public let message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+}
+
 public struct InboxState: Sendable, Equatable {
     public var approvals: [ApprovalRequest]
     public var selectedApprovalId: String?
     public var isLoading: Bool
     public var pendingSubmissionIds: Set<String>
+    /// Server-accepted decisions still waiting for the next authoritative snapshot to drop them.
+    public var acceptedMessages: [String: String]
+    public var refusals: [String: ApprovalRefusal]
     public var refusalBanner: String?
     public var errorMessage: String?
 
@@ -13,6 +26,8 @@ public struct InboxState: Sendable, Equatable {
         selectedApprovalId: String? = nil,
         isLoading: Bool = false,
         pendingSubmissionIds: Set<String> = [],
+        acceptedMessages: [String: String] = [:],
+        refusals: [String: ApprovalRefusal] = [:],
         refusalBanner: String? = nil,
         errorMessage: String? = nil
     ) {
@@ -20,6 +35,8 @@ public struct InboxState: Sendable, Equatable {
         self.selectedApprovalId = selectedApprovalId
         self.isLoading = isLoading
         self.pendingSubmissionIds = pendingSubmissionIds
+        self.acceptedMessages = acceptedMessages
+        self.refusals = refusals
         self.refusalBanner = refusalBanner
         self.errorMessage = errorMessage
     }
@@ -30,7 +47,7 @@ public enum InboxIntent: Sendable, Equatable {
     case loaded([ApprovalRequest])
     case loadFailed(String)
     case select(String?)
-    case decide(approvalId: String, decision: ApprovalResolution)
+    case decide(approvalId: String, decision: ApprovalResolution, reason: String? = nil)
     case decisionSubmitted(ApprovalOutcome)
     case decisionFailed(approvalId: String, message: String)
     case dismissNotice
@@ -38,7 +55,7 @@ public enum InboxIntent: Sendable, Equatable {
 
 public enum InboxEffect: Sendable, Equatable {
     case fetchApprovals
-    case executeDecision(approval: ApprovalRequest, decision: ApprovalResolution)
+    case executeDecision(approval: ApprovalRequest, decision: ApprovalResolution, reason: String? = nil)
 }
 
 public struct InboxReducer: MviReducer {
@@ -55,6 +72,9 @@ public struct InboxReducer: MviReducer {
         case .loaded(let items):
             next.isLoading = false
             next.approvals = ApprovalRequest.sortNarrowFirst(items)
+            let liveIds = Set(next.approvals.map(\.id))
+            next.acceptedMessages = next.acceptedMessages.filter { liveIds.contains($0.key) }
+            next.refusals = next.refusals.filter { liveIds.contains($0.key) }
             if let selected = next.selectedApprovalId,
                !next.approvals.contains(where: { $0.id == selected }) {
                 next.selectedApprovalId = next.approvals.first?.id
@@ -70,7 +90,7 @@ public struct InboxReducer: MviReducer {
             next.selectedApprovalId = id
             return ReduceResult(state: next)
 
-        case .decide(let approvalId, let decision):
+        case .decide(let approvalId, let decision, let reason):
             guard let approval = next.approvals.first(where: { $0.id == approvalId }) else {
                 return ReduceResult(state: next)
             }
@@ -79,18 +99,22 @@ public struct InboxReducer: MviReducer {
             }
             next.pendingSubmissionIds.insert(approvalId)
             next.refusalBanner = nil
+            next.refusals[approvalId] = nil
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
-                effects: [.executeDecision(approval: approval, decision: decision)]
+                effects: [.executeDecision(approval: approval, decision: decision, reason: reason)]
             )
 
         case .decisionSubmitted(let outcome):
             next.pendingSubmissionIds.remove(outcome.approvalId)
             if let refusalCode = outcome.refusalCode {
                 next.refusalBanner = "[\(refusalCode)] \(outcome.message)"
+                next.refusals[outcome.approvalId] = ApprovalRefusal(code: refusalCode, message: outcome.message)
                 return ReduceResult(state: next)
             }
+            next.refusals[outcome.approvalId] = nil
+            next.acceptedMessages[outcome.approvalId] = outcome.message
             return ReduceResult(state: next, effects: [.fetchApprovals])
 
         case .decisionFailed(let approvalId, let message):
@@ -108,24 +132,50 @@ public struct InboxReducer: MviReducer {
 
 public struct BotsState: Sendable, Equatable {
     public var bots: [BotSummary]
+    public var rooms: [RoomSummary]
     public var selectedBotId: String?
     public var deliverables: [DeliverableReceipt]
     public var diffFiles: [DiffFile]
+    /// Runs the server accepted for a prompt, by bot; the transcript only changes via the stream.
+    public var queuedRunIds: [String: String]
+    /// Form submissions (keyed by the submission tag) the server accepted, with the run id it returned.
+    public var acceptedSubmissions: [String: String]
+    /// Form submissions the server refused or that failed in transit, with the reason.
+    public var failedSubmissions: [String: String]
+    public var pendingSubmissions: Set<String>
+    /// Last composer prompt failure, by bot.
+    public var promptErrors: [String: String]
+    /// Rooms / deliverables / run-diff reads that failed; shown, never swallowed.
+    public var detailError: String?
     public var isLoading: Bool
     public var errorMessage: String?
 
     public init(
         bots: [BotSummary] = [],
+        rooms: [RoomSummary] = [],
         selectedBotId: String? = nil,
         deliverables: [DeliverableReceipt] = [],
         diffFiles: [DiffFile] = [],
+        queuedRunIds: [String: String] = [:],
+        acceptedSubmissions: [String: String] = [:],
+        failedSubmissions: [String: String] = [:],
+        pendingSubmissions: Set<String> = [],
+        promptErrors: [String: String] = [:],
+        detailError: String? = nil,
         isLoading: Bool = false,
         errorMessage: String? = nil
     ) {
         self.bots = bots
+        self.rooms = rooms
         self.selectedBotId = selectedBotId
         self.deliverables = deliverables
         self.diffFiles = diffFiles
+        self.queuedRunIds = queuedRunIds
+        self.acceptedSubmissions = acceptedSubmissions
+        self.failedSubmissions = failedSubmissions
+        self.pendingSubmissions = pendingSubmissions
+        self.promptErrors = promptErrors
+        self.detailError = detailError
         self.isLoading = isLoading
         self.errorMessage = errorMessage
     }
@@ -138,15 +188,19 @@ public enum BotsIntent: Sendable, Equatable {
     case selectBot(String)
     case deliverablesLoaded([DeliverableReceipt])
     case diffLoaded([DiffFile])
-    case sendPrompt(botId: String, prompt: String)
-    case promptQueued(botId: String, runId: String)
+    case sendPrompt(botId: String, prompt: String, tag: String? = nil)
+    case promptQueued(botId: String, runId: String, tag: String? = nil)
+    case promptFailed(botId: String, message: String, tag: String? = nil)
+    case roomsLoaded([RoomSummary])
+    case detailFailed(String)
 }
 
 public enum BotsEffect: Sendable, Equatable {
     case fetchBots
+    case fetchRooms
     case fetchDeliverables(botId: String)
     case fetchRunDiff(runId: String)
-    case dispatchPrompt(botId: String, prompt: String)
+    case dispatchPrompt(botId: String, prompt: String, tag: String? = nil)
 }
 
 public struct BotsReducer: MviReducer {
@@ -158,7 +212,8 @@ public struct BotsReducer: MviReducer {
         case .load:
             next.isLoading = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.fetchBots])
+            next.detailError = nil
+            return ReduceResult(state: next, effects: [.fetchBots, .fetchRooms])
 
         case .loaded(let bots):
             next.isLoading = false
@@ -186,352 +241,41 @@ public struct BotsReducer: MviReducer {
             next.diffFiles = files
             return ReduceResult(state: next)
 
-        case .sendPrompt(let botId, let prompt):
+        case .sendPrompt(let botId, let prompt, let tag):
             let cleaned = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { return ReduceResult(state: next) }
-            return ReduceResult(state: next, effects: [.dispatchPrompt(botId: botId, prompt: cleaned)])
-
-        case .promptQueued:
-            return ReduceResult(state: next, effects: [.fetchBots])
-        }
-    }
-}
-
-public struct ConnectionState: Sendable, Equatable {
-    public var profiles: [RemoteHostProfile]
-    public var activeProfileId: String?
-    public var vpnStatus: VpnInterfaceStatus
-    public var health: ServerHealth?
-    public var isCheckingHealth: Bool
-    public var isPairing: Bool
-    public var pairingInput: String
-    public var pendingConfirmation: PendingPairingConfirmation?
-    public var errorMessage: String?
-
-    public init(
-        profiles: [RemoteHostProfile] = [],
-        activeProfileId: String? = nil,
-        vpnStatus: VpnInterfaceStatus = VpnInterfaceStatus(
-            isConnected: false,
-            hasUtunInterface: false,
-            tailscaleIPv4: nil,
-            interfaceNames: []
-        ),
-        health: ServerHealth? = nil,
-        isCheckingHealth: Bool = false,
-        isPairing: Bool = false,
-        pairingInput: String = "",
-        pendingConfirmation: PendingPairingConfirmation? = nil,
-        errorMessage: String? = nil
-    ) {
-        self.profiles = profiles
-        self.activeProfileId = activeProfileId
-        self.vpnStatus = vpnStatus
-        self.health = health
-        self.isCheckingHealth = isCheckingHealth
-        self.isPairing = isPairing
-        self.pairingInput = pairingInput
-        self.pendingConfirmation = pendingConfirmation
-        self.errorMessage = errorMessage
-    }
-
-    public var activeProfile: RemoteHostProfile? {
-        guard let activeProfileId else { return profiles.first }
-        return profiles.first(where: { $0.id == activeProfileId })
-    }
-}
-
-public enum ConnectionIntent: Sendable, Equatable {
-    case load
-    case loaded(profiles: [RemoteHostProfile], activeId: String?, vpn: VpnInterfaceStatus)
-    case updatePairingInput(String)
-    case receiveDeepLinkURI(String)
-    case submitPairingURI(String)
-    case confirmPendingPairing
-    case cancelPendingPairing
-    case pairingSucceeded(RemoteHostProfile)
-    case pairingFailed(String)
-    case selectProfile(String)
-    case deleteProfile(String)
-    case checkHealth
-    case healthChecked(ServerHealth)
-    case healthFailed(String)
-    case vpnUpdated(VpnInterfaceStatus)
-}
-
-public enum ConnectionEffect: Sendable, Equatable {
-    case loadConnectionState
-    case pairURI(String)
-    case activateProfile(String)
-    case removeProfile(String)
-    case probeHealth(RemoteHostProfile)
-}
-
-public struct ConnectionReducer: MviReducer {
-    public init() {}
-
-    public func reduce(
-        state: ConnectionState,
-        intent: ConnectionIntent
-    ) -> ReduceResult<ConnectionState, ConnectionEffect> {
-        var next = state
-        switch intent {
-        case .load:
-            return ReduceResult(state: next, effects: [.loadConnectionState])
-
-        case .loaded(let profiles, let activeId, let vpn):
-            next.profiles = profiles
-            next.activeProfileId = activeId
-            next.vpnStatus = vpn
-            if let active = next.activeProfile {
-                next.isCheckingHealth = true
-                return ReduceResult(state: next, effects: [.probeHealth(active)])
-            }
-            return ReduceResult(state: next)
-
-        case .updatePairingInput(let value):
-            next.pairingInput = value
-            return ReduceResult(state: next)
-
-        case .receiveDeepLinkURI(let rawURI):
-            let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
-            next.pairingInput = trimmed
-            next.errorMessage = nil
-            guard !trimmed.isEmpty else {
-                next.pendingConfirmation = nil
-                return ReduceResult(state: next)
-            }
-            do {
-                let payload = try PairingUriParser.parse(trimmed)
-                let existing = matchingProfile(for: payload, in: next.profiles)
-                next.pendingConfirmation = PendingPairingConfirmation(
-                    rawURI: trimmed,
-                    payload: payload,
-                    existingProfile: existing
-                )
-            } catch {
-                next.pendingConfirmation = nil
-                next.errorMessage = error.localizedDescription
-            }
-            return ReduceResult(state: next)
-
-        case .submitPairingURI(let uri):
-            let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                next.errorMessage = "Enter an agentflow://pair URI."
-                return ReduceResult(state: next)
-            }
-            do {
-                let payload = try PairingUriParser.parse(trimmed)
-                if let existing = matchingProfile(for: payload, in: next.profiles) {
-                    next.errorMessage = nil
-                    next.pendingConfirmation = PendingPairingConfirmation(
-                        rawURI: trimmed,
-                        payload: payload,
-                        existingProfile: existing
-                    )
-                    return ReduceResult(state: next)
-                }
-            } catch {
-                next.errorMessage = error.localizedDescription
-                return ReduceResult(state: next)
-            }
-            next.isPairing = true
-            next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.pairURI(trimmed)])
-
-        case .confirmPendingPairing:
-            guard let pending = next.pendingConfirmation else {
-                return ReduceResult(state: next)
-            }
-            next.pendingConfirmation = nil
-            next.isPairing = true
-            next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.pairURI(pending.rawURI)])
-
-        case .cancelPendingPairing:
-            next.pendingConfirmation = nil
-            return ReduceResult(state: next)
-
-        case .pairingSucceeded(let profile):
-            next.isPairing = false
-            next.pairingInput = ""
-            next.pendingConfirmation = nil
-            if let index = next.profiles.firstIndex(where: { $0.id == profile.id }) {
-                next.profiles[index] = profile
+            if let tag {
+                guard !next.pendingSubmissions.contains(tag) else { return ReduceResult(state: next) }
+                next.pendingSubmissions.insert(tag)
+                next.failedSubmissions[tag] = nil
             } else {
-                next.profiles.insert(profile, at: 0)
+                next.promptErrors[botId] = nil
             }
-            next.activeProfileId = profile.id
-            next.isCheckingHealth = true
-            return ReduceResult(state: next, effects: [.probeHealth(profile)])
+            return ReduceResult(state: next, effects: [.dispatchPrompt(botId: botId, prompt: cleaned, tag: tag)])
 
-        case .pairingFailed(let message):
-            next.isPairing = false
-            next.errorMessage = message
-            return ReduceResult(state: next)
-
-        case .selectProfile(let id):
-            next.activeProfileId = id
-            next.health = nil
-            next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.activateProfile(id)])
-
-        case .deleteProfile(let id):
-            next.profiles.removeAll { $0.id == id }
-            if next.activeProfileId == id {
-                next.activeProfileId = next.profiles.first?.id
-                next.health = nil
+        case .promptQueued(let botId, let runId, let tag):
+            next.queuedRunIds[botId] = runId
+            if let tag {
+                next.pendingSubmissions.remove(tag)
+                next.acceptedSubmissions[tag] = runId
             }
-            return ReduceResult(state: next, effects: [.removeProfile(id)])
+            return ReduceResult(state: next, effects: [.fetchBots])
 
-        case .checkHealth:
-            guard let active = next.activeProfile else {
-                next.errorMessage = "No remote host configured."
-                return ReduceResult(state: next)
+        case .promptFailed(let botId, let message, let tag):
+            if let tag {
+                next.pendingSubmissions.remove(tag)
+                next.failedSubmissions[tag] = message
+            } else {
+                next.promptErrors[botId] = message
             }
-            next.isCheckingHealth = true
-            next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.probeHealth(active)])
-
-        case .healthChecked(let health):
-            next.isCheckingHealth = false
-            next.health = health
-            next.errorMessage = nil
             return ReduceResult(state: next)
 
-        case .healthFailed(let message):
-            next.isCheckingHealth = false
-            next.health = nil
-            next.errorMessage = message
+        case .detailFailed(let message):
+            next.detailError = message
             return ReduceResult(state: next)
 
-        case .vpnUpdated(let status):
-            next.vpnStatus = status
-            return ReduceResult(state: next)
-        }
-    }
-
-    private func matchingProfile(
-        for payload: PairingPayload,
-        in profiles: [RemoteHostProfile]
-    ) -> RemoteHostProfile? {
-        let canonicalId = payload.canonicalProfileId
-        return profiles.first {
-            $0.id == canonicalId || RemoteHostProfile.canonicalProfileId(for: $0.baseURL) == canonicalId
-        }
-    }
-}
-
-public struct GlobalHaltState: Sendable, Equatable {
-    public enum ReleaseStep: Sendable, Equatable {
-        case idle
-        case step1Review
-        case step2ConfirmPhrase
-    }
-
-    public var estop: EstopState
-    public var releaseStep: ReleaseStep
-    public var confirmationInput: String
-    public var isSubmitting: Bool
-    public var errorMessage: String?
-
-    public init(
-        estop: EstopState = .inactive,
-        releaseStep: ReleaseStep = .idle,
-        confirmationInput: String = "",
-        isSubmitting: Bool = false,
-        errorMessage: String? = nil
-    ) {
-        self.estop = estop
-        self.releaseStep = releaseStep
-        self.confirmationInput = confirmationInput
-        self.isSubmitting = isSubmitting
-        self.errorMessage = errorMessage
-    }
-}
-
-public enum GlobalHaltIntent: Sendable, Equatable {
-    case refresh
-    case engage(reason: String)
-    case beginReleaseStep1
-    case advanceReleaseStep2
-    case updateConfirmationInput(String)
-    case confirmRelease
-    case cancelRelease
-    case updated(EstopState)
-    case failed(String)
-}
-
-public enum GlobalHaltEffect: Sendable, Equatable {
-    case fetchEstop
-    case engageEstop(reason: String)
-    case releaseEstop(confirmationToken: String)
-}
-
-public struct GlobalHaltReducer: MviReducer {
-    public init() {}
-
-    public func reduce(
-        state: GlobalHaltState,
-        intent: GlobalHaltIntent
-    ) -> ReduceResult<GlobalHaltState, GlobalHaltEffect> {
-        var next = state
-        switch intent {
-        case .refresh:
-            return ReduceResult(state: next, effects: [.fetchEstop])
-
-        case .engage(let reason):
-            next.isSubmitting = true
-            next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.engageEstop(reason: reason)])
-
-        case .beginReleaseStep1:
-            guard next.estop.active else { return ReduceResult(state: next) }
-            next.releaseStep = .step1Review
-            next.confirmationInput = ""
-            next.errorMessage = nil
-            return ReduceResult(state: next)
-
-        case .advanceReleaseStep2:
-            guard next.releaseStep == .step1Review else { return ReduceResult(state: next) }
-            next.releaseStep = .step2ConfirmPhrase
-            next.errorMessage = nil
-            return ReduceResult(state: next)
-
-        case .updateConfirmationInput(let value):
-            next.confirmationInput = value
-            return ReduceResult(state: next)
-
-        case .confirmRelease:
-            guard next.releaseStep == .step2ConfirmPhrase else {
-                next.errorMessage = "Complete Step 1 before releasing emergency stop."
-                return ReduceResult(state: next)
-            }
-            next.isSubmitting = true
-            next.errorMessage = nil
-            return ReduceResult(
-                state: next,
-                effects: [.releaseEstop(confirmationToken: next.confirmationInput)]
-            )
-
-        case .cancelRelease:
-            next.releaseStep = .idle
-            next.confirmationInput = ""
-            next.errorMessage = nil
-            return ReduceResult(state: next)
-
-        case .updated(let estop):
-            next.estop = estop
-            next.isSubmitting = false
-            next.releaseStep = .idle
-            next.confirmationInput = ""
-            next.errorMessage = nil
-            return ReduceResult(state: next)
-
-        case .failed(let message):
-            next.isSubmitting = false
-            next.errorMessage = message
+        case .roomsLoaded(let rooms):
+            next.rooms = rooms
             return ReduceResult(state: next)
         }
     }

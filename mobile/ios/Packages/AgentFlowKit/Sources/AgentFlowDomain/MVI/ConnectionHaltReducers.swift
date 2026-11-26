@@ -1,0 +1,478 @@
+import Foundation
+
+public enum PairingFailureReason: Sendable, Equatable {
+    case ticketExpired
+    case notOnTailnet
+    case codeMismatch
+    case other(String)
+
+    /// Maps what the pairing exchange reported to one of the three reasons the design names.
+    public static func classify(message: String, vpnConnected: Bool) -> PairingFailureReason {
+        let lowered = message.lowercased()
+        if lowered.contains("expired") || lowered.contains("burned") || lowered.contains("invalid_pairing_code")
+            || lowered.contains("rate_limited") {
+            return .ticketExpired
+        }
+        if !vpnConnected || lowered.contains("offline") || lowered.contains("could not connect")
+            || lowered.contains("timed out") || lowered.contains("not connected") {
+            return .notOnTailnet
+        }
+        return .other(message)
+    }
+}
+
+public enum PairingStage: Sendable, Equatable {
+    case idle
+    case scanned
+    case hostCheck
+    case scope
+    case permissions
+    case connecting
+    case connected
+    case failed(PairingFailureReason)
+
+    public var isActive: Bool { self != .idle }
+}
+
+public struct ConnectionState: Sendable, Equatable {
+    public var profiles: [RemoteHostProfile]
+    public var activeProfileId: String?
+    public var vpnStatus: VpnInterfaceStatus
+    public var health: ServerHealth?
+    public var isCheckingHealth: Bool
+    public var isPairing: Bool
+    public var pairingInput: String
+    public var pendingConfirmation: PendingPairingConfirmation?
+    public var stage: PairingStage
+    public var biometricRegistered: Bool
+    public var notificationsAllowed: Bool?
+    public var devices: [PairedDevice]
+    public var devicesError: String?
+    public var errorMessage: String?
+
+    public init(
+        profiles: [RemoteHostProfile] = [],
+        activeProfileId: String? = nil,
+        vpnStatus: VpnInterfaceStatus = VpnInterfaceStatus(
+            isConnected: false,
+            hasUtunInterface: false,
+            tailscaleIPv4: nil,
+            interfaceNames: []
+        ),
+        health: ServerHealth? = nil,
+        isCheckingHealth: Bool = false,
+        isPairing: Bool = false,
+        pairingInput: String = "",
+        pendingConfirmation: PendingPairingConfirmation? = nil,
+        stage: PairingStage = .idle,
+        biometricRegistered: Bool = false,
+        notificationsAllowed: Bool? = nil,
+        devices: [PairedDevice] = [],
+        devicesError: String? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.profiles = profiles
+        self.activeProfileId = activeProfileId
+        self.vpnStatus = vpnStatus
+        self.health = health
+        self.isCheckingHealth = isCheckingHealth
+        self.isPairing = isPairing
+        self.pairingInput = pairingInput
+        self.pendingConfirmation = pendingConfirmation
+        self.stage = stage
+        self.biometricRegistered = biometricRegistered
+        self.notificationsAllowed = notificationsAllowed
+        self.devices = devices
+        self.devicesError = devicesError
+        self.errorMessage = errorMessage
+    }
+
+    public var activeProfile: RemoteHostProfile? {
+        guard let activeProfileId else { return profiles.first }
+        return profiles.first(where: { $0.id == activeProfileId })
+    }
+}
+
+public enum ConnectionIntent: Sendable, Equatable {
+    case load
+    case loaded(profiles: [RemoteHostProfile], activeId: String?, vpn: VpnInterfaceStatus)
+    case updatePairingInput(String)
+    case receiveDeepLinkURI(String)
+    case submitPairingURI(String)
+    case confirmPendingPairing
+    case hostCodeMatches
+    case hostCodeMismatch
+    case scopeAccepted
+    case biometricRegistration(Bool)
+    case notificationsResolved(Bool)
+    case finishPairing
+    case cancelPendingPairing
+    case dismissPairingResult
+    case pairingSucceeded(RemoteHostProfile)
+    case pairingFailed(String)
+    case selectProfile(String)
+    case deleteProfile(String)
+    case checkHealth
+    case healthChecked(ServerHealth)
+    case healthFailed(String)
+    case profileActionFailed(String)
+    case vpnUpdated(VpnInterfaceStatus)
+    case loadDevices
+    case devicesLoaded([PairedDevice])
+    case devicesFailed(String)
+    case revokeDevice(String)
+    case deviceRevoked(String)
+    case disconnectThisDevice
+    case disconnected(String)
+}
+
+public enum ConnectionEffect: Sendable, Equatable {
+    case loadConnectionState
+    case pairURI(String)
+    case activateProfile(String)
+    case removeProfile(String)
+    case probeHealth(RemoteHostProfile)
+    case fetchDevices
+    case revokeDevice(String)
+    case disconnectCurrent(profileId: String)
+}
+
+public struct ConnectionReducer: MviReducer {
+    public init() {}
+
+    public func reduce(
+        state: ConnectionState,
+        intent: ConnectionIntent
+    ) -> ReduceResult<ConnectionState, ConnectionEffect> {
+        var next = state
+        switch intent {
+        case .load:
+            return ReduceResult(state: next, effects: [.loadConnectionState])
+
+        case .loaded(let profiles, let activeId, let vpn):
+            next.profiles = profiles
+            next.activeProfileId = activeId
+            next.vpnStatus = vpn
+            if let active = next.activeProfile {
+                next.isCheckingHealth = true
+                return ReduceResult(state: next, effects: [.probeHealth(active), .fetchDevices])
+            }
+            return ReduceResult(state: next)
+
+        case .updatePairingInput(let value):
+            next.pairingInput = value
+            return ReduceResult(state: next)
+
+        case .receiveDeepLinkURI(let rawURI):
+            let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+            next.pairingInput = trimmed
+            next.errorMessage = nil
+            guard !trimmed.isEmpty else {
+                next.pendingConfirmation = nil
+                return ReduceResult(state: next)
+            }
+            do {
+                let payload = try PairingUriParser.parse(trimmed)
+                let existing = matchingProfile(for: payload, in: next.profiles)
+                next.pendingConfirmation = PendingPairingConfirmation(
+                    rawURI: trimmed,
+                    payload: payload,
+                    existingProfile: existing
+                )
+                next.stage = .scanned
+            } catch {
+                next.pendingConfirmation = nil
+                next.errorMessage = error.localizedDescription
+            }
+            return ReduceResult(state: next)
+
+        case .submitPairingURI(let uri):
+            let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                next.errorMessage = "agentflow://pair 주소를 입력하세요."
+                return ReduceResult(state: next)
+            }
+            do {
+                let payload = try PairingUriParser.parse(trimmed)
+                next.pendingConfirmation = PendingPairingConfirmation(
+                    rawURI: trimmed,
+                    payload: payload,
+                    existingProfile: matchingProfile(for: payload, in: next.profiles)
+                )
+                next.stage = .scanned
+                next.errorMessage = nil
+            } catch {
+                next.errorMessage = error.localizedDescription
+            }
+            return ReduceResult(state: next)
+
+        case .confirmPendingPairing:
+            guard next.pendingConfirmation != nil, next.stage == .scanned else {
+                return ReduceResult(state: next)
+            }
+            next.stage = .hostCheck
+            return ReduceResult(state: next)
+
+        case .hostCodeMatches:
+            guard next.stage == .hostCheck else { return ReduceResult(state: next) }
+            next.stage = .scope
+            return ReduceResult(state: next)
+
+        case .hostCodeMismatch:
+            guard next.stage == .hostCheck else { return ReduceResult(state: next) }
+            next.pendingConfirmation = nil
+            next.stage = .failed(.codeMismatch)
+            return ReduceResult(state: next)
+
+        case .scopeAccepted:
+            guard next.stage == .scope else { return ReduceResult(state: next) }
+            next.stage = .permissions
+            return ReduceResult(state: next)
+
+        case .biometricRegistration(let registered):
+            next.biometricRegistered = registered
+            return ReduceResult(state: next)
+
+        case .notificationsResolved(let allowed):
+            next.notificationsAllowed = allowed
+            return ReduceResult(state: next)
+
+        case .finishPairing:
+            guard let pending = next.pendingConfirmation, next.stage == .permissions else {
+                return ReduceResult(state: next)
+            }
+            next.stage = .connecting
+            next.isPairing = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.pairURI(pending.rawURI)])
+
+        case .cancelPendingPairing:
+            next.pendingConfirmation = nil
+            next.stage = .idle
+            return ReduceResult(state: next)
+
+        case .dismissPairingResult:
+            next.pendingConfirmation = nil
+            next.stage = .idle
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .pairingSucceeded(let profile):
+            next.isPairing = false
+            next.pairingInput = ""
+            next.pendingConfirmation = nil
+            next.stage = .connected
+            if let index = next.profiles.firstIndex(where: { $0.id == profile.id }) {
+                next.profiles[index] = profile
+            } else {
+                next.profiles.insert(profile, at: 0)
+            }
+            next.activeProfileId = profile.id
+            next.isCheckingHealth = true
+            return ReduceResult(state: next, effects: [.probeHealth(profile), .fetchDevices])
+
+        case .pairingFailed(let message):
+            next.isPairing = false
+            next.pendingConfirmation = nil
+            next.errorMessage = message
+            next.stage = .failed(
+                PairingFailureReason.classify(message: message, vpnConnected: next.vpnStatus.isConnected)
+            )
+            return ReduceResult(state: next)
+
+        case .selectProfile(let id):
+            next.activeProfileId = id
+            next.health = nil
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.activateProfile(id)])
+
+        case .deleteProfile(let id):
+            next.profiles.removeAll { $0.id == id }
+            if next.activeProfileId == id {
+                next.activeProfileId = next.profiles.first?.id
+                next.health = nil
+            }
+            return ReduceResult(state: next, effects: [.removeProfile(id)])
+
+        case .checkHealth:
+            guard let active = next.activeProfile else {
+                next.errorMessage = "연결된 호스트가 없습니다."
+                return ReduceResult(state: next)
+            }
+            next.isCheckingHealth = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.probeHealth(active)])
+
+        case .healthChecked(let health):
+            next.isCheckingHealth = false
+            next.health = health
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .healthFailed(let message):
+            next.isCheckingHealth = false
+            next.health = nil
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .profileActionFailed(let message):
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .vpnUpdated(let status):
+            next.vpnStatus = status
+            return ReduceResult(state: next)
+
+        case .loadDevices:
+            guard next.activeProfile != nil else { return ReduceResult(state: next) }
+            next.devicesError = nil
+            return ReduceResult(state: next, effects: [.fetchDevices])
+
+        case .devicesLoaded(let devices):
+            next.devices = devices
+            next.devicesError = nil
+            return ReduceResult(state: next)
+
+        case .devicesFailed(let message):
+            next.devicesError = message
+            return ReduceResult(state: next)
+
+        case .revokeDevice(let id):
+            guard let device = next.devices.first(where: { $0.id == id }), !device.isCurrent else {
+                return ReduceResult(state: next)
+            }
+            return ReduceResult(state: next, effects: [.revokeDevice(id)])
+
+        case .deviceRevoked(let id):
+            next.devices.removeAll { $0.id == id }
+            return ReduceResult(state: next)
+
+        case .disconnectThisDevice:
+            guard let active = next.activeProfile else { return ReduceResult(state: next) }
+            next.devicesError = nil
+            return ReduceResult(state: next, effects: [.disconnectCurrent(profileId: active.id)])
+
+        case .disconnected(let id):
+            next.profiles.removeAll { $0.id == id }
+            next.activeProfileId = next.profiles.first?.id
+            next.health = nil
+            next.devices = []
+            return ReduceResult(state: next)
+        }
+    }
+
+    private func matchingProfile(
+        for payload: PairingPayload,
+        in profiles: [RemoteHostProfile]
+    ) -> RemoteHostProfile? {
+        let canonicalId = payload.canonicalProfileId
+        return profiles.first {
+            $0.id == canonicalId || RemoteHostProfile.canonicalProfileId(for: $0.baseURL) == canonicalId
+        }
+    }
+}
+
+public struct GlobalHaltState: Sendable, Equatable {
+    public enum ReleaseStep: Sendable, Equatable {
+        case idle
+        case step1Review
+        case step2Biometric
+    }
+
+    public var estop: EstopState
+    public var releaseStep: ReleaseStep
+    public var isSubmitting: Bool
+    public var errorMessage: String?
+    /// False until the server has answered once; `estop` is a placeholder before that.
+    public var statusKnown: Bool
+
+    public init(
+        estop: EstopState = .inactive,
+        releaseStep: ReleaseStep = .idle,
+        isSubmitting: Bool = false,
+        errorMessage: String? = nil,
+        statusKnown: Bool = false
+    ) {
+        self.statusKnown = statusKnown
+        self.estop = estop
+        self.releaseStep = releaseStep
+        self.isSubmitting = isSubmitting
+        self.errorMessage = errorMessage
+    }
+}
+
+public enum GlobalHaltIntent: Sendable, Equatable {
+    case refresh
+    case engage(reason: String)
+    case beginReleaseStep1
+    case advanceReleaseStep2
+    case confirmRelease
+    case cancelRelease
+    case updated(EstopState)
+    case failed(String)
+}
+
+public enum GlobalHaltEffect: Sendable, Equatable {
+    case fetchEstop
+    case engageEstop(reason: String)
+    case releaseEstop
+}
+
+public struct GlobalHaltReducer: MviReducer {
+    public init() {}
+
+    public func reduce(
+        state: GlobalHaltState,
+        intent: GlobalHaltIntent
+    ) -> ReduceResult<GlobalHaltState, GlobalHaltEffect> {
+        var next = state
+        switch intent {
+        case .refresh:
+            return ReduceResult(state: next, effects: [.fetchEstop])
+
+        case .engage(let reason):
+            next.isSubmitting = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.engageEstop(reason: reason)])
+
+        case .beginReleaseStep1:
+            guard next.estop.active else { return ReduceResult(state: next) }
+            next.releaseStep = .step1Review
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .advanceReleaseStep2:
+            guard next.releaseStep == .step1Review else { return ReduceResult(state: next) }
+            next.releaseStep = .step2Biometric
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .confirmRelease:
+            guard next.releaseStep == .step2Biometric else {
+                next.errorMessage = "1단계 해제 의사 확인을 먼저 끝내 주세요."
+                return ReduceResult(state: next)
+            }
+            next.isSubmitting = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.releaseEstop])
+
+        case .cancelRelease:
+            next.releaseStep = .idle
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .updated(let estop):
+            next.estop = estop
+            next.statusKnown = true
+            next.isSubmitting = false
+            next.releaseStep = .idle
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .failed(let message):
+            next.isSubmitting = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+        }
+    }
+}

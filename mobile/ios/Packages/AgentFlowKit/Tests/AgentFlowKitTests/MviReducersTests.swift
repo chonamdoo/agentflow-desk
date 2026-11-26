@@ -107,17 +107,15 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(step1.state.releaseStep, .step1Review)
 
         let step2 = reducer.reduce(state: step1.state, intent: .advanceReleaseStep2)
-        XCTAssertEqual(step2.state.releaseStep, .step2ConfirmPhrase)
+        XCTAssertEqual(step2.state.releaseStep, .step2Biometric)
 
-        let typed = reducer.reduce(state: step2.state, intent: .updateConfirmationInput("RELEASE"))
-        let confirm = reducer.reduce(state: typed.state, intent: .confirmRelease)
+        let confirm = reducer.reduce(state: step2.state, intent: .confirmRelease)
         XCTAssertTrue(confirm.state.isSubmitting)
-        XCTAssertEqual(confirm.effects, [.releaseEstop(confirmationToken: "RELEASE")])
+        XCTAssertEqual(confirm.effects, [.releaseEstop])
 
         let cleared = reducer.reduce(state: confirm.state, intent: .updated(.inactive))
         XCTAssertFalse(cleared.state.estop.active)
         XCTAssertEqual(cleared.state.releaseStep, .idle)
-        XCTAssertEqual(cleared.state.confirmationInput, "")
     }
 
     func testConnectionAndBotsAndProjectsReducers() {
@@ -130,11 +128,10 @@ final class MviReducersTests: XCTestCase {
             state: ConnectionState(),
             intent: .submitPairingURI("agentflow://pair?host=https://desk.tail.ts.net&token=cds_abc")
         )
-        XCTAssertTrue(validSubmit.state.isPairing)
-        XCTAssertEqual(
-            validSubmit.effects,
-            [.pairURI("agentflow://pair?host=https://desk.tail.ts.net&token=cds_abc")]
-        )
+        XCTAssertFalse(validSubmit.state.isPairing)
+        XCTAssertEqual(validSubmit.state.stage, .scanned)
+        XCTAssertTrue(validSubmit.effects.isEmpty)
+        XCTAssertEqual(validSubmit.state.pendingConfirmation?.rawURI, "agentflow://pair?host=https://desk.tail.ts.net&token=cds_abc")
 
         let existingProfile = RemoteHostProfile(
             id: "https://desk.tail.ts.net",
@@ -146,6 +143,7 @@ final class MviReducersTests: XCTestCase {
 
         let deepLinkStep = connReducer.reduce(state: seededState, intent: .receiveDeepLinkURI(deepLinkURI))
         XCTAssertFalse(deepLinkStep.state.isPairing)
+        XCTAssertEqual(deepLinkStep.state.stage, .scanned)
         XCTAssertTrue(deepLinkStep.effects.isEmpty)
         XCTAssertEqual(deepLinkStep.state.pendingConfirmation?.targetHost, "https://desk.tail.ts.net")
         XCTAssertEqual(deepLinkStep.state.pendingConfirmation?.transport, .tailscaleMagicDNS)
@@ -157,10 +155,25 @@ final class MviReducersTests: XCTestCase {
         XCTAssertFalse(cancelStep.state.isPairing)
         XCTAssertTrue(cancelStep.effects.isEmpty)
 
+        // The pairing exchange only runs after host check, scope and permissions, in order.
         let confirmStep = connReducer.reduce(state: deepLinkStep.state, intent: .confirmPendingPairing)
-        XCTAssertNil(confirmStep.state.pendingConfirmation)
-        XCTAssertTrue(confirmStep.state.isPairing)
-        XCTAssertEqual(confirmStep.effects, [.pairURI(deepLinkURI)])
+        XCTAssertEqual(confirmStep.state.stage, .hostCheck)
+        XCTAssertFalse(confirmStep.state.isPairing)
+        XCTAssertTrue(confirmStep.effects.isEmpty)
+        let prematureFinish = connReducer.reduce(state: confirmStep.state, intent: .finishPairing)
+        XCTAssertTrue(prematureFinish.effects.isEmpty)
+        let scope = connReducer.reduce(state: confirmStep.state, intent: .hostCodeMatches)
+        XCTAssertEqual(scope.state.stage, .scope)
+        let permissions = connReducer.reduce(state: scope.state, intent: .scopeAccepted)
+        XCTAssertEqual(permissions.state.stage, .permissions)
+        let finish = connReducer.reduce(state: permissions.state, intent: .finishPairing)
+        XCTAssertTrue(finish.state.isPairing)
+        XCTAssertEqual(finish.state.stage, .connecting)
+        XCTAssertEqual(finish.effects, [.pairURI(deepLinkURI)])
+
+        let mismatch = connReducer.reduce(state: confirmStep.state, intent: .hostCodeMismatch)
+        XCTAssertEqual(mismatch.state.stage, .failed(.codeMismatch))
+        XCTAssertNil(mismatch.state.pendingConfirmation)
 
         let externalDeepLink = connReducer.reduce(
             state: seededState,

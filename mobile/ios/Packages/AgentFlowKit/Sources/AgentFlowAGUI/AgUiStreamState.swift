@@ -155,7 +155,11 @@ public enum AgUiStateReducer {
             }
 
         case .textMessageStart(let messageId, let role, let timestamp):
-            if !next.messages.contains(where: { $0.id == messageId }) {
+            if let index = next.messages.firstIndex(where: { $0.id == messageId }) {
+                // A replayed start (reconnect) restarts the message instead of appending to it twice.
+                next.messages[index].text = ""
+                next.messages[index].isFinished = false
+            } else {
                 next.messages.append(
                     AgUiTranscriptMessage(
                         id: messageId,

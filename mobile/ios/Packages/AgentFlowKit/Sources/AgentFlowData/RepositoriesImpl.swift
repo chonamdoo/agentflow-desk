@@ -171,6 +171,18 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         return dto.bots.map(DtoMapper.mapBot)
     }
 
+    public func fetchRooms() async throws -> [RoomSummary] {
+        let (profile, token) = try await activeContext()
+        let dto: RoomsResponseDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/rooms",
+            bearerToken: token
+        )
+        return dto.rooms.map {
+            RoomSummary(id: $0.roomId, name: $0.name, mode: $0.mode, state: $0.state, memberCount: $0.memberCount, maxHops: $0.maxHops)
+        }
+    }
+
     public func fetchDeliverables(botId: String) async throws -> [DeliverableReceipt] {
         let (profile, token) = try await activeContext()
         let encodedBot = try encodedSegment(botId, field: "botId")
@@ -203,7 +215,10 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
             body: BotRunPromptRequestDTO(prompt: prompt),
             bearerToken: token
         )
-        return response.runId ?? UUID().uuidString
+        guard let runId = response.runId, !runId.isEmpty else {
+            throw DomainError.networkFailure("호스트가 run id를 돌려주지 않았습니다. 접수되지 않았을 수 있습니다.")
+        }
+        return runId
     }
 
     public func fetchPendingApprovals() async throws -> [ApprovalRequest] {
@@ -238,7 +253,8 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
     public func submitApprovalDecision(
         approval: ApprovalRequest,
         decision: ApprovalResolution,
-        biometricAttested: Bool
+        biometricAttested: Bool,
+        denialReason: String?
     ) async throws -> ApprovalOutcome {
         let (profile, token) = try await activeContext()
         switch approval.source {
@@ -247,7 +263,7 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
             let mappedDecision: String
             switch decision {
             case .approve:
-                mappedDecision = "allow_session"
+                mappedDecision = "allow_once"
             case .narrowScope:
                 mappedDecision = "allow_once"
             case .deny:
@@ -261,7 +277,8 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
                         response: RuntimeApprovalResponseDTO(
                             kind: "approval",
                             decision: mappedDecision,
-                            decidedBy: "user"
+                            decidedBy: "user",
+                            message: decision == .deny ? denialReason : nil
                         ),
                         status: "resolved"
                     ),
@@ -394,16 +411,17 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
 
     public func sendOrchestratorPrompt(_ prompt: String) async throws -> OrchestratorMessage {
         let (profile, token) = try await activeContext()
-        let response: OrchestratorPromptResponseDTO = try await apiClient.post(
+        let response: OrchestratorMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/orchestration/orchestrator/messages",
-            body: OrchestratorPromptRequestDTO(text: prompt),
+            body: OrchestratorMessageRequestDTO(input: OrchestratorInput(text: prompt), whenBusy: "queue"),
             bearerToken: token
         )
+        let status = response.status ?? "sent"
         return OrchestratorMessage(
-            id: response.id ?? UUID().uuidString,
+            id: response.sessionId ?? UUID().uuidString,
             role: .orchestrator,
-            text: response.text ?? "Queued on Desk Orchestrator.",
+            text: status == "sent" ? "접수했습니다." : "접수했습니다 (\(status)).",
             timestamp: Date()
         )
     }
@@ -429,13 +447,12 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         return EstopState(active: dto.isEstopActive, estopEpoch: dto.estopEpoch ?? 0, reason: dto.reason, updatedAt: Date())
     }
 
-    public func releaseEstop(confirmationToken: String) async throws -> EstopState {
-        _ = confirmationToken
+    public func releaseEstop() async throws -> EstopState {
         let (profile, token) = try await activeContext()
         let dto: EstopResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/estop",
-            body: EstopReleaseRequestDTO(active: false, reason: "Mobile biometric release confirmed"),
+            body: EstopReleaseRequestDTO(active: false, reason: "모바일에서 생체 인증으로 해제"),
             bearerToken: token
         )
         return EstopState(active: dto.isEstopActive, estopEpoch: dto.estopEpoch ?? 0, reason: dto.reason, updatedAt: Date())
@@ -496,6 +513,40 @@ public extension Container {
 
     var estopRepository: Factory<any EstopRepository> {
         self { self.liveRepository() }.singleton
+    }
+
+    var surfaceRepository: Factory<LiveSurfaceRepository> {
+        self {
+            LiveSurfaceRepository(
+                apiClient: self.apiClient(),
+                profileStore: self.remoteProfileStore(),
+                approvals: self.liveRepository()
+            )
+        }.singleton
+    }
+
+    var boardRepository: Factory<any BoardRepository> {
+        self { self.surfaceRepository() }.singleton
+    }
+
+    var notificationRepository: Factory<any NotificationRepository> {
+        self { self.surfaceRepository() }.singleton
+    }
+
+    var usageRepository: Factory<any UsageRepository> {
+        self { self.surfaceRepository() }.singleton
+    }
+
+    var incidentRepository: Factory<any IncidentRepository> {
+        self { self.surfaceRepository() }.singleton
+    }
+
+    var evidenceRepository: Factory<any EvidenceRepository> {
+        self { self.surfaceRepository() }.singleton
+    }
+
+    var deviceRepository: Factory<any DeviceRepository> {
+        self { self.surfaceRepository() }.singleton
     }
 
     var agUiStreamClient: Factory<any AgUiStreamingClient> {

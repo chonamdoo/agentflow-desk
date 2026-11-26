@@ -30,7 +30,8 @@ public struct ResolveApprovalUseCase: Sendable {
 
     public func execute(
         approval: ApprovalRequest,
-        decision: ApprovalResolution
+        decision: ApprovalResolution,
+        denialReason: String? = nil
     ) async throws -> ApprovalOutcome {
         if approval.isExpired(at: now()) {
             throw DomainError.approvalExpired(approval.id)
@@ -41,7 +42,7 @@ public struct ResolveApprovalUseCase: Sendable {
             || (decision != .deny && approval.requiresBiometric)
         if requiresBiometricVerification {
             let authResult = await biometrics.authenticate(
-                reason: "Confirm \(approval.actionClass.rawValue) action on \(approval.authorityTarget)"
+                reason: "\(approval.authorityTool) → \(approval.authorityTarget) 승인"
             )
             switch authResult {
             case .success:
@@ -54,7 +55,8 @@ public struct ResolveApprovalUseCase: Sendable {
         return try await repository.submitApprovalDecision(
             approval: approval,
             decision: decision,
-            biometricAttested: biometricAttested
+            biometricAttested: biometricAttested,
+            denialReason: denialReason
         )
     }
 }
@@ -120,20 +122,15 @@ public struct GlobalHaltUseCase: Sendable {
 
     public func engage(reason: String) async throws -> EstopState {
         let cleaned = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalReason = cleaned.isEmpty ? "Mobile emergency stop" : cleaned
+        let finalReason = cleaned.isEmpty ? "모바일에서 전체 정지" : cleaned
         return try await repository.engageEstop(reason: finalReason)
     }
 
-    public func release(confirmationToken: String) async throws -> EstopState {
-        let trimmed = confirmationToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.uppercased() == "RELEASE" else {
-            throw DomainError.invalidInput("Type RELEASE to confirm emergency stop release.")
-        }
-
-        let authResult = await biometrics.authenticate(reason: "Release AgentFlow global emergency stop")
+    public func release() async throws -> EstopState {
+        let authResult = await biometrics.authenticate(reason: "전체 정지를 해제합니다")
         switch authResult {
         case .success:
-            return try await repository.releaseEstop(confirmationToken: trimmed)
+            return try await repository.releaseEstop()
         case .failure(let error):
             throw error
         }

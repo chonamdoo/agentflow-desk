@@ -16,17 +16,21 @@ public struct AuthoritySummaryCard: View {
                 Image(systemName: "checkmark.shield.fill")
                     .foregroundStyle(palette.sealed)
                     .font(.system(size: 13, weight: .semibold))
-                Text("AGENTFLOW VERIFIED SUMMARY")
+                Text("AgentFlow 검증 요약")
                     .font(AgentFlowFont.xxxs)
                     .tracking(0.8)
                     .foregroundStyle(palette.fg2)
                 Spacer(minLength: 0)
-                CardStateBadge(state: summary.cardState)
+                if !summary.title.isEmpty {
+                    CardStateBadge(state: summary.cardState)
+                }
             }
 
-            Text(summary.title)
-                .font(AgentFlowFont.title)
-                .foregroundStyle(palette.fg)
+            if !summary.title.isEmpty {
+                Text(summary.title)
+                    .font(AgentFlowFont.title)
+                    .foregroundStyle(palette.fg)
+            }
 
             VStack(spacing: AgentFlowSpace.u2) {
                 ForEach(summary.facts) { fact in
@@ -42,15 +46,17 @@ public struct AuthoritySummaryCard: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
-                    Text("SHA-256")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                        .frame(minWidth: 76, alignment: .leading)
-                    Text(String(summary.sha256.prefix(24)))
-                        .font(AgentFlowFont.monoSmall)
-                        .foregroundStyle(palette.sealed)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                if !summary.sha256.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
+                        Text("sha256")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .frame(minWidth: 76, alignment: .leading)
+                        Text(String(summary.sha256.prefix(12)))
+                            .font(AgentFlowFont.monoSmall)
+                            .foregroundStyle(palette.sealed)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
             .padding(AgentFlowSpace.u3)
@@ -87,7 +93,7 @@ public struct BotProseCard: View {
                 Image(systemName: "text.bubble")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.fg3)
-                Text("Agent report · unverified · \(agentName)")
+                Text("봇이 쓴 글 (참고용, 판단 근거 아님) · \(agentName)")
                     .font(AgentFlowFont.monoSmall)
                     .foregroundStyle(palette.fg3)
                 Spacer(minLength: 0)
