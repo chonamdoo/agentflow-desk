@@ -591,9 +591,9 @@ describe("Model 12 5-State Request Banner (9 screen invariants)", () => {
 
     await waitFor(() => {
       expect(snapshotCalls).toBeGreaterThanOrEqual(2);
-    });
-    await waitFor(() => {
-      expect(screen.queryByTestId("af-request-banner")).toBeNull();
+      expect(screen.getByTestId("af-request-banner").getAttribute("data-banner-state")).toBe(
+        "accepted",
+      );
     });
   });
 });
