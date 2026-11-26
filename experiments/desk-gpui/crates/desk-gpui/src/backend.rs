@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    ApprovalDecider, ApprovalDecision, BotChatMessage, BotPatchRequest, BotRunSummary, BotSummary,
-    ConnectionState, CreateBotRequest, DeskClient, DeskConfig, DeskError, DeskState, DiffResult,
-    DiffScope, DiscoveredDesk, GenUiBlock, Item, ItemStatus, PtyBinding, PtyBindingStore,
-    PtyClient, PtyEvent, RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse,
-    SessionSnapshot, StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus,
-    WalkthroughGraph, WhenBusy,
+    AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotChatMessage,
+    BotPatchRequest, BotRunSummary, BotSummary, ConnectionState, CreateBotRequest,
+    CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope,
+    DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse, Item, ItemStatus,
+    PtyBinding, PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RealtimeClient,
+    RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome,
+    StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy,
+    parse_af_abort_outcome,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -18,15 +20,68 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use crate::cli::Args;
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::NewSessionSubmit;
+use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
 use crate::server_host::{ManagedDeskServer, ServerLaunchOptions, ensure_local_desk_running};
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionMode {
+    Local {
+        is_standalone: bool,
+    },
+    Remote {
+        destination: String,
+        instance_id: String,
+        local_port: u16,
+    },
+}
+
+impl ConnectionMode {
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    pub fn remote_destination(&self) -> Option<&str> {
+        match self {
+            Self::Remote { destination, .. } => Some(destination),
+            Self::Local { .. } => None,
+        }
+    }
+}
 
 pub enum BackendMsg {
     ServerReady {
         auto_discovered: bool,
-        is_standalone: bool,
+        connection_mode: ConnectionMode,
+        initial_host_mode: Option<HostMode>,
     },
     ServerDiscoveryFailed(String),
+    RemoteTunnelExited {
+        reason: String,
+    },
+    RemoteAttachFailed {
+        destination: String,
+        reason: String,
+    },
+    HeartbeatAck,
+    HeartbeatMissed,
+    RealtimeConnectionChanged(ConnectionState),
+    HostStatusLoaded(Result<HostStatusResponse, String>),
+    HostModeChanged(HostMode),
+    HostResumeResult(Result<HostResumeResponse, String>),
+    AbortOutcome {
+        card_key: String,
+        outcome: AfAbortOutcome,
+    },
+    RetryPinnedAbort(String),
+    RetryRemoteAttach,
+    QaRequestsLoaded(Result<Vec<QaRequest>, String>),
+    QaActionResult(Result<(), String>),
+    QaResultUpdated {
+        project_id: Option<String>,
+        af_run: String,
+    },
+    OpenTaskQa(String),
     StateUpdated(Box<DeskState>),
     StateError(String),
     RealtimeResynced,
@@ -155,6 +210,7 @@ pub struct BackendController {
     binding_store_slot: Arc<Mutex<Option<PtyBindingStore>>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
+    remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
 }
 
@@ -162,13 +218,16 @@ pub struct ConnectedDesk {
     pub client: DeskClient,
     pub auto_discovered: bool,
     pub state_file: Option<PathBuf>,
-    pub managed_pid: Option<u32>,
     pub managed_server: Option<ManagedDeskServer>,
+    pub remote_tunnel: Option<ManagedSshTunnel>,
+    pub connection_mode: ConnectionMode,
+    pub initial_host_mode: Option<HostMode>,
 }
 
 pub enum ResolvedConnection {
     Connected(Box<ConnectedDesk>),
     DiscoveryFailed { error: String },
+    RemoteAttachFailed { destination: String, error: String },
 }
 
 fn launch_options_from_args(args: &Args) -> ServerLaunchOptions {
@@ -188,7 +247,35 @@ fn format_discovered_server_label(home_dir: &Path, managed_pid: Option<u32>) -> 
     }
 }
 
-pub fn resolve_connection_sync(runtime: &Runtime, args: &Args) -> Result<ResolvedConnection> {
+pub fn resolve_connection_sync(
+    runtime: &Runtime,
+    args: &Args,
+    tunnel_exit_tx: Option<async_channel::Sender<BackendMsg>>,
+) -> Result<ResolvedConnection> {
+    if args.is_remote_mode() {
+        let opts = RemoteAttachOptions::from_args(args)?;
+        let destination = opts.destination.clone();
+        return match runtime.block_on(connect_remote_desk(&opts, tunnel_exit_tx)) {
+            Ok(attached) => Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
+                client: attached.client,
+                auto_discovered: false,
+                state_file: None,
+                managed_server: None,
+                remote_tunnel: Some(attached.tunnel),
+                connection_mode: ConnectionMode::Remote {
+                    destination: attached.destination,
+                    instance_id: attached.instance_id,
+                    local_port: attached.local_port,
+                },
+                initial_host_mode: attached.host_mode,
+            }))),
+            Err(err) => Ok(ResolvedConnection::RemoteAttachFailed {
+                destination,
+                error: err.to_string(),
+            }),
+        };
+    }
+
     let explicit_token = args.resolve_explicit_token()?;
     if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
         let config = DeskConfig::new(url, token)?;
@@ -197,8 +284,12 @@ pub fn resolve_connection_sync(runtime: &Runtime, args: &Args) -> Result<Resolve
             client,
             auto_discovered: false,
             state_file: args.state_file.clone(),
-            managed_pid: None,
             managed_server: None,
+            remote_tunnel: None,
+            connection_mode: ConnectionMode::Local {
+                is_standalone: false,
+            },
+            initial_host_mode: None,
         })));
     }
 
@@ -239,8 +330,12 @@ fn build_from_discovered(
         client,
         auto_discovered: true,
         state_file,
-        managed_pid,
         managed_server,
+        remote_tunnel: None,
+        connection_mode: ConnectionMode::Local {
+            is_standalone: managed_pid.is_some(),
+        },
+        initial_host_mode: None,
     })))
 }
 
@@ -251,6 +346,7 @@ impl BackendController {
         let binding_store_slot = Arc::new(Mutex::new(None));
         let realtime_slot = Arc::new(Mutex::new(None));
         let managed_server_slot = Arc::new(Mutex::new(None));
+        let remote_tunnel_slot = Arc::new(Mutex::new(None));
         let active_bot_slot = Arc::new(Mutex::new(None));
 
         spawn_pty_loop(
@@ -269,7 +365,32 @@ impl BackendController {
             binding_store_slot,
             realtime_slot,
             managed_server_slot,
+            remote_tunnel_slot,
             active_bot_slot,
+        }
+    }
+
+    pub fn set_remote_tunnel(&self, tunnel: Option<ManagedSshTunnel>) {
+        let prev = {
+            let mut guard = self
+                .remote_tunnel_slot
+                .lock()
+                .expect("remote tunnel slot");
+            std::mem::replace(&mut *guard, tunnel)
+        };
+        if let Some(mut old) = prev {
+            old.shutdown();
+        }
+    }
+
+    pub fn shutdown_remote_tunnel(&self) {
+        let tunnel = self
+            .remote_tunnel_slot
+            .lock()
+            .expect("remote tunnel slot")
+            .take();
+        if let Some(mut t) = tunnel {
+            t.shutdown();
         }
     }
 
@@ -346,8 +467,63 @@ impl BackendController {
         let store_slot = self.binding_store_slot.clone();
         let rt_slot = self.realtime_slot.clone();
         let managed_slot = self.managed_server_slot.clone();
+        let tunnel_slot = self.remote_tunnel_slot.clone();
 
         self.runtime.spawn(async move {
+            if args.is_remote_mode() {
+                let opts = match RemoteAttachOptions::from_args(&args) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        let _ = tx
+                            .send(BackendMsg::RemoteAttachFailed {
+                                destination: args.remote_ssh.clone().unwrap_or_default(),
+                                reason: err.to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                let destination = opts.destination.clone();
+                match connect_remote_desk(&opts, Some(tx.clone())).await {
+                    Ok(attached) => {
+                        let prev_tunnel = {
+                            let mut guard = tunnel_slot.lock().expect("remote tunnel slot");
+                            (*guard).replace(attached.tunnel)
+                        };
+                        if let Some(mut old) = prev_tunnel {
+                            let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
+                        }
+                        *store_slot.lock().expect("binding store") = None;
+                        *client_slot.lock().expect("client slot") = Some(attached.client.clone());
+                        let old_rt = rt_slot.lock().expect("realtime slot").take();
+                        if let Some(prev) = old_rt {
+                            prev.shutdown().await;
+                        }
+                        let _ = tx
+                            .send(BackendMsg::ServerReady {
+                                auto_discovered: false,
+                                connection_mode: ConnectionMode::Remote {
+                                    destination: attached.destination,
+                                    instance_id: attached.instance_id,
+                                    local_port: attached.local_port,
+                                },
+                                initial_host_mode: attached.host_mode,
+                            })
+                            .await;
+                        start_realtime_on(attached.client, rt_slot, tx).await;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(BackendMsg::RemoteAttachFailed {
+                                destination,
+                                reason: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+                return;
+            }
+
             let explicit_token = match args.resolve_explicit_token() {
                 Ok(t) => t,
                 Err(err) => {
@@ -365,8 +541,12 @@ impl BackendController {
                             client,
                             auto_discovered: false,
                             state_file: args.state_file.clone(),
-                            managed_pid: None,
                             managed_server: None,
+                            remote_tunnel: None,
+                            connection_mode: ConnectionMode::Local {
+                                is_standalone: false,
+                            },
+                            initial_host_mode: None,
                         }))
                     })
                     .map_err(anyhow::Error::new)
@@ -385,10 +565,11 @@ impl BackendController {
                         client,
                         auto_discovered,
                         state_file,
-                        managed_pid,
                         managed_server,
+                        remote_tunnel: _,
+                        connection_mode,
+                        initial_host_mode,
                     } = *conn;
-                    let is_standalone = managed_pid.is_some();
                     let prev_managed = {
                         let mut guard = managed_slot.lock().expect("managed server slot");
                         std::mem::replace(&mut *guard, managed_server)
@@ -409,13 +590,22 @@ impl BackendController {
                     let _ = tx
                         .send(BackendMsg::ServerReady {
                             auto_discovered,
-                            is_standalone,
+                            connection_mode,
+                            initial_host_mode,
                         })
                         .await;
                     start_realtime_on(client, rt_slot, tx).await;
                 }
                 Ok(ResolvedConnection::DiscoveryFailed { error }) => {
                     let _ = tx.send(BackendMsg::ServerDiscoveryFailed(error)).await;
+                }
+                Ok(ResolvedConnection::RemoteAttachFailed { destination, error }) => {
+                    let _ = tx
+                        .send(BackendMsg::RemoteAttachFailed {
+                            destination,
+                            reason: error,
+                        })
+                        .await;
                 }
                 Err(err) => {
                     let _ = tx
@@ -827,6 +1017,187 @@ impl BackendController {
         });
     }
 
+    pub fn fetch_host_status(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.get_host_status().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::HostStatusLoaded(res)).await;
+        });
+    }
+
+    pub fn resume_host(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::HostResumeResult(Err(
+                "Desk 서버에 연결되지 않았습니다".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.resume_host().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::HostResumeResult(res)).await;
+        });
+    }
+
+    pub fn post_af_abort(&self, card_key: String, target: AbortTarget) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::AbortOutcome {
+                card_key,
+                outcome: AfAbortOutcome::UnknownOutcome,
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let outcome = parse_af_abort_outcome(client.post_af_abort(&target).await);
+            let _ = tx
+                .send(BackendMsg::AbortOutcome { card_key, outcome })
+                .await;
+        });
+    }
+
+    pub fn refresh_qa_requests(&self, project_id: Option<String>, af_run: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_qa_requests(project_id.as_deref(), af_run.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::QaRequestsLoaded(res)).await;
+        });
+    }
+
+    pub fn create_qa_request(
+        &self,
+        project_id: String,
+        af_run: String,
+        required_platforms: Vec<QaPlatform>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::QaActionResult(Err(
+                "Desk 서버에 연결되지 않았습니다".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let req_id = format!(
+                "qa-gpui-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let body = CreateQaRequestBody {
+                request_id: req_id,
+                project_id: project_id.clone(),
+                af_run: af_run.clone(),
+                suite_id: "af-mobile-smoke".to_string(),
+                required_platforms,
+            };
+            match client.create_qa_request(&body).await {
+                Ok(_) => {
+                    let list = client
+                        .list_qa_requests(Some(&project_id), Some(&af_run))
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn approve_qa_request(&self, request_id: String, expected_payload_sha256: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client
+                .approve_qa_request(&request_id, &expected_payload_sha256)
+                .await
+            {
+                Ok(updated) => {
+                    let list = client
+                        .list_qa_requests(Some(&updated.project_id), Some(&updated.af_run))
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn cancel_qa_job(&self, request_id: String, platform: QaPlatform, attempt: u32) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.cancel_qa_job(&request_id, platform, attempt).await {
+                Ok(_) => {
+                    if let Ok(req) = client.get_qa_request(&request_id).await {
+                        let list = client
+                            .list_qa_requests(Some(&req.project_id), Some(&req.af_run))
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    }
+                    let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn rerun_qa_job(&self, request_id: String, platform: QaPlatform) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.rerun_qa_job(&request_id, platform).await {
+                Ok(_) => {
+                    if let Ok(req) = client.get_qa_request(&request_id).await {
+                        let list = client
+                            .list_qa_requests(Some(&req.project_id), Some(&req.af_run))
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    }
+                    let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
     pub fn shutdown(&self) {
         let _ = self.pty_cmd_tx.send(PtyCommand::Shutdown);
         if let Some(handle) = self.realtime_slot.lock().expect("realtime slot").take() {
@@ -834,12 +1205,14 @@ impl BackendController {
                 handle.shutdown().await;
             });
         }
+        self.shutdown_remote_tunnel();
         self.shutdown_managed_server();
     }
 }
 
 impl Drop for BackendController {
     fn drop(&mut self) {
+        self.shutdown_remote_tunnel();
         self.shutdown_managed_server();
     }
 }
@@ -1018,6 +1391,27 @@ async fn start_realtime_on(
                         }
                         Ok(RealtimeNotice::Resynced { .. }) => {
                             let _ = tx_notices.send(BackendMsg::RealtimeResynced).await;
+                        }
+                        Ok(RealtimeNotice::HeartbeatAck) => {
+                            let _ = tx_notices.send(BackendMsg::HeartbeatAck).await;
+                        }
+                        Ok(RealtimeNotice::HeartbeatMissed) => {
+                            let _ = tx_notices.send(BackendMsg::HeartbeatMissed).await;
+                        }
+                        Ok(RealtimeNotice::HostModeChanged { mode, .. }) => {
+                            let _ = tx_notices.send(BackendMsg::HostModeChanged(mode)).await;
+                        }
+                        Ok(RealtimeNotice::QaResult {
+                            project_id, af_run, ..
+                        }) => {
+                            let _ = tx_notices
+                                .send(BackendMsg::QaResultUpdated { project_id, af_run })
+                                .await;
+                        }
+                        Ok(RealtimeNotice::ConnectionChanged(conn_state)) => {
+                            let _ = tx_notices
+                                .send(BackendMsg::RealtimeConnectionChanged(conn_state))
+                                .await;
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {

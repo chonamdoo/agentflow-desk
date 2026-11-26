@@ -1,13 +1,10 @@
-use std::time::Duration;
-
-use http::header::{AUTHORIZATION, HOST};
-use reqwest::{Client, Method};
+use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::client::DeskClient;
+use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -887,11 +884,7 @@ impl DeskClient {
         B: Serialize + ?Sized,
         T: DeserializeOwned,
     {
-        let http = build_bots_http_client()?;
-        let mut request = http
-            .request(method, url)
-            .header(AUTHORIZATION, self.config().bearer_header_value())
-            .header(HOST, self.config().host_header_value()?);
+        let mut request = self.authorized_request(method, url)?;
         if let Some(payload) = body {
             request = request.json(payload);
         }
@@ -899,7 +892,7 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_bots_json_response(response).await
+        decode_json_response(response).await
     }
 }
 
@@ -919,35 +912,6 @@ fn percent_encode_path_segment(segment: &str) -> String {
     }
     encoded
 }
-
-fn build_bots_http_client() -> Result<Client, DeskError> {
-    Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|err| DeskError::Transport(err.to_string()))
-}
-
-async fn decode_bots_json_response<T: DeserializeOwned>(
-    response: reqwest::Response,
-) -> Result<T, DeskError> {
-    let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| DeskError::Transport(err.to_string()))?;
-    if !status.is_success() {
-        let message = String::from_utf8_lossy(&bytes).into_owned();
-        return Err(DeskError::HttpStatus {
-            status: status.as_u16(),
-            message,
-        });
-    }
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

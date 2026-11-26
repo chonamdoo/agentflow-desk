@@ -11,6 +11,7 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
+use crate::qa_state::OverallQaVerdict;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state, danger_pill_colors,
     kbd_chip, radius, top_highlight_hairline,
@@ -117,6 +118,7 @@ pub struct TaskRunItem {
     pub card_state: String,
     pub desired: String,
     pub worktree: String,
+    pub qa_verdict: Option<OverallQaVerdict>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +153,7 @@ pub struct SidebarCallbacks {
     pub on_select_settings: NavClickHandler,
     pub on_open_web: NavClickHandler,
     pub on_toggle_theme: NavClickHandler,
+    pub on_open_task_qa: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 pub struct TaskListPane {
@@ -266,9 +269,15 @@ impl TaskListPane {
 
     fn activate_index(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.selected_index = ix;
-        if let Some(TaskEntry::Session(session)) = self.entry_at(ix) {
-            self.active_session_id = Some(session.id.clone());
-            (self.callbacks.on_select_session)(session.id);
+        match self.entry_at(ix) {
+            Some(TaskEntry::Session(session)) => {
+                self.active_session_id = Some(session.id.clone());
+                (self.callbacks.on_select_session)(session.id);
+            }
+            Some(TaskEntry::Run(run)) => {
+                (self.callbacks.on_open_task_qa)(run.run_id);
+            }
+            None => {}
         }
         cx.notify();
     }
@@ -1702,11 +1711,12 @@ fn render_task_row(
     palette: &'static ThemePalette,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
-    let (title, subtitle, spec, is_active, is_run) = match entry {
+    let (title, subtitle, spec, qa_verdict, is_active, is_run) = match entry {
         TaskEntry::Run(run) => (
             run.run_id.clone(),
             clean_run_subtitle(run),
             badge_for_card_state(&run.card_state),
+            run.qa_verdict,
             false,
             true,
         ),
@@ -1714,6 +1724,7 @@ fn render_task_row(
             display_session_title(&session.title),
             None,
             session_status_spec(&session.status),
+            None,
             active_sid == Some(session.id.as_str()),
             false,
         ),
@@ -1765,6 +1776,28 @@ fn render_task_row(
                             .text_color(rgb(palette.fg3))
                             .text_xs()
                             .child("작업"),
+                    )
+                })
+                .when_some(qa_verdict, |d, verdict| {
+                    let tone = match verdict {
+                        OverallQaVerdict::Pass => StatusTone::Done,
+                        OverallQaVerdict::Fail => StatusTone::Failed,
+                        OverallQaVerdict::Blocked => StatusTone::Refusal,
+                        OverallQaVerdict::Unknown | OverallQaVerdict::Queued => StatusTone::Idle,
+                    };
+                    let (qfg, qbg, qborder) = palette.badge_colors(tone);
+                    d.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(qbg)
+                            .border_1()
+                            .border_color(qborder)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(qfg)
+                            .child(format!("QA {}", verdict.label())),
                     )
                 })
                 .child(
@@ -1866,6 +1899,7 @@ mod tests {
             card_state: "NEEDS_YOU".to_string(),
             desired: "approve".to_string(),
             worktree: "wt/auth".to_string(),
+            qa_verdict: None,
         }];
         let sessions = vec![
             TaskSessionItem {
@@ -1929,6 +1963,7 @@ mod tests {
             card_state: "WORKING".to_string(),
             desired: "-".to_string(),
             worktree: "-".to_string(),
+            qa_verdict: None,
         };
         assert_eq!(clean_run_subtitle(&blank_run), None);
 
@@ -1937,6 +1972,7 @@ mod tests {
             card_state: "WORKING".to_string(),
             desired: "merge".to_string(),
             worktree: "wt/payments".to_string(),
+            qa_verdict: Some(OverallQaVerdict::Pass),
         };
         assert_eq!(clean_run_subtitle(&wt_run).as_deref(), Some("wt/payments"));
     }

@@ -30,4 +30,22 @@ pub enum DeskError {
     /// Local filesystem I/O failure (e.g. token file or binding file).
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// Remote attach session was revoked (e.g. SSH tunnel exited).
+    #[error("remote attach session revoked")]
+    SessionRevoked,
+
+    /// Remote `/api/health` instance identity did not match SSH session-issue output.
+    #[error("remote server instance mismatch: expected '{expected}', got '{actual}'")]
+    InstanceMismatch { expected: String, actual: String },
+}
+
+impl DeskError {
+    /// Returns `true` when the server rejected a start mutation due to `boot-hold` mode (HTTP 409).
+    pub fn is_host_boot_hold(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus { status: 409, message } if message.contains("host_boot_hold")
+        )
+    }
 }
