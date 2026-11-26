@@ -366,6 +366,7 @@ export function Sidebar({
                   size={18}
                   ground="var(--sunk, var(--sidebar))"
                   showPip={false}
+                  decorative
                   testId="sidebar-bots"
                 />
                 <span className="min-w-0 flex-1 truncate font-medium">{t("nav.bots")}</span>

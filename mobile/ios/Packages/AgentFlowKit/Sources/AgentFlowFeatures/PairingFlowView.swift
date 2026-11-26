@@ -98,10 +98,12 @@ public struct PairingFlowView: View {
         }
     }
 
-    private func startPairing(_ uri: String) {
+    @discardableResult
+    private func startPairing(_ uri: String) -> Bool {
         manualError = nil
         connection.send(.submitPairingURI(uri))
         connection.send(.confirmPendingPairing)
+        return connection.state.stage != .idle
     }
 
     private func startManualPairing() {

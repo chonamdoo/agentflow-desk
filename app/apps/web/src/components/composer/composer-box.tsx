@@ -41,7 +41,11 @@ export const draftInput = (draft: Draft): UserInputInit => ({
 
 /** Enter sends; Shift+Enter and IME composition keep typing. */
 export const isSendKey = (e: KeyboardEvent<HTMLTextAreaElement>) =>
-  e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing;
+  e.key === "Enter" &&
+  !e.shiftKey &&
+  !e.nativeEvent.isComposing &&
+  e.keyCode !== 229 &&
+  e.nativeEvent.keyCode !== 229;
 
 /**
  * The composer's input box (§13), shared by session composers and the composer of a role

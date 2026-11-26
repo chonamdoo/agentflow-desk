@@ -507,7 +507,7 @@ export function BotWorkspace({
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
-  const [runPrompt, setRunPrompt] = useState("");
+  const [runPromptByBotId, setRunPromptByBotId] = useState<Record<string, string>>({});
   const [runPromptCaret, setRunPromptCaret] = useState(0);
   const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
   const [slashActive, setSlashActive] = useState(0);
@@ -573,6 +573,14 @@ export function BotWorkspace({
     [orderedBots, effectiveBotId],
   );
   const activeBotId = activeBot?.botId ?? null;
+  const runPrompt = activeBotId ? (runPromptByBotId[activeBotId] ?? "") : "";
+  const setRunPrompt = useCallback(
+    (value: string) => {
+      if (!activeBotId) return;
+      setRunPromptByBotId((prev) => ({ ...prev, [activeBotId]: value }));
+    },
+    [activeBotId],
+  );
 
   const effectiveRoomId = controlledRoomId ?? internalSelectedRoomId;
   const activeRoom = useMemo(
@@ -848,7 +856,7 @@ export function BotWorkspace({
     setRunPrompt("");
     setRunPromptCaret(0);
     setSlashDismissedAt(null);
-  }, []);
+  }, [setRunPrompt]);
 
   const submitDirectRun = useCallback(() => {
     if (!activeBot || estopActive || runBusy) {
@@ -884,15 +892,30 @@ export function BotWorkspace({
     if (activeBot.status === "paused" || !onRunBot) {
       return;
     }
-    const result = onRunBot(activeBot.botId, trimmed);
+    const submittedBotId = activeBot.botId;
+    const submittedDraft = runPrompt;
+    setRunPromptByBotId((prev) => ({ ...prev, [submittedBotId]: "" }));
+    setRunPromptCaret(0);
+    setSlashDismissedAt(null);
+    const restoreSubmittedDraft = () => {
+      setRunPromptByBotId((prev) =>
+        prev[submittedBotId] ? prev : { ...prev, [submittedBotId]: submittedDraft },
+      );
+    };
+    const result = onRunBot(submittedBotId, trimmed);
     if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-      void (result as PromiseLike<unknown>).then((ok) => {
-        if (ok !== false) {
-          clearRunPromptInput();
-        }
-      });
-    } else if (result !== false) {
-      clearRunPromptInput();
+      void (result as PromiseLike<unknown>).then(
+        (ok) => {
+          if (ok === false) {
+            restoreSubmittedDraft();
+          }
+        },
+        () => {
+          restoreSubmittedDraft();
+        },
+      );
+    } else if (result === false) {
+      restoreSubmittedDraft();
     }
   }, [activeBot, clearRunPromptInput, estopActive, onRunBot, onToggleBotState, runBusy, runPrompt]);
 

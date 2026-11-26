@@ -208,4 +208,29 @@ final class TailscalePairingTests: XCTestCase {
             PairingVerification.canCompletePairing(biometricRegistered: true, hardwareSecureEnclaveAvailable: false)
         )
     }
+
+    func testPairingUriParserHandlesSchemeLessIPv6LoopbackWithAndWithoutPort() throws {
+        let withPort = try PairingUriParser.parse("agentflow://pair?host=[::1]:4317&token=cds_local_ipv6")
+        XCTAssertEqual(withPort.primaryURL.absoluteString, "http://[::1]:4317")
+        XCTAssertEqual(withPort.preferredTransport, .loopback)
+        XCTAssertEqual(withPort.canonicalProfileId, "http://[::1]:4317")
+
+        let bracketedOnly = try PairingUriParser.parse("agentflow://pair?host=[::1]&code=afp_ipv6")
+        XCTAssertEqual(bracketedOnly.primaryURL.absoluteString, "http://[::1]")
+        XCTAssertEqual(bracketedOnly.preferredTransport, .loopback)
+        XCTAssertEqual(bracketedOnly.canonicalProfileId, "http://[::1]")
+
+        let bareIPv6 = try PairingUriParser.parse("agentflow://pair?host=::1&code=afp_ipv6")
+        XCTAssertEqual(bareIPv6.primaryURL.absoluteString, "http://[::1]")
+        XCTAssertEqual(bareIPv6.preferredTransport, .loopback)
+
+        let manualURI = try PairingUriParser.buildManualPairingURI(
+            host: "[::1]:4317",
+            credential: "cds_ipv6_tok",
+            scope: .standard
+        )
+        let parsedManual = try PairingUriParser.parse(manualURI)
+        XCTAssertEqual(parsedManual.primaryURL.absoluteString, "http://[::1]:4317")
+        XCTAssertEqual(parsedManual.canonicalProfileId, "http://[::1]:4317")
+    }
 }

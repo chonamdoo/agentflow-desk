@@ -98,6 +98,7 @@ public struct ThreadsView: View {
 
 public struct BotLiveRunView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     private let botId: String
     private let botName: String
     private let runId: String?
@@ -345,6 +346,14 @@ public struct BotLiveRunView: View {
             SpeechReader.shared.speak(last)
         }
         .onAppear { viewModel.connect(botId: botId, runId: runId) }
+        .onChange(of: runId) { _, nextRunId in
+            viewModel.connect(botId: botId, runId: nextRunId)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                viewModel.reconnect()
+            }
+        }
         .onDisappear {
             viewModel.disconnect()
             SpeechReader.shared.stop()

@@ -56,6 +56,8 @@ public final class BotLiveStreamViewModel {
     private let client: any AgUiStreamingClient
     private let profileStore: RemoteProfileStore
     private var streamTask: Task<Void, Never>?
+    private var currentBotId: String?
+    private var currentRunId: String?
 
     public init(
         client: any AgUiStreamingClient = Container.shared.agUiStreamClient(),
@@ -66,6 +68,8 @@ public final class BotLiveStreamViewModel {
     }
 
     public func connect(botId: String, runId: String?) {
+        currentBotId = botId
+        currentRunId = runId
         disconnect()
         streamTask = Task { [weak self] in
             guard let self else { return }
@@ -87,6 +91,11 @@ public final class BotLiveStreamViewModel {
                 }
             }
         }
+    }
+
+    public func reconnect() {
+        guard let currentBotId else { return }
+        connect(botId: currentBotId, runId: currentRunId)
     }
 
     public func disconnect() {

@@ -188,13 +188,17 @@ export function BotsPage({
         readonly conversationId: string;
         readonly content: string;
         readonly seq: number;
+        readonly baselineAssistantSeq: number;
       } | null
     >
   >({});
   const [genUiBlocksByBotId, setGenUiBlocksByBotId] = useState<Record<string, BotGenUiBlockRow[]>>(
     {},
   );
-  const [runBusy, setRunBusy] = useState(false);
+  const [runBusyByBotId, setRunBusyByBotId] = useState<Record<string, boolean>>({});
+  const runBusyByBotIdRef = useRef<Record<string, boolean>>({});
+  const botMessagesByBotIdRef = useRef(botMessagesByBotId);
+  botMessagesByBotIdRef.current = botMessagesByBotId;
   const [pendingPackPolicyEpoch, setPendingPackPolicyEpoch] = useState<number | null>(null);
   const [boardSnapshot, setBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
   const socketState = useConnectionStore((s) => s.socket);
@@ -374,6 +378,17 @@ export function BotsPage({
       }
       if (messagesRes !== null) {
         setBotMessagesByBotId((prev) => ({ ...prev, [botId]: messagesRes.messages }));
+        setStreamingMessageByBotId((prev) => {
+          const current = prev[botId];
+          if (!current) return prev;
+          const hydratedAssistant = messagesRes.messages.some(
+            (m) =>
+              m.role === "assistant" &&
+              (m.messageId === current.messageId || m.seq > current.baselineAssistantSeq),
+          );
+          if (!hydratedAssistant) return prev;
+          return { ...prev, [botId]: null };
+        });
         if (messagesRes.conversationId) {
           setBotConversationIdByBotId((prev) => ({
             ...prev,
@@ -509,6 +524,11 @@ export function BotsPage({
           break;
         case "bot.chat.delta": {
           const { botId, conversationId, messageId, seq, delta } = event.payload;
+          const existingMessages = botMessagesByBotIdRef.current[botId] ?? [];
+          const baselineAssistantSeq = existingMessages.reduce(
+            (max, m) => (m.role === "assistant" ? Math.max(max, m.seq) : max),
+            0,
+          );
           setStreamingMessageByBotId((prev) => {
             const current = prev[botId];
             if (current && current.messageId === messageId) {
@@ -520,6 +540,7 @@ export function BotsPage({
                   conversationId,
                   content: `${current.content}${delta}`,
                   seq,
+                  baselineAssistantSeq: current.baselineAssistantSeq,
                 },
               };
             }
@@ -530,6 +551,7 @@ export function BotsPage({
                 conversationId,
                 content: delta,
                 seq,
+                baselineAssistantSeq,
               },
             };
           });
@@ -600,6 +622,7 @@ export function BotsPage({
     const prev = prevSocketStateRef.current;
     prevSocketStateRef.current = socketState;
     if (prev !== "open" && socketState === "open") {
+      setStreamingMessageByBotId({});
       triggerRefresh();
     }
   }, [socketState, triggerRefresh]);
@@ -753,67 +776,85 @@ export function BotsPage({
     [triggerRefresh],
   );
 
+  const setBotRunBusy = useCallback((botId: string, busy: boolean) => {
+    if (busy) {
+      runBusyByBotIdRef.current = { ...runBusyByBotIdRef.current, [botId]: true };
+    } else {
+      const next = { ...runBusyByBotIdRef.current };
+      delete next[botId];
+      runBusyByBotIdRef.current = next;
+    }
+    setRunBusyByBotId(runBusyByBotIdRef.current);
+  }, []);
+
   const handleRunBot = useCallback(
     async (botId: string, prompt: string, projectId?: string): Promise<boolean> => {
       const trimmed = prompt.trim();
-      if (!trimmed || runBusy) return false;
-      setRunBusy(true);
+      if (!trimmed || runBusyByBotIdRef.current[botId]) return false;
+      setBotRunBusy(botId, true);
       setDispatchError(null);
       const clientMessageId =
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? `web-${crypto.randomUUID()}`
           : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const chatResult = await postBotMessage(botId, {
-        content: trimmed,
-        conversationId: botConversationIdByBotId[botId],
-        clientMessageId,
-        ...(projectId ? { projectId } : {}),
-      });
-      if (!mountedRef.current) return false;
-      if (chatResult.ok) {
-        setRunBusy(false);
-        setStreamingMessageByBotId((prev) => ({ ...prev, [botId]: null }));
-        if (chatResult.conversationId) {
-          setBotConversationIdByBotId((prev) => ({
-            ...prev,
-            [botId]: chatResult.conversationId,
-          }));
+      try {
+        const chatResult = await postBotMessage(botId, {
+          content: trimmed,
+          conversationId: botConversationIdByBotId[botId],
+          clientMessageId,
+          ...(projectId ? { projectId } : {}),
+        });
+        if (!mountedRef.current) return false;
+        if (chatResult.ok) {
+          setStreamingMessageByBotId((prev) => ({ ...prev, [botId]: null }));
+          if (chatResult.conversationId) {
+            setBotConversationIdByBotId((prev) => ({
+              ...prev,
+              [botId]: chatResult.conversationId,
+            }));
+          }
+          setBotMessagesByBotId((prev) => {
+            const existing = prev[botId] ?? [];
+            const byId = new Map(existing.map((m) => [m.messageId, m]));
+            byId.set(chatResult.userMessage.messageId, chatResult.userMessage);
+            byId.set(chatResult.assistantMessage.messageId, chatResult.assistantMessage);
+            const merged = [...byId.values()].sort((a, b) => a.seq - b.seq);
+            return { ...prev, [botId]: merged };
+          });
+          triggerRefresh();
+          return true;
         }
-        setBotMessagesByBotId((prev) => {
+        if (!chatResult.fallbackToRuns) {
+          setDispatchError(chatResult.error);
+          return false;
+        }
+        const result = await postBotRun(botId, {
+          prompt: trimmed,
+          ...(projectId ? { projectId } : {}),
+        });
+        if (!mountedRef.current) return false;
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return false;
+        }
+        setBotRunsByBotId((prev) => {
           const existing = prev[botId] ?? [];
-          const byId = new Map(existing.map((m) => [m.messageId, m]));
-          byId.set(chatResult.userMessage.messageId, chatResult.userMessage);
-          byId.set(chatResult.assistantMessage.messageId, chatResult.assistantMessage);
-          const merged = [...byId.values()].sort((a, b) => a.seq - b.seq);
-          return { ...prev, [botId]: merged };
+          const deduped = existing.filter((r) => r.runId !== result.run.runId);
+          return { ...prev, [botId]: [result.run, ...deduped] };
         });
         triggerRefresh();
         return true;
+      } finally {
+        if (mountedRef.current) {
+          setBotRunBusy(botId, false);
+        } else {
+          const next = { ...runBusyByBotIdRef.current };
+          delete next[botId];
+          runBusyByBotIdRef.current = next;
+        }
       }
-      if (!chatResult.fallbackToRuns) {
-        setRunBusy(false);
-        setDispatchError(chatResult.error);
-        return false;
-      }
-      const result = await postBotRun(botId, {
-        prompt: trimmed,
-        ...(projectId ? { projectId } : {}),
-      });
-      if (!mountedRef.current) return false;
-      setRunBusy(false);
-      if (!result.ok) {
-        setDispatchError(result.error);
-        return false;
-      }
-      setBotRunsByBotId((prev) => {
-        const existing = prev[botId] ?? [];
-        const deduped = existing.filter((r) => r.runId !== result.run.runId);
-        return { ...prev, [botId]: [result.run, ...deduped] };
-      });
-      triggerRefresh();
-      return true;
     },
-    [botConversationIdByBotId, runBusy, triggerRefresh],
+    [botConversationIdByBotId, setBotRunBusy, triggerRefresh],
   );
 
   const handleToggleRoutine = useCallback(
@@ -1163,7 +1204,7 @@ export function BotsPage({
             effectiveSelectedBotId ? (genUiBlocksByBotId[effectiveSelectedBotId] ?? []) : []
           }
           onSubmitGenUiForm={handleSubmitGenUiForm}
-          runBusy={runBusy}
+          runBusy={Boolean(effectiveSelectedBotId && runBusyByBotId[effectiveSelectedBotId])}
           estopActive={status?.estop === true}
           onRunBot={handleRunBot}
           onToggleRoutine={handleToggleRoutine}

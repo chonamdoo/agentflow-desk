@@ -214,6 +214,10 @@ public enum AgUiStateReducer {
 
         case .stateSnapshot(let snapshot, _):
             next.snapshot = snapshot
+            next.activities = []
+            next.activeInterrupt = nil
+            next.activeSteps = []
+            next.lastRunError = nil
 
         case .stateDelta(let delta, _):
             do {

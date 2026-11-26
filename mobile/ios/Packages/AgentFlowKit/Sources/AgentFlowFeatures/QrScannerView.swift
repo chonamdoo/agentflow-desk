@@ -1,11 +1,46 @@
+import Foundation
 import SwiftUI
+
+public struct QrScannerGate: Sendable, Equatable {
+    public private(set) var isArmed: Bool = true
+    public let rearmDelay: TimeInterval
+    public let duplicateSuppressionInterval: TimeInterval
+    private var lastRejectedCode: String?
+    private var lastRejectedAt: Date?
+
+    public init(rearmDelay: TimeInterval = 0.5, duplicateSuppressionInterval: TimeInterval = 1.5) {
+        self.rearmDelay = rearmDelay
+        self.duplicateSuppressionInterval = duplicateSuppressionInterval
+    }
+
+    public mutating func shouldDeliver(_ code: String, at now: Date = Date()) -> Bool {
+        guard isArmed else { return false }
+        if lastRejectedCode == code,
+           let lastRejectedAt,
+           now.timeIntervalSince(lastRejectedAt) < duplicateSuppressionInterval {
+            return false
+        }
+        isArmed = false
+        return true
+    }
+
+    public mutating func markRejected(_ code: String, at now: Date = Date()) {
+        lastRejectedCode = code
+        lastRejectedAt = now
+    }
+
+    public mutating func rearm() {
+        isArmed = true
+    }
+}
+
 #if os(iOS)
 @preconcurrency import AVFoundation
 import UIKit
 
-/// Camera QR reader. Reports the first QR payload it sees; the caller validates it.
+/// Camera QR reader. Reports the first QR payload it sees; re-arms after a short debounce if rejected.
 struct QrScannerView: UIViewRepresentable {
-    let onCode: (String) -> Void
+    let onCode: (String) -> Bool
 
     static var isAvailable: Bool {
         AVCaptureDevice.default(for: .video) != nil
@@ -33,7 +68,9 @@ struct QrScannerView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: PreviewView, context: Context) {}
+    func updateUIView(_ uiView: PreviewView, context: Context) {
+        context.coordinator.onCode = onCode
+    }
 
     static func dismantleUIView(_ uiView: PreviewView, coordinator: Coordinator) {
         coordinator.session?.stopRunning()
@@ -45,23 +82,28 @@ struct QrScannerView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate {
-        let onCode: (String) -> Void
+        var onCode: (String) -> Bool
         var session: AVCaptureSession?
-        private var delivered = false
+        private var gate = QrScannerGate()
 
-        init(onCode: @escaping (String) -> Void) { self.onCode = onCode }
+        init(onCode: @escaping (String) -> Bool) { self.onCode = onCode }
 
         func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject], from connection: AVCaptureConnection) {
-            guard !delivered,
-                  let code = (objects.first as? AVMetadataMachineReadableCodeObject)?.stringValue else { return }
-            delivered = true
-            onCode(code)
+            guard let code = (objects.first as? AVMetadataMachineReadableCodeObject)?.stringValue,
+                  gate.shouldDeliver(code) else { return }
+            if !onCode(code) {
+                gate.markRejected(code)
+                let delay = gate.rearmDelay
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.gate.rearm()
+                }
+            }
         }
     }
 }
 #else
 struct QrScannerView: View {
-    let onCode: (String) -> Void
+    let onCode: (String) -> Bool
     static var isAvailable: Bool { false }
     var body: some View { EmptyView() }
 }

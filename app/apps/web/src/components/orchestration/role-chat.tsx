@@ -78,7 +78,7 @@ export function StartComposer({
   });
   const canSend = canSendDraft(draft);
   const submit = () => {
-    if (!canSend) return;
+    if (!canSend || send.isPending) return;
     send.mutate({ text: draft.text.trim(), attachments: toInputAttachments(draft.attachments) });
   };
   return (
