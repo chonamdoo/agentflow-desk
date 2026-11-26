@@ -11,6 +11,8 @@ import {
   BotGuardSchema,
   type BotKind,
   BotKindSchema,
+  type BotMediaStepParams,
+  BotMediaStepParamsSchema,
   type BotRecord,
   type BotSkill,
   BotSkillSchema,
@@ -127,7 +129,19 @@ export interface UpdatePermissionsInput {
   readonly connections?: readonly ConnectionInput[];
 }
 
-export type BotRouteStepSlot = "bot_turn" | "bot_draft" | "bot_polish";
+export interface ProviderBindingRow {
+  readonly binding_id: string;
+  readonly harness: string;
+  readonly model: string;
+  readonly auth_mode: string;
+  readonly vault_ref: string | null;
+  readonly endpoint: string | null;
+  readonly adapter: string | null;
+}
+
+export type ProviderBindingRecord = ProviderBinding;
+
+export type BotRouteStepSlot = "bot_turn" | "bot_draft" | "bot_polish" | "bot_media";
 
 export interface BotRouteStepRecord {
   readonly botId: string;
@@ -137,6 +151,7 @@ export interface BotRouteStepRecord {
   readonly slot: BotRouteStepSlot;
   readonly bindingId: string;
   readonly requiredCaps: readonly string[];
+  readonly paramsJson: string;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -147,9 +162,16 @@ export interface SetBotRouteStepInput {
   readonly slot: BotRouteStepSlot;
   readonly bindingId: string;
   readonly requiredCaps?: readonly string[];
+  readonly paramsJson?: string;
 }
 
-const VALID_BOT_ROUTE_STEP_SLOTS = new Set<string>(["bot_turn", "bot_draft", "bot_polish"]);
+const VALID_BOT_ROUTE_STEP_SLOTS = new Set<string>([
+  "bot_turn",
+  "bot_draft",
+  "bot_polish",
+  "bot_media",
+]);
+const HTTP_TEXT_NO_MCP_HARNESSES = new Set<string>(["openai-compat", "ollama", "lmstudio"]);
 
 function parseRequiredCapsJson(raw: unknown): readonly string[] {
   if (typeof raw !== "string" || raw.trim().length === 0) return [];
@@ -158,6 +180,117 @@ function parseRequiredCapsJson(raw: unknown): readonly string[] {
   return parsed.filter(
     (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
   );
+}
+
+function mapProviderBindingRow(row: SqlRow): ProviderBindingRecord {
+  return ProviderBindingSchema.parse({
+    bindingId: String(row.binding_id),
+    harness: String(row.harness),
+    model: String(row.model),
+    authMode: String(row.auth_mode),
+    vaultRef: row.vault_ref === null || row.vault_ref === undefined ? null : String(row.vault_ref),
+    endpoint: row.endpoint === null || row.endpoint === undefined ? null : String(row.endpoint),
+    adapter: row.adapter === null || row.adapter === undefined ? null : String(row.adapter),
+  });
+}
+
+function normalizeStepParamsJson(
+  slot: BotRouteStepSlot,
+  rawParamsJson: string | undefined,
+): { readonly paramsJson: string; readonly mediaParams: BotMediaStepParams | null } {
+  const raw = rawParamsJson ?? "{}";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new BotStoreError(
+      "invalid_route_step_params",
+      "Route step paramsJson must be valid JSON",
+    );
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new BotStoreError(
+      "invalid_route_step_params",
+      "Route step paramsJson must be a JSON object",
+    );
+  }
+  if (slot === "bot_media") {
+    const result = BotMediaStepParamsSchema.safeParse(parsed);
+    if (!result.success) {
+      throw new BotStoreError(
+        "invalid_route_step_params",
+        `Invalid bot_media paramsJson: ${result.error.issues.map((i) => i.message).join("; ")}`,
+      );
+    }
+    return { paramsJson: JSON.stringify(result.data), mediaParams: result.data };
+  }
+  return { paramsJson: JSON.stringify(parsed), mediaParams: null };
+}
+
+function assertRouteStepBindingAllowed(
+  step: {
+    readonly seq: number;
+    readonly slot: BotRouteStepSlot;
+    readonly requiredCaps: readonly string[];
+    readonly mediaParams: BotMediaStepParams | null;
+  },
+  harness: string,
+  maxSeq: number,
+): void {
+  const requiresMcp = step.requiredCaps.some((cap) => cap.toLowerCase() === "mcp");
+  if (step.slot === "bot_media") {
+    if (harness !== "http-media") {
+      throw new BotStoreError(
+        "invalid_route_step_harness",
+        `Route step slot 'bot_media' requires 'http-media' harness (got '${harness}')`,
+      );
+    }
+    if (requiresMcp) {
+      throw new BotStoreError(
+        "mcp_unsupported_for_harness",
+        "Route step slot 'bot_media' cannot require 'mcp' capability",
+      );
+    }
+    if (step.mediaParams?.kind === "video" && step.seq !== maxSeq) {
+      throw new BotStoreError(
+        "queued_media_must_be_last_step",
+        "Queued video bot_media step must be the last step in the pipeline",
+      );
+    }
+    return;
+  }
+  if (harness === "http-media") {
+    throw new BotStoreError(
+      "invalid_route_step_harness",
+      `Route step slot '${step.slot}' cannot use 'http-media' harness`,
+    );
+  }
+  if (HTTP_TEXT_NO_MCP_HARNESSES.has(harness) && requiresMcp) {
+    throw new BotStoreError(
+      "mcp_unsupported_for_harness",
+      `Harness '${harness}' on slot '${step.slot}' does not support 'mcp' capability`,
+    );
+  }
+}
+
+export function listProviderVaultRefs(db: DatabaseSync): string[] {
+  const hasBindings = Boolean(
+    db
+      .prepare(
+        "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'provider_bindings'",
+      )
+      .get(),
+  );
+  if (!hasBindings) return [];
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT vault_ref
+         FROM provider_bindings
+        WHERE vault_ref IS NOT NULL AND length(trim(vault_ref)) > 0
+        ORDER BY vault_ref ASC`,
+    )
+    .all() as Array<{ readonly vault_ref: string }>;
+  return rows.map((row) => String(row.vault_ref));
 }
 
 type SqlRow = Record<string, unknown>;
@@ -217,8 +350,9 @@ export class BotStore {
     }
   }
 
-  upsertProviderBinding(input: ProviderBinding): ProviderBinding {
+  upsertProviderBinding(input: ProviderBinding): ProviderBindingRecord {
     const parsed = ProviderBindingSchema.parse(input);
+    const normalizedAdapter = parsed.adapter ?? null;
     assertValidProviderEndpoint(parsed.harness, parsed.endpoint, this.allowedEndpointHosts);
     const nowMs = this.now();
     return runInImmediateTx(this.db, () => {
@@ -227,14 +361,15 @@ export class BotStore {
         .get(parsed.bindingId);
       this.db
         .prepare(
-          `INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint)
-           VALUES (?, ?, ?, ?, ?, ?)
+          `INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(binding_id) DO UPDATE SET
              harness = excluded.harness,
              model = excluded.model,
              auth_mode = excluded.auth_mode,
              vault_ref = excluded.vault_ref,
-             endpoint = excluded.endpoint`,
+             endpoint = excluded.endpoint,
+             adapter = excluded.adapter`,
         )
         .run(
           parsed.bindingId,
@@ -243,6 +378,7 @@ export class BotStore {
           parsed.authMode,
           parsed.vaultRef,
           parsed.endpoint,
+          normalizedAdapter,
         );
       if (existed) {
         const affectedBotIds = new Set<string>();
@@ -276,23 +412,27 @@ export class BotStore {
           this.bumpEpochAndVoidApprovals(affectedBotId, nowMs);
         }
       }
-      return parsed;
+      return { ...parsed, adapter: normalizedAdapter };
     });
   }
 
-  getProviderBinding(bindingId: string): ProviderBinding | null {
+  getProviderBinding(bindingId: string): ProviderBindingRecord | null {
     const row = this.db
       .prepare("SELECT * FROM provider_bindings WHERE binding_id = ?")
       .get(bindingId) as SqlRow | undefined;
     if (!row) return null;
-    return ProviderBindingSchema.parse({
-      bindingId: String(row.binding_id),
-      harness: String(row.harness),
-      model: String(row.model),
-      authMode: String(row.auth_mode),
-      vaultRef: row.vault_ref === null ? null : String(row.vault_ref),
-      endpoint: row.endpoint === null ? null : String(row.endpoint),
-    });
+    return mapProviderBindingRow(row);
+  }
+
+  listProviderBindings(): ProviderBindingRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM provider_bindings ORDER BY binding_id ASC")
+      .all() as SqlRow[];
+    return rows.map(mapProviderBindingRow);
+  }
+
+  listProviderVaultRefs(): string[] {
+    return listProviderVaultRefs(this.db);
   }
 
   setBotRouteSteps(
@@ -328,22 +468,35 @@ export class BotStore {
       const requiredCaps = [
         ...new Set((step.requiredCaps ?? []).map((c) => c.trim()).filter((c) => c.length > 0)),
       ];
-      return { seq: step.seq, stepKey, slot: step.slot, bindingId, requiredCaps };
+      const { paramsJson, mediaParams } = normalizeStepParamsJson(step.slot, step.paramsJson);
+      return {
+        seq: step.seq,
+        stepKey,
+        slot: step.slot,
+        bindingId,
+        requiredCaps,
+        paramsJson,
+        mediaParams,
+      };
     });
+    const maxSeq = normalized.reduce((acc, step) => Math.max(acc, step.seq), 0);
 
     return runInImmediateTx(this.db, () => {
       const existing = loadBotRecord(this.db, botId);
       if (!existing) throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
       for (const step of normalized) {
         const binding = this.db
-          .prepare("SELECT binding_id FROM provider_bindings WHERE binding_id = ?")
-          .get(step.bindingId);
+          .prepare("SELECT binding_id, harness FROM provider_bindings WHERE binding_id = ?")
+          .get(step.bindingId) as
+          | { readonly binding_id: string; readonly harness: string }
+          | undefined;
         if (!binding) {
           throw new BotStoreError(
             "binding_not_found",
             `Provider binding '${step.bindingId}' not found`,
           );
         }
+        assertRouteStepBindingAllowed(step, binding.harness, maxSeq);
       }
       this.db
         .prepare("DELETE FROM bot_route_steps WHERE bot_id = ? AND routine_key = ?")
@@ -352,8 +505,8 @@ export class BotStore {
         this.db
           .prepare(
             `INSERT INTO bot_route_steps (
-               bot_id, routine_key, seq, step_key, slot, binding_id, required_caps_json, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               bot_id, routine_key, seq, step_key, slot, binding_id, required_caps_json, params_json, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             botId,
@@ -363,6 +516,7 @@ export class BotStore {
             step.slot,
             step.bindingId,
             JSON.stringify(step.requiredCaps),
+            step.paramsJson,
             nowMs,
             nowMs,
           );
@@ -401,7 +555,7 @@ export class BotStore {
     const normalizedRoutineKey = routineKey.trim();
     const rows = this.db
       .prepare(
-        `SELECT bot_id, routine_key, seq, step_key, slot, binding_id, required_caps_json, created_at, updated_at
+        `SELECT bot_id, routine_key, seq, step_key, slot, binding_id, required_caps_json, params_json, created_at, updated_at
            FROM bot_route_steps
           WHERE bot_id = ? AND routine_key = ?
           ORDER BY seq ASC`,
@@ -415,6 +569,7 @@ export class BotStore {
       slot: String(row.slot) as BotRouteStepSlot,
       bindingId: String(row.binding_id),
       requiredCaps: parseRequiredCapsJson(row.required_caps_json),
+      paramsJson: typeof row.params_json === "string" ? row.params_json : "{}",
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     }));

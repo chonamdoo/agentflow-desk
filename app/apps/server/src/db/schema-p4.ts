@@ -22,15 +22,20 @@ export const providerBindings = sqliteTable(
     authMode: text("auth_mode").notNull(),
     vaultRef: text("vault_ref"),
     endpoint: text("endpoint"),
+    adapter: text("adapter"),
   },
   (t) => [
     check(
       "provider_bindings_harness_chk",
-      sql`${t.harness} IN ('claude-code','codex','agy','gemini','grok','ollama','lmstudio','acp')`,
+      sql`${t.harness} IN ('claude-code','codex','agy','gemini','grok','ollama','lmstudio','acp','openai-compat','http-media')`,
     ),
     check(
       "provider_bindings_auth_mode_chk",
       sql`${t.authMode} IN ('host_cli_login','vault_ref','none')`,
+    ),
+    check(
+      "provider_bindings_http_auth_mode_chk",
+      sql`${t.harness} NOT IN ('openai-compat','http-media') OR ${t.authMode} != 'host_cli_login'`,
     ),
     check(
       "provider_bindings_vault_ref_mode_chk",
@@ -42,11 +47,23 @@ export const providerBindings = sqliteTable(
     ),
     check(
       "provider_bindings_endpoint_harness_chk",
-      sql`${t.endpoint} IS NULL OR ${t.harness} IN ('ollama','lmstudio','acp')`,
+      sql`${t.endpoint} IS NULL OR ${t.harness} IN ('ollama','lmstudio','acp','openai-compat','http-media')`,
+    ),
+    check(
+      "provider_bindings_endpoint_required_chk",
+      sql`${t.harness} NOT IN ('openai-compat','http-media') OR ${t.endpoint} IS NOT NULL`,
     ),
     check(
       "provider_bindings_endpoint_url_chk",
       sql`${t.endpoint} IS NULL OR ((${t.endpoint} LIKE 'http:' || char(47) || char(47) || '%' OR ${t.endpoint} LIKE 'https:' || char(47) || char(47) || '%') AND instr(${t.endpoint}, '@') = 0 AND instr(${t.endpoint}, '?') = 0 AND instr(${t.endpoint}, '#') = 0)`,
+    ),
+    check(
+      "provider_bindings_adapter_harness_chk",
+      sql`(${t.harness} = 'http-media') = (${t.adapter} IS NOT NULL)`,
+    ),
+    check(
+      "provider_bindings_adapter_slug_chk",
+      sql`${t.adapter} IS NULL OR (length(${t.adapter}) BETWEEN 1 AND 63 AND substr(${t.adapter}, 1, 1) GLOB '[a-z0-9]' AND ${t.adapter} NOT GLOB '*[^a-z0-9-]*')`,
     ),
   ],
 );

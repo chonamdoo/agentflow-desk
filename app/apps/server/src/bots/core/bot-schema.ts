@@ -20,20 +20,31 @@ const HTTPS_SCHEME_SQL = `'https:' || char(47) || char(47) || '%'`;
 export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS provider_bindings (
     binding_id TEXT PRIMARY KEY,
-    harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','agy','gemini','grok','ollama','lmstudio','acp')),
+    harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','agy','gemini','grok','ollama','lmstudio','acp','openai-compat','http-media')),
     model TEXT NOT NULL,
     auth_mode TEXT NOT NULL CHECK (auth_mode IN ('host_cli_login','vault_ref','none')),
     vault_ref TEXT,
     endpoint TEXT,
+    adapter TEXT,
+    CHECK (harness NOT IN ('openai-compat','http-media') OR auth_mode != 'host_cli_login'),
     CHECK ((auth_mode = 'vault_ref') = (vault_ref IS NOT NULL)),
     CHECK (vault_ref IS NULL OR vault_ref GLOB 'vault:*'),
-    CHECK (endpoint IS NULL OR harness IN ('ollama','lmstudio','acp')),
+    CHECK (endpoint IS NULL OR harness IN ('ollama','lmstudio','acp','openai-compat','http-media')),
+    CHECK (harness NOT IN ('openai-compat','http-media') OR endpoint IS NOT NULL),
     CHECK (
       endpoint IS NULL OR (
         (endpoint LIKE ${HTTP_SCHEME_SQL} OR endpoint LIKE ${HTTPS_SCHEME_SQL})
         AND instr(endpoint, '@') = 0
         AND instr(endpoint, '?') = 0
         AND instr(endpoint, '#') = 0
+      )
+    ),
+    CHECK ((harness = 'http-media') = (adapter IS NOT NULL)),
+    CHECK (
+      adapter IS NULL OR (
+        length(adapter) BETWEEN 1 AND 63
+        AND substr(adapter, 1, 1) GLOB '[a-z0-9]'
+        AND adapter NOT GLOB '*[^a-z0-9-]*'
       )
     )
   );`,
@@ -135,9 +146,10 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
     routine_key TEXT NOT NULL DEFAULT '',
     seq INTEGER NOT NULL CHECK (seq >= 1),
     step_key TEXT NOT NULL CHECK (length(trim(step_key)) > 0),
-    slot TEXT NOT NULL CHECK (slot IN ('bot_turn','bot_draft','bot_polish')),
+    slot TEXT NOT NULL CHECK (slot IN ('bot_turn','bot_draft','bot_polish','bot_media')),
     binding_id TEXT NOT NULL REFERENCES provider_bindings(binding_id),
     required_caps_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(required_caps_json)),
+    params_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(params_json)),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (bot_id, routine_key, seq)

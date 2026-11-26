@@ -2374,7 +2374,7 @@ export async function executeBotRunLive(
               seq: stepPlan.seq,
               stepKey: stepPlan.stepKey,
               slot: stepPlan.slot,
-              lane: LANE_FOR_SLOT[stepPlan.slot],
+              lane: stepPlan.slot === "bot_media" ? "bot_media" : LANE_FOR_SLOT[stepPlan.slot],
               bindingId: stepPlan.bindingId,
               harness: binding?.harness ?? null,
               provider: mappedProvider,
