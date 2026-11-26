@@ -5,9 +5,13 @@ import {
   type QaEvidenceListQuery,
   type QaEvidenceListResponse,
   type QaEvidenceRecord,
+  QaEvidenceRecord as QaEvidenceRecordSchema,
   type QaEvidenceSubmitRequest,
   redactSecrets,
 } from "@codeden/contracts";
+import { and, asc, eq, type SQL, sql } from "drizzle-orm";
+import { type Database, type Db, openDatabase } from "../db/client";
+import { qaEvidenceRecords } from "../db/schema-qa";
 import { badRequest } from "../services/errors";
 import {
   assertNoQaEvidenceSecrets,
@@ -27,18 +31,31 @@ export type QaImageReadResult =
     };
 
 export interface QaEvidenceCollectorOptions {
+  readonly db?: Db;
   readonly artifactRootDir?: string;
   readonly maxRecords?: number;
 }
 
 export class QaEvidenceCollector {
-  private readonly records = new Map<string, QaEvidenceRecord>();
+  private readonly db: Db;
+  private readonly ownedDatabase?: Database;
   private readonly artifactRootDir?: string;
   private readonly maxRecords: number;
 
   constructor(options: QaEvidenceCollectorOptions = {}) {
+    if (options.db) {
+      this.db = options.db;
+    } else {
+      const owned = openDatabase(":memory:");
+      this.ownedDatabase = owned;
+      this.db = owned.db;
+    }
     this.artifactRootDir = options.artifactRootDir;
     this.maxRecords = options.maxRecords ?? 500;
+  }
+
+  close(): void {
+    this.ownedDatabase?.close();
   }
 
   submit(
@@ -122,11 +139,46 @@ export class QaEvidenceCollector {
       verdict,
     };
 
-    if (this.records.size >= this.maxRecords) {
-      const oldestKey = this.records.keys().next().value;
-      if (oldestKey !== undefined) this.records.delete(oldestKey);
-    }
-    this.records.set(evidenceId, record);
+    this.db.transaction((tx) => {
+      const existing = tx
+        .select({ evidenceId: qaEvidenceRecords.evidenceId })
+        .from(qaEvidenceRecords)
+        .orderBy(asc(qaEvidenceRecords.createdSeq))
+        .all();
+      const overflow = existing.length - (this.maxRecords - 1);
+      if (overflow > 0) {
+        for (const stale of existing.slice(0, overflow)) {
+          tx.delete(qaEvidenceRecords)
+            .where(eq(qaEvidenceRecords.evidenceId, stale.evidenceId))
+            .run();
+        }
+      }
+
+      const maxRow = tx
+        .select({
+          maxSeq: sql<number>`COALESCE(MAX(${qaEvidenceRecords.createdSeq}), 0)`,
+        })
+        .from(qaEvidenceRecords)
+        .get();
+      const nextSeq = (maxRow?.maxSeq ?? 0) + 1;
+
+      tx.insert(qaEvidenceRecords)
+        .values({
+          evidenceId: record.evidenceId,
+          projectId: record.projectId,
+          runId: record.runId,
+          layer: record.layer,
+          hostCli: record.hostCli,
+          externalManualHandoff: record.externalManualHandoff,
+          submittedBy: record.submittedBy,
+          submittedAt: record.submittedAt,
+          verdictStatus: record.verdict.status,
+          recordJson: JSON.stringify(record),
+          createdSeq: nextSeq,
+        })
+        .run();
+    });
+
     return record;
   }
 
@@ -135,7 +187,7 @@ export class QaEvidenceCollector {
    * root and must hash to the SHA-256 recorded at submit time, or nothing is served.
    */
   readImage(evidenceId: string, artifactId?: string): QaImageReadResult {
-    const record = this.records.get(evidenceId);
+    const record = this.getById(evidenceId);
     if (!record) {
       return {
         ok: false,
@@ -168,7 +220,13 @@ export class QaEvidenceCollector {
   }
 
   getById(evidenceId: string): QaEvidenceRecord | null {
-    return this.records.get(evidenceId) ?? null;
+    const row = this.db
+      .select({ recordJson: qaEvidenceRecords.recordJson })
+      .from(qaEvidenceRecords)
+      .where(eq(qaEvidenceRecords.evidenceId, evidenceId))
+      .get();
+    if (!row) return null;
+    return QaEvidenceRecordSchema.parse(JSON.parse(row.recordJson));
   }
 
   list(query: QaEvidenceListQuery = {}, generatedAtIso?: string): QaEvidenceListResponse {
@@ -179,13 +237,26 @@ export class QaEvidenceCollector {
       manual_verification: 0,
       store_decision: 0,
     };
+
+    const conditions: SQL[] = [];
+    if (query.projectId) conditions.push(eq(qaEvidenceRecords.projectId, query.projectId));
+    if (query.runId) conditions.push(eq(qaEvidenceRecords.runId, query.runId));
+    if (query.layer) conditions.push(eq(qaEvidenceRecords.layer, query.layer));
+
+    const baseQuery = this.db
+      .select({ recordJson: qaEvidenceRecords.recordJson })
+      .from(qaEvidenceRecords);
+    const rows =
+      conditions.length > 0
+        ? baseQuery
+            .where(and(...conditions))
+            .orderBy(asc(qaEvidenceRecords.createdSeq))
+            .all()
+        : baseQuery.orderBy(asc(qaEvidenceRecords.createdSeq)).all();
+
     const filtered: QaEvidenceRecord[] = [];
-
-    for (const record of this.records.values()) {
-      if (query.projectId && record.projectId !== query.projectId) continue;
-      if (query.runId && record.runId !== query.runId) continue;
-      if (query.layer && record.layer !== query.layer) continue;
-
+    for (const row of rows) {
+      const record = QaEvidenceRecordSchema.parse(JSON.parse(row.recordJson));
       const effectiveRecord: QaEvidenceRecord =
         record.layer === "manual_verification" &&
         (query.currentBuildSha || query.currentDeclarationVersion)

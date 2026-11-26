@@ -1,7 +1,7 @@
 import type { AfdeskFeature } from "../afdesk-flags";
 
 /** HTTP status codes services may signal. */
-export type ServiceStatus = 400 | 403 | 404 | 409 | 413 | 415 | 422 | 500 | 502 | 503 | 504;
+export type ServiceStatus = 400 | 403 | 404 | 409 | 413 | 415 | 422 | 500 | 502 | 503 | 504 | 507;
 
 /**
  * An expected failure with a machine-readable code. Routes turn it into
@@ -27,6 +27,10 @@ export const conflict = (message: string, code = "conflict") =>
   new ServiceError(409, code, message);
 export const forbidden = (message: string, code = "forbidden") =>
   new ServiceError(403, code, message);
+export const payloadTooLarge = (message: string, code = "payload_too_large") =>
+  new ServiceError(413, code, message);
+export const insufficientStorage = (message: string, code = "insufficient_storage") =>
+  new ServiceError(507, code, message);
 
 export class FeatureDisabledError extends ServiceError {
   readonly feature: AfdeskFeature;
