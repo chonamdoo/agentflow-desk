@@ -1014,7 +1014,7 @@ impl Render for ThreadPane {
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(18.0))
+            .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(if is_focused {
@@ -1025,7 +1025,7 @@ impl Render for ThreadPane {
             .shadow(palette.lift_2())
             .overflow_hidden()
             .child(top_highlight_hairline(palette, true))
-            .child(div().px_4().pt_3().pb_1p5().child(ComposerInputHook {
+            .child(div().px_4().pt_3().pb_1().child(ComposerInputHook {
                 pane: cx.entity().clone(),
                 palette,
                 text: self.composer.text().to_string(),
@@ -1040,72 +1040,76 @@ impl Render for ThreadPane {
                     .justify_between()
                     .gap_2()
                     .px_3p5()
-                    .pt_2()
-                    .pb_2p5()
-                    .border_t_1()
-                    .border_color(rgba(palette.line))
+                    .pt_1p5()
+                    .pb_3()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .child(icon_svg(
+                                IconName::Folder,
+                                14.0,
+                                Hsla::from(rgb(palette.fg4)),
+                            ))
                             .child(
                                 div()
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(px(6.0))
+                                    .relative()
+                                    .overflow_hidden()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .border_1()
                                     .border_color(rgba(palette.line))
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg3))
+                                    .child(top_highlight_hairline(palette, false))
                                     .child("@ 멘션"),
                             )
                             .child(
                                 div()
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(px(6.0))
+                                    .relative()
+                                    .overflow_hidden()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .border_1()
                                     .border_color(rgba(palette.line))
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg3))
+                                    .child(top_highlight_hairline(palette, false))
                                     .child("/ 스킬"),
-                            )
-                            .child(
-                                div()
-                                    .pl(px(4.0))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(palette.fg4))
-                                    .child("Enter 전송 · Shift+Enter 줄바꿈"),
                             ),
                     )
                     .child(
                         div()
                             .id("thread-send-btn")
+                            .size(px(32.0))
+                            .rounded(px(radius::MD))
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(10.0))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .justify_center()
                             .bg(send_bg)
-                            .text_color(send_fg)
+                            .hover(|s| s.shadow(palette.lift_2()))
+                            .active(|s| s.shadow(palette.lift_1()))
+                            .shadow(palette.lift_1())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_send(cx);
                             }))
-                            .child(icon_svg(IconName::ArrowUp, 13.0, Hsla::from(send_fg)))
-                            .child(if self.sending {
-                                "전송 중…"
-                            } else {
-                                "전송"
-                            }),
+                            .child(icon_svg(
+                                if self.sending {
+                                    IconName::ArrowUp
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                15.0,
+                                Hsla::from(send_fg),
+                            )),
                     ),
             );
 
@@ -1408,23 +1412,29 @@ fn render_tool_row(
     let item_id = item.id.clone();
     let mut strip = div()
         .id(("thread-tool", ix))
+        .relative()
+        .overflow_hidden()
         .w_full()
         .min_w_0()
         .px_3()
         .py_1p5()
         .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
+        .hover(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_2()))
+        .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
         .border_1()
         .border_color(if is_selected {
             palette.active_border()
         } else {
             rgba(palette.line)
         })
+        .shadow(palette.lift_1())
         .flex()
         .items_center()
         .gap_2()
         .text_size(px(11.5))
         .cursor_pointer()
+        .child(top_highlight_hairline(palette, false))
         .on_click(move |_, _, cx| {
             pane.update(cx, |this, cx| {
                 this.selected_item_id =

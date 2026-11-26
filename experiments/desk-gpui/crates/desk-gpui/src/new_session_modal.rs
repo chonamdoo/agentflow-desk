@@ -11,7 +11,7 @@ use gpui::{
 use crate::composer::ComposerBuffer;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
-    status_badge,
+    radius, status_badge, top_highlight_hairline,
 };
 
 actions!(desk_new_session, [NewSessionPaste]);
@@ -539,20 +539,24 @@ impl Render for NewSessionModal {
 
         let mut card = div()
             .id("new-session-modal")
+            .relative()
+            .overflow_hidden()
             .key_context("NewSessionModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w(px(640.0))
-            .rounded_2xl()
+            .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
             .p_5()
             .flex()
             .flex_col()
             .gap_3p5()
+            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
                     .flex()

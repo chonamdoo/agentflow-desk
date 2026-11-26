@@ -26,9 +26,9 @@ use desk_protocol::{
     InboxItemStatus, PtyEvent, StartSessionOutcome, WalkthroughGraph,
 };
 use gpui::{
-    App, Application, Bounds, Context, Entity, FontWeight, Hsla, KeyBinding, ParentElement,
-    ScrollHandle, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
-    point, prelude::*, px, rgb, rgba, size,
+    Animation, AnimationExt, App, Application, Bounds, Context, Entity, FontWeight, Hsla,
+    KeyBinding, ParentElement, ScrollHandle, Styled, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions, div, point, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::backend::{
@@ -55,7 +55,7 @@ use crate::task_pane::{
 use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, badge_for_card_state, badge_for_session_status,
-    danger_pill_colors, primary_action_style, radius, status_badge, status_pill,
+    danger_pill_colors, motion, primary_action_style, radius, status_badge, status_pill,
     top_highlight_hairline,
 };
 use crate::thread_pane::{
@@ -133,9 +133,9 @@ struct TerminalTabEntry {
     pane: Entity<TerminalPane>,
 }
 
-const SIDEBAR_WIDTH_PX: f32 = 244.0;
-const TOP_HEADER_HEIGHT_PX: f32 = 48.0;
-const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
+const SIDEBAR_WIDTH_PX: f32 = 260.0;
+const TOP_HEADER_HEIGHT_PX: f32 = 52.0;
+const STATUS_BAR_HEIGHT_PX: f32 = 30.0;
 const DIFF_PANE_WIDTH_PX: f32 = 380.0;
 
 struct DeskApp {
@@ -311,6 +311,7 @@ impl DeskApp {
         let backend_for_bot_web = backend.clone();
         let backend_for_bot_genui = backend.clone();
         let bot_web_err_tx = backend.ui_tx.clone();
+        let bot_confirm_tx = backend.ui_tx.clone();
         let bots_pane = cx.new(|cx| {
             BotsPane::new(
                 cx,
@@ -346,6 +347,9 @@ impl DeskApp {
                             let _ = bot_web_err_tx
                                 .try_send(BackendMsg::BotsError(Some(err.to_string())));
                         }
+                    }),
+                    on_open_confirm: Arc::new(move || {
+                        let _ = bot_confirm_tx.try_send(BackendMsg::NavigateConfirm);
                     }),
                     on_submit_genui: Arc::new(move |bot_id, block_id, values| {
                         backend_for_bot_genui.submit_bot_genui(bot_id, block_id, values);
@@ -2070,18 +2074,20 @@ impl DeskApp {
             && can_interrupt_session(&thread_status);
         let show_stop =
             (in_home || in_project) && thread_ready && can_stop_session(&thread_status);
-        let status_dot_color = if self.server_error.is_some() {
-            rgb(palette.needs)
-        } else if show_interrupt {
-            rgb(palette.running)
+        let (status_glyph, status_label, status_tone) = if self.bots_estop {
+            ("⊘", "전역 정지", StatusTone::Failed)
+        } else if self.server_error.is_some() {
+            ("●", "연결 대기", StatusTone::Needs)
+        } else if show_interrupt || self.total_working_count() > 0 {
+            ("●", "작동 중", StatusTone::Running)
         } else {
-            rgb(palette.done)
+            ("●", "준비됨", StatusTone::Done)
         };
 
         let mut left = div()
             .flex()
             .items_center()
-            .gap(px(9.0))
+            .gap(px(10.0))
             .min_w_0()
             .flex_1()
             .overflow_hidden()
@@ -2093,13 +2099,7 @@ impl DeskApp {
                     .whitespace_nowrap()
                     .child(context_label),
             )
-            .child(
-                div()
-                    .size(px(6.5))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(status_dot_color),
-            );
+            .child(status_pill(palette, status_glyph, status_label, status_tone));
 
         if in_home {
             left = left.child(
@@ -2388,6 +2388,89 @@ impl DeskApp {
             });
         }
 
+        let estop_active = self.bots_estop;
+        right = right
+            .child(
+                div()
+                    .id("header-search-pill-btn")
+                    .relative()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(9.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .shadow(palette.lift_1())
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.task_pane.update(cx, |p, cx| {
+                            p.focus_filter(window, cx);
+                        });
+                        cx.notify();
+                    }))
+                    .child(top_highlight_hairline(palette, false))
+                    .child(icon_svg(
+                        IconName::Search,
+                        12.5,
+                        Hsla::from(rgb(palette.fg3)),
+                    ))
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("⌘K"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("header-global-stop-btn")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::MD))
+                    .bg(if estop_active {
+                        rgb(palette.failed)
+                    } else {
+                        danger_bg
+                    })
+                    .hover(|s| s.shadow(palette.lift_2()))
+                    .active(|s| s.shadow(palette.lift_1()))
+                    .border_1()
+                    .border_color(if estop_active {
+                        rgb(palette.failed)
+                    } else {
+                        danger_border
+                    })
+                    .shadow(palette.lift_1())
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if estop_active {
+                        rgb(palette.bg)
+                    } else {
+                        danger_fg
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.backend.toggle_bots_estop(!estop_active);
+                    }))
+                    .child(if estop_active {
+                        "⊘ 정지 해제"
+                    } else {
+                        "■ 전역 정지"
+                    }),
+            );
+
         div()
             .h(px(TOP_HEADER_HEIGHT_PX))
             .w_full()
@@ -2397,7 +2480,7 @@ impl DeskApp {
             .justify_between()
             .gap(px(12.0))
             .px(px(20.0))
-            .bg(rgb(palette.bg))
+            .bg(rgb(palette.surface_card))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
             .child(left)
@@ -2913,17 +2996,19 @@ impl DeskApp {
                                 .child("새 작업을 시작하면 변경 사항과 검증 상태가 이곳에 표시됩니다."),
                         )
                 } else {
-                    let mut list = div()
-                        .id("project-tasks-scroll")
-                        .flex_1()
-                        .min_h_0()
+                    let task_len = tasks.len();
+                    let mut grouped = div()
+                        .relative()
+                        .overflow_hidden()
                         .w_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.project_tasks_scroll)
-                        .p(px(14.0))
+                        .rounded(px(radius::XL))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .shadow(palette.lift_1())
                         .flex()
                         .flex_col()
-                        .gap(px(8.0));
+                        .child(top_highlight_hairline(palette, false));
 
                     for (ix, task) in tasks.into_iter().enumerate() {
                         let badge = if task.is_card_state {
@@ -2937,25 +3022,23 @@ impl DeskApp {
                             .active_session_id
                             .as_deref()
                             .is_some_and(|active| sid.as_deref() == Some(active));
+                        let has_bottom_divider = ix + 1 < task_len;
 
-                        list = list.child(
+                        grouped = grouped.child(
                             div()
                                 .id(("project-task-row", ix))
                                 .w_full()
-                                .px(px(12.0))
-                                .py(px(10.0))
-                                .rounded(px(radius::MD))
+                                .px(px(16.0))
+                                .py(px(12.0))
                                 .bg(if is_selected {
-                                    rgb(palette.surface_popover)
+                                    rgb(palette.s2)
                                 } else {
-                                    rgb(palette.surface_card)
+                                    rgba(0x00000000)
                                 })
-                                .hover(|s| s.bg(rgb(palette.surface_elevated)))
-                                .border_1()
-                                .border_color(if is_selected {
-                                    palette.active_border()
-                                } else {
-                                    rgba(palette.border_subtle)
+                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .active(|s| s.bg(rgb(palette.s3)))
+                                .when(has_bottom_divider, |d| {
+                                    d.border_b_1().border_color(rgba(palette.line))
                                 })
                                 .cursor_pointer()
                                 .flex()
@@ -2979,7 +3062,7 @@ impl DeskApp {
                                         .gap(px(4.0))
                                         .child(
                                             div()
-                                                .text_size(px(12.5))
+                                                .text_size(px(13.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(palette.text_primary))
                                                 .overflow_hidden()
@@ -2991,7 +3074,7 @@ impl DeskApp {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.0))
-                                                .text_size(px(10.5))
+                                                .text_size(px(11.0))
                                                 .text_color(rgb(palette.text_tertiary))
                                                 .child(task.origin)
                                                 .when_some(task.branch_or_worktree, |d, br| {
@@ -3017,6 +3100,20 @@ impl DeskApp {
                                 ),
                         );
                     }
+
+                    let list = div()
+                        .id("project-tasks-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.project_tasks_scroll)
+                        .p(px(18.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(grouped);
+
                     div()
                         .flex_1()
                         .min_h_0()
@@ -3066,44 +3163,81 @@ impl DeskApp {
             ("사용량", "세션별 사용량과 한도 확인", "/settings/usage"),
         ];
 
-        let mut web_links_box = div().flex().flex_col().gap(px(6.0));
+        let web_len = web_sections.len();
+        let mut web_links_box = div()
+            .relative()
+            .overflow_hidden()
+            .w_full()
+            .max_w(px(760.0))
+            .rounded(px(radius::XL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .flex()
+            .flex_col()
+            .child(top_highlight_hairline(palette, false));
         for (ix, (title, desc, suffix)) in web_sections.iter().enumerate() {
             let suffix_owned = (*suffix).to_string();
+            let has_divider = ix + 1 < web_len;
             web_links_box = web_links_box.child(
                 div()
                     .id(("settings-web-link", ix))
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.surface_elevated))
-                    .hover(|s| s.bg(rgb(palette.surface_popover)))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
+                    .px(px(16.0))
+                    .py(px(13.0))
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .active(|s| s.bg(rgb(palette.s3)))
+                    .when(has_divider, |d| {
+                        d.border_b_1().border_color(rgba(palette.line))
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_web_ui(Some(&suffix_owned), cx);
                     }))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap(px(12.0))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.text_primary))
-                                    .child(*title),
+                                    .size(px(26.0))
+                                    .rounded_full()
+                                    .bg(palette.tint_bg(palette.done))
+                                    .border_1()
+                                    .border_color(palette.tint_border(palette.done))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon_svg(
+                                        IconName::Check,
+                                        12.5,
+                                        Hsla::from(rgb(palette.done)),
+                                    )),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(palette.text_tertiary))
-                                    .child(*desc),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.text_primary))
+                                            .child(*title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(palette.text_tertiary))
+                                            .child(*desc),
+                                    ),
                             ),
                     )
                     .child(icon_svg(
@@ -3121,23 +3255,27 @@ impl DeskApp {
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.settings_scroll)
-            .p(px(20.0))
+            .p(px(24.0))
             .flex()
             .flex_col()
             .gap(px(14.0))
             .child(
                 div()
+                    .relative()
+                    .overflow_hidden()
                     .w_full()
                     .max_w(px(760.0))
-                    .p(px(14.0))
-                    .rounded(px(radius::LG))
+                    .p(px(16.0))
+                    .rounded(px(radius::XL))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
+                    .shadow(palette.lift_1())
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
+                    .child(top_highlight_hairline(palette, false))
                     .child(
                         div()
                             .flex()
@@ -3160,13 +3298,17 @@ impl DeskApp {
                     .child(
                         div()
                             .id("settings-toggle-theme")
+                            .relative()
+                            .overflow_hidden()
                             .px(px(12.0))
                             .py(px(6.0))
-                            .rounded(px(radius::SM))
+                            .rounded(px(radius::MD))
                             .bg(rgb(palette.surface_elevated))
-                            .hover(|s| s.bg(rgb(palette.surface_popover)))
+                            .hover(|s| s.bg(rgb(palette.surface_popover)).shadow(palette.lift_2()))
+                            .active(|s| s.bg(rgb(palette.surface_elevated)).shadow(palette.lift_1()))
                             .border_1()
                             .border_color(rgba(palette.border_strong))
+                            .shadow(palette.lift_1())
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.text_primary))
@@ -3174,22 +3316,27 @@ impl DeskApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_theme(cx);
                             }))
+                            .child(top_highlight_hairline(palette, false))
                             .child("테마 전환"),
                     ),
             )
             .child(
                 div()
+                    .relative()
+                    .overflow_hidden()
                     .w_full()
                     .max_w(px(760.0))
-                    .p(px(14.0))
-                    .rounded(px(radius::LG))
+                    .p(px(16.0))
+                    .rounded(px(radius::XL))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
+                    .shadow(palette.lift_1())
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
+                    .child(top_highlight_hairline(palette, false))
                     .child(
                         div()
                             .flex()
@@ -3205,7 +3352,7 @@ impl DeskApp {
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.text_primary))
-                                            .child("비상 정지"),
+                                            .child("전역 정지"),
                                     )
                                     .child(estop_badge),
                             )
@@ -3221,18 +3368,21 @@ impl DeskApp {
                             .id("settings-toggle-estop")
                             .px(px(12.0))
                             .py(px(6.0))
-                            .rounded(px(radius::SM))
+                            .rounded(px(radius::MD))
                             .bg(if estop_active {
                                 rgb(palette.surface_elevated)
                             } else {
                                 danger_bg
                             })
+                            .hover(|s| s.shadow(palette.lift_2()))
+                            .active(|s| s.shadow(palette.lift_1()))
                             .border_1()
                             .border_color(if estop_active {
                                 rgba(palette.border_strong)
                             } else {
                                 danger_border
                             })
+                            .shadow(palette.lift_1())
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if estop_active {
@@ -3245,9 +3395,9 @@ impl DeskApp {
                                 this.backend.toggle_bots_estop(!estop_active);
                             }))
                             .child(if estop_active {
-                                "비상 정지 해제"
+                                "전역 정지 해제"
                             } else {
-                                "비상 정지 켜기"
+                                "전역 정지 켜기"
                             }),
                     ),
             )
@@ -3255,35 +3405,35 @@ impl DeskApp {
                 div()
                     .w_full()
                     .max_w(px(760.0))
-                    .p(px(14.0))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .px(px(4.0))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.text_primary))
+                            .text_color(rgb(palette.fg3))
                             .child("세부 설정 (웹 콘솔)"),
                     )
                     .child(web_links_box),
             );
 
         let mut diag_card = div()
+            .relative()
+            .overflow_hidden()
             .w_full()
             .max_w(px(760.0))
-            .p(px(14.0))
-            .rounded(px(radius::LG))
+            .p(px(16.0))
+            .rounded(px(radius::XL))
             .bg(rgb(palette.surface_card))
             .border_1()
             .border_color(rgba(palette.border_subtle))
+            .shadow(palette.lift_1())
             .flex()
             .flex_col()
             .gap(px(8.0))
+            .child(top_highlight_hairline(palette, false))
             .child(
                 div()
                     .id("settings-diagnostics-toggle")
@@ -3407,31 +3557,50 @@ impl DeskApp {
         if show_diff_drawer {
             row = row.child(
                 div()
-                    .w(px(DIFF_PANE_WIDTH_PX))
                     .h_full()
                     .flex_shrink_0()
-                    .child(self.diff_pane.clone()),
+                    .overflow_hidden()
+                    .child(self.diff_pane.clone())
+                    .with_animation(
+                        "diff-drawer-slide",
+                        Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
+                        |this, delta| {
+                            this.w(px(DIFF_PANE_WIDTH_PX * (0.72 + 0.28 * delta)))
+                                .opacity(0.35 + 0.65 * delta)
+                        },
+                    ),
             );
         }
 
         row
     }
 
-    fn render_status_bar(&self, palette: &'static ThemePalette) -> gpui::Div {
+    fn total_working_count(&self) -> usize {
+        self.projects.iter().map(|p| p.working_count).sum()
+    }
+
+    fn render_status_bar(
+        &self,
+        palette: &'static ThemePalette,
+        confirm_count: usize,
+    ) -> gpui::Div {
         let has_error = self.server_error.is_some();
-        let dot_color = if has_error {
+        let dot_color = if self.bots_estop {
+            rgb(palette.failed)
+        } else if has_error {
             rgb(palette.needs)
         } else {
             rgb(palette.done)
         };
         let status_copy = status_bar_connection_copy(has_error, self.is_standalone_server);
+        let working_count = self.total_working_count();
 
         div()
             .h(px(STATUS_BAR_HEIGHT_PX))
             .w_full()
             .flex_shrink_0()
             .px(px(14.0))
-            .bg(rgb(palette.surface_sunk))
+            .bg(rgb(palette.surface_card))
             .border_t_1()
             .border_color(rgba(palette.border_subtle))
             .flex()
@@ -3442,9 +3611,9 @@ impl DeskApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .flex_shrink_0()
-                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                    .child(div().size(px(6.5)).rounded_full().bg(dot_color))
                     .child(
                         div()
                             .text_size(px(10.5))
@@ -3456,21 +3625,48 @@ impl DeskApp {
             )
             .child(
                 div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(10.5))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child("로컬 안전 실행 · 변경 사항은 검증 후 반영됩니다"),
-            )
-            .child(
-                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
                     .flex_shrink_0()
-                    .font_family("Menlo")
-                    .text_size(px(10.0))
-                    .text_color(rgb(palette.text_disabled))
-                    .whitespace_nowrap()
-                    .child("⌘K 검색 · ⌘N 새 작업"),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .font_family("Menlo")
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if confirm_count > 0 {
+                                rgb(palette.needs)
+                            } else {
+                                rgb(palette.text_tertiary)
+                            })
+                            .whitespace_nowrap()
+                            .child(format!("확인 {confirm_count}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.text_disabled))
+                            .child("·"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .font_family("Menlo")
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if working_count > 0 {
+                                rgb(palette.running)
+                            } else {
+                                rgb(palette.text_tertiary)
+                            })
+                            .whitespace_nowrap()
+                            .child(format!("작업 중 {working_count}")),
+                    ),
             )
     }
 }
@@ -3708,7 +3904,7 @@ impl Render for DeskApp {
                     )
                     .child(workspace_col),
             )
-            .child(self.render_status_bar(palette));
+            .child(self.render_status_bar(palette, confirm_count));
 
         if self.show_new_session_modal {
             root = root.child(
@@ -3814,7 +4010,7 @@ fn main() -> Result<()> {
                     titlebar: Some(TitlebarOptions {
                         title: None,
                         appears_transparent: true,
-                        traffic_light_position: Some(point(px(14.0), px(18.0))),
+                        traffic_light_position: Some(point(px(14.0), px(20.0))),
                     }),
                     ..Default::default()
                 },
@@ -3980,7 +4176,8 @@ mod tests {
         assert_eq!(normalize_session_title("PM · agentflow-desk"), "agentflow-desk 대화");
         assert_eq!(normalize_session_title("PM: mobile"), "mobile 대화");
         assert_eq!(normalize_session_title("결제 오류 수정"), "결제 오류 수정");
-        assert_eq!(SIDEBAR_WIDTH_PX, 244.0);
-        assert_eq!(TOP_HEADER_HEIGHT_PX, 48.0);
+        assert_eq!(SIDEBAR_WIDTH_PX, 260.0);
+        assert_eq!(TOP_HEADER_HEIGHT_PX, 52.0);
+        assert_eq!(STATUS_BAR_HEIGHT_PX, 30.0);
     }
 }

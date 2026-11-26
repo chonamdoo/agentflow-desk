@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::composer::ComposerBuffer;
-use crate::icons::{IconName, icon_svg};
+use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state, danger_pill_colors,
     kbd_chip, radius, top_highlight_hairline,
@@ -775,11 +775,12 @@ impl Render for TaskListPane {
 
         let brand_header = div()
             .id("sidebar-brand-header")
-            .h(px(48.0))
+            .h(px(52.0))
             .w_full()
             .flex_shrink_0()
             .pl(px(80.0))
             .pr(px(14.0))
+            .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
             .flex()
@@ -797,11 +798,12 @@ impl Render for TaskListPane {
                         div()
                             .relative()
                             .overflow_hidden()
-                            .size(px(22.0))
-                            .rounded(px(6.0))
+                            .size(px(23.0))
+                            .rounded(px(6.5))
                             .bg(rgb(palette.brand_tile_bg))
                             .border_1()
                             .border_color(rgba(palette.line2))
+                            .shadow(palette.lift_1())
                             .flex()
                             .items_center()
                             .justify_center()
@@ -831,11 +833,13 @@ impl Render for TaskListPane {
             .child(
                 div()
                     .id("tasks-filter-box")
-                    .h(px(32.0))
+                    .relative()
+                    .overflow_hidden()
+                    .h(px(33.0))
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .px(px(9.0))
+                    .px(px(10.0))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s1))
                     .border_1()
@@ -844,6 +848,7 @@ impl Render for TaskListPane {
                     } else {
                         rgba(palette.line2)
                     })
+                    .shadow(palette.lift_1())
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -852,9 +857,10 @@ impl Render for TaskListPane {
                             this.focus_filter(window, cx);
                         }),
                     )
+                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(
                         IconName::Search,
-                        13.0,
+                        13.5,
                         Hsla::from(rgb(palette.fg4)),
                     ))
                     .child(div().flex_1().overflow_hidden().child(SidebarFilterHook {
@@ -896,9 +902,9 @@ impl Render for TaskListPane {
         let on_settings = self.callbacks.on_select_settings.clone();
         let on_open_web = self.callbacks.on_open_web.clone();
         let on_toggle_theme = self.callbacks.on_toggle_theme.clone();
-        let (theme_icon, theme_mode_label) = match self.theme_mode {
-            ThemeMode::Dark => (IconName::Sun, "다크"),
-            ThemeMode::Light => (IconName::Moon, "라이트"),
+        let theme_icon = match self.theme_mode {
+            ThemeMode::Dark => IconName::Sun,
+            ThemeMode::Light => IconName::Moon,
         };
 
         let footer = div()
@@ -906,38 +912,47 @@ impl Render for TaskListPane {
             .flex_shrink_0()
             .border_t_1()
             .border_color(rgba(palette.line))
-            .px(px(8.0))
-            .py(px(8.0))
+            .px(px(14.0))
+            .py(px(10.0))
             .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(render_sidebar_utility_row(
-                "sidebar-footer-settings",
-                IconName::Settings,
-                "설정",
-                settings_active,
-                None,
-                palette,
-                move || on_settings(),
-            ))
-            .child(render_sidebar_utility_row(
-                "sidebar-footer-web",
-                IconName::ExternalLink,
-                "웹 열기",
-                false,
-                None,
-                palette,
-                move || on_open_web(),
-            ))
-            .child(render_sidebar_utility_row(
-                "sidebar-footer-theme",
-                theme_icon,
-                "테마",
-                false,
-                Some(theme_mode_label),
-                palette,
-                move || on_toggle_theme(),
-            ));
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .whitespace_nowrap()
+                    .child("AgentFlow"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(render_sidebar_footer_icon_btn(
+                        "sidebar-footer-settings",
+                        IconName::Settings,
+                        settings_active,
+                        palette,
+                        move || on_settings(),
+                    ))
+                    .child(render_sidebar_footer_icon_btn(
+                        "sidebar-footer-web",
+                        IconName::ExternalLink,
+                        false,
+                        palette,
+                        move || on_open_web(),
+                    ))
+                    .child(render_sidebar_footer_icon_btn(
+                        "sidebar-footer-theme",
+                        theme_icon,
+                        false,
+                        palette,
+                        move || on_toggle_theme(),
+                    )),
+            );
 
         let mut root = div()
             .id("task-list-pane")
@@ -1105,6 +1120,7 @@ impl Render for TaskListPane {
                 flat_nav = flat_nav.child(render_flat_entity_row(
                     ("sidebar-project", ix),
                     IconName::Folder,
+                    None,
                     project.name.clone(),
                     is_active,
                     live_badge,
@@ -1166,9 +1182,17 @@ impl Render for TaskListPane {
                 let live_badge = bot_live_status_badge(bot);
                 let bot_id = bot.bot_id.clone();
                 let on_bot = self.callbacks.on_select_bot.clone();
-                flat_nav = flat_nav.child(render_flat_entity_row(
+                let pip_hex = Some(palette.tone_hex(
+                    live_badge
+                        .as_ref()
+                        .map(|b| b.tone)
+                        .unwrap_or(StatusTone::Idle),
+                ));
+                flat_nav = flat_nav.child(render_sidebar_bot_row(
                     ("sidebar-bot", ix),
-                    IconName::Bots,
+                    ix,
+                    palette.agent_color(ix),
+                    pip_hex,
                     bot.title.clone(),
                     is_active,
                     live_badge,
@@ -1202,19 +1226,20 @@ fn render_primary_sidebar_row(
         .overflow_hidden()
         .w_full()
         .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(radius::SM))
+        .py(px(7.5))
+        .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
         .cursor_pointer()
         .bg(if active {
-            rgb(palette.s2)
+            palette.sidebar_active_bg()
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgb(palette.s1)))
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .active(|s| s.bg(palette.sidebar_active_bg()))
         .border_1()
         .border_color(if active {
             rgba(palette.line2)
@@ -1230,9 +1255,9 @@ fn render_primary_sidebar_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(9.0))
                 .min_w_0()
-                .child(icon_svg(icon, 14.5, Hsla::from(icon_color)))
+                .child(icon_svg(icon, 15.0, Hsla::from(icon_color)))
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -1251,23 +1276,14 @@ fn render_primary_sidebar_row(
         );
 
     if let Some((count_text, tone)) = badge {
-        let (fg, bg, border) = palette.badge_colors(tone);
+        let count_color = rgb(palette.tone_hex(tone));
         row = row.child(
             div()
-                .min_w(px(19.0))
-                .h(px(19.0))
-                .px(px(6.0))
-                .rounded_full()
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .items_center()
-                .justify_center()
+                .px(px(4.0))
                 .font_family("Menlo")
-                .text_size(px(10.5))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::BOLD)
-                .text_color(fg)
+                .text_color(count_color)
                 .child(count_text),
         );
     }
@@ -1275,12 +1291,10 @@ fn render_primary_sidebar_row(
     row
 }
 
-fn render_sidebar_utility_row(
+fn render_sidebar_footer_icon_btn(
     id: &'static str,
     icon: IconName,
-    label: &'static str,
     active: bool,
-    trailing: Option<&'static str>,
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1293,21 +1307,19 @@ fn render_sidebar_utility_row(
         .id(id)
         .relative()
         .overflow_hidden()
-        .w_full()
-        .px(px(10.0))
-        .py(px(6.5))
+        .size(px(26.0))
         .rounded(px(radius::SM))
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(8.0))
+        .justify_center()
         .cursor_pointer()
         .bg(if active {
-            rgb(palette.s2)
+            palette.sidebar_active_bg()
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgb(palette.s1)))
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .active(|s| s.bg(rgb(palette.s3)))
         .border_1()
         .border_color(if active {
             rgba(palette.line2)
@@ -1316,62 +1328,31 @@ fn render_sidebar_utility_row(
         })
         .when(active, |d| {
             d.shadow(palette.lift_1())
-                .child(top_highlight_hairline(palette, true))
+                .child(top_highlight_hairline(palette, false))
         })
         .on_click(move |_, _, _| on_click())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .min_w_0()
-                .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            rgb(palette.fg)
-                        } else {
-                            rgb(palette.fg2)
-                        })
-                        .child(label),
-                ),
-        )
-        .when_some(trailing, |d, value| {
-            d.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded(px(radius::XS))
-                    .bg(rgb(palette.s1))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg4))
-                    .child(value),
-            )
-        })
+        .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
 }
 
-fn render_flat_entity_row(
+#[allow(clippy::too_many_arguments)]
+fn render_sidebar_bot_row(
     id: (&'static str, usize),
-    icon: IconName,
+    shape_index: usize,
+    hue: gpui::Rgba,
+    pip_hex: Option<u32>,
     label: String,
     active: bool,
     badge: Option<ProjectLiveBadge>,
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let icon_color = if active {
-        rgb(palette.fg)
+    let ground_hex = if active {
+        match palette.mode {
+            ThemeMode::Dark => palette.s2,
+            ThemeMode::Light => palette.s1,
+        }
     } else {
-        rgb(palette.fg3)
+        palette.sunk
     };
     let mut row = div()
         .id(id)
@@ -1380,18 +1361,19 @@ fn render_flat_entity_row(
         .w_full()
         .px(px(10.0))
         .py(px(7.0))
-        .rounded(px(radius::SM))
+        .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(6.0))
         .cursor_pointer()
         .bg(if active {
-            rgb(palette.s2)
+            palette.sidebar_active_bg()
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgb(palette.s1)))
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .active(|s| s.bg(palette.sidebar_active_bg()))
         .border_1()
         .border_color(if active {
             rgba(palette.line2)
@@ -1409,9 +1391,116 @@ fn render_flat_entity_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(9.0))
                 .overflow_hidden()
-                .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
+                .child(bot_character_avatar(
+                    shape_index,
+                    hue,
+                    pip_hex,
+                    18.0,
+                    ground_hex,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(13.0))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .child(label),
+                ),
+        );
+
+    if let Some(pill) = badge {
+        let (fg, bg, border) = palette.badge_colors(pill.tone);
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(pill.label),
+        );
+    }
+
+    row
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_flat_entity_row(
+    id: (&'static str, usize),
+    icon: IconName,
+    icon_tint: Option<gpui::Rgba>,
+    label: String,
+    active: bool,
+    badge: Option<ProjectLiveBadge>,
+    palette: &'static ThemePalette,
+    on_click: impl Fn() + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let icon_color = icon_tint.unwrap_or_else(|| {
+        if active {
+            rgb(palette.fg)
+        } else {
+            rgb(palette.fg3)
+        }
+    });
+    let mut row = div()
+        .id(id)
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .bg(if active {
+            palette.sidebar_active_bg()
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .active(|s| s.bg(palette.sidebar_active_bg()))
+        .border_1()
+        .border_color(if active {
+            rgba(palette.line2)
+        } else {
+            rgba(0x00000000)
+        })
+        .when(active, |d| {
+            d.shadow(palette.lift_1())
+                .child(top_highlight_hairline(palette, true))
+        })
+        .on_click(move |_, _, _| on_click())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .overflow_hidden()
+                .child(icon_svg(icon, 14.5, Hsla::from(icon_color)))
                 .child(
                     div()
                         .flex_1()
