@@ -1191,7 +1191,7 @@ export function BotWorkspace({
         <div className="flex items-center justify-between gap-2 border-b border-[var(--line,var(--border))] pb-2.5">
           <div className="font-mono text-[10.5px] text-muted-foreground uppercase tracking-[0.08em]">
             {selectedView === "needs_you"
-              ? "확인 필요 · 승인·질문 대기함"
+              ? "사람 승인 · 승인·질문 대기함"
               : selectedView === "room"
                 ? `룸 · ${activeRoom?.name ?? ""}`
                 : `봇 스레드 · ${activeBot?.name ?? ""}`}
@@ -1213,7 +1213,7 @@ export function BotWorkspace({
                 Needs you ({needsYouCards.length})
               </h2>
               <ToneBadge tone={needsYouCards.length > 0 ? "needs" : "done"} glyph="needs">
-                {needsYouCards.length > 0 ? "확인 필요" : "모두 처리됨"}
+                {needsYouCards.length > 0 ? "사람 승인" : "모두 처리됨"}
               </ToneBadge>
             </div>
             {needsYouCards.length === 0 ? (

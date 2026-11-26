@@ -40,22 +40,22 @@ export const CARD_STATE_SPEC: Readonly<
     }
   >
 > = {
-  QUEUED: { tone: "idle", icon: "queued", labelKo: "대기열", labelEn: "Queued" },
-  WORKING: { tone: "running", icon: "working", labelKo: "작동 중", labelEn: "Working" },
-  NEEDS_YOU: { tone: "needs", icon: "needs", labelKo: "확인 필요", labelEn: "Needs you" },
+  QUEUED: { tone: "idle", icon: "queued", labelKo: "대기 중", labelEn: "Queued" },
+  WORKING: { tone: "running", icon: "working", labelKo: "실행 중", labelEn: "Working" },
+  NEEDS_YOU: { tone: "needs", icon: "needs", labelKo: "사람 승인", labelEn: "Needs you" },
   BLOCKED: { tone: "failed", icon: "blocked", labelKo: "막힘", labelEn: "Blocked" },
   PAUSED: { tone: "idle", icon: "paused", labelKo: "일시정지", labelEn: "Paused" },
-  READY_TO_MERGE: { tone: "done", icon: "ready", labelKo: "병합 준비", labelEn: "Ready to merge" },
+  READY_TO_MERGE: { tone: "done", icon: "ready", labelKo: "머지 준비", labelEn: "Ready to merge" },
   PR_OPEN: { tone: "human", icon: "pr", labelKo: "PR 열림", labelEn: "PR open" },
-  MERGED: { tone: "merged", icon: "merged", labelKo: "병합됨", labelEn: "Merged" },
+  MERGED: { tone: "merged", icon: "merged", labelKo: "머지됨", labelEn: "Merged" },
   ABORTING: {
     tone: "refusal",
     icon: "aborting",
-    labelKo: "취소 접수·정리 중",
+    labelKo: "중단 처리 중",
     labelEn: "Aborting",
   },
   CANCELLED: { tone: "idle", icon: "cancelled", labelKo: "취소됨", labelEn: "Cancelled" },
-  IDLE: { tone: "idle", icon: "idle", labelKo: "유휴", labelEn: "Idle" },
+  IDLE: { tone: "idle", icon: "idle", labelKo: "쉬는 중", labelEn: "Idle" },
 };
 
 export const WAITING_KIND_SPEC: Readonly<
@@ -73,11 +73,11 @@ export const WAITING_KIND_SPEC: Readonly<
   provider_backoff: {
     tone: "running",
     icon: "backoff",
-    labelKo: "공급자 한도",
+    labelKo: "프로바이더 한도",
     labelEn: "Provider backoff",
   },
   ci: { tone: "running", icon: "ci", labelKo: "CI", labelEn: "CI" },
-  controller: { tone: "refusal", icon: "controller", labelKo: "제어기", labelEn: "Controller" },
+  controller: { tone: "refusal", icon: "controller", labelKo: "컨트롤러", labelEn: "Controller" },
   none: { tone: "idle", icon: "idle", labelKo: "없음", labelEn: "None" },
 };
 

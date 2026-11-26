@@ -33,10 +33,10 @@ export function GlobalHaltControl({
     >
       {!active ? (
         <Card className="p-5">
-          <p className="mb-3.5 t-2xs caps ink4">유휴</p>
+          <p className="mb-3.5 t-2xs caps ink4">쉬는 중</p>
           <Button variant="danger" size="lg" onClick={onTrigger}>
             <DsIcon name="stop" size={16} />
-            <span>전역 정지</span>
+            <span>전체 정지</span>
             <Kbd>{shortcut}</Kbd>
           </Button>
           <p className="mt-3.5 t-2xs ink2">
@@ -50,9 +50,9 @@ export function GlobalHaltControl({
         >
           <p className="mb-3 flex items-center gap-[7px] t-2xs caps text-failed">
             <DsIcon name="warn" size={14} />
-            <span>눌린 채 고정</span>
+            <span>정지 고정됨</span>
           </p>
-          <p className="t-h2 text-failed">전역 정지 작동 중</p>
+          <p className="t-h2 text-failed">전체 정지 중</p>
           <p className="mt-[9px] t-2xs ink2">
             대기 승인과 티켓, 브로커 토큰 전량 폐기. 재기동해도 fail-closed로 부팅합니다.
           </p>

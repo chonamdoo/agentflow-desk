@@ -44,19 +44,19 @@ export const BOT_SILHOUETTE_PATHS: Readonly<Record<BotSilhouette, string>> = {
 export const BOT_STATE_META: Readonly<
   Record<BotCharacterState, { pip: string; labelKo: string; labelEn: string }>
 > = {
-  WORKING: { pip: "var(--running)", labelKo: "작동 중", labelEn: "Working" },
-  NEEDS_YOU: { pip: "var(--needs)", labelKo: "확인 필요", labelEn: "Needs you" },
+  WORKING: { pip: "var(--running)", labelKo: "실행 중", labelEn: "Working" },
+  NEEDS_YOU: { pip: "var(--needs)", labelKo: "사람 승인", labelEn: "Needs you" },
   BLOCKED: { pip: "var(--failed)", labelKo: "막힘", labelEn: "Blocked" },
   HUMAN_CONTROL: {
     pip: "var(--human)",
-    labelKo: "사람 제어 · 봇 관측 차단",
+    labelKo: "사람이 조작 중 · 봇 관측 차단",
     labelEn: "Human control",
   },
   PAUSED: { pip: "var(--idle)", labelKo: "일시정지", labelEn: "Paused" },
-  READY_TO_MERGE: { pip: "var(--done)", labelKo: "병합 준비", labelEn: "Ready to merge" },
+  READY_TO_MERGE: { pip: "var(--done)", labelKo: "머지 준비", labelEn: "Ready to merge" },
   CANCELLED: { pip: "var(--idle)", labelKo: "취소됨", labelEn: "Cancelled" },
-  ESTOPPED: { pip: "var(--failed)", labelKo: "전역 정지", labelEn: "E-Stopped" },
-  IDLE: { pip: "var(--idle)", labelKo: "유휴", labelEn: "Idle" },
+  ESTOPPED: { pip: "var(--failed)", labelKo: "전체 정지", labelEn: "E-Stopped" },
+  IDLE: { pip: "var(--idle)", labelKo: "쉬는 중", labelEn: "Idle" },
 };
 
 export function botIdentity(seed: string): {

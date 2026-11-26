@@ -88,7 +88,7 @@ describe("M2 C20 UI components", () => {
 
     const mergedRow = within(screen.getByTestId("af-card-card:merged-1"));
     expect(mergedRow.getByTestId("af-card-state").textContent).toBe("MERGED");
-    expect(mergedRow.getByTestId("af-card-pr-link").textContent).toContain("PR 병합됨");
+    expect(mergedRow.getByTestId("af-card-pr-link").textContent).toContain("PR 머지됨");
     expect(mergedRow.getByTestId("af-card-pr-link").textContent).toContain("abcdef1");
     expect(mergedRow.getByTestId("af-action-restart")).toBeTruthy();
     expect(mergedRow.queryByTestId("af-action-merge")).toBeNull();
