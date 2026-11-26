@@ -52,7 +52,10 @@ const LOOPBACK_HOSTS = new Set<string>(["127.0.0.1", "localhost", "::1", "[::1]"
 
 const STEP_SLOT_OPTIONS: readonly BotRouteStepSlot[] = ["bot_draft", "bot_polish", "bot_media"];
 
-type TranslateFn = (key: MessageKey, params?: MessageParams) => string;
+interface LocalizedMessage {
+  readonly key: MessageKey;
+  readonly params?: MessageParams;
+}
 
 interface EditableRouteStep {
   readonly id: string;
@@ -153,59 +156,55 @@ function buildMediaParamsJson(step: EditableRouteStep): string | null {
 function mapEndpointValidationError(
   harness: HarnessId,
   endpoint: string | null,
-  t: TranslateFn,
-): string | null {
+): LocalizedMessage | null {
   const err = validateProviderEndpoint(harness, endpoint);
   if (err === null) return null;
   if (err.startsWith("endpoint is required")) {
-    return t("bots.routing.err.endpointRequired", { harness });
+    return { key: "bots.routing.err.endpointRequired", params: { harness } };
   }
   if (err.startsWith("endpoint is only allowed")) {
-    return t("bots.routing.err.endpointNotAllowed", { harness });
+    return { key: "bots.routing.err.endpointNotAllowed", params: { harness } };
   }
   if (err.includes("userinfo credentials")) {
-    return t("bots.routing.err.endpointNoCredentials");
+    return { key: "bots.routing.err.endpointNoCredentials" };
   }
   if (err.includes("query parameters or fragments")) {
-    return t("bots.routing.err.endpointNoQueryOrHash");
+    return { key: "bots.routing.err.endpointNoQueryOrHash" };
   }
   if (err.includes("must use https://")) {
-    return t("bots.routing.err.endpointHttpsRequired", { harness });
+    return { key: "bots.routing.err.endpointHttpsRequired", params: { harness } };
   }
-  return t("bots.routing.err.endpointInvalidUrl");
+  return { key: "bots.routing.err.endpointInvalidUrl" };
 }
 
-function validateBindingInput(
-  input: {
-    readonly bindingId: string;
-    readonly harness: HarnessId;
-    readonly model: string;
-    readonly authMode: ProviderAuthMode;
-    readonly adapter: string;
-    readonly endpoint: string;
-    readonly vaultRef: string;
-  },
-  t: TranslateFn,
-):
+function validateBindingInput(input: {
+  readonly bindingId: string;
+  readonly harness: HarnessId;
+  readonly model: string;
+  readonly authMode: ProviderAuthMode;
+  readonly adapter: string;
+  readonly endpoint: string;
+  readonly vaultRef: string;
+}):
   | { readonly ok: true; readonly binding: ProviderBinding }
-  | { readonly ok: false; readonly error: string } {
+  | { readonly ok: false; readonly error: LocalizedMessage } {
   if (!input.bindingId) {
-    return { ok: false, error: t("bots.routing.err.bindingIdRequired") };
+    return { ok: false, error: { key: "bots.routing.err.bindingIdRequired" } };
   }
   if (!input.model) {
-    return { ok: false, error: t("bots.routing.err.modelRequired") };
+    return { ok: false, error: { key: "bots.routing.err.modelRequired" } };
   }
   if (input.harness === "http-media") {
     if (!input.adapter) {
-      return { ok: false, error: t("bots.routing.err.adapterRequired") };
+      return { ok: false, error: { key: "bots.routing.err.adapterRequired" } };
     }
     if (!PROVIDER_ADAPTER_ID_RE.test(input.adapter)) {
-      return { ok: false, error: t("bots.routing.err.invalidAdapter") };
+      return { ok: false, error: { key: "bots.routing.err.invalidAdapter" } };
     }
   }
 
   const resolvedEndpoint = supportsEndpointHarness(input.harness) ? input.endpoint || null : null;
-  const endpointErr = mapEndpointValidationError(input.harness, resolvedEndpoint, t);
+  const endpointErr = mapEndpointValidationError(input.harness, resolvedEndpoint);
   if (endpointErr !== null) {
     return { ok: false, error: endpointErr };
   }
@@ -213,7 +212,10 @@ function validateBindingInput(
   if (isHttpApiHarness(input.harness) && input.authMode === "host_cli_login") {
     return {
       ok: false,
-      error: t("bots.routing.err.authModeNotAllowed", { harness: input.harness }),
+      error: {
+        key: "bots.routing.err.authModeNotAllowed",
+        params: { harness: input.harness },
+      },
     };
   }
 
@@ -222,21 +224,24 @@ function validateBindingInput(
     if (!LOOPBACK_HOSTS.has(host) && input.authMode !== "vault_ref") {
       return {
         ok: false,
-        error: t("bots.routing.err.remoteRequiresVaultRef", { harness: input.harness }),
+        error: {
+          key: "bots.routing.err.remoteRequiresVaultRef",
+          params: { harness: input.harness },
+        },
       };
     }
   }
 
   if (input.authMode === "vault_ref") {
     if (!input.vaultRef) {
-      return { ok: false, error: t("bots.routing.err.vaultRefRequired") };
+      return { ok: false, error: { key: "bots.routing.err.vaultRefRequired" } };
     }
     if (isHttpApiHarness(input.harness)) {
       if (!PROVIDER_VAULT_REF_RE.test(input.vaultRef)) {
-        return { ok: false, error: t("bots.routing.err.invalidProviderVaultRef") };
+        return { ok: false, error: { key: "bots.routing.err.invalidProviderVaultRef" } };
       }
     } else if (!VAULT_REF_RE.test(input.vaultRef)) {
-      return { ok: false, error: t("bots.routing.err.invalidVaultRef") };
+      return { ok: false, error: { key: "bots.routing.err.invalidVaultRef" } };
     }
   }
 
@@ -251,7 +256,7 @@ function validateBindingInput(
   };
   const parsed = ProviderBindingSchema.safeParse(candidate);
   if (!parsed.success) {
-    return { ok: false, error: t("bots.routing.err.invalidBinding") };
+    return { ok: false, error: { key: "bots.routing.err.invalidBinding" } };
   }
   return { ok: true, binding: parsed.data };
 }
@@ -277,30 +282,30 @@ const SERVER_ERROR_CODE_MAP: Readonly<Record<string, MessageKey>> = {
   network: "bots.routing.err.network",
 };
 
-function mapRoutingError(err: unknown, t: TranslateFn, fallbackKey: MessageKey): string {
+function resolveRoutingErrorKey(err: unknown, fallbackKey: MessageKey): MessageKey {
   if (err instanceof ApiRequestError) {
     const mappedKey = SERVER_ERROR_CODE_MAP[err.code];
-    if (mappedKey) return t(mappedKey);
+    if (mappedKey) return mappedKey;
   }
   if (err instanceof Error) {
     const msg = err.message;
     if (msg.includes("must be loopback or owner-allowlisted")) {
-      return t("bots.routing.err.endpointNotAllowedServer");
+      return "bots.routing.err.endpointNotAllowedServer";
     }
     if (msg.includes("Queued video") || msg.includes("queued_video")) {
-      return t("bots.routing.videoMustBeLast");
+      return "bots.routing.videoMustBeLast";
     }
     if (msg.includes("Unknown provider binding")) {
-      return t("bots.routing.err.bindingNotFound");
+      return "bots.routing.err.bindingNotFound";
     }
     if (
       msg.includes("requires 'http-media' harness") ||
       msg.includes("cannot use 'http-media' harness")
     ) {
-      return t("bots.routing.err.invalidStepHarness");
+      return "bots.routing.err.invalidStepHarness";
     }
   }
-  return t(fallbackKey);
+  return fallbackKey;
 }
 
 export interface BotRoutingPanelProps {
@@ -314,7 +319,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadedBotId, setLoadedBotId] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<MessageKey | null>(null);
 
   const [bindings, setBindings] = useState<ProviderBinding[]>([]);
   const [steps, setSteps] = useState<EditableRouteStep[]>([]);
@@ -327,22 +332,26 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
   const [endpoint, setEndpoint] = useState("");
   const [vaultRef, setVaultRef] = useState("");
   const [bindingBusy, setBindingBusy] = useState(false);
-  const [bindingError, setBindingError] = useState<string | null>(null);
-  const [bindingNotice, setBindingNotice] = useState<string | null>(null);
+  const [bindingError, setBindingError] = useState<LocalizedMessage | null>(null);
+  const [bindingNotice, setBindingNotice] = useState<MessageKey | null>(null);
 
-  const [stepsBusy, setStepsBusy] = useState(false);
-  const [stepsError, setStepsError] = useState<string | null>(null);
-  const [stepsNotice, setStepsNotice] = useState<string | null>(null);
+  const [savingBotId, setSavingBotId] = useState<string | null>(null);
+  const [stepsError, setStepsError] = useState<LocalizedMessage | null>(null);
+  const [stepsNotice, setStepsNotice] = useState<MessageKey | null>(null);
 
   const activeBotIdRef = useRef(botId);
   activeBotIdRef.current = botId;
+  const loadGenerationRef = useRef(0);
+  const lastSavedGenerationRef = useRef(0);
 
+  const stepsBusy = savingBotId === botId;
   const routeDataReady = loadedBotId === botId && !loading && loadError === null;
   const visibleSteps = loadedBotId === botId ? steps : [];
 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    const fetchGeneration = ++loadGenerationRef.current;
     setLoading(true);
     setLoadedBotId(null);
     setLoadError(null);
@@ -357,15 +366,31 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
           client.listProviderBindings(),
           client.listBotRouteSteps(targetBotId),
         ]);
-        if (cancelled) return;
+        if (
+          cancelled ||
+          fetchGeneration !== loadGenerationRef.current ||
+          fetchGeneration < lastSavedGenerationRef.current
+        ) {
+          return;
+        }
         setBindings(loadedBindings);
         setSteps(loadedSteps.map(stepRecordToEditable));
         setLoadedBotId(targetBotId);
       } catch (err) {
-        if (cancelled) return;
-        setLoadError(mapRoutingError(err, t, "bots.routing.loadError"));
+        if (
+          cancelled ||
+          fetchGeneration !== loadGenerationRef.current ||
+          fetchGeneration < lastSavedGenerationRef.current
+        ) {
+          return;
+        }
+        setLoadError(resolveRoutingErrorKey(err, "bots.routing.loadError"));
       } finally {
-        if (!cancelled) {
+        if (
+          !cancelled &&
+          fetchGeneration === loadGenerationRef.current &&
+          fetchGeneration >= lastSavedGenerationRef.current
+        ) {
           setLoading(false);
         }
       }
@@ -374,7 +399,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     return () => {
       cancelled = true;
     };
-  }, [open, botId, client, t]);
+  }, [open, botId, client]);
 
   const handleHarnessChange = (nextHarness: HarnessId) => {
     setHarness(nextHarness);
@@ -408,18 +433,15 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     event.preventDefault();
     setBindingError(null);
     setBindingNotice(null);
-    const validation = validateBindingInput(
-      {
-        bindingId: bindingId.trim(),
-        harness,
-        model: model.trim(),
-        authMode,
-        adapter: adapter.trim(),
-        endpoint: endpoint.trim(),
-        vaultRef: vaultRef.trim(),
-      },
-      t,
-    );
+    const validation = validateBindingInput({
+      bindingId: bindingId.trim(),
+      harness,
+      model: model.trim(),
+      authMode,
+      adapter: adapter.trim(),
+      endpoint: endpoint.trim(),
+      vaultRef: vaultRef.trim(),
+    });
     if (!validation.ok) {
       setBindingError(validation.error);
       return;
@@ -441,9 +463,9 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
           a.bindingId.localeCompare(b.bindingId),
         ),
       );
-      setBindingNotice(t("bots.routing.bindingSaved"));
+      setBindingNotice("bots.routing.bindingSaved");
     } catch (err) {
-      setBindingError(mapRoutingError(err, t, "bots.routing.err.saveBindingFailed"));
+      setBindingError({ key: resolveRoutingErrorKey(err, "bots.routing.err.saveBindingFailed") });
     } finally {
       setBindingBusy(false);
     }
@@ -502,21 +524,24 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
       if (!step) continue;
       const trimmedStepKey = step.stepKey.trim();
       if (!trimmedStepKey) {
-        setStepsError(t("bots.routing.err.stepKeyRequired"));
+        setStepsError({ key: "bots.routing.err.stepKeyRequired" });
         return;
       }
       if (!step.bindingId.trim()) {
-        setStepsError(t("bots.routing.missingBinding"));
+        setStepsError({ key: "bots.routing.missingBinding" });
         return;
       }
       const selectedBinding = bindingsById.get(step.bindingId);
       if (selectedBinding) {
         if (step.slot === "bot_media" && selectedBinding.harness !== "http-media") {
-          setStepsError(t("bots.routing.err.mediaSlotRequiresHttpMedia"));
+          setStepsError({ key: "bots.routing.err.mediaSlotRequiresHttpMedia" });
           return;
         }
         if (step.slot !== "bot_media" && selectedBinding.harness === "http-media") {
-          setStepsError(t("bots.routing.err.textSlotRejectsHttpMedia", { slot: step.slot }));
+          setStepsError({
+            key: "bots.routing.err.textSlotRejectsHttpMedia",
+            params: { slot: step.slot },
+          });
           return;
         }
       }
@@ -524,12 +549,12 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
       let paramsJson = step.originalParamsJson.trim() ? step.originalParamsJson : "{}";
       if (step.slot === "bot_media") {
         if (step.mediaKind === "video" && index !== steps.length - 1) {
-          setStepsError(t("bots.routing.videoMustBeLast"));
+          setStepsError({ key: "bots.routing.videoMustBeLast" });
           return;
         }
         const built = buildMediaParamsJson(step);
         if (built === null) {
-          setStepsError(t("bots.routing.err.invalidMediaParams"));
+          setStepsError({ key: "bots.routing.err.invalidMediaParams" });
           return;
         }
         paramsJson = built;
@@ -544,19 +569,22 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
       });
     }
     const targetBotId = botId;
-    setStepsBusy(true);
+    setSavingBotId(targetBotId);
     try {
       const saved = await client.setBotRouteSteps(targetBotId, { steps: payloadSteps });
       if (activeBotIdRef.current !== targetBotId) return;
+      const saveGeneration = ++loadGenerationRef.current;
+      lastSavedGenerationRef.current = saveGeneration;
       setSteps(saved.map(stepRecordToEditable));
-      setStepsNotice(t("bots.routing.stepsSaved"));
+      setLoadedBotId(targetBotId);
+      setLoadError(null);
+      setLoading(false);
+      setStepsNotice("bots.routing.stepsSaved");
     } catch (err) {
       if (activeBotIdRef.current !== targetBotId) return;
-      setStepsError(mapRoutingError(err, t, "bots.routing.err.saveStepsFailed"));
+      setStepsError({ key: resolveRoutingErrorKey(err, "bots.routing.err.saveStepsFailed") });
     } finally {
-      if (activeBotIdRef.current === targetBotId) {
-        setStepsBusy(false);
-      }
+      setSavingBotId((prev) => (prev === targetBotId ? null : prev));
     }
   };
 
@@ -582,7 +610,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
         ) : null}
         {loadError ? (
           <p role="alert" className="text-[11px] text-destructive">
-            {loadError}
+            {t(loadError)}
           </p>
         ) : null}
 
@@ -721,10 +749,12 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
                 data-testid="binding-form-error"
                 className="text-[11px] text-destructive"
               >
-                {bindingError}
+                {t(bindingError.key, bindingError.params)}
               </p>
             ) : null}
-            {bindingNotice ? <p className="text-[11px] text-status-done">{bindingNotice}</p> : null}
+            {bindingNotice ? (
+              <p className="text-[11px] text-status-done">{t(bindingNotice)}</p>
+            ) : null}
 
             <div className="flex justify-end pt-0.5">
               <button
@@ -919,10 +949,10 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
               data-testid="route-steps-error"
               className="text-[11px] text-destructive"
             >
-              {stepsError}
+              {t(stepsError.key, stepsError.params)}
             </p>
           ) : null}
-          {stepsNotice ? <p className="text-[11px] text-status-done">{stepsNotice}</p> : null}
+          {stepsNotice ? <p className="text-[11px] text-status-done">{t(stepsNotice)}</p> : null}
 
           <div className="flex justify-end pt-0.5">
             <button

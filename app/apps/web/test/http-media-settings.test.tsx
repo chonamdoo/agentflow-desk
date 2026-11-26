@@ -90,6 +90,79 @@ describe("HTTP Endpoint Allowed Hosts settings", () => {
       expect(within(section).queryByTestId("http-endpoint-host-api.venice.ai")).toBeNull(),
     );
   });
+
+  it("disables Remove and Add buttons while a host delete PATCH is in flight so a second delete cannot fire on stale state", async () => {
+    const client = createMockClient();
+    await client.updateSettings({
+      providers: { httpEndpointHosts: ["a.venice.ai", "b.venice.ai"] },
+    });
+
+    const originalUpdateSettings = client.updateSettings.bind(client);
+    let releaseFirstPatch: (() => void) | null = null;
+    let firstPatchBlocked = true;
+    const updateSpy = vi.spyOn(client, "updateSettings").mockImplementation((patch) => {
+      if (firstPatchBlocked) {
+        firstPatchBlocked = false;
+        return new Promise((resolve, reject) => {
+          releaseFirstPatch = () => {
+            void originalUpdateSettings(patch).then(resolve, reject);
+          };
+        });
+      }
+      return originalUpdateSettings(patch);
+    });
+
+    renderWithClient(<ProviderSettings />, client, { withRouter: true });
+
+    const section = await screen.findByTestId("http-endpoint-hosts-section");
+    const chipA = await within(section).findByTestId("http-endpoint-host-a.venice.ai");
+    const chipB = await within(section).findByTestId("http-endpoint-host-b.venice.ai");
+    const removeA = within(chipA).getByRole("button", {
+      name: "Remove a.venice.ai",
+    }) as HTMLButtonElement;
+    const removeB = within(chipB).getByRole("button", {
+      name: "Remove b.venice.ai",
+    }) as HTMLButtonElement;
+    const addBtn = within(section).getByTestId("http-endpoint-host-add") as HTMLButtonElement;
+
+    fireEvent.click(removeA);
+
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith({
+        providers: { httpEndpointHosts: ["b.venice.ai"] },
+      }),
+    );
+    await waitFor(() => {
+      expect(removeA.disabled).toBe(true);
+      expect(removeB.disabled).toBe(true);
+      expect(addBtn.disabled).toBe(true);
+    });
+
+    fireEvent.click(removeB);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      releaseFirstPatch?.();
+    });
+
+    await waitFor(() =>
+      expect(within(section).queryByTestId("http-endpoint-host-a.venice.ai")).toBeNull(),
+    );
+    await waitFor(() => {
+      expect(removeB.disabled).toBe(false);
+      expect(addBtn.disabled).toBe(false);
+    });
+
+    fireEvent.click(removeB);
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenLastCalledWith({
+        providers: { httpEndpointHosts: [] },
+      }),
+    );
+    await waitFor(() =>
+      expect(within(section).queryByTestId("http-endpoint-host-b.venice.ai")).toBeNull(),
+    );
+  });
 });
 
 describe("Dynamic Provider API Keys settings & SecretField", () => {
@@ -160,6 +233,50 @@ describe("Dynamic Provider API Keys settings & SecretField", () => {
       expect(screen.getByRole("button", { name: "Remove OpenRouter API key" })).toBeTruthy(),
     );
     expect(document.body.textContent).not.toContain(secretVal);
+  });
+
+  it("disables both provider slug and API key inputs while secrets.set is pending", async () => {
+    const client = createMockClient();
+    const originalSet = client.secrets.set.bind(client.secrets);
+    let releaseSet: (() => void) | null = null;
+    vi.spyOn(client.secrets, "set").mockImplementation((key, value) => {
+      return new Promise((resolve, reject) => {
+        releaseSet = () => {
+          void originalSet(key, value).then(resolve, reject);
+        };
+      });
+    });
+
+    renderWithClient(<ProviderSettings />, client, { withRouter: true });
+
+    const section = await screen.findByTestId("provider-secret-keys-section");
+    const slugInput = within(section).getByTestId("provider-secret-slug-input") as HTMLInputElement;
+    const valueInput = within(section).getByTestId(
+      "provider-secret-value-input",
+    ) as HTMLInputElement;
+    const saveBtn = within(section).getByTestId("provider-secret-save-btn") as HTMLButtonElement;
+
+    fireEvent.change(slugInput, { target: { value: "venice" } });
+    fireEvent.change(valueInput, { target: { value: "sk-pending-save-secret" } });
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(slugInput.disabled).toBe(true);
+      expect(valueInput.disabled).toBe(true);
+      expect(saveBtn.disabled).toBe(true);
+    });
+
+    act(() => {
+      releaseSet?.();
+    });
+
+    await waitFor(() => {
+      expect(slugInput.disabled).toBe(false);
+      expect(valueInput.disabled).toBe(false);
+      expect(saveBtn.disabled).toBe(false);
+    });
+    expect(slugInput.value).toBe("");
+    expect(valueInput.value).toBe("");
   });
 });
 
@@ -559,6 +676,129 @@ describe("Bot Inspector Provider Bindings & Multi-Step Route panel", () => {
       expect(within(panel).getByTestId("route-steps-error").textContent).toBe(
         "비동기 비디오 단계는 라우트의 마지막 단계여야 합니다.",
       ),
+    );
+  });
+
+  it("preserves unsaved route step edits when UI language changes", async () => {
+    const client = createMockClient();
+    await client.setBotRouteSteps("bot-lang", {
+      steps: [
+        {
+          seq: 1,
+          stepKey: "draft-initial",
+          slot: "bot_draft",
+          bindingId: "default-claude",
+          paramsJson: "{}",
+        },
+      ],
+    });
+    const listStepsSpy = vi.spyOn(client, "listBotRouteSteps");
+
+    renderWithClient(<BotRoutingPanel botId="bot-lang" />, client);
+    const panel = screen.getByTestId("bot-routing-panel");
+    fireEvent.click(within(panel).getByText("Provider bindings & route steps"));
+
+    const stepKeyInput = (await within(panel).findByTestId("route-step-key-0")) as HTMLInputElement;
+    expect(stepKeyInput.value).toBe("draft-initial");
+    expect(listStepsSpy).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(stepKeyInput, { target: { value: "draft-unsaved-edit" } });
+    fireEvent.click(within(panel).getByTestId("route-step-add-btn"));
+    expect(within(panel).getByTestId("route-step-1")).toBeTruthy();
+
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+
+    expect(within(panel).getByText("프로바이더 바인딩과 라우트 단계")).toBeTruthy();
+    expect(listStepsSpy).toHaveBeenCalledTimes(1);
+    expect((within(panel).getByTestId("route-step-key-0") as HTMLInputElement).value).toBe(
+      "draft-unsaved-edit",
+    );
+    expect(within(panel).getByTestId("route-step-1")).toBeTruthy();
+  });
+
+  it("ignores a slow GET started before a successful save so stale routes cannot overwrite saved steps", async () => {
+    const client = createMockClient();
+    const initialRecord: BotRouteStepRecord = {
+      botId: "bot-race",
+      routineKey: "",
+      seq: 1,
+      stepKey: "draft-v1",
+      slot: "bot_draft",
+      bindingId: "default-claude",
+      requiredCaps: [],
+      paramsJson: "{}",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const savedRecord: BotRouteStepRecord = {
+      ...initialRecord,
+      stepKey: "draft-v2",
+      updatedAt: 2,
+    };
+
+    let getCount = 0;
+    let resolveSlowGet: ((steps: BotRouteStepRecord[]) => void) | null = null;
+    const listStepsSpy = vi.spyOn(client, "listBotRouteSteps").mockImplementation(() => {
+      getCount += 1;
+      if (getCount === 1) {
+        return Promise.resolve([initialRecord]);
+      }
+      return new Promise<BotRouteStepRecord[]>((resolve) => {
+        resolveSlowGet = resolve;
+      });
+    });
+
+    let resolveSave: ((steps: BotRouteStepRecord[]) => void) | null = null;
+    vi.spyOn(client, "setBotRouteSteps").mockImplementation(
+      () =>
+        new Promise<BotRouteStepRecord[]>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    renderWithClient(<BotRoutingPanel botId="bot-race" />, client);
+    const panel = screen.getByTestId("bot-routing-panel") as HTMLDetailsElement;
+    const summary = within(panel).getByText("Provider bindings & route steps");
+    fireEvent.click(summary);
+
+    const stepKeyInput = (await within(panel).findByTestId("route-step-key-0")) as HTMLInputElement;
+    expect(stepKeyInput.value).toBe("draft-v1");
+
+    fireEvent.change(stepKeyInput, { target: { value: "draft-v2" } });
+    fireEvent.click(within(panel).getByTestId("route-steps-save-btn"));
+
+    // Start a slow GET while the save PUT is still in flight by collapsing and re-opening.
+    fireEvent.click(summary);
+    await waitFor(() => expect(panel.open).toBe(false));
+    fireEvent.click(summary);
+    await waitFor(() => expect(panel.open).toBe(true));
+    await waitFor(() => expect(listStepsSpy).toHaveBeenCalledTimes(2));
+
+    // The save PUT finishes before the slow GET resolves.
+    act(() => {
+      resolveSave?.([savedRecord]);
+    });
+
+    await waitFor(() => {
+      expect((within(panel).getByTestId("route-step-key-0") as HTMLInputElement).value).toBe(
+        "draft-v2",
+      );
+      expect(
+        (within(panel).getByTestId("route-steps-save-btn") as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+
+    // Now the stale GET from before the save finally resolves with old data.
+    await act(async () => {
+      resolveSlowGet?.([initialRecord]);
+      await Promise.resolve();
+    });
+
+    expect((within(panel).getByTestId("route-step-key-0") as HTMLInputElement).value).toBe(
+      "draft-v2",
+    );
+    expect((within(panel).getByTestId("route-steps-save-btn") as HTMLButtonElement).disabled).toBe(
+      false,
     );
   });
 });

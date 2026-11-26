@@ -15,7 +15,12 @@ import { cn } from "@/lib/utils";
 const fallback = defaultSettings();
 
 /** Current settings plus a patch function (validated server-side by re-parsing). */
-export function useSettings(): { settings: Settings; update: (patch: SettingsPatch) => void } {
+export function useSettings(): {
+  settings: Settings;
+  update: (patch: SettingsPatch) => void;
+  updateAsync: (patch: SettingsPatch) => Promise<Settings>;
+  isPending: boolean;
+} {
   const client = useClient();
   const queryClient = useQueryClient();
   const settings = useSnapshotData((s) => s.settings, fallback);
@@ -26,7 +31,12 @@ export function useSettings(): { settings: Settings; update: (patch: SettingsPat
     },
     onError: (e) => toast.error(t("settings.saveError"), { description: e.message }),
   });
-  return { settings, update: (patch) => m.mutate(patch) };
+  return {
+    settings,
+    update: (patch) => m.mutate(patch),
+    updateAsync: (patch) => m.mutateAsync(patch),
+    isPending: m.isPending,
+  };
 }
 
 export function SettingsSection({
