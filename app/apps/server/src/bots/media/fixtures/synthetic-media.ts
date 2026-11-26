@@ -1,0 +1,225 @@
+import { deflateSync } from "node:zlib";
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of buf) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+export function buildSyntheticPng(width = 16, height = 12): Buffer {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const stride = 1 + width * 3;
+  const raw = Buffer.alloc(stride * height, 0);
+  const idat = deflateSync(raw);
+  return Buffer.concat([
+    sig,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+export function mp4Box(type: string, payload: Buffer): Buffer {
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(8 + payload.length, 0);
+  header.write(type, 4, 4, "ascii");
+  return Buffer.concat([header, payload]);
+}
+
+function mp4FullBox(type: string, version: number, flags: number, body: Buffer): Buffer {
+  const vf = Buffer.alloc(4);
+  vf[0] = version & 0xff;
+  vf[1] = (flags >>> 16) & 0xff;
+  vf[2] = (flags >>> 8) & 0xff;
+  vf[3] = flags & 0xff;
+  return mp4Box(type, Buffer.concat([vf, body]));
+}
+
+export interface SyntheticMp4Options {
+  readonly width?: number;
+  readonly height?: number;
+  readonly tkhdDimensionsZero?: boolean;
+  readonly durationSec?: number;
+  readonly fps?: number;
+  readonly timescale?: number;
+  readonly videoCodec?: string;
+  readonly hasAudioTrack?: boolean;
+  readonly audioCodec?: string;
+  readonly moovAfterMdat?: boolean;
+  readonly useV1Boxes?: boolean;
+  readonly sttsSampleCount?: number;
+  readonly sttsSampleDelta?: number;
+}
+
+function buildMvhd(timescale: number, durationTicks: number, v1: boolean): Buffer {
+  if (!v1) {
+    const body = Buffer.alloc(96);
+    body.writeUInt32BE(timescale, 8);
+    body.writeUInt32BE(durationTicks, 12);
+    return mp4FullBox("mvhd", 0, 0, body);
+  }
+  const body = Buffer.alloc(108);
+  body.writeUInt32BE(timescale, 16);
+  body.writeBigUInt64BE(BigInt(durationTicks), 20);
+  return mp4FullBox("mvhd", 1, 0, body);
+}
+
+function buildTkhd(trackId: number, width: number, height: number, v1: boolean): Buffer {
+  if (!v1) {
+    const body = Buffer.alloc(80);
+    body.writeUInt32BE(trackId, 8);
+    body.writeUInt32BE((width << 16) >>> 0, 72);
+    body.writeUInt32BE((height << 16) >>> 0, 76);
+    return mp4FullBox("tkhd", 0, 3, body);
+  }
+  const body = Buffer.alloc(92);
+  body.writeUInt32BE(trackId, 16);
+  body.writeUInt32BE((width << 16) >>> 0, 84);
+  body.writeUInt32BE((height << 16) >>> 0, 88);
+  return mp4FullBox("tkhd", 1, 3, body);
+}
+
+function buildMdhd(timescale: number, durationTicks: number, v1: boolean): Buffer {
+  if (!v1) {
+    const body = Buffer.alloc(20);
+    body.writeUInt32BE(timescale, 8);
+    body.writeUInt32BE(durationTicks, 12);
+    return mp4FullBox("mdhd", 0, 0, body);
+  }
+  const body = Buffer.alloc(32);
+  body.writeUInt32BE(timescale, 16);
+  body.writeBigUInt64BE(BigInt(durationTicks), 20);
+  return mp4FullBox("mdhd", 1, 0, body);
+}
+
+function buildHdlr(handlerType: string): Buffer {
+  const body = Buffer.alloc(24);
+  body.write(handlerType, 4, 4, "ascii");
+  return mp4FullBox("hdlr", 0, 0, body);
+}
+
+function buildVisualStsd(codec: string, width: number, height: number): Buffer {
+  const entry = Buffer.alloc(78);
+  entry.writeUInt32BE(entry.length, 0);
+  entry.write(codec.padEnd(4, " ").slice(0, 4), 4, 4, "ascii");
+  entry.writeUInt16BE(1, 14);
+  entry.writeUInt16BE(width, 32);
+  entry.writeUInt16BE(height, 34);
+
+  const count = Buffer.alloc(4);
+  count.writeUInt32BE(1, 0);
+  return mp4FullBox("stsd", 0, 0, Buffer.concat([count, entry]));
+}
+
+function buildAudioStsd(codec: string): Buffer {
+  const entry = Buffer.alloc(36);
+  entry.writeUInt32BE(entry.length, 0);
+  entry.write(codec.padEnd(4, " ").slice(0, 4), 4, 4, "ascii");
+  entry.writeUInt16BE(1, 14);
+
+  const count = Buffer.alloc(4);
+  count.writeUInt32BE(1, 0);
+  return mp4FullBox("stsd", 0, 0, Buffer.concat([count, entry]));
+}
+
+function buildStts(sampleCount: number, sampleDelta: number): Buffer {
+  const body = Buffer.alloc(12);
+  body.writeUInt32BE(1, 0);
+  body.writeUInt32BE(sampleCount, 4);
+  body.writeUInt32BE(sampleDelta, 8);
+  return mp4FullBox("stts", 0, 0, body);
+}
+
+export function buildSyntheticMp4(opts: SyntheticMp4Options = {}): Buffer {
+  const width = opts.width ?? 1280;
+  const height = opts.height ?? 720;
+  const durationSec = opts.durationSec ?? 5;
+  const fps = opts.fps ?? 30;
+  const timescale = opts.timescale ?? 30_000;
+  const videoCodec = opts.videoCodec ?? "avc1";
+  const hasAudioTrack = opts.hasAudioTrack ?? true;
+  const audioCodec = opts.audioCodec ?? "mp4a";
+  const v1 = opts.useV1Boxes ?? false;
+
+  const movieTimescale = 1000;
+  const movieDuration = Math.round(durationSec * movieTimescale);
+  const trackDuration = Math.round(durationSec * timescale);
+  const sampleCount = opts.sttsSampleCount ?? Math.max(1, Math.round(durationSec * fps));
+  const sampleDelta = opts.sttsSampleDelta ?? Math.max(1, Math.round(timescale / fps));
+
+  const ftypPayload = Buffer.alloc(16);
+  ftypPayload.write("isom", 0, 4, "ascii");
+  ftypPayload.writeUInt32BE(512, 4);
+  ftypPayload.write("isom", 8, 4, "ascii");
+  ftypPayload.write("mp41", 12, 4, "ascii");
+  const ftyp = mp4Box("ftyp", ftypPayload);
+
+  const videoStbl = mp4Box(
+    "stbl",
+    Buffer.concat([
+      buildVisualStsd(videoCodec, width, height),
+      buildStts(sampleCount, sampleDelta),
+    ]),
+  );
+  const videoMinf = mp4Box("minf", videoStbl);
+  const videoMdia = mp4Box(
+    "mdia",
+    Buffer.concat([buildMdhd(timescale, trackDuration, v1), buildHdlr("vide"), videoMinf]),
+  );
+  const videoTrak = mp4Box(
+    "trak",
+    Buffer.concat([
+      buildTkhd(1, opts.tkhdDimensionsZero ? 0 : width, opts.tkhdDimensionsZero ? 0 : height, v1),
+      videoMdia,
+    ]),
+  );
+
+  const moovChildren: Buffer[] = [buildMvhd(movieTimescale, movieDuration, v1), videoTrak];
+
+  if (hasAudioTrack) {
+    const audioTimescale = 48_000;
+    const audioStbl = mp4Box(
+      "stbl",
+      Buffer.concat([buildAudioStsd(audioCodec), buildStts(Math.round(durationSec * 47), 1024)]),
+    );
+    const audioMinf = mp4Box("minf", audioStbl);
+    const audioMdia = mp4Box(
+      "mdia",
+      Buffer.concat([
+        buildMdhd(audioTimescale, Math.round(durationSec * audioTimescale), v1),
+        buildHdlr("soun"),
+        audioMinf,
+      ]),
+    );
+    const audioTrak = mp4Box("trak", Buffer.concat([buildTkhd(2, 0, 0, v1), audioMdia]));
+    moovChildren.push(audioTrak);
+  }
+
+  const moov = mp4Box("moov", Buffer.concat(moovChildren));
+  const mdat = mp4Box("mdat", Buffer.alloc(256, 0xaa));
+
+  return opts.moovAfterMdat ? Buffer.concat([ftyp, mdat, moov]) : Buffer.concat([ftyp, moov, mdat]);
+}
