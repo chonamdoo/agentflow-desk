@@ -686,7 +686,7 @@ function mapOmpEnvelope(
 export function mapHarnessEnvelope(envelope: RawHarnessEventEnvelope): NormalizedHarnessSignal {
   const dropped = countSensitiveFields(envelope.payload);
 
-  if (envelope.provider === "agy" || envelope.adapter === "external_only") {
+  if (envelope.adapter === "external_only") {
     return {
       planSupportOverride: "external_only_policy",
       childrenSupportOverride: "external_only_policy",

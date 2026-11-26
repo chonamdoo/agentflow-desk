@@ -4,7 +4,6 @@ import { detectBrowser } from "./browsers";
 import { checkAgy } from "./check-agy";
 import { base, type CheckEnv, type CheckResult, installFix, MIN_NODE_MAJOR } from "./check-base";
 import { checkCursor } from "./check-cursor";
-import { checkGemini } from "./check-gemini";
 import {
   expiresWithin,
   parseClaudeAuth,
@@ -366,7 +365,6 @@ export const CHECKS: Record<SetupToolId, (env: CheckEnv) => Promise<CheckResult>
   agy: checkAgy,
   opencode: checkOpenCode,
   cursor: checkCursor,
-  gemini: checkGemini,
   gh: checkGh,
   git: checkGit,
   browser: checkBrowser,

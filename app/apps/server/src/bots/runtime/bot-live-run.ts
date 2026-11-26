@@ -209,30 +209,18 @@ function resolveLiveExecutionTarget(
   if (!binding) {
     const chosenRaw = utility?.provider?.trim();
     const chosen = chosenRaw && chosenRaw !== "auto" ? chosenRaw : undefined;
-    if (chosen === "agy") {
-      throw new BotModelExecutionError(
-        "external_only_policy",
-        "external_only_policy: agy is external-only and cannot execute bot runs",
-      );
-    }
     if (chosen && available.includes(chosen)) {
       const utilityModel = utility?.model?.trim() || undefined;
       return { providerId: chosen, model: utilityModel };
     }
-    const firstEligible = available.find((id) => id !== "agy");
+    const firstEligible = available[0];
     if (firstEligible) {
       return { providerId: firstEligible };
     }
-    if (rawAvailable.some((id) => id !== "agy" && disabled.has(id))) {
+    if (rawAvailable.some((id) => disabled.has(id))) {
       throw new BotModelExecutionError(
         "provider_disabled",
         "All available live providers are disabled in settings",
-      );
-    }
-    if (available.includes("agy") || rawAvailable.includes("agy")) {
-      throw new BotModelExecutionError(
-        "external_only_policy",
-        "external_only_policy: agy is external-only and cannot execute bot runs",
       );
     }
     throw new BotModelExecutionError(
@@ -253,12 +241,6 @@ function resolveLiveExecutionTarget(
     throw new BotModelExecutionError(
       "unsupported_harness",
       `Unsupported bot harness '${binding.harness}'`,
-    );
-  }
-  if (mapped === "agy") {
-    throw new BotModelExecutionError(
-      "external_only_policy",
-      "external_only_policy: agy harness is external-only and cannot be invoked directly",
     );
   }
   const explicitModel = binding.model?.trim() || undefined;
@@ -398,14 +380,10 @@ export function createRunnerBotModelExecutor(
   if (!runner) return undefined;
   const oneShot = runnerOneShot(runner);
   const initialDisabled = resolveDisabledProviders(options);
-  const initialRunnerIds = runner
-    .providers()
-    .map((p) => p.id)
-    .filter((id) => !isTestOnlyProviderId(id));
   const initialAvailable = oneShot
     .available()
     .filter((id) => !isTestOnlyProviderId(id) && !initialDisabled.has(id));
-  if (initialAvailable.length === 0 && !initialRunnerIds.includes("agy")) return undefined;
+  if (initialAvailable.length === 0) return undefined;
 
   return {
     async execute(req: BotModelExecutionRequest): Promise<string> {

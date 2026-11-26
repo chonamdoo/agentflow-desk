@@ -11,11 +11,11 @@ import {
 } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderSession } from "../src/adapter";
+import { AgyAdapter } from "../src/agy/adapter";
 import { buildQueryOptions } from "../src/claude/options";
 import { ClaudeSession } from "../src/claude/session";
 import { CodexSession } from "../src/codex/session";
 import { CursorAdapter } from "../src/cursor/adapter";
-import { GeminiAdapter } from "../src/gemini/adapter";
 import { OpenCodeAdapter } from "../src/opencode/adapter";
 
 /**
@@ -238,15 +238,13 @@ describe("MCP tokens stay off provider command lines", () => {
     expect(readFileSync(log, "utf8")).toContain(TOKEN);
   });
 
-  it("Gemini (ACP): the token goes over stdin (session/new)", async () => {
-    const log = join(dir, "gemini.log");
+  it("Antigravity (ACP): the token goes over stdin (session/new)", async () => {
+    const log = join(dir, "agy.log");
     const script = join(dir, "script.json");
     writeFileSync(script, "[]");
-    const adapter = new GeminiAdapter({ executable: fixture("fake-gemini", "gemini.mjs") });
+    const adapter = new AgyAdapter({ executable: fixture("fake-acp", "agent.mjs") });
     sessions.push(
-      await adapter.openSession(
-        options({ env: { FAKE_GEMINI_LOG: log, FAKE_GEMINI_SCRIPT: script } }),
-      ),
+      await adapter.openSession(options({ env: { FAKE_ACP_LOG: log, FAKE_ACP_SCRIPT: script } })),
     );
     expectNoTokenIn(spawned);
     expect(readFileSync(log, "utf8")).toContain(TOKEN);

@@ -200,8 +200,8 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
     }
   });
 
-  it("matches all 16 scopeCases and scopeUnknownCases in scopeTierForProvider and assertScopeSupported", () => {
-    expect(FIXTURE.scopeCases.length).toBe(16);
+  it("matches all 14 scopeCases and scopeUnknownCases in scopeTierForProvider and assertScopeSupported", () => {
+    expect(FIXTURE.scopeCases.length).toBe(14);
     for (const tc of FIXTURE.scopeCases) {
       const tier = scopeTierForProvider(tc.provider);
       expect(tier, tc.provider).toBe(tc.tier);

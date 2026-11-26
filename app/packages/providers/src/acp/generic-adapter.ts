@@ -74,7 +74,6 @@ function fallbackGenericModels(displayName: string): ModelInfo[] {
 const RESERVED_PROVIDER_IDS = new Set([
   "claude",
   "codex",
-  "gemini",
   "grok",
   "cursor",
   "opencode",
@@ -82,13 +81,18 @@ const RESERVED_PROVIDER_IDS = new Set([
   "fake",
 ]);
 
+const AGY_GENERIC_BLOCK_MESSAGE =
+  "Antigravity (agy) has a built-in adapter; use the built-in agy provider instead of GenericAcpAdapter.";
+
 function isAgyCommandPath(target: string): boolean {
   const trimmed = target.trim();
   if (!trimmed) return false;
   const candidates = [trimmed];
   try {
     if (existsSync(trimmed)) candidates.push(realpathSync(trimmed));
-  } catch {}
+  } catch (err) {
+    if (!(err instanceof Error)) throw err;
+  }
   return candidates.some((candidate) => {
     const base = path.win32.basename(candidate).replace(/\.(exe|cmd|bat|ps1|sh|js|mjs|cjs)$/i, "");
     return base.toLowerCase() === "agy";
@@ -112,11 +116,7 @@ export function assertGenericAcpAllowed(
     );
   }
   if (isAgyCommandPath(config.command) || (executable && isAgyExecutable(executable))) {
-    throw new ProviderSessionError(
-      "unsupported",
-      "Antigravity (agy) is external-only and cannot be launched via GenericAcpAdapter.",
-      "setup",
-    );
+    throw new ProviderSessionError("unsupported", AGY_GENERIC_BLOCK_MESSAGE, "setup");
   }
 }
 
@@ -187,8 +187,7 @@ export class GenericAcpAdapter extends AcpFlavorAdapter {
         issues: [
           {
             code: "version_unsupported",
-            message:
-              "Antigravity (agy) is external-only and cannot be launched via GenericAcpAdapter.",
+            message: AGY_GENERIC_BLOCK_MESSAGE,
           },
         ],
       };
@@ -259,11 +258,7 @@ export class GenericAcpAdapter extends AcpFlavorAdapter {
   protected async resolveSessionLaunch(): Promise<AcpSessionLaunch> {
     const { command, version } = await this.locateExecutable();
     if (isAgyExecutable(command)) {
-      throw new ProviderSessionError(
-        "unsupported",
-        "Antigravity (agy) is external-only and cannot be launched via GenericAcpAdapter.",
-        "setup",
-      );
+      throw new ProviderSessionError("unsupported", AGY_GENERIC_BLOCK_MESSAGE, "setup");
     }
     if (
       this.config.minVersion &&

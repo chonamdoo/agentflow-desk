@@ -91,10 +91,18 @@ export interface AcpExtensions {
   clientCapabilities?: Record<string, unknown>;
 }
 
+/** Client identity sent in ACP `initialize` (`clientInfo`). */
+export interface AcpClientInfo {
+  name: string;
+  title?: string;
+  version: string;
+}
+
 /** How one ACP agent is driven: its command, auth method, modes and vendor extensions. */
 export interface AcpAgentSpec {
   label: string;
   args: readonly string[];
+  clientInfo?: AcpClientInfo;
   authMethod?: string;
   authGuard?: (exe: ResolvedCommand) => Promise<string | undefined>;
   modes: { agent: string; plan?: string; readOnly?: string };

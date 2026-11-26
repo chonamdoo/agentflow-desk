@@ -718,8 +718,6 @@ export class SessionService {
     return mine.length;
   }
 
-  // ---------------------------------------------------------------- internals
-
   isAfSession(session: Session): boolean {
     return Boolean(
       this.deps.legacyGuard?.sessionRun(session) ?? session.af_run ?? session.afScope?.run,
@@ -931,7 +929,7 @@ export class SessionService {
     const fallback = autoOrder(enabled)[0];
     if (fallback) return fallback;
     const offlineFallback = autoOrder(
-      ["claude", "codex", "opencode", "cursor", "gemini"].filter((id) => !disabled.has(id)),
+      ["claude", "codex", "agy", "opencode", "cursor"].filter((id) => !disabled.has(id)),
     )[0];
     if (!offlineFallback) {
       throw badRequest(

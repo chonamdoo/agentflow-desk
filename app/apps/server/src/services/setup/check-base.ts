@@ -1,9 +1,5 @@
 import type { SetupCheck, SetupCommand, SetupToolId } from "@codeden/contracts";
-import {
-  AGY_INSTALL_COMMAND,
-  cursorInstallCommand,
-  GEMINI_INSTALL_COMMAND,
-} from "@codeden/providers";
+import { AGY_INSTALL_COMMAND, cursorInstallCommand } from "@codeden/providers";
 import type { Exec } from "../exec";
 import type { BrowserProbe } from "./browsers";
 import type { Locate } from "./tool-lookup";
@@ -16,7 +12,6 @@ const LABELS: Record<SetupToolId, string> = {
   agy: "Antigravity (agy)",
   opencode: "OpenCode",
   cursor: "Cursor",
-  gemini: "Gemini CLI",
   gh: "GitHub CLI",
   git: "git",
   browser: "Browser",
@@ -48,8 +43,6 @@ export function installFix(id: SetupToolId, platform: NodeJS.Platform): SetupCom
         command: cursorInstallCommand(platform),
         url: "https://cursor.com/docs/cli/installation",
       };
-    case "gemini":
-      return { kind: "install", command: GEMINI_INSTALL_COMMAND, url: "https://geminicli.com" };
     case "gh":
       return {
         kind: "install",

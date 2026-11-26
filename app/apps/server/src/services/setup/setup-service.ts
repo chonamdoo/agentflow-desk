@@ -52,7 +52,6 @@ const ORDER: SetupToolId[] = [
   "agy",
   "opencode",
   "cursor",
-  "gemini",
   "gh",
   "git",
   "browser",
@@ -65,7 +64,6 @@ export const PROVIDER_CHECKS: readonly SetupToolId[] = [
   "agy",
   "opencode",
   "cursor",
-  "gemini",
 ];
 
 /**

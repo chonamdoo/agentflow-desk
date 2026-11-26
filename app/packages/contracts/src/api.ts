@@ -40,8 +40,6 @@ import { ClientSubscribe, ClientToServerMessage, ServerToClientMessage } from ".
 export const ApiError = z.object({ error: ErrorInfo });
 export type ApiError = z.infer<typeof ApiError>;
 
-// ---------------------------------------------------------------- projects
-
 export const AfProjectRegistration = z.object({
   project: z.object({
     id: z.string().min(1),
@@ -227,8 +225,6 @@ export type ReorderProjectsRequest = z.infer<typeof ReorderProjectsRequest>;
 /** `PUT /api/projects/order` response: the non-archived projects in their new order. */
 export const ReorderProjectsResponse = z.object({ projects: z.array(Project) });
 export type ReorderProjectsResponse = z.infer<typeof ReorderProjectsResponse>;
-
-// ---------------------------------------------------------------- sessions
 
 /**
  * Where a session runs (§9): a fresh worktree, the repo root (the project folder, in place), or
@@ -654,8 +650,6 @@ export const ToolOutputResponse = z.object({
 });
 export type ToolOutputResponse = z.infer<typeof ToolOutputResponse>;
 
-// ---------------------------------------------------------------- inbox
-
 /** `GET /api/inbox` query. Defaults to open items. */
 export const ListInboxQuery = z.object({
   status: InboxItemStatus.optional(),
@@ -752,11 +746,9 @@ export const InboxCounts = z.object({
 });
 export type InboxCounts = z.infer<typeof InboxCounts>;
 
-// ---------------------------------------------------------------- first-run setup
-
 /**
- * A first-run check (§14): the agent CLIs (`claude`, `codex`, `opencode`, `cursor`: the Cursor
- * CLI, `agent`; `gemini`: Gemini CLI), then `gh`, `git`, the browser and Node.js.
+ * A first-run check (§14): the agent CLIs (`claude`, `codex`, `agy`, `opencode`, `cursor`: the
+ * Cursor CLI, `agent`), then `gh`, `git`, the browser and Node.js.
  */
 export const SetupToolId = z.enum([
   "claude",
@@ -764,7 +756,6 @@ export const SetupToolId = z.enum([
   "agy",
   "opencode",
   "cursor",
-  "gemini",
   "gh",
   "git",
   "browser",
@@ -774,9 +765,9 @@ export type SetupToolId = z.infer<typeof SetupToolId>;
 
 /**
  * Setup checks whose sign-in command the UI can run in its embedded terminal (`cursor` runs
- * `agent login`; `gemini` runs `gemini`, which asks how to sign in when it has no login).
+ * `agent login`; `agy` runs `agy acp --login`).
  */
-export const LoginToolId = z.enum(["claude", "codex", "agy", "opencode", "cursor", "gemini", "gh"]);
+export const LoginToolId = z.enum(["claude", "codex", "agy", "opencode", "cursor", "gh"]);
 export type LoginToolId = z.infer<typeof LoginToolId>;
 
 /** A command the UI runs in its embedded terminal to fix a check (§14 step 3). */
@@ -872,8 +863,6 @@ export const LoginCommandResponse = z.object({
 });
 export type LoginCommandResponse = z.infer<typeof LoginCommandResponse>;
 
-// ---------------------------------------------------------------- folder picker and files
-
 /** `GET /api/fs/list?path=`: directories only, read-only (§13 server-side folder picker). */
 export const FsListResponse = z.object({
   /** The listed directory (absolute), or null for the roots view. */
@@ -933,8 +922,6 @@ export const FileWriteRequest = z.object({
 });
 export type FileWriteRequest = z.infer<typeof FileWriteRequest>;
 
-// ---------------------------------------------------------------- secrets
-
 /** Secrets CodeDen may keep in the OS keychain (§6). Values are never returned. */
 export const SecretKey = z.enum([
   "elevenlabs.apiKey",
@@ -954,8 +941,6 @@ export type SecretsStatus = z.infer<typeof SecretsStatus>;
 
 export const SetSecretRequest = z.object({ value: z.string().min(1).max(10_000) });
 export type SetSecretRequest = z.infer<typeof SetSecretRequest>;
-
-// ---------------------------------------------------------------- UI WebSocket extensions
 
 /**
  * `subscribe` with an extra switch: `agentEvents: false` delivers only domain events

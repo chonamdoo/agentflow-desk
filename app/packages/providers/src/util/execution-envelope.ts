@@ -27,12 +27,11 @@ export type ProviderScopeTier = "scoped" | "unscoped" | "external";
 export const SCOPE_TIER_BY_PROVIDER: Record<string, ProviderScopeTier> = Object.freeze({
   claude: "scoped",
   codex: "scoped",
-  gemini: "unscoped",
+  agy: "unscoped",
   cursor: "unscoped",
   grok: "unscoped",
   opencode: "unscoped",
   "generic-acp": "unscoped",
-  agy: "external",
 });
 
 export interface ProviderEnvOptions {

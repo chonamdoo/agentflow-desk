@@ -463,33 +463,54 @@ describe("HarnessProgressProjector", () => {
     expect(afterPromptEnd?.children.runningCount).toBe(0);
   });
 
-  it("N8 & N9: enforces external_only_policy for consumer agy, unsupported for Pi, and unverified_no_mapping for unknown ACP agents", () => {
+  it("N8 & N9: maps agy via acp_v1_standard, preserves external_only_policy for external_only adapters, unsupported for Pi, and unverified_no_mapping for unknown ACP agents", () => {
     const projector = new HarnessProgressProjector();
     const agySnap = projector.registerRun({
-      managedRun: makeAuthority("run-agy-1"),
+      managedRun: makeAuthority("run-agy-acp-1"),
       provider: "agy",
-      adapter: "external_only",
+      adapter: "acp_v1_standard",
       requestedModel: "gemini-pro-orchestrator",
     });
-    expect(agySnap.supportState).toBe("external_only_policy");
-    expect(agySnap.children.runningCount).toBeNull();
+    expect(agySnap.supportState).toBe("not_yet_received");
     expect(agySnap.compositeModel?.requestedModel).toBe("gemini-pro-orchestrator");
     expect(agySnap.compositeModel?.isCompositeOrchestrator).toBe(true);
     expect(agySnap.compositeModel?.independentReviewSlotsSatisfied).toBe(0);
     expect(agySnap.compositeModel?.effortEditable).toBe(false);
 
-    const agyAfterAttempt = projector.ingest({
-      runId: "run-agy-1",
+    const agyWithPlan = projector.ingest({
+      runId: "run-agy-acp-1",
       provider: "agy",
+      adapter: "acp_v1_standard",
+      epoch: 1,
+      observedAt: TS_1,
+      eventType: "plan",
+      payload: {
+        entries: [{ content: "Inspect repository", status: "in_progress" }],
+      },
+    });
+    expect(agyWithPlan?.supportState).toBe("supported");
+    expect(agyWithPlan?.plan.totalCount).toBe(1);
+
+    const extSnap = projector.registerRun({
+      managedRun: makeAuthority("run-ext-1"),
+      provider: "acp",
+      adapter: "external_only",
+    });
+    expect(extSnap.supportState).toBe("external_only_policy");
+    expect(extSnap.children.runningCount).toBeNull();
+
+    const extAfterAttempt = projector.ingest({
+      runId: "run-ext-1",
+      provider: "acp",
       adapter: "external_only",
       epoch: 1,
       observedAt: TS_1,
       eventType: "step_update",
       payload: { log_uri: "/tmp/secret.log", workspace_uris: ["/home/user"] },
     });
-    expect(agyAfterAttempt?.supportState).toBe("external_only_policy");
-    expect(agyAfterAttempt?.children.runningCount).toBeNull();
-    expect(agyAfterAttempt?.droppedSensitiveFieldCount).toBe(2);
+    expect(extAfterAttempt?.supportState).toBe("external_only_policy");
+    expect(extAfterAttempt?.children.runningCount).toBeNull();
+    expect(extAfterAttempt?.droppedSensitiveFieldCount).toBe(2);
 
     const piSnap = projector.registerRun({
       managedRun: makeAuthority("run-pi-1"),
