@@ -3743,7 +3743,7 @@ impl BotsPane {
                         div()
                             .text_size(px(11.0))
                             .text_color(danger_fg)
-                            .child("안전 잠금(boot-hold 또는 E-Stop) 상태에서는 외부 발송을 승인할 수 없습니다."),
+                            .child("재개 대기(boot-hold) 또는 전체 봇 멈춤 상태에서는 외부 발송을 승인할 수 없습니다."),
                     );
                 }
 

@@ -113,13 +113,13 @@ pub fn gate_block_reason(
     }
     if estop_active || gate.estop {
         return Some(
-            "비상 중지(E-Stop)가 켜져 있어 외부 연결 수정·동기화·발송이 모두 잠겼습니다."
+            "전체 봇 멈춤이 켜져 있어 외부 연결 수정·동기화·발송이 모두 잠겼습니다."
                 .to_string(),
         );
     }
     if host_mode != HostMode::Normal || !gate.host_mode.is_empty() && gate.host_mode != "normal" {
         return Some(
-            "호스트 안전 잠금(boot-hold) 상태에서는 외부 연결 작업이 차단됩니다."
+            "재개 대기(boot-hold) 상태에서는 외부 연결 작업이 차단됩니다."
                 .to_string(),
         );
     }

@@ -858,13 +858,13 @@ impl Render for ConnectWizardModal {
                     .border_color(danger_border)
                     .text_size(px(11.5))
                     .text_color(danger_fg)
-                    .child("호스트 안전 잠금(boot-hold/E-Stop) 중에는 새 연결을 저장할 수 없습니다."),
+                    .child("재개 대기(boot-hold) 또는 전체 봇 멈춤 상태에서는 새 연결을 저장할 수 없습니다."),
             );
         }
 
         match self.state.step {
             WizardStep::Credentials => {
-                let mut kind_row = div().flex().flex_wrap().gap(px(6.0));
+                let mut kind_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap(px(6.0));
                 for (ix, kind) in WIZARD_KINDS.iter().copied().enumerate() {
                     let active = self.state.kind == kind;
                     let is_remote = self.is_remote;
@@ -1197,6 +1197,8 @@ impl Render for ConnectWizardModal {
                     let on_open_url = self.callbacks.on_open_url.clone();
                     body = body.child(
                         div()
+                            .w_full()
+                            .flex_shrink_0()
                             .flex()
                             .flex_wrap()
                             .gap(px(8.0))
