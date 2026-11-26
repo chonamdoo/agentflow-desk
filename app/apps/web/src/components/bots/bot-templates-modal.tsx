@@ -2,7 +2,7 @@ import type { BotTemplateListingV1 } from "@codeden/contracts";
 import { useState } from "react";
 import { BotCharacter } from "./bot-character";
 import { AF_BTN_ACTION, AF_BTN_SECONDARY, AF_INPUT_CLASS, ToneBadge } from "./bot-design-tokens";
-import { BotTemplateLinkImport } from "./bot-template-link-import";
+import { BotImportPanel } from "./bot-import-panel";
 import {
   type BotTemplateCategory,
   type BotTemplateInstallSelection,
@@ -90,7 +90,7 @@ export function BotTemplatesModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Bot templates gallery"
+        aria-label="봇 템플릿 갤러리"
         data-testid="bot-templates-modal"
         className="flex max-h-[88vh] w-full max-w-[960px] flex-col gap-3 overflow-hidden rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_24px_60px_-16px_oklch(0_0_0/72%)]"
       >
@@ -110,7 +110,7 @@ export function BotTemplatesModal({
               onClick={() => setLinkImportOpen((v) => !v)}
               className={AF_BTN_SECONDARY}
             >
-              From a link
+              봇 가져오기
             </button>
             <button
               type="button"
@@ -118,7 +118,7 @@ export function BotTemplatesModal({
               onClick={onOpenBlankBot}
               className={AF_BTN_SECONDARY}
             >
-              + Blank bot
+              + 빈 봇
             </button>
             <button type="button" onClick={onClose} className={AF_BTN_SECONDARY}>
               닫기
@@ -126,7 +126,7 @@ export function BotTemplatesModal({
           </div>
         </header>
 
-        <BotTemplateLinkImport
+        <BotImportPanel
           open={linkImportOpen}
           onPreviewReady={handleLinkPreviewReady}
           onClose={() => setLinkImportOpen(false)}
@@ -165,7 +165,7 @@ export function BotTemplatesModal({
               >
                 <p>이 분류에는 아직 기본 템플릿이 없습니다.</p>
                 <button type="button" onClick={onOpenBlankBot} className={AF_BTN_SECONDARY}>
-                  + Blank bot으로 직접 만들기
+                  + 빈 봇으로 직접 만들기
                 </button>
               </div>
             ) : (
@@ -196,7 +196,7 @@ export function BotTemplatesModal({
                         </span>
                         {tpl.needsSetup ? (
                           <ToneBadge tone="needs" glyph="alert">
-                            Needs setup
+                            설정 필요
                           </ToneBadge>
                         ) : (
                           <ToneBadge tone="done" glyph="done">
@@ -229,7 +229,7 @@ export function BotTemplatesModal({
                     </div>
                     {activeTemplate.needsSetup ? (
                       <ToneBadge tone="needs" glyph="alert">
-                        Needs setup
+                        설정 필요
                       </ToneBadge>
                     ) : null}
                   </div>
@@ -270,7 +270,7 @@ export function BotTemplatesModal({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
-                        함께 설치됩니다 · Comes with
+                        함께 설치됩니다
                       </span>
                       <span className="font-mono text-[10px] text-muted-foreground">
                         예약 작업은 멈춤 상태로 추가
@@ -323,7 +323,7 @@ export function BotTemplatesModal({
                       }}
                       className={AF_BTN_ACTION}
                     >
-                      {previewBusy ? "안전 검토 준비 중..." : "Use template..."}
+                      {previewBusy ? "안전 검토 준비 중..." : "이 템플릿 쓰기"}
                     </button>
                   </div>
                 </div>

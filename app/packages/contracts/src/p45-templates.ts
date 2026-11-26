@@ -1,13 +1,13 @@
 import { z } from "zod";
 
 export const BOT_TEMPLATE_CATEGORIES = [
-  { id: "all", labelKo: "모두" },
-  { id: "coding", labelKo: "Coding" },
-  { id: "releases_ci", labelKo: "Releases & CI" },
-  { id: "support_triage", labelKo: "지원 및 분류" },
-  { id: "planning_docs", labelKo: "Planning & docs" },
-  { id: "ops", labelKo: "Ops" },
-  { id: "personal_assistant", labelKo: "개인 비서" },
+  { id: "all", labelKo: "전체" },
+  { id: "coding", labelKo: "개발·코드" },
+  { id: "releases_ci", labelKo: "릴리스·CI" },
+  { id: "support_triage", labelKo: "지원·분류" },
+  { id: "planning_docs", labelKo: "기획·문서" },
+  { id: "ops", labelKo: "운영·장애" },
+  { id: "personal_assistant", labelKo: "개인 비서·채널" },
 ] as const;
 
 export const BotTemplateGalleryCategorySchema = z.enum([
@@ -65,8 +65,50 @@ export const FromALinkPreviewRequestSchema = z.strictObject({
     .string()
     .regex(/^[0-9a-f]{64}$/)
     .optional(),
+  selectedAgentSlug: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9_-]{1,46}[a-z0-9]$/)
+    .optional(),
 });
 export type FromALinkPreviewRequest = z.infer<typeof FromALinkPreviewRequestSchema>;
+
+export const ImportBundlePreviewRequestSchema = z.strictObject({
+  format: z
+    .enum([
+      "auto",
+      "native_recipe_v2",
+      "botmrr_markdown",
+      "grok_bot_prompt_json_v1",
+      "agent_skill_dir",
+      "agent_plugin_manifest",
+      "openbot_yaml_v1",
+      "bot_markdown_v1",
+      "bot_pack_zip_v1",
+    ])
+    .optional(),
+  fileName: z.string().min(1).max(256).optional(),
+  rawText: z.string().max(1_048_576).optional(),
+  zipBase64: z.string().max(3_145_728).optional(),
+  files: z
+    .array(
+      z.strictObject({
+        relPath: z.string().min(1).max(256),
+        contentUtf8: z.string().optional(),
+        contentBase64: z.string().optional(),
+      }),
+    )
+    .max(256)
+    .optional(),
+  selectedAgentSlug: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9_-]{1,46}[a-z0-9]$/)
+    .optional(),
+  gitCommit: z
+    .string()
+    .regex(/^[0-9a-f]{40}$/)
+    .optional(),
+});
+export type ImportBundlePreviewRequest = z.infer<typeof ImportBundlePreviewRequestSchema>;
 
 export const FromALinkErrorCodeSchema = z.enum([
   "scheme_not_allowed",
@@ -99,6 +141,7 @@ export const FromALinkPreviewResultSchema = z.discriminatedUnion("ok", [
     ok: z.literal(false),
     code: FromALinkErrorCodeSchema,
     messageKo: z.string().min(1).max(400),
+    blockers: z.array(z.string().max(256)).max(64).optional(),
   }),
 ]);
 export type FromALinkPreviewResult = z.infer<typeof FromALinkPreviewResultSchema>;

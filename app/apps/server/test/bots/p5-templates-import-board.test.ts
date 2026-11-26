@@ -154,8 +154,8 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
     }
   });
 
-  it("D-T1..D-T5: exposes 25 Korean templates across all 6 categories with verified inert skills while preserving 8 packs and 6 role packs", async () => {
-    expect(BUILTIN_TEMPLATE_CATALOG).toHaveLength(25);
+  it("D-T1..D-T5: exposes 35 Korean templates across all 6 categories with verified inert skills while preserving 8 packs and 6 role packs", async () => {
+    expect(BUILTIN_TEMPLATE_CATALOG).toHaveLength(35);
     expect(BUILTIN_SCENARIO_PACKS).toHaveLength(8);
     expect(BUILTIN_ROLE_PACKS).toHaveLength(6);
 
@@ -210,12 +210,12 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
         expect(rt.paused, entry.listing.templateId).toBe(true);
       }
     }
-    expect(byCategory.get("coding")).toBe(6);
+    expect(byCategory.get("coding")).toBe(7);
     expect(byCategory.get("releases_ci")).toBe(4);
-    expect(byCategory.get("support_triage")).toBe(4);
-    expect(byCategory.get("planning_docs")).toBe(4);
-    expect(byCategory.get("ops")).toBe(2);
-    expect(byCategory.get("personal_assistant")).toBe(5);
+    expect(byCategory.get("support_triage")).toBe(6);
+    expect(byCategory.get("planning_docs")).toBe(7);
+    expect(byCategory.get("ops")).toBe(4);
+    expect(byCategory.get("personal_assistant")).toBe(7);
     for (const category of BUILTIN_TEMPLATE_CATEGORIES) {
       if (category.id === "all") continue;
       expect(byCategory.get(category.id) ?? 0, category.id).toBeGreaterThanOrEqual(2);
@@ -258,7 +258,7 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
         needsSetup?: boolean;
       }>;
     };
-    expect(tplBody.templates).toHaveLength(25);
+    expect(tplBody.templates).toHaveLength(35);
 
     const roleRes = await routes.request("/role-packs", {}, LOOPBACK);
     expect(roleRes.status).toBe(200);

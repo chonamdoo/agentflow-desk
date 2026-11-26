@@ -27,7 +27,7 @@ export interface BotPackGalleryProps {
   readonly initialTemplatesData?: BotTemplatesResponse | null;
 }
 
-const DEFAULT_BUILTIN_TEMPLATE_COUNT = 25;
+const DEFAULT_BUILTIN_TEMPLATE_COUNT = 35;
 
 export function BotPackGallery({
   packs,

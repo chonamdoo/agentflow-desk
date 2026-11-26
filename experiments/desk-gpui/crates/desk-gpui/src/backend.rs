@@ -6,17 +6,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotChatMessage,
-    BotPatchRequest, BotRunSummary, BotSummary, ConnectionState, CreateBotRequest,
-    CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope,
-    DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse, Item, ItemStatus,
-    PtyBinding, PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RealtimeClient,
-    RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome,
-    StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy,
-    parse_af_abort_outcome,
+    AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotBundlePreviewRequest,
+    BotChatMessage, BotImportPreviewResponse, BotLinkPreviewRequest, BotPatchRequest,
+    BotRunSummary, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, ConnectionState,
+    CreateBotRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState,
+    DiffResult, DiffScope, DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse,
+    HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, PtyBinding,
+    PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RealtimeClient, RealtimeHandle,
+    RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome, StartSessionRequest,
+    ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy, parse_af_abort_outcome,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+
+use crate::bot_import_views::BotImportPreviewOutcome;
 
 use crate::cli::Args;
 use crate::inbox_pane::InboxItemView;
@@ -109,6 +112,9 @@ pub enum BackendMsg {
     OpenAddBotModal,
     CloseAddBotModal,
     BotCreated(Result<Box<BotSummary>, String>),
+    BotTemplatesLoaded(Result<BotTemplatesResponse, String>),
+    BotImportPreviewReady(Result<Box<BotImportPreviewOutcome>, String>),
+    BotImportCommitted(Result<String, String>),
     ToggleDiffPane,
     SessionStarted(Result<StartSessionOutcome, String>),
     RetryTerminalTab(u64),
@@ -214,6 +220,49 @@ pub struct BackendController {
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
+}
+
+fn map_import_preview_response(
+    source_label: &str,
+    result: Result<BotImportPreviewResponse, DeskError>,
+) -> Result<Box<BotImportPreviewOutcome>, String> {
+    let resp = result.map_err(|err| err.to_string())?;
+    let Some(install_preview) = resp.install_preview else {
+        return Err(resp
+            .message_ko
+            .unwrap_or_else(|| "가져오기 미리보기를 생성하지 못했습니다.".to_string()));
+    };
+    let meta = resp.result.as_ref();
+    let title_ko = meta
+        .map(|m| m.title_ko.clone())
+        .or(resp.title_ko)
+        .or_else(|| install_preview.pack.as_ref().map(|p| p.title.clone()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "가져온 봇".to_string());
+    let summary_ko = meta
+        .map(|m| m.summary_ko.clone())
+        .or(resp.summary_ko)
+        .or_else(|| install_preview.pack.as_ref().map(|p| p.summary.clone()))
+        .unwrap_or_default();
+    let policy_epoch = meta
+        .map(|m| m.policy_epoch)
+        .or(resp.policy_epoch)
+        .unwrap_or(1);
+    let mut blockers = resp.blockers;
+    for msg in install_preview.blocker_messages() {
+        if !blockers.contains(&msg) {
+            blockers.push(msg);
+        }
+    }
+    Ok(Box::new(BotImportPreviewOutcome {
+        title_ko,
+        summary_ko,
+        source_label: source_label.to_string(),
+        policy_epoch,
+        blockers,
+        install_preview,
+        files: resp.files,
+    }))
 }
 
 pub struct ConnectedDesk {
@@ -846,6 +895,148 @@ impl BackendController {
                 }
                 Err(err) => {
                     let _ = tx.send(BackendMsg::BotCreated(Err(err.to_string()))).await;
+                }
+            }
+        });
+    }
+
+    pub fn load_bot_templates(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotTemplatesLoaded(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_bot_templates(None)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BackendMsg::BotTemplatesLoaded(res)).await;
+        });
+    }
+
+    pub fn preview_bot_template(&self, template_id: String, pack_version: u32) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotImportPreviewReady(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .preview_bot_template(
+                    &template_id,
+                    &BotTemplatePreviewRequest {
+                        pack_version,
+                        bot_id: None,
+                    },
+                )
+                .await
+                .map(|resp| {
+                    Box::new(BotImportPreviewOutcome {
+                        title_ko: resp.listing.title_ko,
+                        summary_ko: resp.listing.summary_ko,
+                        source_label: "갤러리 팩".to_string(),
+                        policy_epoch: resp.policy_epoch,
+                        blockers: resp.preview.blocker_messages(),
+                        install_preview: resp.preview,
+                        files: resp.files,
+                    })
+                })
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BackendMsg::BotImportPreviewReady(res)).await;
+        });
+    }
+
+    pub fn preview_link_import(
+        &self,
+        url: String,
+        expected_sha256: Option<String>,
+        selected_agent_slug: Option<String>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotImportPreviewReady(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let outcome = client
+                .preview_link_import(&BotLinkPreviewRequest {
+                    url,
+                    expected_sha256,
+                    selected_agent_slug,
+                })
+                .await;
+            let mapped = map_import_preview_response("링크에서", outcome);
+            let _ = tx.send(BackendMsg::BotImportPreviewReady(mapped)).await;
+        });
+    }
+
+    pub fn preview_bundle_import(
+        &self,
+        raw_text: String,
+        file_name: Option<String>,
+        selected_agent_slug: Option<String>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotImportPreviewReady(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let outcome = client
+                .preview_bundle_import(&BotBundlePreviewRequest {
+                    format: Some("auto".to_string()),
+                    file_name,
+                    raw_text: Some(raw_text),
+                    zip_base64: None,
+                    selected_agent_slug,
+                    git_commit: None,
+                })
+                .await;
+            let mapped = map_import_preview_response("붙여넣기", outcome);
+            let _ = tx.send(BackendMsg::BotImportPreviewReady(mapped)).await;
+        });
+    }
+
+    pub fn approve_and_commit_bot_import(
+        &self,
+        preview: InstallIntentPreview,
+        files: Vec<ImportBundleFile>,
+        policy_epoch: u64,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotImportCommitted(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            match client
+                .approve_and_commit_install(&preview, files, policy_epoch)
+                .await
+            {
+                Ok(committed) => {
+                    let bot_id = committed
+                        .bot_id
+                        .unwrap_or_else(|| preview.intent_id.clone());
+                    *active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
+                    let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+                    let _ = tx.send(BackendMsg::BotImportCommitted(Ok(bot_id))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::BotImportCommitted(Err(err.to_string())))
+                        .await;
                 }
             }
         });

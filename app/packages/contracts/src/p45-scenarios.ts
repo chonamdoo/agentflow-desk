@@ -523,6 +523,9 @@ export const ImportFormatSchema = z.enum([
   "grok_bot_prompt_json_v1",
   "agent_skill_dir",
   "agent_plugin_manifest",
+  "openbot_yaml_v1",
+  "bot_markdown_v1",
+  "bot_pack_zip_v1",
 ]);
 export type ImportFormat = z.infer<typeof ImportFormatSchema>;
 
@@ -560,11 +563,30 @@ export const ImportFindingSchema = z.strictObject({
     "unpinned_skill_ref",
     "unpinned_mcp_manifest",
     "missing_git_commit_blocked",
+    "prompt_injection_approval_bypass",
+    "prompt_injection_secret_exfil",
+    "prompt_injection_memory_poison",
+    "prompt_injection_core_tamper",
+    "zip_slip_blocked",
+    "zip_bomb_blocked",
+    "zip_binary_blocked",
+    "unpinned_branch_url_blocked",
+    "mcp_slot_mapped",
   ]),
   severity: z.enum(["blocker", "removed", "forced", "info"]),
   locator: z.string().max(256),
 });
 export type ImportFinding = z.infer<typeof ImportFindingSchema>;
+
+export const McpSlotMappingSchema = z.strictObject({
+  slot: P45SlugSchema,
+  sourceRef: z.string().min(1).max(160),
+  marketplaceId: z.string().min(1).max(128),
+  displayName: z.string().min(1).max(120),
+  vaultHandles: z.array(z.string().min(1).max(160)).max(16).default([]),
+  requiresSetup: z.boolean(),
+});
+export type McpSlotMapping = z.infer<typeof McpSlotMappingSchema>;
 
 export const SplitAgentPreviewSchema = z.strictObject({
   agentSlug: P45SlugSchema,
@@ -594,6 +616,7 @@ export const InstallIntentPreviewSchema = z.strictObject({
   hasBlockers: z.boolean(),
   findings: z.array(ImportFindingSchema),
   lossReport: InstallLossReportSchema,
+  mcpSlotMappings: z.array(McpSlotMappingSchema).max(32).optional(),
   expiresAt: z.number().int().min(0),
   forced: z.strictObject({
     autonomyLevel: z.literal(0),

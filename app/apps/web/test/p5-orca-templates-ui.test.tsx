@@ -135,13 +135,13 @@ function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
 
 function makeTemplatesData(): BotTemplatesResponse {
   const categories: Array<{ id: BotTemplateCategory; labelKo: string; count: number }> = [
-    { id: "all", labelKo: "모두", count: 17 },
-    { id: "coding", labelKo: "Coding", count: 6 },
-    { id: "releases_ci", labelKo: "Releases & CI", count: 3 },
-    { id: "support_triage", labelKo: "지원 및 분류", count: 0 },
-    { id: "planning_docs", labelKo: "Planning & docs", count: 2 },
-    { id: "ops", labelKo: "Ops", count: 2 },
-    { id: "personal_assistant", labelKo: "개인 비서", count: 4 },
+    { id: "all", labelKo: "전체", count: 17 },
+    { id: "coding", labelKo: "개발·코드", count: 6 },
+    { id: "releases_ci", labelKo: "릴리스·CI", count: 3 },
+    { id: "support_triage", labelKo: "지원·분류", count: 0 },
+    { id: "planning_docs", labelKo: "기획·문서", count: 2 },
+    { id: "ops", labelKo: "운영·장애", count: 2 },
+    { id: "personal_assistant", labelKo: "개인 비서·채널", count: 4 },
   ];
   const makeListing = (
     idx: number,
@@ -339,13 +339,13 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
 
     expect(screen.getByTestId("bot-templates-modal")).toBeTruthy();
     expect(screen.getByTestId("template-category-support_triage").textContent).toContain(
-      "지원 및 분류 (0)",
+      "지원·분류 (0)",
     );
     fireEvent.click(screen.getByTestId("template-category-support_triage"));
     expect(screen.getByTestId("template-category-empty")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("template-category-all"));
-    expect(screen.getByTestId("template-list-item-tpl-1").textContent).toContain("Needs setup");
+    expect(screen.getByTestId("template-list-item-tpl-1").textContent).toContain("설정 필요");
 
     fireEvent.click(screen.getByTestId("templates-from-link-toggle"));
     expect(screen.getByTestId("from-a-link-panel")).toBeTruthy();

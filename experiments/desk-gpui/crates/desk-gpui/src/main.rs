@@ -4,6 +4,7 @@ mod add_bot_modal;
 mod backend;
 mod banners;
 mod bench;
+mod bot_import_views;
 mod bots_pane;
 mod cli;
 mod composer;
@@ -42,6 +43,7 @@ use gpui::{
 };
 
 use crate::add_bot_modal::{AddBotModal, AddBotPaste};
+use crate::bot_import_views::AddBotImportHandlers;
 use crate::backend::{
     BackendController, BackendMsg, ConnectionMode, PtyCommand, ResolvedConnection, open_in_browser,
     resolve_connection_sync,
@@ -491,9 +493,14 @@ impl DeskApp {
         }
 
         let backend_for_add_bot = backend.clone();
+        let backend_for_load_tpl = backend.clone();
+        let backend_for_preview_tpl = backend.clone();
+        let backend_for_preview_link = backend.clone();
+        let backend_for_preview_bundle = backend.clone();
+        let backend_for_commit_import = backend.clone();
         let add_bot_close_tx = backend.ui_tx.clone();
         let add_bot_modal = cx.new(|cx| {
-            AddBotModal::new(
+            let mut modal = AddBotModal::new(
                 cx,
                 Arc::new(move |req| {
                     backend_for_add_bot.create_bot(req);
@@ -501,7 +508,25 @@ impl DeskApp {
                 Arc::new(move || {
                     let _ = add_bot_close_tx.try_send(BackendMsg::CloseAddBotModal);
                 }),
-            )
+            );
+            modal.set_import_handlers(AddBotImportHandlers {
+                on_load_templates: Some(Arc::new(move || {
+                    backend_for_load_tpl.load_bot_templates();
+                })),
+                on_preview_template: Some(Arc::new(move |template_id, pack_version| {
+                    backend_for_preview_tpl.preview_bot_template(template_id, pack_version);
+                })),
+                on_preview_link: Some(Arc::new(move |url, sha, slug| {
+                    backend_for_preview_link.preview_link_import(url, sha, slug);
+                })),
+                on_preview_bundle: Some(Arc::new(move |raw, file_name, slug| {
+                    backend_for_preview_bundle.preview_bundle_import(raw, file_name, slug);
+                })),
+                on_commit_import: Some(Arc::new(move |preview, files, epoch| {
+                    backend_for_commit_import.approve_and_commit_bot_import(preview, files, epoch);
+                })),
+            });
+            modal
         });
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
@@ -1426,8 +1451,10 @@ impl DeskApp {
                 self.pending_add_bot_focus = true;
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.state.reset();
+                    modal.state.import_state.loading_templates = true;
                     cx.notify();
                 });
+                self.backend.load_bot_templates();
                 cx.notify();
             }
             BackendMsg::CloseAddBotModal => {
@@ -1435,10 +1462,49 @@ impl DeskApp {
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.state.submitting = false;
                     modal.state.error_message = None;
+                    modal.state.import_state.committing = false;
+                    modal.state.import_state.error_message = None;
                     cx.notify();
                 });
                 cx.notify();
             }
+            BackendMsg::BotTemplatesLoaded(result) => {
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.state.import_state.apply_templates_result(result);
+                    cx.notify();
+                });
+            }
+            BackendMsg::BotImportPreviewReady(result) => {
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.state.import_state.apply_preview_result(result);
+                    cx.notify();
+                });
+            }
+            BackendMsg::BotImportCommitted(result) => match result {
+                Ok(bot_id) => {
+                    self.show_add_bot_modal = false;
+                    self.add_bot_modal.update(cx, |modal, _| {
+                        modal.state.reset();
+                    });
+                    self.active_bot_id = Some(bot_id.clone());
+                    self.center_mode = CenterMode::Bots;
+                    self.last_workspace_mode = CenterMode::Bots;
+                    self.pending_bot_focus = true;
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.select_bot_external(bot_id.clone(), cx);
+                    });
+                    self.backend.load_bot_scope(bot_id);
+                    self.sync_sidebar_selection(cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.add_bot_modal.update(cx, |modal, cx| {
+                        modal.state.import_state.committing = false;
+                        modal.state.import_state.error_message = Some(err);
+                        cx.notify();
+                    });
+                }
+            },
             BackendMsg::BotCreated(result) => match result {
                 Ok(created) => {
                     self.show_add_bot_modal = false;

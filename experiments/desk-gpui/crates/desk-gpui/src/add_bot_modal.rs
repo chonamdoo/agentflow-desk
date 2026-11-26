@@ -10,6 +10,10 @@ use gpui::{
     UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
+use crate::bot_import_views::{
+    AddBotImportHandlers, AddBotTab, GalleryImportState, ImportInputMode, render_gallery_tab,
+    render_import_tab,
+};
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
     ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
@@ -70,6 +74,23 @@ pub enum AddBotField {
     #[default]
     Name,
     Role,
+    TemplateSearch,
+    ImportUrl,
+    ImportSha256,
+    ImportBundleText,
+}
+
+impl AddBotField {
+    const fn index(self) -> usize {
+        match self {
+            Self::Name => 0,
+            Self::Role => 1,
+            Self::TemplateSearch => 2,
+            Self::ImportUrl => 3,
+            Self::ImportSha256 => 4,
+            Self::ImportBundleText => 5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,6 +123,8 @@ impl ApprovalTier {
 
 #[derive(Debug, Clone, Default)]
 pub struct AddBotModalState {
+    pub active_tab: AddBotTab,
+    pub import_state: GalleryImportState,
     pub name_composer: ComposerBuffer,
     pub role_composer: ComposerBuffer,
     pub active_field: AddBotField,
@@ -116,6 +139,10 @@ impl AddBotModalState {
         match self.active_field {
             AddBotField::Name => &self.name_composer,
             AddBotField::Role => &self.role_composer,
+            AddBotField::TemplateSearch => &self.import_state.search_composer,
+            AddBotField::ImportUrl => &self.import_state.url_composer,
+            AddBotField::ImportSha256 => &self.import_state.sha256_composer,
+            AddBotField::ImportBundleText => &self.import_state.bundle_composer,
         }
     }
 
@@ -123,6 +150,10 @@ impl AddBotModalState {
         match self.active_field {
             AddBotField::Name => &mut self.name_composer,
             AddBotField::Role => &mut self.role_composer,
+            AddBotField::TemplateSearch => &mut self.import_state.search_composer,
+            AddBotField::ImportUrl => &mut self.import_state.url_composer,
+            AddBotField::ImportSha256 => &mut self.import_state.sha256_composer,
+            AddBotField::ImportBundleText => &mut self.import_state.bundle_composer,
         }
     }
 
@@ -140,9 +171,11 @@ impl AddBotModalState {
     }
 
     pub fn reset(&mut self) {
+        self.active_tab = AddBotTab::Gallery;
+        self.import_state.reset();
         self.name_composer.clear();
         self.role_composer.clear();
-        self.active_field = AddBotField::Name;
+        self.active_field = AddBotField::TemplateSearch;
         self.selected_preset = None;
         self.approval_tier = ApprovalTier::AskEveryTime;
         self.submitting = false;
@@ -236,12 +269,11 @@ pub struct AddBotModal {
     pub theme_mode: ThemeMode,
     pub state: AddBotModalState,
     cursor_blink: CursorBlink,
-    name_bounds: Option<Bounds<Pixels>>,
-    name_caret_x: Option<Pixels>,
-    role_bounds: Option<Bounds<Pixels>>,
-    role_caret_x: Option<Pixels>,
+    field_bounds: [Option<Bounds<Pixels>>; 6],
+    field_caret_x: [Option<Pixels>; 6],
     on_submit: SubmitBotHandler,
     on_close: CloseAddBotHandler,
+    import_handlers: AddBotImportHandlers,
 }
 
 impl AddBotModal {
@@ -255,13 +287,200 @@ impl AddBotModal {
             theme_mode: ThemeMode::Dark,
             state: AddBotModalState::default(),
             cursor_blink: CursorBlink::default(),
-            name_bounds: None,
-            name_caret_x: None,
-            role_bounds: None,
-            role_caret_x: None,
+            field_bounds: [None; 6],
+            field_caret_x: [None; 6],
             on_submit,
             on_close,
+            import_handlers: AddBotImportHandlers::default(),
         }
+    }
+
+    pub fn set_import_handlers(&mut self, handlers: AddBotImportHandlers) {
+        self.import_handlers = handlers;
+    }
+
+    pub(crate) fn update_field_bounds(
+        &mut self,
+        field: AddBotField,
+        bounds: Bounds<Pixels>,
+        caret_x: Pixels,
+    ) {
+        let idx = field.index();
+        self.field_bounds[idx] = Some(bounds);
+        self.field_caret_x[idx] = Some(caret_x);
+    }
+
+    pub(crate) fn trigger_load_templates(&mut self, cx: &mut Context<Self>) {
+        self.state.import_state.loading_templates = true;
+        self.state.import_state.error_message = None;
+        if let Some(cb) = &self.import_handlers.on_load_templates {
+            cb();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_template_preview(
+        &mut self,
+        template_id: String,
+        pack_version: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.import_state.selected_template_id = Some(template_id.clone());
+        self.state.import_state.preview_loading = true;
+        self.state.import_state.error_message = None;
+        if let Some(cb) = &self.import_handlers.on_preview_template {
+            cb(template_id, pack_version);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_import_preview(
+        &mut self,
+        selected_agent_slug: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.active_composer_mut().unmark_text();
+        let slug = selected_agent_slug.or_else(|| self.state.import_state.selected_agent_slug.clone());
+        self.state.import_state.selected_agent_slug = slug.clone();
+        self.state.import_state.preview_loading = true;
+        self.state.import_state.error_message = None;
+        match self.state.import_state.import_mode {
+            ImportInputMode::Link => {
+                let url = self.state.import_state.url_composer.text().trim().to_string();
+                if url.is_empty() {
+                    self.state.import_state.preview_loading = false;
+                    self.state.import_state.error_message =
+                        Some("가져올 링크 URL을 입력해 주세요.".to_string());
+                    cx.notify();
+                    return;
+                }
+                let sha = self
+                    .state
+                    .import_state
+                    .sha256_composer
+                    .text()
+                    .trim()
+                    .to_string();
+                let expected = if sha.is_empty() { None } else { Some(sha) };
+                if let Some(cb) = &self.import_handlers.on_preview_link {
+                    cb(url, expected, slug);
+                }
+            }
+            ImportInputMode::PasteBundle => {
+                let raw = self.state.import_state.bundle_composer.text().to_string();
+                if raw.trim().is_empty() {
+                    self.state.import_state.preview_loading = false;
+                    self.state.import_state.error_message =
+                        Some("YAML 또는 BOT.md 본문을 붙여넣어 주세요.".to_string());
+                    cx.notify();
+                    return;
+                }
+                if let Some(cb) = &self.import_handlers.on_preview_bundle {
+                    cb(raw, None, slug);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_import_commit(&mut self, cx: &mut Context<Self>) {
+        if !self.state.import_state.can_approve() {
+            return;
+        }
+        let Some(outcome) = &self.state.import_state.active_preview else {
+            return;
+        };
+        let preview = outcome.install_preview.clone();
+        let files = outcome.files.clone();
+        let policy_epoch = outcome.policy_epoch;
+        self.state.import_state.committing = true;
+        self.state.import_state.error_message = None;
+        if let Some(cb) = &self.import_handlers.on_commit_import {
+            cb(preview, files, policy_epoch);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn switch_tab(
+        &mut self,
+        tab: AddBotTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.active_tab == tab {
+            return;
+        }
+        self.state.active_composer_mut().unmark_text();
+        self.state.active_tab = tab;
+        self.state.error_message = None;
+        self.state.import_state.error_message = None;
+        self.state.active_field = match tab {
+            AddBotTab::Gallery => AddBotField::TemplateSearch,
+            AddBotTab::Import => match self.state.import_state.import_mode {
+                ImportInputMode::Link => AddBotField::ImportUrl,
+                ImportInputMode::PasteBundle => AddBotField::ImportBundleText,
+            },
+            AddBotTab::Create => AddBotField::Name,
+        };
+        if tab == AddBotTab::Gallery
+            && self.state.import_state.templates.is_empty()
+            && !self.state.import_state.loading_templates
+        {
+            self.trigger_load_templates(cx);
+        }
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    pub(crate) fn render_input_box(
+        &self,
+        field: AddBotField,
+        placeholder: &'static str,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let composer = match field {
+            AddBotField::Name => &self.state.name_composer,
+            AddBotField::Role => &self.state.role_composer,
+            AddBotField::TemplateSearch => &self.state.import_state.search_composer,
+            AddBotField::ImportUrl => &self.state.import_state.url_composer,
+            AddBotField::ImportSha256 => &self.state.import_state.sha256_composer,
+            AddBotField::ImportBundleText => &self.state.import_state.bundle_composer,
+        };
+        let is_active = self.state.active_field == field;
+        div()
+            .id(gpui::SharedString::from(format!("add-bot-field-{field:?}")))
+            .w_full()
+            .flex_shrink_0()
+            .rounded_xl()
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(if is_active && is_focused {
+                palette.active_border()
+            } else {
+                rgba(palette.line2)
+            })
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.switch_field(field, window, cx);
+                }),
+            )
+            .child(BotFieldInputHook {
+                modal: cx.entity().clone(),
+                field,
+                palette,
+                placeholder,
+                text: composer.text().to_string(),
+                selected: composer.selected_range(),
+                marked: composer.marked_range(),
+                is_active,
+                modal_focused: caret_visible,
+            })
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -282,7 +501,12 @@ impl AddBotModal {
         }
     }
 
-    fn switch_field(&mut self, target: AddBotField, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn switch_field(
+        &mut self,
+        target: AddBotField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.state.active_field != target {
             self.state.active_composer_mut().unmark_text();
             self.state.active_field = target;
@@ -312,9 +536,19 @@ impl AddBotModal {
                     return;
                 }
                 self.state.active_composer_mut().unmark_text();
-                self.state.active_field = match self.state.active_field {
-                    AddBotField::Name => AddBotField::Role,
-                    AddBotField::Role => AddBotField::Name,
+                self.state.active_field = match self.state.active_tab {
+                    AddBotTab::Create => match self.state.active_field {
+                        AddBotField::Name => AddBotField::Role,
+                        _ => AddBotField::Name,
+                    },
+                    AddBotTab::Import => match self.state.import_state.import_mode {
+                        ImportInputMode::Link => match self.state.active_field {
+                            AddBotField::ImportUrl => AddBotField::ImportSha256,
+                            _ => AddBotField::ImportUrl,
+                        },
+                        ImportInputMode::PasteBundle => AddBotField::ImportBundleText,
+                    },
+                    AddBotTab::Gallery => AddBotField::TemplateSearch,
                 };
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
@@ -324,7 +558,11 @@ impl AddBotModal {
                 if self.state.active_composer().is_composing() {
                     return;
                 }
-                self.submit(cx);
+                match self.state.active_tab {
+                    AddBotTab::Create => self.submit(cx),
+                    AddBotTab::Import => self.trigger_import_preview(None, cx),
+                    AddBotTab::Gallery => {}
+                }
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -492,10 +730,8 @@ impl EntityInputHandler for AddBotModal {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let (bounds, caret_x) = match self.state.active_field {
-            AddBotField::Name => (self.name_bounds, self.name_caret_x),
-            AddBotField::Role => (self.role_bounds, self.role_caret_x),
-        };
+        let idx = self.state.active_field.index();
+        let (bounds, caret_x) = (self.field_bounds[idx], self.field_caret_x[idx]);
         let base = bounds.unwrap_or(element_bounds);
         let x = caret_x.unwrap_or_else(|| base.left() + px(12.0));
         Some(Bounds::new(
@@ -514,16 +750,16 @@ impl EntityInputHandler for AddBotModal {
     }
 }
 
-struct BotFieldInputHook {
-    modal: Entity<AddBotModal>,
-    field: AddBotField,
-    palette: &'static ThemePalette,
-    placeholder: &'static str,
-    text: String,
-    selected: Range<usize>,
-    marked: Option<Range<usize>>,
-    is_active: bool,
-    modal_focused: bool,
+pub(crate) struct BotFieldInputHook {
+    pub modal: Entity<AddBotModal>,
+    pub field: AddBotField,
+    pub palette: &'static ThemePalette,
+    pub placeholder: &'static str,
+    pub text: String,
+    pub selected: Range<usize>,
+    pub marked: Option<Range<usize>>,
+    pub is_active: bool,
+    pub modal_focused: bool,
 }
 
 impl IntoElement for BotFieldInputHook {
@@ -641,15 +877,8 @@ impl gpui::Element for BotFieldInputHook {
         };
         let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
-        self.modal.update(cx, |m, _| match field {
-            AddBotField::Name => {
-                m.name_bounds = Some(bounds);
-                m.name_caret_x = Some(caret_x);
-            }
-            AddBotField::Role => {
-                m.role_bounds = Some(bounds);
-                m.role_caret_x = Some(caret_x);
-            }
+        self.modal.update(cx, |m, _| {
+            m.update_field_bounds(field, bounds, caret_x);
         });
         Some(shaped)
     }
@@ -694,7 +923,11 @@ impl gpui::Element for BotFieldInputHook {
 impl Render for AddBotModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
-        let submitting = self.state.submitting;
+        let active_tab = self.state.active_tab;
+        let submitting = match active_tab {
+            AddBotTab::Create => self.state.submitting,
+            AddBotTab::Gallery | AddBotTab::Import => self.state.import_state.committing,
+        };
         let caret_visible = CursorBlink::sync(
             self,
             |v| &mut v.cursor_blink,
@@ -702,56 +935,16 @@ impl Render for AddBotModal {
             cx,
         );
         let palette = ThemePalette::for_mode(self.theme_mode);
-        let can_submit = !submitting && !self.state.name_composer.text().trim().is_empty();
+        let can_submit = match active_tab {
+            AddBotTab::Create => !submitting && !self.state.name_composer.text().trim().is_empty(),
+            AddBotTab::Gallery | AddBotTab::Import => self.state.import_state.can_approve(),
+        };
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
         let (action_bg, action_fg) = primary_action_style(palette, can_submit);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        let mut presets_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
-        for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
-            let active = self.state.selected_preset == Some(idx);
-            presets_row = presets_row.child(
-                div()
-                    .id(("add-bot-preset", idx))
-                    .flex_shrink_0()
-                    .px_2p5()
-                    .py_1()
-                    .rounded(px(radius::PILL))
-                    .bg(if active {
-                        rgb(palette.s3)
-                    } else {
-                        rgb(palette.s2)
-                    })
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(if active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .text_xs()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if active {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg2)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.state.apply_preset(idx);
-                        this.focus_handle.focus(window);
-                        cx.notify();
-                    }))
-                    .child(preset.display_name),
-            );
-        }
-
-        let mut tier_row = div()
+        let mut tab_bar = div()
             .flex()
             .items_center()
             .gap_1p5()
@@ -760,34 +953,33 @@ impl Render for AddBotModal {
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line));
-        for (idx, tier) in ApprovalTier::ALL.iter().enumerate() {
-            let active = self.state.approval_tier == *tier;
-            let chosen = *tier;
-            tier_row = tier_row.child(
+        for tab in AddBotTab::ALL {
+            let is_tab_active = active_tab == tab;
+            tab_bar = tab_bar.child(
                 div()
-                    .id(("add-bot-tier", idx))
+                    .id(gpui::SharedString::from(format!("add-bot-tab-{tab:?}")))
                     .flex_1()
                     .px_2p5()
                     .py_1p5()
                     .rounded(px(radius::SM))
-                    .bg(if active {
+                    .bg(if is_tab_active {
                         rgb(palette.s2)
                     } else {
                         rgba(0x0000_0000)
                     })
                     .border_1()
-                    .border_color(if active {
+                    .border_color(if is_tab_active {
                         rgba(palette.line2)
                     } else {
                         rgba(0x0000_0000)
                     })
                     .text_xs()
-                    .font_weight(if active {
+                    .font_weight(if is_tab_active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(if active {
+                    .text_color(if is_tab_active {
                         rgb(palette.fg)
                     } else {
                         rgb(palette.fg3)
@@ -796,16 +988,12 @@ impl Render for AddBotModal {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.approval_tier = chosen;
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_tab(tab, window, cx);
                     }))
-                    .child(tier.label()),
+                    .child(tab.label()),
             );
         }
-
-        let name_active = self.state.active_field == AddBotField::Name;
-        let role_active = self.state.active_field == AddBotField::Role;
 
         let mut card = div()
             .id("add-bot-modal")
@@ -816,7 +1004,7 @@ impl Render for AddBotModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(620.0))
+            .w(px(680.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -825,7 +1013,7 @@ impl Render for AddBotModal {
             .p_5()
             .flex()
             .flex_col()
-            .gap_3p5()
+            .gap_3()
             .child(top_highlight_hairline(palette, true))
             .child(
                 div()
@@ -856,122 +1044,203 @@ impl Render for AddBotModal {
                             .child("✕"),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg3))
-                            .child("빠른 역할 프리셋"),
-                    )
-                    .child(presets_row),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child("봇 이름"),
-                    )
-                    .child(
-                        div()
-                            .id("add-bot-name-field")
-                            .rounded_xl()
-                            .bg(rgb(palette.sunk))
-                            .border_1()
-                            .border_color(if name_active && is_focused {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line2)
-                            })
-                            .cursor_text()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.switch_field(AddBotField::Name, window, cx);
-                                }),
-                            )
-                            .child(BotFieldInputHook {
-                                modal: cx.entity().clone(),
-                                field: AddBotField::Name,
-                                palette,
-                                placeholder: "예: 리서치 브리프 봇",
-                                text: self.state.name_composer.text().to_string(),
-                                selected: self.state.name_composer.selected_range(),
-                                marked: self.state.name_composer.marked_range(),
-                                is_active: name_active,
-                                modal_focused: caret_visible,
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child("역할 설명 (선택)"),
-                    )
-                    .child(
-                        div()
-                            .id("add-bot-role-field")
-                            .rounded_xl()
-                            .bg(rgb(palette.sunk))
-                            .border_1()
-                            .border_color(if role_active && is_focused {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line2)
-                            })
-                            .cursor_text()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.switch_field(AddBotField::Role, window, cx);
-                                }),
-                            )
-                            .child(BotFieldInputHook {
-                                modal: cx.entity().clone(),
-                                field: AddBotField::Role,
-                                palette,
-                                placeholder: "예: 받은 자료를 요약하고 핵심 할 일을 정리합니다.",
-                                text: self.state.role_composer.text().to_string(),
-                                selected: self.state.role_composer.selected_range(),
-                                marked: self.state.role_composer.marked_range(),
-                                is_active: role_active,
-                                modal_focused: caret_visible,
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child("확인 기준"),
-                    )
-                    .child(tier_row),
-            );
+            .child(tab_bar);
 
-        if let Some(err) = &self.state.error_message {
+        match active_tab {
+            AddBotTab::Gallery => {
+                card = card.child(render_gallery_tab(
+                    self,
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                ));
+            }
+            AddBotTab::Import => {
+                card = card.child(render_import_tab(
+                    self,
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                ));
+            }
+            AddBotTab::Create => {
+                let mut presets_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+                for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
+                    let active = self.state.selected_preset == Some(idx);
+                    presets_row = presets_row.child(
+                        div()
+                            .id(("add-bot-preset", idx))
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(radius::PILL))
+                            .bg(if active {
+                                rgb(palette.s3)
+                            } else {
+                                rgb(palette.s2)
+                            })
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(if active {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg2)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.state.apply_preset(idx);
+                                this.focus_handle.focus(window);
+                                cx.notify();
+                            }))
+                            .child(preset.display_name),
+                    );
+                }
+
+                let mut tier_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .p_1()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line));
+                for (idx, tier) in ApprovalTier::ALL.iter().enumerate() {
+                    let active = self.state.approval_tier == *tier;
+                    let chosen = *tier;
+                    tier_row = tier_row.child(
+                        div()
+                            .id(("add-bot-tier", idx))
+                            .flex_1()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(radius::SM))
+                            .bg(if active {
+                                rgb(palette.s2)
+                            } else {
+                                rgba(0x0000_0000)
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                rgba(palette.line2)
+                            } else {
+                                rgba(0x0000_0000)
+                            })
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.approval_tier = chosen;
+                                cx.notify();
+                            }))
+                            .child(tier.label()),
+                    );
+                }
+
+                card = card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg3))
+                                    .child("빠른 역할 프리셋"),
+                            )
+                            .child(presets_row),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .child("봇 이름"),
+                            )
+                            .child(self.render_input_box(
+                                AddBotField::Name,
+                                "예: 리서치 브리프 봇",
+                                palette,
+                                is_focused,
+                                caret_visible,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .child("역할 설명 (선택)"),
+                            )
+                            .child(self.render_input_box(
+                                AddBotField::Role,
+                                "예: 받은 자료를 요약하고 핵심 할 일을 정리합니다.",
+                                palette,
+                                is_focused,
+                                caret_visible,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .child("확인 기준"),
+                            )
+                            .child(tier_row),
+                    );
+            }
+        }
+
+        let active_err = match active_tab {
+            AddBotTab::Create => self.state.error_message.as_ref(),
+            AddBotTab::Gallery | AddBotTab::Import => self.state.import_state.error_message.as_ref(),
+        };
+        if let Some(err) = active_err {
             card = card.child(
                 div()
                     .px_3()
@@ -986,6 +1255,28 @@ impl Render for AddBotModal {
             );
         }
 
+        let footer_hint = match active_tab {
+            AddBotTab::Create => "Tab 칸 이동 · Enter 봇 추가 · Esc 닫기",
+            AddBotTab::Import => "안전 미리보기 후 차단 항목이 없을 때만 승인할 수 있습니다",
+            AddBotTab::Gallery => "카드를 선택하면 읽기 전용 안전 요약이 표시됩니다 · Esc 닫기",
+        };
+        let submit_label = match active_tab {
+            AddBotTab::Create => {
+                if submitting {
+                    "추가 중…"
+                } else {
+                    "봇 추가"
+                }
+            }
+            AddBotTab::Gallery | AddBotTab::Import => {
+                if submitting {
+                    "설치 중…"
+                } else {
+                    "승인"
+                }
+            }
+        };
+
         card.child(
             div()
                 .flex()
@@ -996,7 +1287,7 @@ impl Render for AddBotModal {
                     div()
                         .text_xs()
                         .text_color(rgb(palette.fg4))
-                        .child("Tab 칸 이동 · Enter 봇 추가 · Esc 닫기"),
+                        .child(footer_hint),
                 )
                 .child(
                     div()
@@ -1030,14 +1321,15 @@ impl Render for AddBotModal {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.submit(cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match this.state.active_tab {
+                                        AddBotTab::Create => this.submit(cx),
+                                        AddBotTab::Gallery | AddBotTab::Import => {
+                                            this.trigger_import_commit(cx);
+                                        }
+                                    }
                                 }))
-                                .child(if submitting {
-                                    "추가 중…"
-                                } else {
-                                    "봇 추가"
-                                }),
+                                .child(submit_label),
                         ),
                 ),
         )

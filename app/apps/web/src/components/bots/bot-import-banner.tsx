@@ -50,7 +50,7 @@ export function BotImportBanner({ candidates, onApplyImport }: BotImportBannerPr
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-col gap-0.5">
           <span className="font-semibold text-foreground">
-            이전 작업 환경의 봇 설정을 찾았습니다 (Bring it over)
+            이전 작업 환경의 봇 설정을 찾았습니다
           </span>
           <span className="text-[11px] text-muted-foreground">
             API 키와 인증 파일은 제외하고 지침 문서만 안전 모드로 가져옵니다.

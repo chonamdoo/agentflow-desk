@@ -17,6 +17,7 @@ export type BotTemplateCategory = (typeof BOT_TEMPLATE_CATEGORIES)[number]["id"]
 import type {
   ImportBundleFile,
   InstallIntentPreview,
+  McpSlotMapping,
   PackInstallPreview,
 } from "@codeden/contracts/bots";
 import { serverOrigin } from "@/lib/api";
@@ -38,6 +39,8 @@ export interface BotTemplateInstallSelection {
   readonly files: ImportBundleFile[];
   readonly fallbackName: string;
   readonly policyEpoch?: number;
+  readonly installPreview?: InstallIntentPreview;
+  readonly mcpSlotMappings?: readonly McpSlotMapping[];
 }
 
 export interface BringItOverPreviewResponse {
@@ -51,6 +54,8 @@ export interface BringItOverPreviewResponse {
   readonly suggestedName?: string;
   readonly suggestedSummary?: string;
   readonly suggestedInstructionsMd?: string;
+  readonly files?: ImportBundleFile[];
+  readonly installPreview?: InstallIntentPreview;
   readonly code?: string;
   readonly messageKo?: string;
 }
@@ -137,11 +142,13 @@ export type LinkTemplatePreviewOutcome =
   | {
       readonly ok: false;
       readonly result: Extract<FromALinkPreviewResult, { ok: false }>;
+      readonly installPreview?: InstallIntentPreview;
     };
 
 export async function fetchLinkTemplatePreview(input: {
   readonly url: string;
   readonly expectedSha256?: string;
+  readonly selectedAgentSlug?: string;
 }): Promise<LinkTemplatePreviewOutcome> {
   const res = await fetch(`${serverOrigin}/api/bots/templates/link/preview`, {
     method: "POST",
@@ -159,7 +166,11 @@ export async function fetchLinkTemplatePreview(input: {
     throw new Error("링크 미리보기 응답을 읽을 수 없습니다.");
   }
   if (!payload.ok) {
-    return { ok: false, result: payload };
+    return {
+      ok: false,
+      result: payload,
+      ...(payload.installPreview ? { installPreview: payload.installPreview } : {}),
+    };
   }
   const fallbackName = payload.titleKo;
   const preview: PackInstallPreview = payload.installPreview
@@ -190,6 +201,69 @@ export async function fetchLinkTemplatePreview(input: {
       files: payload.files ?? [],
       fallbackName,
       policyEpoch: payload.policyEpoch,
+      installPreview: payload.installPreview,
+      mcpSlotMappings: payload.installPreview?.mcpSlotMappings,
+    },
+  };
+}
+
+export async function previewBundleImport(input: {
+  readonly fileName?: string;
+  readonly rawText?: string;
+  readonly zipBase64?: string;
+  readonly files?: readonly ImportBundleFile[];
+  readonly selectedAgentSlug?: string;
+}): Promise<LinkTemplatePreviewOutcome> {
+  const res = await fetch(`${serverOrigin}/api/bots/import/bundle/preview`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const payload = (await res.json().catch(() => null)) as
+    | {
+        readonly ok: true;
+        readonly result: Extract<FromALinkPreviewResult, { ok: true }>;
+        readonly installPreview: InstallIntentPreview;
+        readonly files: ImportBundleFile[];
+      }
+    | {
+        readonly ok: false;
+        readonly code: FromALinkPreviewResult extends { ok: false; code: infer C } ? C : string;
+        readonly messageKo: string;
+        readonly blockers?: string[];
+        readonly installPreview?: InstallIntentPreview;
+      }
+    | null;
+  if (!payload) {
+    throw new Error("가져오기 미리보기 응답을 읽을 수 없습니다.");
+  }
+  if (!payload.ok) {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        code:
+          (payload.code as Extract<FromALinkPreviewResult, { ok: false }>["code"]) ??
+          "invalid_pack",
+        messageKo: payload.messageKo,
+        ...(payload.blockers ? { blockers: payload.blockers } : {}),
+      },
+      ...(payload.installPreview ? { installPreview: payload.installPreview } : {}),
+    };
+  }
+  const fallbackName = payload.result.titleKo;
+  const preview = toPackInstallPreview(payload.installPreview, fallbackName);
+  return {
+    ok: true,
+    result: payload.result,
+    selection: {
+      preview,
+      files: payload.files,
+      fallbackName,
+      policyEpoch: payload.result.policyEpoch,
+      installPreview: payload.installPreview,
+      mcpSlotMappings: payload.installPreview.mcpSlotMappings,
     },
   };
 }

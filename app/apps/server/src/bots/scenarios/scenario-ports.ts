@@ -263,7 +263,10 @@ export type P45VitestFaultKind =
   | "disableScriptApprovalGate"
   | "disableActivationBudget"
   | "disableStdioMcpReject"
-  | "disableInstallApproval";
+  | "disableInstallApproval"
+  | "disableT1ForceDefaults"
+  | "disableSecretScan"
+  | "disablePromptInjectionScan";
 
 const P45_VITEST_FAULT_SYM = Symbol("afdesk.p45.vitestFaults");
 

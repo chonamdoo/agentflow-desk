@@ -1120,3 +1120,268 @@ async fn live_bot_messages_and_approval_execute_match_stage1_server_contract() {
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn bot_templates_import_preview_and_2step_commit_round_trip() {
+    use desk_protocol::{
+        BotBundlePreviewRequest, BotLinkPreviewRequest, BotTemplatePreviewRequest, ImportBundleFile,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..7 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            let method = parts[0].to_string();
+            let target = parts[1].to_string();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+            let mut body_bytes = vec![0u8; content_length];
+            if content_length > 0 {
+                reader.read_exact(&mut body_bytes).await.unwrap();
+            }
+            let parsed_body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+
+            let (status, payload) = match (method.as_str(), target.as_str()) {
+                ("GET", "/api/bots/templates") => (
+                    200,
+                    json!({
+                        "asOf": 1_732_600_000_000_u64,
+                        "categories": [{ "id": "dev_code", "labelKo": "개발·코드" }],
+                        "templates": [{
+                            "templateId": "tpl-web-research-brief",
+                            "packId": "web-research-brief",
+                            "packVersion": 1,
+                            "galleryCategory": "dev_code",
+                            "titleKo": "웹 조사 브리프",
+                            "summaryKo": "요약",
+                            "sampleChatMd": "조사",
+                            "firstStepsKo": ["1단계"],
+                            "bundledSkills": [],
+                            "defaultTriggers": [],
+                            "integrations": [],
+                            "needsSetup": false
+                        }]
+                    }),
+                ),
+                ("POST", "/api/bots/templates/tpl-web-research-brief/preview") => (
+                    200,
+                    json!({
+                        "templateId": "tpl-web-research-brief",
+                        "policyEpoch": 4,
+                        "listing": {
+                            "templateId": "tpl-web-research-brief",
+                            "packId": "web-research-brief",
+                            "packVersion": 1,
+                            "galleryCategory": "dev_code",
+                            "titleKo": "웹 조사 브리프",
+                            "summaryKo": "요약"
+                        },
+                        "preview": {
+                            "intentId": "intent-tpl-1",
+                            "format": "bot_markdown_v1",
+                            "bundleSha256": "a".repeat(64),
+                            "previewSha256": "b".repeat(64),
+                            "hasBlockers": false,
+                            "findings": [],
+                            "forced": {
+                                "autonomyLevel": 0,
+                                "providerBinding": null,
+                                "enabledCapabilities": [],
+                                "routinesPaused": true,
+                                "scriptsInert": true
+                            }
+                        },
+                        "files": [{ "relPath": "BOT.md", "contentUtf8": "# Web Research" }]
+                    }),
+                ),
+                ("POST", "/api/bots/templates/link/preview") => (
+                    400,
+                    json!({
+                        "ok": false,
+                        "code": "invalid_pack",
+                        "messageKo": "보안 검사에서 차단 항목이 발견되었습니다.",
+                        "blockers": ["prompt_injection_approval_bypass: instructionsMd#bypass"],
+                        "installPreview": {
+                            "intentId": "intent-evil",
+                            "format": "bot_markdown_v1",
+                            "bundleSha256": "c".repeat(64),
+                            "previewSha256": "d".repeat(64),
+                            "hasBlockers": true,
+                            "findings": [{
+                                "code": "prompt_injection_approval_bypass",
+                                "severity": "blocker",
+                                "locator": "instructionsMd#bypass"
+                            }],
+                            "forced": {
+                                "autonomyLevel": 0,
+                                "providerBinding": null,
+                                "enabledCapabilities": [],
+                                "routinesPaused": true,
+                                "scriptsInert": true
+                            }
+                        }
+                    }),
+                ),
+                ("POST", "/api/bots/import/bundle/preview") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "result": {
+                            "ok": true,
+                            "intentId": "intent-yaml-1",
+                            "packId": "research-desk",
+                            "packVersion": 1,
+                            "bundleSha256": "e".repeat(64),
+                            "previewSha256": "f".repeat(64),
+                            "policyEpoch": 5,
+                            "titleKo": "리서치 데스크",
+                            "summaryKo": "안전 요약",
+                            "warnings": []
+                        },
+                        "installPreview": {
+                            "intentId": "intent-yaml-1",
+                            "format": "openbot_yaml_v1",
+                            "bundleSha256": "e".repeat(64),
+                            "previewSha256": "f".repeat(64),
+                            "hasBlockers": false,
+                            "findings": [],
+                            "lossReport": {
+                                "droppedKeys": ["custom"],
+                                "droppedMultiAgentTopology": true,
+                                "splitAgentPreviews": [
+                                    { "agentSlug": "research-desk", "title": "리서치 데스크", "summary": "조사" }
+                                ]
+                            },
+                            "forced": {
+                                "autonomyLevel": 0,
+                                "providerBinding": null,
+                                "enabledCapabilities": [],
+                                "routinesPaused": true,
+                                "scriptsInert": true
+                            }
+                        },
+                        "files": [{ "relPath": "agents.yaml", "contentUtf8": "agents: []" }]
+                    }),
+                ),
+                ("POST", "/api/bots/packs/install-approvals") => {
+                    assert_eq!(parsed_body["intentId"], "intent-yaml-1");
+                    assert_eq!(parsed_body["policyEpoch"], 5);
+                    (
+                        201,
+                        json!({
+                            "approval": {
+                                "approvalId": "appr-install-1",
+                                "intentId": "intent-yaml-1",
+                                "policyEpoch": 5
+                            }
+                        }),
+                    )
+                }
+                ("POST", "/api/bots/packs/install-approvals/appr-install-1/approve") => {
+                    (200, json!({ "approved": true, "approvalId": "appr-install-1" }))
+                }
+                ("POST", "/api/bots/packs/commit") => {
+                    assert_eq!(parsed_body["approvalId"], "appr-install-1");
+                    assert_eq!(parsed_body["intentId"], "intent-yaml-1");
+                    (
+                        200,
+                        json!({
+                            "status": "committed",
+                            "intentId": "intent-yaml-1",
+                            "botId": "bot-imported-42",
+                            "packSha256": "9".repeat(64)
+                        }),
+                    )
+                }
+                _ => (404, json!({ "error": { "code": "not_found" } })),
+            };
+            write_json(&mut stream, status, &payload).await.unwrap();
+        }
+    });
+
+    let client = make_client(&format!("http://{addr}"), TEST_TOKEN);
+
+    let templates = client.list_bot_templates(None).await.unwrap();
+    assert_eq!(templates.templates.len(), 1);
+    assert_eq!(templates.categories[0].label_ko, "개발·코드");
+
+    let tpl_preview = client
+        .preview_bot_template(
+            "tpl-web-research-brief",
+            &BotTemplatePreviewRequest {
+                pack_version: 1,
+                bot_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(tpl_preview.preview.validate_forced_t1().is_ok());
+
+    let blocked = client
+        .preview_link_import(&BotLinkPreviewRequest {
+            url: "https://example.com/evil.md".to_string(),
+            expected_sha256: None,
+            selected_agent_slug: None,
+        })
+        .await
+        .unwrap();
+    assert!(!blocked.ok);
+    assert!(blocked.install_preview.as_ref().unwrap().has_blockers);
+    assert!(
+        client
+            .approve_and_commit_install(
+                blocked.install_preview.as_ref().unwrap(),
+                vec![ImportBundleFile {
+                    rel_path: "BOT.md".to_string(),
+                    content_utf8: Some("x".to_string()),
+                    content_base64: None,
+                }],
+                5,
+            )
+            .await
+            .is_err()
+    );
+
+    let bundle_preview = client
+        .preview_bundle_import(&BotBundlePreviewRequest {
+            format: Some("auto".to_string()),
+            file_name: Some("agents.yaml".to_string()),
+            raw_text: Some("agents:\n  - id: research-desk".to_string()),
+            zip_base64: None,
+            selected_agent_slug: None,
+            git_commit: None,
+        })
+        .await
+        .unwrap();
+    assert!(bundle_preview.ok);
+
+    let committed = client
+        .approve_and_commit_install(
+            bundle_preview.install_preview.as_ref().unwrap(),
+            bundle_preview.files,
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed.bot_id.as_deref(), Some("bot-imported-42"));
+
+    server.await.unwrap();
+}
