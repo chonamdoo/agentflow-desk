@@ -2,17 +2,17 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, ScrollStrategy, SharedString, Styled, TextRun,
-    UTF16Selection, UnderlineStyle, UniformListScrollHandle, Window, actions, div, prelude::*, px,
-    rgb, rgba, size, uniform_list,
+    AnyElement, App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    SharedString, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, list,
+    prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::ComposerBuffer;
 use crate::theme::{
-    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_session_status,
-    danger_pill_colors, panel_border, primary_action_style, status_badge, status_pill,
+    ThemeMode, ThemePalette, badge_for_session_status, danger_pill_colors, panel_border,
+    primary_action_style, status_badge,
 };
 
 actions!(desk_thread, [ComposerPaste]);
@@ -32,8 +32,18 @@ pub enum ThreadRoleKind {
     User,
     Assistant,
     Tool,
+    HookSummary,
     Error,
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MessageBlock {
+    Prose(String),
+    Code {
+        lang: Option<String>,
+        content: String,
+    },
 }
 
 pub type SendMessageHandler = Arc<dyn Fn(String) + Send + Sync>;
@@ -53,7 +63,7 @@ pub struct ThreadPane {
     pub loading: bool,
     pub sending: bool,
     pub error_message: Option<String>,
-    list_scroll: UniformListScrollHandle,
+    list_state: ListState,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_x: Option<Pixels>,
     on_send: SendMessageHandler,
@@ -81,7 +91,7 @@ impl ThreadPane {
             loading: false,
             sending: false,
             error_message: None,
-            list_scroll: UniformListScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
             composer_bounds: None,
             composer_caret_x: None,
             on_send,
@@ -96,6 +106,7 @@ impl ThreadPane {
         if changed {
             self.displayed_session_id = None;
             self.items.clear();
+            self.list_state.reset(0);
             self.selected_item_id = None;
             self.session_title = sid.to_string();
             self.session_status = "loading".to_string();
@@ -113,13 +124,16 @@ impl ThreadPane {
     }
 
     fn is_near_bottom(&self) -> bool {
-        let base = &self.list_scroll.0.borrow().base_handle;
-        let max_y = f32::from(base.max_offset().height);
-        let cur_y = (-f32::from(base.offset().y)).max(0.0);
+        if self.list_state.logical_scroll_top().item_ix >= self.items.len() {
+            return true;
+        }
+        let max_y = f32::from(self.list_state.max_offset_for_scrollbar().height);
+        let cur_y = (-f32::from(self.list_state.scroll_px_offset_for_scrollbar().y)).max(0.0);
         max_y <= 1.0 || (max_y - cur_y) <= 96.0
     }
 
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
+        let old_count = self.items.len();
         let count = items.len();
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let should_scroll = !was_same_session || self.is_near_bottom();
@@ -131,9 +145,10 @@ impl ThreadPane {
             self.selected_item_id = None;
         }
         self.loading = false;
-        if count > 0 && should_scroll {
-            self.list_scroll
-                .scroll_to_item(count - 1, ScrollStrategy::Bottom);
+        if should_scroll {
+            self.list_state.reset(count);
+        } else {
+            self.list_state.splice(0..old_count, count);
         }
     }
 
@@ -291,9 +306,9 @@ impl EntityInputHandler for ThreadPane {
         let base = self.composer_bounds.unwrap_or(element_bounds);
         let x = self
             .composer_caret_x
-            .unwrap_or_else(|| base.left() + px(10.0));
+            .unwrap_or_else(|| base.left() + px(2.0));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(11.0)),
+            gpui::point(x, base.top() + px(6.0)),
             size(px(12.0), px(20.0)),
         ))
     }
@@ -346,7 +361,7 @@ impl gpui::Element for ComposerInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(44.0).into();
+        style.size.height = px(34.0).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -361,7 +376,7 @@ impl gpui::Element for ComposerInputHook {
     ) -> Self::PrepaintState {
         let single_line = self.text.replace('\n', " ↵ ");
         let display: SharedString = if single_line.is_empty() {
-            "에이전트에게 지시 보내기 (Enter 전송 · Shift+Enter 줄바꿈)".into()
+            "메시지 또는 작업을 입력하세요…".into()
         } else {
             single_line.clone().into()
         };
@@ -374,8 +389,10 @@ impl gpui::Element for ComposerInputHook {
         let runs = if !self.text.is_empty()
             && let Some(marked) = &self.marked
         {
-            let m_start = map_newline_offset(&self.text, marked.start);
-            let m_end = map_newline_offset(&self.text, marked.end);
+            let m_start = map_newline_offset(&self.text, marked.start).min(display.len());
+            let m_end = map_newline_offset(&self.text, marked.end)
+                .min(display.len())
+                .max(m_start);
             let mut r = Vec::new();
             if m_start > 0 {
                 r.push(TextRun {
@@ -424,13 +441,13 @@ impl gpui::Element for ComposerInputHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(13.0), &runs, None);
+            .shape_line(display, px(14.0), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
-            map_newline_offset(&self.text, self.selected.end)
+            map_newline_offset(&self.text, self.selected.end).min(single_line.len())
         };
-        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(2.0) + shaped.x_for_index(cursor_utf8);
         self.pane.update(cx, |pane, _| {
             pane.composer_bounds = Some(bounds);
             pane.composer_caret_x = Some(caret_x);
@@ -455,17 +472,21 @@ impl gpui::Element for ComposerInputHook {
             cx,
         );
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(11.0));
-            let _ = line.paint(origin, px(20.0), window, cx);
+            let origin = gpui::point(bounds.left() + px(2.0), bounds.top() + px(6.0));
+            let _ = line.paint(origin, px(22.0), window, cx);
             if self.focused {
+                let single_line_len = self.text.replace('\n', " ↵ ").len();
                 let cursor_utf8 = if self.text.is_empty() {
                     0
                 } else {
-                    map_newline_offset(&self.text, self.selected.end)
+                    map_newline_offset(&self.text, self.selected.end).min(single_line_len)
                 };
                 let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                 window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                    Bounds::new(
+                        gpui::point(cx_pos, origin.y + px(1.0)),
+                        size(px(2.0), px(18.0)),
+                    ),
                     rgb(self.palette.term_cursor),
                 ));
             }
@@ -474,8 +495,69 @@ impl gpui::Element for ComposerInputHook {
 }
 
 fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
-    let prefix = &raw[..raw_offset.min(raw.len())];
+    let clamped = raw.floor_char_boundary(raw_offset.min(raw.len()));
+    let prefix = &raw[..clamped];
     prefix.replace('\n', " ↵ ").len()
+}
+
+fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
+    let mut blocks = Vec::new();
+    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut code_lines: Vec<&str> = Vec::new();
+    let mut in_code = false;
+    let mut code_lang: Option<String> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if !in_code {
+                flush_prose(&mut prose_lines, &mut blocks);
+                in_code = true;
+                let lang = rest.trim();
+                code_lang = if lang.is_empty() {
+                    None
+                } else {
+                    Some(lang.to_string())
+                };
+            } else {
+                blocks.push(MessageBlock::Code {
+                    lang: code_lang.take(),
+                    content: code_lines.join("\n"),
+                });
+                code_lines.clear();
+                in_code = false;
+            }
+        } else if in_code {
+            code_lines.push(line);
+        } else {
+            prose_lines.push(line);
+        }
+    }
+
+    if in_code {
+        blocks.push(MessageBlock::Code {
+            lang: code_lang.take(),
+            content: code_lines.join("\n"),
+        });
+    } else {
+        flush_prose(&mut prose_lines, &mut blocks);
+    }
+
+    blocks
+}
+
+fn flush_prose(prose_lines: &mut Vec<&str>, blocks: &mut Vec<MessageBlock>) {
+    if prose_lines.is_empty() {
+        return;
+    }
+    let joined = prose_lines.join("\n");
+    prose_lines.clear();
+    for para in joined.split("\n\n") {
+        let trimmed = para.trim();
+        if !trimmed.is_empty() {
+            blocks.push(MessageBlock::Prose(trimmed.to_string()));
+        }
+    }
 }
 
 impl Render for ThreadPane {
@@ -513,80 +595,77 @@ impl Render for ThreadPane {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_3()
-                    .py_2()
+                    .gap_3()
+                    .px_5()
+                    .py_2p5()
                     .bg(rgb(palette.s1))
                     .border_b_1()
                     .border_color(rgba(palette.line))
-                    .text_xs()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_2p5()
+                            .min_w_0()
+                            .flex_1()
                             .overflow_hidden()
                             .child(
                                 div()
+                                    .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .whitespace_nowrap()
+                                    .overflow_hidden()
                                     .child(self.session_title.clone()),
                             )
-                            .child(status_badge(palette, status_spec))
+                            .child(status_badge(palette, status_spec)),
+                    )
+                    .child(div().flex().items_center().gap_1p5().text_xs().when(
+                        controls_ready,
+                        |d| {
+                            d.child(
+                                div()
+                                    .id("thread-interrupt-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_color(rgb(palette.fg2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        on_interrupt();
+                                    })
+                                    .child("Interrupt"),
+                            )
                             .child(
                                 div()
-                                    .font_family("Menlo")
-                                    .text_color(rgb(palette.fg3))
-                                    .child(format!("{item_count} items")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .when(controls_ready, |d| {
-                                d.child(
-                                    div()
-                                        .id("thread-interrupt-btn")
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(rgb(palette.s2))
-                                        .border_1()
-                                        .border_color(rgba(palette.line2))
-                                        .text_color(rgb(palette.fg2))
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, _| {
-                                            on_interrupt();
-                                        })
-                                        .child("Interrupt"),
-                                )
-                                .child(
-                                    div()
-                                        .id("thread-stop-session-btn")
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(danger_bg)
-                                        .border_1()
-                                        .border_color(danger_border)
-                                        .text_color(danger_fg)
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, _| {
-                                            on_stop_session();
-                                        })
-                                        .child("Stop Session"),
-                                )
-                            }),
-                    ),
+                                    .id("thread-stop-session-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(danger_bg)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .text_color(danger_fg)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        on_stop_session();
+                                    })
+                                    .child("Stop"),
+                            )
+                        },
+                    )),
             );
 
         if let Some(err) = &self.error_message {
             root = root.child(
                 div()
-                    .px_3()
-                    .py_1p5()
+                    .px_5()
+                    .py_2()
                     .bg(danger_bg)
                     .border_b_1()
                     .border_color(danger_border)
@@ -602,38 +681,51 @@ impl Render for ThreadPane {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xs()
+                .text_sm()
                 .text_color(rgb(palette.fg3))
                 .child("기록 불러오는 중…")
         } else if item_count == 0 {
             div()
                 .flex_1()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .text_xs()
-                .text_color(rgb(palette.fg3))
-                .child("대화 기록이 아직 없습니다")
-        } else {
-            let selected_id = self.selected_item_id.clone();
-            div().flex_1().size_full().px_3().py_2().child(
-                uniform_list(
-                    "thread-items-list",
-                    item_count,
-                    cx.processor(move |this: &mut Self, range: Range<usize>, _window, cx| {
-                        let mut rows = Vec::with_capacity(range.len());
-                        for ix in range {
-                            let Some(item) = this.items.get(ix) else {
-                                continue;
-                            };
-                            let is_sel = selected_id.as_deref() == Some(item.id.as_str());
-                            rows.push(render_thread_item(ix, item, is_sel, palette, cx));
-                        }
-                        rows
-                    }),
+                .gap_1()
+                .px_6()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child("대화 기록이 아직 없습니다"),
                 )
-                .track_scroll(self.list_scroll.clone())
-                .size_full(),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.fg4))
+                        .child("아래 입력창에 지시를 입력해 세션을 시작하세요."),
+                )
+        } else {
+            let pane_entity = cx.entity().clone();
+            div().flex_1().w_full().min_h_0().child(
+                list(self.list_state.clone(), move |ix, _window, cx| {
+                    let (item_opt, is_selected, mode) = {
+                        let pane = pane_entity.read(cx);
+                        let item = pane.items.get(ix).cloned();
+                        let selected = item.as_ref().is_some_and(|it| {
+                            pane.selected_item_id.as_deref() == Some(it.id.as_str())
+                        });
+                        (item, selected, pane.theme_mode)
+                    };
+                    let Some(item) = item_opt else {
+                        return div().into_any_element();
+                    };
+                    let row_palette = ThemePalette::for_mode(mode);
+                    render_thread_item(ix, &item, is_selected, row_palette, pane_entity.clone())
+                })
+                .size_full()
+                .py_3(),
             )
         };
 
@@ -643,9 +735,10 @@ impl Render for ThreadPane {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
-                    .p_3()
-                    .bg(rgb(palette.s2))
+                    .gap_2()
+                    .px_5()
+                    .py_3()
+                    .bg(rgb(palette.s1))
                     .border_t_1()
                     .border_color(rgba(palette.line2))
                     .text_xs()
@@ -656,7 +749,7 @@ impl Render for ThreadPane {
                             .justify_between()
                             .child(
                                 div()
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(detail.badge),
                             )
@@ -666,7 +759,7 @@ impl Render for ThreadPane {
                                     .px_2()
                                     .py_0p5()
                                     .rounded_md()
-                                    .bg(rgb(palette.s1))
+                                    .bg(rgb(palette.s2))
                                     .border_1()
                                     .border_color(rgba(palette.line))
                                     .text_color(rgb(palette.fg3))
@@ -675,17 +768,19 @@ impl Render for ThreadPane {
                                         this.selected_item_id = None;
                                         cx.notify();
                                     }))
-                                    .child("Close"),
+                                    .child("닫기"),
                             ),
                     )
                     .child(
                         div()
-                            .p_2p5()
+                            .p_3()
                             .rounded_lg()
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_color(rgb(palette.fg))
+                            .text_color(rgb(palette.fg2))
+                            .font_family("Menlo")
+                            .line_height(px(18.0))
                             .max_h(px(180.0))
                             .overflow_hidden()
                             .child(detail.body),
@@ -694,51 +789,66 @@ impl Render for ThreadPane {
         }
 
         root.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .bg(rgb(palette.s1))
-                .border_t_1()
-                .border_color(rgba(palette.line))
-                .child(
-                    div()
-                        .flex_1()
-                        .rounded_lg()
-                        .bg(rgb(palette.sunk))
-                        .border_1()
-                        .border_color(if is_focused {
-                            rgb(palette.ring)
-                        } else {
-                            rgba(palette.line2)
-                        })
-                        .child(ComposerInputHook {
-                            pane: cx.entity().clone(),
-                            palette,
-                            text: self.composer.text().to_string(),
-                            selected: self.composer.selected_range(),
-                            marked: self.composer.marked_range(),
-                            focused: is_focused,
-                        }),
-                )
-                .child(
-                    div()
-                        .id("thread-send-btn")
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .bg(send_bg)
-                        .text_color(send_fg)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger_send(cx);
-                        }))
-                        .child(if self.sending { "Sending..." } else { "Send" }),
-                ),
+            div().px_5().pb_4().pt_2().bg(rgb(palette.bg)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded_xl()
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(if is_focused {
+                        rgb(palette.ring)
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .overflow_hidden()
+                    .child(div().px_3p5().pt_2p5().pb_1p5().child(ComposerInputHook {
+                        pane: cx.entity().clone(),
+                        palette,
+                        text: self.composer.text().to_string(),
+                        selected: self.composer.selected_range(),
+                        marked: self.composer.marked_range(),
+                        focused: is_focused,
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3p5()
+                            .py_2()
+                            .bg(rgb(palette.sunk))
+                            .border_t_1()
+                            .border_color(rgba(palette.line))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg4))
+                                    .child("Enter 전송 · Shift+Enter 줄바꿈"),
+                            )
+                            .child(
+                                div()
+                                    .id("thread-send-btn")
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(send_bg)
+                                    .text_color(send_fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_send(cx);
+                                    }))
+                                    .child(if self.sending {
+                                        "전송 중…"
+                                    } else {
+                                        "전송"
+                                    }),
+                            ),
+                    ),
+            ),
         )
     }
 }
@@ -748,151 +858,472 @@ fn render_thread_item(
     item: &ThreadItemView,
     is_selected: bool,
     palette: &'static ThemePalette,
-    cx: &mut Context<ThreadPane>,
-) -> gpui::Stateful<gpui::Div> {
-    let (card_bg, role_spec, border_col) = match item.role_kind {
-        ThreadRoleKind::TurnHeader => (
-            palette.sunk,
-            StatusBadgeSpec {
-                glyph: "§",
-                label: "턴",
-                tone: StatusTone::Idle,
-            },
-            rgba(palette.line),
-        ),
-        ThreadRoleKind::User => (
-            palette.s2,
-            StatusBadgeSpec {
-                glyph: "›",
-                label: "사람",
-                tone: StatusTone::Human,
-            },
-            palette.tint_border(palette.human),
-        ),
-        ThreadRoleKind::Assistant => (
-            palette.s1,
-            StatusBadgeSpec {
-                glyph: "◆",
-                label: "에이전트",
-                tone: StatusTone::Done,
-            },
-            rgba(palette.line),
-        ),
-        ThreadRoleKind::Tool => (
-            palette.s1,
-            StatusBadgeSpec {
-                glyph: "⚙",
-                label: "도구",
-                tone: StatusTone::Running,
-            },
-            rgba(palette.line),
-        ),
-        ThreadRoleKind::Error => (
-            palette.s1,
-            StatusBadgeSpec {
-                glyph: "⊘",
-                label: "오류",
-                tone: StatusTone::Failed,
-            },
-            palette.danger_border(),
-        ),
-        ThreadRoleKind::Other => (
-            palette.s1,
-            StatusBadgeSpec {
-                glyph: "•",
-                label: "기록",
-                tone: StatusTone::Refusal,
-            },
-            rgba(palette.line),
-        ),
+    pane: Entity<ThreadPane>,
+) -> AnyElement {
+    match item.role_kind {
+        ThreadRoleKind::TurnHeader => render_turn_divider(ix, item, palette),
+        ThreadRoleKind::User => render_user_message(ix, item, palette),
+        ThreadRoleKind::Assistant => render_assistant_message(ix, item, palette),
+        ThreadRoleKind::HookSummary => render_hook_summary(ix, item, palette),
+        ThreadRoleKind::Tool => render_tool_row(ix, item, is_selected, palette, pane),
+        ThreadRoleKind::Error => render_error_row(ix, item, palette),
+        ThreadRoleKind::Other => render_other_row(ix, item, is_selected, palette, pane),
+    }
+}
+
+fn render_turn_divider(
+    ix: usize,
+    item: &ThreadItemView,
+    palette: &'static ThemePalette,
+) -> AnyElement {
+    let label = match &item.meta {
+        Some(meta) if !meta.is_empty() => format!("{} · {}", item.badge, meta),
+        _ => item.badge.clone(),
     };
-
-    let badge_pill = if item.role_kind == ThreadRoleKind::TurnHeader {
-        status_badge(palette, role_spec)
-    } else {
-        let label = if item.badge.trim().is_empty() {
-            role_spec.label.to_string()
-        } else {
-            item.badge.clone()
-        };
-        status_pill(palette, role_spec.glyph, label, role_spec.tone)
-    };
-
-    let item_for_select = item.id.clone();
-
     div()
-        .id(("thread-item-wrap", ix))
-        .h(px(72.0))
+        .id(("thread-turn-divider", ix))
         .w_full()
-        .pb(px(4.0))
-        .overflow_hidden()
+        .px_6()
+        .py_3()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(div().flex_1().h(px(1.0)).bg(rgba(palette.line)))
         .child(
             div()
-                .id(("thread-item", ix))
+                .font_family("Menlo")
+                .text_xs()
+                .text_color(rgb(palette.fg4))
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .child(div().flex_1().h(px(1.0)).bg(rgba(palette.line)))
+        .into_any_element()
+}
+
+fn render_user_message(
+    ix: usize,
+    item: &ThreadItemView,
+    palette: &'static ThemePalette,
+) -> AnyElement {
+    let paragraphs: Vec<&str> = item
+        .body
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut bubble = div()
+        .max_w(px(580.0))
+        .px_4()
+        .py_2p5()
+        .rounded_xl()
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_sm()
+        .line_height(px(22.0))
+        .text_color(rgb(palette.fg));
+
+    if paragraphs.is_empty() {
+        bubble = bubble.child(div().w_full().min_w_0().child(item.body.clone()));
+    } else {
+        for para in paragraphs {
+            bubble = bubble.child(div().w_full().min_w_0().child(para.to_string()));
+        }
+    }
+
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .max_w_full()
+        .child(bubble);
+
+    if let Some(meta) = &item.meta
+        && !meta.is_empty()
+    {
+        col = col.child(
+            div()
+                .mt_1()
+                .pr_1()
+                .font_family("Menlo")
+                .text_xs()
+                .text_color(rgb(palette.fg4))
+                .child(meta.clone()),
+        );
+    }
+
+    div()
+        .id(("thread-user", ix))
+        .w_full()
+        .px_6()
+        .py_2()
+        .flex()
+        .justify_end()
+        .child(col)
+        .into_any_element()
+}
+
+fn render_assistant_message(
+    ix: usize,
+    item: &ThreadItemView,
+    palette: &'static ThemePalette,
+) -> AnyElement {
+    let blocks = parse_message_blocks(&item.body);
+    let mut content = div().w_full().min_w_0().flex().flex_col().gap_2p5();
+
+    for block in blocks {
+        match block {
+            MessageBlock::Prose(prose) => {
+                content = content.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_sm()
+                        .line_height(px(23.0))
+                        .text_color(rgb(palette.fg))
+                        .child(prose),
+                );
+            }
+            MessageBlock::Code {
+                lang,
+                content: code,
+            } => {
+                let mut code_box = div()
+                    .w_full()
+                    .min_w_0()
+                    .rounded_lg()
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .overflow_hidden();
+
+                if let Some(language) = lang {
+                    code_box = code_box.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .bg(rgb(palette.s1))
+                            .border_b_1()
+                            .border_color(rgba(palette.line))
+                            .font_family("Menlo")
+                            .text_xs()
+                            .text_color(rgb(palette.fg4))
+                            .child(language),
+                    );
+                }
+
+                let mut code_lines = div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3p5()
+                    .py_2p5()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .font_family("Menlo")
+                    .text_xs()
+                    .line_height(px(19.0))
+                    .text_color(rgb(palette.fg2));
+
+                for line in code.lines() {
+                    let display_line = if line.is_empty() {
+                        " ".to_string()
+                    } else {
+                        line.to_string()
+                    };
+                    code_lines = code_lines.child(div().w_full().min_w_0().child(display_line));
+                }
+
+                content = content.child(code_box.child(code_lines));
+            }
+        }
+    }
+
+    if let Some(meta) = &item.meta
+        && !meta.is_empty()
+    {
+        content = content.child(
+            div()
+                .font_family("Menlo")
+                .text_xs()
+                .text_color(rgb(palette.fg4))
+                .child(meta.clone()),
+        );
+    }
+
+    div()
+        .id(("thread-assistant", ix))
+        .w_full()
+        .px_6()
+        .py_2p5()
+        .child(content)
+        .into_any_element()
+}
+
+fn render_hook_summary(
+    ix: usize,
+    item: &ThreadItemView,
+    palette: &'static ThemePalette,
+) -> AnyElement {
+    let mut row = div()
+        .id(("thread-hook-summary", ix))
+        .w_full()
+        .px_6()
+        .py_1()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .text_color(rgb(palette.fg4))
+        .child(div().text_color(rgb(palette.fg4)).child("•"))
+        .child(div().flex_1().min_w_0().child(item.body.clone()));
+
+    if let Some(meta) = &item.meta
+        && !meta.is_empty()
+    {
+        row = row.child(
+            div()
+                .font_family("Menlo")
+                .text_color(rgb(palette.fg4))
+                .whitespace_nowrap()
+                .child(meta.clone()),
+        );
+    }
+
+    row.into_any_element()
+}
+
+fn render_tool_row(
+    ix: usize,
+    item: &ThreadItemView,
+    is_selected: bool,
+    palette: &'static ThemePalette,
+    pane: Entity<ThreadPane>,
+) -> AnyElement {
+    let item_id = item.id.clone();
+    let mut strip = div()
+        .id(("thread-tool", ix))
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(if is_selected {
+            palette.active_border()
+        } else {
+            rgba(palette.line)
+        })
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .cursor_pointer()
+        .on_click(move |_, _, cx| {
+            pane.update(cx, |this, cx| {
+                this.selected_item_id =
+                    if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
+                        None
+                    } else {
+                        Some(item_id.clone())
+                    };
+                cx.notify();
+            });
+        })
+        .child(div().text_color(rgb(palette.running)).child("⚙"))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg2))
+                .whitespace_nowrap()
+                .child(item.badge.clone()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family("Menlo")
+                .text_color(rgb(palette.fg3))
+                .child(item.body.clone()),
+        );
+
+    if let Some(meta) = &item.meta
+        && !meta.is_empty()
+    {
+        strip = strip.child(
+            div()
+                .font_family("Menlo")
+                .text_color(rgb(palette.fg4))
+                .whitespace_nowrap()
+                .child(meta.clone()),
+        );
+    }
+
+    div().w_full().px_6().py_1().child(strip).into_any_element()
+}
+
+fn render_error_row(
+    ix: usize,
+    item: &ThreadItemView,
+    palette: &'static ThemePalette,
+) -> AnyElement {
+    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+    let mut header = div().flex().items_center().justify_between().gap_2().child(
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(danger_fg)
+            .child("⊘")
+            .child(item.badge.clone()),
+    );
+
+    if let Some(meta) = &item.meta
+        && !meta.is_empty()
+    {
+        header = header.child(
+            div()
+                .font_family("Menlo")
+                .text_color(rgb(palette.fg4))
+                .child(meta.clone()),
+        );
+    }
+
+    div()
+        .id(("thread-error", ix))
+        .w_full()
+        .px_6()
+        .py_1p5()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px_3p5()
+                .py_2p5()
+                .rounded_lg()
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
                 .flex()
                 .flex_col()
-                .justify_between()
-                .h_full()
+                .gap_1()
+                .text_xs()
+                .child(header)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .line_height(px(19.0))
+                        .text_color(rgb(palette.fg))
+                        .child(item.body.clone()),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_other_row(
+    ix: usize,
+    item: &ThreadItemView,
+    is_selected: bool,
+    palette: &'static ThemePalette,
+    pane: Entity<ThreadPane>,
+) -> AnyElement {
+    let item_id = item.id.clone();
+    div()
+        .w_full()
+        .px_6()
+        .py_1()
+        .child(
+            div()
+                .id(("thread-other", ix))
                 .w_full()
-                .overflow_hidden()
-                .px_3()
-                .py_1p5()
+                .min_w_0()
+                .px_3p5()
+                .py_2()
                 .rounded_lg()
-                .bg(rgb(card_bg))
+                .bg(rgb(palette.s1))
                 .border_1()
                 .border_color(if is_selected {
                     palette.active_border()
                 } else {
-                    border_col
+                    rgba(palette.line)
                 })
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_item_id =
-                        if this.selected_item_id.as_deref() == Some(item_for_select.as_str()) {
-                            None
-                        } else {
-                            Some(item_for_select.clone())
-                        };
-                    cx.notify();
-                }))
+                .flex()
+                .flex_col()
+                .gap_1()
                 .text_xs()
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    pane.update(cx, |this, cx| {
+                        this.selected_item_id =
+                            if this.selected_item_id.as_deref() == Some(item_id.as_str()) {
+                                None
+                            } else {
+                                Some(item_id.clone())
+                            };
+                        cx.notify();
+                    });
+                })
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(badge_pill)
-                                .when(item.role_kind == ThreadRoleKind::TurnHeader, |d| {
-                                    d.child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette.fg2))
-                                            .child(item.badge.clone()),
-                                    )
-                                }),
-                        )
-                        .when_some(item.meta.clone(), |d, meta| {
-                            d.child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_color(rgb(palette.fg4))
-                                    .child(meta),
-                            )
-                        }),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg3))
+                        .child(item.badge.clone()),
                 )
                 .child(
                     div()
                         .w_full()
-                        .text_color(rgb(palette.fg))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .min_w_0()
+                        .line_height(px(19.0))
+                        .text_color(rgb(palette.fg2))
                         .child(item.body.clone()),
                 ),
         )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fenced_code_blocks_and_prose_paragraphs() {
+        let input = "첫 문단입니다.\n\n둘째 문단입니다.\n```rust\nfn main() {}\n```\n마무리 설명";
+        let blocks = parse_message_blocks(input);
+        assert_eq!(
+            blocks,
+            vec![
+                MessageBlock::Prose("첫 문단입니다.".to_string()),
+                MessageBlock::Prose("둘째 문단입니다.".to_string()),
+                MessageBlock::Code {
+                    lang: Some("rust".to_string()),
+                    content: "fn main() {}".to_string(),
+                },
+                MessageBlock::Prose("마무리 설명".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn handles_unclosed_code_fence_during_streaming() {
+        let input = "코드 작성 중:\n```ts\nconst x = 1;";
+        let blocks = parse_message_blocks(input);
+        assert_eq!(
+            blocks,
+            vec![
+                MessageBlock::Prose("코드 작성 중:".to_string()),
+                MessageBlock::Code {
+                    lang: Some("ts".to_string()),
+                    content: "const x = 1;".to_string(),
+                },
+            ]
+        );
+    }
 }

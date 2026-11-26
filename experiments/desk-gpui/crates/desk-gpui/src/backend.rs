@@ -6,10 +6,10 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use desk_protocol::{
     ApprovalDecider, ApprovalDecision, BotPatchRequest, BotRunSummary, BotSummary, DeskClient,
-    DeskConfig, DeskState, DiffResult, DiffScope, DiscoveredDesk, Item, PtyBinding,
-    PtyBindingStore, PtyClient, PtyEvent, RealtimeClient, RealtimeHandle, RealtimeNotice,
-    RuntimeResponse, SessionSnapshot, StartSessionOutcome, StartSessionRequest, WalkthroughGraph,
-    WhenBusy,
+    DeskConfig, DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, Item, ItemStatus,
+    PtyBinding, PtyBindingStore, PtyClient, PtyEvent, RealtimeClient, RealtimeHandle,
+    RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome, StartSessionRequest,
+    ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -407,10 +407,7 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = client
-                .post_session_diff(&session_id, &scope)
-                .await
-                .map_err(|e| e.to_string());
+            let res = map_diff_response(client.post_session_diff(&session_id, &scope).await, scope);
             let _ = tx
                 .send(BackendMsg::DiffLoaded {
                     session_id,
@@ -1196,6 +1193,276 @@ fn forward_pty_events(
     });
 }
 
+const SYSTEM_PROMPT_TAGS: [&str; 5] = [
+    "codeden_status",
+    "codeden_updates",
+    "agentflow_status",
+    "agentflow_updates",
+    "system-reminder",
+];
+
+const MAX_INLINE_SUMMARY_CHARS: usize = 160;
+
+pub fn map_diff_response(
+    response: std::result::Result<DiffResult, DeskError>,
+    scope: DiffScope,
+) -> std::result::Result<DiffResult, String> {
+    match response {
+        Ok(diff) => Ok(diff),
+        Err(err) if is_no_checkpoints_error(&err) => Ok(DiffResult {
+            scope,
+            files: Vec::new(),
+            turns: Vec::new(),
+            against: None,
+        }),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn is_no_checkpoints_error(err: &DeskError) -> bool {
+    match err {
+        DeskError::HttpStatus {
+            status: 409,
+            message,
+        } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("no_checkpoints") || lower.contains("no checkpoints yet")
+        }
+        _ => false,
+    }
+}
+
+pub fn sanitize_user_prompt(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut cursor = 0;
+
+    while cursor < normalized.len() {
+        let Some(rel_lt) = normalized[cursor..].find('<') else {
+            out.push_str(&normalized[cursor..]);
+            break;
+        };
+        let lt_pos = cursor + rel_lt;
+        if let Some(skip_end) = match_system_tag_block(&normalized, lt_pos) {
+            out.push_str(&normalized[cursor..lt_pos]);
+            cursor = skip_end;
+        } else {
+            out.push_str(&normalized[cursor..=lt_pos]);
+            cursor = lt_pos + 1;
+        }
+    }
+
+    collapse_excess_blank_lines(&out)
+}
+
+fn match_system_tag_block(src: &str, lt_pos: usize) -> Option<usize> {
+    let after_lt = &src[lt_pos + 1..];
+    let (is_closing, name_slice, name_offset) = if let Some(rest) = after_lt.strip_prefix('/') {
+        (true, rest, lt_pos + 2)
+    } else {
+        (false, after_lt, lt_pos + 1)
+    };
+
+    let matched_tag = SYSTEM_PROMPT_TAGS.iter().copied().find(|tag| {
+        if name_slice.len() < tag.len() {
+            return false;
+        }
+        let Some(prefix) = name_slice.get(..tag.len()) else {
+            return false;
+        };
+        if !prefix.eq_ignore_ascii_case(tag) {
+            return false;
+        }
+        match name_slice.as_bytes().get(tag.len()) {
+            None => true,
+            Some(b) => *b == b'>' || *b == b'/' || b.is_ascii_whitespace(),
+        }
+    })?;
+
+    let after_name = name_offset + matched_tag.len();
+    let Some(open_gt) = find_tag_close(src, after_name) else {
+        return Some(src.len());
+    };
+
+    if is_closing {
+        return Some(open_gt + 1);
+    }
+
+    let before_gt = src[after_name..open_gt].trim_end();
+    if before_gt.ends_with('/') {
+        return Some(open_gt + 1);
+    }
+
+    match find_closing_tag_end(src, open_gt + 1, matched_tag) {
+        Some(end) => Some(end),
+        None => Some(src.len()),
+    }
+}
+
+fn find_tag_close(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_tag_end(src: &str, start: usize, tag: &str) -> Option<usize> {
+    let mut pos = start;
+    while pos < src.len() {
+        let rel = src[pos..].find("</")?;
+        let close_start = pos + rel;
+        let after_slash = &src[close_start + 2..];
+        if after_slash.len() >= tag.len()
+            && let Some(prefix) = after_slash.get(..tag.len())
+            && prefix.eq_ignore_ascii_case(tag)
+        {
+            let tail = &after_slash[tag.len()..];
+            let trimmed = tail.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if trimmed.starts_with('>') {
+                let ws_len = tail.len() - trimmed.len();
+                return Some(close_start + 2 + tag.len() + ws_len + 1);
+            }
+        }
+        pos = close_start + 2;
+    }
+    None
+}
+
+fn collapse_excess_blank_lines(raw: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut blank_run = 0usize;
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            if !lines.is_empty() && blank_run == 0 {
+                lines.push("");
+                blank_run = 1;
+            }
+        } else {
+            lines.push(line.trim_end());
+            blank_run = 0;
+        }
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn format_iso_hhmm(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let time_part = trimmed
+        .split_once('T')
+        .or_else(|| trimmed.split_once(' '))
+        .map(|(_, t)| t)
+        .unwrap_or(trimmed);
+    let candidate = time_part.get(..5)?;
+    let bytes = candidate.as_bytes();
+    if bytes.len() == 5
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b':'
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
+    {
+        let hour: u8 = candidate[0..2].parse().ok()?;
+        let min: u8 = candidate[3..5].parse().ok()?;
+        if hour <= 23 && min <= 59 {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct PendingHookBatch {
+    first_id: String,
+    count: usize,
+    events: Vec<String>,
+    total_ms: u64,
+    has_ms: bool,
+    any_running: bool,
+}
+
+impl PendingHookBatch {
+    fn push(&mut self, id: &str, value: &serde_json::Value) {
+        if self.count == 0 {
+            self.first_id = id.to_string();
+        }
+        self.count += 1;
+        if let Some(event) = value
+            .get("event")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !self.events.iter().any(|e| e == event)
+        {
+            self.events.push(event.to_string());
+        }
+        if let Some(ms) = value
+            .get("durationMs")
+            .or_else(|| value.get("duration_ms"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.total_ms = self.total_ms.saturating_add(ms);
+            self.has_ms = true;
+        }
+        let outcome = value
+            .get("outcome")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let status = value
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if outcome == "running" || status == "in_progress" {
+            self.any_running = true;
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<ThreadItemView>) {
+        if self.count == 0 {
+            return;
+        }
+        let status_word = if self.any_running {
+            "진행 중"
+        } else {
+            "완료"
+        };
+        let mut body = format!("훅 실행 {}건 {status_word}", self.count);
+        if !self.events.is_empty() {
+            body.push_str(" · ");
+            body.push_str(&self.events.join(", "));
+        }
+        let meta = if self.has_ms {
+            Some(format!("{}ms", self.total_ms))
+        } else {
+            None
+        };
+        out.push(ThreadItemView {
+            id: format!("hooks-{}", self.first_id),
+            badge: "훅 실행".to_string(),
+            role_kind: ThreadRoleKind::HookSummary,
+            body,
+            meta,
+        });
+        *self = Self::default();
+    }
+}
+
 pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     let mut out = Vec::new();
     let mut items_by_turn: HashMap<&str, Vec<&desk_protocol::ItemRecord>> = HashMap::new();
@@ -1209,106 +1476,478 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         group.sort_by_key(|r| r.position);
     }
 
+    let total_turns = snap.turns.len();
     for (ix, turn) in snap.turns.iter().enumerate() {
-        out.push(ThreadItemView {
-            id: format!("turn-{}", turn.id),
-            badge: format!("TURN {}", ix + 1),
-            role_kind: ThreadRoleKind::TurnHeader,
-            body: format!("turn {} ({:?})", turn.id, turn.status).to_lowercase(),
-            meta: Some(turn.started_at.clone()),
-        });
+        let mut turn_views = Vec::new();
         if let Some(records) = items_by_turn.remove(turn.id.as_str()) {
-            for rec in records {
-                out.push(item_to_view(rec));
-            }
+            collect_item_views(&records, &mut turn_views);
         }
+        if turn_views.is_empty() {
+            continue;
+        }
+        let turn_time = format_iso_hhmm(&turn.started_at);
+        let status_suffix = match turn.status {
+            TurnStatus::Failed => Some("실패"),
+            TurnStatus::Interrupted => Some("중단됨"),
+            _ => None,
+        };
+        let meta = match (turn_time, status_suffix) {
+            (Some(t), Some(s)) => Some(format!("{t} · {s}")),
+            (Some(t), None) => Some(t),
+            (None, Some(s)) => Some(s.to_string()),
+            (None, None) => None,
+        };
+        if total_turns > 1 || meta.is_some() {
+            out.push(ThreadItemView {
+                id: format!("turn-header-{}", ix + 1),
+                badge: format!("Turn {}", ix + 1),
+                role_kind: ThreadRoleKind::TurnHeader,
+                body: String::new(),
+                meta,
+            });
+        }
+        out.extend(turn_views);
     }
 
     let mut remaining: Vec<&desk_protocol::ItemRecord> =
         items_by_turn.into_values().flatten().collect();
     remaining.sort_by_key(|r| r.position);
-    for rec in remaining {
-        out.push(item_to_view(rec));
-    }
+    collect_item_views(&remaining, &mut out);
     out
 }
 
-fn item_to_view(rec: &desk_protocol::ItemRecord) -> ThreadItemView {
-    let status = rec.item.status().map(|s| format!("{s:?}").to_lowercase());
+fn collect_item_views(records: &[&desk_protocol::ItemRecord], out: &mut Vec<ThreadItemView>) {
+    let mut pending_hooks = PendingHookBatch::default();
+
+    for rec in records {
+        if let Item::Other(v) = &rec.item {
+            let kind = rec.item.kind_name();
+            if kind.eq_ignore_ascii_case("followups") {
+                continue;
+            }
+            if kind.eq_ignore_ascii_case("hook_run") {
+                let outcome = v
+                    .get("outcome")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if outcome == "failed" || outcome == "blocked" {
+                    pending_hooks.flush(out);
+                    out.push(format_failed_hook_item(rec, v, outcome));
+                } else {
+                    let id = rec.item.id().unwrap_or("hook");
+                    pending_hooks.push(id, v);
+                }
+                continue;
+            }
+        }
+
+        if let Some(view) = item_to_view(rec) {
+            pending_hooks.flush(out);
+            out.push(view);
+        }
+    }
+
+    pending_hooks.flush(out);
+}
+
+fn format_failed_hook_item(
+    rec: &desk_protocol::ItemRecord,
+    v: &serde_json::Value,
+    outcome: &str,
+) -> ThreadItemView {
+    let id = rec.item.id().unwrap_or("hook").to_string();
+    let badge = if outcome == "blocked" {
+        "훅 차단"
+    } else {
+        "훅 실패"
+    };
+    let label = v
+        .get("label")
+        .or_else(|| v.get("event"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("훅");
+    let output_line = v
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .and_then(first_meaningful_line);
+    let body = match output_line {
+        Some(line) => format!(
+            "{label} — {}",
+            truncate_inline(&line, MAX_INLINE_SUMMARY_CHARS)
+        ),
+        None => label.to_string(),
+    };
+    let meta = v
+        .get("durationMs")
+        .or_else(|| v.get("duration_ms"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|ms| format!("{ms}ms"));
+    ThreadItemView {
+        id,
+        badge: badge.to_string(),
+        role_kind: ThreadRoleKind::Error,
+        body,
+        meta,
+    }
+}
+
+fn item_to_view(rec: &desk_protocol::ItemRecord) -> Option<ThreadItemView> {
     let id = rec.item.id().unwrap_or("item").to_string();
 
     match &rec.item {
-        Item::UserMessage(u) => ThreadItemView {
-            id,
-            badge: "USER".to_string(),
-            role_kind: ThreadRoleKind::User,
-            body: u.input.text.clone(),
-            meta: status,
-        },
-        Item::AssistantMessage(a) => ThreadItemView {
-            id,
-            badge: "ASSISTANT".to_string(),
-            role_kind: ThreadRoleKind::Assistant,
-            body: a.text.clone(),
-            meta: status,
-        },
-        Item::Reasoning(r) => ThreadItemView {
-            id,
-            badge: "THINKING".to_string(),
-            role_kind: ThreadRoleKind::Other,
-            body: r.summary.clone().unwrap_or_else(|| r.text.clone()),
-            meta: status,
-        },
-        Item::ToolCall(t) => {
-            let detail = t
-                .title
-                .clone()
-                .or_else(|| t.command.clone())
-                .or_else(|| t.path.clone())
-                .or_else(|| t.output.as_ref().map(|o| o.text.clone()))
-                .unwrap_or_else(|| t.tool_name.clone());
-            ThreadItemView {
-                id,
-                badge: format!("TOOL · {}", t.tool_name),
-                role_kind: ThreadRoleKind::Tool,
-                body: detail,
-                meta: status,
+        Item::UserMessage(u) => {
+            let body = sanitize_user_prompt(&u.input.text);
+            if body.is_empty() {
+                return None;
             }
+            Some(ThreadItemView {
+                id,
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body,
+                meta: format_iso_hhmm(&rec.created_at),
+            })
         }
-        Item::Plan(p) => ThreadItemView {
+        Item::AssistantMessage(a) => {
+            let trimmed = a.text.trim();
+            if a.status != ItemStatus::InProgress && trimmed.is_empty() {
+                return None;
+            }
+            let meta = if a.status == ItemStatus::InProgress {
+                Some("작성 중…".to_string())
+            } else {
+                format_iso_hhmm(&rec.created_at)
+            };
+            Some(ThreadItemView {
+                id,
+                badge: "에이전트".to_string(),
+                role_kind: ThreadRoleKind::Assistant,
+                body: trimmed.to_string(),
+                meta,
+            })
+        }
+        Item::Reasoning(r) => {
+            let text = r
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| r.text.trim());
+            if text.is_empty() {
+                return None;
+            }
+            Some(ThreadItemView {
+                id,
+                badge: "생각".to_string(),
+                role_kind: ThreadRoleKind::Other,
+                body: text.to_string(),
+                meta: None,
+            })
+        }
+        Item::ToolCall(t) => Some(format_tool_call_item(id, t)),
+        Item::Plan(p) => {
+            let trimmed = p.text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(ThreadItemView {
+                id,
+                badge: "계획".to_string(),
+                role_kind: ThreadRoleKind::Other,
+                body: trimmed.to_string(),
+                meta: None,
+            })
+        }
+        Item::Error(e) => Some(ThreadItemView {
             id,
-            badge: "PLAN".to_string(),
-            role_kind: ThreadRoleKind::Other,
-            body: p.text.clone(),
-            meta: status,
-        },
-        Item::Error(e) => ThreadItemView {
-            id,
-            badge: "ERROR".to_string(),
+            badge: "오류".to_string(),
             role_kind: ThreadRoleKind::Error,
-            body: e.error.message.clone(),
-            meta: status,
+            body: e.error.message.trim().to_string(),
+            meta: e.error.code.clone(),
+        }),
+        Item::Notice(n) => {
+            let trimmed = n.message.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let badge = match n.level.trim().to_ascii_lowercase().as_str() {
+                "warn" | "warning" => "주의",
+                "error" => "알림 · 오류",
+                _ => "알림",
+            };
+            Some(ThreadItemView {
+                id,
+                badge: badge.to_string(),
+                role_kind: ThreadRoleKind::Other,
+                body: trimmed.to_string(),
+                meta: None,
+            })
+        }
+        Item::Other(v) => format_other_item(id, rec.item.kind_name(), v),
+    }
+}
+
+fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
+    let tool_name = t.tool_name.trim();
+    let badge = if tool_name.is_empty() {
+        "도구".to_string()
+    } else {
+        tool_name.to_string()
+    };
+
+    let summary = t
+        .title
+        .as_deref()
+        .and_then(clean_non_json_inline)
+        .or_else(|| t.command.as_deref().and_then(clean_non_json_inline))
+        .or_else(|| t.path.as_deref().and_then(clean_non_json_inline))
+        .or_else(|| t.query.as_deref().and_then(clean_non_json_inline))
+        .or_else(|| t.url.as_deref().and_then(clean_non_json_inline))
+        .or_else(|| t.input.as_ref().and_then(summarize_json_value))
+        .or_else(|| {
+            t.output
+                .as_ref()
+                .and_then(|o| summarize_output_text(&o.text))
+        })
+        .unwrap_or_else(|| badge.clone());
+
+    let meta = match t.status {
+        ItemStatus::InProgress => Some("실행 중".to_string()),
+        ItemStatus::Failed => match t.exit_code {
+            Some(code) if code != 0 => Some(format!("실패 (exit {code})")),
+            _ => Some("실패".to_string()),
         },
-        Item::Notice(n) => ThreadItemView {
+        ItemStatus::Declined | ItemStatus::Cancelled => Some("취소됨".to_string()),
+        _ => t.duration_ms.map(|ms| format!("{ms}ms")),
+    };
+
+    ThreadItemView {
+        id,
+        badge,
+        role_kind: ThreadRoleKind::Tool,
+        body: truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS),
+        meta,
+    }
+}
+
+fn format_other_item(id: String, kind: &str, v: &serde_json::Value) -> Option<ThreadItemView> {
+    if kind.eq_ignore_ascii_case("tool_result") {
+        let name = v
+            .get("toolName")
+            .or_else(|| v.get("tool_name"))
+            .or_else(|| v.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("도구 결과");
+        let summary = v
+            .get("summary")
+            .or_else(|| v.get("title"))
+            .or_else(|| v.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(clean_non_json_inline)
+            .or_else(|| {
+                v.get("output")
+                    .and_then(|o| {
+                        o.as_str()
+                            .or_else(|| o.get("text").and_then(serde_json::Value::as_str))
+                    })
+                    .and_then(summarize_output_text)
+            })
+            .or_else(|| {
+                v.get("content")
+                    .or_else(|| v.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(summarize_output_text)
+            })
+            .unwrap_or_else(|| "결과 수신 완료".to_string());
+        let meta = v
+            .get("durationMs")
+            .or_else(|| v.get("duration_ms"))
+            .and_then(serde_json::Value::as_u64)
+            .map(|ms| format!("{ms}ms"));
+        return Some(ThreadItemView {
             id,
-            badge: format!("NOTICE · {}", n.level),
-            role_kind: ThreadRoleKind::Other,
-            body: n.message.clone(),
-            meta: status,
-        },
-        Item::Other(v) => ThreadItemView {
-            id,
-            badge: rec.item.kind_name().to_uppercase(),
-            role_kind: ThreadRoleKind::Other,
-            body: v.to_string(),
-            meta: status,
-        },
+            badge: name.to_string(),
+            role_kind: ThreadRoleKind::Tool,
+            body: truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS),
+            meta,
+        });
+    }
+
+    let readable = [
+        "title",
+        "message",
+        "summary",
+        "text",
+        "question",
+        "prompt",
+        "description",
+    ]
+    .iter()
+    .find_map(|key| {
+        v.get(*key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(clean_non_json_inline)
+    })?;
+
+    let badge = match kind.to_ascii_lowercase().as_str() {
+        "approval_request" => "승인 요청",
+        "user_question" => "질문",
+        "todo_list" => "할 일",
+        "subagent" => "하위 에이전트",
+        _ => "기록",
+    };
+
+    Some(ThreadItemView {
+        id,
+        badge: badge.to_string(),
+        role_kind: ThreadRoleKind::Other,
+        body: truncate_inline(&readable, MAX_INLINE_SUMMARY_CHARS),
+        meta: None,
+    })
+}
+
+fn clean_non_json_inline(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if looks_like_json_blob(trimmed) {
+        return serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|val| summarize_json_value(&val));
+    }
+    first_meaningful_line(trimmed)
+}
+
+fn summarize_output_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if looks_like_json_blob(trimmed) {
+        return serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|val| summarize_json_value(&val))
+            .or_else(|| Some("결과 수신 완료".to_string()));
+    }
+    first_meaningful_line(trimmed)
+}
+
+fn summarize_json_value(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(s) => first_meaningful_line(s),
+        serde_json::Value::Object(map) => {
+            for key in [
+                "command",
+                "cmd",
+                "path",
+                "file_path",
+                "filePath",
+                "pattern",
+                "query",
+                "url",
+                "title",
+                "summary",
+                "message",
+                "description",
+                "prompt",
+                "status",
+            ] {
+                if let Some(text) = map
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(first_meaningful_line)
+                {
+                    return Some(text);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) if !items.is_empty() => {
+            Some(format!("항목 {}건", items.len()))
+        }
+        _ => None,
+    }
+}
+
+fn looks_like_json_blob(trimmed: &str) -> bool {
+    (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+}
+
+fn first_meaningful_line(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn truncate_inline(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use desk_protocol::{
+        ItemRecord, Session, SessionStatus, TextItemFields, ToolKind, ToolOutput,
+        TranscriptUserInput, Turn, UserMessageFields,
+    };
+
+    fn sample_session() -> Session {
+        Session {
+            id: "sess-1".to_string(),
+            project_id: Some("proj-1".to_string()),
+            role: "orchestrator".to_string(),
+            session_mode: None,
+            parent_session_id: None,
+            purpose: "test".to_string(),
+            work_key: None,
+            scope: None,
+            title: Some("Test Session".to_string()),
+            provider: "claude".to_string(),
+            model: None,
+            effort: None,
+            autonomy: None,
+            status: SessionStatus::Idle,
+            cwd: "/tmp/repo".to_string(),
+            worktree_path: None,
+            branch: None,
+            base_branch: None,
+            runner_id: None,
+            root_thread_id: None,
+            archived_at: None,
+            af_run: None,
+            created_at: "2026-11-26T20:00:00Z".to_string(),
+            updated_at: "2026-11-26T20:00:00Z".to_string(),
+            ended_at: None,
+        }
+    }
+
+    fn make_record(turn_id: &str, position: u64, item: Item) -> ItemRecord {
+        ItemRecord {
+            session_id: "sess-1".to_string(),
+            thread_id: "thread-1".to_string(),
+            turn_id: turn_id.to_string(),
+            position,
+            item,
+            created_at: "2026-11-26T20:44:00Z".to_string(),
+            updated_at: "2026-11-26T20:44:00Z".to_string(),
+        }
+    }
 
     #[test]
     fn allows_only_loopback_http_urls_for_browser() {
@@ -1344,5 +1983,250 @@ mod tests {
             format_discovered_server_label(home, None),
             "auto: /tmp/agentflow-desk"
         );
+    }
+
+    #[test]
+    fn sanitize_user_prompt_strips_status_and_reminder_blocks() {
+        let raw = r#"<codeden_status project="agentflow" at="2026-11-26T20:44:00Z">
+Running: none
+Idle: 2
+</codeden_status>
+
+<codeden_updates>
+- Bot finished
+</codeden_updates>
+
+결제 웹훅 재시도 정리해 줘.
+<system-reminder>Internal rule: do not leak.</system-reminder>
+
+지수 백오프로 바꾸고 최대 5회로 맞춰 줘.
+<agentflow_status mode="assisted">ok</agentflow_status>"#;
+
+        let cleaned = sanitize_user_prompt(raw);
+        assert_eq!(
+            cleaned,
+            "결제 웹훅 재시도 정리해 줘.\n\n지수 백오프로 바꾸고 최대 5회로 맞춰 줘."
+        );
+        assert!(!cleaned.contains("codeden_status"));
+        assert!(!cleaned.contains("agentflow_status"));
+        assert!(!cleaned.contains("system-reminder"));
+    }
+
+    #[test]
+    fn sanitize_user_prompt_handles_unclosed_and_preserves_normal_text() {
+        let truncated_trailing =
+            "/code-review main\n\n<codeden_status scope=\"all projects\">\nRunning: none";
+        assert_eq!(
+            sanitize_user_prompt(truncated_trailing),
+            "/code-review main"
+        );
+
+        let only_unclosed = "<agentflow_status project=\"demo\">truncated without closing";
+        assert_eq!(sanitize_user_prompt(only_unclosed), "");
+
+        let normal_with_angles = "Compare x < y and keep <div> in Korean 한글 테스트";
+        assert_eq!(sanitize_user_prompt(normal_with_angles), normal_with_angles);
+    }
+
+    #[test]
+    fn build_thread_items_collapses_hooks_and_omits_turn_uuids() {
+        let turn_uuid = "68f773c7-1a2b-4c3d-9e8f-1234567890ab";
+        let hook_1 = serde_json::json!({
+            "id": "hook-14eb6d8f",
+            "status": "completed",
+            "kind": "hook_run",
+            "event": "SessionStart",
+            "outcome": "succeeded",
+            "durationMs": 30
+        });
+        let hook_2 = serde_json::json!({
+            "id": "hook-22ab9c10",
+            "status": "completed",
+            "kind": "hook_run",
+            "event": "UserPromptSubmit",
+            "outcome": "succeeded",
+            "durationMs": 54
+        });
+        let hook_3 = serde_json::json!({
+            "id": "hook-33cd1e22",
+            "status": "completed",
+            "kind": "hook_run",
+            "event": "UserPromptSubmit",
+            "outcome": "succeeded",
+            "durationMs": 10
+        });
+
+        let snap = SessionSnapshot {
+            seq: 1,
+            session: sample_session(),
+            threads: Vec::new(),
+            turns: vec![Turn {
+                id: turn_uuid.to_string(),
+                thread_id: "thread-1".to_string(),
+                session_id: "sess-1".to_string(),
+                status: TurnStatus::Completed,
+                started_at: "2026-11-26T20:44:12.000Z".to_string(),
+                row_id: Some(1),
+                completed_at: Some("2026-11-26T20:44:18.000Z".to_string()),
+                error: None,
+                fork_point: None,
+                kind: None,
+            }],
+            items: vec![
+                make_record(turn_uuid, 1, Item::Other(hook_1)),
+                make_record(turn_uuid, 2, Item::Other(hook_2)),
+                make_record(turn_uuid, 3, Item::Other(hook_3)),
+                make_record(
+                    turn_uuid,
+                    4,
+                    Item::UserMessage(UserMessageFields {
+                        id: "u-1".to_string(),
+                        status: ItemStatus::Completed,
+                        input: TranscriptUserInput {
+                            text: "<codeden_status>meta</codeden_status>\n\n안녕 봇!".to_string(),
+                            attachments: Vec::new(),
+                            from: None,
+                        },
+                    }),
+                ),
+                make_record(
+                    turn_uuid,
+                    5,
+                    Item::ToolCall(Box::new(ToolCallItemFields {
+                        id: "t-1".to_string(),
+                        status: ItemStatus::Completed,
+                        tool_name: "Bash".to_string(),
+                        tool_kind: ToolKind::Command,
+                        title: None,
+                        input: Some(serde_json::json!({"command": "cargo test"})),
+                        output: Some(ToolOutput {
+                            text: "{\"ok\":true,\"summary\":\"all passed\"}".to_string(),
+                            truncated: false,
+                            total_bytes: None,
+                            artifact_id: None,
+                        }),
+                        error: None,
+                        duration_ms: Some(42),
+                        command: Some("cargo test".to_string()),
+                        cwd: None,
+                        exit_code: Some(0),
+                        path: None,
+                        query: None,
+                        url: None,
+                        server: None,
+                        tool: None,
+                        action: None,
+                        changes: None,
+                    })),
+                ),
+                make_record(
+                    turn_uuid,
+                    6,
+                    Item::AssistantMessage(TextItemFields {
+                        id: "a-1".to_string(),
+                        status: ItemStatus::Completed,
+                        text: "테스트 통과했습니다.".to_string(),
+                    }),
+                ),
+            ],
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        };
+
+        let items = build_thread_items(&snap);
+        for item in &items {
+            assert!(!item.id.contains(turn_uuid), "turn uuid leaked into id");
+            assert!(!item.body.contains(turn_uuid), "turn uuid leaked into body");
+            assert!(
+                !item.body.contains("\"kind\":\"hook_run\""),
+                "raw hook JSON leaked: {}",
+                item.body
+            );
+            assert!(
+                !item.body.contains("codeden_status"),
+                "status xml leaked: {}",
+                item.body
+            );
+        }
+
+        let turn_header = items
+            .iter()
+            .find(|i| i.role_kind == ThreadRoleKind::TurnHeader)
+            .expect("turn header");
+        assert_eq!(turn_header.badge, "Turn 1");
+        assert_eq!(turn_header.body, "");
+        assert_eq!(turn_header.meta.as_deref(), Some("20:44"));
+
+        let hook_summaries: Vec<_> = items
+            .iter()
+            .filter(|i| i.role_kind == ThreadRoleKind::HookSummary)
+            .collect();
+        assert_eq!(hook_summaries.len(), 1);
+        assert_eq!(
+            hook_summaries[0].body,
+            "훅 실행 3건 완료 · SessionStart, UserPromptSubmit"
+        );
+        assert_eq!(hook_summaries[0].meta.as_deref(), Some("94ms"));
+
+        let user = items
+            .iter()
+            .find(|i| i.role_kind == ThreadRoleKind::User)
+            .expect("user message");
+        assert_eq!(user.body, "안녕 봇!");
+
+        let tool = items
+            .iter()
+            .find(|i| i.role_kind == ThreadRoleKind::Tool)
+            .expect("tool call");
+        assert_eq!(tool.badge, "Bash");
+        assert_eq!(tool.body, "cargo test");
+        assert_eq!(tool.meta.as_deref(), Some("42ms"));
+    }
+
+    #[test]
+    fn maps_409_no_checkpoints_to_empty_diff_and_preserves_real_errors() {
+        let empty = map_diff_response(
+            Err(DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"no_checkpoints","message":"This session has no checkpoints yet"}}"#.to_string(),
+            }),
+            DiffScope::Session,
+        )
+        .expect("409 no_checkpoints should map to empty DiffResult");
+        assert_eq!(empty.scope, DiffScope::Session);
+        assert!(empty.files.is_empty());
+        assert!(empty.turns.is_empty());
+        assert!(empty.against.is_none());
+
+        let empty_phrase = map_diff_response(
+            Err(DeskError::HttpStatus {
+                status: 409,
+                message: "This session has no checkpoints yet".to_string(),
+            }),
+            DiffScope::Uncommitted,
+        )
+        .expect("409 no checkpoints yet should map to empty DiffResult");
+        assert_eq!(empty_phrase.scope, DiffScope::Uncommitted);
+        assert!(empty_phrase.files.is_empty());
+
+        let not_a_repo = map_diff_response(
+            Err(DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"not_a_repo","message":"Not a git repository"}}"#
+                    .to_string(),
+            }),
+            DiffScope::Session,
+        );
+        assert!(not_a_repo.is_err());
+
+        let server_err = map_diff_response(
+            Err(DeskError::HttpStatus {
+                status: 500,
+                message: "internal error".to_string(),
+            }),
+            DiffScope::Session,
+        );
+        assert!(server_err.is_err());
     }
 }
