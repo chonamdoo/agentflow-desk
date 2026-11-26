@@ -829,6 +829,17 @@ mod tests {
         let missing = root.join("nope.js");
         assert!(resolve_server_entry_with(Some(&missing), None, None, None).is_err());
 
+        let _ = fs::remove_file(&bundle_entry);
+        let dist_bundle_entry =
+            root.join("AgentFlow Desk GPUI.app/Contents/Resources/desk-server/dist/cli.js");
+        fs::create_dir_all(dist_bundle_entry.parent().expect("dist dir")).expect("mkdir dist");
+        fs::write(&dist_bundle_entry, "console.log('dist-bundle');\n").expect("write dist bundle");
+        assert_eq!(
+            resolve_server_entry_with(None, None, Some(&app_exe), Some(&dev_cwd))
+                .expect("dist bundle"),
+            fs::canonicalize(&dist_bundle_entry).expect("canonical dist bundle")
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 

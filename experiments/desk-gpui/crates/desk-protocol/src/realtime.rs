@@ -55,6 +55,11 @@ pub enum RealtimeNotice {
         bot_id: String,
         block_id: String,
     },
+    BotChatUpdated {
+        bot_id: String,
+        conversation_id: Option<String>,
+        event_type: String,
+    },
     ConnectionChanged(ConnectionState),
     ServerError {
         code: Option<String>,
@@ -405,6 +410,14 @@ impl RealtimeLoop {
                         bot_id: genui_event.bot_id,
                         block_id: genui_event.block_id,
                     });
+                } else if let Some((bot_id, conversation_id, event_type)) =
+                    parse_bot_chat_ws_event(&event)
+                {
+                    let _ = self.notice_tx.send(RealtimeNotice::BotChatUpdated {
+                        bot_id,
+                        conversation_id,
+                        event_type,
+                    });
                 }
             }
             WsServerMessage::Update { .. }
@@ -473,4 +486,36 @@ fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
             .and_then(|s| s.get("id"))
             .and_then(Value::as_str)
     })
+}
+
+fn parse_bot_chat_ws_event(event: &Value) -> Option<(String, Option<String>, String)> {
+    let event_type = event
+        .get("type")
+        .or_else(|| event.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let is_chat_or_run = event_type.starts_with("bot.chat.")
+        || event_type.starts_with("bot.run.")
+        || event_type.starts_with("bot.approval.");
+    if !is_chat_or_run {
+        return None;
+    }
+    let bot_id = event
+        .get("botId")
+        .or_else(|| event.get("bot_id"))
+        .or_else(|| event.get("payload").and_then(|p| p.get("botId")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let conversation_id = event
+        .get("conversationId")
+        .or_else(|| event.get("conversation_id"))
+        .or_else(|| event.get("payload").and_then(|p| p.get("conversationId")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((bot_id, conversation_id, event_type.to_string()))
 }

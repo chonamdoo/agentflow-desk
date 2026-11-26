@@ -29,11 +29,12 @@ pub mod types;
 
 pub use bindings::{PtyBinding, PtyBindingStore};
 pub use bots::{
-    BotApprovalAction, BotApprovalCard, BotApprovalDescriptor, BotCapability,
-    BotDeliverableSummary, BotDetail, BotEphemeralSession, BotGuard, BotMemoryNote,
-    BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunRequest,
-    BotRunSummary, BotSummary, BotUsageSummary, BotVaultCredentialRef, BotsStatus, WalkthroughEdge,
-    WalkthroughGraph, WalkthroughNode, WalkthroughResponse,
+    BotApprovalAction, BotApprovalCard, BotApprovalDescriptor, BotCapability, BotChatMessage,
+    BotChatSendRequest, BotChatSendResponse, BotChatWorkRef, BotDeliverableSummary, BotDetail,
+    BotEphemeralSession, BotGuard, BotMemoryNote, BotPatchRequest, BotProviderBinding,
+    BotProviderPreference, BotRoutineSummary, BotRunRequest, BotRunSummary, BotSummary,
+    BotUsageSummary, BotVaultCredentialRef, BotsStatus, WalkthroughEdge, WalkthroughGraph,
+    WalkthroughNode, WalkthroughResponse,
 };
 pub use client::DeskClient;
 pub use config::DeskConfig;

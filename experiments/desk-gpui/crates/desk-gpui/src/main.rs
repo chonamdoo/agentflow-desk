@@ -22,12 +22,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use clap::Parser;
 use desk_protocol::{
-    BotRunSummary, BotSummary, ConnectionState, DeskState, DiffScope, InboxItemStatus, PtyEvent,
-    StartSessionOutcome, WalkthroughGraph,
+    BotChatMessage, BotRunSummary, BotSummary, ConnectionState, DeskState, DiffScope,
+    InboxItemStatus, PtyEvent, StartSessionOutcome, WalkthroughGraph,
 };
 use gpui::{
-    App, Application, Bounds, Context, Entity, FontWeight, Hsla, KeyBinding, ParentElement, Styled,
-    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size,
+    App, Application, Bounds, Context, Entity, FontWeight, Hsla, KeyBinding, ParentElement,
+    ScrollHandle, Styled, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb,
+    rgba, size,
 };
 
 use crate::backend::{
@@ -36,8 +37,8 @@ use crate::backend::{
 };
 use crate::bench::BenchTracker;
 use crate::bots_pane::{
-    BotListItemView, BotRunItemView, BotWalkthroughNodeView, BotWalkthroughView, BotsComposerPaste,
-    BotsPane, BotsPaneCallbacks,
+    BotChatMessageView, BotListItemView, BotRunItemView, BotWalkthroughNodeView,
+    BotWalkthroughView, BotsComposerPaste, BotsPane, BotsPaneCallbacks, display_bot_title,
 };
 use crate::cli::{Args, CliDiffScope};
 use crate::diff_pane::{DiffPane, DiffScopeChoice};
@@ -46,9 +47,15 @@ use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::new_session_modal::{
     NewSessionModal, NewSessionPaste, ProjectOption, format_conflict_feedback,
 };
-use crate::task_pane::{TaskFilterPaste, TaskListPane, TaskRunItem, TaskSessionItem};
+use crate::task_pane::{
+    BotSidebarItem, ProjectSidebarItem, SidebarCallbacks, SidebarSelection, TaskFilterPaste,
+    TaskListPane, TaskRunItem, TaskSessionItem,
+};
 use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
-use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
+use crate::theme::{
+    StatusTone, ThemeMode, ThemePalette, badge_for_card_state, badge_for_session_status,
+    danger_pill_colors, primary_action_style, radius, status_badge, status_pill,
+};
 use crate::thread_pane::{ComposerPaste, ThreadPane};
 
 actions!(
@@ -71,10 +78,44 @@ actions!(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CenterMode {
-    Thread,
+    Home,
+    Project,
     Terminal,
-    Inbox,
+    Confirm,
     Bots,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectTab {
+    Chat,
+    TasksPr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectTaskItem {
+    id: String,
+    session_id: Option<String>,
+    project_id: String,
+    project_name: String,
+    title: String,
+    origin: String,
+    status_key: String,
+    is_card_state: bool,
+    branch_or_worktree: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectOverview {
+    id: String,
+    name: String,
+    branch: Option<String>,
+    held: bool,
+    working_count: usize,
+    merge_ready_count: usize,
+    pending_confirm_count: usize,
+    primary_session_id: Option<String>,
+    tasks: Vec<ProjectTaskItem>,
 }
 
 struct TerminalTabEntry {
@@ -90,7 +131,7 @@ struct TerminalTabEntry {
 const NAV_RAIL_WIDTH_PX: f32 = 56.0;
 const TOP_HEADER_HEIGHT_PX: f32 = 44.0;
 const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
-const TASK_PANE_WIDTH_PX: f32 = 260.0;
+const TASK_PANE_WIDTH_PX: f32 = 256.0;
 const DIFF_PANE_WIDTH_PX: f32 = 380.0;
 
 struct DeskApp {
@@ -103,6 +144,7 @@ struct DeskApp {
     new_session_modal: Entity<NewSessionModal>,
     show_new_session_modal: bool,
     pending_modal_focus: bool,
+    pending_bot_focus: bool,
     terminal_tabs: Vec<TerminalTabEntry>,
     active_tab_id: Option<u64>,
     next_tab_id: u64,
@@ -110,7 +152,13 @@ struct DeskApp {
     thread_gen: Arc<AtomicU64>,
     diff_gen: Arc<AtomicU64>,
     center_mode: CenterMode,
-    last_session_mode: CenterMode,
+    last_workspace_mode: CenterMode,
+    project_tab: ProjectTab,
+    projects: Vec<ProjectOverview>,
+    active_project_id: Option<String>,
+    project_tasks_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
+    settings_diagnostics_open: bool,
     show_diff_pane: bool,
     diff_manual_override: Option<bool>,
     diff_file_count: usize,
@@ -132,6 +180,9 @@ struct DeskApp {
     pty_bootstrap_done: bool,
     server_error: Option<String>,
     is_standalone_server: bool,
+    last_seq: u64,
+    last_ws_state: String,
+    last_resync_count: u64,
 }
 
 impl DeskApp {
@@ -153,15 +204,33 @@ impl DeskApp {
 
         let task_ui_tx = backend.ui_tx.clone();
         let task_new_tx = backend.ui_tx.clone();
+        let task_project_tx = backend.ui_tx.clone();
+        let task_bot_tx = backend.ui_tx.clone();
+        let task_home_tx = backend.ui_tx.clone();
+        let task_confirm_tx = backend.ui_tx.clone();
         let task_pane = cx.new(|cx| {
             TaskListPane::new(
                 cx,
-                Arc::new(move |sid| {
-                    let _ = task_ui_tx.try_send(BackendMsg::SelectSession(sid));
-                }),
-                Arc::new(move || {
-                    let _ = task_new_tx.try_send(BackendMsg::OpenNewSessionModal);
-                }),
+                SidebarCallbacks {
+                    on_select_session: Arc::new(move |sid| {
+                        let _ = task_ui_tx.try_send(BackendMsg::SelectSession(sid));
+                    }),
+                    on_new_session: Arc::new(move || {
+                        let _ = task_new_tx.try_send(BackendMsg::OpenNewSessionModal);
+                    }),
+                    on_select_project: Arc::new(move |pid| {
+                        let _ = task_project_tx.try_send(BackendMsg::SelectProject(pid));
+                    }),
+                    on_select_bot: Arc::new(move |bot_id| {
+                        let _ = task_bot_tx.try_send(BackendMsg::SelectBot(bot_id));
+                    }),
+                    on_select_home: Arc::new(move || {
+                        let _ = task_home_tx.try_send(BackendMsg::NavigateHome);
+                    }),
+                    on_select_confirm: Arc::new(move || {
+                        let _ = task_confirm_tx.try_send(BackendMsg::NavigateConfirm);
+                    }),
+                },
             )
         });
 
@@ -213,9 +282,9 @@ impl DeskApp {
             )
         });
 
-        let bot_select_tx = backend.ui_tx.clone();
         let backend_for_bot_run = backend.clone();
         let backend_for_bot_state = backend.clone();
+        let backend_for_bot_approval = backend.clone();
         let backend_for_bot_estop = backend.clone();
         let backend_for_bot_refresh = backend.clone();
         let backend_for_bot_web = backend.clone();
@@ -225,14 +294,18 @@ impl DeskApp {
             BotsPane::new(
                 cx,
                 BotsPaneCallbacks {
-                    on_select_bot: Arc::new(move |bot_id| {
-                        let _ = bot_select_tx.try_send(BackendMsg::SelectBot(bot_id));
-                    }),
                     on_run_prompt: Arc::new(move |bot_id, prompt| {
                         backend_for_bot_run.run_bot_prompt(bot_id, prompt);
                     }),
                     on_toggle_state: Arc::new(move |bot_id, next_state| {
                         backend_for_bot_state.toggle_bot_state(bot_id, next_state);
+                    }),
+                    on_set_approval_mode: Arc::new(move |bot_id, approval_mode, autonomy_level| {
+                        backend_for_bot_approval.update_bot_approval_mode(
+                            bot_id,
+                            approval_mode,
+                            autonomy_level,
+                        );
                     }),
                     on_toggle_estop: Arc::new(move |active| {
                         backend_for_bot_estop.toggle_bots_estop(active);
@@ -243,7 +316,7 @@ impl DeskApp {
                     on_open_web_bots: Arc::new(move || {
                         let Some(base_url) = backend_for_bot_web.current_base_url() else {
                             let _ = bot_web_err_tx.try_send(BackendMsg::BotsError(Some(
-                                "Not connected to Desk server".to_string(),
+                                "Desk 서버에 연결되지 않았습니다".to_string(),
                             )));
                             return;
                         };
@@ -296,7 +369,7 @@ impl DeskApp {
         let center_mode = if args.pty_id.is_some() {
             CenterMode::Terminal
         } else {
-            CenterMode::Thread
+            CenterMode::Home
         };
 
         let bench_enabled = bench.lock().expect("bench").has_output_path();
@@ -313,6 +386,7 @@ impl DeskApp {
             new_session_modal,
             show_new_session_modal: false,
             pending_modal_focus: false,
+            pending_bot_focus: false,
             terminal_tabs: Vec::new(),
             active_tab_id: None,
             next_tab_id: 1,
@@ -320,7 +394,13 @@ impl DeskApp {
             thread_gen,
             diff_gen,
             center_mode,
-            last_session_mode: center_mode,
+            last_workspace_mode: center_mode,
+            project_tab: ProjectTab::Chat,
+            projects: Vec::new(),
+            active_project_id: None,
+            project_tasks_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            settings_diagnostics_open: false,
             show_diff_pane: initial_show_diff,
             diff_manual_override: None,
             diff_file_count: 0,
@@ -342,6 +422,9 @@ impl DeskApp {
             pty_bootstrap_done: false,
             server_error: initial_server_error.clone(),
             is_standalone_server: initial_is_standalone,
+            last_seq: 0,
+            last_ws_state: "connecting".to_string(),
+            last_resync_count: 0,
         };
 
         if let Some(sid) = args.session_id.clone()
@@ -363,17 +446,20 @@ impl DeskApp {
         }
 
         match app.center_mode {
-            CenterMode::Thread => app.thread_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Home | CenterMode::Project => {
+                app.thread_pane.read(cx).focus_handle.focus(window)
+            }
             CenterMode::Terminal => {
                 if let Some(tab) = app.active_tab() {
                     tab.pane.read(cx).focus_handle.focus(window);
                 }
             }
-            CenterMode::Inbox => app.inbox_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Confirm => app.inbox_pane.read(cx).focus_handle.focus(window),
             CenterMode::Bots => {
                 app.bots_pane
                     .update(cx, |p, cx| p.focus_composer(window, cx));
             }
+            CenterMode::Settings => {}
         }
 
         cx.spawn(async move |this, cx| {
@@ -601,7 +687,7 @@ impl DeskApp {
                 save_default: true,
             });
             self.center_mode = CenterMode::Terminal;
-            self.last_session_mode = CenterMode::Terminal;
+            self.last_workspace_mode = CenterMode::Terminal;
             self.terminal_tabs[0]
                 .pane
                 .read(cx)
@@ -625,7 +711,7 @@ impl DeskApp {
         );
         self.active_tab_id = Some(tab_id);
         self.center_mode = CenterMode::Terminal;
-        self.last_session_mode = CenterMode::Terminal;
+        self.last_workspace_mode = CenterMode::Terminal;
         let _ = self.backend.pty_cmd_tx.send(PtyCommand::OpenNew {
             tab_id,
             attach_gen,
@@ -777,12 +863,64 @@ impl DeskApp {
                     }
                 } else {
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.backend.request_thread(sid, t_gen);
+                    self.backend.request_thread(sid.clone(), t_gen);
                 }
-                if matches!(self.center_mode, CenterMode::Inbox | CenterMode::Bots) {
-                    self.center_mode = CenterMode::Thread;
-                    self.last_session_mode = CenterMode::Thread;
+                if let Some(proj_id) = self
+                    .task_pane
+                    .read(cx)
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .and_then(|s| s.project_id.clone())
+                {
+                    self.active_project_id = Some(proj_id);
+                    self.center_mode = CenterMode::Project;
+                    self.last_workspace_mode = CenterMode::Project;
+                    self.project_tab = ProjectTab::Chat;
+                } else if matches!(
+                    self.center_mode,
+                    CenterMode::Confirm | CenterMode::Bots | CenterMode::Settings
+                ) {
+                    self.center_mode = CenterMode::Home;
+                    self.last_workspace_mode = CenterMode::Home;
                 }
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::SelectProject(project_id) => {
+                self.active_project_id = Some(project_id.clone());
+                self.center_mode = CenterMode::Project;
+                self.last_workspace_mode = CenterMode::Project;
+                self.project_tab = ProjectTab::Chat;
+                self.diff_manual_override = None;
+                if !self.bench_enabled {
+                    self.show_diff_pane = false;
+                }
+                if let Some(sid) = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .and_then(|p| p.primary_session_id.clone())
+                {
+                    let changed = self.active_session_id.as_deref() != Some(sid.as_str());
+                    self.active_session_id = Some(sid.clone());
+                    *session_slot.lock().expect("sid") = Some(sid.clone());
+                    if changed {
+                        self.load_session_surfaces(&sid, cx);
+                    }
+                }
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::NavigateHome => {
+                self.center_mode = CenterMode::Home;
+                self.last_workspace_mode = CenterMode::Home;
+                self.sync_sidebar_selection(cx);
+                cx.notify();
+            }
+            BackendMsg::NavigateConfirm => {
+                self.center_mode = CenterMode::Confirm;
+                self.sync_sidebar_selection(cx);
                 cx.notify();
             }
             BackendMsg::SessionTranscriptChanged(sid) => {
@@ -877,9 +1015,15 @@ impl DeskApp {
                         pane.active_session_id = Some(session_id.clone());
                         cx.notify();
                     });
-                    self.center_mode = CenterMode::Thread;
-                    self.last_session_mode = CenterMode::Thread;
+                    self.center_mode = if self.active_project_id.is_some() {
+                        CenterMode::Project
+                    } else {
+                        CenterMode::Home
+                    };
+                    self.last_workspace_mode = self.center_mode;
+                    self.project_tab = ProjectTab::Chat;
                     self.load_session_surfaces(&session_id, cx);
+                    self.sync_sidebar_selection(cx);
                     cx.notify();
                 }
                 Ok(StartSessionOutcome::Skipped) => {
@@ -1050,7 +1194,13 @@ impl DeskApp {
             }
             BackendMsg::SelectBot(bot_id) => {
                 self.active_bot_id = Some(bot_id.clone());
+                self.center_mode = CenterMode::Bots;
+                self.pending_bot_focus = true;
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.select_bot_external(bot_id.clone(), cx);
+                });
                 self.backend.load_bot_scope(bot_id);
+                self.sync_sidebar_selection(cx);
                 cx.notify();
             }
             BackendMsg::BotsLoaded { estop, bots } => {
@@ -1070,30 +1220,57 @@ impl DeskApp {
                 self.active_bot_id = next_selected.clone();
                 let views: Vec<BotListItemView> =
                     bots.into_iter().map(bot_summary_to_view).collect();
+                let sidebar_bots: Vec<BotSidebarItem> = views
+                    .iter()
+                    .map(|bot| BotSidebarItem {
+                        bot_id: bot.bot_id.clone(),
+                        title: display_bot_title(bot).to_string(),
+                        working: matches!(
+                            bot.state.trim().to_ascii_lowercase().as_str(),
+                            "running" | "working" | "thinking" | "browsing" | "delegating"
+                        ),
+                        needs_confirm: matches!(
+                            bot.state.trim().to_ascii_lowercase().as_str(),
+                            "waiting" | "needs_you" | "waiting_approval" | "waiting_human_wall"
+                        ),
+                        paused: bot.state.trim().eq_ignore_ascii_case("paused"),
+                        estopped: estop || bot.state.trim().eq_ignore_ascii_case("estopped"),
+                        is_primary: bot.is_primary,
+                    })
+                    .collect();
+                self.task_pane.update(cx, |pane, cx| {
+                    pane.bots = sidebar_bots;
+                    cx.notify();
+                });
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_estop(estop, cx);
                     pane.set_bots(views, next_selected, cx);
                     pane.set_error(None, cx);
                 });
+                self.sync_sidebar_selection(cx);
                 cx.notify();
             }
             BackendMsg::BotScopeLoaded {
                 bot_id,
                 runs,
+                messages,
                 walkthrough,
                 genui_blocks,
             } => {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
+                let msg_views: Vec<BotChatMessageView> =
+                    messages.into_iter().map(bot_chat_msg_to_view).collect();
                 let walkthrough_view = walkthrough.map(walkthrough_to_view);
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_runs(&bot_id, run_views, cx);
+                    pane.set_messages(&bot_id, msg_views, cx);
                     pane.set_walkthrough(&bot_id, walkthrough_view, cx);
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
                 });
                 cx.notify();
             }
-            BackendMsg::BotGenUiBlockChanged(bot_id) => {
+            BackendMsg::BotGenUiBlockChanged(bot_id) | BackendMsg::BotChatChanged(bot_id) => {
                 if self.active_bot_id.is_none()
                     || self.active_bot_id.as_deref() == Some(bot_id.as_str())
                 {
@@ -1136,21 +1313,17 @@ impl DeskApp {
         .to_string();
         let resync_count = state.resync_count;
         let last_error = state.last_error.clone();
+        self.last_seq = seq;
+        self.last_ws_state = ws_label.clone();
+        self.last_resync_count = resync_count;
 
         let mut runs = Vec::new();
         let mut sessions = Vec::new();
         let mut project_options = Vec::new();
         let mut provider_ids = Vec::new();
+        let mut project_overviews = Vec::new();
 
         if let Some(snap) = &state.snapshot {
-            for p in &snap.projects {
-                if p.archived_at.is_none() {
-                    project_options.push(ProjectOption {
-                        id: p.id.clone(),
-                        name: p.name.clone(),
-                    });
-                }
-            }
             for prov in &snap.runner.providers {
                 provider_ids.push(prov.id.clone());
             }
@@ -1178,6 +1351,163 @@ impl DeskApp {
                         title
                     },
                     status: format!("{:?}", s.status).to_lowercase(),
+                    project_id: s.project_id.clone(),
+                });
+            }
+
+            let mut active_projects: Vec<&desk_protocol::Project> = snap
+                .projects
+                .iter()
+                .filter(|p| p.archived_at.is_none())
+                .collect();
+            active_projects.sort_by_key(|p| (!p.pinned, p.sort_order, p.name.clone()));
+
+            for p in active_projects {
+                project_options.push(ProjectOption {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                });
+
+                let af_proj = snap
+                    .af
+                    .as_ref()
+                    .and_then(|af| af.projects.iter().find(|ap| ap.id == p.id || ap.path == p.path));
+                let held = af_proj
+                    .and_then(|ap| ap.hold.as_ref())
+                    .is_some_and(|h| !h.mode.trim().eq_ignore_ascii_case("off") && !h.mode.trim().is_empty());
+
+                let mut tasks = Vec::new();
+                let mut working_count = 0usize;
+                let mut merge_ready_count = 0usize;
+
+                if let Some(ap) = af_proj {
+                    for card in &ap.cards {
+                        let st = card.card_state.trim().to_ascii_uppercase();
+                        if matches!(st.as_str(), "WORKING" | "RUNNING" | "QUEUED") {
+                            working_count += 1;
+                        } else if st == "READY_TO_MERGE" {
+                            merge_ready_count += 1;
+                        }
+                        let linked_sid = snap
+                            .sessions
+                            .iter()
+                            .find(|s| {
+                                s.project_id.as_deref() == Some(p.id.as_str())
+                                    && card.run.as_deref().is_some_and(|r| s.af_run.as_deref() == Some(r))
+                            })
+                            .map(|s| s.id.clone());
+                        tasks.push(ProjectTaskItem {
+                            id: card.key.clone(),
+                            session_id: linked_sid,
+                            project_id: p.id.clone(),
+                            project_name: p.name.clone(),
+                            title: card
+                                .title
+                                .clone()
+                                .filter(|t| !t.trim().is_empty())
+                                .unwrap_or_else(|| card.key.clone()),
+                            origin: card
+                                .origin
+                                .as_deref()
+                                .map(humanize_task_origin)
+                                .unwrap_or("터미널 CLI")
+                                .to_string(),
+                            status_key: card.card_state.clone(),
+                            is_card_state: true,
+                            branch_or_worktree: card.run.clone(),
+                        });
+                    }
+                    for run in &ap.runs {
+                        if tasks.iter().any(|t| t.branch_or_worktree.as_deref() == Some(run.run.as_str())) {
+                            continue;
+                        }
+                        let st = run.card_state.trim().to_ascii_uppercase();
+                        if matches!(st.as_str(), "WORKING" | "RUNNING" | "QUEUED") {
+                            working_count += 1;
+                        } else if st == "READY_TO_MERGE" {
+                            merge_ready_count += 1;
+                        }
+                        tasks.push(ProjectTaskItem {
+                            id: run.run.clone(),
+                            session_id: None,
+                            project_id: p.id.clone(),
+                            project_name: p.name.clone(),
+                            title: run
+                                .desired
+                                .clone()
+                                .filter(|d| !d.trim().is_empty() && d.trim() != "-")
+                                .unwrap_or_else(|| "백그라운드 작업".to_string()),
+                            origin: "터미널 CLI".to_string(),
+                            status_key: run.card_state.clone(),
+                            is_card_state: true,
+                            branch_or_worktree: run.worktree.clone(),
+                        });
+                    }
+                }
+
+                let mut primary_session_id: Option<String> = None;
+                for s in &snap.sessions {
+                    if s.project_id.as_deref() != Some(p.id.as_str()) || s.archived_at.is_some() {
+                        continue;
+                    }
+                    if primary_session_id.is_none() {
+                        primary_session_id = Some(s.id.clone());
+                    }
+                    let status_str = format!("{:?}", s.status).to_lowercase();
+                    if matches!(
+                        status_str.as_str(),
+                        "running" | "starting" | "queued" | "waiting"
+                    ) {
+                        working_count += 1;
+                    }
+                    let title = s
+                        .title
+                        .clone()
+                        .filter(|t| is_human_readable_title(t, Some(&s.id)))
+                        .or_else(|| {
+                            if is_human_readable_title(&s.purpose, Some(&s.id)) {
+                                Some(s.purpose.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| format!("{} 작업", p.name));
+                    tasks.push(ProjectTaskItem {
+                        id: s.id.clone(),
+                        session_id: Some(s.id.clone()),
+                        project_id: p.id.clone(),
+                        project_name: p.name.clone(),
+                        title,
+                        origin: "앱 대화".to_string(),
+                        status_key: status_str,
+                        is_card_state: false,
+                        branch_or_worktree: s.branch.clone().or_else(|| s.worktree_path.clone()),
+                    });
+                }
+
+                let pending_confirm_count = state
+                    .inbox
+                    .iter()
+                    .filter(|item| {
+                        item.status == InboxItemStatus::Open
+                            && !matches!(
+                                item.kind.as_str(),
+                                "message" | "automation_result"
+                            )
+                            && item.project_id.as_deref() == Some(p.id.as_str())
+                    })
+                    .count();
+
+                project_overviews.push(ProjectOverview {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    branch: p.default_branch.clone(),
+                    held,
+                    working_count,
+                    merge_ready_count,
+                    pending_confirm_count,
+                    primary_session_id,
+                    tasks,
                 });
             }
         }
@@ -1203,19 +1533,42 @@ impl DeskApp {
             })
             .collect();
 
-        let open_inbox_count = self.inbox_pane.update(cx, |pane, cx| {
+        let actionable_confirm_count = self.inbox_pane.update(cx, |pane, cx| {
             pane.set_items(inbox_views);
             cx.notify();
-            pane.open_count()
+            pane.actionable_count()
         });
         self.bench
             .lock()
             .expect("bench")
-            .set_inbox_open_count(open_inbox_count);
+            .set_inbox_open_count(actionable_confirm_count);
 
         self.new_session_modal.update(cx, |modal, _| {
             modal.state.sync_options(project_options, provider_ids);
         });
+
+        self.projects = project_overviews;
+        if self
+            .active_project_id
+            .as_ref()
+            .is_none_or(|id| !self.projects.iter().any(|p| &p.id == id))
+        {
+            self.active_project_id = self.projects.first().map(|p| p.id.clone());
+        }
+
+        let sidebar_projects: Vec<ProjectSidebarItem> = self
+            .projects
+            .iter()
+            .map(|p| ProjectSidebarItem {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                branch: p.branch.clone(),
+                working_count: p.working_count,
+                merge_ready_count: p.merge_ready_count,
+                pending_confirm_count: p.pending_confirm_count,
+                held: p.held,
+            })
+            .collect();
 
         if self.active_session_id.is_none()
             && let Some(first_session) = sessions.first()
@@ -1233,6 +1586,8 @@ impl DeskApp {
         }
 
         self.task_pane.update(cx, |pane, cx| {
+            pane.confirm_count = actionable_confirm_count;
+            pane.projects = sidebar_projects;
             pane.runs = runs;
             pane.sessions = sessions;
             pane.seq = seq;
@@ -1245,6 +1600,7 @@ impl DeskApp {
             pane.clamp_selection();
             cx.notify();
         });
+        self.sync_sidebar_selection(cx);
 
         if state.snapshot.is_some() {
             if !self.task_ready_scheduled {
@@ -1371,8 +1727,40 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
         origin_template_id: bot.origin_template_id,
         state: bot.state,
         autonomy_level: bot.autonomy_level,
+        approval_mode: bot.approval_mode,
         exec_tier: bot.exec_tier,
+        policy_epoch: bot.policy_epoch,
+        soul_sha256: bot.soul_sha256,
         is_primary,
+    }
+}
+
+fn bot_chat_msg_to_view(msg: BotChatMessage) -> BotChatMessageView {
+    let created_label = msg
+        .created_at
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.split_once('T').map(|(_, t)| t.chars().take(5).collect()));
+    let work_titles = msg
+        .work_refs
+        .into_iter()
+        .filter_map(|w| w.title.filter(|t| !t.trim().is_empty()))
+        .collect();
+    BotChatMessageView {
+        message_id: msg.message_id,
+        role: msg.role,
+        content: msg.content,
+        created_label,
+        work_titles,
+    }
+}
+
+fn humanize_task_origin(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cli" | "terminal" => "터미널 CLI",
+        "home" => "홈에서 위임",
+        "bot" => "봇 위임",
+        _ => "앱 대화",
     }
 }
 
@@ -1406,22 +1794,43 @@ fn walkthrough_to_view(graph: WalkthroughGraph) -> BotWalkthroughView {
 }
 
 impl DeskApp {
-    fn activate_sessions_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = match self.last_session_mode {
-            CenterMode::Terminal => CenterMode::Terminal,
-            _ => CenterMode::Thread,
+    fn sync_sidebar_selection(&self, cx: &mut Context<Self>) {
+        let selection = match self.center_mode {
+            CenterMode::Home => SidebarSelection::Home,
+            CenterMode::Confirm => SidebarSelection::Confirm,
+            CenterMode::Project | CenterMode::Terminal => self
+                .active_project_id
+                .clone()
+                .map(SidebarSelection::Project)
+                .unwrap_or(SidebarSelection::Home),
+            CenterMode::Bots => self
+                .active_bot_id
+                .clone()
+                .map(SidebarSelection::Bot)
+                .unwrap_or(SidebarSelection::Home),
+            CenterMode::Settings => SidebarSelection::Settings,
         };
-        self.center_mode = target;
-        match target {
-            CenterMode::Terminal => {
-                if let Some(tab) = self.active_tab() {
-                    tab.pane.read(cx).focus_handle.focus(window);
-                }
+        self.task_pane.update(cx, |pane, cx| {
+            if pane.active_selection != selection {
+                pane.active_selection = selection;
+                cx.notify();
             }
-            _ => {
-                self.thread_pane.read(cx).focus_handle.focus(window);
-            }
-        }
+        });
+    }
+
+    fn activate_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.center_mode = CenterMode::Home;
+        self.last_workspace_mode = CenterMode::Home;
+        self.sync_sidebar_selection(cx);
+        self.thread_pane.read(cx).focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn activate_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.center_mode = CenterMode::Project;
+        self.last_workspace_mode = CenterMode::Project;
+        self.sync_sidebar_selection(cx);
+        self.thread_pane.read(cx).focus_handle.focus(window);
         cx.notify();
     }
 
@@ -1432,21 +1841,28 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         self.center_mode = target;
-        if matches!(target, CenterMode::Thread | CenterMode::Terminal) {
-            self.last_session_mode = target;
+        if matches!(
+            target,
+            CenterMode::Home | CenterMode::Project | CenterMode::Terminal
+        ) {
+            self.last_workspace_mode = target;
         }
+        self.sync_sidebar_selection(cx);
         match target {
-            CenterMode::Thread => self.thread_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Home | CenterMode::Project => {
+                self.thread_pane.read(cx).focus_handle.focus(window)
+            }
             CenterMode::Terminal => {
                 if let Some(tab) = self.active_tab() {
                     tab.pane.read(cx).focus_handle.focus(window);
                 }
             }
-            CenterMode::Inbox => self.inbox_pane.read(cx).focus_handle.focus(window),
+            CenterMode::Confirm => self.inbox_pane.read(cx).focus_handle.focus(window),
             CenterMode::Bots => {
                 self.focus_bots(window, cx);
                 return;
             }
+            CenterMode::Settings => {}
         }
         cx.notify();
     }
@@ -1461,12 +1877,41 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn open_task_in_project_drawer(
+        &mut self,
+        project_id: String,
+        session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_project_id = Some(project_id);
+        self.center_mode = CenterMode::Project;
+        self.last_workspace_mode = CenterMode::Project;
+        self.project_tab = ProjectTab::TasksPr;
+        self.show_diff_pane = true;
+        self.diff_manual_override = Some(true);
+        if let Some(sid) = session_id {
+            let _ = self.backend.ui_tx.try_send(BackendMsg::SelectSession(sid));
+        }
+        self.sync_sidebar_selection(cx);
+        self.diff_pane.read(cx).focus_handle.focus(window);
+        cx.notify();
+    }
+
     fn focus_bots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.center_mode = CenterMode::Bots;
+        self.sync_sidebar_selection(cx);
         self.bots_pane
             .update(cx, |pane, cx| pane.focus_composer(window, cx));
         self.backend.refresh_bots();
         cx.notify();
+    }
+
+    fn active_project(&self) -> Option<&ProjectOverview> {
+        self.active_project_id
+            .as_deref()
+            .and_then(|id| self.projects.iter().find(|p| p.id == id))
+            .or_else(|| self.projects.first())
     }
 
     fn open_web_ui(&mut self, path_suffix: Option<&str>, cx: &mut Context<Self>) {
@@ -1538,12 +1983,14 @@ impl DeskApp {
     fn render_nav_rail(
         &self,
         palette: &'static ThemePalette,
-        inbox_count: usize,
+        confirm_count: usize,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let sessions_active = matches!(self.center_mode, CenterMode::Thread | CenterMode::Terminal);
+        let home_active = self.center_mode == CenterMode::Home;
+        let confirm_active = self.center_mode == CenterMode::Confirm;
+        let project_active = matches!(self.center_mode, CenterMode::Project | CenterMode::Terminal);
         let bots_active = self.center_mode == CenterMode::Bots;
-        let inbox_active = self.center_mode == CenterMode::Inbox;
+        let settings_active = self.center_mode == CenterMode::Settings;
         let theme_icon = match self.theme_mode {
             ThemeMode::Dark => IconName::Sun,
             ThemeMode::Light => IconName::Moon,
@@ -1561,7 +2008,7 @@ impl DeskApp {
             .justify_center()
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| {
-                this.activate_sessions_view(window, cx);
+                this.activate_home(window, cx);
             }))
             .child(icon_svg(
                 IconName::BrandMark,
@@ -1569,16 +2016,41 @@ impl DeskApp {
                 Hsla::from(rgb(palette.brand_amber)),
             ));
 
-        let sessions_btn = render_rail_nav_button(
-            "nav-rail-sessions",
-            IconName::Sessions,
-            "세션",
-            sessions_active,
+        let home_btn = render_rail_nav_button(
+            "nav-rail-home",
+            IconName::Sparkles,
+            "홈",
+            home_active,
             None,
             palette,
         )
         .on_click(cx.listener(|this, _, window, cx| {
-            this.activate_sessions_view(window, cx);
+            this.activate_home(window, cx);
+        }));
+
+        let confirm_badge = inbox_rail_badge(confirm_count, palette);
+        let confirm_btn = render_rail_nav_button(
+            "nav-rail-confirm",
+            IconName::Inbox,
+            "확인",
+            confirm_active,
+            confirm_badge,
+            palette,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.switch_session_submode(CenterMode::Confirm, window, cx);
+        }));
+
+        let project_btn = render_rail_nav_button(
+            "nav-rail-projects",
+            IconName::Sessions,
+            "프로젝트",
+            project_active,
+            None,
+            palette,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.activate_project(window, cx);
         }));
 
         let bots_badge = bots_rail_badge(self.bots_estop, self.bots_count, palette);
@@ -1594,29 +2066,42 @@ impl DeskApp {
             this.focus_bots(window, cx);
         }));
 
-        let inbox_badge = inbox_rail_badge(inbox_count, palette);
-        let inbox_btn = render_rail_nav_button(
-            "nav-rail-inbox",
-            IconName::Inbox,
-            "대기함",
-            inbox_active,
-            inbox_badge,
+        let search_btn =
+            render_rail_utility_button("nav-rail-search", IconName::Search, "검색", false, palette)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.task_pane.update(cx, |p, cx| {
+                        p.focus_filter(window, cx);
+                    });
+                    cx.notify();
+                }));
+
+        let settings_btn = render_rail_utility_button(
+            "nav-rail-settings",
+            IconName::Shield,
+            "설정",
+            settings_active,
             palette,
         )
         .on_click(cx.listener(|this, _, window, cx| {
-            this.switch_session_submode(CenterMode::Inbox, window, cx);
+            this.switch_session_submode(CenterMode::Settings, window, cx);
         }));
 
-        let web_btn =
-            render_rail_utility_button("nav-rail-web", IconName::ExternalLink, "웹 열기", palette)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_web_ui(None, cx);
-                }));
+        let web_btn = render_rail_utility_button(
+            "nav-rail-web",
+            IconName::ExternalLink,
+            "웹 열기",
+            false,
+            palette,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_web_ui(None, cx);
+        }));
 
-        let theme_btn = render_rail_utility_button("nav-rail-theme", theme_icon, "테마", palette)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_theme(cx);
-            }));
+        let theme_btn =
+            render_rail_utility_button("nav-rail-theme", theme_icon, "테마", false, palette)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_theme(cx);
+                }));
 
         div()
             .w(px(NAV_RAIL_WIDTH_PX))
@@ -1636,7 +2121,7 @@ impl DeskApp {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(brand_tile)
                     .child(
                         div()
@@ -1645,9 +2130,10 @@ impl DeskApp {
                             .my(px(2.0))
                             .bg(rgba(palette.border_subtle)),
                     )
-                    .child(sessions_btn)
-                    .child(bots_btn)
-                    .child(inbox_btn),
+                    .child(home_btn)
+                    .child(confirm_btn)
+                    .child(project_btn)
+                    .child(bots_btn),
             )
             .child(
                 div()
@@ -1655,7 +2141,9 @@ impl DeskApp {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
+                    .child(search_btn)
+                    .child(settings_btn)
                     .child(web_btn)
                     .child(theme_btn),
             )
@@ -1664,17 +2152,24 @@ impl DeskApp {
     fn render_top_header(
         &self,
         palette: &'static ThemePalette,
-        inbox_count: usize,
+        confirm_count: usize,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let session_title = self.active_session_title(cx);
+        let project_name = self.active_project().map(|p| p.name.as_str());
+        let bot_title = self.bots_pane.read(cx).active_bot_title();
         let context_label = resolve_context_label(
             self.center_mode,
+            project_name,
+            bot_title.as_deref(),
             session_title.as_deref(),
             self.active_session_id.as_deref(),
-            inbox_count,
+            confirm_count,
         );
-        let in_sessions = matches!(self.center_mode, CenterMode::Thread | CenterMode::Terminal);
+        let in_project_or_home = matches!(
+            self.center_mode,
+            CenterMode::Home | CenterMode::Project | CenterMode::Terminal
+        );
         let in_terminal = self.center_mode == CenterMode::Terminal;
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
@@ -1692,21 +2187,6 @@ impl DeskApp {
                     .text_color(rgb(palette.text_primary))
                     .whitespace_nowrap()
                     .child("AgentFlow"),
-            )
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded_full()
-                    .bg(rgb(palette.surface_elevated))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .font_family("Menlo")
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.text_tertiary))
-                    .whitespace_nowrap()
-                    .child("v2"),
             )
             .child(
                 div()
@@ -1729,115 +2209,58 @@ impl DeskApp {
 
         let mut right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
 
-        if in_sessions {
-            let thread_active = self.center_mode == CenterMode::Thread;
-            let term_active = self.center_mode == CenterMode::Terminal;
-
-            let segmented = div()
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .p(px(2.0))
-                .rounded(px(radius::MD))
-                .bg(rgb(palette.surface_sunk))
-                .border_1()
-                .border_color(rgba(palette.border_subtle))
-                .child(
-                    div()
-                        .id("header-mode-thread")
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(radius::SM))
-                        .cursor_pointer()
-                        .bg(if thread_active {
-                            rgb(palette.surface_elevated)
-                        } else {
-                            rgb(palette.surface_sunk)
-                        })
-                        .border_1()
-                        .border_color(if thread_active {
-                            rgba(palette.border_strong)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .text_size(px(11.5))
-                        .font_weight(if thread_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if thread_active {
-                            rgb(palette.text_primary)
-                        } else {
-                            rgb(palette.text_tertiary)
-                        })
-                        .whitespace_nowrap()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_session_submode(CenterMode::Thread, window, cx);
-                        }))
-                        .child(icon_svg(
-                            IconName::Sessions,
-                            13.0,
-                            Hsla::from(if thread_active {
-                                rgb(palette.text_primary)
+        if in_project_or_home {
+            let term_active = in_terminal;
+            let term_fg = if term_active {
+                rgb(palette.text_primary)
+            } else {
+                rgb(palette.text_secondary)
+            };
+            right = right.child(
+                div()
+                    .id("header-mode-terminal")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(9.0))
+                    .py(px(5.0))
+                    .rounded(px(radius::SM))
+                    .cursor_pointer()
+                    .bg(if term_active {
+                        rgb(palette.surface_popover)
+                    } else {
+                        rgb(palette.surface_elevated)
+                    })
+                    .hover(|s| s.bg(rgb(palette.surface_popover)))
+                    .border_1()
+                    .border_color(if term_active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.border_strong)
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(if term_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(term_fg)
+                    .whitespace_nowrap()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let next = if this.center_mode == CenterMode::Terminal {
+                            if this.active_project_id.is_some() {
+                                CenterMode::Project
                             } else {
-                                rgb(palette.text_tertiary)
-                            }),
-                        ))
-                        .child("스레드"),
-                )
-                .child(
-                    div()
-                        .id("header-mode-terminal")
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(radius::SM))
-                        .cursor_pointer()
-                        .bg(if term_active {
-                            rgb(palette.surface_elevated)
+                                CenterMode::Home
+                            }
                         } else {
-                            rgb(palette.surface_sunk)
-                        })
-                        .border_1()
-                        .border_color(if term_active {
-                            rgba(palette.border_strong)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .text_size(px(11.5))
-                        .font_weight(if term_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if term_active {
-                            rgb(palette.text_primary)
-                        } else {
-                            rgb(palette.text_tertiary)
-                        })
-                        .whitespace_nowrap()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_session_submode(CenterMode::Terminal, window, cx);
-                        }))
-                        .child(icon_svg(
-                            IconName::Terminal,
-                            13.0,
-                            Hsla::from(if term_active {
-                                rgb(palette.text_primary)
-                            } else {
-                                rgb(palette.text_tertiary)
-                            }),
-                        ))
-                        .child("터미널"),
-                );
-
-            right = right.child(segmented);
+                            CenterMode::Terminal
+                        };
+                        this.switch_session_submode(next, window, cx);
+                    }))
+                    .child(icon_svg(IconName::Terminal, 13.0, Hsla::from(term_fg)))
+                    .child("터미널"),
+            );
 
             if in_terminal {
                 right = right
@@ -1867,7 +2290,7 @@ impl DeskApp {
                                 12.0,
                                 Hsla::from(rgb(palette.text_primary)),
                             ))
-                            .child("터미널"),
+                            .child("새 탭"),
                     )
                     .child(
                         div()
@@ -1930,7 +2353,7 @@ impl DeskApp {
                     this.toggle_diff_pane(window, cx);
                 }))
                 .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(diff_fg)))
-                .child("변경 사항")
+                .child("Diff · PR")
                 .when(diff_count > 0, |d| {
                     d.child(
                         div()
@@ -2111,78 +2534,936 @@ impl DeskApp {
         pty_tabs
     }
 
+    fn render_home_body(
+        &self,
+        palette: &'static ThemePalette,
+        confirm_count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let project_count = self.projects.len();
+        let working_total: usize = self.projects.iter().map(|p| p.working_count).sum();
+        let merge_ready_total: usize = self.projects.iter().map(|p| p.merge_ready_count).sum();
+        let recent_tasks: Vec<&ProjectTaskItem> = self
+            .projects
+            .iter()
+            .flat_map(|p| p.tasks.iter())
+            .take(4)
+            .collect();
+        let (action_bg, action_fg) = primary_action_style(palette, true);
+
+        let mut summary_strip = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .bg(rgb(palette.surface_card))
+            .border_b_1()
+            .border_color(rgba(palette.border_subtle))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text_primary))
+                                    .child("작업 요약"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(rgb(palette.surface_elevated))
+                                    .border_1()
+                                    .border_color(rgba(palette.border_subtle))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .child(format!("프로젝트 {project_count}")),
+                            )
+                            .when(working_total > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(palette.tint_bg(palette.running))
+                                        .border_1()
+                                        .border_color(palette.tint_border(palette.running))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.running))
+                                        .child(format!("● 작업 중 {working_total}")),
+                                )
+                            })
+                            .when(merge_ready_total > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(palette.tint_bg(palette.done))
+                                        .border_1()
+                                        .border_color(palette.tint_border(palette.done))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.done))
+                                        .child(format!("✓ 머지 준비 {merge_ready_total}")),
+                                )
+                            })
+                            .when(confirm_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .id("home-summary-confirm-pill")
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(palette.tint_bg(palette.needs))
+                                        .border_1()
+                                        .border_color(palette.tint_border(palette.needs))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.needs))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.switch_session_submode(
+                                                CenterMode::Confirm,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(format!("⚠ 확인 {confirm_count}건 →")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("home-new-task-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::SM))
+                            .bg(action_bg)
+                            .text_color(action_fg)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_session_modal(window, cx);
+                            }))
+                            .child(icon_svg(IconName::Plus, 11.0, Hsla::from(action_fg)))
+                            .child("새 작업"),
+                    ),
+            );
+
+        if !recent_tasks.is_empty() {
+            let mut cards_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .overflow_hidden();
+
+            for (ix, task) in recent_tasks.into_iter().enumerate() {
+                let badge = if task.is_card_state {
+                    badge_for_card_state(&task.status_key)
+                } else {
+                    badge_for_session_status(&task.status_key)
+                };
+                let pid = task.project_id.clone();
+                let sid = task.session_id.clone();
+                cards_row = cards_row.child(
+                    div()
+                        .id(("home-work-card", ix))
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .px(px(9.0))
+                        .py(px(7.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.surface_elevated))
+                        .hover(|s| s.bg(rgb(palette.surface_popover)))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_task_in_project_drawer(
+                                pid.clone(),
+                                sid.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(palette.text_tertiary))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(task.project_name.clone()),
+                                )
+                                .child(status_badge(palette, badge)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.text_primary))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(task.title.clone()),
+                        ),
+                );
+            }
+            summary_strip = summary_strip.child(cards_row);
+        }
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(summary_strip)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.thread_pane.clone()),
+            )
+    }
+
+    fn render_project_body(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let project = self.active_project().cloned();
+        let task_count = project.as_ref().map(|p| p.tasks.len()).unwrap_or(0);
+        let chat_active = self.project_tab == ProjectTab::Chat;
+        let tasks_active = self.project_tab == ProjectTab::TasksPr;
+        let (action_bg, action_fg) = primary_action_style(palette, true);
+
+        let tab_bar = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .py(px(8.0))
+            .bg(rgb(palette.surface_card))
+            .border_b_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("project-tab-chat")
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded(px(radius::SM))
+                            .cursor_pointer()
+                            .bg(if chat_active {
+                                rgb(palette.surface_popover)
+                            } else {
+                                rgb(palette.surface_elevated)
+                            })
+                            .hover(|s| s.bg(rgb(palette.surface_popover)))
+                            .border_1()
+                            .border_color(if chat_active {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.border_subtle)
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(if chat_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if chat_active {
+                                rgb(palette.text_primary)
+                            } else {
+                                rgb(palette.text_secondary)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.project_tab = ProjectTab::Chat;
+                                this.thread_pane.read(cx).focus_handle.focus(window);
+                                cx.notify();
+                            }))
+                            .child("대화"),
+                    )
+                    .child(
+                        div()
+                            .id("project-tab-tasks-pr")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded(px(radius::SM))
+                            .cursor_pointer()
+                            .bg(if tasks_active {
+                                rgb(palette.surface_popover)
+                            } else {
+                                rgb(palette.surface_elevated)
+                            })
+                            .hover(|s| s.bg(rgb(palette.surface_popover)))
+                            .border_1()
+                            .border_color(if tasks_active {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.border_subtle)
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(if tasks_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if tasks_active {
+                                rgb(palette.text_primary)
+                            } else {
+                                rgb(palette.text_secondary)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.project_tab = ProjectTab::TasksPr;
+                                cx.notify();
+                            }))
+                            .child("작업 · PR")
+                            .when(task_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(0.5))
+                                        .rounded_full()
+                                        .bg(rgb(palette.surface_sunk))
+                                        .font_family("Menlo")
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(palette.text_secondary))
+                                        .child(task_count.to_string()),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when_some(
+                        project.as_ref().and_then(|p| p.branch.clone()),
+                        |d, branch| {
+                            d.child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.surface_sunk))
+                                    .border_1()
+                                    .border_color(rgba(palette.border_subtle))
+                                    .font_family("Menlo")
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .child(branch),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .id("project-new-task-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(radius::SM))
+                            .bg(action_bg)
+                            .text_color(action_fg)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_session_modal(window, cx);
+                            }))
+                            .child(icon_svg(IconName::Plus, 11.0, Hsla::from(action_fg)))
+                            .child("새 작업"),
+                    ),
+            );
+
+        let content = match self.project_tab {
+            ProjectTab::Chat => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.thread_pane.clone()),
+            ProjectTab::TasksPr => {
+                let tasks = project.map(|p| p.tasks).unwrap_or_default();
+                if tasks.is_empty() {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.0))
+                        .p(px(24.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text_primary))
+                                .child("진행 중인 작업이나 PR이 없습니다"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.text_tertiary))
+                                .child("새 작업을 시작하면 변경 사항과 검증 상태가 이곳에 표시됩니다."),
+                        )
+                } else {
+                    let mut list = div()
+                        .id("project-tasks-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.project_tasks_scroll)
+                        .p(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0));
+
+                    for (ix, task) in tasks.into_iter().enumerate() {
+                        let badge = if task.is_card_state {
+                            badge_for_card_state(&task.status_key)
+                        } else {
+                            badge_for_session_status(&task.status_key)
+                        };
+                        let pid = task.project_id.clone();
+                        let sid = task.session_id.clone();
+                        let is_selected = self
+                            .active_session_id
+                            .as_deref()
+                            .is_some_and(|active| sid.as_deref() == Some(active));
+
+                        list = list.child(
+                            div()
+                                .id(("project-task-row", ix))
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .rounded(px(radius::MD))
+                                .bg(if is_selected {
+                                    rgb(palette.surface_popover)
+                                } else {
+                                    rgb(palette.surface_card)
+                                })
+                                .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                                .border_1()
+                                .border_color(if is_selected {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.border_subtle)
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_task_in_project_drawer(
+                                        pid.clone(),
+                                        sid.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.text_primary))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(task.title),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(palette.text_tertiary))
+                                                .child(task.origin)
+                                                .when_some(task.branch_or_worktree, |d, br| {
+                                                    d.child("·").child(
+                                                        div().font_family("Menlo").child(br),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_shrink_0()
+                                        .child(status_badge(palette, badge))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(palette.text_tertiary))
+                                                .child("Diff · PR →"),
+                                        ),
+                                ),
+                        );
+                    }
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(list)
+                }
+            }
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(tab_bar)
+            .child(content)
+    }
+
+    fn render_settings_body(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let theme_label = match self.theme_mode {
+            ThemeMode::Dark => "다크 모드",
+            ThemeMode::Light => "라이트 모드",
+        };
+        let estop_active = self.bots_estop;
+        let estop_badge = if estop_active {
+            status_pill(palette, "●", "중지됨", StatusTone::Failed)
+        } else {
+            status_pill(palette, "●", "정상", StatusTone::Done)
+        };
+        let diag_open = self.settings_diagnostics_open;
+
+        let web_sections: &[(&str, &str, &str)] = &[
+            ("일반", "앱 기본 환경과 작업 경로", "/settings"),
+            ("프로바이더", "AI 모델과 API 키 설정", "/settings/providers"),
+            ("연결 · 채널", "메신저 및 외부 알림 연동", "/settings/connections"),
+            ("개발 환경", "프로바이더별 도구와 권한 설정", "/settings/developer"),
+            ("사용량", "세션별 사용량과 한도 확인", "/settings/usage"),
+        ];
+
+        let mut web_links_box = div().flex().flex_col().gap(px(6.0));
+        for (ix, (title, desc, suffix)) in web_sections.iter().enumerate() {
+            let suffix_owned = (*suffix).to_string();
+            web_links_box = web_links_box.child(
+                div()
+                    .id(("settings-web-link", ix))
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.surface_elevated))
+                    .hover(|s| s.bg(rgb(palette.surface_popover)))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_web_ui(Some(&suffix_owned), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_primary))
+                                    .child(*title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .child(*desc),
+                            ),
+                    )
+                    .child(icon_svg(
+                        IconName::ExternalLink,
+                        14.0,
+                        Hsla::from(rgb(palette.text_tertiary)),
+                    )),
+            );
+        }
+
+        let mut scroll = div()
+            .id("settings-body-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_scroll)
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(760.0))
+                    .p(px(14.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text_primary))
+                                    .child("화면 테마"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .child(format!("현재 적용: {theme_label}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-toggle-theme")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.surface_elevated))
+                            .hover(|s| s.bg(rgb(palette.surface_popover)))
+                            .border_1()
+                            .border_color(rgba(palette.border_strong))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text_primary))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_theme(cx);
+                            }))
+                            .child("테마 전환"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(760.0))
+                    .p(px(14.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.text_primary))
+                                            .child("비상 정지"),
+                                    )
+                                    .child(estop_badge),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .child("모든 봇의 자동 실행을 즉시 멈추거나 다시 허용합니다."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-toggle-estop")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(radius::SM))
+                            .bg(if estop_active {
+                                rgb(palette.surface_elevated)
+                            } else {
+                                danger_bg
+                            })
+                            .border_1()
+                            .border_color(if estop_active {
+                                rgba(palette.border_strong)
+                            } else {
+                                danger_border
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if estop_active {
+                                rgb(palette.text_primary)
+                            } else {
+                                danger_fg
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.backend.toggle_bots_estop(!estop_active);
+                            }))
+                            .child(if estop_active {
+                                "비상 정지 해제"
+                            } else {
+                                "비상 정지 켜기"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(760.0))
+                    .p(px(14.0))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text_primary))
+                            .child("세부 설정 (웹 콘솔)"),
+                    )
+                    .child(web_links_box),
+            );
+
+        let mut diag_card = div()
+            .w_full()
+            .max_w(px(760.0))
+            .p(px(14.0))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.surface_card))
+            .border_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("settings-diagnostics-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_diagnostics_open = !this.settings_diagnostics_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text_secondary))
+                            .child("고급 · 진단"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.text_tertiary))
+                            .child(if diag_open { "접기 ▾" } else { "펼치기 ▸" }),
+                    ),
+            );
+
+        if diag_open {
+            diag_card = diag_card.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.surface_sunk))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.text_tertiary))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(format!("sync seq: {}", self.last_seq))
+                    .child(format!("ws state: {}", self.last_ws_state))
+                    .child(format!("resync count: {}", self.last_resync_count))
+                    .child(format!(
+                        "server mode: {}",
+                        if self.is_standalone_server {
+                            "standalone"
+                        } else {
+                            "attached"
+                        }
+                    )),
+            );
+        }
+
+        scroll = scroll.child(diag_card);
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(scroll)
+    }
+
     fn render_mode_body(
         &self,
         palette: &'static ThemePalette,
         active_pane: Option<Entity<TerminalPane>>,
+        confirm_count: usize,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        match self.center_mode {
-            CenterMode::Bots => div()
+        let center = match self.center_mode {
+            CenterMode::Home => self.render_home_body(palette, confirm_count, cx),
+            CenterMode::Confirm => div()
                 .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .child(self.bots_pane.clone()),
-            CenterMode::Inbox => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
+                .min_w_0()
+                .h_full()
                 .overflow_hidden()
                 .child(self.inbox_pane.clone()),
-            CenterMode::Thread | CenterMode::Terminal => {
-                let mut center = div()
+            CenterMode::Project => self.render_project_body(palette, cx),
+            CenterMode::Bots => div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(self.bots_pane.clone()),
+            CenterMode::Settings => self.render_settings_body(palette, cx),
+            CenterMode::Terminal => {
+                let mut col = div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
                     .flex_col()
-                    .overflow_hidden();
-
-                if self.center_mode == CenterMode::Terminal {
-                    center = center.child(self.render_terminal_tab_strip(palette, cx));
-                    if let Some(pane) = active_pane {
-                        center = center.child(div().flex_1().min_h_0().w_full().child(pane));
-                    }
-                } else {
-                    center = center.child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(self.thread_pane.clone()),
-                    );
-                }
-
-                let mut row = div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_row()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .w(px(TASK_PANE_WIDTH_PX))
-                            .h_full()
-                            .flex_shrink_0()
-                            .child(self.task_pane.clone()),
-                    )
-                    .child(center);
-
-                if self.show_diff_pane {
-                    row = row.child(
-                        div()
-                            .w(px(DIFF_PANE_WIDTH_PX))
-                            .h_full()
-                            .flex_shrink_0()
-                            .child(self.diff_pane.clone()),
-                    );
+                    .child(self.render_terminal_tab_strip(palette, cx));
+                if let Some(pane) = active_pane {
+                    col = col.child(div().flex_1().min_h_0().w_full().child(pane));
                 }
-
-                row
+                col
             }
+        };
+
+        let show_diff_drawer = self.show_diff_pane
+            && matches!(
+                self.center_mode,
+                CenterMode::Home | CenterMode::Project | CenterMode::Terminal
+            );
+
+        let mut row = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(px(TASK_PANE_WIDTH_PX))
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(self.task_pane.clone()),
+            )
+            .child(center);
+
+        if show_diff_drawer {
+            row = row.child(
+                div()
+                    .w(px(DIFF_PANE_WIDTH_PX))
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(self.diff_pane.clone()),
+            );
         }
+
+        row
     }
 
     fn render_status_bar(&self, palette: &'static ThemePalette) -> gpui::Div {
@@ -2229,7 +3510,7 @@ impl DeskApp {
                     .whitespace_nowrap()
                     .text_size(px(10.5))
                     .text_color(rgb(palette.text_tertiary))
-                    .child("단일 코어 원장 검증됨 · UI는 상태를 임의로 만들지 않습니다"),
+                    .child("로컬 안전 실행 · 변경 사항은 검증 후 반영됩니다"),
             )
             .child(
                 div()
@@ -2238,7 +3519,7 @@ impl DeskApp {
                     .text_size(px(10.0))
                     .text_color(rgb(palette.text_disabled))
                     .whitespace_nowrap()
-                    .child("⌘K 검색 · ⌘N 새 세션 · ⌘6 봇"),
+                    .child("⌘K 검색 · ⌘N 새 작업 · ⌘6 봇"),
             )
     }
 }
@@ -2393,8 +3674,19 @@ fn render_rail_utility_button(
     id: &'static str,
     icon: IconName,
     label: &'static str,
+    active: bool,
     palette: &'static ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
+    let icon_color = if active {
+        rgb(palette.text_primary)
+    } else {
+        rgb(palette.text_tertiary)
+    };
+    let text_color = if active {
+        rgb(palette.text_primary)
+    } else {
+        rgb(palette.text_disabled)
+    };
     div()
         .id(id)
         .w(px(44.0))
@@ -2406,13 +3698,28 @@ fn render_rail_utility_button(
         .justify_center()
         .gap(px(2.0))
         .cursor_pointer()
-        .bg(rgb(palette.surface_sunk))
+        .bg(if active {
+            rgb(palette.surface_elevated)
+        } else {
+            rgb(palette.surface_sunk)
+        })
         .hover(|s| s.bg(rgb(palette.surface_elevated)))
-        .child(icon_svg(icon, 15.0, Hsla::from(rgb(palette.text_tertiary))))
+        .border_1()
+        .border_color(if active {
+            rgba(palette.border_strong)
+        } else {
+            rgba(0x00000000)
+        })
+        .child(icon_svg(icon, 15.0, Hsla::from(icon_color)))
         .child(
             div()
                 .text_size(px(9.0))
-                .text_color(rgb(palette.text_disabled))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(text_color)
                 .whitespace_nowrap()
                 .child(label),
         )
@@ -2454,30 +3761,48 @@ fn is_human_readable_title(candidate: &str, active_session_id: Option<&str>) -> 
 
 fn resolve_context_label(
     mode: CenterMode,
+    project_name: Option<&str>,
+    bot_title: Option<&str>,
     session_title: Option<&str>,
     active_session_id: Option<&str>,
-    inbox_count: usize,
+    confirm_count: usize,
 ) -> String {
     match mode {
-        CenterMode::Bots => "Bot Workspace".to_string(),
-        CenterMode::Inbox => {
-            if inbox_count > 0 {
-                format!("당신 차례 · {inbox_count}건")
+        CenterMode::Home => "홈".to_string(),
+        CenterMode::Confirm => {
+            if confirm_count > 0 {
+                format!("확인 · {confirm_count}건")
             } else {
-                "당신 차례".to_string()
+                "확인".to_string()
             }
         }
-        CenterMode::Thread | CenterMode::Terminal => {
+        CenterMode::Bots => bot_title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("봇")
+            .to_string(),
+        CenterMode::Settings => "설정".to_string(),
+        CenterMode::Project => {
+            if let Some(name) = project_name.map(str::trim).filter(|n| !n.is_empty()) {
+                return name.to_string();
+            }
             if let Some(title) = session_title
                 && is_human_readable_title(title, active_session_id)
             {
                 return title.trim().to_string();
             }
-            if active_session_id.is_some() {
-                "새 세션".to_string()
-            } else {
-                "세션 선택".to_string()
+            "프로젝트".to_string()
+        }
+        CenterMode::Terminal => {
+            if let Some(title) = session_title
+                && is_human_readable_title(title, active_session_id)
+            {
+                return title.trim().to_string();
             }
+            if let Some(name) = project_name.map(str::trim).filter(|n| !n.is_empty()) {
+                return format!("{name} · 터미널");
+            }
+            "터미널".to_string()
         }
     }
 }
@@ -2495,15 +3820,12 @@ fn status_bar_connection_copy(has_error: bool, is_standalone: bool) -> &'static 
 fn should_show_diff_after_load(
     bench_enabled: bool,
     manual_override: Option<bool>,
-    file_count: usize,
+    _file_count: usize,
 ) -> bool {
     if bench_enabled {
         return true;
     }
-    if let Some(manual) = manual_override {
-        return manual;
-    }
-    file_count > 0
+    manual_override.unwrap_or(false)
 }
 
 impl Render for DeskApp {
@@ -2511,6 +3833,11 @@ impl Render for DeskApp {
         if self.pending_modal_focus {
             self.pending_modal_focus = false;
             self.new_session_modal.read(cx).focus_handle.focus(window);
+        }
+        if self.pending_bot_focus {
+            self.pending_bot_focus = false;
+            self.bots_pane
+                .update(cx, |pane, cx| pane.focus_composer(window, cx));
         }
         if let Some(seq) = self.pending_task_ready_seq.take() {
             let bench_ref = self.bench.clone();
@@ -2526,7 +3853,7 @@ impl Render for DeskApp {
         }
         let palette = ThemePalette::for_mode(self.theme_mode);
         let active_pane = self.active_tab().map(|t| t.pane.clone());
-        let inbox_count = self.inbox_pane.read(cx).open_count();
+        let confirm_count = self.inbox_pane.read(cx).actionable_count();
 
         let mut workspace_col = div()
             .flex_1()
@@ -2535,20 +3862,18 @@ impl Render for DeskApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(self.render_top_header(palette, inbox_count, cx));
+            .child(self.render_top_header(palette, confirm_count, cx));
 
         if let Some(err) = self.server_error.clone() {
             workspace_col = workspace_col.child(self.render_server_error_banner(&err, palette, cx));
         }
 
-        workspace_col = workspace_col.child(self.render_mode_body(palette, active_pane, cx));
+        workspace_col =
+            workspace_col.child(self.render_mode_body(palette, active_pane, confirm_count, cx));
 
         let mut root = div()
             .id("desk-app-root")
             .on_action(cx.listener(|this, _: &FocusTasks, window, cx| {
-                if matches!(this.center_mode, CenterMode::Inbox | CenterMode::Bots) {
-                    this.center_mode = this.last_session_mode;
-                }
                 this.task_pane.update(cx, |p, _| {
                     p.filter_focused = false;
                 });
@@ -2556,30 +3881,37 @@ impl Render for DeskApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusThread, window, cx| {
-                this.switch_session_submode(CenterMode::Thread, window, cx);
+                let target = if this.active_project_id.is_some() {
+                    CenterMode::Project
+                } else {
+                    CenterMode::Home
+                };
+                this.project_tab = ProjectTab::Chat;
+                this.switch_session_submode(target, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusTerminal, window, cx| {
                 this.switch_session_submode(CenterMode::Terminal, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusDiff, window, cx| {
-                if matches!(this.center_mode, CenterMode::Inbox | CenterMode::Bots) {
-                    this.center_mode = this.last_session_mode;
+                if !matches!(
+                    this.center_mode,
+                    CenterMode::Home | CenterMode::Project | CenterMode::Terminal
+                ) {
+                    this.center_mode = this.last_workspace_mode;
                 }
                 this.show_diff_pane = true;
                 this.diff_manual_override = Some(true);
+                this.sync_sidebar_selection(cx);
                 this.diff_pane.read(cx).focus_handle.focus(window);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusInbox, window, cx| {
-                this.switch_session_submode(CenterMode::Inbox, window, cx);
+                this.switch_session_submode(CenterMode::Confirm, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusBots, window, cx| {
                 this.focus_bots(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                if matches!(this.center_mode, CenterMode::Inbox | CenterMode::Bots) {
-                    this.center_mode = this.last_session_mode;
-                }
                 this.task_pane.update(cx, |p, cx| {
                     p.focus_filter(window, cx);
                 });
@@ -2617,7 +3949,7 @@ impl Render for DeskApp {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .child(self.render_nav_rail(palette, inbox_count, cx))
+                    .child(self.render_nav_rail(palette, confirm_count, cx))
                     .child(workspace_col),
             )
             .child(self.render_status_bar(palette));
@@ -2762,42 +4094,70 @@ mod tests {
         assert!(!looks_like_uuid("결제 웹훅 재시도"));
 
         assert_eq!(
-            resolve_context_label(CenterMode::Bots, Some("anything"), Some(uuid), 3),
-            "Bot Workspace"
+            resolve_context_label(CenterMode::Home, Some("api-core"), None, None, None, 0),
+            "홈"
         );
         assert_eq!(
-            resolve_context_label(CenterMode::Inbox, None, None, 0),
-            "당신 차례"
+            resolve_context_label(CenterMode::Confirm, None, None, None, None, 0),
+            "확인"
         );
         assert_eq!(
-            resolve_context_label(CenterMode::Inbox, None, None, 2),
-            "당신 차례 · 2건"
+            resolve_context_label(CenterMode::Confirm, None, None, None, None, 2),
+            "확인 · 2건"
         );
         assert_eq!(
-            resolve_context_label(CenterMode::Thread, Some(uuid), Some(uuid), 0),
-            "새 세션"
+            resolve_context_label(CenterMode::Bots, None, Some("보안 봇"), Some(uuid), None, 3),
+            "보안 봇"
+        );
+        assert_eq!(
+            resolve_context_label(CenterMode::Bots, None, None, None, None, 0),
+            "봇"
+        );
+        assert_eq!(
+            resolve_context_label(CenterMode::Settings, None, None, None, None, 0),
+            "설정"
         );
         assert_eq!(
             resolve_context_label(
-                CenterMode::Thread,
+                CenterMode::Project,
+                Some("agentflow-desk"),
+                None,
+                Some(uuid),
+                Some(uuid),
+                0,
+            ),
+            "agentflow-desk"
+        );
+        assert_eq!(
+            resolve_context_label(
+                CenterMode::Project,
+                None,
+                None,
                 Some("/Users/namdoo/.agentflow (pid 1234)"),
                 Some(uuid),
                 0,
             ),
-            "새 세션"
+            "프로젝트"
         );
         assert_eq!(
-            resolve_context_label(CenterMode::Thread, Some("결제 웹훅 정리"), Some(uuid), 0),
+            resolve_context_label(
+                CenterMode::Terminal,
+                Some("agentflow-desk"),
+                None,
+                Some("결제 웹훅 정리"),
+                Some(uuid),
+                0,
+            ),
             "결제 웹훅 정리"
         );
         assert_eq!(
-            resolve_context_label(CenterMode::Terminal, None, None, 0),
-            "세션 선택"
+            resolve_context_label(CenterMode::Terminal, Some("agentflow-desk"), None, None, None, 0),
+            "agentflow-desk · 터미널"
         );
     }
 
     #[test]
-    fn status_bar_and_diff_visibility_rules_match_v2_shell_spec() {
+    fn status_bar_and_diff_visibility_rules_match_adr0005_defaults() {
         assert_eq!(
             status_bar_connection_copy(false, true),
             "준비됨 · 단독 서버"
@@ -2812,9 +4172,45 @@ mod tests {
         assert!(should_show_diff_after_load(true, None, 0));
         assert!(should_show_diff_after_load(true, Some(false), 0));
         assert!(!should_show_diff_after_load(false, None, 0));
-        assert!(should_show_diff_after_load(false, None, 3));
+        assert!(!should_show_diff_after_load(false, None, 3));
         assert!(should_show_diff_after_load(false, Some(true), 0));
         assert!(!should_show_diff_after_load(false, Some(false), 5));
+    }
+
+    #[test]
+    fn adr0005_primary_labels_and_humanized_origins_enforce_copy_firewall() {
+        let primary_labels = [
+            resolve_context_label(CenterMode::Home, None, None, None, None, 0),
+            resolve_context_label(CenterMode::Confirm, None, None, None, None, 0),
+            resolve_context_label(CenterMode::Confirm, None, None, None, None, 1),
+            resolve_context_label(CenterMode::Project, None, None, None, None, 0),
+            resolve_context_label(CenterMode::Bots, None, None, None, None, 0),
+            resolve_context_label(CenterMode::Settings, None, None, None, None, 0),
+            humanize_task_origin("user").to_string(),
+            humanize_task_origin("bot").to_string(),
+            humanize_task_origin("orchestrator").to_string(),
+            humanize_task_origin("af").to_string(),
+        ];
+
+        for copy in primary_labels {
+            let lower = copy.to_ascii_lowercase();
+            for forbidden in [
+                "orchestrator",
+                "run.done",
+                "no_git_sha",
+                "codeden",
+                "soul",
+                "bot workspace",
+                "inspector",
+                "원장",
+                "대기함",
+            ] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "ADR-0005 copy firewall leaked `{forbidden}` in `{copy}`"
+                );
+            }
+        }
     }
 
     #[test]

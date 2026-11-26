@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    ApprovalDecider, ApprovalDecision, BotPatchRequest, BotRunSummary, BotSummary, ConnectionState,
-    DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk,
-    GenUiBlock, Item, ItemStatus, PtyBinding, PtyBindingStore, PtyClient, PtyEvent, RealtimeClient,
-    RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome,
-    StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy,
+    ApprovalDecider, ApprovalDecision, BotChatMessage, BotPatchRequest, BotRunSummary, BotSummary,
+    ConnectionState, DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope,
+    DiscoveredDesk, GenUiBlock, Item, ItemStatus, PtyBinding, PtyBindingStore, PtyClient, PtyEvent,
+    RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot,
+    StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph,
+    WhenBusy,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -30,6 +31,9 @@ pub enum BackendMsg {
     StateError(String),
     RealtimeResynced,
     SelectSession(String),
+    SelectProject(String),
+    NavigateHome,
+    NavigateConfirm,
     SessionTranscriptChanged(String),
     ThreadLoaded {
         session_id: String,
@@ -76,10 +80,12 @@ pub enum BackendMsg {
     BotScopeLoaded {
         bot_id: String,
         runs: Vec<BotRunSummary>,
+        messages: Vec<BotChatMessage>,
         walkthrough: Option<WalkthroughGraph>,
         genui_blocks: Vec<GenUiBlock>,
     },
     BotGenUiBlockChanged(String),
+    BotChatChanged(String),
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
@@ -510,7 +516,7 @@ impl BackendController {
     pub fn decide_inbox(&self, item: InboxItemView, approve: bool) {
         if item.is_af_managed() {
             let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult(Err(
-                "af: inbox items are read-only and governed by af verbs".to_string(),
+                "자동 검증으로 관리되는 항목은 읽기 전용입니다.".to_string(),
             )));
             return;
         }
@@ -551,7 +557,7 @@ impl BackendController {
     pub fn dismiss_inbox(&self, id: String) {
         if id.starts_with("af:") {
             let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult(Err(
-                "af: inbox items are read-only and cannot be dismissed".to_string(),
+                "자동 검증으로 관리되는 항목은 숨길 수 없습니다.".to_string(),
             )));
             return;
         }
@@ -675,8 +681,53 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let result = match client.create_bot_run(&bot_id, &prompt, None).await {
+            let result = match client.send_bot_message(&bot_id, &prompt, None).await {
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                Err(DeskError::HttpStatus { status: 404 | 405, .. }) => {
+                    match client.create_bot_run(&bot_id, &prompt, None).await {
+                        Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn update_bot_approval_mode(
+        &self,
+        bot_id: String,
+        approval_mode: String,
+        autonomy_level: u8,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let patch = BotPatchRequest {
+                approval_mode: Some(approval_mode),
+                autonomy_level: Some(autonomy_level),
+                ..Default::default()
+            };
+            let result = match client.patch_bot(&bot_id, &patch).await {
+                Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+                Err(DeskError::HttpStatus { status: 400, .. }) => {
+                    let fallback = BotPatchRequest {
+                        autonomy_level: Some(autonomy_level),
+                        ..Default::default()
+                    };
+                    match client.patch_bot(&bot_id, &fallback).await {
+                        Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
@@ -785,18 +836,21 @@ async fn fetch_and_emit_bot_scope(
     bot_id: &str,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
-    let (runs_res, walkthrough_res, genui_res) = tokio::join!(
+    let (runs_res, messages_res, walkthrough_res, genui_res) = tokio::join!(
         client.list_bot_runs(bot_id),
+        client.list_bot_messages(bot_id),
         client.get_bot_walkthrough(bot_id),
         client.list_bot_genui(bot_id),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
+    let messages = messages_res.unwrap_or_default();
     let walkthrough = walkthrough_res.ok();
     let genui_blocks = genui_res.unwrap_or_default();
     let _ = tx
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
             runs,
+            messages,
             walkthrough,
             genui_blocks,
         })
@@ -874,6 +928,11 @@ async fn start_realtime_on(
                         Ok(RealtimeNotice::BotGenUiBlock { bot_id, .. }) => {
                             let _ = tx_notices
                                 .send(BackendMsg::BotGenUiBlockChanged(bot_id))
+                                .await;
+                        }
+                        Ok(RealtimeNotice::BotChatUpdated { bot_id, .. }) => {
+                            let _ = tx_notices
+                                .send(BackendMsg::BotChatChanged(bot_id))
                                 .await;
                         }
                         Ok(RealtimeNotice::Resynced { .. }) => {
