@@ -1,0 +1,702 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use desk_protocol::{
+    DeskClient, DeskConfig, DeskError, GENUI_ALLOWED_KINDS, GENUI_FORBIDDEN_KINDS, GenUiBlock,
+    GenUiKind, RealtimeClient, RealtimeNotice, is_forbidden_genui_kind, is_forbidden_submit_label,
+    is_forbidden_title, is_secret_field_hint, parse_bot_genui_ws_event, safe_submit_label,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+use tokio_tungstenite::accept_async;
+use tokio_tungstenite::tungstenite::Message;
+
+const TEST_TOKEN: &str = "install-token-genui-test";
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    target: String,
+    auth: Option<String>,
+    body: Option<Value>,
+}
+
+#[derive(Default)]
+struct MockGenUiServerState {
+    requests: Vec<RecordedRequest>,
+    force_status: Option<(u16, Value)>,
+}
+
+async fn spawn_mock_genui_http_server(state: Arc<Mutex<MockGenUiServerState>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://127.0.0.1:{}", addr.port());
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = state.clone();
+            tokio::spawn(async move {
+                handle_http(stream, st).await;
+            });
+        }
+    });
+
+    url
+}
+
+async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockGenUiServerState>>) {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0].to_string();
+    let target = parts[1].to_string();
+
+    let mut headers = HashMap::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body_bytes).await.is_err() {
+        return;
+    }
+    let parsed_body = if body_bytes.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&body_bytes).ok()
+    };
+
+    let auth = headers.get("authorization").cloned();
+    let mut stream = reader.into_inner();
+
+    let forced = {
+        let mut guard = state.lock().await;
+        guard.requests.push(RecordedRequest {
+            method: method.clone(),
+            target: target.clone(),
+            auth: auth.clone(),
+            body: parsed_body.clone(),
+        });
+        guard.force_status.take()
+    };
+
+    let expected_auth = format!("Bearer {TEST_TOKEN}");
+    if auth.as_deref() != Some(expected_auth.as_str()) {
+        let _ = write_json(
+            &mut stream,
+            401,
+            &json!({ "error": { "code": "unauthorized", "message": "Authentication required" } }),
+        )
+        .await;
+        return;
+    }
+
+    if let Some((status, payload)) = forced {
+        let _ = write_json(&mut stream, status, &payload).await;
+        return;
+    }
+
+    match (method.as_str(), target.as_str()) {
+        ("GET", "/api/bots/bot-research/genui") => {
+            let _ = write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "blocks": [
+                        server_form_public_block(),
+                        server_progress_public_block(),
+                    ]
+                }),
+            )
+            .await;
+        }
+        ("POST", "/api/bots/bot-research/genui/gen_0123456789abcdef0123/submit") => {
+            let _ = write_json(
+                &mut stream,
+                201,
+                &json!({
+                    "blockId": "gen_0123456789abcdef0123",
+                    "approvalId": "apr-genui-99",
+                    "cardId": "apr:apr-genui-99",
+                    "runId": "run-ui-1",
+                    "actionClass": "write_external",
+                    "payloadSha256": "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+                    "policyEpoch": 4,
+                    "expiresAt": "2026-11-27T01:00:00.000Z"
+                }),
+            )
+            .await;
+        }
+        _ => {
+            let _ = write_json(
+                &mut stream,
+                404,
+                &json!({ "error": { "code": "not_found", "message": "not found" } }),
+            )
+            .await;
+        }
+    }
+}
+
+async fn write_json(stream: &mut TcpStream, status: u16, value: &Value) -> std::io::Result<()> {
+    let body = serde_json::to_vec(value).unwrap();
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await
+}
+
+fn server_form_public_block() -> Value {
+    json!({
+        "blockId": "gen_0123456789abcdef0123",
+        "messageId": "genui:gen_0123456789abcdef0123",
+        "activityType": "genui",
+        "runId": "run-ui-1",
+        "status": "open",
+        "createdAt": 1730000000000i64,
+        "updatedAt": 1730000100000i64,
+        "content": {
+            "blockId": "gen_0123456789abcdef0123",
+            "status": "open",
+            "kind": "form",
+            "componentType": "form",
+            "title": "가게 정보를 채워 주세요",
+            "subtitle": "입력 후 승인 카드로 전달됩니다",
+            "submitLabel": "보내기",
+            "fields": [
+                {
+                    "id": "name",
+                    "label": "가게 이름",
+                    "value": "써니 베이커리",
+                    "placeholder": "가게 이름을 입력",
+                    "required": true
+                },
+                {
+                    "id": "about",
+                    "label": "소개",
+                    "value": "",
+                    "placeholder": "한 줄 소개",
+                    "required": false
+                }
+            ],
+            "options": [],
+            "progress": [],
+            "columns": [],
+            "rows": [],
+            "fallback": "가게 정보를 채워 주세요\n가게 이름: 써니 베이커리",
+            "payload": {
+                "fields": [
+                    {
+                        "id": "name",
+                        "label": "가게 이름",
+                        "value": "써니 베이커리",
+                        "placeholder": "가게 이름을 입력",
+                        "required": true
+                    },
+                    {
+                        "id": "about",
+                        "label": "소개",
+                        "value": "",
+                        "placeholder": "한 줄 소개",
+                        "required": false
+                    }
+                ],
+                "options": [],
+                "progressItems": [],
+                "tableHeaders": [],
+                "tableRows": [],
+                "toggles": [],
+                "fallbackText": "가게 정보를 채워 주세요\n가게 이름: 써니 베이커리"
+            }
+        }
+    })
+}
+
+fn server_progress_public_block() -> Value {
+    json!({
+        "blockId": "gen_progress_01",
+        "messageId": "genui:gen_progress_01",
+        "activityType": "genui",
+        "runId": "run-ui-2",
+        "status": "open",
+        "createdAt": 1730000200000i64,
+        "updatedAt": 1730000250000i64,
+        "content": {
+            "blockId": "gen_progress_01",
+            "status": "open",
+            "kind": "progress_group",
+            "componentType": "progress_group",
+            "title": "워커 3명이 나눠 맡았습니다",
+            "fields": [],
+            "options": [],
+            "progress": [
+                { "id": "p1", "label": "소개 페이지", "fraction": 1.0 },
+                { "id": "p2", "label": "상품 사진", "fraction": 0.7 }
+            ],
+            "columns": [],
+            "rows": [],
+            "fallback": "워커 3명이 나눠 맡았습니다",
+            "payload": {
+                "fields": [],
+                "options": [],
+                "progressItems": [
+                    { "label": "소개 페이지", "detail": "메뉴·가격·주문 버튼", "fraction": 1.0 },
+                    { "label": "상품 사진", "detail": "6장 중 4장 보정", "fraction": 0.7 }
+                ],
+                "tableHeaders": [],
+                "tableRows": [],
+                "toggles": [],
+                "fallbackText": "워커 3명이 나눠 맡았습니다"
+            }
+        }
+    })
+}
+
+#[test]
+fn policy_gate_rejects_all_five_forbidden_kinds_and_authority_mimicry() {
+    assert_eq!(GENUI_FORBIDDEN_KINDS.len(), 5);
+    for forbidden in GENUI_FORBIDDEN_KINDS {
+        assert!(is_forbidden_genui_kind(forbidden));
+        assert!(is_forbidden_genui_kind(&format!(
+            "  {}  ",
+            forbidden.to_ascii_uppercase()
+        )));
+
+        let block: GenUiBlock = serde_json::from_value(json!({
+            "blockId": format!("gen_bad_{forbidden}"),
+            "botId": "bot-1",
+            "kind": forbidden,
+            "title": "Spoofed authority widget",
+            "status": "open",
+            "payload": { "fallbackText": "plain text fallback" }
+        }))
+        .unwrap();
+        assert!(block.kind.is_forbidden());
+        assert!(!block.kind.is_allowed());
+        assert!(!block.is_policy_allowed());
+        assert_eq!(block.fallback_text(), "plain text fallback");
+    }
+
+    assert_eq!(GENUI_ALLOWED_KINDS.len(), 6);
+    for allowed in GENUI_ALLOWED_KINDS {
+        assert!(!is_forbidden_genui_kind(allowed));
+        assert!(GenUiKind::from_wire(allowed).is_allowed());
+    }
+
+    for word in [
+        "approve",
+        "Allow",
+        "CONFIRM",
+        "승인",
+        "허용하기",
+        "최종 확인",
+    ] {
+        assert!(is_forbidden_submit_label(word));
+        assert_eq!(safe_submit_label(Some(word)), "보내기");
+    }
+    assert_eq!(safe_submit_label(Some("요청 보내기")), "요청 보내기");
+    assert_eq!(safe_submit_label(None), "보내기");
+
+    assert!(is_forbidden_title("AgentFlow 검증 요약 · ActionDescriptor"));
+    assert!(is_secret_field_hint("비밀번호"));
+    assert!(is_secret_field_hint("API key"));
+    assert!(is_secret_field_hint("OTP"));
+    assert!(!is_secret_field_hint("가게 이름"));
+}
+
+#[test]
+fn parses_all_six_allowed_kinds_from_live_server_payloads() {
+    let form: GenUiBlock = serde_json::from_value(server_form_public_block()).unwrap();
+    assert_eq!(form.kind, GenUiKind::Form);
+    assert!(form.is_policy_allowed());
+    assert_eq!(form.title, "가게 정보를 채워 주세요");
+    assert_eq!(form.fields().len(), 2);
+    assert_eq!(form.fields()[0].id, "name");
+    assert!(form.fields()[0].required);
+
+    let choice: GenUiBlock = serde_json::from_value(json!({
+        "blockId": "gen_choice_1",
+        "status": "open",
+        "content": {
+            "kind": "choice_list",
+            "componentType": "choice_list",
+            "title": "어느 저장소에 넣을까요?",
+            "options": [
+                { "id": "repo-1", "title": "agentflow", "subtitle": "origin/main", "selected": true },
+                { "id": "repo-2", "title": "agentflow-web", "subtitle": "유휴", "selected": false }
+            ],
+            "payload": {
+                "options": [
+                    { "id": "repo-1", "title": "agentflow", "subtitle": "origin/main" },
+                    { "id": "repo-2", "title": "agentflow-web", "subtitle": "유휴" }
+                ]
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(choice.kind, GenUiKind::ChoiceList);
+    assert!(choice.is_policy_allowed());
+    let options = choice.options();
+    assert_eq!(options.len(), 2);
+    assert!(options[0].selected);
+    assert_eq!(options[1].title, "agentflow-web");
+
+    let progress: GenUiBlock = serde_json::from_value(server_progress_public_block()).unwrap();
+    assert_eq!(progress.kind, GenUiKind::ProgressGroup);
+    assert!(progress.is_policy_allowed());
+    let items = progress.progress_items();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id, "p1");
+    assert_eq!(items[0].detail, "메뉴·가격·주문 버튼");
+    assert!(items[0].is_done());
+    assert_eq!(items[1].percent(), 70);
+    assert!(!items[1].is_done());
+
+    let table: GenUiBlock = serde_json::from_value(json!({
+        "blockId": "gen_table_1",
+        "status": "open",
+        "content": {
+            "kind": "table",
+            "componentType": "table",
+            "title": "경쟁사 가격 비교",
+            "columns": ["가게", "크루아상", "식빵"],
+            "rows": [
+                ["A 베이커리", "4,500", "6,000"],
+                ["B 제과", "3,800", "5,500"]
+            ],
+            "payload": {
+                "tableHeaders": ["가게", "크루아상", "식빵"],
+                "tableRows": [
+                    ["A 베이커리", "4,500", "6,000"],
+                    ["B 제과", "3,800", "5,500"]
+                ]
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(table.kind, GenUiKind::Table);
+    assert!(table.is_policy_allowed());
+    assert_eq!(table.table().columns, vec!["가게", "크루아상", "식빵"]);
+    assert_eq!(table.table().rows.len(), 2);
+
+    let preview: GenUiBlock = serde_json::from_value(json!({
+        "blockId": "gen_preview_1",
+        "status": "open",
+        "content": {
+            "kind": "preview_card",
+            "componentType": "preview_card",
+            "title": "써니 베이커리",
+            "payload": {
+                "previewTitle": "써니 베이커리",
+                "previewSubtitle": "매일 아침 굽는 빵 · 픽업 주문",
+                "previewUrl": "https://sunnybakery.example",
+                "previewLive": true
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(preview.kind, GenUiKind::PreviewCard);
+    assert!(preview.is_policy_allowed());
+    let prev = preview.preview();
+    assert_eq!(prev.title, "써니 베이커리");
+    assert_eq!(
+        prev.subtitle.as_deref(),
+        Some("매일 아침 굽는 빵 · 픽업 주문")
+    );
+    assert!(prev.live);
+    assert!(prev.has_safe_url());
+
+    let toggles: GenUiBlock = serde_json::from_value(json!({
+        "blockId": "gen_toggle_1",
+        "status": "open",
+        "content": {
+            "kind": "toggle_group",
+            "componentType": "toggle_group",
+            "title": "내 루틴",
+            "payload": {
+                "toggles": [
+                    { "id": "t1", "label": "아침 브리핑", "schedule": "평일 08:30", "enabled": true },
+                    { "id": "t2", "label": "주간 보고", "schedule": "매주 월 09:00", "enabled": false }
+                ]
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(toggles.kind, GenUiKind::ToggleGroup);
+    assert!(toggles.is_policy_allowed());
+    let toggle_items = toggles.toggles();
+    assert_eq!(toggle_items.len(), 2);
+    assert_eq!(toggle_items[0].schedule, "평일 08:30");
+    assert!(toggle_items[0].enabled);
+    assert!(!toggle_items[1].enabled);
+}
+
+#[tokio::test]
+async fn list_and_submit_bot_genui_round_trip_matches_server_routes() {
+    let state = Arc::new(Mutex::new(MockGenUiServerState::default()));
+    let base_url = spawn_mock_genui_http_server(state.clone()).await;
+    let client = DeskClient::new(DeskConfig::new(&base_url, TEST_TOKEN).unwrap()).unwrap();
+
+    let blocks = client.list_bot_genui("bot-research").await.unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].block_id, "gen_0123456789abcdef0123");
+    assert_eq!(blocks[0].bot_id, "bot-research");
+    assert_eq!(blocks[0].kind, GenUiKind::Form);
+    assert_eq!(blocks[1].kind, GenUiKind::ProgressGroup);
+
+    let submit = client
+        .submit_bot_genui(
+            "bot-research",
+            "gen_0123456789abcdef0123",
+            json!({ "name": "써니 베이커리", "about": "매일 아침 굽는 빵" }),
+        )
+        .await
+        .unwrap();
+    assert!(submit.ok);
+    assert_eq!(submit.block_id, "gen_0123456789abcdef0123");
+    assert_eq!(submit.approval_id, "apr-genui-99");
+    assert_eq!(submit.card_id, "apr:apr-genui-99");
+    assert_eq!(submit.status, "submitted");
+    assert_eq!(submit.action_class.as_deref(), Some("write_external"));
+    assert_eq!(submit.policy_epoch, Some(4));
+
+    let reqs = state.lock().await.requests.clone();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].target, "/api/bots/bot-research/genui");
+    assert_eq!(
+        reqs[0].auth.as_deref(),
+        Some(format!("Bearer {TEST_TOKEN}").as_str())
+    );
+    assert_eq!(reqs[1].method, "POST");
+    assert_eq!(
+        reqs[1].target,
+        "/api/bots/bot-research/genui/gen_0123456789abcdef0123/submit"
+    );
+    assert_eq!(
+        reqs[1].body,
+        Some(json!({
+            "values": {
+                "name": "써니 베이커리",
+                "about": "매일 아침 굽는 빵"
+            }
+        }))
+    );
+
+    let bad_values = client
+        .submit_bot_genui("bot-research", "gen_1", json!(["not-an-object"]))
+        .await;
+    assert!(matches!(bad_values, Err(DeskError::InvalidConfig(_))));
+
+    let bad_bot = client.list_bot_genui("..").await;
+    assert!(matches!(bad_bot, Err(DeskError::InvalidConfig(_))));
+
+    state.lock().await.force_status = Some((
+        409,
+        json!({ "error": { "code": "E_ESTOP", "message": "E-Stop active" } }),
+    ));
+    let estop_err = client
+        .submit_bot_genui("bot-research", "gen_0123456789abcdef0123", json!({}))
+        .await;
+    assert!(matches!(
+        estop_err,
+        Err(DeskError::HttpStatus { status: 409, .. })
+    ));
+}
+
+#[test]
+fn parses_bot_genui_ws_event_and_ignores_other_bot_events() {
+    let raw = json!({
+        "type": "bot.genui_block",
+        "payload": {
+            "blockId": "gen_ws_42",
+            "botId": "bot-studio",
+            "runId": "run-77",
+            "status": "open",
+            "content": {
+                "kind": "choice_list",
+                "title": "형식을 골라 주세요",
+                "options": [
+                    { "id": "a", "title": "카드뉴스 5장", "subtitle": "SNS용", "selected": true }
+                ]
+            },
+            "updatedAt": "2026-11-26T15:30:00.000Z"
+        },
+        "ts": "2026-11-26T15:30:00.000Z"
+    });
+    let parsed = parse_bot_genui_ws_event(&raw).expect("should parse bot.genui_block");
+    assert_eq!(parsed.bot_id, "bot-studio");
+    assert_eq!(parsed.block_id, "gen_ws_42");
+    assert_eq!(parsed.run_id.as_deref(), Some("run-77"));
+
+    let block = parsed.to_block();
+    assert_eq!(block.kind, GenUiKind::ChoiceList);
+    assert_eq!(block.title, "형식을 골라 주세요");
+    assert_eq!(block.options().len(), 1);
+
+    let other = json!({
+        "type": "bot.status_changed",
+        "payload": { "botId": "bot-studio", "state": "RUNNING" }
+    });
+    assert!(parse_bot_genui_ws_event(&other).is_none());
+}
+
+#[tokio::test]
+async fn realtime_client_emits_bot_genui_block_notice_on_ws_bot_event() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut reader = BufReader::new(stream);
+        let mut req_line = String::new();
+        let _ = reader.read_line(&mut req_line).await;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" || line == "\n"
+            {
+                break;
+            }
+        }
+        let mut stream = reader.into_inner();
+        let _ = write_json(
+            &mut stream,
+            200,
+            &json!({
+                "seq": 1,
+                "serverVersion": "test",
+                "generatedAt": "2026-11-26T15:00:00.000Z",
+                "projects": [],
+                "sessions": [],
+                "inbox": [],
+                "runner": { "state": "connected", "providers": [] },
+                "runners": []
+            }),
+        )
+        .await;
+
+        let Ok((ws_tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = accept_async(ws_tcp).await else {
+            return;
+        };
+        let _ = ws
+            .send(Message::Text(
+                json!({
+                    "type": "hello",
+                    "protocolVersion": 1,
+                    "serverVersion": "test",
+                    "seq": 1
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        let _ = ws.next().await;
+
+        let _ = ws
+            .send(Message::Text(
+                json!({
+                    "type": "bot_event",
+                    "event": {
+                        "type": "bot.status_changed",
+                        "payload": { "botId": "bot-1", "state": "RUNNING" },
+                        "ts": "2026-11-26T15:00:01.000Z"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+
+        let _ = ws
+            .send(Message::Text(
+                json!({
+                    "type": "bot_event",
+                    "event": {
+                        "type": "bot.genui_block",
+                        "payload": {
+                            "blockId": "gen_live_77",
+                            "botId": "bot-research",
+                            "runId": "run-live-1",
+                            "status": "open",
+                            "content": { "kind": "form", "title": "실시간 폼" },
+                            "updatedAt": "2026-11-26T15:00:02.000Z"
+                        },
+                        "ts": "2026-11-26T15:00:02.000Z"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let client = DeskClient::new(DeskConfig::new(&base_url, TEST_TOKEN).unwrap()).unwrap();
+    let handle = RealtimeClient::new(client).start().await.unwrap();
+    let mut notices = handle.subscribe_notices();
+
+    let received = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match notices.recv().await {
+                Ok(RealtimeNotice::BotGenUiBlock { bot_id, block_id }) => {
+                    break (bot_id, block_id);
+                }
+                Ok(_) => continue,
+                Err(err) => panic!("notice stream ended unexpectedly: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for BotGenUiBlock notice");
+
+    assert_eq!(received.0, "bot-research");
+    assert_eq!(received.1, "gen_live_77");
+    handle.shutdown().await;
+}

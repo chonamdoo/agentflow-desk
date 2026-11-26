@@ -33,14 +33,33 @@ impl Default for RealtimeOptions {
 /// Discrete notification emitted when `/ws` state changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RealtimeNotice {
-    SnapshotLoaded { seq: u64 },
-    EventsApplied { last_seq: u64, count: usize },
-    SessionTranscriptChanged { session_id: String },
-    InboxUpdated { open_count: usize },
-    Resynced { reason: ResyncReason, seq: u64 },
+    SnapshotLoaded {
+        seq: u64,
+    },
+    EventsApplied {
+        last_seq: u64,
+        count: usize,
+    },
+    SessionTranscriptChanged {
+        session_id: String,
+    },
+    InboxUpdated {
+        open_count: usize,
+    },
+    Resynced {
+        reason: ResyncReason,
+        seq: u64,
+    },
     RunnerUpdated,
+    BotGenUiBlock {
+        bot_id: String,
+        block_id: String,
+    },
     ConnectionChanged(ConnectionState),
-    ServerError { code: Option<String>, message: String },
+    ServerError {
+        code: Option<String>,
+        message: String,
+    },
 }
 
 /// Handle controlling a running `/ws` synchronization task.
@@ -380,8 +399,15 @@ impl RealtimeLoop {
                     message: error.message,
                 });
             }
+            WsServerMessage::BotEvent { event } => {
+                if let Some(genui_event) = crate::genui::parse_bot_genui_ws_event(&event) {
+                    let _ = self.notice_tx.send(RealtimeNotice::BotGenUiBlock {
+                        bot_id: genui_event.bot_id,
+                        block_id: genui_event.block_id,
+                    });
+                }
+            }
             WsServerMessage::Update { .. }
-            | WsServerMessage::BotEvent { .. }
             | WsServerMessage::Pong { .. }
             | WsServerMessage::Unknown => {}
         }
