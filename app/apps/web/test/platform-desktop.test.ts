@@ -1,21 +1,31 @@
-import type { CodedenDesktopApi, DesktopNotification } from "@codeden/contracts";
+import type {
+  CodedenDesktopApi,
+  DesktopNotification,
+  DesktopRemoteDisconnect,
+} from "@codeden/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { updateModeHelp } from "@/components/settings/update-mode";
 import { canUpdate } from "@/components/shell/update-banner";
 import { selectPlatform } from "@/lib/platform";
 
 /** A stand-in for the desktop app's preload bridge. */
-function fakeDesktop() {
+function fakeDesktop(overrides?: {
+  remoteAttach?: boolean;
+  remoteDisconnect?: DesktopRemoteDisconnect | null;
+}) {
   const clickListeners: Array<(tag: string) => void> = [];
   const navigateListeners: Array<(path: string) => void> = [];
+  const disconnectListeners: Array<(info: DesktopRemoteDisconnect | null) => void> = [];
   const notified: DesktopNotification[] = [];
   const api: CodedenDesktopApi = {
     info: async () => ({
       version: "0.1.1",
       platform: "win32",
       packaged: true,
-      ownsServer: true,
+      ownsServer: !overrides?.remoteAttach,
       launchAtLoginSupported: true,
+      remoteAttach: overrides?.remoteAttach,
+      remoteDisconnect: overrides?.remoteDisconnect,
       firstRunAf: {
         stateRoot: "/tmp/state",
         currentLink: "/tmp/state/install/current",
@@ -36,6 +46,10 @@ function fakeDesktop() {
       navigateListeners.push(l);
       return () => {};
     },
+    onRemoteDisconnect: (l) => {
+      disconnectListeners.push(l);
+      return () => {};
+    },
   };
   return {
     api,
@@ -45,6 +59,9 @@ function fakeDesktop() {
     },
     navigate: (path: string) => {
       for (const l of navigateListeners) l(path);
+    },
+    emitDisconnect: (info: DesktopRemoteDisconnect | null) => {
+      for (const l of disconnectListeners) l(info);
     },
   };
 }
@@ -105,6 +122,25 @@ describe("platform selection (§13)", () => {
     p.onNavigate((path) => seen.push(path));
     desktop.navigate("/sessions/s1");
     expect(seen).toEqual(["/sessions/s1"]);
+  });
+
+  it("exposes remote attach and remote disconnect state from desktop preload", async () => {
+    const disconnect: DesktopRemoteDisconnect = {
+      reason: "ssh_exit",
+      exitCode: 255,
+      signal: null,
+      lastSeenAt: "2026-11-27T08:05:00.000Z",
+      bannerText: "연결 끊김 — 08:05:00 기준",
+    };
+    const desktop = fakeDesktop({ remoteAttach: true, remoteDisconnect: disconnect });
+    const p = selectPlatform({ codedenDesktop: desktop.api });
+    expect(await p.remoteAttach()).toBe(true);
+    expect(await p.remoteDisconnect()).toEqual(disconnect);
+    const seen: Array<DesktopRemoteDisconnect | null> = [];
+    p.onRemoteDisconnect((info) => seen.push(info));
+    desktop.emitDisconnect(disconnect);
+    desktop.emitDisconnect(null);
+    expect(seen).toEqual([disconnect, null]);
   });
 });
 

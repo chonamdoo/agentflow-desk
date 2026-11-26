@@ -99,6 +99,7 @@ public struct KindTag: View {
 /// Selectable filter chip (보드 필터, 알림함 필터, Unified/Split). 44pt tall hit area.
 public struct FilterChip: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let title: String
     private let count: Int?
     private let glyph: DsGlyph?
@@ -115,7 +116,11 @@ public struct FilterChip: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        Button(action: action) {
+        Button {
+            withAnimation(reduceMotion ? nil : AgentFlowMotion.spring) {
+                action()
+            }
+        } label: {
             HStack(spacing: 5) {
                 if let glyph {
                     DsGlyphView(glyph, size: 13)
@@ -136,7 +141,8 @@ public struct FilterChip: View {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePillButtonStyle())
+        .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: isSelected)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
@@ -334,6 +340,7 @@ public struct ResultButton: View {
 
 public struct AgentFlowTabBar: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let selection: AppTab
     private let confirmationsBadgeCount: Int
     private let onSelect: (AppTab) -> Void
@@ -355,7 +362,9 @@ public struct AgentFlowTabBar: View {
                 let selected = tab == selection
                 let badgeCount = tab == .confirmations ? confirmationsBadgeCount : 0
                 Button {
-                    onSelect(tab)
+                    withAnimation(reduceMotion ? nil : AgentFlowMotion.spring) {
+                        onSelect(tab)
+                    }
                 } label: {
                     VStack(spacing: 4) {
                         ZStack(alignment: .topTrailing) {
@@ -377,7 +386,8 @@ public struct AgentFlowTabBar: View {
                     .frame(maxWidth: .infinity, minHeight: 50)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactilePillButtonStyle())
+                .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: selected)
                 .accessibilityLabel(badgeCount > 0 ? "\(tab.title), \(badgeCount)건" : tab.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }

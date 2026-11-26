@@ -8,10 +8,10 @@ use gpui::{
     UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::composer::ComposerBuffer;
+use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
-    status_badge,
+    radius, status_badge, top_highlight_hairline,
 };
 
 actions!(desk_new_session, [NewSessionPaste]);
@@ -144,6 +144,7 @@ pub struct NewSessionModal {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub state: NewSessionState,
+    cursor_blink: CursorBlink,
     input_bounds: Option<Bounds<Pixels>>,
     input_caret_x: Option<Pixels>,
     on_submit: SubmitSessionHandler,
@@ -162,6 +163,7 @@ impl NewSessionModal {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             state,
+            cursor_blink: CursorBlink::default(),
             input_bounds: None,
             input_caret_x: None,
             on_submit,
@@ -185,19 +187,26 @@ impl NewSessionModal {
         // Printable text (ASCII, Space, Korean IME) must flow solely through
         // `EntityInputHandler`; forwarding `key_char` here breaks Hangul composition.
         let ks = &event.keystroke;
-        if ks.modifiers.platform {
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             return;
         }
         match ks.key.as_str() {
             "escape" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 self.state.composer.unmark_text();
                 (self.on_close)();
                 cx.stop_propagation();
                 cx.notify();
             }
             "enter" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 if ks.modifiers.shift {
                     self.state.composer.insert_newline();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else {
                     self.submit(cx);
                 }
@@ -205,34 +214,58 @@ impl NewSessionModal {
                 cx.notify();
             }
             "backspace" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 if self.state.composer.backspace() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
             }
             "delete" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 if self.state.composer.delete() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
             }
             "left" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 self.state.composer.move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
             "right" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 self.state.composer.move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
             "home" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 self.state.composer.move_home();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
             "end" => {
+                if self.state.composer.is_composing() {
+                    return;
+                }
                 self.state.composer.move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -243,11 +276,13 @@ impl NewSessionModal {
     fn on_paste(&mut self, _: &NewSessionPaste, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.state.composer.replace_text_in_range(None, &text);
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
     }
 
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -305,6 +340,7 @@ impl EntityInputHandler for NewSessionModal {
         cx: &mut Context<Self>,
     ) {
         self.state.composer.replace_text_in_range(range_utf16, text);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -319,6 +355,7 @@ impl EntityInputHandler for NewSessionModal {
         self.state
             .composer
             .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -520,6 +557,13 @@ fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
 impl Render for NewSessionModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        let submitting = self.state.submitting;
+        let caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            is_focused && !submitting && window.is_window_active(),
+            cx,
+        );
         let palette = ThemePalette::for_mode(self.theme_mode);
         let project_label = self
             .state
@@ -539,20 +583,24 @@ impl Render for NewSessionModal {
 
         let mut card = div()
             .id("new-session-modal")
+            .relative()
+            .overflow_hidden()
             .key_context("NewSessionModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w(px(640.0))
-            .rounded_2xl()
+            .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
             .p_5()
             .flex()
             .flex_col()
             .gap_3p5()
+            .child(top_highlight_hairline(palette, true))
             .child(
                 div()
                     .flex()
@@ -568,13 +616,13 @@ impl Render for NewSessionModal {
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("새 세션 · New Session"),
+                                    .child("새 작업 시작"),
                             )
                             .child(status_badge(
                                 palette,
                                 StatusBadgeSpec {
                                     glyph: "+",
-                                    label: "Cmd+N",
+                                    label: crate::theme::SHORTCUT_NEW_SESSION_HINT,
                                     tone: StatusTone::Idle,
                                 },
                             )),
@@ -687,7 +735,7 @@ impl Render for NewSessionModal {
                         text: self.state.composer.text().to_string(),
                         selected: self.state.composer.selected_range(),
                         marked: self.state.composer.marked_range(),
-                        focused: is_focused,
+                        focused: caret_visible,
                     }),
             );
 

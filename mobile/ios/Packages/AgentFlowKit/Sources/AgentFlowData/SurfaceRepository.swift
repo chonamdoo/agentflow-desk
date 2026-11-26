@@ -102,7 +102,7 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         var visual: [VisualEvidenceItem] = []
         let qa: QaEvidenceListDTO = try await apiClient.get(
             baseURL: profile.baseURL,
-            path: "/api/harness-progress/qa-evidence",
+            path: "/api/qa-evidence",
             queryItems: [URLQueryItem(name: "runId", value: run)],
             bearerToken: token
         )

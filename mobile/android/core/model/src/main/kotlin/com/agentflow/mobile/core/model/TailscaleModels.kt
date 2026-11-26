@@ -1,5 +1,7 @@
 package com.agentflow.mobile.core.model
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
@@ -16,6 +18,7 @@ enum class TailscaleTransportKind(val labelKo: String) {
     LAN_FALLBACK("로컬 LAN"),
 }
 
+@Immutable
 @Serializable
 data class HostProfile(
     val id: String,
@@ -28,8 +31,10 @@ data class HostProfile(
     val scope: String = "mobile:standard",
     val agUiTemplate: String = "/api/ag-ui/bots/{botId}/stream",
     val isActive: Boolean = false,
+    val pairedAtEpochMs: Long = 0L,
 )
 
+@Immutable
 @Serializable
 data class PairingPayload(
     val primaryBaseUrl: String,
@@ -44,6 +49,7 @@ data class PairingPayload(
     val isExchangeCode: Boolean,
 )
 
+@Immutable
 @Serializable
 data class HostProbeResult(
     val reachable: Boolean,
@@ -52,6 +58,7 @@ data class HostProbeResult(
     val errorMessage: String? = null,
 )
 
+@Immutable
 @Serializable
 data class VpnTransportState(
     val vpnInterfaceActive: Boolean = false,
@@ -59,13 +66,17 @@ data class VpnTransportState(
     val activeTransportLabel: String = "연결 확인 중",
 )
 
+@Stable
 sealed interface HostValidationResult {
+    @Immutable
     data class Valid(
         val normalizedBaseUrl: String,
         val host: String,
         val transportKind: TailscaleTransportKind,
+        val port: Int = 443,
     ) : HostValidationResult
 
+    @Immutable
     data class Invalid(val reason: String) : HostValidationResult
 }
 
@@ -149,7 +160,7 @@ object TailscaleHostValidator {
         val candidate = if (trimmed.contains("://")) {
             trimmed
         } else {
-            val bareHost = trimmed.substringBefore(":").substringBefore("/")
+            val bareHost = extractBareHost(trimmed)
             val scheme = if (isLoopbackHost(bareHost)) {
                 "http"
             } else if (requiresBearerAuth || isMagicDnsHost(bareHost)) {
@@ -157,7 +168,8 @@ object TailscaleHostValidator {
             } else {
                 "http"
             }
-            "$scheme://$trimmed"
+            val authorityAndPath = bracketBareIpv6IfNeeded(trimmed)
+            "$scheme://$authorityAndPath"
         }
 
         val uri = runCatching { URI(candidate) }.getOrElse {
@@ -184,6 +196,11 @@ object TailscaleHostValidator {
             return HostValidationResult.Invalid("인증 토큰(Bearer)을 사용하는 원격 호스트는 HTTPS를 사용해야 합니다")
         }
 
+        val resolvedPort = when {
+            uri.port != -1 -> uri.port
+            scheme == "https" -> 443
+            else -> 80
+        }
         val portPart = when {
             uri.port == -1 -> ""
             scheme == "https" && uri.port == 443 -> ""
@@ -194,7 +211,38 @@ object TailscaleHostValidator {
             normalizedBaseUrl = "$scheme://$host$portPart",
             host = host,
             transportKind = kind,
+            port = resolvedPort,
         )
+    }
+
+    internal fun extractBareHost(rawInput: String): String {
+        val authority = rawInput.substringBefore("/")
+        if (authority.startsWith("[")) {
+            val closing = authority.indexOf(']')
+            if (closing > 0) {
+                return authority.substring(1, closing)
+            }
+        }
+        val firstColon = authority.indexOf(':')
+        val lastColon = authority.lastIndexOf(':')
+        if (firstColon >= 0 && firstColon != lastColon) {
+            return authority
+        }
+        return if (firstColon >= 0) authority.substring(0, firstColon) else authority
+    }
+
+    private fun bracketBareIpv6IfNeeded(rawInput: String): String {
+        val slashIndex = rawInput.indexOf('/')
+        val authority = if (slashIndex >= 0) rawInput.substring(0, slashIndex) else rawInput
+        val remainder = if (slashIndex >= 0) rawInput.substring(slashIndex) else ""
+        if (authority.startsWith("[")) return rawInput
+        val firstColon = authority.indexOf(':')
+        val lastColon = authority.lastIndexOf(':')
+        return if (firstColon >= 0 && firstColon != lastColon) {
+            "[$authority]$remainder"
+        } else {
+            rawInput
+        }
     }
 
     private fun parseIpv4Octets(host: String): IntArray? {
@@ -209,8 +257,11 @@ object TailscaleHostValidator {
     }
 }
 
+@Stable
 sealed interface PairingParseResult {
+    @Immutable
     data class Success(val payload: PairingPayload) : PairingParseResult
+    @Immutable
     data class Failure(val reason: String) : PairingParseResult
 }
 
@@ -306,8 +357,9 @@ object PairingUriParser {
         }
 
         val validatedLan = lanHost?.takeIf { it.isNotBlank() }?.let { candidate ->
-            when (val res = TailscaleHostValidator.validateEndpoint(candidate, requiresBearerAuth = true)) {
-                is HostValidationResult.Valid -> res.normalizedBaseUrl
+            when (val res = TailscaleHostValidator.validateEndpoint(candidate, requiresBearerAuth = false)) {
+                is HostValidationResult.Valid ->
+                    res.normalizedBaseUrl.takeIf { res.transportKind == TailscaleTransportKind.LAN_FALLBACK }
                 is HostValidationResult.Invalid -> null
             }
         }

@@ -70,11 +70,11 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         fetchChannelTickets(signal),
       ]);
       if (signal?.aborted) return;
-      setConnectors(connectorData.connectors);
-      setRecentEvents(connectorData.recentEvents);
-      setPairings(pairingData.pairings);
-      setPending(pairingData.pending);
-      setTickets(ticketData.tickets);
+      setConnectors(Array.isArray(connectorData.connectors) ? connectorData.connectors : []);
+      setRecentEvents(Array.isArray(connectorData.recentEvents) ? connectorData.recentEvents : []);
+      setPairings(Array.isArray(pairingData.pairings) ? pairingData.pairings : []);
+      setPending(Array.isArray(pairingData.pending) ? pairingData.pending : []);
+      setTickets(Array.isArray(ticketData.tickets) ? ticketData.tickets : []);
     } catch (error) {
       if (signal?.aborted) return;
       setLoadError(error instanceof Error ? error.message : translateGlobal("channels.loadError"));

@@ -668,6 +668,66 @@ describe("CD-3 end-to-end boot-hold server behavior, queued session DB, 409 guar
       error: { code: "host_boot_hold" },
     });
 
+    const botMsgRes = await fetch(`${server.url}/api/bots/bot-1/messages`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: "message bot" }),
+    });
+    expect(botMsgRes.status).toBe(409);
+    expect(await botMsgRes.json()).toMatchObject({
+      error: { code: "host_boot_hold" },
+    });
+
+    const sendQueuedSessionRes = await fetch(`${server.url}/api/sessions/sess-queued-1/messages`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ input: { text: "resume existing session" } }),
+    });
+    expect(sendQueuedSessionRes.status).toBe(409);
+    expect(await sendQueuedSessionRes.json()).toMatchObject({
+      error: { code: "host_boot_hold" },
+    });
+
+    const compactSessionRes = await fetch(`${server.url}/api/sessions/sess-queued-1/compact`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    expect(compactSessionRes.status).toBe(409);
+    expect(await compactSessionRes.json()).toMatchObject({
+      error: { code: "host_boot_hold" },
+    });
+
+    const sendNowRes = await fetch(
+      `${server.url}/api/sessions/sess-queued-1/queue/msg-1/send-now`,
+      {
+        method: "POST",
+        headers: authHeaders,
+      },
+    );
+    expect(sendNowRes.status).toBe(409);
+    expect(await sendNowRes.json()).toMatchObject({
+      error: { code: "host_boot_hold" },
+    });
+
+    const orchestratorMsgRes = await fetch(
+      `${server.url}/api/orchestration/orchestrator/messages`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ input: { text: "wake orchestrator" } }),
+      },
+    );
+    expect(orchestratorMsgRes.status).toBe(409);
+    expect(await orchestratorMsgRes.json()).toMatchObject({
+      error: { code: "host_boot_hold" },
+    });
+
+    const stopSessionRes = await fetch(`${server.url}/api/sessions/sess-queued-1/stop`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    expect(stopSessionRes.status).not.toBe(409);
+
     const abortRes = await fetch(`${server.url}/api/af/abort-run`, {
       method: "POST",
       headers: authHeaders,

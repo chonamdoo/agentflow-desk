@@ -4,6 +4,7 @@ import type { AfLegacyRouteGuard } from "./af/legacy-guard";
 import type { AfPrObserver } from "./af/pr-observer";
 import type { AfBoardAllSnapshot, ProjectionDb } from "./af/projection-db";
 import type { Projector } from "./af/projector";
+import type { PublishCredentialConfig } from "./af/publish-credential";
 import type { AfInvokerLike } from "./af/routes-table";
 import type { AfdeskFlagOverrides } from "./afdesk-flags";
 import type { BotPlatformWiring } from "./bots/p45-wiring/adapters";
@@ -22,7 +23,13 @@ import type { SshAttachManager } from "./network/ssh-attach";
 import type { TailscaleServeAdapterOptions } from "./network/tailscale";
 import type { TailscaleMobileManager } from "./network/tailscale-mobile";
 import type { HomePaths } from "./paths";
-import type { QaP0Executor, QaP0LocalRunner, QaService, QaSuiteCatalog } from "./qa";
+import type {
+  QaNodeLeaseManager,
+  QaP0Executor,
+  QaP0LocalRunner,
+  QaService,
+  QaSuiteCatalog,
+} from "./qa";
 import type { createApi } from "./routes/api";
 import type { RunnerClient } from "./runner/client";
 import type { RunnerHub } from "./runner/hub";
@@ -172,6 +179,7 @@ export interface StartServerOptions {
     executor?: QaP0Executor;
     catalog?: QaSuiteCatalog;
     appQaSha?: string;
+    leaseTtlMs?: number;
   };
   host?: {
     modeFile?: string;
@@ -179,6 +187,7 @@ export interface StartServerOptions {
     resumeHelper?: HostResumeHelper;
     hostctlBin?: string;
   };
+  publishCredential?: PublishCredentialConfig;
   testMode?: boolean;
   log?: (message: string) => void;
 }
@@ -213,6 +222,7 @@ export interface RunningServer {
   projector?: Projector;
   qaService?: QaService;
   qaRunner?: QaP0LocalRunner;
+  qaNodeLease?: QaNodeLeaseManager;
   broadcastResync?: (
     reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",
   ) => void;

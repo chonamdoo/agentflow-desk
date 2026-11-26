@@ -171,11 +171,16 @@ function InboxInspector({
         ]
       : [];
 
+  const isNeedsAttention = spec?.tone === "needs" && item?.status === "open";
+
   return (
     <section
       data-testid="inbox-inspector"
       aria-label={t("inbox.inspectorTitle")}
-      className="space-y-4 rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1)] xl:sticky xl:top-5"
+      className={cn(
+        "ds-drawer-enter space-y-4 rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))] p-4 xl:sticky xl:top-5",
+        isNeedsAttention ? "ds-amber-rim" : "ds-lift-2",
+      )}
     >
       <div className="flex items-center justify-between gap-2">
         <span className="t-kicker text-[var(--fg3)]">{t("inbox.inspectorTitle")}</span>
@@ -189,9 +194,15 @@ function InboxInspector({
       </div>
 
       {item && spec ? (
-        <div className="space-y-3">
+        <div key={item.id} className="ds-card-enter space-y-3">
           <div className="flex items-center gap-2.5">
-            <BotCharacter state={spec.botState} silhouette={spec.silhouette} size={28} />
+            <BotCharacter
+              seed={item.sessionId ?? item.projectId ?? item.id}
+              state={spec.botState}
+              silhouette={spec.silhouette}
+              size={32}
+              ground="s1"
+            />
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
               <Badge tone={spec.tone} icon={spec.icon}>
                 {spec.label}
@@ -209,7 +220,7 @@ function InboxInspector({
 
           <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
             <span className="bh">{t("inbox.authorityBoundary")}</span>
-            <p className="m-0">{t("inbox.authorityBody")}</p>
+            <p className="m-0">{item.body?.trim() ? item.body : t("inbox.authorityBody")}</p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -365,7 +376,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                       aria-pressed={active}
                       onClick={() => setFilter(f.id)}
                       className={cn(
-                        "chip h-8 px-3 text-2xs font-semibold whitespace-nowrap pointer-coarse:h-10",
+                        "chip ds-press h-8 px-3 text-2xs font-semibold whitespace-nowrap pointer-coarse:h-10",
                       )}
                     >
                       {f.icon}
@@ -448,12 +459,13 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                         {g.id === "run_failed" && <DismissFailedRuns items={g.items} />}
                       </div>
                       <div className="space-y-5">
-                        {g.items.map((item) => (
+                        {g.items.map((item, idx) => (
                           <InboxEntry
                             key={item.id}
                             item={item}
                             focused={item.id === focusItemId}
                             selected={selectedItem?.id === item.id}
+                            staggerIndex={idx}
                             onSelect={() => setSelectedId(item.id)}
                           />
                         ))}

@@ -126,7 +126,9 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   const http = createFetcher(origin, opts.onUnauthorized ?? (() => {}));
   const { get, post, call } = http;
   const wsBase = origin.replace(/^http/, "ws");
-  const socket = new RealtimeSocket(`${wsBase}/ws`);
+  const socket = new RealtimeSocket(`${wsBase}/ws`, {
+    onAuthRevoked: (reason) => opts.onUnauthorized?.(reason),
+  });
   const enc = encodeURIComponent;
   // File lists for `@` mentions, by URL, reused for 30 seconds while the user types.
   const fileCache = new Map<string, { at: number; list: SessionFileList }>();

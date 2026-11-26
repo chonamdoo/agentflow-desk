@@ -54,7 +54,7 @@ export function SettingsSection({
     <section className="set-g mb-7" data-testid={testId}>
       <h2 className="t-title tracking-[-0.012em]">{title}</h2>
       {description && <p className="t-2xs ink3 mt-1 max-w-[76ch] leading-relaxed">{description}</p>}
-      <div className="card mt-3.5 divide-y divide-[var(--line,var(--border))] overflow-hidden">
+      <div className="card ds-lift-1 ds-card-enter mt-3.5 divide-y divide-[var(--line,var(--border))] overflow-hidden">
         {children}
       </div>
     </section>
@@ -109,7 +109,7 @@ export function Segmented<T extends string>({
           disabled={o.disabled}
           title={o.title}
           onClick={() => onChange(o.value)}
-          className="transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-muted-foreground"
+          className="ds-press hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-muted-foreground"
         >
           {o.label}
         </button>

@@ -10,6 +10,7 @@ import { ImageEngineRegistry } from "@codeden/providers";
 import { upgradeWebSocket } from "@hono/node-server";
 import { readAfVersion } from "./af/host-posture";
 import { projectionSnapshot } from "./af/projection-snapshot";
+import { loadPublishCredential, type PublishCredentialHandle } from "./af/publish-credential";
 import { presentAfDomainEvents } from "./af/realtime";
 import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
@@ -37,6 +38,7 @@ import {
 import { createHttpTextBotModelExecutor } from "./bots/runtime/http-text-executor";
 import { publishOneShotDelta } from "./bots/runtime/one-shot-delta-bus";
 import { openDatabase } from "./db/client";
+import { projects as projectsTable, sessions as sessionsTable } from "./db/schema";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
 import { SandboxService } from "./execution/sandboxes";
@@ -61,6 +63,7 @@ import {
   createAppQaCliExecutor,
   loadQaSuiteCatalog,
   QaArtifactStore,
+  QaNodeLeaseManager,
   QaP0LocalRunner,
   QaService,
 } from "./qa";
@@ -130,6 +133,16 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     modeFile: opts.host?.modeFile,
   });
   const paths = ensureHome(opts.dataDir);
+  const staticForbiddenRoots = [
+    paths.home,
+    paths.worktrees,
+    ...(opts.projectsDir ? [opts.projectsDir] : []),
+    ...(opts.publishCredential?.forbiddenRoots ?? []),
+  ];
+  const publishCredential = loadPublishCredential({
+    ...opts.publishCredential,
+    forbiddenRoots: staticForbiddenRoots,
+  });
   const deskLock = await acquireDeskServerLock(paths.home);
   let openDb: ReturnType<typeof openDatabase> | undefined;
   let startupCleanup: (() => Promise<void>) | undefined;
@@ -140,6 +153,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       hostResolution,
       paths,
       deskLock,
+      publishCredential,
       (db) => {
         openDb = db;
       },
@@ -168,15 +182,32 @@ async function startServerWithLock(
   hostResolution: StartupHostModeResolution,
   paths: ReturnType<typeof ensureHome>,
   deskLock: DeskServerLockHandle,
+  publishCredential: PublishCredentialHandle | undefined,
   onDatabaseOpened: (db: ReturnType<typeof openDatabase>) => void,
   onCleanupReady: (cleanup: () => Promise<void>) => void,
 ): Promise<RunningServer> {
-  const log = opts.log ?? (() => {});
+  const rawLog = opts.log ?? (() => {});
+  const log = publishCredential
+    ? (message: string) => rawLog(publishCredential.redact(message))
+    : rawLog;
   const instanceId = opts.host?.instanceId ?? generateToken(16);
   let currentHostMode: HostMode = hostResolution.mode;
   const bootHold = hostResolution.mode === "boot-hold";
   const database = openDatabase(paths.db, opts.migrationsDir);
   onDatabaseOpened(database);
+  if (publishCredential) {
+    const dbProjectPaths = database.db
+      .select({ path: projectsTable.path })
+      .from(projectsTable)
+      .all()
+      .map((row) => row.path);
+    const dbWorktreePaths = database.db
+      .select({ worktreePath: sessionsTable.worktreePath })
+      .from(sessionsTable)
+      .all()
+      .flatMap((row) => (row.worktreePath ? [row.worktreePath] : []));
+    publishCredential.assertPathAllowed([...dbProjectPaths, ...dbWorktreePaths]);
+  }
   registerLiveServerContextForDb(database.client, {
     proof: deskLock.proof,
     readSafetyState: () => readSafetyStateFromDb(database.client),
@@ -253,7 +284,7 @@ async function startServerWithLock(
     log,
   });
 
-  const af = wireAfServer(opts, paths.home, {
+  const af = wireAfServer({ ...opts, publishCredential }, paths.home, {
     log,
     detectRegisteredProjectGit: (path) => services.projects.detectRegisteredProjectGit(path),
     projectView: (projection) =>
@@ -286,6 +317,19 @@ async function startServerWithLock(
     getProgressLoop: () => services.afRuntime?.progressLoop,
   });
   const { afInvoker, projectionDb, projector, afGuard } = af;
+  if (publishCredential && projectionDb) {
+    try {
+      const projectedProjects = projectionDb.getProjects().map((entry) => entry.path);
+      const projectedWorktrees = projectionDb
+        .getRuns()
+        .flatMap((entry) => (entry.row.worktree ? [entry.row.worktree] : []));
+      publishCredential.assertPathAllowed([...projectedProjects, ...projectedWorktrees]);
+    } catch (error) {
+      af.stop();
+      af.close();
+      throw error;
+    }
+  }
 
   let mcpExtensionDispatcher: McpExtensionMethodHandler | undefined;
   const services = createServices({
@@ -640,6 +684,12 @@ async function startServerWithLock(
     appQaSha: opts.qa?.appQaSha,
     log,
   });
+  const qaNodeLease = new QaNodeLeaseManager({
+    db: database.db,
+    qaService,
+    artifactStore: qaArtifactStore,
+    leaseTtlMs: opts.qa?.leaseTtlMs,
+  });
   const shutdownServer = ({ stopRunner }: { stopRunner: boolean }) => {
     opts.onShutdownStart?.();
     const timeoutMs = opts.shutdownTimeoutMs ?? 15_000;
@@ -707,6 +757,7 @@ async function startServerWithLock(
     push,
     qaService,
     qaArtifactStore,
+    qaNodeLease,
     hostMode: () => currentHostMode,
     headlessHost: hostResolution.headlessHost,
     instanceId,
@@ -798,6 +849,7 @@ async function startServerWithLock(
       qaStartup: async () => {
         qaArtifactStore.cleanupOrphans();
         await qaRunner.reconcileOnStartup();
+        qaNodeLease.start();
       },
       afPrepareHost: () => af.prepareHost(),
       tailscaleRecoverPendingCleanup: async () => {
@@ -837,7 +889,7 @@ async function startServerWithLock(
           version: CODEDEN_VERSION,
           startedAt: new Date(startedAt).toISOString(),
         };
-        writeJsonFile(paths.serverLock, lock);
+        writeJsonFile(paths.serverLock, lock, 0o600);
         log(`server listening on ${url}`);
         if (network.enabled) {
           log(
@@ -914,6 +966,7 @@ async function startServerWithLock(
       stopUpdateEvents();
       detachPush();
       detachQaPush();
+      qaNodeLease.stop();
       qaRunner?.stop();
       stopTerminalEvents();
       await runners.close({ stopHome: closeOpts.stopRunner });
@@ -966,6 +1019,7 @@ async function startServerWithLock(
     projector,
     qaService,
     qaRunner,
+    qaNodeLease,
     broadcastResync: (
       reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",
     ) => hub.broadcastResync(reason),

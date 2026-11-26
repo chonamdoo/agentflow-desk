@@ -7,6 +7,7 @@ import {
   DesktopHostMessage,
   DesktopInfo,
   DesktopNotification,
+  DesktopRemoteDisconnect,
   DesktopServerMessage,
   DesktopUpdateState,
   deepLinkPath,
@@ -158,6 +159,24 @@ describe("desktop bridge payloads", () => {
     // Older apps don't report native browser support.
     expect(DesktopInfo.parse({ ...info, nativeBrowser: true }).nativeBrowser).toBe(true);
     expect(DesktopInfo.parse(info).nativeBrowser).toBeUndefined();
+    const disconnect: DesktopRemoteDisconnect = {
+      reason: "heartbeat_timeout",
+      exitCode: null,
+      signal: null,
+      lastSeenAt: "2026-11-27T08:00:00.000Z",
+      bannerText: "연결 끊김 — 08:00:00 기준",
+    };
+    expect(DesktopRemoteDisconnect.parse(JSON.parse(JSON.stringify(disconnect)))).toEqual(
+      disconnect,
+    );
+    const remoteInfo: DesktopInfo = {
+      ...info,
+      ownsServer: false,
+      nativeBrowser: false,
+      remoteAttach: true,
+      remoteDisconnect: disconnect,
+    };
+    expect(DesktopInfo.parse(JSON.parse(JSON.stringify(remoteInfo)))).toEqual(remoteInfo);
   });
 
   it("validates native view placement and forwarded shortcuts", () => {

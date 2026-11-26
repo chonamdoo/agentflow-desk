@@ -9,7 +9,8 @@ import {
 import { isValidSshAttachHost, isValidSshAttachOrigin } from "./network/ssh-attach";
 import { tokensEqual } from "./token";
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1", "10.0.2.2"]);
+const MOBILE_TOKEN_PREFIX = "cds_";
 
 const FORBIDDEN_LOCAL_PROXY_HEADERS = [
   "tailscale-user-login",
@@ -56,6 +57,11 @@ export interface RemoteAuth {
     token: string | undefined,
     host: string,
   ): AuthenticatedMobileSession | undefined;
+  consumeWsTicket?(
+    ticket: string | undefined,
+    host: string,
+    scheme?: "http" | "https",
+  ): AuthenticatedMobileSession | undefined;
 }
 
 export interface TailscaleIngressAuth {
@@ -93,11 +99,90 @@ export interface SecurityOptions {
   sshAttach?: SshAttachIngressAuth;
 }
 
+export function formatHostPort(host: string, port: number): string {
+  const normalized = host.trim().toLowerCase();
+  const bracketed =
+    normalized.includes(":") && !normalized.startsWith("[") ? `[${normalized}]` : normalized;
+  return `${bracketed}:${port}`;
+}
+
+export function normalizeHostHeader(raw: string, scheme?: "http" | "https"): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+
+  let hostPart: string;
+  let portPart = "";
+
+  if (trimmed.startsWith("[")) {
+    const close = trimmed.indexOf("]");
+    if (close === -1) return trimmed;
+    hostPart = trimmed.slice(0, close + 1);
+    const rest = trimmed.slice(close + 1);
+    if (rest.startsWith(":")) {
+      portPart = rest.slice(1);
+    } else if (rest.length > 0) {
+      return trimmed;
+    }
+  } else {
+    const firstColon = trimmed.indexOf(":");
+    const lastColon = trimmed.lastIndexOf(":");
+    if (firstColon === -1) {
+      hostPart = trimmed;
+    } else if (firstColon !== lastColon) {
+      hostPart = `[${trimmed}]`;
+    } else {
+      hostPart = trimmed.slice(0, firstColon);
+      portPart = trimmed.slice(firstColon + 1);
+    }
+  }
+
+  if ((scheme === "https" && portPart === "443") || (scheme === "http" && portPart === "80")) {
+    portPart = "";
+  }
+
+  return portPart ? `${hostPart}:${portPart}` : hostPart;
+}
+
 /** Hostname part of a Host header (`127.0.0.1:4317` -> `127.0.0.1`, `[::1]:80` -> `[::1]`). */
 export function hostnameOf(host: string): string {
-  if (host.startsWith("[")) return host.slice(0, host.indexOf("]") + 1);
-  const colon = host.lastIndexOf(":");
-  return colon === -1 ? host : host.slice(0, colon);
+  if (host.startsWith("[")) {
+    const close = host.indexOf("]");
+    return close === -1 ? host : host.slice(0, close + 1);
+  }
+  const firstColon = host.indexOf(":");
+  const lastColon = host.lastIndexOf(":");
+  if (firstColon === -1) return host;
+  if (firstColon !== lastColon) return `[${host}]`;
+  return host.slice(0, lastColon);
+}
+
+function portOf(host: string): string {
+  if (host.startsWith("[")) {
+    const close = host.indexOf("]");
+    if (close === -1) return "";
+    return host[close + 1] === ":" ? host.slice(close + 2) : "";
+  }
+  const firstColon = host.indexOf(":");
+  const lastColon = host.lastIndexOf(":");
+  if (firstColon === -1 || firstColon !== lastColon) return "";
+  return host.slice(lastColon + 1);
+}
+
+/** Whether a bearer session's bound host matches `requestHost` (including loopback aliases on the same port). */
+export function matchesBearerBoundHost(
+  boundHost: string,
+  requestHost: string,
+  scheme?: "http" | "https",
+): boolean {
+  const bound = normalizeHostHeader(boundHost, scheme);
+  const req = normalizeHostHeader(requestHost, scheme);
+  if (!bound || !req) return false;
+  if (bound === req) return true;
+  return (
+    LOOPBACK_HOSTS.has(hostnameOf(bound)) &&
+    LOOPBACK_HOSTS.has(hostnameOf(req)) &&
+    portOf(bound) === portOf(req)
+  );
 }
 
 /** Origins for a server listening on `port`. */
@@ -234,8 +319,10 @@ function ownHostValues(remote: RemoteAuth): Set<string> {
   const port = remote.port();
   const values = new Set<string>();
   for (const host of remote.ownHosts()) {
-    values.add(`${host}:${port}`);
-    if (port === 80) values.add(host);
+    const hostPort = formatHostPort(host, port);
+    values.add(hostPort);
+    if (port === 80) values.add(normalizeHostHeader(hostPort, "http"));
+    if (port === 443) values.add(normalizeHostHeader(hostPort, "https"));
   }
   return values;
 }
@@ -280,12 +367,14 @@ export function securityMiddleware(opts: SecurityOptions): MiddlewareHandler {
       return c.text("Forbidden proxy header", 403);
     }
 
-    const host = c.req.header("host");
-    const hostName = host ? hostnameOf(host).toLowerCase() : "";
+    const scheme: "http" | "https" = c.req.url.startsWith("https:") ? "https" : "http";
+    const rawHost = c.req.header("host");
+    const host = rawHost ? normalizeHostHeader(rawHost, scheme) : "";
+    const hostName = host ? hostnameOf(host) : "";
     const hostOk =
       Boolean(host) &&
-      (LOOPBACK_HOSTS.has(hostName) ||
-        (networkOn && opts.remote !== undefined && ownHostValues(opts.remote).has(host as string)));
+      ((!remote && LOOPBACK_HOSTS.has(hostName)) ||
+        (networkOn && opts.remote !== undefined && ownHostValues(opts.remote).has(host)));
     if (!hostOk) return c.text("Forbidden host", 403);
 
     const origin = c.req.header("origin");
@@ -293,10 +382,24 @@ export function securityMiddleware(opts: SecurityOptions): MiddlewareHandler {
       return c.text("Forbidden origin", 403);
     }
 
-    if (remote) return remoteGate(c, next, opts);
+    if (remote) return remoteGate(c, next, opts, host, scheme);
 
     if (opts.publicPaths?.has(c.req.path) || PWA_FILES.has(c.req.path)) return next();
     if (AUTH_PATHS.has(c.req.path)) return next();
+
+    if (c.req.path === "/ws") {
+      const wsTicket = c.req.query("ticket");
+      if (wsTicket !== undefined) {
+        const wsSession = opts.remote?.consumeWsTicket?.(wsTicket, host, scheme);
+        if (wsSession) {
+          return enforceMobileSessionGate(c, next, opts, wsSession);
+        }
+        return c.json(
+          { error: { code: "sign_in_required", message: "Missing or invalid WebSocket ticket." } },
+          401,
+        );
+      }
+    }
 
     const queryToken = c.req.query("token");
     if (queryToken !== undefined) {
@@ -315,10 +418,17 @@ export function securityMiddleware(opts: SecurityOptions): MiddlewareHandler {
     }
 
     const bearer = extractBearerToken(c);
-    if (
-      tokensEqual(bearer, opts.token) ||
-      tokensEqual(getCookie(c, opts.cookieName()), opts.token)
-    ) {
+    if (bearer !== undefined) {
+      if (tokensEqual(bearer, opts.token)) {
+        return next();
+      }
+      if (bearer.startsWith(MOBILE_TOKEN_PREFIX) && opts.remote?.verifyBearerSession) {
+        const mobileSession = opts.remote.verifyBearerSession(bearer, host);
+        if (mobileSession) {
+          return enforceMobileSessionGate(c, next, opts, mobileSession);
+        }
+      }
+    } else if (tokensEqual(getCookie(c, opts.cookieName()), opts.token)) {
       return next();
     }
 
@@ -340,8 +450,9 @@ async function tailscaleGate(
   if (!ts || (!isEnabled && !isProbing)) {
     return c.text("Tailscale mobile ingress is off", 403);
   }
-  const expectedHost = ts.expectedHost();
-  const host = c.req.header("host")?.trim().toLowerCase() ?? "";
+  const rawExpectedHost = ts.expectedHost();
+  const expectedHost = rawExpectedHost ? normalizeHostHeader(rawExpectedHost, "https") : "";
+  const host = normalizeHostHeader(c.req.header("host") ?? "", "https");
   if (!expectedHost || host !== expectedHost) {
     return c.text("Forbidden host", 403);
   }
@@ -615,18 +726,124 @@ async function sshAttachGate(
   return;
 }
 
+async function enforceMobileSessionGate(
+  c: Context,
+  next: () => Promise<void>,
+  opts: SecurityOptions,
+  mobileSession: AuthenticatedMobileSession,
+): Promise<Response | undefined> {
+  const path = c.req.path;
+  const method = c.req.method.toUpperCase();
+  if (isLoopbackOnlyPath(path, opts.loopbackOnlyPaths)) {
+    return c.text("Not found", 404);
+  }
+  if (mobileSession.scope === "qa:node") {
+    if (!isQaNodePath(path)) {
+      return c.json(
+        {
+          error: {
+            code: "mobile_scope_denied",
+            message: "QA node session is restricted to /api/qa-node/*.",
+          },
+        },
+        403,
+      );
+    }
+    setRequestMobileSession(c.req.raw, mobileSession);
+    await next();
+    return;
+  }
+  if (mobileSession.scope !== "mobile:standard" && mobileSession.scope !== "mobile:readonly") {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "Session scope is not permitted on remote ingress.",
+        },
+      },
+      403,
+    );
+  }
+  if (isQaNodePath(path)) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "Mobile sessions cannot access QA node endpoints.",
+        },
+      },
+      403,
+    );
+  }
+  if (isTailscaleDeniedPath(method, path)) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "This endpoint is restricted to the local machine.",
+        },
+      },
+      403,
+    );
+  }
+  if (path !== "/ws" && c.req.header("upgrade")?.trim()) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "Only the primary event WebSocket is reachable for mobile sessions.",
+        },
+      },
+      403,
+    );
+  }
+  if (
+    mobileSession.scope === "mobile:readonly" &&
+    method !== "GET" &&
+    method !== "HEAD" &&
+    !isReadOnlyAllowedMutation(method, path)
+  ) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "Read-only mobile session cannot perform mutations.",
+        },
+      },
+      403,
+    );
+  }
+  setRequestMobileSession(c.req.raw, mobileSession);
+  await next();
+  return;
+}
+
 /** Remote peers: loopback-only paths are hidden, everything else needs a session. */
 async function remoteGate(
   c: Context,
   next: () => Promise<void>,
   opts: SecurityOptions,
+  normalizedHost: string,
+  scheme: "http" | "https",
 ): Promise<Response | undefined> {
   const path = c.req.path;
-  const method = c.req.method.toUpperCase();
   if (opts.loopbackOnlyPaths?.has(path)) return c.text("Not found", 404);
   if (path === "/api/health" || AUTH_PATHS.has(path) || PWA_FILES.has(path)) {
     await next();
     return;
+  }
+  if (path === "/ws") {
+    const wsTicket = c.req.query("ticket");
+    if (wsTicket !== undefined && opts.remote?.consumeWsTicket) {
+      const wsSession = opts.remote.consumeWsTicket(wsTicket, normalizedHost, scheme);
+      if (wsSession) {
+        return enforceMobileSessionGate(c, next, opts, wsSession);
+      }
+      return c.json(
+        { error: { code: "sign_in_required", message: "Missing or invalid WebSocket ticket." } },
+        401,
+      );
+    }
   }
   const session = opts.remote?.verifySession(getCookie(c, opts.remote.sessionCookieName()));
   if (session) {
@@ -635,53 +852,9 @@ async function remoteGate(
   }
   const bearer = extractBearerToken(c);
   if (bearer && opts.remote?.verifyBearerSession) {
-    const host = c.req.header("host")?.trim().toLowerCase() ?? "";
-    const mobileSession = opts.remote.verifyBearerSession(bearer, host);
+    const mobileSession = opts.remote.verifyBearerSession(bearer, normalizedHost);
     if (mobileSession) {
-      if (isLoopbackOnlyPath(path, opts.loopbackOnlyPaths)) {
-        return c.text("Not found", 404);
-      }
-      if (isTailscaleDeniedPath(method, path)) {
-        return c.json(
-          {
-            error: {
-              code: "mobile_scope_denied",
-              message: "This endpoint is restricted to the local machine.",
-            },
-          },
-          403,
-        );
-      }
-      if (path !== "/ws" && c.req.header("upgrade")?.trim()) {
-        return c.json(
-          {
-            error: {
-              code: "mobile_scope_denied",
-              message: "Only the primary event WebSocket is reachable for mobile sessions.",
-            },
-          },
-          403,
-        );
-      }
-      if (
-        mobileSession.scope === "mobile:readonly" &&
-        method !== "GET" &&
-        method !== "HEAD" &&
-        !isReadOnlyAllowedMutation(method, path)
-      ) {
-        return c.json(
-          {
-            error: {
-              code: "mobile_scope_denied",
-              message: "Read-only mobile session cannot perform mutations.",
-            },
-          },
-          403,
-        );
-      }
-      setRequestMobileSession(c.req.raw, mobileSession);
-      await next();
-      return;
+      return enforceMobileSessionGate(c, next, opts, mobileSession);
     }
   }
   // The UI itself is public (it is the open-source bundle): it shows the sign-in page.

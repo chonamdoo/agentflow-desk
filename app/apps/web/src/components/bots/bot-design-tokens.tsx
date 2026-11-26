@@ -25,23 +25,22 @@ export const TONE_VARS: Record<ToneKey, string> = {
   taint: "var(--taint, oklch(0.715 0.180 332))",
 };
 
-export const AF_SURFACE_CARD =
-  "rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]";
+export const AF_SURFACE_CARD = "ds-lift-1 rounded-[16px] bg-[var(--s1,var(--card))]";
 
 export const AF_SURFACE_WELL =
   "rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]";
 
 export const AF_SURFACE_LIST =
-  "overflow-hidden rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]";
+  "ds-lift-1 overflow-hidden rounded-[12px] bg-[var(--s1,var(--card))]";
 
 export const AF_BTN_ACTION =
-  "inline-flex items-center justify-center gap-1.5 rounded-[9px] border-0 bg-[var(--action,var(--foreground))] px-3 py-1.5 text-[12px] font-semibold text-[var(--action-ink,var(--background))] shadow-[0_1px_2px_oklch(0_0_0/30%)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40";
+  "ds-press inline-flex items-center justify-center gap-1.5 rounded-[9px] border-0 bg-[var(--action,var(--foreground))] px-3 py-1.5 text-[12px] font-semibold text-[var(--action-ink,var(--background))] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action,var(--foreground))_90%,var(--bg,var(--background)))] hover:shadow-[var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-40";
 
 export const AF_BTN_SECONDARY =
-  "inline-flex items-center justify-center gap-1.5 rounded-[9px] border border-[var(--line-2,var(--input))] bg-[var(--s2,var(--secondary))] px-3 py-1.5 text-[12px] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] transition-colors hover:bg-[var(--s3,var(--accent))] disabled:cursor-not-allowed disabled:opacity-40";
+  "ds-press inline-flex items-center justify-center gap-1.5 rounded-[9px] border border-[var(--line-2,var(--input))] bg-[var(--s2,var(--secondary))] px-3 py-1.5 text-[12px] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1)] hover:bg-[var(--s3,var(--accent))] hover:shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-40";
 
 export const AF_BTN_DANGER =
-  "inline-flex items-center justify-center gap-1.5 rounded-[9px] border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_38%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--failed,var(--status-failed))] transition-colors hover:bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-40";
+  "ds-press inline-flex items-center justify-center gap-1.5 rounded-[9px] border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_38%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_15%,transparent)] px-3 py-1.5 text-[12px] font-semibold text-[var(--failed,var(--status-failed))] hover:bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-40";
 
 export const AF_INPUT_CLASS =
   "rounded-[9px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-45";

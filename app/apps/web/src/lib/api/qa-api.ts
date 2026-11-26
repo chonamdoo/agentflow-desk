@@ -1,6 +1,7 @@
 import {
   type ApproveQaRequestBody,
   type CreateQaRequestBody,
+  QaAttempt,
   type QaPlatform,
   QaRequest,
   QaRequestListResponse,
@@ -19,8 +20,8 @@ export interface QaApi {
   getRequest(requestId: string): Promise<QaRequest>;
   createRequest(body: CreateQaRequestBody): Promise<QaRequest>;
   approveRequest(requestId: string, body: ApproveQaRequestBody): Promise<QaRequest>;
-  cancelAttempt(requestId: string, platform: QaPlatform, attempt: number): Promise<QaRequest>;
-  rerunPlatform(requestId: string, platform: QaPlatform): Promise<QaRequest>;
+  cancelAttempt(requestId: string, platform: QaPlatform, attempt: number): Promise<QaAttempt>;
+  rerunPlatform(requestId: string, platform: QaPlatform): Promise<QaAttempt>;
   artifactUrl(requestId: string, platform: QaPlatform, attempt: number, artifactId: string): string;
   fetchArtifact(
     requestId: string,
@@ -67,10 +68,10 @@ export function httpQaApi(http: Fetcher, origin: string): QaApi {
       http.post(
         `/qa/requests/${enc(requestId)}/jobs/${enc(platform)}/${attempt}/cancel`,
         {},
-        QaRequest.parse,
+        QaAttempt.parse,
       ),
     rerunPlatform: (requestId, platform) =>
-      http.post(`/qa/requests/${enc(requestId)}/jobs/${enc(platform)}/rerun`, {}, QaRequest.parse),
+      http.post(`/qa/requests/${enc(requestId)}/jobs/${enc(platform)}/rerun`, {}, QaAttempt.parse),
     artifactUrl: (requestId, platform, attempt, artifactId) =>
       `${origin}/api${artifactApiPath(requestId, platform, attempt, artifactId)}`,
     async fetchArtifact(requestId, platform, attempt, artifactId) {
@@ -152,21 +153,22 @@ export function mockQaApi(): QaApi {
     cancelAttempt: async (requestId, platform, attempt) => {
       const found = requests.get(requestId);
       if (!found) throw new Error(`QA request not found: ${requestId}`);
+      let updatedAttempt: QaAttempt | undefined;
       const next: QaRequest = {
         ...found,
-        attempts: found.attempts.map((item) =>
-          item.platform === platform && item.attempt === attempt
-            ? {
-                ...item,
-                state:
-                  item.state === "queued" || item.state === "leased" ? "cancelled" : item.state,
-                cancelRequestedAt: item.cancelRequestedAt ?? new Date().toISOString(),
-              }
-            : item,
-        ),
+        attempts: found.attempts.map((item) => {
+          if (item.platform !== platform || item.attempt !== attempt) return item;
+          updatedAttempt = {
+            ...item,
+            state: item.state === "queued" || item.state === "leased" ? "cancelled" : item.state,
+            cancelRequestedAt: item.cancelRequestedAt ?? new Date().toISOString(),
+          };
+          return updatedAttempt;
+        }),
       };
+      if (!updatedAttempt) throw new Error(`QA attempt not found: ${platform}#${attempt}`);
       requests.set(requestId, next);
-      return structuredClone(next);
+      return structuredClone(updatedAttempt);
     },
     rerunPlatform: async (requestId, platform) => {
       const found = requests.get(requestId);
@@ -174,25 +176,23 @@ export function mockQaApi(): QaApi {
       const maxAttempt = found.attempts
         .filter((item) => item.platform === platform)
         .reduce((acc, item) => Math.max(acc, item.attempt), 0);
+      const createdAttempt: QaAttempt = {
+        requestId,
+        platform,
+        attempt: maxAttempt + 1,
+        state: "queued",
+        cause: "human_rerun",
+        cancelRequestedAt: null,
+        result: null,
+        artifacts: [],
+        isAfRunDone: false,
+      };
       const next: QaRequest = {
         ...found,
-        attempts: [
-          ...found.attempts,
-          {
-            requestId,
-            platform,
-            attempt: maxAttempt + 1,
-            state: "queued",
-            cause: "human_rerun",
-            cancelRequestedAt: null,
-            result: null,
-            artifacts: [],
-            isAfRunDone: false,
-          },
-        ],
+        attempts: [...found.attempts, createdAttempt],
       };
       requests.set(requestId, next);
-      return structuredClone(next);
+      return structuredClone(createdAttempt);
     },
     artifactUrl: (requestId, platform, attempt, artifactId) =>
       `/api${artifactApiPath(requestId, platform, attempt, artifactId)}`,

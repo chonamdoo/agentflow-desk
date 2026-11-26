@@ -2,6 +2,7 @@ import type {
   CodedenDesktopApi,
   CodedenDesktopBrowserApi,
   DesktopFirstRunAfNotice,
+  DesktopRemoteDisconnect,
 } from "@codeden/contracts";
 import { copyText } from "./clipboard";
 import { createDesktopPlatform } from "./platform-desktop";
@@ -43,6 +44,9 @@ export interface PlatformBridge {
   /** Launch at login is possible on this OS (only meaningful with `osIntegration`). */
   launchAtLoginSupported(): Promise<boolean>;
   firstRunAfNotice(): Promise<DesktopFirstRunAfNotice | null>;
+  remoteAttach(): Promise<boolean>;
+  remoteDisconnect(): Promise<DesktopRemoteDisconnect | null>;
+  onRemoteDisconnect(listener: (info: DesktopRemoteDisconnect | null) => void): () => void;
 }
 
 const baseTitle = typeof document !== "undefined" ? document.title : "AgentFlow";
@@ -104,6 +108,9 @@ export function createWebPlatform(): PlatformBridge {
     onNavigate: () => () => {},
     launchAtLoginSupported: async () => false,
     firstRunAfNotice: async () => null,
+    remoteAttach: async () => false,
+    remoteDisconnect: async () => null,
+    onRemoteDisconnect: () => () => {},
   };
 }
 

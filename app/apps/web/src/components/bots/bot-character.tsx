@@ -95,6 +95,7 @@ export interface BotCharacterProps {
   readonly silhouette?: BotSilhouette;
   readonly hue?: string;
   readonly showPip?: boolean;
+  readonly decorative?: boolean;
   readonly className?: string;
   readonly testId?: string;
 }
@@ -107,6 +108,7 @@ export function BotCharacter({
   silhouette,
   hue,
   showPip = true,
+  decorative = false,
   className,
   testId,
 }: BotCharacterProps) {
@@ -122,7 +124,7 @@ export function BotCharacter({
       size={size}
       ground={ground}
       showPip={showPip}
-      label={`AgentFlow bot — ${STATE_ARIA_LABELS[state]}`}
+      label={decorative ? undefined : `AgentFlow bot — ${STATE_ARIA_LABELS[state]}`}
       className={className}
       data-testid={testId}
       data-bot-state={state}

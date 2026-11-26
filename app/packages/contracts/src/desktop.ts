@@ -10,8 +10,6 @@ import { BrowserCookie, BrowserHandoffTab, BrowserRelayEndpoint } from "./runner
  * preload bridge, the OS <-> main through `agentflow-desk://` links) is defined here.
  */
 
-// ---------------------------------------------------------------- activity (tray, badge)
-
 /**
  * `GET /api/activity`: what the tray, the app icon badge and "keep awake" need, without
  * loading the whole snapshot. Counts never depend on which provider runs a session.
@@ -39,8 +37,6 @@ export function summarizeActivity(
   }
   return { running, waiting, inbox: inbox.filter((i) => i.status === "open").length };
 }
-
-// ---------------------------------------------------------------- desktop updates
 
 /**
  * Where the desktop updater is. `available`: a newer release was found and is not downloaded
@@ -79,8 +75,6 @@ export type DesktopUpdateState = z.infer<typeof DesktopUpdateState>;
 export const DesktopUpdateCommand = z.enum(["check", "download", "install"]);
 export type DesktopUpdateCommand = z.infer<typeof DesktopUpdateCommand>;
 
-// ---------------------------------------------------------------- main <-> server child IPC
-
 /** Server child -> desktop main process. */
 export const DesktopServerMessage = z.discriminatedUnion("type", [
   /** Listening; `launchUrl` authenticates the window on first load. */
@@ -106,8 +100,6 @@ export const DesktopHostMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("shutdown"), stopRunner: z.boolean() }),
 ]);
 export type DesktopHostMessage = z.infer<typeof DesktopHostMessage>;
-
-// ---------------------------------------------------------------- agentflow-desk:// links
 
 /** The custom URL scheme the desktop app registers. */
 export const DEEP_LINK_SCHEME = "agentflow-desk";
@@ -201,8 +193,6 @@ export function deepLinkUrl(target: DeepLinkTarget): string {
   }
 }
 
-// ---------------------------------------------------------------- the preload bridge
-
 export const DesktopFirstRunAfNotice = z.object({
   stateRoot: z.string(),
   currentLink: z.string(),
@@ -211,6 +201,24 @@ export const DesktopFirstRunAfNotice = z.object({
   toolsResolveError: z.string().nullable(),
 });
 export type DesktopFirstRunAfNotice = z.infer<typeof DesktopFirstRunAfNotice>;
+
+export const DesktopRemoteDisconnectReason = z.enum([
+  "ssh_exit",
+  "heartbeat_timeout",
+  "instance_mismatch",
+  "manual",
+]);
+export type DesktopRemoteDisconnectReason = z.infer<typeof DesktopRemoteDisconnectReason>;
+
+/** Disconnect state reported when the desktop remote SSH attach tunnel drops. */
+export const DesktopRemoteDisconnect = z.object({
+  reason: DesktopRemoteDisconnectReason,
+  exitCode: z.number().int().nullable(),
+  signal: z.string().nullable(),
+  lastSeenAt: z.string(),
+  bannerText: z.string().min(1),
+});
+export type DesktopRemoteDisconnect = z.infer<typeof DesktopRemoteDisconnect>;
 
 /** Facts about the desktop app, for About and feature detection. */
 export const DesktopInfo = z.object({
@@ -227,6 +235,10 @@ export const DesktopInfo = z.object({
    * `CodedenDesktopApi.browser`. Absent from older apps.
    */
   nativeBrowser: z.boolean().optional(),
+  /** True when the desktop app is attached to a remote host over SSH. */
+  remoteAttach: z.boolean().optional(),
+  /** Disconnect status when a remote SSH attach connection has dropped. */
+  remoteDisconnect: DesktopRemoteDisconnect.nullable().optional(),
   firstRunAf: DesktopFirstRunAfNotice.nullable().optional(),
 });
 export type DesktopInfo = z.infer<typeof DesktopInfo>;
@@ -259,11 +271,11 @@ export interface CodedenDesktopApi {
   setBadge(count: number): void;
   /** Called with a UI route (e.g. `/sessions/<id>`) when an `agentflow-desk://` link is opened. */
   onNavigate(listener: (path: string) => void): () => void;
+  /** Called when a remote SSH attach session disconnects (or recovers with `null`). */
+  onRemoteDisconnect?(listener: (info: DesktopRemoteDisconnect | null) => void): () => void;
   /** Native browser views (§17 Phase 2); absent from older apps. */
   browser?: CodedenDesktopBrowserApi;
 }
-
-// ---------------------------------------------------------------- native browser views
 
 /**
  * Where a session's native view goes: the panel's content box in the UI page's CSS pixels
@@ -338,8 +350,6 @@ export interface CodedenDesktopBrowserApi {
   /** App shortcuts pressed while a native view had keyboard focus. */
   onShortcut(listener: (shortcut: NativeBrowserShortcut) => void): () => void;
 }
-
-// ---------------------------------------------------------------- the browser host channel
 
 /**
  * `/ws/browser-host`: the desktop app's main process offers native browser views to the server

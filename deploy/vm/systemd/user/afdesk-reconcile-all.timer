@@ -1,0 +1,13 @@
+[Unit]
+Description=AgentFlow Desk Periodic Reconcile Timer
+ConditionUser=afdesk
+ConditionPathExists=/run/afdesk/start-ok
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=10s
+AccuracySec=1s
+Unit=afdesk-reconcile-all.service
+
+[Install]
+WantedBy=timers.target

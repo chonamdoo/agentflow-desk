@@ -330,6 +330,42 @@ export const PairExchangeResponse = z.object({
 });
 export type PairExchangeResponse = z.infer<typeof PairExchangeResponse>;
 
+/** Request to issue a short-lived single-use desktop attach device code (`POST /api/auth/device/issue`). */
+export const DeviceIssueRequest = z
+  .object({
+    scope: z.literal("desktop:attach"),
+  })
+  .strict();
+export type DeviceIssueRequest = z.infer<typeof DeviceIssueRequest>;
+
+/** Short-lived desktop attach device code issued over local ingress. */
+export const DeviceIssueResponse = z.object({
+  code: z.string().min(1),
+  instanceId: z.string().min(1),
+  version: z.string().min(1),
+  expiresAt: Timestamp,
+});
+export type DeviceIssueResponse = z.infer<typeof DeviceIssueResponse>;
+
+/** Request to exchange a desktop attach code on ssh-attach ingress (`POST /api/auth/device/exchange`). */
+export const DeviceExchangeRequest = z.object({
+  code: z.string().min(1).max(256),
+  deviceLabel: z.string().trim().min(1).max(200).optional(),
+  instanceId: z.string().min(1).max(128).optional(),
+});
+export type DeviceExchangeRequest = z.infer<typeof DeviceExchangeRequest>;
+
+/** Ephemeral `desktop:attach` session metadata returned when a device code exchange succeeds. */
+export const DeviceExchangeResponse = z.object({
+  sessionId: z.string().min(1),
+  scope: z.literal("desktop:attach"),
+  boundOrigin: z.string().min(1),
+  expiresAt: Timestamp,
+  instanceId: z.string().min(1),
+  serverVersion: z.string().min(1),
+});
+export type DeviceExchangeResponse = z.infer<typeof DeviceExchangeResponse>;
+
 export const WsTicketResponse = z.object({
   ticket: z.string(),
   expiresAt: Timestamp,

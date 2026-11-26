@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { PlugZap, X } from "lucide-react";
 import { dismissMcpProblems, useUndismissedMcpProblems } from "@/lib/mcp-dismissals";
 import {
-  CODEDEN_MCP_SERVER,
+  isBuiltInMcpServerName,
   mcpProblems,
   mcpStateLabel,
   mcpStatusSupported,
@@ -40,7 +40,7 @@ export function McpNotice({ session }: { session: Session }) {
 
   const signIn = problems.some((s) => s.state === "needs_sign_in");
   const failed = problems.some((s) => s.state === "failed");
-  const ownTools = problems.some((s) => s.name === CODEDEN_MCP_SERVER);
+  const ownTools = problems.some((s) => isBuiltInMcpServerName(s.name));
   const providerName = provider?.displayName ?? "the agent";
   const count = problems.length;
   return (

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
-import { BrowserWindow, nativeTheme, type Rectangle, screen, shell } from "electron";
+import { BrowserWindow, nativeTheme, type Rectangle, type Session, screen, shell } from "electron";
 import { applyContentSecurityPolicy } from "./content-security";
 import { allowPermission, externalUrl, isServerUrl, redactToken } from "./security";
 import { readWindowState, restoreBounds, type WindowState } from "./window-state";
@@ -19,6 +19,7 @@ export interface MainWindowOptions {
   log: (message: string) => void;
   quit: () => void;
   onRendererGone: (details: Electron.RenderProcessGoneDetails, retry: boolean) => void;
+  session?: Session;
 }
 
 /**
@@ -65,6 +66,7 @@ export class MainWindow {
         spellcheck: true,
         // Keep the live connection and notifications timely while hidden in the tray.
         backgroundThrottling: false,
+        ...(opts.session ? { session: opts.session } : {}),
       },
     });
     if (bounds.maximized) this.window.maximize();

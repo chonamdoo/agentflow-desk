@@ -1,4 +1,4 @@
-import type { AfPr, QaPlatform, QaRequest } from "@codeden/contracts";
+import type { AfPr, QaAttempt, QaPlatform, QaRequest } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -86,6 +86,143 @@ function OverallVerdictIcon({ verdict }: { readonly verdict: QaOverallVerdict })
   return <Clock className="size-3.5" />;
 }
 
+const QA_ACTIVE_POLL_INTERVAL_MS = 2_000;
+
+function isAttemptActive(attempt: QaAttempt): boolean {
+  return attempt.state === "queued" || attempt.state === "leased" || attempt.state === "running";
+}
+
+function hasUnfinishedQaWork(requests: readonly QaRequest[]): boolean {
+  return requests.some(
+    (req) =>
+      (req.state === "approved" && req.attempts.length === 0) || req.attempts.some(isAttemptActive),
+  );
+}
+
+function QaRequestCreateCard({
+  title,
+  testId,
+  prCommit,
+  selectedSuiteId,
+  onSelectSuite,
+  selectedPlatforms,
+  onTogglePlatform,
+  canMutate,
+  pendingCreate,
+  onCreate,
+  onCancel,
+}: {
+  readonly title: string;
+  readonly testId: string;
+  readonly prCommit: ReturnType<typeof resolveRunPrCommit>;
+  readonly selectedSuiteId: string;
+  readonly onSelectSuite: (suiteId: string) => void;
+  readonly selectedPlatforms: readonly QaPlatform[];
+  readonly onTogglePlatform: (platform: QaPlatform) => void;
+  readonly canMutate: boolean;
+  readonly pendingCreate: boolean;
+  readonly onCreate: () => void;
+  readonly onCancel?: () => void;
+}) {
+  return (
+    <div className="space-y-3" data-testid={testId}>
+      <div className="card rise flex flex-col items-center gap-3 px-5 py-7 text-center">
+        <Smartphone className="size-5 text-[var(--fg3)]" />
+        <div className="space-y-1">
+          <p className="t-title text-[var(--fg)]">{title}</p>
+          <p className="t-2xs ink3 max-w-md">
+            후보 빌드를 전용 Android AVD와 iOS Simulator에 올려 고정 테스트를 돌립니다. 결과는 이
+            탭으로 돌아옵니다.
+          </p>
+        </div>
+
+        {prCommit && (
+          <dl className="kv w-full max-w-md rounded-[var(--r-md)] bg-[var(--sunk)] px-3.5 py-2.5 text-left [box-shadow:inset_0_0_0_1px_var(--line)]">
+            <dt>대상 커밋</dt>
+            <dd className="text-[var(--fg)]" data-testid="qa-pr-commit-sha">
+              {shortSha(prCommit.sha, 12)} (PR head)
+            </dd>
+            <dt>스위트</dt>
+            <dd>
+              <select
+                aria-label="QA 스위트 선택"
+                data-testid="qa-suite-select"
+                value={selectedSuiteId}
+                onChange={(event) => onSelectSuite(event.target.value)}
+                className="in min-h-[28px] py-1"
+              >
+                {QA_SUITE_OPTIONS.map((suite) => (
+                  <option key={suite.id} value={suite.id}>
+                    {suite.label} — {suite.description}
+                  </option>
+                ))}
+              </select>
+            </dd>
+            <dt>필수 플랫폼</dt>
+            <dd className="flex flex-wrap gap-1.5 pt-0.5">
+              {(["android", "ios"] as const).map((platform) => {
+                const active = selectedPlatforms.includes(platform);
+                return (
+                  <button
+                    key={platform}
+                    type="button"
+                    aria-pressed={active}
+                    data-testid={`qa-create-platform-${platform}`}
+                    className="chip t-3xs py-0.5"
+                    onClick={() => onTogglePlatform(platform)}
+                  >
+                    {platform}
+                  </button>
+                );
+              })}
+            </dd>
+          </dl>
+        )}
+
+        {canMutate && (
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              className="btn action"
+              data-testid="qa-create-btn"
+              disabled={!prCommit || pendingCreate}
+              data-pending={pendingCreate ? "true" : undefined}
+              onClick={onCreate}
+            >
+              <Plus className="size-4" />
+              <span>모바일 QA 요청 만들기</span>
+            </button>
+            {onCancel && (
+              <button
+                type="button"
+                className="btn"
+                data-testid="qa-create-cancel-btn"
+                onClick={onCancel}
+              >
+                닫기
+              </button>
+            )}
+          </div>
+        )}
+
+        <p className="t-3xs ink4">커밋은 이 작업의 PR에서 고릅니다 — 직접 입력하지 않습니다</p>
+      </div>
+
+      {!prCommit && (
+        <div data-testid="qa-no-pr-notice" data-t="off" className="qbar">
+          <span className="g">
+            <Info className="size-4 text-[var(--fg3)]" />
+          </span>
+          <p className="t-2xs ink3">
+            PR이 아직 없는 작업에는 요청을 만들 수 없습니다. 노드가 가져갈 커밋이 원격에 없기
+            때문입니다.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function TaskQaTab({
   projectId,
   afRun,
@@ -101,6 +238,7 @@ export function TaskQaTab({
   const prCommit = resolveRunPrCommit(afRun, prs);
 
   const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
+  const [showCreateRequest, setShowCreateRequest] = useState(false);
   const [selectedSuiteId, setSelectedSuiteId] = useState<string>(
     QA_SUITE_OPTIONS[0]?.id ?? "p0-smoke",
   );
@@ -117,6 +255,8 @@ export function TaskQaTab({
   const { data, isLoading, error } = useQuery({
     queryKey: qaQueryKey,
     queryFn: () => client.qa.listRequests({ projectId, afRun }),
+    refetchInterval: (query) =>
+      hasUnfinishedQaWork(query.state.data?.requests ?? []) ? QA_ACTIVE_POLL_INTERVAL_MS : false,
   });
 
   const requests = data?.requests ?? [];
@@ -141,6 +281,32 @@ export function TaskQaTab({
     setSelectedRequestId(updated.requestId);
   };
 
+  const updateCachedAttempt = (updatedAttempt: QaAttempt) => {
+    queryClient.setQueryData(qaQueryKey, (prev: { requests: QaRequest[] } | undefined) => {
+      const list = prev?.requests ?? [];
+      return {
+        requests: list.map((req) => {
+          if (req.requestId !== updatedAttempt.requestId) return req;
+          const exists = req.attempts.some(
+            (item) =>
+              item.platform === updatedAttempt.platform && item.attempt === updatedAttempt.attempt,
+          );
+          return {
+            ...req,
+            attempts: exists
+              ? req.attempts.map((item) =>
+                  item.platform === updatedAttempt.platform &&
+                  item.attempt === updatedAttempt.attempt
+                    ? updatedAttempt
+                    : item,
+                )
+              : [...req.attempts, updatedAttempt],
+          };
+        }),
+      };
+    });
+  };
+
   const createMutation = useMutation({
     mutationFn: () =>
       client.qa.createRequest({
@@ -155,6 +321,7 @@ export function TaskQaTab({
       setPendingAction("create");
     },
     onSuccess: (created) => {
+      setShowCreateRequest(false);
       updateCachedRequest(created);
       void queryClient.invalidateQueries({ queryKey: qaQueryKey });
     },
@@ -195,8 +362,8 @@ export function TaskQaTab({
       setActionError(null);
       setPendingAction(`cancel:${platform}:${attempt}`);
     },
-    onSuccess: (updated) => {
-      updateCachedRequest(updated);
+    onSuccess: (updatedAttempt) => {
+      updateCachedAttempt(updatedAttempt);
       void queryClient.invalidateQueries({ queryKey: qaQueryKey });
     },
     onError: (err) => {
@@ -212,13 +379,13 @@ export function TaskQaTab({
       setActionError(null);
       setPendingAction(`rerun:${platform}`);
     },
-    onSuccess: (updated, vars) => {
+    onSuccess: (createdAttempt, vars) => {
       setAttemptByPlatform((prev) => {
         const next = { ...prev };
         delete next[vars.platform];
         return next;
       });
-      updateCachedRequest(updated);
+      updateCachedAttempt(createdAttempt);
       void queryClient.invalidateQueries({ queryKey: qaQueryKey });
     },
     onError: (err) => {
@@ -301,109 +468,74 @@ export function TaskQaTab({
           {error instanceof Error ? error.message : "QA 목록을 불러오지 못했습니다."}
         </div>
       ) : !activeRequest ? (
-        <div className="space-y-3" data-testid="qa-empty-state">
-          <div className="card rise flex flex-col items-center gap-3 px-5 py-7 text-center">
-            <Smartphone className="size-5 text-[var(--fg3)]" />
-            <div className="space-y-1">
-              <p className="t-title text-[var(--fg)]">이 작업에 모바일 QA 요청이 없습니다</p>
-              <p className="t-2xs ink3 max-w-md">
-                후보 빌드를 전용 Android AVD와 iOS Simulator에 올려 고정 테스트를 돌립니다. 결과는
-                이 탭으로 돌아옵니다.
-              </p>
-            </div>
-
-            {prCommit && (
-              <dl className="kv w-full max-w-md rounded-[var(--r-md)] bg-[var(--sunk)] px-3.5 py-2.5 text-left [box-shadow:inset_0_0_0_1px_var(--line)]">
-                <dt>대상 커밋</dt>
-                <dd className="text-[var(--fg)]" data-testid="qa-pr-commit-sha">
-                  {shortSha(prCommit.sha, 12)} (PR head)
-                </dd>
-                <dt>스위트</dt>
-                <dd>
-                  <select
-                    aria-label="QA 스위트 선택"
-                    data-testid="qa-suite-select"
-                    value={selectedSuiteId}
-                    onChange={(event) => setSelectedSuiteId(event.target.value)}
-                    className="in min-h-[28px] py-1"
-                  >
-                    {QA_SUITE_OPTIONS.map((suite) => (
-                      <option key={suite.id} value={suite.id}>
-                        {suite.label} — {suite.description}
-                      </option>
-                    ))}
-                  </select>
-                </dd>
-                <dt>필수 플랫폼</dt>
-                <dd className="flex flex-wrap gap-1.5 pt-0.5">
-                  {(["android", "ios"] as const).map((platform) => {
-                    const active = selectedPlatforms.includes(platform);
-                    return (
-                      <button
-                        key={platform}
-                        type="button"
-                        aria-pressed={active}
-                        data-testid={`qa-create-platform-${platform}`}
-                        className="chip t-3xs py-0.5"
-                        onClick={() => togglePlatform(platform)}
-                      >
-                        {platform}
-                      </button>
-                    );
-                  })}
-                </dd>
-              </dl>
-            )}
-
-            {canMutate && (
-              <button
-                type="button"
-                className="btn action"
-                data-testid="qa-create-btn"
-                disabled={!prCommit || pendingAction === "create"}
-                data-pending={pendingAction === "create" ? "true" : undefined}
-                onClick={() => createMutation.mutate()}
-              >
-                <Plus className="size-4" />
-                <span>모바일 QA 요청 만들기</span>
-              </button>
-            )}
-
-            <p className="t-3xs ink4">커밋은 이 작업의 PR에서 고릅니다 — 직접 입력하지 않습니다</p>
-          </div>
-
-          {!prCommit && (
-            <div data-testid="qa-no-pr-notice" data-t="off" className="qbar">
-              <span className="g">
-                <Info className="size-4 text-[var(--fg3)]" />
-              </span>
-              <p className="t-2xs ink3">
-                PR이 아직 없는 작업에는 요청을 만들 수 없습니다. 노드가 가져갈 커밋이 원격에 없기
-                때문입니다.
-              </p>
-            </div>
-          )}
-        </div>
+        <QaRequestCreateCard
+          title="이 작업에 모바일 QA 요청이 없습니다"
+          testId="qa-empty-state"
+          prCommit={prCommit}
+          selectedSuiteId={selectedSuiteId}
+          onSelectSuite={setSelectedSuiteId}
+          selectedPlatforms={selectedPlatforms}
+          onTogglePlatform={togglePlatform}
+          canMutate={canMutate}
+          pendingCreate={pendingAction === "create"}
+          onCreate={() => createMutation.mutate()}
+        />
       ) : (
         <div className="space-y-4">
-          {requests.length > 1 && (
-            <div className="flex flex-wrap items-center gap-1.5" data-testid="qa-request-switcher">
-              {requests.map((item) => (
-                <button
-                  key={item.requestId}
-                  type="button"
-                  aria-pressed={item.requestId === activeRequest.requestId}
-                  className="chip t-3xs py-0.5 font-mono"
-                  onClick={() => {
-                    setSelectedRequestId(item.requestId);
-                    setAttemptByPlatform({});
-                    setEvidenceTarget(null);
-                  }}
+          {(requests.length > 1 || canMutate) && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {requests.length > 1 ? (
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  data-testid="qa-request-switcher"
                 >
-                  {item.requestId}
+                  {requests.map((item) => (
+                    <button
+                      key={item.requestId}
+                      type="button"
+                      aria-pressed={item.requestId === activeRequest.requestId}
+                      className="chip t-3xs py-0.5 font-mono"
+                      onClick={() => {
+                        setSelectedRequestId(item.requestId);
+                        setAttemptByPlatform({});
+                        setEvidenceTarget(null);
+                      }}
+                    >
+                      {item.requestId}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span />
+              )}
+              {canMutate && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="qa-new-request-btn"
+                  onClick={() => setShowCreateRequest((open) => !open)}
+                >
+                  <Plus className="size-3.5" />
+                  <span>{showCreateRequest ? "새 요청 닫기" : "새 QA 요청"}</span>
                 </button>
-              ))}
+              )}
             </div>
+          )}
+
+          {showCreateRequest && (
+            <QaRequestCreateCard
+              title="새 모바일 QA 요청 만들기"
+              testId="qa-new-request-card"
+              prCommit={prCommit}
+              selectedSuiteId={selectedSuiteId}
+              onSelectSuite={setSelectedSuiteId}
+              selectedPlatforms={selectedPlatforms}
+              onTogglePlatform={togglePlatform}
+              canMutate={canMutate}
+              pendingCreate={pendingAction === "create"}
+              onCreate={() => createMutation.mutate()}
+              onCancel={() => setShowCreateRequest(false)}
+            />
           )}
 
           {activeRequest.state === "draft" ? (

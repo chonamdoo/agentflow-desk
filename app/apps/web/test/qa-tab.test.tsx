@@ -1,5 +1,5 @@
 import type { AfPr, AfRun, QaAttempt, QaJobResult, QaRequest, QaVerdict } from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfRunPanel } from "@/components/af/af-run-panel";
 import {
@@ -10,7 +10,9 @@ import {
 } from "@/components/qa/qa-helpers";
 import { TaskQaTab } from "@/components/qa/task-qa-tab";
 import type { CodeDenClient } from "@/lib/api/client";
+import type { Fetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { httpQaApi } from "@/lib/api/qa-api";
 import { renderWithClient } from "./utils";
 
 const SHA_A = "a".repeat(64);
@@ -139,47 +141,48 @@ function makeClientWithQa(
         return structuredClone(found);
       }),
       cancelAttempt: vi.fn(async (requestId, platform, attempt) => {
+        let updatedAttempt: QaAttempt | undefined;
         current = current.map((r) =>
           r.requestId === requestId
             ? {
                 ...r,
-                attempts: r.attempts.map((a) =>
-                  a.platform === platform && a.attempt === attempt
-                    ? { ...a, cancelRequestedAt: "2026-11-26T09:40:00.000Z" }
-                    : a,
-                ),
+                attempts: r.attempts.map((a) => {
+                  if (a.platform !== platform || a.attempt !== attempt) return a;
+                  updatedAttempt = {
+                    ...a,
+                    cancelRequestedAt: "2026-11-26T09:40:00.000Z",
+                  };
+                  return updatedAttempt;
+                }),
               }
             : r,
         );
-        const found = current.find((r) => r.requestId === requestId);
-        if (!found) throw new Error(`Missing request ${requestId}`);
-        return structuredClone(found);
+        if (!updatedAttempt) throw new Error(`Missing attempt ${requestId}/${platform}/${attempt}`);
+        return structuredClone(updatedAttempt);
       }),
       rerunPlatform: vi.fn(async (requestId, platform) => {
+        let createdAttempt: QaAttempt | undefined;
         current = current.map((r) => {
           if (r.requestId !== requestId) return r;
           const maxAttempt = r.attempts
             .filter((a) => a.platform === platform)
             .reduce((acc, a) => Math.max(acc, a.attempt), 0);
+          createdAttempt = makeAttempt({
+            requestId,
+            platform,
+            attempt: maxAttempt + 1,
+            state: "queued",
+            cause: "human_rerun",
+            result: null,
+            artifacts: [],
+          });
           return {
             ...r,
-            attempts: [
-              ...r.attempts,
-              makeAttempt({
-                requestId,
-                platform,
-                attempt: maxAttempt + 1,
-                state: "queued",
-                cause: "human_rerun",
-                result: null,
-                artifacts: [],
-              }),
-            ],
+            attempts: [...r.attempts, createdAttempt],
           };
         });
-        const found = current.find((r) => r.requestId === requestId);
-        if (!found) throw new Error(`Missing request ${requestId}`);
-        return structuredClone(found);
+        if (!createdAttempt) throw new Error(`Missing request ${requestId}`);
+        return structuredClone(createdAttempt);
       }),
       artifactUrl: (requestId, platform, attempt, artifactId) =>
         `/api/qa/requests/${encodeURIComponent(requestId)}/jobs/${encodeURIComponent(platform)}/${attempt}/artifacts/${encodeURIComponent(artifactId)}`,
@@ -678,5 +681,164 @@ describe("TaskQaTab UI", () => {
     fireEvent.click(screen.getByTestId("af-run-tab-qa"));
     expect(await screen.findByTestId("task-qa-tab")).toBeTruthy();
     expect(await screen.findByTestId("qa-pr-commit-sha")).toBeTruthy();
+  });
+
+  it("parses httpQaApi cancelAttempt and rerunPlatform responses with QaAttempt", async () => {
+    const cancelled = makeAttempt({
+      requestId: "qa-req-http",
+      platform: "android",
+      attempt: 1,
+      state: "running",
+      cancelRequestedAt: "2026-11-26T09:41:00.000Z",
+    });
+    const rerun = makeAttempt({
+      requestId: "qa-req-http",
+      platform: "ios",
+      attempt: 2,
+      state: "queued",
+      cause: "human_rerun",
+    });
+    const post = vi.fn(async (path: string, _body: unknown, parse?: (raw: unknown) => unknown) => {
+      const payload = path.endsWith("/cancel") ? cancelled : rerun;
+      return parse ? parse(payload) : payload;
+    });
+    const fetcher = {
+      get: vi.fn(),
+      post,
+      put: vi.fn(),
+      delete: vi.fn(),
+      raw: vi.fn(),
+    } as unknown as Fetcher;
+
+    const api = httpQaApi(fetcher, "http://127.0.0.1:4327");
+    await expect(api.cancelAttempt("qa-req-http", "android", 1)).resolves.toEqual(cancelled);
+    await expect(api.rerunPlatform("qa-req-http", "ios")).resolves.toEqual(rerun);
+  });
+
+  it("polls unfinished requests for PASS/cancelled updates without qa.result and stops once settled", async () => {
+    let settled = false;
+    const client = makeClientWithQa([], {
+      listRequests: vi.fn(async () => {
+        if (!settled) {
+          return {
+            requests: [
+              makeRequest({
+                requestId: "qa-req-poll",
+                state: "approved",
+                attempts: [
+                  makeAttempt({
+                    requestId: "qa-req-poll",
+                    platform: "android",
+                    state: "running",
+                    result: null,
+                    artifacts: [],
+                  }),
+                  makeAttempt({
+                    requestId: "qa-req-poll",
+                    platform: "ios",
+                    state: "queued",
+                    result: null,
+                    artifacts: [],
+                  }),
+                ],
+              }),
+            ],
+          };
+        }
+        return {
+          requests: [
+            makeRequest({
+              requestId: "qa-req-poll",
+              state: "approved",
+              attempts: [
+                makeAttempt({
+                  requestId: "qa-req-poll",
+                  platform: "android",
+                  state: "reported",
+                  result: makeResult({ status: "PASS" }),
+                }),
+                makeAttempt({
+                  requestId: "qa-req-poll",
+                  platform: "ios",
+                  state: "reported",
+                  result: makeResult({ status: "PASS", appQaRunId: "dq-qa-req-poll-ios-1" }),
+                }),
+              ],
+            }),
+          ],
+        };
+      }),
+    });
+
+    vi.useFakeTimers();
+    try {
+      renderWithClient(
+        <TaskQaTab
+          projectId="proj-1"
+          afRun="run-91c4"
+          prs={[makePr()]}
+          sessionScope="local_owner"
+        />,
+        client,
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByTestId("qa-overall-verdict").getAttribute("data-verdict")).toBe("queued");
+
+      settled = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      expect(screen.getByTestId("qa-overall-verdict").getAttribute("data-verdict")).toBe("PASS");
+
+      const callsAfterSettled = vi.mocked(client.qa.listRequests).mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      expect(vi.mocked(client.qa.listRequests).mock.calls.length).toBe(callsAfterSettled);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("allows creating a new QA request targeting updated PR commit after an earlier request exists", async () => {
+    const existingReq = makeRequest({
+      requestId: "qa-req-old",
+      commitSha: "1111111111111111111111111111111111111111",
+      state: "approved",
+      attempts: [
+        makeAttempt({
+          requestId: "qa-req-old",
+          platform: "android",
+          state: "reported",
+          result: makeResult({ status: "FAIL", code: "test_failed" }),
+        }),
+        makeAttempt({
+          requestId: "qa-req-old",
+          platform: "ios",
+          state: "reported",
+          result: makeResult({ status: "PASS" }),
+        }),
+      ],
+    });
+    const client = makeClientWithQa([existingReq]);
+
+    renderWithClient(
+      <TaskQaTab projectId="proj-1" afRun="run-91c4" prs={[makePr()]} sessionScope="local_owner" />,
+      client,
+    );
+
+    const toggleBtn = await screen.findByTestId("qa-new-request-btn");
+    fireEvent.click(toggleBtn);
+    const card = await screen.findByTestId("qa-new-request-card");
+    expect(within(card).getByTestId("qa-pr-commit-sha").textContent).toContain("7c1e4d9a12b3");
+
+    fireEvent.click(within(card).getByTestId("qa-create-btn"));
+    await waitFor(() => {
+      expect(client.qa.createRequest).toHaveBeenCalledTimes(1);
+    });
+    expect(await screen.findByTestId("qa-request-switcher")).toBeTruthy();
   });
 });

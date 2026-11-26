@@ -885,4 +885,63 @@ describe("CD-4 ssh-attach ingress, desktop:attach sessions, and per-ingress secu
     });
     expect(mobileToQaNode.status).toBe(403);
   });
+
+  it("allows authenticated desktop:attach origin on forwarded port for GET and POST /api/network/mobile-pair", async () => {
+    const { server } = await startHeadlessServer();
+    const attachPort = server.sshAttachPort as number;
+    const { cookiePair } = await issueAndExchangeDesktopAttach(server);
+
+    const getRes = await rawHttpRequest({
+      port: attachPort,
+      method: "GET",
+      path: "/api/network/mobile-pair",
+      headers: {
+        host: FORWARD_HOST,
+        origin: FORWARD_ORIGIN,
+        cookie: cookiePair,
+      },
+    });
+    expect(getRes.status, getRes.text).toBe(200);
+    expect(getRes.headers["access-control-allow-origin"]).toBe(FORWARD_ORIGIN);
+
+    const enableRes = await rawHttpRequest({
+      port: attachPort,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: {
+        host: FORWARD_HOST,
+        origin: FORWARD_ORIGIN,
+        cookie: cookiePair,
+      },
+      body: {},
+    });
+    expect(enableRes.status, enableRes.text).toBe(200);
+
+    const postRes = await rawHttpRequest({
+      port: attachPort,
+      method: "POST",
+      path: "/api/network/mobile-pair",
+      headers: {
+        host: FORWARD_HOST,
+        origin: FORWARD_ORIGIN,
+        cookie: cookiePair,
+      },
+      body: { scope: "mobile:standard" },
+    });
+    expect(postRes.status, postRes.text).toBe(200);
+    expect(postRes.headers["access-control-allow-origin"]).toBe(FORWARD_ORIGIN);
+
+    const wrongOriginRes = await rawHttpRequest({
+      port: attachPort,
+      method: "POST",
+      path: "/api/network/mobile-pair",
+      headers: {
+        host: FORWARD_HOST,
+        origin: "http://127.0.0.1:59999",
+        cookie: cookiePair,
+      },
+      body: { scope: "mobile:standard" },
+    });
+    expect(wrongOriginRes.status).toBe(403);
+  });
 });

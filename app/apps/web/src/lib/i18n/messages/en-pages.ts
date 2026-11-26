@@ -210,6 +210,11 @@ export const enPages = {
   "addProject.submit": "Add project",
   "addProject.folderTitle": "Local folder",
   "addProject.folderDesc": "Choose a repository on this machine.",
+  "addProject.remoteFolderTitle": "Remote folder",
+  "addProject.remoteFolderDesc": "Enter a repository path on the attached remote host.",
+  "addProject.remoteFolderPlaceholder": "/home/user/repo",
+  "addProject.remoteFolderHint":
+    "Local picker and remote directory browsing are disabled over SSH attach. Enter the absolute repository path on the remote machine.",
   "addProject.cloneTitle": "Clone from GitHub",
   "addProject.cloneDesc": "Paste a repository URL and AgentFlow clones it.",
   "addProject.info":
@@ -219,6 +224,8 @@ export const enPages = {
   "addProject.adding": "Adding…",
   "addProject.addedToast": "Added {name}",
   "addProject.addError": "Couldn't add the project",
+  "remoteDisconnect.actionsDisabled":
+    "State-changing actions are disabled until the remote SSH connection is restored.",
   "thread.stop": "Stop",
   "thread.turnStopped": "Turn stopped",
   "thread.archivedSuffix": " · Archived",

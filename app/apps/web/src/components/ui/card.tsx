@@ -11,19 +11,15 @@ export function Card({ flat = false, elevation = 1, className, ...props }: CardP
   const shadowClass = flat
     ? "shadow-none"
     : elevation === 3
-      ? "shadow-[var(--lift-3)]"
+      ? "ds-lift-3"
       : elevation === 2
-        ? "shadow-[var(--lift-2)]"
-        : "shadow-[var(--lift-1)]";
+        ? "ds-lift-2"
+        : "ds-lift-1";
   return (
     <div
       data-slot="card"
       data-elevation={flat ? 0 : elevation}
-      className={cn(
-        "rounded-[var(--r-xl)] border border-line bg-s1 text-card-foreground",
-        shadowClass,
-        className,
-      )}
+      className={cn("rounded-[var(--r-xl)] bg-s1 text-card-foreground", shadowClass, className)}
       {...props}
     />
   );

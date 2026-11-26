@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 0022
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() {
+  echo "PASS: $1"
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+fail() {
+  echo "FAIL: $1" >&2
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+}
+
+assert_grep() {
+  local label="$1"
+  local pattern="$2"
+  local file="$3"
+  if grep -Eq "$pattern" "$file"; then
+    pass "$label"
+  else
+    fail "$label (pattern '$pattern' not found in $file)"
+  fi
+}
+
+assert_not_grep() {
+  local label="$1"
+  local pattern="$2"
+  local file="$3"
+  if ! grep -Eq "$pattern" "$file"; then
+    pass "$label"
+  else
+    fail "$label (forbidden pattern '$pattern' matched in $file)"
+  fi
+}
+
+# 1. Syntax checks (bash -n on all scripts, shellcheck if installed).
+for f in \
+  "$SCRIPT_DIR/afdesk-hostctl" \
+  "$SCRIPT_DIR/provision.sh" \
+  "$SCRIPT_DIR/check-scope.sh" \
+  "$SCRIPT_DIR/check-sockets.sh" \
+  "$SCRIPT_DIR/check-state-root.sh" \
+  "$SCRIPT_DIR/test-static.sh"; do
+  if bash -n "$f"; then
+    pass "bash -n $(basename "$f")"
+  else
+    fail "bash -n $(basename "$f")"
+  fi
+done
+
+if command -v shellcheck >/dev/null 2>&1; then
+  if shellcheck -x -P "$SCRIPT_DIR" \
+    "$SCRIPT_DIR/afdesk-hostctl" \
+    "$SCRIPT_DIR/provision.sh" \
+    "$SCRIPT_DIR/check-scope.sh" \
+    "$SCRIPT_DIR/check-sockets.sh" \
+    "$SCRIPT_DIR/check-state-root.sh"; then
+    pass "shellcheck all scripts"
+  else
+    fail "shellcheck all scripts"
+  fi
+else
+  echo "INFO: shellcheck not installed; skipped optional lint"
+fi
+
+# 2. versions.env contract: exact commit pins, never 'latest'.
+assert_grep "versions.env pins AF_CORE_SHA (24979d16...)" '^AF_CORE_SHA="24979d16[0-9a-f]{32}"$' "$SCRIPT_DIR/versions.env"
+assert_grep "versions.env pins APP_QA_SHA (59af2f5...)" '^APP_QA_SHA="59af2f5[0-9a-f]{33}"$' "$SCRIPT_DIR/versions.env"
+assert_not_grep "versions.env has no 'latest'" 'latest' "$SCRIPT_DIR/versions.env"
+
+# 3. Systemd unit directives (§5.2, §6.3, §7.4, PF-0).
+BOOT_UNIT="$SCRIPT_DIR/systemd/system/afdesk-boot-guard.service"
+USER_DROPIN="$SCRIPT_DIR/systemd/system/user@.service.d/afdesk-boot-guard.conf"
+SERVER_UNIT="$SCRIPT_DIR/systemd/user/afdesk-server.service"
+RUNNER_UNIT="$SCRIPT_DIR/systemd/user/afdesk-runner.service"
+RECON_SVC="$SCRIPT_DIR/systemd/user/afdesk-reconcile-all.service"
+RECON_TMR="$SCRIPT_DIR/systemd/user/afdesk-reconcile-all.timer"
+
+assert_grep "boot-guard Type=oneshot" '^Type=oneshot$' "$BOOT_UNIT"
+assert_grep "boot-guard UMask=0022" '^UMask=0022$' "$BOOT_UNIT"
+assert_grep "boot-guard ExecStart afdesk-hostctl boot-guard" '^ExecStart=/usr/local/sbin/afdesk-hostctl boot-guard$' "$BOOT_UNIT"
+assert_grep "boot-guard Before=user@" '^Before=user@__AFDESK_UID__\.service$' "$BOOT_UNIT"
+
+assert_grep "user@.service drop-in Requires=afdesk-boot-guard.service" '^Requires=afdesk-boot-guard\.service$' "$USER_DROPIN"
+assert_grep "user@.service drop-in After=afdesk-boot-guard.service" '^After=afdesk-boot-guard\.service$' "$USER_DROPIN"
+
+for u in "$SERVER_UNIT" "$RUNNER_UNIT" "$RECON_SVC" "$RECON_TMR"; do
+  name=$(basename "$u")
+  assert_grep "$name ConditionUser=afdesk" '^ConditionUser=afdesk$' "$u"
+  assert_grep "$name ConditionPathExists=/run/afdesk/start-ok" '^ConditionPathExists=/run/afdesk/start-ok$' "$u"
+done
+
+for u in "$SERVER_UNIT" "$RUNNER_UNIT" "$RECON_SVC"; do
+  name=$(basename "$u")
+  assert_grep "$name UMask=0022" '^UMask=0022$' "$u"
+  assert_not_grep "$name has no AGENT_FLOW_STATE_ROOT" 'AGENT_FLOW_STATE_ROOT' "$u"
+  assert_not_grep "$name has no XDG_STATE_HOME" 'XDG_STATE_HOME' "$u"
+done
+
+assert_grep "server unit enables AFDESK_HEADLESS_HOST=1" '^Environment=AFDESK_HEADLESS_HOST=1$' "$SERVER_UNIT"
+assert_grep "server unit enables AFDESK_TAILSCALE_MOBILE=1" '^Environment=AFDESK_TAILSCALE_MOBILE=1$' "$SERVER_UNIT"
+assert_grep "server unit passes CODEDEN_GIT_CREDENTIAL_FILE path" '^Environment=CODEDEN_GIT_CREDENTIAL_FILE=/etc/afdesk/git-credential$' "$SERVER_UNIT"
+assert_grep "server unit Restart=always" '^Restart=always$' "$SERVER_UNIT"
+assert_not_grep "server unit does not enable remoteAccess" 'AFDESK_REMOTE_ACCESS' "$SERVER_UNIT"
+assert_not_grep "runner unit does not receive CODEDEN_GIT_CREDENTIAL_FILE" 'CODEDEN_GIT_CREDENTIAL_FILE' "$RUNNER_UNIT"
+
+assert_grep "reconcile timer AccuracySec=1s" '^AccuracySec=1s$' "$RECON_TMR"
+assert_grep "reconcile timer OnBootSec=30s" '^OnBootSec=30s$' "$RECON_TMR"
+assert_grep "reconcile timer OnUnitActiveSec=10s" '^OnUnitActiveSec=10s$' "$RECON_TMR"
+assert_grep "reconcile service runs af reconcile --all --timeout 5" '^ExecStart=/usr/local/bin/af reconcile --all --timeout 5$' "$RECON_SVC"
+
+# 4. SSHD config & authorized_keys templates (§3.3).
+SSHD_CONF="$SCRIPT_DIR/ssh/99-afdesk.conf"
+AUTH_TMPL="$SCRIPT_DIR/ssh/authorized_keys.template"
+
+assert_grep "sshd AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u" 'AuthorizedKeysFile /etc/ssh/authorized_keys\.d/%u' "$SSHD_CONF"
+assert_not_grep "sshd does not reference ~/.ssh/authorized_keys" '\.ssh/authorized_keys' "$SSHD_CONF"
+assert_grep "sshd disables PasswordAuthentication" '^PasswordAuthentication no$' "$SSHD_CONF"
+assert_grep "sshd disables PermitRootLogin" '^PermitRootLogin no$' "$SSHD_CONF"
+assert_grep "sshd disables PermitUserEnvironment" '^PermitUserEnvironment no$' "$SSHD_CONF"
+
+assert_grep "authorized_keys template has restrict,port-forwarding,permitopen=127.0.0.1:4327" \
+  'restrict,port-forwarding,permitopen="127\.0\.0\.1:4327"' "$AUTH_TMPL"
+assert_grep "authorized_keys template has codeden session issue forced command" \
+  'command="/usr/local/bin/codeden session issue --scope desktop:attach --json"' "$AUTH_TMPL"
+assert_grep "authorized_keys template has CLI key entry" 'no-port-forwarding.*afdesk-cli' "$AUTH_TMPL"
+assert_not_grep "authorized_keys template has no permitopen to 4317" 'permitopen="127\.0\.0\.1:4317"' "$AUTH_TMPL"
+
+# 5. Sudoers single-command allowlist (§7.4).
+SUDOERS="$SCRIPT_DIR/sudoers/afdesk-hostctl"
+assert_grep "sudoers resets env for afdesk-hostctl" '^Defaults!/usr/local/sbin/afdesk-hostctl env_reset' "$SUDOERS"
+assert_grep "sudoers allows afdesk-hostctl" '^afdesk ALL=\(root\) NOPASSWD: /usr/local/sbin/afdesk-hostctl ' "$SUDOERS"
+if python3 - "$SUDOERS" <<'PY'
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    lines = [l.strip() for l in fh if l.strip() and not l.strip().startswith("#")]
+rule_lines = [l for l in lines if not l.startswith("Defaults")]
+assert len(rule_lines) == 1, f"expected 1 rule line, got {len(rule_lines)}"
+rule = rule_lines[0]
+assert "NOPASSWD:" in rule
+cmds = [c.strip() for c in rule.split("NOPASSWD:", 1)[1].split(",")]
+assert len(cmds) >= 4
+for c in cmds:
+    assert c.startswith("/usr/local/sbin/afdesk-hostctl "), f"disallowed sudo command: {c}"
+    assert "boot-guard" not in c, "afdesk must not invoke boot-guard via sudo"
+PY
+then
+  pass "sudoers strict single-binary allowlist verified"
+else
+  fail "sudoers strict single-binary allowlist verified"
+fi
+
+# 6. Firewall & tailnet ACL policy (§3.4, §3.6).
+NFT_CONF="$SCRIPT_DIR/firewall/nftables-afdesk.conf"
+assert_grep "nftables input policy drop" 'type filter hook input priority 0; policy drop;' "$NFT_CONF"
+assert_grep "nftables allows lo" 'iifname "lo" accept' "$NFT_CONF"
+assert_grep "nftables allows tailscale0 tcp 22" 'iifname "tailscale0" tcp dport 22 accept' "$NFT_CONF"
+assert_grep "nftables allows tailscale0 tcp 443" 'iifname "tailscale0" tcp dport 443 accept' "$NFT_CONF"
+assert_not_grep "nftables has no unrestricted tcp dport 22 accept" '^[[:space:]]*tcp dport 22 accept' "$NFT_CONF"
+
+if python3 - "$SCRIPT_DIR/tailnet-acl.hujson" <<'PY'
+import json, re, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    raw = fh.read()
+no_comments = re.sub(r"//.*", "", raw)
+data = json.loads(no_comments)
+acls = data["acls"]
+for rule in acls:
+    assert "tag:afdesk-vm" not in rule.get("src", []), "tag:afdesk-vm must have zero outbound ACL rules"
+qa_rules = [r for r in acls if "tag:qa-node" in r.get("src", [])]
+assert len(qa_rules) == 1
+assert qa_rules[0]["dst"] == ["tag:afdesk-vm:443"], f"qa-node dst mismatch: {qa_rules[0]['dst']}"
+owner_rules = [r for r in acls if "group:afdesk-owner" in r.get("src", [])]
+assert len(owner_rules) == 1
+assert set(owner_rules[0]["dst"]) == {"tag:afdesk-vm:22", "tag:afdesk-vm:443"}
+assert len(data.get("tests", [])) == 3
+PY
+then
+  pass "tailnet-acl.hujson valid HuJSON and matches §3.4 matrix"
+else
+  fail "tailnet-acl.hujson valid HuJSON and matches §3.4 matrix"
+fi
+
+# 7. lima.yaml checks.
+assert_grep "lima.yaml uses vmType: qemu for non-empty lsblk SERIAL" '^vmType: qemu$' "$SCRIPT_DIR/lima.yaml"
+assert_grep "lima.yaml uses arch: aarch64" '^arch: aarch64$' "$SCRIPT_DIR/lima.yaml"
+assert_grep "lima.yaml defines local additionalDisks" 'afdesk-reh-data' "$SCRIPT_DIR/lima.yaml"
+
+# 8. Functional tests of afdesk-hostctl (§7.4 state machine & strict empty-serial quarantine).
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+run_hostctl() {
+  local root="$1"
+  shift
+  AFDESK_HOSTCTL_TEST_MODE=1 AFDESK_HOSTCTL_TEST_ROOT="$root" bash "$SCRIPT_DIR/afdesk-hostctl" "$@"
+}
+
+setup_mock_host() {
+  local root="$1"
+  local mid="$2"
+  local serial="$3"
+  local bound_mid="${4:-}"
+  local bound_serial="${5:-}"
+  mkdir -p "$root/etc" "$root/var/lib/afdesk" "$root/data/af-state" "$root/data/desk-home" "$root/home/afdesk/.local/state"
+  printf '%s\n' "$mid" > "$root/etc/machine-id"
+  printf '%s' "$serial" > "$root/mock-serial"
+  if [ -n "$bound_mid" ] || [ -n "$bound_serial" ]; then
+    python3 - "$bound_mid" "$bound_serial" "$root/var/lib/afdesk/binding.json" <<'PY'
+import json, sys
+with open(sys.argv[3], "w", encoding="utf-8") as fh:
+    json.dump({"machineId": sys.argv[1], "dataVolumeSerial": sys.argv[2]}, fh)
+PY
+  fi
+}
+
+# 8a. Empty serial -> quarantine (PF-0 strictness, must NEVER pass boot-hold!).
+H1="$TMP_DIR/h1-empty-serial"
+setup_mock_host "$H1" "mid-1" "" "mid-1" "vol-123"
+run_hostctl "$H1" boot-guard 2>/dev/null
+if [ "$(cat "$H1/run/afdesk/mode")" = "quarantine" ] && [ ! -e "$H1/run/afdesk/start-ok" ] && [ "$(cat "$H1/mock-mount-state")" = "ro" ]; then
+  pass "hostctl boot-guard: empty serial -> quarantine + ro + no start-ok (§7.4)"
+else
+  fail "hostctl boot-guard: empty serial -> quarantine"
+fi
+
+# 8b. Serial mismatch (same-host snapshot rollback) -> quarantine.
+H2="$TMP_DIR/h2-mismatch-serial"
+setup_mock_host "$H2" "mid-1" "vol-snapshot-999" "mid-1" "vol-orig-123"
+run_hostctl "$H2" boot-guard 2>/dev/null
+if [ "$(cat "$H2/run/afdesk/mode")" = "quarantine" ] && [ ! -e "$H2/run/afdesk/start-ok" ] && [ -f "$H2/mock-tailscale-reset" ]; then
+  pass "hostctl boot-guard: serial mismatch -> quarantine + tailscale serve reset"
+else
+  fail "hostctl boot-guard: serial mismatch -> quarantine"
+fi
+
+# 8c. resume refused in quarantine.
+if ! run_hostctl "$H2" resume 2>/dev/null && [ "$(cat "$H2/run/afdesk/mode")" = "quarantine" ]; then
+  pass "hostctl resume: refused in quarantine"
+else
+  fail "hostctl resume: refused in quarantine"
+fi
+
+# 8d. Matching machineId + serial -> boot-hold (never normal!) + start-ok + rw.
+H3="$TMP_DIR/h3-match"
+setup_mock_host "$H3" "mid-1" "vol-orig-123" "mid-1" "vol-orig-123"
+run_hostctl "$H3" boot-guard
+if [ "$(cat "$H3/run/afdesk/mode")" = "boot-hold" ] && [ -f "$H3/run/afdesk/start-ok" ] && [ "$(cat "$H3/mock-mount-state")" = "rw" ]; then
+  pass "hostctl boot-guard: matching binding -> boot-hold + start-ok + rw"
+else
+  fail "hostctl boot-guard: matching binding -> boot-hold"
+fi
+
+# 8e. status --json reports accurate mode and startOk; resume succeeds in boot-hold -> normal.
+STATUS_QUAR=$(run_hostctl "$H2" status --json)
+STATUS_HOLD=$(run_hostctl "$H3" status --json)
+if python3 - "$STATUS_QUAR" "$STATUS_HOLD" <<'PY'
+import json, sys
+q = json.loads(sys.argv[1])
+h = json.loads(sys.argv[2])
+assert q["mode"] == "quarantine" and q["startOk"] is False
+assert h["mode"] == "boot-hold" and h["startOk"] is True
+PY
+then
+  pass "hostctl status --json: reports quarantine(startOk=false) and boot-hold(startOk=true)"
+else
+  fail "hostctl status --json"
+fi
+
+run_hostctl "$H3" resume
+if [ "$(cat "$H3/run/afdesk/mode")" = "normal" ]; then
+  pass "hostctl resume: boot-hold -> normal"
+else
+  fail "hostctl resume: boot-hold -> normal"
+fi
+
+# 8f. adopt-begin requires --original-retired, transitions quarantine -> adopting; resume refused in adopting; adopt-commit -> boot-hold (not normal).
+if ! run_hostctl "$H2" adopt-begin 2>/dev/null; then
+  pass "hostctl adopt-begin: rejects missing --original-retired"
+else
+  fail "hostctl adopt-begin: rejects missing --original-retired"
+fi
+
+run_hostctl "$H2" adopt-begin --original-retired i-0deadbeef12345
+if [ "$(cat "$H2/run/afdesk/mode")" = "adopting" ] && [ ! -e "$H2/run/afdesk/start-ok" ] && [ "$(cat "$H2/mock-mount-state")" = "rw" ]; then
+  pass "hostctl adopt-begin: quarantine -> adopting + rw + no start-ok"
+else
+  fail "hostctl adopt-begin: quarantine -> adopting"
+fi
+
+if ! run_hostctl "$H2" resume 2>/dev/null && [ "$(cat "$H2/run/afdesk/mode")" = "adopting" ]; then
+  pass "hostctl resume: refused in adopting"
+else
+  fail "hostctl resume: refused in adopting"
+fi
+
+run_hostctl "$H2" adopt-commit
+if [ "$(cat "$H2/run/afdesk/mode")" = "boot-hold" ] && [ -f "$H2/run/afdesk/start-ok" ] && grep -q 'vol-snapshot-999' "$H2/var/lib/afdesk/binding.json"; then
+  pass "hostctl adopt-commit: adopting -> boot-hold (never normal) + updated binding.json"
+else
+  fail "hostctl adopt-commit: adopting -> boot-hold"
+fi
+
+# 8g. adopt-commit refuses empty serial.
+H4="$TMP_DIR/h4-adopt-empty-serial"
+setup_mock_host "$H4" "mid-2" "" "mid-1" "vol-1"
+run_hostctl "$H4" boot-guard 2>/dev/null
+run_hostctl "$H4" adopt-begin --original-retired i-old
+if ! run_hostctl "$H4" adopt-commit 2>/dev/null && [ "$(cat "$H4/run/afdesk/mode")" = "adopting" ]; then
+  pass "hostctl adopt-commit: refuses empty serial"
+else
+  fail "hostctl adopt-commit: refuses empty serial"
+fi
+
+# 9. Functional + disable-to-fail tests of check-sockets.sh (§3.6).
+GOOD_SS="$TMP_DIR/good.ss"
+cat > "$GOOD_SS" <<'EOF'
+tcp   LISTEN 0 511 127.0.0.1:4317 0.0.0.0:* users:(("node",pid=1001,fd=20))
+tcp   LISTEN 0 511 127.0.0.1:4327 0.0.0.0:* users:(("node",pid=1001,fd=21))
+tcp   LISTEN 0 511 127.0.0.1:41021 0.0.0.0:* users:(("node",pid=1001,fd=22))
+tcp   LISTEN 0 511 127.0.0.1:41022 0.0.0.0:* users:(("node",pid=1002,fd=18))
+tcp   LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=500,fd=3))
+tcp   LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=500,fd=4))
+tcp   LISTEN 0 4096 100.64.10.5:443 0.0.0.0:* users:(("tailscaled",pid=600,fd=15))
+udp   UNCONN 0 0 0.0.0.0:41641 0.0.0.0:* users:(("tailscaled",pid=600,fd=12))
+udp   UNCONN 0 0 [::]:41641 [::]:* users:(("tailscaled",pid=600,fd=13))
+tcp   LISTEN 0 4096 127.0.0.53:53 0.0.0.0:* users:(("systemd-resolve",pid=300,fd=14))
+udp   UNCONN 0 0 127.0.0.53:53 0.0.0.0:* users:(("systemd-resolve",pid=300,fd=13))
+EOF
+
+if bash "$SCRIPT_DIR/check-sockets.sh" --ss-file "$GOOD_SS" --nft-file "$NFT_CONF" >/dev/null; then
+  pass "check-sockets.sh: valid §3.6 snapshot + nftables -> exit 0"
+else
+  fail "check-sockets.sh: valid §3.6 snapshot + nftables -> exit 0"
+fi
+
+# Disable-to-fail 1: server bound to 0.0.0.0:4317 -> exit 1.
+BAD_SS_BIND="$TMP_DIR/bad-bind.ss"
+sed 's/127\.0\.0\.1:4317/0.0.0.0:4317/' "$GOOD_SS" > "$BAD_SS_BIND"
+if ! bash "$SCRIPT_DIR/check-sockets.sh" --ss-file "$BAD_SS_BIND" --nft-file "$NFT_CONF" >/dev/null 2>&1; then
+  pass "check-sockets.sh disable-to-fail: server on 0.0.0.0:4317 -> exit 1"
+else
+  fail "check-sockets.sh disable-to-fail: server on 0.0.0.0:4317 -> exit 1"
+fi
+
+# Disable-to-fail 2: firewall deleted (empty nft) -> exit 1.
+EMPTY_NFT="$TMP_DIR/empty.nft"
+: > "$EMPTY_NFT"
+if ! bash "$SCRIPT_DIR/check-sockets.sh" --ss-file "$GOOD_SS" --nft-file "$EMPTY_NFT" >/dev/null 2>&1; then
+  pass "check-sockets.sh disable-to-fail: deleted firewall table -> exit 1"
+else
+  fail "check-sockets.sh disable-to-fail: deleted firewall table -> exit 1"
+fi
+
+# Disable-to-fail 3: unrestricted tcp/22 in firewall -> exit 1.
+OPEN_SSH_NFT="$TMP_DIR/open-ssh.nft"
+sed 's/iifname "tailscale0" tcp dport 22 accept/tcp dport 22 accept/' "$NFT_CONF" > "$OPEN_SSH_NFT"
+if ! bash "$SCRIPT_DIR/check-sockets.sh" --ss-file "$GOOD_SS" --nft-file "$OPEN_SSH_NFT" >/dev/null 2>&1; then
+  pass "check-sockets.sh disable-to-fail: unrestricted tcp/22 rule -> exit 1"
+else
+  fail "check-sockets.sh disable-to-fail: unrestricted tcp/22 rule -> exit 1"
+fi
+
+# Disable-to-fail 4: rogue listener on 0.0.0.0:8080 -> exit 1.
+ROGUE_SS="$TMP_DIR/rogue.ss"
+cp "$GOOD_SS" "$ROGUE_SS"
+echo 'tcp   LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("python3",pid=9999,fd=3))' >> "$ROGUE_SS"
+if ! bash "$SCRIPT_DIR/check-sockets.sh" --ss-file "$ROGUE_SS" --nft-file "$NFT_CONF" >/dev/null 2>&1; then
+  pass "check-sockets.sh disable-to-fail: rogue 0.0.0.0:8080 listener -> exit 1"
+else
+  fail "check-sockets.sh disable-to-fail: rogue 0.0.0.0:8080 listener -> exit 1"
+fi
+
+echo "Summary: passed=$PASS_COUNT failed=$FAIL_COUNT"
+[ "$FAIL_COUNT" -eq 0 ]
