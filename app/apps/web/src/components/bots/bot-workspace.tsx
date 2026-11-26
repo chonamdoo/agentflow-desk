@@ -1242,7 +1242,7 @@ export function BotWorkspace({
                 {showLiveComputerPanel ? (
                   <div
                     data-testid="live-computer-panel"
-                    className="flex flex-col gap-3 border-t border-[var(--line,var(--border))] pt-3"
+                    className="ds-card-enter flex flex-col gap-3 border-t border-[var(--line,var(--border))] pt-3"
                   >
                     <div
                       style={toneSurfaceStyle(activeComputerMeta?.tone ?? "idle")}
@@ -1448,9 +1448,9 @@ export function BotWorkspace({
                         <li
                           key={msg.messageId}
                           data-testid={`bot-chat-msg-${msg.messageId}`}
-                          className="flex justify-end text-xs"
+                          className="ds-card-enter flex justify-end text-xs"
                         >
-                          <div className="max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed break-words text-foreground">
+                          <div className="keep max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed tracking-normal text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1)]">
                             {msg.content}
                           </div>
                         </li>
@@ -1661,7 +1661,7 @@ export function BotWorkspace({
             <form
               data-testid="bot-run-form"
               onSubmit={handleDirectRunSubmit}
-              className="flex flex-col rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]"
+              className="flex flex-col rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]"
             >
               <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
                 <div className="flex items-center gap-2">
@@ -1671,7 +1671,7 @@ export function BotWorkspace({
                     data-testid="bot-run-slash-trigger-btn"
                     disabled={runPromptInputDisabled}
                     onClick={handleOpenSlashMenu}
-                    className="inline-flex items-center gap-1 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                    className="ds-press inline-flex items-center gap-1 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-50"
                   >
                     / 스킬
                   </button>
@@ -1684,7 +1684,7 @@ export function BotWorkspace({
                         clearRunPromptInput();
                         schedulePromptSelection("", 0);
                       }}
-                      className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-transparent px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                      className="ds-press inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-transparent px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-50"
                     >
                       {t("bots.workspace.clearPrompt")}
                     </button>
@@ -1722,9 +1722,9 @@ export function BotWorkspace({
                           aria-pressed={isActiveStarter}
                           disabled={runPromptInputDisabled}
                           onClick={() => handlePickStarterPrompt(starter)}
-                          className={`break-keep rounded-full border px-2.5 py-1 text-left text-[11px] transition-colors disabled:opacity-45 ${
+                          className={`ds-press break-keep rounded-full border px-2.5 py-1 text-left text-[11px] disabled:opacity-45 ${
                             isActiveStarter
-                              ? "border-[var(--line-2,var(--ring))] bg-[var(--s3,var(--accent))] font-medium text-foreground"
+                              ? "border-[var(--line-2,var(--ring))] bg-[var(--s3,var(--accent))] font-medium text-foreground shadow-[var(--lift-1)]"
                               : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-foreground/90 hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s3,var(--accent))]"
                           }`}
                         >
@@ -2058,7 +2058,7 @@ export function BotWorkspace({
         <section
           aria-label="봇 설정"
           data-testid="bot-inspector"
-          className="flex flex-col gap-3 border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 lg:col-span-4 lg:border-t-0 lg:border-l"
+          className="ds-drawer-enter flex flex-col gap-3 border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-2)] lg:col-span-4 lg:border-t-0 lg:border-l"
         >
           <div
             role="tablist"

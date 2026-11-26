@@ -179,7 +179,7 @@ export function FilterChip({
       data-slot="filter-chip"
       data-tone={!pressed ? tone : undefined}
       aria-pressed={pressed}
-      className={cn("chip", className)}
+      className={cn("chip ds-press", className)}
       style={
         !pressed && tone ? ({ "--tone": `var(--${tone})`, ...style } as React.CSSProperties) : style
       }

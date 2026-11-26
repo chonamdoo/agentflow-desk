@@ -194,9 +194,9 @@ export function SettingsPage({ section }: { section: string }) {
                 aria-current={current ? "page" : undefined}
                 data-section={s.id}
                 className={cn(
-                  "set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-10",
+                  "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-10",
                   current &&
-                    "bg-[var(--s2)] font-[620] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]",
+                    "bg-[var(--s2)] font-[620] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
                 )}
               >
                 <s.icon className={cn("size-4 shrink-0", current && "text-[var(--ember)]")} />
@@ -247,9 +247,9 @@ export function SettingsPage({ section }: { section: string }) {
                 aria-current={current ? "page" : undefined}
                 data-section={s.id}
                 className={cn(
-                  "set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-10",
+                  "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-10",
                   current &&
-                    "bg-[var(--s2)] font-[620] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]",
+                    "bg-[var(--s2)] font-[620] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
                 )}
               >
                 <s.icon className={cn("size-4 shrink-0", current && "text-[var(--ember)]")} />

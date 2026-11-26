@@ -387,6 +387,8 @@
     @apply bg-background text-foreground;
     font-size: var(--t-body);
     line-height: var(--lh-body);
+    letter-spacing: 0;
+    word-break: keep-all;
   }
   body::before {
     content: "";
@@ -398,8 +400,8 @@
     mix-blend-mode: multiply;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
   }
-  html.dark body::before,
-  html[data-theme="dark"] body::before {
+  .dark body::before,
+  [data-theme="dark"] body::before {
     opacity: 0.032;
     mix-blend-mode: overlay;
   }
@@ -409,10 +411,12 @@
   }
   code,
   kbd,
+  pre,
   .mono,
   samp {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
+    word-break: normal;
   }
   ::selection {
     background: color-mix(in oklch, var(--ember) 30%, transparent);
@@ -511,6 +515,52 @@
   .card.flat {
     box-shadow: none;
   }
+  .ds-lift-1 {
+    box-shadow:
+      inset 0 1px 0 var(--hl),
+      inset 0 0 0 1px var(--line),
+      var(--lift-1);
+  }
+  .ds-lift-2 {
+    box-shadow:
+      inset 0 1px 0 var(--hl-2),
+      inset 0 0 0 1px var(--line-2),
+      var(--lift-2);
+  }
+  .ds-lift-3 {
+    box-shadow:
+      inset 0 1px 0 var(--hl-2),
+      inset 0 0 0 1px var(--line-2),
+      var(--lift-3);
+  }
+  .ds-amber-rim {
+    box-shadow:
+      inset 0 1px 0 var(--hl-2),
+      inset 0 0 0 1px color-mix(in oklch, var(--needs) 42%, transparent),
+      var(--lift-2);
+  }
+  .ds-press {
+    transition:
+      transform var(--dur-2) var(--e-spring),
+      background-color var(--dur-1) var(--e-out),
+      box-shadow var(--dur-2) var(--e-spring),
+      border-color var(--dur-1) var(--e-out),
+      color var(--dur-1) var(--e-out);
+  }
+  @media (hover: hover) {
+    .ds-press:hover:not(:disabled):not([aria-disabled="true"]) {
+      transform: translateY(-1px);
+    }
+  }
+  .ds-press:active:not(:disabled):not([aria-disabled="true"]) {
+    transform: scale(0.985);
+  }
+  .ds-drawer-enter {
+    animation: ds-slide-in-right var(--dur-3) var(--e-spring) both;
+  }
+  .ds-card-enter {
+    animation: ds-pop-in var(--dur-3) var(--e-spring) both;
+  }
   .well {
     background: var(--sunk);
     border: 1px solid var(--line);
@@ -573,19 +623,32 @@
   button.chip {
     cursor: pointer;
     transition:
-      background var(--dur-1) var(--e-out),
-      color var(--dur-1) var(--e-out);
+      background-color var(--dur-1) var(--e-out),
+      color var(--dur-1) var(--e-out),
+      transform var(--dur-2) var(--e-spring),
+      box-shadow var(--dur-2) var(--e-spring);
   }
   @media (hover: hover) {
     button.chip:hover {
       background: var(--s3);
       color: var(--fg);
+      transform: translateY(-1px);
     }
+  }
+  button.chip:active:not(:disabled) {
+    transform: scale(0.985);
   }
   .chip[aria-pressed="true"] {
     color: var(--action-ink);
     background: var(--action);
-    box-shadow: none;
+    box-shadow: var(--lift-1);
+  }
+  @media (hover: hover) {
+    button.chip[aria-pressed="true"]:hover {
+      background: color-mix(in oklch, var(--action) 92%, var(--bg));
+      color: var(--action-ink);
+      box-shadow: var(--lift-2);
+    }
   }
 
   .btn {
@@ -607,9 +670,9 @@
       inset 0 0 0 1px var(--line-2),
       var(--lift-1);
     transition:
-      background var(--dur-1) var(--e-out),
-      transform var(--dur-1) var(--e-out),
-      box-shadow var(--dur-1) var(--e-out);
+      background-color var(--dur-1) var(--e-out),
+      transform var(--dur-2) var(--e-spring),
+      box-shadow var(--dur-2) var(--e-spring);
   }
   .btn .od-icon {
     --od-icon-size: 15px;
@@ -624,8 +687,8 @@
         var(--lift-2);
     }
   }
-  .btn:active {
-    transform: translateY(0);
+  .btn:active:not([disabled]):not([aria-disabled="true"]) {
+    transform: scale(0.985);
   }
   .btn.action {
     background: var(--action);
@@ -776,11 +839,12 @@
     background: var(--s1);
     box-shadow:
       inset 0 1px 0 var(--hl),
-      inset 0 0 0 1px var(--line);
+      inset 0 0 0 1px var(--line),
+      var(--lift-1);
     transition:
-      background var(--dur-1) var(--e-out),
-      transform var(--dur-1) var(--e-out),
-      box-shadow var(--dur-1) var(--e-out);
+      background-color var(--dur-1) var(--e-out),
+      transform var(--dur-2) var(--e-spring),
+      box-shadow var(--dur-2) var(--e-spring);
   }
   @media (hover: hover) {
     .row-item:hover {
@@ -791,6 +855,9 @@
         inset 0 0 0 1px var(--line-2),
         var(--lift-2);
     }
+  }
+  .row-item:active:not(:disabled) {
+    transform: scale(0.985);
   }
   .row-item[aria-current="true"] {
     box-shadow:
@@ -964,7 +1031,7 @@
   }
 
   .rise {
-    animation: rise var(--dur-3) var(--e-out) both;
+    animation: rise var(--dur-3) var(--e-spring) both;
   }
 
   .af-bot {
@@ -1078,6 +1145,14 @@
     font-size: var(--t-2xs);
     color: var(--fg3);
     white-space: nowrap;
+    transition:
+      background-color var(--dur-1) var(--e-out),
+      color var(--dur-1) var(--e-out),
+      transform var(--dur-2) var(--e-spring),
+      box-shadow var(--dur-2) var(--e-spring);
+  }
+  .seg > button:active:not(:disabled) {
+    transform: scale(0.985);
   }
   .seg > button[aria-pressed="true"] {
     background: var(--s2);
@@ -1085,7 +1160,8 @@
     font-weight: 600;
     box-shadow:
       inset 0 1px 0 var(--hl),
-      inset 0 0 0 1px var(--line);
+      inset 0 0 0 1px var(--line),
+      var(--lift-1);
   }
   .stat {
     padding: 15px 17px;
@@ -1358,7 +1434,8 @@
     overflow: hidden;
     box-shadow:
       inset 0 1px 0 var(--hl),
-      inset 0 0 0 1px var(--line);
+      inset 0 0 0 1px var(--line),
+      var(--lift-1);
   }
   .lrow {
     display: grid;
@@ -1440,7 +1517,8 @@
     overflow: hidden;
     box-shadow:
       inset 0 1px 0 var(--hl),
-      inset 0 0 0 1px var(--line);
+      inset 0 0 0 1px var(--line),
+      var(--lift-1);
   }
   .wrow {
     display: grid;
@@ -1555,7 +1633,25 @@
     background: var(--s1);
     box-shadow:
       inset 0 1px 0 var(--hl),
-      inset 0 0 0 1px var(--line);
+      inset 0 0 0 1px var(--line),
+      var(--lift-1);
+    transition:
+      background-color var(--dur-1) var(--e-out),
+      transform var(--dur-2) var(--e-spring),
+      box-shadow var(--dur-2) var(--e-spring);
+  }
+  @media (hover: hover) {
+    .pick:hover {
+      background: var(--s2);
+      transform: translateY(-1px);
+      box-shadow:
+        inset 0 1px 0 var(--hl-2),
+        inset 0 0 0 1px var(--line-2),
+        var(--lift-2);
+    }
+  }
+  .pick:active:not(:disabled) {
+    transform: scale(0.985);
   }
   .pick > .ic {
     --od-icon-size: 21px;
@@ -1564,8 +1660,9 @@
   .pick[aria-pressed="true"] {
     background: color-mix(in oklch, var(--ember) 7%, var(--s1));
     box-shadow:
-      inset 0 1px 0 var(--hl),
-      inset 0 0 0 1px color-mix(in oklch, var(--ember) 52%, transparent);
+      inset 0 1px 0 var(--hl-2),
+      inset 0 0 0 1px color-mix(in oklch, var(--ember) 52%, transparent),
+      var(--lift-2);
   }
   .pick[aria-pressed="true"] > .ic {
     color: var(--ember);
@@ -1866,6 +1963,28 @@
   }
 }
 
+@keyframes ds-slide-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(18px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes ds-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .markdown {
   @apply text-[14px] leading-[1.65] text-foreground/90;
   overflow-wrap: break-word;
@@ -1961,7 +2080,7 @@
   }
 }
 @utility animate-rise {
-  animation: codeden-rise var(--dur-3) var(--e-out) both;
+  animation: codeden-rise var(--dur-3) var(--e-spring) both;
 }
 
 @keyframes codeden-border-sweep {
@@ -2073,12 +2192,31 @@
   .text-shine,
   .animate-rise,
   .rise,
+  .ds-drawer-enter,
+  .ds-card-enter,
   .sk,
   .animate-border-shimmer::before {
     animation: none;
   }
+  .btn,
+  .row-item,
+  .ds-press,
+  .pick,
+  button.chip,
+  .seg > button {
+    transition-duration: 0.001ms;
+  }
   .btn:hover,
-  .row-item:hover {
+  .btn:active,
+  .row-item:hover,
+  .row-item:active,
+  .ds-press:hover,
+  .ds-press:active,
+  .pick:hover,
+  .pick:active,
+  button.chip:hover,
+  button.chip:active,
+  .seg > button:active {
     transform: none;
   }
 }
