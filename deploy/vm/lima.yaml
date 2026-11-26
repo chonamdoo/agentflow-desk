@@ -1,0 +1,46 @@
+# Lima rehearsal VM for AgentFlow Desk CD-2 / EV-1 (§1 D4, §7.1, §7.4).
+# Uses vmType: qemu because Lima 2.2.0 vmType: vz leaves lsblk SERIAL empty (PF-0 finding),
+# which §7.4 boot-guard intentionally quarantines.
+# Pre-create data disk once: limactl disk create afdesk-reh-data --size 10GiB --format raw
+minimumLimaVersion: "2.0.0"
+
+base:
+  - template:_images/ubuntu-24.04
+
+vmType: qemu
+arch: aarch64
+cpus: 4
+memory: "8GiB"
+disk: "30GiB"
+
+containerd:
+  system: false
+  user: false
+
+mounts:
+  - location: "."
+    mountPoint: /mnt/afdesk-deploy
+    writable: false
+
+additionalDisks:
+  - name: afdesk-reh-data
+    format: true
+    fsType: ext4
+
+provision:
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      umask 0022
+      SRC_DIR="/mnt/afdesk-deploy"
+      if [ -f "/mnt/afdesk-deploy/deploy/vm/provision.sh" ]; then
+        SRC_DIR="/mnt/afdesk-deploy/deploy/vm"
+      fi
+      mkdir -p /opt/afdesk
+      cp -a "$SRC_DIR/." /opt/afdesk/
+      chmod 0755 /opt/afdesk/provision.sh /opt/afdesk/afdesk-hostctl \
+        /opt/afdesk/check-scope.sh /opt/afdesk/check-sockets.sh /opt/afdesk/check-state-root.sh
+      if [ -x /usr/local/bin/af ]; then
+        /opt/afdesk/provision.sh --lima-rehearsal --init-binding
+      fi

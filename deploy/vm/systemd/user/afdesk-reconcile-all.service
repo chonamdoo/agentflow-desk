@@ -1,0 +1,13 @@
+[Unit]
+Description=AgentFlow Desk Periodic Reconcile (reconcile --all --timeout 5)
+ConditionUser=afdesk
+ConditionPathExists=/run/afdesk/start-ok
+After=afdesk-root.service
+Wants=afdesk-root.service
+
+[Service]
+Type=oneshot
+UMask=0022
+WorkingDirectory=/home/afdesk
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/af reconcile --all --timeout 5

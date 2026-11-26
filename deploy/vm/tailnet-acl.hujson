@@ -1,0 +1,69 @@
+// Tailscale ACL policy for AgentFlow Desk headless VM (§3.4).
+// Validate in Tailscale Admin Console Policy Editor before applying.
+{
+  "groups": {
+    "group:afdesk-owner": ["autogroup:owner"]
+  },
+  "tagOwners": {
+    "tag:afdesk-vm": ["group:afdesk-owner"],
+    "tag:qa-node": ["group:afdesk-owner"]
+  },
+  "acls": [
+    {
+      // Owner devices -> VM: OpenSSH (22) and Tailscale Serve HTTPS (443) only.
+      "action": "accept",
+      "src": ["group:afdesk-owner"],
+      "proto": "tcp",
+      "dst": [
+        "tag:afdesk-vm:22",
+        "tag:afdesk-vm:443"
+      ]
+    },
+    {
+      // Mac QA node -> VM: Tailscale Serve HTTPS (443) only. No SSH.
+      "action": "accept",
+      "src": ["tag:qa-node"],
+      "proto": "tcp",
+      "dst": [
+        "tag:afdesk-vm:443"
+      ]
+    }
+    // tag:afdesk-vm has zero outbound tailnet ACL rules (§3.4).
+  ],
+  "tests": [
+    {
+      "src": "group:afdesk-owner",
+      "proto": "tcp",
+      "accept": [
+        "tag:afdesk-vm:22",
+        "tag:afdesk-vm:443"
+      ],
+      "deny": [
+        "tag:afdesk-vm:4317",
+        "tag:afdesk-vm:4327"
+      ]
+    },
+    {
+      "src": "tag:qa-node",
+      "proto": "tcp",
+      "accept": [
+        "tag:afdesk-vm:443"
+      ],
+      "deny": [
+        "tag:afdesk-vm:22",
+        "tag:afdesk-vm:4317",
+        "tag:afdesk-vm:4327"
+      ]
+    },
+    {
+      "src": "tag:afdesk-vm",
+      "proto": "tcp",
+      "deny": [
+        "group:afdesk-owner:22",
+        "group:afdesk-owner:443",
+        "tag:qa-node:22",
+        "tag:qa-node:443"
+      ]
+    }
+  ]
+}
