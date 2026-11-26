@@ -670,6 +670,9 @@ describe("Bot Inspector Provider Bindings & Multi-Step Route panel", () => {
     fireEvent.change(within(panel).getByTestId("route-step-key-0"), {
       target: { value: "draft" },
     });
+    fireEvent.change(within(panel).getByTestId("route-step-binding-0"), {
+      target: { value: "default-claude" },
+    });
     fireEvent.click(within(panel).getByTestId("route-steps-save-btn"));
 
     await waitFor(() =>
