@@ -26,15 +26,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.BandedFrame
 import com.agentflow.mobile.core.designsystem.components.BotProseCard
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
-import com.agentflow.mobile.core.designsystem.components.KeyValueRow
-import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
+import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
+import com.agentflow.mobile.core.designsystem.components.KeyValueRow
+import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -72,9 +74,9 @@ fun ThreadsScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
-        item { ScreenTitle("스레드") }
+        item { ScreenTitle("봇", subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.") }
         if (!connected) {
-            item { NoticeBox("Desk 호스트에 연결돼 있지 않습니다", "연결하면 봇과 방 목록이 나타납니다.") }
+            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결하면 봇과 그룹 대화가 나타납니다.") }
             return@ScreenList
         }
         item { SectionLabel("봇") }
@@ -90,18 +92,18 @@ fun ThreadsScreen(
                         Text(bot.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                         Text(
                             bot.subtitle,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            style = MaterialTheme.typography.bodyMedium,
                             color = tokens.fg3,
                         )
                     }
-                    if (bot.pendingCount > 0) StatusPill("승인 ${bot.pendingCount}", StatusTone.NEEDS)
+                    if (bot.pendingCount > 0) StatusPill("확인 ${bot.pendingCount}", StatusTone.NEEDS)
                 }
                 CardStateBadge(bot.cardState)
             }
         }
-        item { SectionLabel("방") }
+        item { SectionLabel("그룹 대화") }
         if (rooms.isEmpty()) {
-            item { NoticeBox("열린 방이 없습니다", "", emphasized = false) }
+            item { NoticeBox("열린 그룹 대화가 없습니다", "", emphasized = false) }
         }
         items(rooms.size, key = { "room-" + rooms[it].roomId }) { index ->
             val room = rooms[index]
@@ -109,7 +111,7 @@ fun ThreadsScreen(
                 Text(room.name, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 Text(
                     room.detailLine,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg3,
                 )
             }
@@ -154,7 +156,7 @@ fun BotThreadScreen(
 
     Column(modifier = modifier.fillMaxSize().background(tokens.bg).imePadding()) {
         ScreenList(modifier = Modifier.weight(1f)) {
-            item { BackHeader(onBack = onBack, label = "스레드") }
+            item { BackHeader(onBack = onBack, label = "봇") }
             if (bot == null) {
                 item { NoticeBox("이 봇은 더 이상 목록에 없습니다", "") }
                 return@ScreenList
@@ -217,7 +219,7 @@ fun BotThreadScreen(
                 }
             }
             if (approvals.isNotEmpty()) {
-                item { SectionLabel("승인 대기") }
+                item { SectionLabel("확인 대기") }
                 items(approvals.size, key = { "apr-" + approvals[it].approvalId }) { index ->
                     ApprovalPanel(approvals[index], inbox, nowMs, dispatchInbox)
                 }
@@ -276,10 +278,20 @@ fun BotThreadScreen(
                 item {
                     NoticeBox(
                         title = "표시할 내용이 없습니다",
-                        body = if (bot.activeRunId == null) "이 봇은 지금 실행 중인 run이 없습니다." else "스트림에서 받은 내용이 아직 없습니다.",
+                        body = if (bot.activeRunId == null) "이 봇은 지금 실행 중인 작업이 없습니다." else "스트림에서 받은 내용이 아직 없습니다.",
                         emphasized = false,
                     )
                 }
+            }
+            item {
+                CollapsibleDiagnosticsCard(
+                    entries = buildList {
+                        add(AuthorityEntry("botId", bot.botId))
+                        add(AuthorityEntry("slug", bot.slug))
+                        add(AuthorityEntry("policyEpoch", bot.policyEpoch.toString()))
+                        bot.activeRunId?.let { add(AuthorityEntry("activeRunId", it)) }
+                    },
+                )
             }
         }
         if (inlineForm != null && inlineValues != null && formStates[inlineForm.id] !is FormSubmitState.Accepted) {

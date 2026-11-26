@@ -50,7 +50,7 @@ class NotificationAndEvidenceModelsTest {
             BoardCard("3", "t", "", CardState.WORKING, WaitingKind.PROVIDER_BACKOFF),
         )
         val lines = BriefingSummary.lines(cards, emptyList(), 0)
-        assertTrue(lines.contains("사람 승인 1건이 기다립니다."))
+        assertTrue(lines.contains("확인 필요 1건이 기다립니다."))
         assertTrue(lines.contains("머지 준비 1건."))
         assertTrue(lines.any { it.contains("실패가 아닙니다") })
         assertEquals(listOf("지금 처리할 항목이 없습니다."), BriefingSummary.lines(emptyList(), emptyList(), 0))

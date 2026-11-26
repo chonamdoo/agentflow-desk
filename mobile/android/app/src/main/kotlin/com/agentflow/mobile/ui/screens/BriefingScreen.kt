@@ -9,26 +9,29 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BriefingSummary
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeUiState
@@ -38,9 +41,17 @@ import com.agentflow.mobile.ui.components.ScreenList
 fun BriefingScreen(
     home: HomeUiState,
     state: BriefingUiState,
+    unreadCount: Int,
+    pendingConfirmCount: Int,
+    estopActive: Boolean,
     nowMs: Long,
     onEdit: (String) -> Unit,
     onSend: (String?) -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenNotifications: () -> Unit,
+    onOpenHalt: () -> Unit,
+    onOpenPairing: () -> Unit,
+    onOpenApprovals: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -52,10 +63,49 @@ fun BriefingScreen(
         }
     }
     ScreenList(modifier = modifier) {
-        item { ScreenTitle("브리핑", subtitle = "스냅샷을 문장으로 요약하고, 작업 지시를 보냅니다.") }
-        if (snapshot == null) {
-            item { NoticeBox("Desk 호스트에 연결돼 있지 않습니다", "연결하면 요약과 지시창이 열립니다.") }
+        item {
+            BoardHeader(
+                unreadCount = unreadCount,
+                estopActive = estopActive,
+                onOpenSettings = onOpenSettings,
+                onOpenNotifications = onOpenNotifications,
+                onOpenHalt = onOpenHalt,
+            )
+        }
+        item { ScreenTitle("홈", subtitle = "지금 상태를 한눈에 보고 바로 지시를 보냅니다.") }
+        if (home.activeHost == null) {
+            item {
+                NoticeBox(
+                    title = "데스크톱에 연결돼 있지 않습니다",
+                    body = "데스크톱의 QR로 이 기기를 연결하면 홈과 확인 목록이 열립니다.",
+                )
+            }
+            item { PrimaryActionButton("기기 연결", onOpenPairing, Modifier.fillMaxWidth()) }
             return@ScreenList
+        }
+        if (snapshot == null) {
+            item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
+            return@ScreenList
+        }
+        if (pendingConfirmCount > 0) {
+            item {
+                DsCard(onClick = onOpenApprovals) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("확인 필요 ${pendingConfirmCount}건", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        CardStateBadge(CardState.NEEDS_YOU)
+                    }
+                    Text(
+                        "지금 결정이 필요한 승인·질문·머지 항목을 바로 처리할 수 있습니다.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                    )
+                    SecondaryActionButton("확인 열기", onOpenApprovals, Modifier.fillMaxWidth())
+                }
+            }
         }
         item { SectionLabel("지금 상태") }
         item {
@@ -64,7 +114,7 @@ fun BriefingScreen(
                     Text(it, style = MaterialTheme.typography.bodyLarge, color = tokens.fg)
                 }
                 Text(
-                    "앱이 스냅샷에서 센 값입니다. 에이전트 보고가 아닙니다.",
+                    "앱이 최신 상태에서 직접 집계한 값입니다.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg3,
                 )
@@ -74,8 +124,8 @@ fun BriefingScreen(
         if (sessionId == null) {
             item {
                 NoticeBox(
-                    "이 호스트에는 지시를 받을 오케스트레이터 세션이 없습니다",
-                    "데스크톱에서 오케스트레이터를 켜면 여기서 지시할 수 있습니다.",
+                    "지시를 받을 홈 대화가 열려 있지 않습니다",
+                    "데스크톱에서 AgentFlow를 켜면 여기서 바로 지시할 수 있습니다.",
                     tone = NoticeTone.WARN,
                 )
             }

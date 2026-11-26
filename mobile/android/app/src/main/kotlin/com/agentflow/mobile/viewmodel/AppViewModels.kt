@@ -164,7 +164,7 @@ class HomeViewModel @Inject constructor(
             .onFailure { error ->
                 mutableState.value = HomeReducer.reduce(
                     mutableState.value,
-                    HomeUiIntent.LoadFailed(error.message ?: "보드를 불러오지 못했습니다"),
+                    HomeUiIntent.LoadFailed(error.message ?: "상태를 불러오지 못했습니다"),
                 ).state
             }
     }

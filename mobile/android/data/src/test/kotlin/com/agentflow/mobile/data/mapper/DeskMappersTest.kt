@@ -76,18 +76,21 @@ class DeskMappersTest {
         val cards = DeskMappers.mapBoard(af, listOf(approval), now, ZoneOffset.UTC)
         val pay = cards.first { it.approvalId == "appr-1" }
         assertEquals("pay.invoice → Vendor A", pay.title)
-        assertEquals("TTL 5분 · 지문 인증 필수 · 11분 대기", pay.meta)
+        assertEquals("5분 뒤 만료 · 지문 인증 필수 · 11분 대기", pay.meta)
         assertEquals(CardState.NEEDS_YOU, pay.cardState)
         assertEquals(WaitingKind.HUMAN, pay.waitingKind)
+        assertEquals("결제", pay.kindTag)
+        assertEquals("확인", pay.source)
 
         val merge = cards.first { it.runId == "run_142" }
         assertEquals("#142 게이트 통과", merge.title)
         assertEquals(CardState.READY_TO_MERGE, merge.cardState)
-        assertEquals("approve", merge.kindTag)
+        assertEquals("승인", merge.kindTag)
+        assertEquals("작업", merge.source)
 
         val backoff = cards.first { it.runId == "run_brief" }
         assertEquals(WaitingKind.PROVIDER_BACKOFF, backoff.waitingKind)
-        assertEquals("retry_at 22:13 · retries 2", backoff.meta)
+        assertEquals("재시도 예정 22:13 · 2회 재시도", backoff.meta)
     }
 
     @Test
@@ -110,7 +113,7 @@ class DeskMappersTest {
         assertTrue(ok.awaitingSnapshot)
         val busy = DeskMappers.mapAfExit("a", 3, timedOut = false)
         assertFalse(busy.accepted)
-        assertEquals("busy · 잠시 후 다시", busy.detail)
+        assertEquals("잠시 바쁨 · 잠시 후 다시 시도하세요", busy.detail)
         assertEquals(AfExitCode.BUSY, DeskMappers.mapAfExit("a", 0, timedOut = true).exitCode)
         assertEquals(AfExitCode.CONFIG_ERROR, DeskMappers.mapAfExit("a", 78, timedOut = false).exitCode)
         assertTrue(DeskMappers.mapAfExit("a", 4, timedOut = false).accepted)
@@ -182,5 +185,62 @@ class DeskMappersTest {
         assertNull(plain.summary)
         assertEquals("act-1", plain.descriptor.toolName)
         assertFalse(DeskMappers.mapBoard(null, listOf(plain), now).single().meta.contains("₩"))
+    }
+
+    @Test
+    fun primaryMapperOutputsContainNoRawInternalJargon() {
+        val forbidden = listOf(
+            Regex("\\borchestrator\\b", RegexOption.IGNORE_CASE),
+            Regex("오케스트레이터"),
+            Regex("\\bPM\\b"),
+            Regex("\\baf\\b", RegexOption.IGNORE_CASE),
+            Regex("run\\.done", RegexOption.IGNORE_CASE),
+            Regex("\\bL[0-3]\\b"),
+            Regex("codeden", RegexOption.IGNORE_CASE),
+            Regex("no_git_sha", RegexOption.IGNORE_CASE),
+            Regex("scope\\.grade", RegexOption.IGNORE_CASE),
+            Regex("retry_at", RegexOption.IGNORE_CASE),
+        )
+        val boardCards = DeskMappers.mapBoard(af, listOf(approval), now, ZoneOffset.UTC)
+        val bot = BotSummary(
+            botId = "bot-code",
+            slug = "coding",
+            displayName = "코딩봇",
+            role = "coding_coordinator",
+            cardState = CardState.WORKING,
+            characterState = BotCharacterState.WORKING,
+            hueSlot = AgentHueSlot.SLOT_1,
+            policyEpoch = 2,
+        )
+        val threadBot = DeskMappers.mapThreadBots(listOf(bot), emptyList(), estopped = false).single()
+        val notification = DeskMappers.mapNotification(
+            com.agentflow.mobile.core.network.dto.InboxItemDto(
+                id = "n1",
+                kind = "approval",
+                title = "결제 확인 필요",
+                status = "open",
+            ),
+        )
+        val evidence = DeskMappers.mapEvidenceTargets(af, emptyList()).first()
+        val outputs = buildList {
+            boardCards.forEach { card ->
+                add(card.title)
+                add(card.meta)
+                add(card.source)
+                card.kindTag?.let(::add)
+            }
+            add(threadBot.displayName)
+            add(threadBot.subtitle)
+            add(notification.title)
+            add(notification.kindTag)
+            evidence.actions.forEach { add(it.label) }
+        }
+        assertEquals("코딩 봇", threadBot.subtitle)
+        assertEquals("확인 필요", notification.kindTag)
+        outputs.forEach { text ->
+            forbidden.forEach { regex ->
+                assertFalse("Forbidden token ${regex.pattern} found in '$text'", regex.containsMatchIn(text))
+            }
+        }
     }
 }

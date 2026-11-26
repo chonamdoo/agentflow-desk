@@ -110,13 +110,13 @@ fun BoardScreen(
         item {
             BoardHeader(unreadCount, estopActive, onOpenSettings, onOpenNotifications, onOpenHalt)
         }
-        item { ScreenTitle(text = "사람 승인 ${view?.titleCount ?: 0}") }
+        item { ScreenTitle(text = "확인 ${view?.titleCount ?: 0}") }
 
         if (state.activeHost == null) {
             item {
                 NoticeBox(
-                    title = "Desk 호스트에 연결돼 있지 않습니다",
-                    body = "데스크톱의 QR로 이 기기를 연결하면 보드가 채워집니다.",
+                    title = "데스크톱에 연결돼 있지 않습니다",
+                    body = "데스크톱의 QR로 이 기기를 연결하면 확인 목록이 채워집니다.",
                     tone = NoticeTone.INFO,
                 )
             }
@@ -125,7 +125,7 @@ fun BoardScreen(
         }
 
         if (state.errorMessage != null && snapshot == null) {
-            item { NoticeBox("보드를 불러오지 못했습니다", state.errorMessage.orEmpty(), tone = NoticeTone.DANGER) }
+            item { NoticeBox("확인 목록을 불러오지 못했습니다", state.errorMessage.orEmpty(), tone = NoticeTone.DANGER) }
             item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             return@ScreenList
         }
@@ -135,7 +135,7 @@ fun BoardScreen(
         }
 
         if (state.errorMessage != null) {
-            item { NoticeBox("최신 스냅샷을 받지 못했습니다", state.errorMessage.orEmpty(), tone = NoticeTone.WARN, emphasized = false) }
+            item { NoticeBox("최신 상태를 받지 못했습니다", state.errorMessage.orEmpty(), tone = NoticeTone.WARN, emphasized = false) }
         }
 
         item {
@@ -157,8 +157,8 @@ fun BoardScreen(
         if (view.attention.isEmpty() && view.notFailures.isEmpty()) {
             item {
                 NoticeBox(
-                    title = "지금 사람 승인이 필요한 항목이 없습니다",
-                    body = "실행 중인 run은 상태가 바뀔 때 이 보드에 올라옵니다.",
+                    title = "지금 확인할 항목이 없습니다",
+                    body = "승인·질문·충돌·머지 결정이 필요해지면 여기에 올라옵니다.",
                 )
             }
         }

@@ -63,7 +63,7 @@ fun GenUiFrame(
         is GenUiGateResult.DegradedToProse -> {
             BotProseCard(
                 modifier = modifier,
-                headerLabel = "에이전트 UI를 평문으로 바꿨습니다 (${result.requestedType} · ${result.reasonKo})",
+                headerLabel = "표시할 수 없는 화면을 글로 바꿨습니다 (${result.reasonKo})",
                 text = result.plainText,
             )
         }

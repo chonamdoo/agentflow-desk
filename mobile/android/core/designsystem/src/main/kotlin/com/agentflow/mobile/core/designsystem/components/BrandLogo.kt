@@ -21,6 +21,9 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSilhouette
 
+private const val LOGO_A_PATH =
+    "M478 190h68a44 44 0 0 1 41 28l196 520a40 40 0 0 1-37 54h-40a44 44 0 0 1-41-28L512 400 359 764a44 44 0 0 1-41 28h-40a40 40 0 0 1-37-54l196-520a44 44 0 0 1 41-28Z"
+
 @Composable
 fun BrandLogo(
     modifier: Modifier = Modifier,
@@ -30,6 +33,7 @@ fun BrandLogo(
     val tokens = AgentFlowTokens.colors
     val markColor = if (withTileBackground) tokens.tileFg else tokens.ember
     val tileBg = tokens.tileBg
+    val monogramPath = remember { PathParser().parsePathString(LOGO_A_PATH).toPath() }
     Canvas(modifier = modifier.size(size)) {
         val scale = this.size.minDimension / 1024f
         if (withTileBackground) {
@@ -39,29 +43,15 @@ fun BrandLogo(
                 size = this.size,
             )
         }
-        val aPath = Path().apply {
-            moveTo(478f * scale, 190f * scale)
-            lineTo(546f * scale, 190f * scale)
-            lineTo(587f * scale, 218f * scale)
-            lineTo(783f * scale, 738f * scale)
-            lineTo(746f * scale, 792f * scale)
-            lineTo(706f * scale, 792f * scale)
-            lineTo(665f * scale, 764f * scale)
-            lineTo(512f * scale, 400f * scale)
-            lineTo(359f * scale, 764f * scale)
-            lineTo(318f * scale, 792f * scale)
-            lineTo(278f * scale, 792f * scale)
-            lineTo(241f * scale, 738f * scale)
-            lineTo(437f * scale, 218f * scale)
-            close()
+        withTransform({ scale(scale, scale, pivot = Offset.Zero) }) {
+            drawPath(path = monogramPath, color = markColor)
+            drawRoundRect(
+                color = markColor,
+                topLeft = Offset(372f, 588f),
+                size = Size(280f, 90f),
+                cornerRadius = CornerRadius(45f, 45f),
+            )
         }
-        drawPath(path = aPath, color = markColor)
-        drawRoundRect(
-            color = markColor,
-            topLeft = Offset(372f * scale, 588f * scale),
-            size = Size(280f * scale, 90f * scale),
-            cornerRadius = CornerRadius(45f * scale, 45f * scale),
-        )
     }
 }
 

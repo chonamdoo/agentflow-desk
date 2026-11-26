@@ -45,6 +45,26 @@ private fun build(name: String, vararg parts: Part): ImageVector {
 }
 
 object DsIcons {
+    val TabHome = build(
+        "tab-home",
+        line("M3.6 10.6 12 3.8l8.4 6.8"),
+        line("M5.6 9.4v9.4a1.6 1.6 0 0 0 1.6 1.6h9.6a1.6 1.6 0 0 0 1.6-1.6V9.4"),
+        line("M9.8 20.4v-5.6a1.2 1.2 0 0 1 1.2-1.2h2a1.2 1.2 0 0 1 1.2 1.2v5.6"),
+    )
+    val TabApprovals = build(
+        "tab-approvals",
+        line("M12 3.2 20 6.2v5.8c0 4.6-3.2 7.8-8 9-4.8-1.2-8-4.4-8-9V6.2z"),
+        line("M8.8 12.2l2.2 2.2 4.4-4.6"),
+    )
+    val TabProjects = build(
+        "tab-projects",
+        line("M3.4 6.4a2 2 0 0 1 2-2h4.2l2 2.2h7a2 2 0 0 1 2 2v8.8a2 2 0 0 1-2 2H5.4a2 2 0 0 1-2-2z"),
+    )
+    val TabBots = build(
+        "tab-bots",
+        line("M2.8 9.4a2.3 2.3 0 0 1 2.3-2.3h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-2.3 2.3H8.9L5.5 20v-3.1h-.4a2.3 2.3 0 0 1-2.3-2.3z"),
+        line("M8.4 4.6a2.3 2.3 0 0 1 2.1-1.4h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-1.5 2.2"),
+    )
     val TabBoard = build(
         "tab-board",
         line("M3.6 5.2a1.8 1.8 0 0 1 1.8-1.8h13.2a1.8 1.8 0 0 1 1.8 1.8v13.6a1.8 1.8 0 0 1-1.8 1.8H5.4a1.8 1.8 0 0 1-1.8-1.8z"),
@@ -57,11 +77,7 @@ object DsIcons {
         line("M7.6 8.6h8.8"),
         line("M7.6 12.1h5.6"),
     )
-    val TabThreads = build(
-        "tab-threads",
-        line("M2.8 9.4a2.3 2.3 0 0 1 2.3-2.3h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-2.3 2.3H8.9L5.5 20v-3.1h-.4a2.3 2.3 0 0 1-2.3-2.3z"),
-        line("M8.4 4.6a2.3 2.3 0 0 1 2.1-1.4h8.4a2.3 2.3 0 0 1 2.3 2.3v5.2a2.3 2.3 0 0 1-1.5 2.2"),
-    )
+    val TabThreads = TabBots
     val TabEvidence = build(
         "tab-evidence",
         line("M5.4 4.6a2 2 0 0 1 2-2h5.9l5.3 5.3v11.5a2 2 0 0 1-2 2H7.4a2 2 0 0 1-2-2z"),
@@ -70,6 +86,7 @@ object DsIcons {
     )
     val Back = build("back", line("M20 12H4.6"), line("M10.8 5.2 4 12l6.8 6.8"))
     val Chevron = build("chevron", line("M9 4.8 16.2 12 9 19.2"))
+    val ChevronDown = build("chevron-down", line("M4.8 9 12 16.2 19.2 9"))
     val Close = build("close", line("M5.6 5.6 18.4 18.4M18.4 5.6 5.6 18.4"))
     val Check = build("check", line("M4.8 12.6 10 17.8 19.2 6.8"))
     val Warning = build(

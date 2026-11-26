@@ -32,7 +32,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.BackHeader
+import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -46,11 +48,12 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.HostProfile
-import com.agentflow.mobile.core.model.IncidentOverview
-import com.agentflow.mobile.core.model.IncidentDraftRow
-import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.BudgetLevel
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.IncidentDraftRow
+import com.agentflow.mobile.core.model.IncidentOverview
+import com.agentflow.mobile.core.model.LimitLevel
+import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.domain.mvi.Loadable
@@ -95,7 +98,7 @@ fun SettingsScreen(
     var confirmSignOut by rememberSaveable { mutableStateOf(false) }
 
     ScreenList(modifier = modifier, spacing = 4.dp) {
-        item { BackHeader(onBack = onBack, label = "보드") }
+        item { BackHeader(onBack = onBack, label = "뒤로") }
         item { ScreenTitle("설정") }
         item { SectionLabel("이 기기") }
         item {
@@ -173,18 +176,16 @@ fun SettingsScreen(
         }
         item { SectionLabel("읽기 전용 화면") }
         item { SettingsRow(title = "사용량", leading = DsIcons.Gauge, onClick = onOpenUsage) }
-        item { SettingsRow(title = "장애 접수", leading = DsIcons.Warning, onClick = onOpenIncidents) }
-        item { SectionLabel("디자인 기준") }
-        listOf(
-            "capabilities" to "모바일 능력 경계",
-            "tabs" to "탭 네비게이션",
-            "badges" to "상태 배지",
-            "buttons" to "버튼·결과 코드",
-            "characters" to "봇 캐릭터",
-            "tokens" to "토큰·탭 타깃",
-        ).forEach { (page, label) -> item { SettingsRow(title = label, onClick = { onOpenReference(page) }) } }
+        item { SettingsRow(title = "안전·장애 이력", leading = DsIcons.Warning, onClick = onOpenIncidents) }
         item { SectionLabel("데스크톱에서만") }
-        listOf("프로바이더와 모델", "자율성 기본값", "이미지 생성", "네트워크 접근", "에이전트 구성", "단축키").forEach { label ->
+        item {
+            SettingsRow(
+                title = "승인 방식",
+                subtitle = PrimaryUiLabels.APPROVAL_MODES_SUMMARY,
+                locked = true,
+            )
+        }
+        listOf("프로바이더와 모델", "이미지 생성", "네트워크 접근", "에이전트 구성", "단축키").forEach { label ->
             item { SettingsRow(title = label, locked = true) }
         }
         item {
@@ -197,13 +198,41 @@ fun SettingsScreen(
         item { SectionLabel("정보") }
         item { KeyValueRow("앱", "AgentFlow Mobile") }
         serverVersion?.let { item { KeyValueRow("서버", it) } }
+        item {
+            CollapsibleDiagnosticsCard(
+                title = "진단",
+                subtitle = "연결 메타·디자인 기준·상태 코드 보기",
+                entries = buildList {
+                    host?.let {
+                        add(AuthorityEntry("hostUrl", it.baseUrl))
+                        add(AuthorityEntry("scope", it.scope))
+                        it.environmentId?.let { env -> add(AuthorityEntry("environmentId", env)) }
+                    }
+                    serverVersion?.let { add(AuthorityEntry("serverVersion", it)) }
+                },
+                footer = {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        listOf(
+                            "capabilities" to "모바일 능력 경계",
+                            "tabs" to "탭 네비게이션",
+                            "badges" to "상태 배지",
+                            "buttons" to "버튼·결과 코드",
+                            "characters" to "봇 캐릭터",
+                            "tokens" to "토큰·탭 타깃",
+                        ).forEach { (page, label) ->
+                            SettingsRow(title = label, onClick = { onOpenReference(page) })
+                        }
+                    }
+                },
+            )
+        }
     }
 
     if (confirmSignOut) {
         AlertDialog(
             onDismissRequest = { confirmSignOut = false },
             title = { Text("연결을 끊을까요?") },
-            text = { Text("이 기기에서 보드와 승인을 더 이상 볼 수 없습니다. 다시 연결하려면 새 QR이 필요합니다.") },
+            text = { Text("이 기기에서 작업 상태와 확인 요청을 더 이상 볼 수 없습니다. 다시 연결하려면 새 QR이 필요합니다.") },
             confirmButton = { TextButton({ confirmSignOut = false; onSignOut() }) { Text("연결 해제") } },
             dismissButton = { TextButton({ confirmSignOut = false }) { Text("취소") } },
         )

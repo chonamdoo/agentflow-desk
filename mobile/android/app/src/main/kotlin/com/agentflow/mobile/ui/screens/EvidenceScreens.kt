@@ -1,8 +1,8 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
+import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -47,11 +48,13 @@ import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.DiffLineKind
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.RunDiffFile
 import com.agentflow.mobile.core.model.RunDiffLine
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.UnifiedPatchParser
 import com.agentflow.mobile.core.model.VisualEvidence
+import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.DiffMode
 import com.agentflow.mobile.domain.mvi.Loadable
@@ -61,7 +64,6 @@ import com.agentflow.mobile.viewmodel.EvidenceViewModel
 
 private const val MAX_RENDERED_LINES = 400
 
-/** 증거 tab: every run the ledger shows, newest ledger order. Opening one needs a biometric check. */
 @Composable
 fun EvidenceListScreen(
     targets: List<EvidenceTarget>,
@@ -70,29 +72,27 @@ fun EvidenceListScreen(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val byProject = targets.groupBy { it.projectId }
     ScreenList(modifier = modifier) {
-        item { ScreenTitle("증거", subtitle = "run의 Diff와 검증 결과를 읽기 전용으로 봅니다.") }
+        item { ScreenTitle("프로젝트", subtitle = "프로젝트별 작업 · PR과 검증 결과를 봅니다.") }
         if (!connected) {
-            item { NoticeBox("Desk 호스트에 연결돼 있지 않습니다", "연결하면 run 목록이 나타납니다.") }
+            item { NoticeBox("데스크톱에 연결돼 있지 않습니다", "연결하면 프로젝트와 작업 · PR 목록이 나타납니다.") }
             return@ScreenList
         }
         if (targets.isEmpty()) {
-            item { NoticeBox("아직 볼 수 있는 run이 없습니다", "af 원장에 run이 생기면 여기에 나타납니다.") }
+            item { NoticeBox("진행 중이거나 검증할 작업이 없습니다", "프로젝트에서 작업이 시작되면 여기에 나타납니다.") }
         }
-        items(targets.size, key = { targets[it].runId }) { index ->
-            val target = targets[index]
-            DsCard(onClick = { onOpen(target) }) {
-                Text(target.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                Text(
-                    "${target.projectId} · ${target.runId}",
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    color = tokens.fg3,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CardStateBadge(target.cardState)
-                    target.headSha?.let { MonoTag(it.take(7)) }
+        byProject.forEach { (projectId, projectTargets) ->
+            item(key = "proj-$projectId") { SectionLabel(projectId) }
+            items(projectTargets.size, key = { projectTargets[it].runId }) { index ->
+                val target = projectTargets[index]
+                DsCard(onClick = { onOpen(target) }) {
+                    Text(target.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CardStateBadge(target.cardState)
+                        target.headSha?.let { MonoTag(it.take(7)) }
+                        target.actions.firstOrNull()?.let { MonoTag(it.label) }
+                    }
                 }
             }
         }
@@ -114,17 +114,17 @@ fun EvidenceDetailScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "증거") }
+        item { BackHeader(onBack = onBack, label = "프로젝트") }
         if (target == null) {
-            item { NoticeBox("이 run은 더 이상 원장에 없습니다", "다음 스냅샷에서 다시 확인하세요.") }
+            item { NoticeBox("이 작업은 더 이상 목록에 없습니다", "최신 상태에서 다시 확인하세요.") }
             return@ScreenList
         }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ScreenTitle("${target.title} 증거")
+                ScreenTitle(target.title, subtitle = target.projectId)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CardStateBadge(target.cardState)
-                    MonoTag(target.runId)
+                    target.headSha?.let { MonoTag(it.take(7)) }
                 }
             }
         }
@@ -133,7 +133,7 @@ fun EvidenceDetailScreen(
                 NoticeBox(
                     title = "지문 인증 후 열 수 있습니다",
                     body = if (BiometricAuthGate.isStrongAvailable(androidx.compose.ui.platform.LocalContext.current)) {
-                        "Diff와 증거는 지문 인증 뒤에만 보입니다."
+                        "Diff와 검증 증거는 지문 인증 뒤에만 보입니다."
                     } else {
                         "이 기기에 지문이 등록돼 있지 않습니다. 설정 앱에서 지문을 등록한 뒤 다시 여세요."
                     },
@@ -147,7 +147,7 @@ fun EvidenceDetailScreen(
         when (val detail = state.detail) {
             Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
             is Loadable.Failed -> {
-                item { NoticeBox("증거를 불러오지 못했습니다", detail.message, tone = NoticeTone.DANGER) }
+                item { NoticeBox("작업 증거를 불러오지 못했습니다", detail.message, tone = NoticeTone.DANGER) }
                 item { PrimaryActionButton("다시 시도", onRetry, Modifier.fillMaxWidth()) }
             }
             is Loadable.Loaded -> evidenceBody(detail.value, state, onSetMode, onAct, onLoadImage)
@@ -166,14 +166,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             FilterPill("Unified", state.mode == DiffMode.UNIFIED, { onSetMode(DiffMode.UNIFIED) })
             FilterPill("Split", state.mode == DiffMode.SPLIT, { onSetMode(DiffMode.SPLIT) })
-            MonoTag("${detail.files.size} files", Modifier.padding(start = 4.dp))
+            MonoTag("${detail.files.size}개 파일", Modifier.padding(start = 4.dp))
         }
     }
     if (detail.files.isEmpty()) {
         item {
             NoticeBox(
                 title = "표시할 Diff가 없습니다",
-                body = detail.diffUnavailableReason ?: "이 run에는 연결된 세션 Diff가 없습니다.",
+                body = detail.diffUnavailableReason ?: "이 작업에는 연결된 변경 내용이 없습니다.",
             )
         }
     }
@@ -182,7 +182,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
     }
     item { SectionLabel("시각 증거") }
     if (detail.visual.isEmpty()) {
-        item { NoticeBox("서명된 시각 증거가 없습니다", "QA가 캡처를 남기면 sha와 함께 나타납니다.", emphasized = false) }
+        item { NoticeBox("서명된 시각 증거가 없습니다", "검증 캡처가 남으면 여기에 표시됩니다.", emphasized = false) }
     }
     items(detail.visual.size, key = { "vis-" + detail.visual[it].artifactId }) { index ->
         val v = detail.visual[index]
@@ -197,7 +197,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
                         contentScale = ContentScale.FillWidth,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StatusPill("sha256 일치", StatusTone.DONE)
+                        StatusPill("무결성 확인됨", StatusTone.DONE)
                     }
                 }
                 is EvidenceViewModel.ImageState.Failed ->
@@ -205,23 +205,26 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
                 else -> Text("이미지를 불러오는 중", style = MaterialTheme.typography.bodyMedium, color = AgentFlowTokens.colors.fg3)
             }
             KeyValueRow("종류", v.kindLabel)
-            KeyValueRow("sha256", v.sha256.take(16))
             if (v.capturedAt.isNotBlank()) KeyValueRow("캡처", v.capturedAt)
         }
     }
-    item { SectionLabel("run.done") }
+    item { SectionLabel("검증 결과") }
     item {
         val facts = detail.runDone
         if (facts == null) {
-            NoticeBox("run.done 기록이 없습니다", "서버가 run.done을 기록하기 전에는 완료로 보지 않습니다.", emphasized = false)
+            NoticeBox(
+                PrimaryUiLabels.PENDING_VERIFICATION,
+                "서버가 변경 검증을 마치기 전에는 완료 상태로 표시하지 않습니다.",
+                emphasized = false,
+            )
         } else {
             AuthoritySummaryCard(
-                headerTitle = if (facts.verified) "run.done VERIFIED" else "run.done UNVERIFIED",
+                headerTitle = PrimaryUiLabels.verificationLabel(facts.verified),
                 labelWidth = 92,
                 entries = buildList {
-                    add(AuthorityEntry("afRunId", facts.afRunId))
-                    add(AuthorityEntry("card_state", facts.cardState))
-                    facts.headCommitSha?.let { add(AuthorityEntry("headCommitSha", it.take(12))) }
+                    add(AuthorityEntry("상태", DeskMappers.mapCardState(facts.cardState).labelKo))
+                    add(AuthorityEntry("검증", if (facts.verified) PrimaryUiLabels.VERIFIED_DONE else PrimaryUiLabels.PENDING_VERIFICATION))
+                    facts.headCommitSha?.let { add(AuthorityEntry("커밋", it.take(7))) }
                 },
             )
         }
@@ -236,21 +239,37 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
             }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 PhasedActionButton(
-                    label = "af act · ${action.label}",
+                    label = action.label,
                     phase = phase,
                     onClick = { onAct(action) },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 (state.action as? ActionButtonState.Refused)?.let {
-                    StatusPill("${it.exitCode.code} · ${it.detail}", StatusTone.REFUSAL)
+                    StatusPill(it.detail, StatusTone.REFUSAL)
                 }
                 Text(
-                    "모바일은 argv를 만들지 않고 원장이 준 값을 그대로 보냅니다.",
+                    "모바일은 데스크톱이 허용한 조치만 그대로 실행합니다.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = AgentFlowTokens.colors.fg3,
                 )
             }
         }
+    }
+    item {
+        val facts = detail.runDone
+        CollapsibleDiagnosticsCard(
+            entries = buildList {
+                add(AuthorityEntry("projectId", detail.target.projectId))
+                add(AuthorityEntry("runId", facts?.afRunId ?: detail.target.runId))
+                detail.target.sessionId?.let { add(AuthorityEntry("sessionId", it)) }
+                add(AuthorityEntry("run.done", if (facts?.verified == true) "verified" else "pending"))
+                add(AuthorityEntry("card_state", facts?.cardState ?: detail.target.cardState.name))
+                (facts?.headCommitSha ?: detail.target.headSha)?.let { add(AuthorityEntry("headCommitSha", it.take(12))) }
+                detail.visual.forEachIndexed { idx, v ->
+                    add(AuthorityEntry("visual[${idx + 1}].sha256", v.sha256.take(16)))
+                }
+            },
+        )
     }
 }
 

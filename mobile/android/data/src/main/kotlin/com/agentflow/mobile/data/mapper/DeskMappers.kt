@@ -22,6 +22,7 @@ import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.LimitWindowRow
 import com.agentflow.mobile.core.model.NotificationEntry
+import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.ThreadBot
 import com.agentflow.mobile.core.model.UsageSnapshot
@@ -145,7 +146,7 @@ object DeskMappers {
             } else {
                 ""
             }
-            val ttl = if (item.expiresAtEpochMs > 0) "TTL ${remainingMin}분" else "TTL 없음"
+            val ttl = if (item.expiresAtEpochMs > 0) "${remainingMin}분 뒤 만료" else "만료 시각 없음"
             val amount = item.summary?.amount?.display?.let { "$it · " }.orEmpty()
             cards += BoardCard(
                 id = "approval:${item.approvalId}",
@@ -153,7 +154,8 @@ object DeskMappers {
                 meta = "$amount$ttl$biometric$waited",
                 cardState = CardState.NEEDS_YOU,
                 waitingKind = WaitingKind.HUMAN,
-                kindTag = "approval",
+                kindTag = item.descriptor.actionClass.kindLabelKo,
+                source = "확인",
                 runId = item.runId.ifBlank { null },
                 approvalId = item.approvalId,
                 avatarSeed = item.botId,
@@ -168,9 +170,9 @@ object DeskMappers {
                 val title = titlesByRun[run.run]?.title?.takeIf { it.isNotBlank() } ?: run.run
                 val meta = when {
                     kind == WaitingKind.PROVIDER_BACKOFF && retryAt != null ->
-                        "retry_at ${formatClock(retryAt, zone)} · retries ${waiting?.retries ?: 0}"
+                        "재시도 예정 ${formatClock(retryAt, zone)} · ${waiting?.retries ?: 0}회 재시도"
                     else -> buildString {
-                        append(project.id).append(" · ").append(run.run)
+                        append(project.id)
                         run.attempt?.takeIf { it.n > 0 }?.let { append(" · ").append(it.task).append(" #").append(it.n) }
                     }
                 }
@@ -181,7 +183,8 @@ object DeskMappers {
                     cardState = mapCardState(run.cardState),
                     waitingKind = kind,
                     retryAtEpochMs = retryAt,
-                    kindTag = run.actions.firstOrNull()?.op,
+                    kindTag = run.actions.firstOrNull()?.let { PrimaryUiLabels.actionOpLabelKo(it.op, it.label ?: it.decision) },
+                    source = "작업",
                     projectId = project.id,
                     runId = run.run,
                     avatarSeed = "${project.id}/${run.run}",
@@ -191,9 +194,10 @@ object DeskMappers {
                 cards += BoardCard(
                     id = "card:${project.id}:${card.key}",
                     title = card.title?.takeIf { it.isNotBlank() } ?: card.key,
-                    meta = listOfNotNull(project.id, card.provider, card.refused?.let { "refused $it" }).joinToString(" · "),
+                    meta = listOfNotNull(project.id, card.provider, card.refused?.let { "보류됨" }).joinToString(" · "),
                     cardState = mapCardState(card.cardState),
                     waitingKind = WaitingKind.NONE,
+                    source = "작업",
                     projectId = project.id,
                     avatarSeed = "${project.id}/${card.key}",
                 )
@@ -209,7 +213,7 @@ object DeskMappers {
             ThreadBot(
                 botId = bot.botId,
                 displayName = bot.displayName,
-                subtitle = bot.role,
+                subtitle = PrimaryUiLabels.botRoleLabelKo(bot.role),
                 cardState = if (pending > 0) CardState.NEEDS_YOU else state,
                 characterState = mapCharacterState(if (pending > 0) CardState.NEEDS_YOU else state, estopped),
                 pendingCount = pending,
@@ -236,10 +240,11 @@ object DeskMappers {
             "cleanup_failed" -> CardState.ABORTING
             else -> CardState.IDLE
         }
+        val kindLabel = PrimaryUiLabels.notificationKindLabelKo(dto.kind)
         return NotificationEntry(
             id = dto.id,
-            title = dto.title.ifBlank { dto.kind },
-            kindTag = dto.kind,
+            title = dto.title.ifBlank { kindLabel },
+            kindTag = kindLabel,
             createdAtEpochMs = parseInstantMs(dto.createdAt) ?: 0L,
             isOpen = dto.status == "open",
             isError = dto.notify == "failure" || dto.kind in errorKinds,
@@ -261,7 +266,11 @@ object DeskMappers {
                     sessionId = sessions.firstOrNull { it.afRun == run.run }?.id,
                     headSha = project.prs.firstOrNull { it.run == run.run }?.sha?.takeIf { it.isNotBlank() },
                     actions = run.actions.mapIndexedNotNull { index, action ->
-                        if (action.op.isBlank()) null else AfActionRef(index, action.op, action.label ?: action.decision ?: action.op)
+                        if (action.op.isBlank()) {
+                            null
+                        } else {
+                            AfActionRef(index, action.op, PrimaryUiLabels.actionOpLabelKo(action.op, action.label ?: action.decision))
+                        }
                     },
                 )
             }
@@ -269,14 +278,13 @@ object DeskMappers {
         return out
     }
 
-    /** Maps an `af` exit code to the outcome the button states show. Never optimistic: 0 and 4 are the only accepted codes. */
     fun mapAfExit(approvalId: String, code: Int, timedOut: Boolean): ApprovalOutcome {
         val exit = if (timedOut) AfExitCode.BUSY else AfExitCode.fromCode(code)
         val accepted = exit == AfExitCode.OK || exit == AfExitCode.ACCEPTED_CLEANUP_PENDING
         val detail = when (exit) {
             AfExitCode.OK -> "접수됨 · 다음 스냅샷 대기"
             AfExitCode.ACCEPTED_CLEANUP_PENDING -> "접수됐으나 정리·원장 기록이 남았습니다 · 다음 스냅샷 대기"
-            AfExitCode.BUSY -> "busy · 잠시 후 다시"
+            AfExitCode.BUSY -> "잠시 바쁨 · 잠시 후 다시 시도하세요"
             AfExitCode.REFUSED -> "거부 — 요청한 일은 하지 않았습니다"
             AfExitCode.IO_OR_CORRUPT -> "오류 — 입출력 또는 손상 (종료 코드 ${exit.code})"
             AfExitCode.CONFIG_ERROR -> "설정 오류 (종료 코드 78)"

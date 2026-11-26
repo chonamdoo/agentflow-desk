@@ -207,7 +207,7 @@ class ApprovalRepositoryImpl @Inject constructor(
     private fun acceptedDetail(reason: String?, reworkRecorded: Boolean): String = when {
         reason == null -> "접수됨 · 다음 스냅샷 대기"
         reworkRecorded -> "접수됨 · 거절 이유를 재작업 지시로 전달했습니다 · 다음 스냅샷 대기"
-        else -> "접수됨 · 거절 이유는 전달되지 않았습니다 (이어갈 run 없음) · 다음 스냅샷 대기"
+        else -> "접수됨 · 거절 이유는 전달되지 않았습니다 (이어갈 작업 없음) · 다음 스냅샷 대기"
     }
 
     private fun mapFailureOutcome(

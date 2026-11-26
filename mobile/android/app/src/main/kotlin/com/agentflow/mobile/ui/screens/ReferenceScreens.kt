@@ -72,12 +72,12 @@ fun ReferenceScreen(
 }
 
 private val BiometricGated = listOf("결제 승인", "영구 삭제 승인", "전체 정지 해제", "Diff·증거 열람")
-private val BiometricFree = listOf("외부 전송 · 범위 밖에 쓰기", "산출물 검수 서명", "거버넌스 1-클릭 조치", "af 읽기 · af act")
+private val BiometricFree = listOf("외부 전송 · 범위 밖에 쓰기", "산출물 검수 서명", "거버넌스 1-클릭 조치", "작업 상태 조회 · 허용된 조치 실행")
 private val Forbidden = listOf(
     "작업 넘겨받기" to "데스크톱 전용",
     "시크릿 원문 보기" to "차단",
     "백업 원본 API" to "403",
-    "자율성 등급·guard 편집" to "금지",
+    "승인 방식·안전 규칙 편집" to "금지",
     "음성 승인" to "금지",
 )
 
@@ -159,10 +159,10 @@ private fun androidx.compose.foundation.lazy.LazyListScope.tabs(ongoingText: Str
 }
 
 private fun tabIcon(tab: TopLevelTab) = when (tab) {
-    TopLevelTab.BOARD -> DsIcons.TabBoard
-    TopLevelTab.BRIEFING -> DsIcons.TabBriefing
-    TopLevelTab.THREADS -> DsIcons.TabThreads
-    TopLevelTab.EVIDENCE -> DsIcons.TabEvidence
+    TopLevelTab.HOME -> DsIcons.TabHome
+    TopLevelTab.APPROVALS -> DsIcons.TabApprovals
+    TopLevelTab.PROJECTS -> DsIcons.TabProjects
+    TopLevelTab.BOTS -> DsIcons.TabBots
 }
 
 private fun androidx.compose.foundation.lazy.LazyListScope.badges() {
@@ -174,7 +174,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.badges() {
             color = AgentFlowTokens.colors.fg2,
         )
     }
-    item { SectionLabel("card_state ${CardState.entries.size}종") }
+    item { SectionLabel("상태 배지 ${CardState.entries.size}종") }
     items(CardState.entries.size) { index ->
         val state = CardState.entries[index]
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -201,7 +201,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.badges() {
             }
         }
     }
-    item { SectionLabel("waiting.kind") }
+    item { SectionLabel("대기 사유") }
     items(WaitingKind.entries.size) { index ->
         val kind = WaitingKind.entries[index]
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -224,7 +224,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.buttons() {
     item { PhasedActionButton("승인", ButtonPhase.IDLE, {}, Modifier.fillMaxWidth()) }
     item { PhasedActionButton("승인", ButtonPhase.SUBMITTING, {}, Modifier.fillMaxWidth()) }
     item { PhasedActionButton("승인", ButtonPhase.WAITING_SNAPSHOT, {}, Modifier.fillMaxWidth()) }
-    item { StatusPill("busy · 잠시 후 다시", StatusTone.REFUSAL) }
+    item { StatusPill("잠시 바쁨 · 잠시 후 다시", StatusTone.REFUSAL) }
     item { SectionLabel("종료 코드") }
     item {
         val tokens = AgentFlowTokens.colors

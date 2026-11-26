@@ -9,7 +9,7 @@ data class BoardCard(
     val waitingKind: WaitingKind,
     val retryAtEpochMs: Long? = null,
     val kindTag: String? = null,
-    val source: String = "af",
+    val source: String = "작업",
     val projectId: String? = null,
     val runId: String? = null,
     val approvalId: String? = null,
@@ -83,9 +83,8 @@ object BoardProjection {
         needsYou = cards.count { it.cardState == CardState.NEEDS_YOU },
     )
 
-    /** Text of the persistent Android notification: `AgentFlow · 3개 실행 중 · 사람 승인 2`. */
     fun ongoingText(working: Int, needsYou: Int): String =
-        "AgentFlow · ${working}개 실행 중 · 사람 승인 $needsYou"
+        "AgentFlow · ${working}개 실행 중 · 확인 필요 $needsYou"
 }
 
 data class ThreadBot(
@@ -107,10 +106,10 @@ data class RoomSummary(
     val chainStatus: String,
 ) {
     val detailLine: String
-        get() = if (chainStatus == "running" || mode == "coordinator") {
-            "$mode · hop $turnSeq/$maxHops"
+        get() = if (chainStatus == "running") {
+            "진행 중 · ${memberCount}명 · ${turnSeq}/${maxHops}단계"
         } else {
-            "$mode · $memberCount 구성원"
+            "${memberCount}명 참여"
         }
 }
 
@@ -228,16 +227,16 @@ object BriefingSummary {
         val working = cards.count { it.cardState == CardState.WORKING }
         val backoff = cards.count { it.waitingKind == WaitingKind.PROVIDER_BACKOFF }
         return buildList {
-            if (needsYou > 0) add("사람 승인 ${needsYou}건이 기다립니다.")
+            if (needsYou > 0) add("확인 필요 ${needsYou}건이 기다립니다.")
             approvals.filter { it.createdAtEpochMs > 0 }.minByOrNull { it.createdAtEpochMs }?.let {
                 val minutes = ((nowMs - it.createdAtEpochMs) / 60_000L).coerceAtLeast(0)
-                add("가장 오래 기다린 승인은 ${it.botDisplayName} 봇의 ${it.descriptor.toolName}이고 ${DurationLabel.minutes(minutes)}째입니다.")
+                add("가장 오래 기다린 확인은 ${it.botDisplayName} 봇의 ${it.descriptor.actionClass.kindLabelKo}이고 ${DurationLabel.minutes(minutes)}째입니다.")
             }
             if (ready > 0) add("머지 준비 ${ready}건.")
             if (prOpen > 0) add("PR 열림 ${prOpen}건.")
             if (blocked > 0) add("막힘 ${blocked}건.")
             if (working > 0) add("실행 중 ${working}건.")
-            if (backoff > 0) add("프로바이더 한도로 재시도를 기다리는 run ${backoff}건은 실패가 아닙니다.")
+            if (backoff > 0) add("프로바이더 한도로 재시도를 기다리는 작업 ${backoff}건은 실패가 아닙니다.")
             if (isEmpty()) add("지금 처리할 항목이 없습니다.")
         }
     }

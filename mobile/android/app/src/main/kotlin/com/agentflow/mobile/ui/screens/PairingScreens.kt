@@ -96,7 +96,7 @@ private val ScopeBlocked = listOf(
     "작업 넘겨받기" to "데스크톱 로컬 전용",
     "시크릿 원문 보기" to "차단",
     "백업 원본 API" to "403",
-    "자율성 등급·guard 편집" to "금지",
+    "승인 방식·안전 규칙 편집" to "금지",
 )
 
 @Composable
@@ -172,7 +172,7 @@ fun PairingScreen(
             PairingStep.DONE -> {
                 item { PairedHeader(state.activeProfile, devices) }
                 item { DevicesSection(devices, nowMs, actions.onLoadDevices, actions.onRevokeCurrentDevice) }
-                item { PrimaryActionButton("보드로", actions.onClose, Modifier.fillMaxWidth()) }
+                item { PrimaryActionButton("홈으로", actions.onClose, Modifier.fillMaxWidth()) }
             }
 
             PairingStep.FAILED -> {
@@ -326,7 +326,7 @@ private fun HostConfirm(payload: PairingPayload?, state: ConnectionUiState, acti
             KeyValueRow("네트워크", networkLabel(payload))
             (preview?.environmentId ?: payload.environmentId)?.let { KeyValueRow("환경", it) }
             if (preview != null) {
-                KeyValueRow("af", preview.afVersion?.let { "v${it.removePrefix("v")}" } ?: "호스트가 알려 주지 않음")
+                KeyValueRow("엔진", preview.afVersion?.let { "v${it.removePrefix("v")}" } ?: "호스트가 알려 주지 않음")
             }
             (preview?.serverVersion ?: payload.serverVersion)?.let { KeyValueRow("서버", "v${it.removePrefix("v")}") }
         }

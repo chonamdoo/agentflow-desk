@@ -23,13 +23,12 @@ import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.BotProseCard
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
-import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
-import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -42,7 +41,6 @@ import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
 
-/** App-drawn approval: the summary comes from the ledger descriptor; the bot's prose is shown apart, only if it exists. */
 @Composable
 fun ApprovalPanel(
     item: BotApprovalItem,
@@ -65,16 +63,18 @@ fun ApprovalPanel(
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         AuthoritySummaryCard(
             entries = buildList {
-                add(AuthorityEntry("작업", descriptor.toolName))
+                add(AuthorityEntry("행동", descriptor.toolName))
                 item.summary?.amount?.let { add(AuthorityEntry("금액", it.display)) }
-                add(AuthorityEntry("종류", descriptor.actionClass.wireName))
+                add(AuthorityEntry("분류", descriptor.actionClass.kindLabelKo))
                 add(AuthorityEntry("대상", descriptor.target))
                 item.summary?.botName?.takeIf { it.isNotBlank() }?.let { add(AuthorityEntry("봇", it)) }
-                add(AuthorityEntry("되돌리기", if (descriptor.reversible) "가능" else "불가"))
-                if (descriptor.tainted) add(AuthorityEntry("taint", "있음"))
-                add(AuthorityEntry("sha", descriptor.payloadSha256.take(12)))
-                add(AuthorityEntry("epoch", descriptor.policyEpoch.toString()))
-                item.summary?.createdAtEpochMs?.takeIf { it > 0 }?.let { add(AuthorityEntry("요청", UiFormat.relativeAgo(nowMs, it))) }
+                add(AuthorityEntry("영향", if (descriptor.reversible) "되돌릴 수 있음" else "되돌릴 수 없음"))
+                if (descriptor.tainted) {
+                    add(AuthorityEntry("주의", "외부 입력이 포함돼 내용 확인이 필요합니다"))
+                }
+                item.summary?.createdAtEpochMs?.takeIf { it > 0 }?.let {
+                    add(AuthorityEntry("요청", UiFormat.relativeAgo(nowMs, it)))
+                }
                 add(AuthorityEntry("만료", UiFormat.expiresLabel(nowMs, item.expiresAtEpochMs)))
             },
         )
@@ -125,7 +125,7 @@ fun ApprovalPanel(
         }
         if (phase == ButtonPhase.WAITING_SNAPSHOT) {
             Text(
-                "승인은 접수됐을 뿐입니다. 원장이 바뀐 다음 스냅샷이 오면 이 카드가 사라집니다.",
+                "승인은 접수됐을 뿐입니다. 서버 상태가 반영되면 이 카드가 사라집니다.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg3,
             )
@@ -133,11 +133,21 @@ fun ApprovalPanel(
         refusal?.let {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatusPill(
-                    text = if (it.exitCode == AfExitCode.BUSY) "busy · 잠시 후 다시" else "${it.exitCode.code} · ${it.detail}",
+                    text = if (it.exitCode == AfExitCode.BUSY) "잠시 바쁨 · 잠시 후 다시" else it.detail,
                     tone = StatusTone.REFUSAL,
                 )
             }
         }
+        CollapsibleDiagnosticsCard(
+            entries = buildList {
+                add(AuthorityEntry("approvalId", item.approvalId))
+                if (item.runId.isNotBlank()) add(AuthorityEntry("runId", item.runId))
+                add(AuthorityEntry("actionClass", descriptor.actionClass.wireName))
+                add(AuthorityEntry("payloadSha256", descriptor.payloadSha256.take(16)))
+                add(AuthorityEntry("policyEpoch", descriptor.policyEpoch.toString()))
+                if (descriptor.tainted) add(AuthorityEntry("taint", "true"))
+            },
+        )
     }
 }
 
@@ -152,38 +162,44 @@ fun ApprovalScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "보드") }
+        item { BackHeader(onBack = onBack, label = "확인") }
         if (item == null) {
             item {
                 NoticeBox(
-                    title = "이 승인은 더 이상 대기 중이 아닙니다",
-                    body = "다른 곳에서 처리됐거나 만료됐습니다. 보드가 다음 스냅샷으로 갱신됩니다.",
+                    title = "이 확인 요청은 더 이상 대기 중이 아닙니다",
+                    body = "다른 곳에서 처리됐거나 만료됐습니다. 곧 최신 상태로 갱신됩니다.",
                 )
             }
             return@ScreenList
         }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ScreenTitle("승인 요청", subtitle = "${item.botDisplayName} 봇 · ${item.descriptor.toolName}")
+                ScreenTitle("확인 요청", subtitle = "${item.botDisplayName} 봇 · ${item.descriptor.actionClass.kindLabelKo}")
                 CardStateBadge(item.cardState)
             }
         }
         item { ApprovalPanel(item, inbox, nowMs, dispatch) }
-        item { SectionLabel("종료 코드") }
         item {
-            DsCard {
-                AfExitCode.entries.forEach { code ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(
-                            code.code.toString(),
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            color = tokens.accessibleToneTextColor(code.tone),
-                            modifier = Modifier.width(28.dp),
-                        )
-                        Text(code.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+            CollapsibleDiagnosticsCard(
+                title = "진단 · 종료 코드 안내",
+                subtitle = "서버 응답 코드 원문 보기",
+                entries = emptyList(),
+                footer = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        AfExitCode.entries.forEach { code ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(
+                                    code.code.toString(),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                                    color = tokens.accessibleToneTextColor(code.tone),
+                                    modifier = Modifier.width(28.dp),
+                                )
+                                Text(code.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+                            }
+                        }
                     }
-                }
-            }
+                },
+            )
         }
     }
 }

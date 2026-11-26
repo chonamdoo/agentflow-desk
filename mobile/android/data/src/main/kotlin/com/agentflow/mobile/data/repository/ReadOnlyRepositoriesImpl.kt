@@ -50,7 +50,7 @@ class EvidenceRepositoryImpl @Inject constructor(
         var files: List<RunDiffFile> = emptyList()
         var unavailable: String? = null
         if (target.sessionId == null) {
-            unavailable = "이 run에 연결된 세션이 없어 Diff를 읽을 수 없습니다."
+            unavailable = "이 작업에 연결된 변경 기록이 없어 Diff를 읽을 수 없습니다."
         } else {
             val response = api.getSessionDiff(target.sessionId!!, DiffRequestDto("session"))
             val body = response.body()

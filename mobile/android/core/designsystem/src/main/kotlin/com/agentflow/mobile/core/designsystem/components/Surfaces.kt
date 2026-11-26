@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -25,6 +27,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -336,8 +342,8 @@ fun DsSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, enabled: B
         onCheckedChange = onCheckedChange,
         enabled = enabled,
         colors = SwitchDefaults.colors(
-            checkedThumbColor = tokens.emberInk,
-            checkedTrackColor = tokens.ember,
+            checkedThumbColor = tokens.actionInk,
+            checkedTrackColor = tokens.action,
             uncheckedThumbColor = tokens.fg,
             uncheckedTrackColor = tokens.s3,
             uncheckedBorderColor = tokens.line2,
@@ -345,7 +351,58 @@ fun DsSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, enabled: B
     )
 }
 
-/** Circle or pill header action (bell with unread count, stop). Hit area is at least 48dp. */
+@Composable
+fun CollapsibleDiagnosticsCard(
+    entries: List<AuthorityEntry>,
+    modifier: Modifier = Modifier,
+    title: String = "진단",
+    subtitle: String = "기술 식별자·원문 영수증 보기",
+    footer: (@Composable () -> Unit)? = null,
+) {
+    val tokens = AgentFlowTokens.colors
+    var expanded by rememberSaveable(title) { mutableStateOf(false) }
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(tokens.sunk, shape)
+            .border(1.dp, tokens.line, shape),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
+                Text(subtitle, style = MaterialTheme.typography.labelMedium, color = tokens.fg4)
+            }
+            Icon(
+                if (expanded) DsIcons.ChevronDown else DsIcons.Chevron,
+                contentDescription = if (expanded) "진단 접기" else "진단 펼치기",
+                tint = tokens.fg3,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        if (expanded) {
+            HorizontalDivider(thickness = 1.dp, color = tokens.line)
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                entries.forEach { entry ->
+                    KeyValueRow(label = entry.label, value = entry.value, labelWidth = 104)
+                }
+                footer?.invoke()
+            }
+        }
+    }
+}
+
 @Composable
 fun HeaderActionButton(
     icon: ImageVector,
@@ -374,9 +431,8 @@ fun HeaderActionButton(
     }
 }
 
-data class TabSpec(val label: String, val icon: ImageVector)
+data class TabSpec(val label: String, val icon: ImageVector, val badgeCount: Int = 0)
 
-/** Bottom bar with exactly the Material active indicator behind the selected icon. */
 @Composable
 fun AgentFlowTabBar(
     tabs: List<TabSpec>,
@@ -392,7 +448,27 @@ fun AgentFlowTabBar(
                 NavigationBarItem(
                     selected = index == selectedIndex,
                     onClick = { onSelect(index) },
-                    icon = { Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp)) },
+                    icon = {
+                        if (tab.badgeCount > 0) {
+                            BadgedBox(
+                                badge = {
+                                    Badge(
+                                        containerColor = tokens.needs,
+                                        contentColor = tokens.emberInk,
+                                    ) {
+                                        Text(
+                                            text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                    }
+                                },
+                            ) {
+                                Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp))
+                            }
+                        } else {
+                            Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp))
+                        }
+                    },
                     label = { Text(tab.label, style = MaterialTheme.typography.labelMedium) },
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = tokens.fg,
