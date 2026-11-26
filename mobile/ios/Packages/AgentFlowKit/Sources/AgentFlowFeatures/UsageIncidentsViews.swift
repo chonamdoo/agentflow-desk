@@ -58,9 +58,15 @@ public struct UsageView: View {
                         EmptyStateCard(title: "한도 정보가 없습니다", detail: "관측된 프로바이더 한도가 없습니다.")
                     }
                     ForEach(usage.limits) { window in
-                        row(title: window.label, trailing: window.usedPercent.map { "\($0)%" } ?? "—",
+                        row(
+                            title: window.label,
+                            trailing: window.usedPercent.map { "\($0)%" } ?? "—",
+                            trailingColor: limitColor(window.status, palette: palette, text: true),
+                            barColor: limitColor(window.status, palette: palette, text: false),
                             fraction: Double(window.usedPercent ?? 0) / 100,
-                            caption: window.resetsAt.map { "재개 \(BoardCard.clock($0))" }, palette: palette)
+                            caption: window.resetsAt.map { "재개 \(BoardCard.clock($0))" },
+                            palette: palette
+                        )
                     }
 
                     SectionHeading(text: "예산")
@@ -68,10 +74,15 @@ public struct UsageView: View {
                         EmptyStateCard(title: "예산이 없습니다", detail: "예산은 데스크톱에서 설정합니다.")
                     }
                     ForEach(usage.budgets) { budget in
-                        row(title: budget.scopeName,
+                        row(
+                            title: budget.scopeName,
                             trailing: "\(UsageFormat.usd(budget.spentUsd)) / \(UsageFormat.usd(budget.limitUsd))",
+                            trailingColor: budgetColor(budget.state, palette: palette, text: true),
+                            barColor: budgetColor(budget.state, palette: palette, text: false),
                             fraction: budget.fraction,
-                            caption: "\(budget.periodLabelKo) · \(budget.state.labelKo)", palette: palette)
+                            caption: "\(budget.periodLabelKo) · \(budget.state.labelKo)",
+                            palette: palette
+                        )
                     }
                 } else if state.isLoading {
                     ProgressView().frame(maxWidth: .infinity)
@@ -112,20 +123,48 @@ public struct UsageView: View {
         .accessibilityHidden(true)
     }
 
-    private func row(title: String, trailing: String, fraction: Double, caption: String?, palette: AgentFlowPalette) -> some View {
+    private func limitColor(_ status: UsageLimitWindow.Status, palette: AgentFlowPalette, text: Bool) -> Color {
+        switch status {
+        case .ok: return text ? palette.fg3 : palette.done
+        case .warning: return palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark)
+        case .limited: return palette.failed
+        }
+    }
+
+    private func budgetColor(_ state: UsageBudgetRow.State, palette: AgentFlowPalette, text: Bool) -> Color {
+        switch state {
+        case .ok: return text ? palette.fg3 : palette.done
+        case .warning: return palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark)
+        case .exceeded: return palette.failed
+        }
+    }
+
+    private func row(
+        title: String,
+        trailing: String,
+        trailingColor: Color,
+        barColor: Color,
+        fraction: Double,
+        caption: String?,
+        palette: AgentFlowPalette
+    ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
                 Spacer(minLength: 0)
-                Text(trailing).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+                Text(trailing).font(AgentFlowFont.monoSmall).foregroundStyle(trailingColor)
             }
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(palette.s3)
-                    Capsule().fill(palette.fg3).frame(width: proxy.size.width * min(max(fraction, 0), 1))
+                    Capsule()
+                        .fill(palette.sunk)
+                        .overlay(Capsule().strokeBorder(palette.line, lineWidth: 1))
+                    Capsule()
+                        .fill(barColor)
+                        .frame(width: proxy.size.width * min(max(fraction, 0), 1))
                 }
             }
-            .frame(height: 4)
+            .frame(height: 8)
             if let caption {
                 Text(caption).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
             }

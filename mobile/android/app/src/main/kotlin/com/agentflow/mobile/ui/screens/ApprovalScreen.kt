@@ -176,7 +176,7 @@ fun ApprovalScreen(
                         Text(
                             code.code.toString(),
                             style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            color = tokens.toneColor(code.tone),
+                            color = tokens.accessibleToneTextColor(tokens.toneColor(code.tone)),
                             modifier = Modifier.width(28.dp),
                         )
                         Text(code.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)

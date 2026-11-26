@@ -15,19 +15,22 @@ public struct CardStateBadge: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isDark = colorScheme == .dark
         let tint = palette.color(for: state.tone)
+        let textColor = palette.badgeTextColor(for: state.tone, isDark: isDark)
         HStack(spacing: 5) {
             DsGlyphView(state.glyph, size: 13, color: tint)
             Text(rawLabel ?? state.localizedLabelKo)
                 .font(AgentFlowFont.xxs.weight(.semibold))
-                .foregroundStyle(palette.fg)
+                .foregroundStyle(textColor)
                 .lineLimit(1)
                 .fixedSize()
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Capsule(style: .continuous).fill(tint.opacity(colorScheme == .dark ? 0.16 : 0.12)))
-        .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.35), lineWidth: 1))
+        .padding(.leading, 7)
+        .padding(.trailing, 9)
+        .padding(.vertical, 3)
+        .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
+        .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("상태 \(rawLabel ?? state.localizedLabelKo)")
     }
@@ -46,12 +49,14 @@ public struct WaitingKindChip: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isDark = colorScheme == .dark
         let tint = palette.color(for: kind.tone)
+        let textColor = palette.badgeTextColor(for: kind.tone, isDark: isDark)
         HStack(spacing: 5) {
             DsGlyphView(kind.glyph, size: 13, color: tint)
             Text(kind.labelKo)
                 .font(AgentFlowFont.xxs.weight(.semibold))
-                .foregroundStyle(palette.fg)
+                .foregroundStyle(textColor)
                 .lineLimit(1)
                 .fixedSize()
             if let resumeAt {
@@ -60,10 +65,10 @@ public struct WaitingKindChip: View {
                     .foregroundStyle(palette.fg3)
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(Capsule(style: .continuous).fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.10)))
-        .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.35), lineWidth: 1))
+        .background(Capsule(style: .continuous).fill(tint.opacity(0.13)))
+        .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.26), lineWidth: 1))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("대기 사유 \(kind.labelKo)")
     }
@@ -81,12 +86,13 @@ public struct KindTag: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         Text(text)
-            .font(AgentFlowFont.monoSmall)
+            .font(AgentFlowFont.monoXxs)
             .foregroundStyle(palette.fg2)
             .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.xs, style: .continuous).fill(palette.s2))
-            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.xs, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+            .padding(.vertical, 2)
+            .background(Capsule(style: .continuous).fill(palette.s2))
+            .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
+            .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
     }
 }
 
@@ -118,10 +124,15 @@ public struct FilterChip: View {
                     .font(AgentFlowFont.xxs.weight(.semibold))
             }
             .foregroundStyle(isSelected ? palette.actionInk : palette.fg2)
-            .padding(.horizontal, 11)
-            .frame(minHeight: 32)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 30)
             .background(Capsule(style: .continuous).fill(isSelected ? palette.action : palette.s2))
-            .overlay(Capsule(style: .continuous).strokeBorder(isSelected ? Color.clear : palette.line2, lineWidth: 1))
+            .overlay {
+                if !isSelected {
+                    TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl)
+                }
+            }
+            .overlay(Capsule(style: .continuous).strokeBorder(isSelected ? Color.clear : palette.line, lineWidth: 1))
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -340,13 +351,13 @@ public struct AgentFlowTabBar: View {
                 Button {
                     onSelect(tab)
                 } label: {
-                    VStack(spacing: 3) {
-                        DsGlyphView(tab.glyph, size: 24, color: selected ? palette.fg : palette.fg3)
+                    VStack(spacing: 4) {
+                        DsGlyphView(tab.glyph, size: 23, color: selected ? palette.fg : palette.fg4)
                         Text(tab.title)
-                            .font(.system(size: 10, weight: selected ? .bold : .medium))
-                            .foregroundStyle(selected ? palette.fg : palette.fg3)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(selected ? palette.fg : palette.fg4)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 49)
+                    .frame(maxWidth: .infinity, minHeight: 50)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -355,9 +366,10 @@ public struct AgentFlowTabBar: View {
             }
         }
         .padding(.top, 6)
+        .background(palette.bg.opacity(0.86))
         .background(.ultraThinMaterial)
         .overlay(alignment: .top) {
-            Rectangle().fill(palette.line2).frame(height: 0.5)
+            Rectangle().fill(palette.line).frame(height: 0.5)
         }
     }
 }

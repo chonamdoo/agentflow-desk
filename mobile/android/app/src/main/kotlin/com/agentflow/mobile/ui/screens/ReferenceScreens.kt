@@ -38,6 +38,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusGlyphIcon
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.WaitingKindChip
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.BoardProjection
@@ -136,12 +137,15 @@ private fun androidx.compose.foundation.lazy.LazyListScope.tabs(ongoingText: Str
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Box(
                             Modifier
-                                .width(56.dp)
-                                .background(if (on) tokens.s3 else Color.Transparent, RoundedCornerShape(16.dp))
+                                .width(60.dp)
+                                .background(
+                                    if (on) tokens.fg.copy(alpha = 0.13f) else Color.Transparent,
+                                    RoundedCornerShape(AgentFlowRadius.pill),
+                                )
                                 .padding(vertical = 6.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(tabIcon(tab), null, tint = if (on) tokens.fg else tokens.fg3, modifier = Modifier.size(24.dp))
+                            Icon(tabIcon(tab), null, tint = if (on) tokens.fg else tokens.fg4, modifier = Modifier.size(24.dp))
                         }
                         Text(tab.labelKo, style = MaterialTheme.typography.labelMedium, color = if (on) tokens.fg else tokens.fg3)
                     }
@@ -229,7 +233,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.buttons() {
                     Text(
                         code.code.toString(),
                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                        color = tokens.toneColor(code.tone),
+                        color = tokens.accessibleToneTextColor(tokens.toneColor(code.tone)),
                         modifier = Modifier.width(28.dp),
                     )
                     Text(code.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
@@ -291,13 +295,25 @@ private fun androidx.compose.foundation.lazy.LazyListScope.tokens() {
     item {
         val t = AgentFlowTokens.colors
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            SectionLabel("바탕")
-            Swatches(listOf("--bg" to t.bg, "--sunk" to t.sunk, "--s1" to t.s1, "--s2" to t.s2, "--s3" to t.s3))
+            SectionLabel("바탕 · 액션 · 브랜드")
+            Swatches(
+                listOf(
+                    "--bg" to t.bg, "--sunk" to t.sunk, "--s1" to t.s1, "--s2" to t.s2, "--s3" to t.s3,
+                    "action" to t.action, "ember" to t.ember, "diff-add" to t.diffAdd, "diff-del" to t.diffDel,
+                ),
+            )
             SectionLabel("상태색")
             Swatches(
                 listOf(
                     "running" to t.running, "needs" to t.needs, "done" to t.done, "failed" to t.failed, "idle" to t.idle,
                     "refusal" to t.refusal, "sealed" to t.sealed, "human" to t.human, "merged" to t.merged, "taint" to t.taint,
+                ),
+            )
+            SectionLabel("에이전트 식별 램프")
+            Swatches(
+                listOf(
+                    "agent-1" to t.agent1, "agent-2" to t.agent2, "agent-3" to t.agent3, "agent-4" to t.agent4,
+                    "agent-5" to t.agent5, "agent-6" to t.agent6, "agent-7" to t.agent7,
                 ),
             )
             SectionLabel("안전 영역")

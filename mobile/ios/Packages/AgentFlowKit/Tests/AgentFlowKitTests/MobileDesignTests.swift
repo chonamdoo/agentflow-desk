@@ -384,4 +384,22 @@ final class MobileDesignTests: XCTestCase {
         state = reducer.reduce(state: state, intent: .updated(.inactive)).state
         XCTAssertTrue(state.statusKnown)
     }
+
+    // MARK: - Design v2 tokens & shapes
+
+    func testDesignV2PaletteTokensAndWcagBadgeTextFallback() {
+        for tone in StatusTone.allCases {
+            _ = AgentFlowPalette.dark.color(for: tone)
+            _ = AgentFlowPalette.light.color(for: tone)
+        }
+        XCTAssertEqual(AgentFlowPalette.dark.agents.count, 7)
+        XCTAssertEqual(AgentFlowPalette.light.agents.count, 7)
+        XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .idle, isDark: true), AgentFlowPalette.dark.fg2)
+        XCTAssertEqual(AgentFlowPalette.light.badgeTextColor(for: .idle, isDark: false), AgentFlowPalette.light.fg2)
+        XCTAssertEqual(AgentFlowPalette.light.badgeTextColor(for: .needs, isDark: false), AgentFlowPalette.light.fg2)
+        XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .needs, isDark: true), AgentFlowPalette.dark.needs)
+        XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .done, isDark: true), AgentFlowPalette.dark.done)
+        XCTAssertEqual(AgentFlowPalette.light.badgeTextColor(for: .done, isDark: false), AgentFlowPalette.light.done)
+        XCTAssertFalse(BrandMonogramShape().path(in: CGRect(x: 0, y: 0, width: 100, height: 100)).isEmpty)
+    }
 }

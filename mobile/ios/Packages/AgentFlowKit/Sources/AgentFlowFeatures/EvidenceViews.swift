@@ -151,14 +151,18 @@ public struct EvidenceDetailView: View {
             EmptyStateCard(title: "Diff가 없습니다", detail: "이 run에 연결된 세션이 없거나 변경된 파일이 없습니다.")
         }
         ForEach(item.diffFiles) { file in
+            let diffShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
+                HStack(spacing: AgentFlowSpace.u2) {
                     Text(file.path).font(AgentFlowFont.monoSmall.weight(.semibold)).foregroundStyle(palette.fg)
                     Spacer(minLength: 0)
-                    Text("+\(file.additions) −\(file.deletions)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                    diffStatChip("+\(file.additions)", color: palette.diffAdd)
+                    diffStatChip("−\(file.deletions)", color: palette.diffDel)
                 }
-                .padding(AgentFlowSpace.u3)
-                Divider().overlay(palette.line2)
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.vertical, 9)
+                .background(palette.s1)
+                Rectangle().fill(palette.line).frame(height: 1)
                 ScrollView(.horizontal, showsIndicators: false) {
                     if state.layout == .unified {
                         unified(file.lines, palette: palette)
@@ -167,8 +171,20 @@ public struct EvidenceDetailView: View {
                     }
                 }
             }
-            .agentFlowCard()
+            .background(diffShape.fill(palette.sunk))
+            .clipShape(diffShape)
+            .overlay(diffShape.strokeBorder(palette.line, lineWidth: 1))
         }
+    }
+
+    private func diffStatChip(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(AgentFlowFont.monoXxs)
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule(style: .continuous).fill(color.opacity(0.13)))
+            .overlay(Capsule(style: .continuous).strokeBorder(color.opacity(0.26), lineWidth: 1))
     }
 
     private func unified(_ lines: [DiffHunkLine], palette: AgentFlowPalette) -> some View {
@@ -179,11 +195,11 @@ public struct EvidenceDetailView: View {
                         .frame(width: 32, alignment: .trailing)
                         .foregroundStyle(palette.fg4)
                     Text(marker(line.kind) + line.text)
-                        .foregroundStyle(palette.fg)
+                        .foregroundStyle(lineForeground(line.kind, palette: palette))
                 }
                 .font(AgentFlowFont.monoSmall)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 1)
+                .padding(.vertical, 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(background(line.kind, palette: palette))
             }
@@ -193,7 +209,7 @@ public struct EvidenceDetailView: View {
     private func split(_ lines: [DiffHunkLine], palette: AgentFlowPalette) -> some View {
         HStack(alignment: .top, spacing: 0) {
             column(lines, side: .old, palette: palette)
-            Divider().overlay(palette.line2)
+            Divider().overlay(palette.line)
             column(lines, side: .new, palette: palette)
         }
     }
@@ -208,11 +224,12 @@ public struct EvidenceDetailView: View {
                     Text(shown ? (side == .old ? line.oldLine : line.newLine).map(String.init) ?? "" : "")
                         .frame(width: 32, alignment: .trailing)
                         .foregroundStyle(palette.fg4)
-                    Text(shown ? line.text : " ").foregroundStyle(palette.fg)
+                    Text(shown ? line.text : " ")
+                        .foregroundStyle(shown ? lineForeground(line.kind, palette: palette) : palette.fg)
                 }
                 .font(AgentFlowFont.monoSmall)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 1)
+                .padding(.vertical, 2)
                 .frame(minWidth: 180, alignment: .leading)
                 .background(shown ? background(line.kind, palette: palette) : Color.clear)
             }
@@ -227,10 +244,18 @@ public struct EvidenceDetailView: View {
         }
     }
 
+    private func lineForeground(_ kind: DiffHunkLine.Kind, palette: AgentFlowPalette) -> Color {
+        switch kind {
+        case .addition: return palette.diffAdd
+        case .deletion: return palette.diffDel
+        case .context: return palette.fg
+        }
+    }
+
     private func background(_ kind: DiffHunkLine.Kind, palette: AgentFlowPalette) -> Color {
         switch kind {
-        case .addition: return palette.done.opacity(0.14)
-        case .deletion: return palette.failed.opacity(0.14)
+        case .addition: return palette.diffAdd.opacity(0.14)
+        case .deletion: return palette.diffDel.opacity(0.14)
         case .context: return Color.clear
         }
     }
@@ -264,9 +289,17 @@ public struct EvidenceDetailView: View {
     }
 
     private func factsSection(_ item: RunEvidence, palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            SectionHeading(text: "run.done")
-            KeyValueCard(rows: factsRows(item))
+        let facts = factsRows(item).map { AuthorityFact(label: $0.0, value: $0.1) }
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            AuthoritySummaryCard(
+                summary: AuthoritySummary(
+                    title: item.isRunDoneVerified ? "run.done VERIFIED" : "run.done",
+                    runId: item.runId,
+                    cardState: item.cardState,
+                    sha256: "",
+                    facts: facts
+                )
+            )
             if !item.isRunDoneVerified {
                 Text("서버가 run.done을 확인하기 전에는 완료로 표시하지 않습니다.")
                     .font(AgentFlowFont.xxs)

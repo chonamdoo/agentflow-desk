@@ -58,5 +58,7 @@ Additional flags:
 - `Cmd+3`: Focus **Terminal** (multi-tab PTY + Korean IME + `Cmd+V` bracketed paste)
 - `Cmd+4`: Focus **Diff** (virtualized file list & unified diff lines)
 - `Cmd+5`: Focus **Inbox** (open approvals/notices, Approve/Deny/Dismiss, Jump to Session; `af:` items read-only)
+- `Cmd+K`: Focus sidebar quick filter (Korean-IME-safe; `Esc` clears/blurs)
+- `Cmd+Shift+T`: Toggle AgentFlow v2 **Dark / Light** theme across all panes and Terminal ANSI palette
 - `Cmd+N`: Open **New Session** modal (`Enter` start, `Shift+Enter` newline, `Esc` cancel)
 - `Cmd+W` / `Cmd+Q`: Close window / quit (detaches PTY sockets cleanly without killing runner PTYs)

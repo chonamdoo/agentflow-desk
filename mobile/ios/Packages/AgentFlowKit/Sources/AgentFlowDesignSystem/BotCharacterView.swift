@@ -132,22 +132,15 @@ public struct BotCharacterView: View {
             path.closeSubpath()
             return path
         case .tri:
-            var path = Path()
-            path.move(to: CGPoint(x: 50 * s, y: 8 * s))
-            path.addQuadCurve(to: CGPoint(x: 88 * s, y: 76 * s), control: CGPoint(x: 74 * s, y: 40 * s))
-            path.addQuadCurve(to: CGPoint(x: 76 * s, y: 88 * s), control: CGPoint(x: 92 * s, y: 86 * s))
-            path.addLine(to: CGPoint(x: 24 * s, y: 88 * s))
-            path.addQuadCurve(to: CGPoint(x: 12 * s, y: 76 * s), control: CGPoint(x: 8 * s, y: 86 * s))
-            path.addQuadCurve(to: CGPoint(x: 50 * s, y: 8 * s), control: CGPoint(x: 26 * s, y: 40 * s))
-            path.closeSubpath()
-            return path
+            return SvgPathShape(
+                "M50 7c5 0 8 2 11 7l29 50c5 9 1 18-9 20H19c-10-2-14-11-9-20l29-50c3-5 6-7 11-7z",
+                viewBox: 100
+            ).path(in: CGRect(x: 0, y: 0, width: 100 * s, height: 100 * s))
         case .cloud:
-            var path = Path()
-            path.addEllipse(in: CGRect(x: 26 * s, y: 8 * s, width: 48 * s, height: 46 * s))
-            path.addEllipse(in: CGRect(x: 10 * s, y: 26 * s, width: 44 * s, height: 44 * s))
-            path.addEllipse(in: CGRect(x: 46 * s, y: 24 * s, width: 44 * s, height: 46 * s))
-            path.addEllipse(in: CGRect(x: 20 * s, y: 44 * s, width: 60 * s, height: 46 * s))
-            return path
+            return SvgPathShape(
+                "M31 25a21 21 0 0 1 38-6 19 19 0 0 1 19 25 20 20 0 0 1-9 36 23 23 0 0 1-33 7 22 22 0 0 1-33-14 21 21 0 0 1 4-31 20 20 0 0 1 14-17z",
+                viewBox: 100
+            ).path(in: CGRect(x: 0, y: 0, width: 100 * s, height: 100 * s))
         case .shield:
             var path = Path()
             path.move(to: CGPoint(x: 50 * s, y: 5 * s))
@@ -244,16 +237,16 @@ public struct BotCharacterView: View {
                 roundedRect(57, 31, 7.5, 25, 3.75)
             }
         case .readyToMerge:
-            let strokeWidth: CGFloat = (compact ? 8.0 : 6.5) * s
-            var left = Path()
-            left.move(to: CGPoint(x: 29 * s, y: 46 * s))
-            left.addQuadCurve(to: CGPoint(x: 46 * s, y: 46 * s), control: CGPoint(x: 37.5 * s, y: 34 * s))
-            var right = Path()
-            right.move(to: CGPoint(x: 54 * s, y: 41 * s))
-            right.addQuadCurve(to: CGPoint(x: 69.6 * s, y: 41 * s), control: CGPoint(x: 61.8 * s, y: 30 * s))
+            let strokeWidth: CGFloat = (compact ? 9.0 : 6.5) * s
             let style = StrokeStyle(lineWidth: strokeWidth, lineCap: .round)
-            context.stroke(left, with: .color(ground), style: style)
-            context.stroke(right, with: .color(ground), style: style)
+            let box = CGRect(x: 0, y: 0, width: 100 * s, height: 100 * s)
+            if compact {
+                context.stroke(SvgPathShape("M20 48c4-10 18-10 22 0", viewBox: 100).path(in: box), with: .color(ground), style: style)
+                context.stroke(SvgPathShape("M54 43c3.6-9.5 16.4-9.5 20 0", viewBox: 100).path(in: box), with: .color(ground), style: style)
+            } else {
+                context.stroke(SvgPathShape("M29 46c3-8 14-8 17 0", viewBox: 100).path(in: box), with: .color(ground), style: style)
+                context.stroke(SvgPathShape("M54 41c2.8-7.5 13-7.5 15.6 0", viewBox: 100).path(in: box), with: .color(ground), style: style)
+            }
         case .cancelled:
             let r1: CGFloat = (compact ? 7.5 : 5.5) * s
             let r2: CGFloat = (compact ? 7.0 : 5.0) * s

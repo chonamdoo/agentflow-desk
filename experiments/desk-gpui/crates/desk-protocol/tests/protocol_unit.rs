@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 
 use desk_protocol::{
-    AppliedEvent, ApprovalDecider, ApprovalDecision, DeskConfig, DiffChange, DiffFile,
-    DiffLineKind, DiffResult, DiffScope, InboxItem, InboxItemKind, InboxItemStatus, Item,
-    ItemStatus, Project, PtyBinding, PtyBindingStore, PtyControlFrame, ParsedPtyFrame,
-    RawEventEnvelope, RunnerConnectionStatus, RunnerState, RuntimeResponse, ScrollbackTracker,
-    Session, SessionSnapshot, SessionStatus, Snapshot, StartSessionOutcome, StartSessionRequest,
-    ToolKind, TurnStatus, VirtualDiffRow, WsServerMessage, apply_domain_event, flatten_diff,
+    AppliedEvent, ApprovalDecider, ApprovalDecision, ArchiveSessionRequest, ArchiveSessionResponse,
+    DeskConfig, DiffChange, DiffFile, DiffLineKind, DiffResult, DiffScope, InboxItem,
+    InboxItemKind, InboxItemStatus, Item, ItemStatus, Project, PtyBinding,
+    PtyBindingStore, PtyControlFrame, ParsedPtyFrame, RawEventEnvelope, RunnerConnectionStatus,
+    RunnerState, RuntimeResponse, ScrollbackTracker, Session, SessionSnapshot, SessionStatus,
+    Snapshot, StartSessionOutcome, StartSessionRequest, ToolKind, TranscriptSearchQuery,
+    TranscriptSearchResponse, TranscriptSearchRole, TurnStatus, VirtualDiffRow,
+    WorktreeCleanupStatus, WsServerMessage, apply_domain_event, flatten_diff,
     parse_pty_text_frame, parse_unified_patch, resolve_desk_home_with,
 };
 use serde_json::json;
@@ -659,4 +661,89 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
             existing
         } if cid == "conf-1" && existing.len() == 1
     ));
+}
+
+#[test]
+fn search_query_validation_and_archive_serde() {
+    assert!(TranscriptSearchQuery::new("   ").validate().is_err());
+    assert!(TranscriptSearchQuery::new("x".repeat(201)).validate().is_err());
+
+    let mut bad_limit = TranscriptSearchQuery::new("panic");
+    bad_limit.limit = Some(0);
+    assert!(bad_limit.validate().is_err());
+    bad_limit.limit = Some(101);
+    assert!(bad_limit.validate().is_err());
+
+    let mut bad_cursor = TranscriptSearchQuery::new("panic");
+    bad_cursor.cursor = Some("abc".to_string());
+    assert!(bad_cursor.validate().is_err());
+    bad_cursor.cursor = Some("1".repeat(17));
+    assert!(bad_cursor.validate().is_err());
+
+    let valid = TranscriptSearchQuery {
+        q: "  resync  ".to_string(),
+        project_id: Some("proj-1".to_string()),
+        role: Some(TranscriptSearchRole::Agent),
+        include_archived: Some(false),
+        cursor: Some("42".to_string()),
+        limit: Some(25),
+    };
+    valid.validate().unwrap();
+
+    let search_resp: TranscriptSearchResponse = serde_json::from_value(json!({
+        "query": "resync",
+        "hits": [{
+            "sessionId": "sess-1",
+            "threadId": "thread-1",
+            "itemId": "item-9",
+            "anchorItemId": "item-8",
+            "kind": "tool_call",
+            "toolKind": "search",
+            "snippet": [
+                { "text": "trigger ", "match": false },
+                { "text": "resync", "match": true }
+            ],
+            "ts": "2026-11-26T09:05:00.000Z"
+        }],
+        "nextCursor": "100"
+    }))
+    .unwrap();
+    assert_eq!(search_resp.query, "resync");
+    assert_eq!(search_resp.hits.len(), 1);
+    assert_eq!(search_resp.hits[0].tool_kind, Some(ToolKind::Search));
+    assert!(!search_resp.hits[0].snippet[0].is_match);
+    assert!(search_resp.hits[0].snippet[1].is_match);
+    assert_eq!(search_resp.next_cursor.as_deref(), Some("100"));
+
+    assert_eq!(
+        serde_json::to_value(ArchiveSessionRequest { force: true }).unwrap(),
+        json!({ "force": true })
+    );
+
+    let archived: ArchiveSessionResponse = serde_json::from_value(json!({
+        "session": {
+            "id": "sess-1",
+            "projectId": "proj-1",
+            "role": "agent",
+            "title": "Run #139",
+            "provider": "claude",
+            "status": "stopped",
+            "cwd": "/tmp/agentflow",
+            "archivedAt": "2026-11-26T09:10:00.000Z",
+            "createdAt": "2026-11-26T09:00:00.000Z",
+            "updatedAt": "2026-11-26T09:10:00.000Z"
+        },
+        "worktree": {
+            "status": "kept_changes",
+            "message": "Uncommitted changes kept",
+            "unpushed": { "commits": 2 }
+        }
+    }))
+    .unwrap();
+    assert_eq!(archived.worktree.status, WorktreeCleanupStatus::KeptChanges);
+    assert_eq!(
+        archived.session.archived_at.as_deref(),
+        Some("2026-11-26T09:10:00.000Z")
+    );
+    assert!(archived.worktree.unpushed.is_some());
 }

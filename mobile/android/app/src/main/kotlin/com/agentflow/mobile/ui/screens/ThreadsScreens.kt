@@ -44,6 +44,7 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotSummary
@@ -159,7 +160,7 @@ fun BotThreadScreen(
             }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 48.dp)
+                    BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 48.dp, ground = tokens.bg)
                     Column {
                         ScreenTitle(bot.displayName)
                         Text(bot.characterState.labelKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -316,7 +317,8 @@ fun BotThreadScreen(
         ModalBottomSheet(
             onDismissRequest = { sheetFormId = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = tokens.s1,
+            containerColor = tokens.s3,
+            shape = RoundedCornerShape(topStart = AgentFlowRadius.sheetTop, topEnd = AgentFlowRadius.sheetTop),
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp).imePadding(),

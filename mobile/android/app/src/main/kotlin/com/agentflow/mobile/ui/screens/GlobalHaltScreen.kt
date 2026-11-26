@@ -57,6 +57,7 @@ fun GlobalHaltScreen(
                     seed = "agentflow-halt",
                     state = if (active) BotCharacterState.ESTOPPED else BotCharacterState.IDLE,
                     size = 96.dp,
+                    ground = tokens.bg,
                 )
                 StatusPill(if (active) "정지 고정됨" else "정지 아님", if (active) tokens.failed else tokens.fg3)
             }

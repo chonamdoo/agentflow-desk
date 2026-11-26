@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::types::Session;
+
 /// Request parameters for `POST /api/sessions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartSessionRequest {
@@ -138,4 +140,42 @@ pub enum StartSessionOutcome {
         #[serde(default, rename = "conflictId")]
         conflict_id: Option<String>,
     },
+}
+
+/// Request body for `POST /api/sessions/:id/archive`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveSessionRequest {
+    pub force: bool,
+}
+
+/// Worktree cleanup status reported when archiving a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeCleanupStatus {
+    Removed,
+    KeptChanges,
+    None,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Outcome of cleaning up a session's git worktree during archiving.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeCleanupOutcome {
+    pub status: WorktreeCleanupStatus,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub unpushed: Option<Value>,
+}
+
+/// Response returned by `POST /api/sessions/:id/archive`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveSessionResponse {
+    pub session: Session,
+    pub worktree: WorktreeCleanupOutcome,
 }

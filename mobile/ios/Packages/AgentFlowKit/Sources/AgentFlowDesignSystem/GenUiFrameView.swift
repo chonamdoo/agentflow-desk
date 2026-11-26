@@ -62,7 +62,7 @@ public struct GenUiFrameView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 Text("\(block.agentName) 봇이 그린 화면")
                     .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
+                    .foregroundStyle(palette.fg4)
 
                 if kind == .form && isLongForm {
                     longFormRow(palette: palette)
@@ -73,9 +73,10 @@ public struct GenUiFrameView: View {
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
-        .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous).fill(palette.s1))
+        .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous))
+        .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
+        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
         .sheet(isPresented: $isSheetPresented) {
             formSheet(palette: palette)
         }
@@ -100,6 +101,11 @@ public struct GenUiFrameView: View {
                 }
             }
         }
+    }
+
+    private var bandColor: Color {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        return palette.agentColor(index: BotVisualIdentity.derived(from: block.agentName).hueIndex)
     }
 
     private func longFormRow(palette: AgentFlowPalette) -> some View {
@@ -189,10 +195,13 @@ public struct GenUiFrameView: View {
                     .disabled(isSubmitted || isSending)
                     .padding(.horizontal, 12)
                     .frame(minHeight: 44)
-                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.sunk))
+                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                     .overlay(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                            .strokeBorder(focusedField == field.id ? palette.done : palette.line2, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .strokeBorder(
+                                focusedField == field.id ? bandColor.opacity(0.64) : palette.line,
+                                lineWidth: focusedField == field.id ? 2 : 1
+                            )
                     )
                     .foregroundStyle(palette.fg)
                 }
@@ -247,7 +256,7 @@ public struct GenUiFrameView: View {
                             ZStack(alignment: .leading) {
                                 Capsule().fill(palette.s3)
                                 Capsule()
-                                    .fill(done ? palette.done : palette.running)
+                                    .fill(done ? palette.done : bandColor)
                                     .frame(width: proxy.size.width * item.fraction)
                             }
                         }

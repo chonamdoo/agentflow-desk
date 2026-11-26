@@ -6,10 +6,14 @@ use gpui::{
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, ScrollStrategy, SharedString, Styled, TextRun,
     UTF16Selection, UnderlineStyle, UniformListScrollHandle, Window, actions, div, prelude::*, px,
-    rgb, size, uniform_list,
+    rgb, rgba, size, uniform_list,
 };
 
 use crate::composer::ComposerBuffer;
+use crate::theme::{
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_session_status,
+    danger_pill_colors, panel_border, primary_action_style, status_badge, status_pill,
+};
 
 actions!(desk_thread, [ComposerPaste]);
 
@@ -38,6 +42,7 @@ pub type StopSessionHandler = Arc<dyn Fn() + Send + Sync>;
 
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
     pub session_id: Option<String>,
     pub session_title: String,
     pub session_status: String,
@@ -62,8 +67,9 @@ impl ThreadPane {
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
             session_id: None,
-            session_title: "No session selected".to_string(),
+            session_title: "선택된 세션 없음".to_string(),
             session_status: "idle".to_string(),
             items: Vec::new(),
             composer: ComposerBuffer::new(),
@@ -255,6 +261,7 @@ impl EntityInputHandler for ThreadPane {
 
 struct ComposerInputHook {
     pane: Entity<ThreadPane>,
+    palette: &'static ThemePalette,
     text: String,
     selected: Range<usize>,
     marked: Option<Range<usize>>,
@@ -308,14 +315,14 @@ impl gpui::Element for ComposerInputHook {
         });
         let single_line = self.text.replace('\n', " ↵ ");
         let display: SharedString = if single_line.is_empty() {
-            "Message agent (Enter to send, Shift+Enter for newline)...".into()
+            "에이전트에게 지시 보내기 (Enter 전송 · Shift+Enter 줄바꿈)".into()
         } else {
             single_line.clone().into()
         };
         let color = if single_line.is_empty() {
-            rgb(0x636e7b).into()
+            rgb(self.palette.fg4).into()
         } else {
-            rgb(0xe6ebf2).into()
+            rgb(self.palette.fg).into()
         };
         let font = gpui::font(".SystemUIFont");
         let runs = if !self.text.is_empty()
@@ -338,10 +345,10 @@ impl gpui::Element for ComposerInputHook {
                 r.push(TextRun {
                     len: m_end - m_start,
                     font: font.clone(),
-                    color: rgb(0xf0f6fc).into(),
-                    background_color: Some(rgb(0x233044).into()),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
-                        color: Some(rgb(0x67b8ff).into()),
+                        color: Some(rgb(self.palette.term_cursor).into()),
                         thickness: px(2.0),
                         wavy: false,
                     }),
@@ -393,7 +400,7 @@ impl gpui::Element for ComposerInputHook {
             cx,
         );
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(8.0), bounds.top() + px(11.0));
+            let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(11.0));
             let _ = line.paint(origin, px(20.0), window, cx);
             if self.focused {
                 let cursor_utf8 = if self.text.is_empty() {
@@ -404,7 +411,7 @@ impl gpui::Element for ComposerInputHook {
                 let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                 window.paint_quad(gpui::fill(
                     Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
-                    rgb(0x67b8ff),
+                    rgb(self.palette.term_cursor),
                 ));
             }
         }
@@ -419,9 +426,14 @@ fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
 impl Render for ThreadPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        let palette = ThemePalette::for_mode(self.theme_mode);
         let item_count = self.items.len();
         let on_interrupt = self.on_interrupt.clone();
         let on_stop_session = self.on_stop_session.clone();
+        let status_spec = badge_for_session_status(&self.session_status);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let send_disabled = self.sending || self.session_id.is_none();
+        let (send_bg, send_fg) = primary_action_style(palette, !send_disabled);
 
         let mut root = div()
             .id("thread-pane")
@@ -433,46 +445,38 @@ impl Render for ThreadPane {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x101318))
+            .bg(rgb(palette.bg))
             .border_1()
-            .border_color(if is_focused {
-                rgb(0x539bf5)
-            } else {
-                rgb(0x2d333b)
-            })
+            .border_color(panel_border(palette, is_focused))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .px_3()
-                    .py_1p5()
-                    .bg(rgb(0x161b22))
+                    .py_2()
+                    .bg(rgb(palette.s1))
                     .border_b_1()
-                    .border_color(rgb(0x2d333b))
+                    .border_color(rgba(palette.line))
                     .text_xs()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf0f6fc))
+                                    .text_color(rgb(palette.fg))
+                                    .whitespace_nowrap()
                                     .child(self.session_title.clone()),
                             )
+                            .child(status_badge(palette, status_spec))
                             .child(
                                 div()
-                                    .px_1p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x21262d))
-                                    .text_color(rgb(0x7ee787))
-                                    .child(self.session_status.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(0x8b949e))
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.fg3))
                                     .child(format!("{item_count} items")),
                             ),
                     )
@@ -480,16 +484,17 @@ impl Render for ThreadPane {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .id("thread-interrupt-btn")
                                     .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x3a2f1d))
-                                    .hover(|s| s.bg(rgb(0x4d3e26)))
-                                    .text_color(rgb(0xf2cc60))
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| {
                                         on_interrupt();
@@ -500,11 +505,12 @@ impl Render for ThreadPane {
                                 div()
                                     .id("thread-stop-session-btn")
                                     .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x3b181c))
-                                    .hover(|s| s.bg(rgb(0x5a2329)))
-                                    .text_color(rgb(0xffb8b1))
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(danger_bg)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .text_color(danger_fg)
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| {
                                         on_stop_session();
@@ -518,10 +524,12 @@ impl Render for ThreadPane {
             root = root.child(
                 div()
                     .px_3()
-                    .py_1()
-                    .bg(rgb(0x3b181c))
+                    .py_1p5()
+                    .bg(danger_bg)
+                    .border_b_1()
+                    .border_color(danger_border)
                     .text_xs()
-                    .text_color(rgb(0xffb8b1))
+                    .text_color(danger_fg)
                     .child(err.clone()),
             );
         }
@@ -533,8 +541,8 @@ impl Render for ThreadPane {
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .text_color(rgb(0x8b949e))
-                .child("Loading transcript...")
+                .text_color(rgb(palette.fg3))
+                .child("기록 불러오는 중…")
         } else if item_count == 0 {
             div()
                 .flex_1()
@@ -542,10 +550,10 @@ impl Render for ThreadPane {
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .text_color(rgb(0x768390))
-                .child("No transcript items yet")
+                .text_color(rgb(palette.fg3))
+                .child("대화 기록이 아직 없습니다")
         } else {
-            div().flex_1().size_full().child(
+            div().flex_1().size_full().px_3().py_2().child(
                 uniform_list(
                     "thread-items-list",
                     item_count,
@@ -555,7 +563,7 @@ impl Render for ThreadPane {
                             let Some(item) = this.items.get(ix) else {
                                 continue;
                             };
-                            rows.push(render_thread_item(ix, item));
+                            rows.push(render_thread_item(ix, item, palette));
                         }
                         rows
                     }),
@@ -565,31 +573,30 @@ impl Render for ThreadPane {
             )
         };
 
-        let send_disabled = self.sending || self.session_id.is_none();
-
         root.child(body).child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .px_2p5()
+                .px_3()
                 .py_2()
-                .bg(rgb(0x161b22))
+                .bg(rgb(palette.s1))
                 .border_t_1()
-                .border_color(rgb(0x2d333b))
+                .border_color(rgba(palette.line))
                 .child(
                     div()
                         .flex_1()
-                        .rounded_sm()
-                        .bg(rgb(0x0d1117))
+                        .rounded_lg()
+                        .bg(rgb(palette.sunk))
                         .border_1()
                         .border_color(if is_focused {
-                            rgb(0x539bf5)
+                            rgb(palette.ring)
                         } else {
-                            rgb(0x30363d)
+                            rgba(palette.line2)
                         })
                         .child(ComposerInputHook {
                             pane: cx.entity().clone(),
+                            palette,
                             text: self.composer.text().to_string(),
                             selected: self.composer.selected_range(),
                             marked: self.composer.marked_range(),
@@ -601,19 +608,11 @@ impl Render for ThreadPane {
                         .id("thread-send-btn")
                         .px_3()
                         .py_2()
-                        .rounded_sm()
+                        .rounded_md()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .bg(if send_disabled {
-                            rgb(0x21262d)
-                        } else {
-                            rgb(0x238636)
-                        })
-                        .text_color(if send_disabled {
-                            rgb(0x768390)
-                        } else {
-                            rgb(0xffffff)
-                        })
+                        .bg(send_bg)
+                        .text_color(send_fg)
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.trigger_send(cx);
@@ -624,52 +623,138 @@ impl Render for ThreadPane {
     }
 }
 
-fn render_thread_item(ix: usize, item: &ThreadItemView) -> gpui::Stateful<gpui::Div> {
-    let (bg, badge_bg, badge_fg) = match item.role_kind {
-        ThreadRoleKind::TurnHeader => (rgb(0x161b22), rgb(0x21262d), rgb(0x8b949e)),
-        ThreadRoleKind::User => (rgb(0x162230), rgb(0x1f6feb), rgb(0xffffff)),
-        ThreadRoleKind::Assistant => (rgb(0x121820), rgb(0x238636), rgb(0xffffff)),
-        ThreadRoleKind::Tool => (rgb(0x171b23), rgb(0x30363d), rgb(0x79c0ff)),
-        ThreadRoleKind::Error => (rgb(0x2d1619), rgb(0xda3633), rgb(0xffffff)),
-        ThreadRoleKind::Other => (rgb(0x13171e), rgb(0x30363d), rgb(0xc9d1d9)),
+fn render_thread_item(
+    ix: usize,
+    item: &ThreadItemView,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    let (card_bg, role_spec, border_col) = match item.role_kind {
+        ThreadRoleKind::TurnHeader => (
+            palette.sunk,
+            StatusBadgeSpec {
+                glyph: "§",
+                label: "턴",
+                tone: StatusTone::Idle,
+            },
+            rgba(palette.line),
+        ),
+        ThreadRoleKind::User => (
+            palette.s2,
+            StatusBadgeSpec {
+                glyph: "›",
+                label: "사람",
+                tone: StatusTone::Human,
+            },
+            palette.tint_border(palette.human),
+        ),
+        ThreadRoleKind::Assistant => (
+            palette.s1,
+            StatusBadgeSpec {
+                glyph: "◆",
+                label: "에이전트",
+                tone: StatusTone::Done,
+            },
+            rgba(palette.line),
+        ),
+        ThreadRoleKind::Tool => (
+            palette.s1,
+            StatusBadgeSpec {
+                glyph: "⚙",
+                label: "도구",
+                tone: StatusTone::Running,
+            },
+            rgba(palette.line),
+        ),
+        ThreadRoleKind::Error => (
+            palette.s1,
+            StatusBadgeSpec {
+                glyph: "⊘",
+                label: "오류",
+                tone: StatusTone::Failed,
+            },
+            palette.danger_border(),
+        ),
+        ThreadRoleKind::Other => (
+            palette.s1,
+            StatusBadgeSpec {
+                glyph: "•",
+                label: "기록",
+                tone: StatusTone::Refusal,
+            },
+            rgba(palette.line),
+        ),
+    };
+
+    let badge_pill = if item.role_kind == ThreadRoleKind::TurnHeader {
+        status_badge(palette, role_spec)
+    } else {
+        let label = if item.badge.trim().is_empty() {
+            role_spec.label.to_string()
+        } else {
+            item.badge.clone()
+        };
+        status_pill(palette, role_spec.glyph, label, role_spec.tone)
     };
 
     div()
-        .id(("thread-item", ix))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_3()
-        .py_1p5()
-        .h(px(64.0))
+        .id(("thread-item-wrap", ix))
+        .h(px(72.0))
+        .w_full()
+        .pb(px(4.0))
         .overflow_hidden()
-        .border_b_1()
-        .border_color(rgb(0x21262d))
-        .bg(bg)
-        .text_xs()
         .child(
             div()
+                .id(("thread-item", ix))
                 .flex()
-                .items_center()
+                .flex_col()
                 .justify_between()
+                .h_full()
+                .w_full()
+                .overflow_hidden()
+                .px_3()
+                .py_1p5()
+                .rounded_lg()
+                .bg(rgb(card_bg))
+                .border_1()
+                .border_color(border_col)
+                .text_xs()
                 .child(
                     div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(badge_bg)
-                        .text_color(badge_fg)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(item.badge.clone()),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(badge_pill)
+                                .when(item.role_kind == ThreadRoleKind::TurnHeader, |d| {
+                                    d.child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg2))
+                                            .child(item.badge.clone()),
+                                    )
+                                }),
+                        )
+                        .when_some(item.meta.clone(), |d, meta| {
+                            d.child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.fg4))
+                                    .child(meta),
+                            )
+                        }),
                 )
-                .when_some(item.meta.clone(), |d, meta| {
-                    d.child(div().text_color(rgb(0x768390)).child(meta))
-                }),
-        )
-        .child(
-            div()
-                .text_color(rgb(0xe6ebf2))
-                .overflow_hidden()
-                .child(item.body.clone()),
+                .child(
+                    div()
+                        .w_full()
+                        .text_color(rgb(palette.fg))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(item.body.clone()),
+                ),
         )
 }

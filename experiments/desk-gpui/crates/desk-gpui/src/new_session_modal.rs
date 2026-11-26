@@ -5,10 +5,14 @@ use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, size,
+    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::ComposerBuffer;
+use crate::theme::{
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
+    status_badge,
+};
 
 actions!(desk_new_session, [NewSessionPaste]);
 
@@ -115,6 +119,7 @@ pub type CloseModalHandler = Arc<dyn Fn() + Send + Sync>;
 
 pub struct NewSessionModal {
     pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
     pub state: NewSessionState,
     input_bounds: Option<Bounds<Pixels>>,
     on_submit: SubmitSessionHandler,
@@ -131,6 +136,7 @@ impl NewSessionModal {
         state.sync_options(Vec::new(), Vec::new());
         Self {
             focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
             state,
             input_bounds: None,
             on_submit,
@@ -300,7 +306,7 @@ impl EntityInputHandler for NewSessionModal {
     ) -> Option<Bounds<Pixels>> {
         let base = self.input_bounds.unwrap_or(element_bounds);
         Some(Bounds::new(
-            gpui::point(base.left() + px(8.0), base.top() + px(8.0)),
+            gpui::point(base.left() + px(10.0), base.top() + px(10.0)),
             size(px(12.0), px(20.0)),
         ))
     }
@@ -317,6 +323,7 @@ impl EntityInputHandler for NewSessionModal {
 
 struct ModalPromptHook {
     modal: Entity<NewSessionModal>,
+    palette: &'static ThemePalette,
     text: String,
     selected: Range<usize>,
     marked: Option<Range<usize>>,
@@ -352,7 +359,7 @@ impl gpui::Element for ModalPromptHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(48.0).into();
+        style.size.height = px(56.0).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -370,14 +377,14 @@ impl gpui::Element for ModalPromptHook {
         });
         let single_line = self.text.replace('\n', " ↵ ");
         let display: SharedString = if single_line.is_empty() {
-            "Prompt for new session (Enter to start, Shift+Enter newline, Esc cancel)...".into()
+            "할 일을 적어 주세요 (Enter 시작 · Shift+Enter 줄바꿈 · Esc 닫기)".into()
         } else {
             single_line.clone().into()
         };
         let color = if single_line.is_empty() {
-            rgb(0x636e7b).into()
+            rgb(self.palette.fg4).into()
         } else {
-            rgb(0xe6ebf2).into()
+            rgb(self.palette.fg).into()
         };
         let font = gpui::font(".SystemUIFont");
         let runs = if !self.text.is_empty()
@@ -400,10 +407,10 @@ impl gpui::Element for ModalPromptHook {
                 r.push(TextRun {
                     len: m_end - m_start,
                     font: font.clone(),
-                    color: rgb(0xf0f6fc).into(),
-                    background_color: Some(rgb(0x233044).into()),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
-                        color: Some(rgb(0x67b8ff).into()),
+                        color: Some(rgb(self.palette.term_cursor).into()),
                         thickness: px(2.0),
                         wavy: false,
                     }),
@@ -434,7 +441,7 @@ impl gpui::Element for ModalPromptHook {
         Some(
             window
                 .text_system()
-                .shape_line(display, px(13.0), &runs, None),
+                .shape_line(display, px(13.5), &runs, None),
         )
     }
 
@@ -455,7 +462,7 @@ impl gpui::Element for ModalPromptHook {
             cx,
         );
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(8.0), bounds.top() + px(12.0));
+            let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(16.0));
             let _ = line.paint(origin, px(20.0), window, cx);
             if self.focused {
                 let cursor_utf8 = if self.text.is_empty() {
@@ -466,7 +473,7 @@ impl gpui::Element for ModalPromptHook {
                 let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                 window.paint_quad(gpui::fill(
                     Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
-                    rgb(0x67b8ff),
+                    rgb(self.palette.term_cursor),
                 ));
             }
         }
@@ -481,6 +488,7 @@ fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
 impl Render for NewSessionModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        let palette = ThemePalette::for_mode(self.theme_mode);
         let project_label = self
             .state
             .selected_project()
@@ -488,12 +496,14 @@ impl Render for NewSessionModal {
             .unwrap_or_else(|| "default home".to_string());
         let provider_label = self.state.selected_provider_label().to_string();
         let worktree_label = if self.state.create_worktree {
-            "Worktree: ON"
+            "새 워크트리 · ON"
         } else {
-            "Worktree: OFF"
+            "기본 경로 · OFF"
         };
         let submitting = self.state.submitting;
         let on_close = self.on_close.clone();
+        let (action_bg, action_fg) = primary_action_style(palette, !submitting);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let mut card = div()
             .id("new-session-modal")
@@ -502,15 +512,15 @@ impl Render for NewSessionModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(620.0))
-            .rounded_md()
-            .bg(rgb(0x161b22))
+            .w(px(640.0))
+            .rounded_2xl()
+            .bg(rgb(palette.s1))
             .border_1()
-            .border_color(rgb(0x539bf5))
-            .p_4()
+            .border_color(rgba(palette.line2))
+            .p_5()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_3p5()
             .child(
                 div()
                     .flex()
@@ -518,24 +528,46 @@ impl Render for NewSessionModal {
                     .justify_between()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf0f6fc))
-                            .child("New Session (Cmd+N)"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("새 세션 · New Session"),
+                            )
+                            .child(status_badge(
+                                palette,
+                                StatusBadgeSpec {
+                                    glyph: "+",
+                                    label: "Cmd+N",
+                                    tone: StatusTone::Idle,
+                                },
+                            )),
                     )
                     .child(
                         div()
                             .id("new-session-close")
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(0x21262d))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line))
                             .text_xs()
-                            .text_color(rgb(0xc9d1d9))
+                            .text_color(rgb(palette.fg3))
                             .cursor_pointer()
                             .on_click(move |_, _, _| on_close())
                             .child("Esc"),
                     ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.fg3))
+                    .child("에이전트는 자기 워크트리와 브랜치에서 일합니다. 시작하기 전까지는 아무것도 만들어지지 않습니다."),
             )
             .child(
                 div()
@@ -548,10 +580,11 @@ impl Render for NewSessionModal {
                             .id("cycle-project-btn")
                             .px_2p5()
                             .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x21262d))
-                            .hover(|s| s.bg(rgb(0x30363d)))
-                            .text_color(rgb(0xe6ebf2))
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_color(rgb(palette.fg))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.cycle_project();
@@ -564,10 +597,11 @@ impl Render for NewSessionModal {
                             .id("cycle-provider-btn")
                             .px_2p5()
                             .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x21262d))
-                            .hover(|s| s.bg(rgb(0x30363d)))
-                            .text_color(rgb(0x79c0ff))
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_color(rgb(palette.running))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.cycle_provider();
@@ -580,13 +614,23 @@ impl Render for NewSessionModal {
                             .id("toggle-worktree-btn")
                             .px_2p5()
                             .py_1()
-                            .rounded_sm()
+                            .rounded_md()
                             .bg(if self.state.create_worktree {
-                                rgb(0x1f2d3d)
+                                palette.tint_bg(palette.done)
                             } else {
-                                rgb(0x21262d)
+                                rgb(palette.s2)
                             })
-                            .text_color(rgb(0xc9d1d9))
+                            .border_1()
+                            .border_color(if self.state.create_worktree {
+                                palette.tint_border(palette.done)
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .text_color(if self.state.create_worktree {
+                                rgb(palette.done)
+                            } else {
+                                rgb(palette.fg2)
+                            })
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.create_worktree = !this.state.create_worktree;
@@ -597,16 +641,17 @@ impl Render for NewSessionModal {
             )
             .child(
                 div()
-                    .rounded_sm()
-                    .bg(rgb(0x0d1117))
+                    .rounded_xl()
+                    .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(if is_focused {
-                        rgb(0x539bf5)
+                        rgb(palette.ring)
                     } else {
-                        rgb(0x30363d)
+                        rgba(palette.line2)
                     })
                     .child(ModalPromptHook {
                         modal: cx.entity().clone(),
+                        palette,
                         text: self.state.composer.text().to_string(),
                         selected: self.state.composer.selected_range(),
                         marked: self.state.composer.marked_range(),
@@ -617,12 +662,14 @@ impl Render for NewSessionModal {
         if let Some(err) = &self.state.error_message {
             card = card.child(
                 div()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_sm()
-                    .bg(rgb(0x3b181c))
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
                     .text_xs()
-                    .text_color(rgb(0xffb8b1))
+                    .text_color(danger_fg)
                     .child(err.clone()),
             );
         }
@@ -637,22 +684,21 @@ impl Render for NewSessionModal {
                 .child(
                     div()
                         .id("new-session-start-btn")
-                        .px_3()
+                        .px_3p5()
                         .py_1p5()
-                        .rounded_sm()
-                        .bg(if submitting {
-                            rgb(0x21262d)
-                        } else {
-                            rgb(0x238636)
-                        })
-                        .hover(|s| s.bg(rgb(0x2ea043)))
-                        .text_color(rgb(0xffffff))
+                        .rounded_md()
+                        .bg(action_bg)
+                        .text_color(action_fg)
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.submit(cx);
                         }))
-                        .child(if submitting { "Starting..." } else { "Start Session" }),
+                        .child(if submitting {
+                            "Starting..."
+                        } else {
+                            "Start Session"
+                        }),
                 ),
         )
     }

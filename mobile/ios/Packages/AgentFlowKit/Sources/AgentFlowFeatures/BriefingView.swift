@@ -23,13 +23,23 @@ public struct BriefingView: View {
         let state = orchestrator.state
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text("오늘").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 if connection.state.activeProfile == nil {
                     EmptyStateCard(title: "연결된 Desk가 없습니다", detail: "기기를 연결하면 오늘의 요약이 여기에 나옵니다.")
                 } else {
-                    Text(summary(boardState))
-                        .font(AgentFlowFont.body)
-                        .foregroundStyle(palette.fg)
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        Text("오늘")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg4)
+                        Text(summary(boardState))
+                            .font(AgentFlowFont.body)
+                            .foregroundStyle(palette.fg)
+                        Text("에이전트 보고(미검증) — 상태가 아니라 요약입니다.")
+                            .font(AgentFlowFont.monoXxs)
+                            .foregroundStyle(palette.fg4)
+                    }
+                    .padding(AgentFlowSpace.u4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
                 }
 
                 ForEach(state.messages) { message in
@@ -55,18 +65,24 @@ public struct BriefingView: View {
                     .focused($focused)
                     .submitLabel(.send)
                     .onSubmit { orchestrator.send(.submitPrompt) }
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
                     .padding(.horizontal, 12)
                     .frame(minHeight: 44)
-                    .background(Capsule().fill(palette.s2))
-                    .overlay(Capsule().strokeBorder(palette.line2, lineWidth: 1))
+                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
+                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
                     Button {
                         focused = false
                         orchestrator.send(.submitPrompt)
                     } label: {
-                        Image(systemName: state.isSending ? "hourglass" : "arrow.up.circle.fill")
-                            .font(.system(size: 30))
+                        Image(systemName: state.isSending ? "hourglass" : "arrow.up")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(palette.actionInk)
                             .frame(width: 44, height: 44)
+                            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
                     }
+                    .buttonStyle(.plain)
+                    .opacity(state.isSending || state.composerText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.36 : 1.0)
                     .disabled(state.isSending || state.composerText.trimmingCharacters(in: .whitespaces).isEmpty)
                     .accessibilityLabel("보내기")
                 }

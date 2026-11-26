@@ -67,7 +67,7 @@ fun BoardHeader(
                 .size(48.dp)
                 .clickable(role = Role.Button, onClickLabel = "설정 열기", onClick = onOpenSettings),
             contentAlignment = Alignment.Center,
-        ) { BrandLogo(size = 36.dp) }
+        ) { BrandLogo(size = 24.dp, withTileBackground = false) }
         Box(modifier = Modifier.weight(1f))
         HeaderActionButton(
             icon = DsIcons.Bell,
@@ -200,14 +200,7 @@ private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
                     color = tokens.fg3,
                 )
             }
-            Text(
-                card.source,
-                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                color = tokens.fg2,
-                modifier = Modifier
-                    .background(tokens.s3, RoundedCornerShape(6.dp))
-                    .padding(horizontal = 7.dp, vertical = 3.dp),
-            )
+            MonoTag(card.source)
         }
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

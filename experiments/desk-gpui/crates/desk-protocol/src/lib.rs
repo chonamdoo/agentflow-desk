@@ -19,6 +19,7 @@ pub mod error;
 pub mod inbox;
 pub mod pty;
 pub mod realtime;
+pub mod search;
 pub mod sessions;
 pub mod state;
 pub mod transcript;
@@ -42,7 +43,14 @@ pub use pty::{
     PtyEvent, ScrollbackTracker, TERMINAL_CONTROL_PREFIX, parse_pty_text_frame,
 };
 pub use realtime::{RealtimeClient, RealtimeHandle, RealtimeNotice, RealtimeOptions};
-pub use sessions::{StartSessionOutcome, StartSessionRequest, WorkSummary};
+pub use search::{
+    SnippetPart, TranscriptSearchHit, TranscriptSearchQuery, TranscriptSearchResponse,
+    TranscriptSearchRole,
+};
+pub use sessions::{
+    ArchiveSessionRequest, ArchiveSessionResponse, StartSessionOutcome, StartSessionRequest,
+    WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
+};
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
 pub use transcript::{
     ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields, ReasoningItemFields,

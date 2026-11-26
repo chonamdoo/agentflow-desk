@@ -58,15 +58,18 @@ public struct StatusBadgesReferenceView: View {
 }
 
 public struct BotCharactersReferenceView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     public init() {}
 
     public var body: some View {
-        ReferenceScroll(title: DesignReference.botCharacters.title) {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        return ReferenceScroll(title: DesignReference.botCharacters.title) {
             SectionHeading(text: "상태 \(BotCharacterState.allCases.count)종")
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: AgentFlowSpace.u3)], spacing: AgentFlowSpace.u3) {
                 ForEach(BotCharacterState.allCases, id: \.self) { state in
                     VStack(spacing: 6) {
-                        BotCharacterView(seed: "reference-\(state.rawValue)", state: state, size: 56)
+                        BotCharacterView(seed: "reference-\(state.rawValue)", state: state, size: 56, groundColor: palette.bg)
                         Text(state.rawValue).font(AgentFlowFont.monoSmall).foregroundStyle(.secondary)
                             .lineLimit(1).minimumScaleFactor(0.7)
                     }
@@ -76,13 +79,13 @@ public struct BotCharactersReferenceView: View {
             SectionHeading(text: "16px 행")
             HStack(spacing: AgentFlowSpace.u2) {
                 ForEach(BotCharacterState.allCases, id: \.self) { state in
-                    BotCharacterView(seed: "reference-\(state.rawValue)", state: state, size: 16)
+                    BotCharacterView(seed: "reference-\(state.rawValue)", state: state, size: 16, groundColor: palette.bg)
                 }
             }
             SectionHeading(text: "실루엣 \(BotSilhouette.allCases.count)")
             HStack(spacing: AgentFlowSpace.u2) {
                 ForEach(Array(BotSilhouette.allCases.enumerated()), id: \.offset) { index, shape in
-                    BotCharacterView(identity: BotVisualIdentity(silhouette: shape, hueIndex: index + 1), state: .idle, size: 34)
+                    BotCharacterView(identity: BotVisualIdentity(silhouette: shape, hueIndex: index + 1), state: .idle, size: 34, groundColor: palette.bg)
                 }
             }
         }
@@ -113,6 +116,38 @@ public struct TokensReferenceView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let device = Self.deviceMetrics
         return ReferenceScroll(title: DesignReference.tokens.title) {
+                SectionHeading(text: "바탕")
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 9) {
+                    ForEach([
+                        ("bg", palette.bg),
+                        ("sunk", palette.sunk),
+                        ("s1", palette.s1),
+                        ("s2", palette.s2),
+                        ("s3", palette.s3)
+                    ], id: \.0) { item in
+                        VStack(alignment: .leading, spacing: 5) {
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .fill(item.1)
+                                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl))
+                                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                                .frame(height: 38)
+                            Text(item.0).font(AgentFlowFont.monoXxs).foregroundStyle(palette.fg4)
+                        }
+                    }
+                }
+                SectionHeading(text: "상태색")
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 5), spacing: 9) {
+                    ForEach(StatusTone.allCases, id: \.self) { tone in
+                        VStack(alignment: .leading, spacing: 4) {
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .fill(palette.color(for: tone))
+                                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl))
+                                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                                .frame(height: 30)
+                            Text(tone.rawValue).font(AgentFlowFont.monoXxs).foregroundStyle(palette.fg4).lineLimit(1)
+                        }
+                    }
+                }
                 SectionHeading(text: "이 기기")
                 KeyValueCard(rows: [
                     ("화면", "\(Int(device.size.width)) × \(Int(device.size.height)) pt"),

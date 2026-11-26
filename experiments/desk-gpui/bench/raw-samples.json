@@ -1,6 +1,6 @@
 {
   "schemaVersion": "desk-gpui-bench-raw/1",
-  "generatedAt": "2026-11-26T10:51:33.545Z",
+  "generatedAt": "2026-11-26T11:17:36.288Z",
   "environment": {
     "os": "macOS 27.2.1 (26B131)",
     "arch": "arm64",
@@ -10,7 +10,7 @@
     "nodeVersion": "v24.14.1",
     "electronVersion": "45.2.3",
     "gpuiBinaryPath": "experiments/desk-gpui/target/release/desk-gpui",
-    "gpuiBinarySizeMb": 7.73
+    "gpuiBinarySizeMb": 7.84
   },
   "comparisons": {
     "warmStartupInteractiveMs": {
@@ -11499,7 +11499,7 @@
     ]
   },
   "p2NonRegression": {
-    "gpuiBinarySizeMb": 7.73,
+    "gpuiBinarySizeMb": 7.84,
     "runs": 10,
     "comparisons": {
       "windowOpenMs": {
@@ -14325,7 +14325,7 @@
     ]
   },
   "p3NonRegression": {
-    "gpuiBinarySizeMb": 7.73,
+    "gpuiBinarySizeMb": 7.84,
     "runs": 10,
     "comparisons": {
       "windowOpenMs": {
@@ -14395,28 +14395,28 @@
   },
   "p3E2e": {
     "schemaVersion": "desk-p3-e2e/1",
-    "capturedAt": "2026-11-26T10:50:12.984Z",
+    "capturedAt": "2026-11-26T10:52:28.687Z",
     "gpuiBinary": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui",
     "appBinary": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/dist/AgentFlow Desk GPUI.app/Contents/MacOS/desk-gpui",
     "passed": true,
     "zeroFlagInboxAndPty": {
       "passed": true,
       "report": {
-        "pid": 98320,
+        "pid": 9861,
         "auto_discovered": true,
-        "window_open_ms": 86.556875,
-        "task_list_ready_ms": 138.097791,
-        "thread_loaded_ms": 142.83295800000002,
+        "window_open_ms": 107.68870799999999,
+        "task_list_ready_ms": 137.64295800000002,
+        "thread_loaded_ms": 178.181625,
         "thread_item_count": 2,
         "inbox_open_count": 2,
-        "pty_attached_ms": 139.608708,
+        "pty_attached_ms": 138.91370799999999,
         "pty_id": "bench-pty-fixed-01",
-        "pty_pid": 98315,
+        "pty_pid": 9856,
         "pty_attached": true,
-        "first_pty_output_ms": 139.754291,
+        "first_pty_output_ms": 139.04904100000002,
         "pty_marker_seen": true,
         "terminal_tab_count": 1,
-        "diff_loaded_ms": 362.181375,
+        "diff_loaded_ms": 381.985291,
         "diff_file_count": 20,
         "diff_line_count": 5460,
         "snapshot_seq": 4
@@ -14426,7 +14426,7 @@
       "passed": true,
       "beforeSessions": 6,
       "afterSessions": 7,
-      "createdSessionId": "22de8f2e-c90d-49bf-bd80-078645f0af57",
+      "createdSessionId": "dcbe83e9-33c1-4249-a179-17776929b584",
       "createdSessionVisible": true,
       "beforeInbox": 2,
       "afterInbox": 1,
@@ -14438,18 +14438,18 @@
         "kept": 0
       },
       "gpuiAfterDismissReport": {
-        "pid": 98531,
+        "pid": 9956,
         "auto_discovered": true,
-        "window_open_ms": 142.664125,
-        "task_list_ready_ms": 216.36604200000002,
-        "thread_loaded_ms": 224.034125,
-        "thread_item_count": 2,
+        "window_open_ms": 93.03241600000001,
+        "task_list_ready_ms": 122.745041,
+        "thread_loaded_ms": null,
+        "thread_item_count": 0,
         "inbox_open_count": 1,
-        "pty_attached_ms": 217.773334,
+        "pty_attached_ms": 124.81675,
         "pty_id": "bench-pty-fixed-01",
-        "pty_pid": 98315,
+        "pty_pid": 9856,
         "pty_attached": true,
-        "first_pty_output_ms": 217.922167,
+        "first_pty_output_ms": 124.960791,
         "pty_marker_seen": true,
         "terminal_tab_count": 1,
         "diff_loaded_ms": null,
@@ -14461,9 +14461,9 @@
     "ptyReattach": {
       "passed": true,
       "ptyId": "bench-pty-fixed-01",
-      "runnerPtyPid": 98315,
-      "pid1": 98548,
-      "pid2": 98613,
+      "runnerPtyPid": 9856,
+      "pid1": 9978,
+      "pid2": 10053,
       "pid1Dead": true,
       "scrollbackMarkerCounts": {
         "preCloseOutputLineCount": 1,
@@ -14472,11 +14472,11 @@
       "negativeInvalidPtyCheck": {
         "passed": true,
         "gpuiReport": {
-          "pid": 98666,
+          "pid": 10116,
           "auto_discovered": true,
-          "window_open_ms": 110.283417,
-          "task_list_ready_ms": 171.676667,
-          "thread_loaded_ms": 176.42475,
+          "window_open_ms": 96.71499999999999,
+          "task_list_ready_ms": 125.075875,
+          "thread_loaded_ms": 126.837,
           "thread_item_count": 2,
           "inbox_open_count": 1,
           "pty_attached_ms": null,
@@ -14486,7 +14486,7 @@
           "first_pty_output_ms": null,
           "pty_marker_seen": false,
           "terminal_tab_count": 1,
-          "diff_loaded_ms": 523.1877499999999,
+          "diff_loaded_ms": 363.034167,
           "diff_file_count": 20,
           "diff_line_count": 5460,
           "snapshot_seq": 13
@@ -14499,21 +14499,2835 @@
       "appBinary": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/dist/AgentFlow Desk GPUI.app/Contents/MacOS/desk-gpui",
       "helpExitedZero": true,
       "smokeReport": {
-        "pid": 98768,
+        "pid": 10163,
         "auto_discovered": true,
-        "window_open_ms": 136.951917,
-        "task_list_ready_ms": 199.063875,
-        "thread_loaded_ms": 204.67458399999998,
+        "window_open_ms": 112.220416,
+        "task_list_ready_ms": 169.67637499999998,
+        "thread_loaded_ms": 173.104541,
         "thread_item_count": 2,
         "inbox_open_count": 1,
-        "pty_attached_ms": 200.701584,
+        "pty_attached_ms": 171.254875,
         "pty_id": "bench-pty-fixed-01",
-        "pty_pid": 98315,
+        "pty_pid": 9856,
         "pty_attached": true,
-        "first_pty_output_ms": 201.037,
+        "first_pty_output_ms": 171.41,
         "pty_marker_seen": true,
         "terminal_tab_count": 1,
-        "diff_loaded_ms": 498.417417,
+        "diff_loaded_ms": 417.301666,
+        "diff_file_count": 20,
+        "diff_line_count": 5460,
+        "snapshot_seq": 13
+      }
+    }
+  },
+  "p4V2Gpui": {
+    "schemaVersion": "desk-p1-gpui/1",
+    "capturedAt": "2026-11-26T11:17:36.176Z",
+    "platform": "darwin",
+    "arch": "arm64",
+    "gpuiBinary": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui",
+    "fixture": {
+      "baseSha": "f34d9a113fff6c671b17230a16d739efff0b5b27",
+      "expectedFileCount": 20,
+      "expectedAddedLines": 5400,
+      "diffShortStat": "20 files changed, 5400 insertions(+)",
+      "sessionCount": 6
+    },
+    "runs": 10,
+    "hideDwellMsConfigured": 5000,
+    "summary": {
+      "windowOpenMs": {
+        "n": 10,
+        "median": 85.46,
+        "min": 78.58,
+        "max": 102.3,
+        "p95": 102.3,
+        "mean": 87.16
+      },
+      "taskListReadyMs": {
+        "n": 10,
+        "median": 144.74,
+        "min": 110.56,
+        "max": 173.01,
+        "p95": 173.01,
+        "mean": 141.46
+      },
+      "ptyAttachedMs": {
+        "n": 10,
+        "median": 149.8,
+        "min": 139.2,
+        "max": 174.75,
+        "p95": 174.75,
+        "mean": 151.94
+      },
+      "terminalFirstOutputMs": {
+        "n": 10,
+        "median": 149.94,
+        "min": 139.52,
+        "max": 174.9,
+        "p95": 174.9,
+        "mean": 152.14
+      },
+      "terminalInputEchoMs": {
+        "n": 10,
+        "median": 18.55,
+        "min": 16.58,
+        "max": 19.34,
+        "p95": 19.34,
+        "mean": 18.21
+      },
+      "largeDiffOpenMs": {
+        "n": 10,
+        "median": 314.33,
+        "min": 304.33,
+        "max": 502.32,
+        "p95": 502.32,
+        "mean": 334.29
+      },
+      "wallToReadyMs": {
+        "n": 10,
+        "median": 327.33,
+        "min": 314.31,
+        "max": 515.87,
+        "p95": 515.87,
+        "mean": 349.22
+      },
+      "relaunchRestoreMs": {
+        "n": 10,
+        "median": 340.91,
+        "min": 313.66,
+        "max": 431.85,
+        "p95": 431.85,
+        "mean": 345.29
+      },
+      "activeWorkspaceMemory": {
+        "uiRssMb": {
+          "n": 10,
+          "median": 111.21,
+          "min": 110.83,
+          "max": 112.59,
+          "p95": 112.59,
+          "mean": 111.32
+        },
+        "uiPhysFootprintMb": {
+          "n": 10,
+          "median": 198.41,
+          "min": 198.08,
+          "max": 199.8,
+          "p95": 199.8,
+          "mean": 198.55
+        },
+        "gpuRssMb": {
+          "n": 10,
+          "median": 0,
+          "min": 0,
+          "max": 0,
+          "p95": 0,
+          "mean": 0
+        },
+        "gpuPhysFootprintMb": {
+          "n": 10,
+          "median": 0,
+          "min": 0,
+          "max": 0,
+          "p95": 0,
+          "mean": 0
+        },
+        "desktopTotalRssMb": {
+          "n": 10,
+          "median": 111.21,
+          "min": 110.83,
+          "max": 112.59,
+          "p95": 112.59,
+          "mean": 111.32
+        },
+        "desktopTotalPhysFootprintMb": {
+          "n": 10,
+          "median": 198.41,
+          "min": 198.08,
+          "max": 199.8,
+          "p95": 199.8,
+          "mean": 198.55
+        },
+        "serverRssMb": {
+          "n": 10,
+          "median": 164.11,
+          "min": 159.33,
+          "max": 178.23,
+          "p95": 178.23,
+          "mean": 167.2
+        },
+        "serverPhysFootprintMb": {
+          "n": 10,
+          "median": 73.92,
+          "min": 69.41,
+          "max": 93.42,
+          "p95": 93.42,
+          "mean": 79.37
+        },
+        "runnerRssMb": {
+          "n": 10,
+          "median": 147.21,
+          "min": 145.55,
+          "max": 161.64,
+          "p95": 161.64,
+          "mean": 151.03
+        },
+        "runnerPhysFootprintMb": {
+          "n": 10,
+          "median": 68.05,
+          "min": 64.74,
+          "max": 81.8,
+          "p95": 81.8,
+          "mean": 72.1
+        }
+      },
+      "hideDwell": {
+        "actualDwellMs": {
+          "n": 10,
+          "median": 5001.84,
+          "min": 4999.93,
+          "max": 5002.14,
+          "p95": 5002.14,
+          "mean": 5001.46
+        },
+        "osHideSuccessCount": 10,
+        "deltaClientRssMb": {
+          "n": 10,
+          "median": 0.16,
+          "min": 0.09,
+          "max": 0.84,
+          "p95": 0.84,
+          "mean": 0.22
+        },
+        "deltaClientPhysFootprintMb": {
+          "n": 10,
+          "median": -90.23,
+          "min": -90.26,
+          "max": -89.52,
+          "p95": -89.52,
+          "mean": -90.15
+        }
+      }
+    },
+    "e2eReattach": {
+      "passed": true,
+      "ptyId": "bench-pty-fixed-01",
+      "runnerPtyPid": 55930,
+      "preCloseMarker": "AF_BENCH_MARKER_902f3eb970b6",
+      "postCloseMarker": "AF_BENCH_POST_CLOSE_2331d0927d79",
+      "pid1": 63507,
+      "pid1TerminatedConfirmed": true,
+      "pid2": 63533,
+      "pidChangedOnRelaunch": true,
+      "preCloseReport": {
+        "pid": 63507,
+        "auto_discovered": false,
+        "window_open_ms": 90.91725000000001,
+        "task_list_ready_ms": 151.362208,
+        "thread_loaded_ms": 152.866083,
+        "thread_item_count": 2,
+        "inbox_open_count": 2,
+        "pty_attached_ms": 152.971458,
+        "pty_id": "bench-pty-fixed-01",
+        "pty_pid": 55930,
+        "pty_attached": true,
+        "first_pty_output_ms": 153.113291,
+        "pty_marker_seen": true,
+        "terminal_tab_count": 1,
+        "diff_loaded_ms": null,
+        "diff_file_count": 0,
+        "diff_line_count": 0,
+        "snapshot_seq": 4
+      },
+      "midDetachedRunnerState": {
+        "exited": false,
+        "pid": 55930
+      },
+      "postCloseRelaunchReport": {
+        "pid": 63533,
+        "auto_discovered": false,
+        "window_open_ms": 87.45470800000001,
+        "task_list_ready_ms": 148.646417,
+        "thread_loaded_ms": 150.150125,
+        "thread_item_count": 2,
+        "inbox_open_count": 2,
+        "pty_attached_ms": 150.253208,
+        "pty_id": "bench-pty-fixed-01",
+        "pty_pid": 55930,
+        "pty_attached": true,
+        "first_pty_output_ms": 150.405583,
+        "pty_marker_seen": true,
+        "terminal_tab_count": 1,
+        "diff_loaded_ms": null,
+        "diff_file_count": 0,
+        "diff_line_count": 0,
+        "snapshot_seq": 4
+      },
+      "postClosePreMarkerCheckReport": {
+        "pid": 63553,
+        "auto_discovered": false,
+        "window_open_ms": 94.803792,
+        "task_list_ready_ms": 127.43725,
+        "thread_loaded_ms": 128.968417,
+        "thread_item_count": 2,
+        "inbox_open_count": 2,
+        "pty_attached_ms": 179.688625,
+        "pty_id": "bench-pty-fixed-01",
+        "pty_pid": 55930,
+        "pty_attached": true,
+        "first_pty_output_ms": 179.93537500000002,
+        "pty_marker_seen": true,
+        "terminal_tab_count": 1,
+        "diff_loaded_ms": null,
+        "diff_file_count": 0,
+        "diff_line_count": 0,
+        "snapshot_seq": 4
+      },
+      "scrollbackMarkerCounts": {
+        "preCloseOutputLineCount": 1,
+        "postCloseOutputLineCount": 1,
+        "rawPreCloseOccurrencesIncludingCmdEcho": 2,
+        "rawPostCloseOccurrencesIncludingCmdEcho": 1
+      },
+      "negativeInvalidPtyCheck": {
+        "passed": true,
+        "gpuiReport": {
+          "pid": 63591,
+          "auto_discovered": false,
+          "window_open_ms": 81.031,
+          "task_list_ready_ms": 113.1765,
+          "thread_loaded_ms": 114.641833,
+          "thread_item_count": 2,
+          "inbox_open_count": 2,
+          "pty_attached_ms": null,
+          "pty_id": null,
+          "pty_pid": null,
+          "pty_attached": null,
+          "first_pty_output_ms": null,
+          "pty_marker_seen": false,
+          "terminal_tab_count": 1,
+          "diff_loaded_ms": 307.49529199999995,
+          "diff_file_count": 20,
+          "diff_line_count": 5460,
+          "snapshot_seq": 4
+        },
+        "runnerRejectedNonexistent": true
+      }
+    },
+    "diffParity": {
+      "passed": true,
+      "baseSha": "f34d9a113fff6c671b17230a16d739efff0b5b27",
+      "serverApi": {
+        "fileCount": 20,
+        "additions": 5400,
+        "deletions": 0,
+        "unifiedPatchBodyLines": 5460,
+        "firstPath": "src/module-01.ts",
+        "lastPath": "src/module-20.ts"
+      },
+      "gpuiObserved": {
+        "fileCounts": [
+          20
+        ],
+        "lineCounts": [
+          5460
+        ]
+      }
+    },
+    "samples": [
+      {
+        "run": 1,
+        "pid": 55936,
+        "relaunchPid": 56376,
+        "fixedPty": {
+          "ptyId": "bench-pty-fixed-01",
+          "runnerPid": 55930,
+          "gpuiReportedPid": 55930,
+          "relaunchReportedPid": 55930,
+          "attached": true
+        },
+        "timingsMs": {
+          "windowOpenMs": 86.33,
+          "taskListReadyMs": 152.77,
+          "ptyAttachedMs": 155.66,
+          "terminalFirstOutputMs": 155.8,
+          "terminalInputEchoMs": 17.78,
+          "largeDiffOpenMs": 332.84,
+          "wallToReadyMs": 351.74,
+          "relaunchRestoreMs": 431.85
+        },
+        "diff": {
+          "fileCount": 20,
+          "lineCount": 5460,
+          "snapshotSeq": 4
+        },
+        "memory": {
+          "activeWorkspace": {
+            "os": "macos",
+            "metricsSource": {
+              "rss": "ps -axo rss=",
+              "physFootprint": "/usr/bin/footprint -f bytes"
+            },
+            "client": {
+              "uiMainRssMb": 0,
+              "uiMainPhysFootprintMb": null,
+              "uiRendererRssMb": 0,
+              "uiRendererPhysFootprintMb": null,
+              "uiRssMb": 110.83,
+              "uiPhysFootprintMb": 198.08,
+              "gpuRssMb": 0,
+              "gpuPhysFootprintMb": 0,
+              "utilityAndOtherRssMb": 0,
+              "utilityAndOtherPhysFootprintMb": 0,
+              "desktopTotalRssMb": 110.83,
+              "desktopTotalPhysFootprintMb": 198.08,
+              "processCount": 1
+            },
+            "backend": {
+              "serverRssMb": 167.59,
+              "serverPhysFootprintMb": 84.08,
+              "runnerRssMb": 153.75,
+              "runnerPhysFootprintMb": 77.31
+            },
+            "totalWithBackend": {
+              "rssMb": 432.17,
+              "physFootprintMb": 359.47
+            },
+            "processes": [
+              {
+                "pid": 55936,
+                "ppid": 55502,
+                "role": "ui",
+                "rssBytes": 116211712,
+                "rssMb": 110.83,
+                "physFootprintBytes": 207700976,
+                "physFootprintMb": 198.08,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+              },
+              {
+                "pid": 55856,
+                "ppid": 55502,
+                "role": "server",
+                "rssBytes": 175734784,
+                "rssMb": 167.59,
+                "physFootprintBytes": 88163576,
+                "physFootprintMb": 84.08,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              },
+              {
+                "pid": 55887,
+                "ppid": 55856,
+                "role": "runner",
+                "rssBytes": 161218560,
+                "rssMb": 153.75,
+                "physFootprintBytes": 81069352,
+                "physFootprintMb": 77.31,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              }
+            ]
+          },
+          "hideDwell": {
+            "actualDwellMs": 5002.03,
+            "hideAttempt": {
+              "osHideSucceeded": true,
+              "method": "osascript_system_events"
+            },
+            "beforeHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 110.83,
+                "uiPhysFootprintMb": 198.08,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 110.83,
+                "desktopTotalPhysFootprintMb": 198.08,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 167.59,
+                "serverPhysFootprintMb": 84.08,
+                "runnerRssMb": 153.75,
+                "runnerPhysFootprintMb": 77.31
+              },
+              "totalWithBackend": {
+                "rssMb": 432.17,
+                "physFootprintMb": 359.47
+              },
+              "processes": [
+                {
+                  "pid": 55936,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116211712,
+                  "rssMb": 110.83,
+                  "physFootprintBytes": 207700976,
+                  "physFootprintMb": 198.08,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 175734784,
+                  "rssMb": 167.59,
+                  "physFootprintBytes": 88163576,
+                  "physFootprintMb": 84.08,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 161218560,
+                  "rssMb": 153.75,
+                  "physFootprintBytes": 81069352,
+                  "physFootprintMb": 77.31,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "afterHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 110.95,
+                "uiPhysFootprintMb": 107.84,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 110.95,
+                "desktopTotalPhysFootprintMb": 107.84,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 167.91,
+                "serverPhysFootprintMb": 84.33,
+                "runnerRssMb": 153.8,
+                "runnerPhysFootprintMb": 77.35
+              },
+              "totalWithBackend": {
+                "rssMb": 432.66,
+                "physFootprintMb": 269.52
+              },
+              "processes": [
+                {
+                  "pid": 55936,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116342784,
+                  "rssMb": 110.95,
+                  "physFootprintBytes": 113083376,
+                  "physFootprintMb": 107.84,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 176062464,
+                  "rssMb": 167.91,
+                  "physFootprintBytes": 88425720,
+                  "physFootprintMb": 84.33,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 161267712,
+                  "rssMb": 153.8,
+                  "physFootprintBytes": 81102120,
+                  "physFootprintMb": 77.35,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "deltaClientRssMb": 0.12,
+            "deltaClientPhysFootprintMb": -90.24
+          }
+        }
+      },
+      {
+        "run": 2,
+        "pid": 56406,
+        "relaunchPid": 56641,
+        "fixedPty": {
+          "ptyId": "bench-pty-fixed-01",
+          "runnerPid": 55930,
+          "gpuiReportedPid": 55930,
+          "relaunchReportedPid": 55930,
+          "attached": true
+        },
+        "timingsMs": {
+          "windowOpenMs": 102.3,
+          "taskListReadyMs": 173.01,
+          "ptyAttachedMs": 174.75,
+          "terminalFirstOutputMs": 174.9,
+          "terminalInputEchoMs": 19.34,
+          "largeDiffOpenMs": 502.32,
+          "wallToReadyMs": 515.87,
+          "relaunchRestoreMs": 350.63
+        },
+        "diff": {
+          "fileCount": 20,
+          "lineCount": 5460,
+          "snapshotSeq": 4
+        },
+        "memory": {
+          "activeWorkspace": {
+            "os": "macos",
+            "metricsSource": {
+              "rss": "ps -axo rss=",
+              "physFootprint": "/usr/bin/footprint -f bytes"
+            },
+            "client": {
+              "uiMainRssMb": 0,
+              "uiMainPhysFootprintMb": null,
+              "uiRendererRssMb": 0,
+              "uiRendererPhysFootprintMb": null,
+              "uiRssMb": 111.63,
+              "uiPhysFootprintMb": 198.89,
+              "gpuRssMb": 0,
+              "gpuPhysFootprintMb": 0,
+              "utilityAndOtherRssMb": 0,
+              "utilityAndOtherPhysFootprintMb": 0,
+              "desktopTotalRssMb": 111.63,
+              "desktopTotalPhysFootprintMb": 198.89,
+              "processCount": 1
+            },
+            "backend": {
+              "serverRssMb": 176.64,
+              "serverPhysFootprintMb": 93.42,
+              "runnerRssMb": 158.28,
+              "runnerPhysFootprintMb": 81.8
+            },
+            "totalWithBackend": {
+              "rssMb": 446.55,
+              "physFootprintMb": 374.11
+            },
+            "processes": [
+              {
+                "pid": 56406,
+                "ppid": 55502,
+                "role": "ui",
+                "rssBytes": 117047296,
+                "rssMb": 111.63,
+                "physFootprintBytes": 208552968,
+                "physFootprintMb": 198.89,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+              },
+              {
+                "pid": 55856,
+                "ppid": 55502,
+                "role": "server",
+                "rssBytes": 185221120,
+                "rssMb": 176.64,
+                "physFootprintBytes": 97961208,
+                "physFootprintMb": 93.42,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              },
+              {
+                "pid": 55887,
+                "ppid": 55856,
+                "role": "runner",
+                "rssBytes": 165969920,
+                "rssMb": 158.28,
+                "physFootprintBytes": 85771560,
+                "physFootprintMb": 81.8,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              }
+            ]
+          },
+          "hideDwell": {
+            "actualDwellMs": 5002.11,
+            "hideAttempt": {
+              "osHideSucceeded": true,
+              "method": "osascript_system_events"
+            },
+            "beforeHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.63,
+                "uiPhysFootprintMb": 198.89,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.63,
+                "desktopTotalPhysFootprintMb": 198.89,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 176.64,
+                "serverPhysFootprintMb": 93.42,
+                "runnerRssMb": 158.28,
+                "runnerPhysFootprintMb": 81.8
+              },
+              "totalWithBackend": {
+                "rssMb": 446.55,
+                "physFootprintMb": 374.11
+              },
+              "processes": [
+                {
+                  "pid": 56406,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 117047296,
+                  "rssMb": 111.63,
+                  "physFootprintBytes": 208552968,
+                  "physFootprintMb": 198.89,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 185221120,
+                  "rssMb": 176.64,
+                  "physFootprintBytes": 97961208,
+                  "physFootprintMb": 93.42,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 165969920,
+                  "rssMb": 158.28,
+                  "physFootprintBytes": 85771560,
+                  "physFootprintMb": 81.8,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "afterHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.89,
+                "uiPhysFootprintMb": 108.8,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.89,
+                "desktopTotalPhysFootprintMb": 108.8,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 177.14,
+                "serverPhysFootprintMb": 88.77,
+                "runnerRssMb": 158.31,
+                "runnerPhysFootprintMb": 81.75
+              },
+              "totalWithBackend": {
+                "rssMb": 447.34,
+                "physFootprintMb": 279.32
+              },
+              "processes": [
+                {
+                  "pid": 56406,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 117325824,
+                  "rssMb": 111.89,
+                  "physFootprintBytes": 114082824,
+                  "physFootprintMb": 108.8,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 185745408,
+                  "rssMb": 177.14,
+                  "physFootprintBytes": 93078776,
+                  "physFootprintMb": 88.77,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 166002688,
+                  "rssMb": 158.31,
+                  "physFootprintBytes": 85722408,
+                  "physFootprintMb": 81.75,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "deltaClientRssMb": 0.26,
+            "deltaClientPhysFootprintMb": -90.09
+          }
+        }
+      },
+      {
+        "run": 3,
+        "pid": 56675,
+        "relaunchPid": 57977,
+        "fixedPty": {
+          "ptyId": "bench-pty-fixed-01",
+          "runnerPid": 55930,
+          "gpuiReportedPid": 55930,
+          "relaunchReportedPid": 55930,
+          "attached": true
+        },
+        "timingsMs": {
+          "windowOpenMs": 98.68,
+          "taskListReadyMs": 133.61,
+          "ptyAttachedMs": 168.21,
+          "terminalFirstOutputMs": 168.53,
+          "terminalInputEchoMs": 18.9,
+          "largeDiffOpenMs": 332.71,
+          "wallToReadyMs": 346.89,
+          "relaunchRestoreMs": 325
+        },
+        "diff": {
+          "fileCount": 20,
+          "lineCount": 5460,
+          "snapshotSeq": 4
+        },
+        "memory": {
+          "activeWorkspace": {
+            "os": "macos",
+            "metricsSource": {
+              "rss": "ps -axo rss=",
+              "physFootprint": "/usr/bin/footprint -f bytes"
+            },
+            "client": {
+              "uiMainRssMb": 0,
+              "uiMainPhysFootprintMb": null,
+              "uiRendererRssMb": 0,
+              "uiRendererPhysFootprintMb": null,
+              "uiRssMb": 110.88,
+              "uiPhysFootprintMb": 198.16,
+              "gpuRssMb": 0,
+              "gpuPhysFootprintMb": 0,
+              "utilityAndOtherRssMb": 0,
+              "utilityAndOtherPhysFootprintMb": 0,
+              "desktopTotalRssMb": 110.88,
+              "desktopTotalPhysFootprintMb": 198.16,
+              "processCount": 1
+            },
+            "backend": {
+              "serverRssMb": 178.23,
+              "serverPhysFootprintMb": 92.81,
+              "runnerRssMb": 158.61,
+              "runnerPhysFootprintMb": 80.95
+            },
+            "totalWithBackend": {
+              "rssMb": 447.72,
+              "physFootprintMb": 371.93
+            },
+            "processes": [
+              {
+                "pid": 56675,
+                "ppid": 55502,
+                "role": "ui",
+                "rssBytes": 116260864,
+                "rssMb": 110.88,
+                "physFootprintBytes": 207782944,
+                "physFootprintMb": 198.16,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+              },
+              {
+                "pid": 55856,
+                "ppid": 55502,
+                "role": "server",
+                "rssBytes": 186892288,
+                "rssMb": 178.23,
+                "physFootprintBytes": 97322232,
+                "physFootprintMb": 92.81,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              },
+              {
+                "pid": 55887,
+                "ppid": 55856,
+                "role": "runner",
+                "rssBytes": 166313984,
+                "rssMb": 158.61,
+                "physFootprintBytes": 84886824,
+                "physFootprintMb": 80.95,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              }
+            ]
+          },
+          "hideDwell": {
+            "actualDwellMs": 5002.13,
+            "hideAttempt": {
+              "osHideSucceeded": true,
+              "method": "osascript_system_events"
+            },
+            "beforeHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 110.88,
+                "uiPhysFootprintMb": 198.16,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 110.88,
+                "desktopTotalPhysFootprintMb": 198.16,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 178.23,
+                "serverPhysFootprintMb": 92.81,
+                "runnerRssMb": 158.61,
+                "runnerPhysFootprintMb": 80.95
+              },
+              "totalWithBackend": {
+                "rssMb": 447.72,
+                "physFootprintMb": 371.93
+              },
+              "processes": [
+                {
+                  "pid": 56675,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116260864,
+                  "rssMb": 110.88,
+                  "physFootprintBytes": 207782944,
+                  "physFootprintMb": 198.16,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 186892288,
+                  "rssMb": 178.23,
+                  "physFootprintBytes": 97322232,
+                  "physFootprintMb": 92.81,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 166313984,
+                  "rssMb": 158.61,
+                  "physFootprintBytes": 84886824,
+                  "physFootprintMb": 80.95,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "afterHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.05,
+                "uiPhysFootprintMb": 107.97,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.05,
+                "desktopTotalPhysFootprintMb": 107.97,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 178.3,
+                "serverPhysFootprintMb": 93.06,
+                "runnerRssMb": 158.61,
+                "runnerPhysFootprintMb": 80.95
+              },
+              "totalWithBackend": {
+                "rssMb": 447.95,
+                "physFootprintMb": 281.99
+              },
+              "processes": [
+                {
+                  "pid": 56675,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116441088,
+                  "rssMb": 111.05,
+                  "physFootprintBytes": 113214496,
+                  "physFootprintMb": 107.97,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 186957824,
+                  "rssMb": 178.3,
+                  "physFootprintBytes": 97584376,
+                  "physFootprintMb": 93.06,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 166313984,
+                  "rssMb": 158.61,
+                  "physFootprintBytes": 84886824,
+                  "physFootprintMb": 80.95,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "deltaClientRssMb": 0.17,
+            "deltaClientPhysFootprintMb": -90.19
+          }
+        }
+      },
+      {
+        "run": 4,
+        "pid": 58003,
+        "relaunchPid": 58235,
+        "fixedPty": {
+          "ptyId": "bench-pty-fixed-01",
+          "runnerPid": 55930,
+          "gpuiReportedPid": 55930,
+          "relaunchReportedPid": 55930,
+          "attached": true
+        },
+        "timingsMs": {
+          "windowOpenMs": 86.12,
+          "taskListReadyMs": 147.51,
+          "ptyAttachedMs": 149.18,
+          "terminalFirstOutputMs": 149.32,
+          "terminalInputEchoMs": 17.35,
+          "largeDiffOpenMs": 312.53,
+          "wallToReadyMs": 328.42,
+          "relaunchRestoreMs": 343.08
+        },
+        "diff": {
+          "fileCount": 20,
+          "lineCount": 5460,
+          "snapshotSeq": 4
+        },
+        "memory": {
+          "activeWorkspace": {
+            "os": "macos",
+            "metricsSource": {
+              "rss": "ps -axo rss=",
+              "physFootprint": "/usr/bin/footprint -f bytes"
+            },
+            "client": {
+              "uiMainRssMb": 0,
+              "uiMainPhysFootprintMb": null,
+              "uiRendererRssMb": 0,
+              "uiRendererPhysFootprintMb": null,
+              "uiRssMb": 111.22,
+              "uiPhysFootprintMb": 198.45,
+              "gpuRssMb": 0,
+              "gpuPhysFootprintMb": 0,
+              "utilityAndOtherRssMb": 0,
+              "utilityAndOtherPhysFootprintMb": 0,
+              "desktopTotalRssMb": 111.22,
+              "desktopTotalPhysFootprintMb": 198.45,
+              "processCount": 1
+            },
+            "backend": {
+              "serverRssMb": 177.39,
+              "serverPhysFootprintMb": 89.41,
+              "runnerRssMb": 161.64,
+              "runnerPhysFootprintMb": 80.31
+            },
+            "totalWithBackend": {
+              "rssMb": 450.25,
+              "physFootprintMb": 368.18
+            },
+            "processes": [
+              {
+                "pid": 58003,
+                "ppid": 55502,
+                "role": "ui",
+                "rssBytes": 116621312,
+                "rssMb": 111.22,
+                "physFootprintBytes": 208094192,
+                "physFootprintMb": 198.45,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+              },
+              {
+                "pid": 55856,
+                "ppid": 55502,
+                "role": "server",
+                "rssBytes": 186007552,
+                "rssMb": 177.39,
+                "physFootprintBytes": 93750520,
+                "physFootprintMb": 89.41,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              },
+              {
+                "pid": 55887,
+                "ppid": 55856,
+                "role": "runner",
+                "rssBytes": 169492480,
+                "rssMb": 161.64,
+                "physFootprintBytes": 84215080,
+                "physFootprintMb": 80.31,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              }
+            ]
+          },
+          "hideDwell": {
+            "actualDwellMs": 5001.03,
+            "hideAttempt": {
+              "osHideSucceeded": true,
+              "method": "osascript_system_events"
+            },
+            "beforeHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.22,
+                "uiPhysFootprintMb": 198.47,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.22,
+                "desktopTotalPhysFootprintMb": 198.47,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 177.39,
+                "serverPhysFootprintMb": 89.41,
+                "runnerRssMb": 161.64,
+                "runnerPhysFootprintMb": 80.31
+              },
+              "totalWithBackend": {
+                "rssMb": 450.25,
+                "physFootprintMb": 368.19
+              },
+              "processes": [
+                {
+                  "pid": 58003,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116621312,
+                  "rssMb": 111.22,
+                  "physFootprintBytes": 208110576,
+                  "physFootprintMb": 198.47,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 186007552,
+                  "rssMb": 177.39,
+                  "physFootprintBytes": 93750520,
+                  "physFootprintMb": 89.41,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 169492480,
+                  "rssMb": 161.64,
+                  "physFootprintBytes": 84215080,
+                  "physFootprintMb": 80.31,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "afterHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.39,
+                "uiPhysFootprintMb": 108.22,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.39,
+                "desktopTotalPhysFootprintMb": 108.22,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 177.39,
+                "serverPhysFootprintMb": 89.45,
+                "runnerRssMb": 161.66,
+                "runnerPhysFootprintMb": 80.36
+              },
+              "totalWithBackend": {
+                "rssMb": 450.44,
+                "physFootprintMb": 278.03
+              },
+              "processes": [
+                {
+                  "pid": 58003,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116801536,
+                  "rssMb": 111.39,
+                  "physFootprintBytes": 113476592,
+                  "physFootprintMb": 108.22,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 186007552,
+                  "rssMb": 177.39,
+                  "physFootprintBytes": 93799672,
+                  "physFootprintMb": 89.45,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 169508864,
+                  "rssMb": 161.66,
+                  "physFootprintBytes": 84264232,
+                  "physFootprintMb": 80.36,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "deltaClientRssMb": 0.17,
+            "deltaClientPhysFootprintMb": -90.25
+          }
+        }
+      },
+      {
+        "run": 5,
+        "pid": 58279,
+        "relaunchPid": 58523,
+        "fixedPty": {
+          "ptyId": "bench-pty-fixed-01",
+          "runnerPid": 55930,
+          "gpuiReportedPid": 55930,
+          "relaunchReportedPid": 55930,
+          "attached": true
+        },
+        "timingsMs": {
+          "windowOpenMs": 86.4,
+          "taskListReadyMs": 149.23,
+          "ptyAttachedMs": 150.92,
+          "terminalFirstOutputMs": 151.07,
+          "terminalInputEchoMs": 18.78,
+          "largeDiffOpenMs": 316.14,
+          "wallToReadyMs": 326.23,
+          "relaunchRestoreMs": 313.66
+        },
+        "diff": {
+          "fileCount": 20,
+          "lineCount": 5460,
+          "snapshotSeq": 4
+        },
+        "memory": {
+          "activeWorkspace": {
+            "os": "macos",
+            "metricsSource": {
+              "rss": "ps -axo rss=",
+              "physFootprint": "/usr/bin/footprint -f bytes"
+            },
+            "client": {
+              "uiMainRssMb": 0,
+              "uiMainPhysFootprintMb": null,
+              "uiRendererRssMb": 0,
+              "uiRendererPhysFootprintMb": null,
+              "uiRssMb": 111.08,
+              "uiPhysFootprintMb": 198.31,
+              "gpuRssMb": 0,
+              "gpuPhysFootprintMb": 0,
+              "utilityAndOtherRssMb": 0,
+              "utilityAndOtherPhysFootprintMb": 0,
+              "desktopTotalRssMb": 111.08,
+              "desktopTotalPhysFootprintMb": 198.31,
+              "processCount": 1
+            },
+            "backend": {
+              "serverRssMb": 161.16,
+              "serverPhysFootprintMb": 73.42,
+              "runnerRssMb": 147.23,
+              "runnerPhysFootprintMb": 67.14
+            },
+            "totalWithBackend": {
+              "rssMb": 419.47,
+              "physFootprintMb": 338.88
+            },
+            "processes": [
+              {
+                "pid": 58279,
+                "ppid": 55502,
+                "role": "ui",
+                "rssBytes": 116473856,
+                "rssMb": 111.08,
+                "physFootprintBytes": 207946760,
+                "physFootprintMb": 198.31,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+              },
+              {
+                "pid": 55856,
+                "ppid": 55502,
+                "role": "server",
+                "rssBytes": 168984576,
+                "rssMb": 161.16,
+                "physFootprintBytes": 76989688,
+                "physFootprintMb": 73.42,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              },
+              {
+                "pid": 55887,
+                "ppid": 55856,
+                "role": "runner",
+                "rssBytes": 154386432,
+                "rssMb": 147.23,
+                "physFootprintBytes": 70403368,
+                "physFootprintMb": 67.14,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              }
+            ]
+          },
+          "hideDwell": {
+            "actualDwellMs": 5002.06,
+            "hideAttempt": {
+              "osHideSucceeded": true,
+              "method": "osascript_system_events"
+            },
+            "beforeHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.08,
+                "uiPhysFootprintMb": 198.31,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.08,
+                "desktopTotalPhysFootprintMb": 198.31,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 161.16,
+                "serverPhysFootprintMb": 73.42,
+                "runnerRssMb": 147.23,
+                "runnerPhysFootprintMb": 67.14
+              },
+              "totalWithBackend": {
+                "rssMb": 419.47,
+                "physFootprintMb": 338.88
+              },
+              "processes": [
+                {
+                  "pid": 58279,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116473856,
+                  "rssMb": 111.08,
+                  "physFootprintBytes": 207946760,
+                  "physFootprintMb": 198.31,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 168984576,
+                  "rssMb": 161.16,
+                  "physFootprintBytes": 76989688,
+                  "physFootprintMb": 73.42,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 154386432,
+                  "rssMb": 147.23,
+                  "physFootprintBytes": 70403368,
+                  "physFootprintMb": 67.14,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "afterHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.17,
+                "uiPhysFootprintMb": 108.05,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.17,
+                "desktopTotalPhysFootprintMb": 108.05,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 156.38,
+                "serverPhysFootprintMb": 65.42,
+                "runnerRssMb": 143.66,
+                "runnerPhysFootprintMb": 61.44
+              },
+              "totalWithBackend": {
+                "rssMb": 411.2,
+                "physFootprintMb": 234.91
+              },
+              "processes": [
+                {
+                  "pid": 58279,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116572160,
+                  "rssMb": 111.17,
+                  "physFootprintBytes": 113296392,
+                  "physFootprintMb": 108.05,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 163971072,
+                  "rssMb": 156.38,
+                  "physFootprintBytes": 68601080,
+                  "physFootprintMb": 65.42,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 150634496,
+                  "rssMb": 143.66,
+                  "physFootprintBytes": 64423208,
+                  "physFootprintMb": 61.44,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "deltaClientRssMb": 0.09,
+            "deltaClientPhysFootprintMb": -90.26
+          }
+        }
+      },
+      {
+        "run": 6,
+        "pid": 58565,
+        "relaunchPid": 59943,
+        "fixedPty": {
+          "ptyId": "bench-pty-fixed-01",
+          "runnerPid": 55930,
+          "gpuiReportedPid": 55930,
+          "relaunchReportedPid": 55930,
+          "attached": true
+        },
+        "timingsMs": {
+          "windowOpenMs": 82.21,
+          "taskListReadyMs": 140.89,
+          "ptyAttachedMs": 142.51,
+          "terminalFirstOutputMs": 142.66,
+          "terminalInputEchoMs": 17.49,
+          "largeDiffOpenMs": 306.22,
+          "wallToReadyMs": 323.88,
+          "relaunchRestoreMs": 338.73
+        },
+        "diff": {
+          "fileCount": 20,
+          "lineCount": 5460,
+          "snapshotSeq": 4
+        },
+        "memory": {
+          "activeWorkspace": {
+            "os": "macos",
+            "metricsSource": {
+              "rss": "ps -axo rss=",
+              "physFootprint": "/usr/bin/footprint -f bytes"
+            },
+            "client": {
+              "uiMainRssMb": 0,
+              "uiMainPhysFootprintMb": null,
+              "uiRendererRssMb": 0,
+              "uiRendererPhysFootprintMb": null,
+              "uiRssMb": 111.19,
+              "uiPhysFootprintMb": 198.36,
+              "gpuRssMb": 0,
+              "gpuPhysFootprintMb": 0,
+              "utilityAndOtherRssMb": 0,
+              "utilityAndOtherPhysFootprintMb": 0,
+              "desktopTotalRssMb": 111.19,
+              "desktopTotalPhysFootprintMb": 198.36,
+              "processCount": 1
+            },
+            "backend": {
+              "serverRssMb": 159.33,
+              "serverPhysFootprintMb": 69.41,
+              "runnerRssMb": 145.72,
+              "runnerPhysFootprintMb": 64.74
+            },
+            "totalWithBackend": {
+              "rssMb": 416.23,
+              "physFootprintMb": 332.5
+            },
+            "processes": [
+              {
+                "pid": 58565,
+                "ppid": 55502,
+                "role": "ui",
+                "rssBytes": 116588544,
+                "rssMb": 111.19,
+                "physFootprintBytes": 207995912,
+                "physFootprintMb": 198.36,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+              },
+              {
+                "pid": 55856,
+                "ppid": 55502,
+                "role": "server",
+                "rssBytes": 167067648,
+                "rssMb": 159.33,
+                "physFootprintBytes": 72779000,
+                "physFootprintMb": 69.41,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              },
+              {
+                "pid": 55887,
+                "ppid": 55856,
+                "role": "runner",
+                "rssBytes": 152797184,
+                "rssMb": 145.72,
+                "physFootprintBytes": 67880232,
+                "physFootprintMb": 64.74,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              }
+            ]
+          },
+          "hideDwell": {
+            "actualDwellMs": 5001.64,
+            "hideAttempt": {
+              "osHideSucceeded": true,
+              "method": "osascript_system_events"
+            },
+            "beforeHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.19,
+                "uiPhysFootprintMb": 198.36,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.19,
+                "desktopTotalPhysFootprintMb": 198.36,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 159.33,
+                "serverPhysFootprintMb": 69.41,
+                "runnerRssMb": 145.72,
+                "runnerPhysFootprintMb": 64.74
+              },
+              "totalWithBackend": {
+                "rssMb": 416.23,
+                "physFootprintMb": 332.5
+              },
+              "processes": [
+                {
+                  "pid": 58565,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116588544,
+                  "rssMb": 111.19,
+                  "physFootprintBytes": 207995912,
+                  "physFootprintMb": 198.36,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 167067648,
+                  "rssMb": 159.33,
+                  "physFootprintBytes": 72779000,
+                  "physFootprintMb": 69.41,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 152797184,
+                  "rssMb": 145.72,
+                  "physFootprintBytes": 67880232,
+                  "physFootprintMb": 64.74,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "afterHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.33,
+                "uiPhysFootprintMb": 108.11,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.33,
+                "desktopTotalPhysFootprintMb": 108.11,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 159.34,
+                "serverPhysFootprintMb": 68.63,
+                "runnerRssMb": 145.73,
+                "runnerPhysFootprintMb": 64.75
+              },
+              "totalWithBackend": {
+                "rssMb": 416.41,
+                "physFootprintMb": 241.49
+              },
+              "processes": [
+                {
+                  "pid": 58565,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116736000,
+                  "rssMb": 111.33,
+                  "physFootprintBytes": 113361928,
+                  "physFootprintMb": 108.11,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 167084032,
+                  "rssMb": 159.34,
+                  "physFootprintBytes": 71959800,
+                  "physFootprintMb": 68.63,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 152813568,
+                  "rssMb": 145.73,
+                  "physFootprintBytes": 67896616,
+                  "physFootprintMb": 64.75,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "deltaClientRssMb": 0.14,
+            "deltaClientPhysFootprintMb": -90.25
+          }
+        }
+      },
+      {
+        "run": 7,
+        "pid": 59969,
+        "relaunchPid": 60856,
+        "fixedPty": {
+          "ptyId": "bench-pty-fixed-01",
+          "runnerPid": 55930,
+          "gpuiReportedPid": 55930,
+          "relaunchReportedPid": 55930,
+          "attached": true
+        },
+        "timingsMs": {
+          "windowOpenMs": 84.8,
+          "taskListReadyMs": 148.79,
+          "ptyAttachedMs": 150.41,
+          "terminalFirstOutputMs": 150.55,
+          "terminalInputEchoMs": 18.79,
+          "largeDiffOpenMs": 311,
+          "wallToReadyMs": 325.49,
+          "relaunchRestoreMs": 326.36
+        },
+        "diff": {
+          "fileCount": 20,
+          "lineCount": 5460,
+          "snapshotSeq": 4
+        },
+        "memory": {
+          "activeWorkspace": {
+            "os": "macos",
+            "metricsSource": {
+              "rss": "ps -axo rss=",
+              "physFootprint": "/usr/bin/footprint -f bytes"
+            },
+            "client": {
+              "uiMainRssMb": 0,
+              "uiMainPhysFootprintMb": null,
+              "uiRendererRssMb": 0,
+              "uiRendererPhysFootprintMb": null,
+              "uiRssMb": 111.34,
+              "uiPhysFootprintMb": 198.56,
+              "gpuRssMb": 0,
+              "gpuPhysFootprintMb": 0,
+              "utilityAndOtherRssMb": 0,
+              "utilityAndOtherPhysFootprintMb": 0,
+              "desktopTotalRssMb": 111.34,
+              "desktopTotalPhysFootprintMb": 198.56,
+              "processCount": 1
+            },
+            "backend": {
+              "serverRssMb": 160.83,
+              "serverPhysFootprintMb": 70.77,
+              "runnerRssMb": 145.55,
+              "runnerPhysFootprintMb": 65.72
+            },
+            "totalWithBackend": {
+              "rssMb": 417.72,
+              "physFootprintMb": 335.05
+            },
+            "processes": [
+              {
+                "pid": 59969,
+                "ppid": 55502,
+                "role": "ui",
+                "rssBytes": 116752384,
+                "rssMb": 111.34,
+                "physFootprintBytes": 208208904,
+                "physFootprintMb": 198.56,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+              },
+              {
+                "pid": 55856,
+                "ppid": 55502,
+                "role": "server",
+                "rssBytes": 168640512,
+                "rssMb": 160.83,
+                "physFootprintBytes": 74204408,
+                "physFootprintMb": 70.77,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              },
+              {
+                "pid": 55887,
+                "ppid": 55856,
+                "role": "runner",
+                "rssBytes": 152616960,
+                "rssMb": 145.55,
+                "physFootprintBytes": 68912424,
+                "physFootprintMb": 65.72,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              }
+            ]
+          },
+          "hideDwell": {
+            "actualDwellMs": 4999.93,
+            "hideAttempt": {
+              "osHideSucceeded": true,
+              "method": "osascript_system_events"
+            },
+            "beforeHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.34,
+                "uiPhysFootprintMb": 198.56,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.34,
+                "desktopTotalPhysFootprintMb": 198.56,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 160.83,
+                "serverPhysFootprintMb": 70.77,
+                "runnerRssMb": 145.55,
+                "runnerPhysFootprintMb": 65.72
+              },
+              "totalWithBackend": {
+                "rssMb": 417.72,
+                "physFootprintMb": 335.05
+              },
+              "processes": [
+                {
+                  "pid": 59969,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116752384,
+                  "rssMb": 111.34,
+                  "physFootprintBytes": 208208904,
+                  "physFootprintMb": 198.56,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 168640512,
+                  "rssMb": 160.83,
+                  "physFootprintBytes": 74204408,
+                  "physFootprintMb": 70.77,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 152616960,
+                  "rssMb": 145.55,
+                  "physFootprintBytes": 68912424,
+                  "physFootprintMb": 65.72,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "afterHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.48,
+                "uiPhysFootprintMb": 108.34,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.48,
+                "desktopTotalPhysFootprintMb": 108.34,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 160.92,
+                "serverPhysFootprintMb": 70.88,
+                "runnerRssMb": 145.56,
+                "runnerPhysFootprintMb": 65.74
+              },
+              "totalWithBackend": {
+                "rssMb": 417.97,
+                "physFootprintMb": 244.96
+              },
+              "processes": [
+                {
+                  "pid": 59969,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116899840,
+                  "rssMb": 111.48,
+                  "physFootprintBytes": 113607688,
+                  "physFootprintMb": 108.34,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 168738816,
+                  "rssMb": 160.92,
+                  "physFootprintBytes": 74319096,
+                  "physFootprintMb": 70.88,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 152633344,
+                  "rssMb": 145.56,
+                  "physFootprintBytes": 68928808,
+                  "physFootprintMb": 65.74,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "deltaClientRssMb": 0.14,
+            "deltaClientPhysFootprintMb": -90.22
+          }
+        }
+      },
+      {
+        "run": 8,
+        "pid": 60898,
+        "relaunchPid": 62172,
+        "fixedPty": {
+          "ptyId": "bench-pty-fixed-01",
+          "runnerPid": 55930,
+          "gpuiReportedPid": 55930,
+          "relaunchReportedPid": 55930,
+          "attached": true
+        },
+        "timingsMs": {
+          "windowOpenMs": 78.58,
+          "taskListReadyMs": 110.56,
+          "ptyAttachedMs": 139.2,
+          "terminalFirstOutputMs": 139.52,
+          "terminalInputEchoMs": 16.58,
+          "largeDiffOpenMs": 318.35,
+          "wallToReadyMs": 333.71,
+          "relaunchRestoreMs": 329.29
+        },
+        "diff": {
+          "fileCount": 20,
+          "lineCount": 5460,
+          "snapshotSeq": 4
+        },
+        "memory": {
+          "activeWorkspace": {
+            "os": "macos",
+            "metricsSource": {
+              "rss": "ps -axo rss=",
+              "physFootprint": "/usr/bin/footprint -f bytes"
+            },
+            "client": {
+              "uiMainRssMb": 0,
+              "uiMainPhysFootprintMb": null,
+              "uiRendererRssMb": 0,
+              "uiRendererPhysFootprintMb": null,
+              "uiRssMb": 111.41,
+              "uiPhysFootprintMb": 198.63,
+              "gpuRssMb": 0,
+              "gpuPhysFootprintMb": 0,
+              "utilityAndOtherRssMb": 0,
+              "utilityAndOtherPhysFootprintMb": 0,
+              "desktopTotalRssMb": 111.41,
+              "desktopTotalPhysFootprintMb": 198.63,
+              "processCount": 1
+            },
+            "backend": {
+              "serverRssMb": 162.63,
+              "serverPhysFootprintMb": 72.55,
+              "runnerRssMb": 146,
+              "runnerPhysFootprintMb": 66.91
+            },
+            "totalWithBackend": {
+              "rssMb": 420.03,
+              "physFootprintMb": 338.08
+            },
+            "processes": [
+              {
+                "pid": 60898,
+                "ppid": 55502,
+                "role": "ui",
+                "rssBytes": 116817920,
+                "rssMb": 111.41,
+                "physFootprintBytes": 208274440,
+                "physFootprintMb": 198.63,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+              },
+              {
+                "pid": 55856,
+                "ppid": 55502,
+                "role": "server",
+                "rssBytes": 170524672,
+                "rssMb": 162.63,
+                "physFootprintBytes": 76072184,
+                "physFootprintMb": 72.55,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              },
+              {
+                "pid": 55887,
+                "ppid": 55856,
+                "role": "runner",
+                "rssBytes": 153092096,
+                "rssMb": 146,
+                "physFootprintBytes": 70157608,
+                "physFootprintMb": 66.91,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              }
+            ]
+          },
+          "hideDwell": {
+            "actualDwellMs": 5001.09,
+            "hideAttempt": {
+              "osHideSucceeded": true,
+              "method": "osascript_system_events"
+            },
+            "beforeHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.41,
+                "uiPhysFootprintMb": 198.63,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.41,
+                "desktopTotalPhysFootprintMb": 198.63,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 162.63,
+                "serverPhysFootprintMb": 72.55,
+                "runnerRssMb": 146,
+                "runnerPhysFootprintMb": 66.91
+              },
+              "totalWithBackend": {
+                "rssMb": 420.03,
+                "physFootprintMb": 338.08
+              },
+              "processes": [
+                {
+                  "pid": 60898,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116817920,
+                  "rssMb": 111.41,
+                  "physFootprintBytes": 208274440,
+                  "physFootprintMb": 198.63,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 170524672,
+                  "rssMb": 162.63,
+                  "physFootprintBytes": 76072184,
+                  "physFootprintMb": 72.55,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 153092096,
+                  "rssMb": 146,
+                  "physFootprintBytes": 70157608,
+                  "physFootprintMb": 66.91,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "afterHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.53,
+                "uiPhysFootprintMb": 108.39,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.53,
+                "desktopTotalPhysFootprintMb": 108.39,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 162.52,
+                "serverPhysFootprintMb": 72.38,
+                "runnerRssMb": 146,
+                "runnerPhysFootprintMb": 66.91
+              },
+              "totalWithBackend": {
+                "rssMb": 420.05,
+                "physFootprintMb": 247.68
+              },
+              "processes": [
+                {
+                  "pid": 60898,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116948992,
+                  "rssMb": 111.53,
+                  "physFootprintBytes": 113656840,
+                  "physFootprintMb": 108.39,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 170409984,
+                  "rssMb": 162.52,
+                  "physFootprintBytes": 75891960,
+                  "physFootprintMb": 72.38,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 153092096,
+                  "rssMb": 146,
+                  "physFootprintBytes": 70157608,
+                  "physFootprintMb": 66.91,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "deltaClientRssMb": 0.12,
+            "deltaClientPhysFootprintMb": -90.24
+          }
+        }
+      },
+      {
+        "run": 9,
+        "pid": 62311,
+        "relaunchPid": 63267,
+        "fixedPty": {
+          "ptyId": "bench-pty-fixed-01",
+          "runnerPid": 55930,
+          "gpuiReportedPid": 55930,
+          "relaunchReportedPid": 55930,
+          "attached": true
+        },
+        "timingsMs": {
+          "windowOpenMs": 81.5,
+          "taskListReadyMs": 116.32,
+          "ptyAttachedMs": 145.01,
+          "terminalFirstOutputMs": 145.31,
+          "terminalInputEchoMs": 18.72,
+          "largeDiffOpenMs": 306.46,
+          "wallToReadyMs": 325.69,
+          "relaunchRestoreMs": 348.81
+        },
+        "diff": {
+          "fileCount": 20,
+          "lineCount": 5460,
+          "snapshotSeq": 4
+        },
+        "memory": {
+          "activeWorkspace": {
+            "os": "macos",
+            "metricsSource": {
+              "rss": "ps -axo rss=",
+              "physFootprint": "/usr/bin/footprint -f bytes"
+            },
+            "client": {
+              "uiMainRssMb": 0,
+              "uiMainPhysFootprintMb": null,
+              "uiRendererRssMb": 0,
+              "uiRendererPhysFootprintMb": null,
+              "uiRssMb": 111.02,
+              "uiPhysFootprintMb": 198.22,
+              "gpuRssMb": 0,
+              "gpuPhysFootprintMb": 0,
+              "utilityAndOtherRssMb": 0,
+              "utilityAndOtherPhysFootprintMb": 0,
+              "desktopTotalRssMb": 111.02,
+              "desktopTotalPhysFootprintMb": 198.22,
+              "processCount": 1
+            },
+            "backend": {
+              "serverRssMb": 164.06,
+              "serverPhysFootprintMb": 73.92,
+              "runnerRssMb": 146.36,
+              "runnerPhysFootprintMb": 67.64
+            },
+            "totalWithBackend": {
+              "rssMb": 421.44,
+              "physFootprintMb": 339.78
+            },
+            "processes": [
+              {
+                "pid": 62311,
+                "ppid": 55502,
+                "role": "ui",
+                "rssBytes": 116408320,
+                "rssMb": 111.02,
+                "physFootprintBytes": 207848456,
+                "physFootprintMb": 198.22,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+              },
+              {
+                "pid": 55856,
+                "ppid": 55502,
+                "role": "server",
+                "rssBytes": 172032000,
+                "rssMb": 164.06,
+                "physFootprintBytes": 77513976,
+                "physFootprintMb": 73.92,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              },
+              {
+                "pid": 55887,
+                "ppid": 55856,
+                "role": "runner",
+                "rssBytes": 153468928,
+                "rssMb": 146.36,
+                "physFootprintBytes": 70927656,
+                "physFootprintMb": 67.64,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              }
+            ]
+          },
+          "hideDwell": {
+            "actualDwellMs": 5000.4,
+            "hideAttempt": {
+              "osHideSucceeded": true,
+              "method": "osascript_system_events"
+            },
+            "beforeHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.02,
+                "uiPhysFootprintMb": 198.22,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.02,
+                "desktopTotalPhysFootprintMb": 198.22,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 164.06,
+                "serverPhysFootprintMb": 73.92,
+                "runnerRssMb": 146.36,
+                "runnerPhysFootprintMb": 67.64
+              },
+              "totalWithBackend": {
+                "rssMb": 421.44,
+                "physFootprintMb": 339.78
+              },
+              "processes": [
+                {
+                  "pid": 62311,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 116408320,
+                  "rssMb": 111.02,
+                  "physFootprintBytes": 207848456,
+                  "physFootprintMb": 198.22,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 172032000,
+                  "rssMb": 164.06,
+                  "physFootprintBytes": 77513976,
+                  "physFootprintMb": 73.92,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 153468928,
+                  "rssMb": 146.36,
+                  "physFootprintBytes": 70927656,
+                  "physFootprintMb": 67.64,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "afterHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 111.86,
+                "uiPhysFootprintMb": 108.7,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 111.86,
+                "desktopTotalPhysFootprintMb": 108.7,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 164.13,
+                "serverPhysFootprintMb": 73.95,
+                "runnerRssMb": 146.36,
+                "runnerPhysFootprintMb": 67.64
+              },
+              "totalWithBackend": {
+                "rssMb": 422.34,
+                "physFootprintMb": 250.3
+              },
+              "processes": [
+                {
+                  "pid": 62311,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 117293056,
+                  "rssMb": 111.86,
+                  "physFootprintBytes": 113984520,
+                  "physFootprintMb": 108.7,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 172097536,
+                  "rssMb": 164.13,
+                  "physFootprintBytes": 77546744,
+                  "physFootprintMb": 73.95,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 153468928,
+                  "rssMb": 146.36,
+                  "physFootprintBytes": 70927656,
+                  "physFootprintMb": 67.64,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "deltaClientRssMb": 0.84,
+            "deltaClientPhysFootprintMb": -89.52
+          }
+        }
+      },
+      {
+        "run": 10,
+        "pid": 63304,
+        "relaunchPid": 63470,
+        "fixedPty": {
+          "ptyId": "bench-pty-fixed-01",
+          "runnerPid": 55930,
+          "gpuiReportedPid": 55930,
+          "relaunchReportedPid": 55930,
+          "attached": true
+        },
+        "timingsMs": {
+          "windowOpenMs": 84.67,
+          "taskListReadyMs": 141.96,
+          "ptyAttachedMs": 143.58,
+          "terminalFirstOutputMs": 143.72,
+          "terminalInputEchoMs": 18.37,
+          "largeDiffOpenMs": 304.33,
+          "wallToReadyMs": 314.31,
+          "relaunchRestoreMs": 345.46
+        },
+        "diff": {
+          "fileCount": 20,
+          "lineCount": 5460,
+          "snapshotSeq": 4
+        },
+        "memory": {
+          "activeWorkspace": {
+            "os": "macos",
+            "metricsSource": {
+              "rss": "ps -axo rss=",
+              "physFootprint": "/usr/bin/footprint -f bytes"
+            },
+            "client": {
+              "uiMainRssMb": 0,
+              "uiMainPhysFootprintMb": null,
+              "uiRendererRssMb": 0,
+              "uiRendererPhysFootprintMb": null,
+              "uiRssMb": 112.59,
+              "uiPhysFootprintMb": 199.8,
+              "gpuRssMb": 0,
+              "gpuPhysFootprintMb": 0,
+              "utilityAndOtherRssMb": 0,
+              "utilityAndOtherPhysFootprintMb": 0,
+              "desktopTotalRssMb": 112.59,
+              "desktopTotalPhysFootprintMb": 199.8,
+              "processCount": 1
+            },
+            "backend": {
+              "serverRssMb": 164.16,
+              "serverPhysFootprintMb": 73.92,
+              "runnerRssMb": 147.19,
+              "runnerPhysFootprintMb": 68.45
+            },
+            "totalWithBackend": {
+              "rssMb": 423.94,
+              "physFootprintMb": 342.18
+            },
+            "processes": [
+              {
+                "pid": 63304,
+                "ppid": 55502,
+                "role": "ui",
+                "rssBytes": 118063104,
+                "rssMb": 112.59,
+                "physFootprintBytes": 209503240,
+                "physFootprintMb": 199.8,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+              },
+              {
+                "pid": 55856,
+                "ppid": 55502,
+                "role": "server",
+                "rssBytes": 172130304,
+                "rssMb": 164.16,
+                "physFootprintBytes": 77513976,
+                "physFootprintMb": 73.92,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              },
+              {
+                "pid": 55887,
+                "ppid": 55856,
+                "role": "runner",
+                "rssBytes": 154337280,
+                "rssMb": 147.19,
+                "physFootprintBytes": 71779624,
+                "physFootprintMb": 68.45,
+                "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+              }
+            ]
+          },
+          "hideDwell": {
+            "actualDwellMs": 5002.14,
+            "hideAttempt": {
+              "osHideSucceeded": true,
+              "method": "osascript_system_events"
+            },
+            "beforeHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 112.59,
+                "uiPhysFootprintMb": 199.8,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 112.59,
+                "desktopTotalPhysFootprintMb": 199.8,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 164.16,
+                "serverPhysFootprintMb": 73.92,
+                "runnerRssMb": 147.19,
+                "runnerPhysFootprintMb": 68.45
+              },
+              "totalWithBackend": {
+                "rssMb": 423.94,
+                "physFootprintMb": 342.18
+              },
+              "processes": [
+                {
+                  "pid": 63304,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 118063104,
+                  "rssMb": 112.59,
+                  "physFootprintBytes": 209503240,
+                  "physFootprintMb": 199.8,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 172130304,
+                  "rssMb": 164.16,
+                  "physFootprintBytes": 77513976,
+                  "physFootprintMb": 73.92,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 154337280,
+                  "rssMb": 147.19,
+                  "physFootprintBytes": 71779624,
+                  "physFootprintMb": 68.45,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "afterHide": {
+              "os": "macos",
+              "metricsSource": {
+                "rss": "ps -axo rss=",
+                "physFootprint": "/usr/bin/footprint -f bytes"
+              },
+              "client": {
+                "uiMainRssMb": 0,
+                "uiMainPhysFootprintMb": null,
+                "uiRendererRssMb": 0,
+                "uiRendererPhysFootprintMb": null,
+                "uiRssMb": 112.77,
+                "uiPhysFootprintMb": 109.61,
+                "gpuRssMb": 0,
+                "gpuPhysFootprintMb": 0,
+                "utilityAndOtherRssMb": 0,
+                "utilityAndOtherPhysFootprintMb": 0,
+                "desktopTotalRssMb": 112.77,
+                "desktopTotalPhysFootprintMb": 109.61,
+                "processCount": 1
+              },
+              "backend": {
+                "serverRssMb": 163.27,
+                "serverPhysFootprintMb": 73.05,
+                "runnerRssMb": 147.19,
+                "runnerPhysFootprintMb": 68.45
+              },
+              "totalWithBackend": {
+                "rssMb": 423.22,
+                "physFootprintMb": 251.11
+              },
+              "processes": [
+                {
+                  "pid": 63304,
+                  "ppid": 55502,
+                  "role": "ui",
+                  "rssBytes": 118243328,
+                  "rssMb": 112.77,
+                  "physFootprintBytes": 114934792,
+                  "physFootprintMb": 109.61,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui --url http://127.0.0.1:57687 --token-file /private/var/folders/81/308ppjhd4_175x6vnb"
+                },
+                {
+                  "pid": 55856,
+                  "ppid": 55502,
+                  "role": "server",
+                  "rssBytes": 171196416,
+                  "rssMb": 163.27,
+                  "physFootprintBytes": 76596472,
+                  "physFootprintMb": 73.05,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                },
+                {
+                  "pid": 55887,
+                  "ppid": 55856,
+                  "role": "runner",
+                  "rssBytes": 154337280,
+                  "rssMb": 147.19,
+                  "physFootprintBytes": 71779624,
+                  "physFootprintMb": 68.45,
+                  "command": "/Users/namdoo/Developer/Aiproject/agentflow-desk/app/node_modules/.pnpm/electron@45.2.3/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron /Users/namdoo/Developer/Aipr"
+                }
+              ]
+            },
+            "deltaClientRssMb": 0.18,
+            "deltaClientPhysFootprintMb": -90.19
+          }
+        }
+      }
+    ]
+  },
+  "p4V2NonRegression": {
+    "gpuiBinarySizeMb": 7.84,
+    "runs": 10,
+    "comparisons": {
+      "windowOpenMs": {
+        "p0": 268.81,
+        "p1": 81.74,
+        "p2": 91.51,
+        "p3": 123.08,
+        "p4": 85.46,
+        "p4VsP3DeltaPct": "-30.6%",
+        "p4VsP0DeltaPct": "-68.2%"
+      },
+      "taskListReadyMs": {
+        "p0": 446.3,
+        "p1": 134.31,
+        "p2": 142.51,
+        "p3": 194.99,
+        "p4": 144.74,
+        "p4VsP3DeltaPct": "-25.8%",
+        "p4VsP0DeltaPct": "-67.6%"
+      },
+      "largeDiffOpenMs": {
+        "p0": 1538.22,
+        "p1": 303.36,
+        "p2": 331.21,
+        "p3": 463.98,
+        "p4": 314.33,
+        "p4VsP3DeltaPct": "-32.3%",
+        "p4VsP0DeltaPct": "-79.6%"
+      },
+      "terminalFirstOutputMs": {
+        "p0": 911.67,
+        "p1": 135.43,
+        "p2": 150.36,
+        "p3": 200.05,
+        "p4": 149.94,
+        "p4VsP3DeltaPct": "-25%",
+        "p4VsP0DeltaPct": "-83.6%"
+      },
+      "terminalInputEchoMs": {
+        "p0": 58.52,
+        "p1": 17.7,
+        "p2": 17.02,
+        "p3": 18.15,
+        "p4": 18.55,
+        "p4VsP3DeltaPct": "+2.2%",
+        "p4VsP0DeltaPct": "-68.3%"
+      },
+      "desktopClientRssMb": {
+        "p0": 1245.61,
+        "p1": 106.71,
+        "p2": 107.64,
+        "p3": 110.64,
+        "p4": 111.21,
+        "p4VsP3DeltaPct": "+0.5%",
+        "p4VsP0DeltaPct": "-91.1%"
+      },
+      "desktopClientPhysFootprintMb": {
+        "p0": 1246.74,
+        "p1": 192.92,
+        "p2": 196.58,
+        "p3": 198.51,
+        "p4": 198.41,
+        "p4VsP3DeltaPct": "-0.1%",
+        "p4VsP0DeltaPct": "-84.1%"
+      }
+    }
+  },
+  "p4V2E2e": {
+    "schemaVersion": "desk-p3-e2e/1",
+    "capturedAt": "2026-11-26T11:16:21.159Z",
+    "gpuiBinary": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui",
+    "appBinary": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/dist/AgentFlow Desk GPUI.app/Contents/MacOS/desk-gpui",
+    "passed": true,
+    "zeroFlagInboxAndPty": {
+      "passed": true,
+      "report": {
+        "pid": 54811,
+        "auto_discovered": true,
+        "window_open_ms": 96.695875,
+        "task_list_ready_ms": 165.242583,
+        "thread_loaded_ms": 170.613708,
+        "thread_item_count": 2,
+        "inbox_open_count": 2,
+        "pty_attached_ms": 166.73950000000002,
+        "pty_id": "bench-pty-fixed-01",
+        "pty_pid": 54805,
+        "pty_attached": true,
+        "first_pty_output_ms": 166.883833,
+        "pty_marker_seen": true,
+        "terminal_tab_count": 1,
+        "diff_loaded_ms": 397.119708,
+        "diff_file_count": 20,
+        "diff_line_count": 5460,
+        "snapshot_seq": 4
+      }
+    },
+    "newSessionAndInboxDismiss": {
+      "passed": true,
+      "beforeSessions": 6,
+      "afterSessions": 7,
+      "createdSessionId": "44059271-49be-47c5-b54c-d675f2e880cf",
+      "createdSessionVisible": true,
+      "beforeInbox": 2,
+      "afterInbox": 1,
+      "dismissResponse": {
+        "dismissed": 1,
+        "ids": [
+          "bench-inbox-notice-01"
+        ],
+        "kept": 0
+      },
+      "gpuiAfterDismissReport": {
+        "pid": 54891,
+        "auto_discovered": true,
+        "window_open_ms": 107.119959,
+        "task_list_ready_ms": 141.354167,
+        "thread_loaded_ms": 143.1285,
+        "thread_item_count": 2,
+        "inbox_open_count": 1,
+        "pty_attached_ms": null,
+        "pty_id": null,
+        "pty_pid": null,
+        "pty_attached": null,
+        "first_pty_output_ms": null,
+        "pty_marker_seen": false,
+        "terminal_tab_count": 1,
+        "diff_loaded_ms": null,
+        "diff_file_count": 0,
+        "diff_line_count": 0,
+        "snapshot_seq": 12
+      }
+    },
+    "ptyReattach": {
+      "passed": true,
+      "ptyId": "bench-pty-fixed-01",
+      "runnerPtyPid": 54805,
+      "pid1": 54922,
+      "pid2": 54994,
+      "pid1Dead": true,
+      "scrollbackMarkerCounts": {
+        "preCloseOutputLineCount": 1,
+        "postCloseOutputLineCount": 1
+      },
+      "negativeInvalidPtyCheck": {
+        "passed": true,
+        "gpuiReport": {
+          "pid": 55064,
+          "auto_discovered": true,
+          "window_open_ms": 104.56866600000001,
+          "task_list_ready_ms": 170.925458,
+          "thread_loaded_ms": 173.623125,
+          "thread_item_count": 2,
+          "inbox_open_count": 1,
+          "pty_attached_ms": null,
+          "pty_id": null,
+          "pty_pid": null,
+          "pty_attached": null,
+          "first_pty_output_ms": null,
+          "pty_marker_seen": false,
+          "terminal_tab_count": 1,
+          "diff_loaded_ms": 417.0675,
+          "diff_file_count": 20,
+          "diff_line_count": 5460,
+          "snapshot_seq": 13
+        },
+        "runnerRejectedNonexistent": true
+      }
+    },
+    "macAppBundle": {
+      "passed": true,
+      "appBinary": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/dist/AgentFlow Desk GPUI.app/Contents/MacOS/desk-gpui",
+      "helpExitedZero": true,
+      "smokeReport": {
+        "pid": 55186,
+        "auto_discovered": true,
+        "window_open_ms": 103.796167,
+        "task_list_ready_ms": 162.381167,
+        "thread_loaded_ms": 167.001083,
+        "thread_item_count": 2,
+        "inbox_open_count": 1,
+        "pty_attached_ms": 163.956583,
+        "pty_id": "bench-pty-fixed-01",
+        "pty_pid": 54805,
+        "pty_attached": true,
+        "first_pty_output_ms": 164.10766700000002,
+        "pty_marker_seen": true,
+        "terminal_tab_count": 1,
+        "diff_loaded_ms": 393.754083,
         "diff_file_count": 20,
         "diff_line_count": 5460,
         "snapshot_seq": 13

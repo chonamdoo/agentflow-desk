@@ -62,6 +62,14 @@ public struct AgentFlowPalette: Sendable {
         return agents[clamped - 1]
     }
 
+    /// Status text colour that preserves WCAG >= 4.5:1 contrast (`idle` and light `needs` fall back to `fg2`).
+    public func badgeTextColor(for tone: StatusTone, isDark: Bool) -> Color {
+        if tone == .idle || (!isDark && tone == .needs) {
+            return fg2
+        }
+        return color(for: tone)
+    }
+
     public static let dark = AgentFlowPalette(
         bg: Color(red: 0.0282, green: 0.0369, blue: 0.0588),
         sunk: Color(red: 0.0156, green: 0.0211, blue: 0.0372),
@@ -184,6 +192,7 @@ public enum AgentFlowFont {
     public static let xxxs = Font.system(size: 10, weight: .semibold)
     public static let mono = Font.system(size: 12, weight: .regular, design: .monospaced)
     public static let monoSmall = Font.system(size: 11, weight: .medium, design: .monospaced)
+    public static let monoXxs = Font.system(size: 10, weight: .semibold, design: .monospaced)
 }
 
 public struct AchromaticPrimaryButtonStyle: ButtonStyle {
@@ -202,67 +211,125 @@ public struct AchromaticPrimaryButtonStyle: ButtonStyle {
             .frame(maxWidth: .infinity, minHeight: 44)
             .background(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .fill(palette.action.opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.35))
+                    .fill(palette.action.opacity(isEnabled ? (configuration.isPressed ? 0.88 : 1.0) : 0.36))
+            )
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.07),
+                radius: 2,
+                x: 0,
+                y: 1
             )
     }
 }
 
 public struct SurfaceSecondaryButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
 
     public init() {}
 
     public func makeBody(configuration: Configuration) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
         configuration.label
-            .font(AgentFlowFont.ui.weight(.medium))
+            .font(AgentFlowFont.ui.weight(.semibold))
             .foregroundStyle(palette.fg)
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, 9)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(
-                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .fill(configuration.isPressed ? palette.s3 : palette.s2)
+            .background(shape.fill(configuration.isPressed ? palette.s3 : palette.s2))
+            .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl))
+            .overlay(shape.strokeBorder(palette.line2, lineWidth: 1))
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.07),
+                radius: 2,
+                x: 0,
+                y: 1
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .strokeBorder(palette.line2, lineWidth: 1)
+            .opacity(isEnabled ? 1.0 : 0.36)
+    }
+}
+
+public struct DangerButtonStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+        configuration.label
+            .font(AgentFlowFont.ui.weight(.semibold))
+            .foregroundStyle(palette.failed)
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(shape.fill(palette.failed.opacity(configuration.isPressed ? 0.22 : 0.14)))
+            .overlay(shape.strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
+            .opacity(isEnabled ? 1.0 : 0.36)
+    }
+}
+
+public struct TopHighlightOverlay: View {
+    private let cornerRadius: CGFloat
+    private let color: Color
+
+    public init(cornerRadius: CGFloat, color: Color) {
+        self.cornerRadius = cornerRadius
+        self.color = color
+    }
+
+    public var body: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .strokeBorder(
+                LinearGradient(
+                    stops: [
+                        .init(color: color, location: 0.0),
+                        .init(color: color.opacity(0), location: 0.18),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 1
             )
+            .allowsHitTesting(false)
     }
 }
 
 public struct SurfaceCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     private let elevated: Bool
+    private let cornerRadius: CGFloat
 
-    public init(elevated: Bool = true) {
+    public init(elevated: Bool = true, cornerRadius: CGFloat = AgentFlowRadius.xl) {
         self.elevated = elevated
+        self.cornerRadius = cornerRadius
     }
 
     public func body(content: Content) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
-            .background(
-                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                    .fill(palette.s1)
-            )
-            .overlay(alignment: .top) {
+            .background(shape.fill(palette.s1))
+            .overlay {
                 if elevated {
-                    Rectangle()
-                        .fill(palette.hl)
-                        .frame(height: 1)
-                        .padding(.horizontal, AgentFlowRadius.lg)
+                    TopHighlightOverlay(cornerRadius: cornerRadius, color: palette.hl)
                 }
             }
-            .overlay(
-                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                    .strokeBorder(palette.line2, lineWidth: 1)
+            .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+            .shadow(
+                color: elevated ? Color.black.opacity(colorScheme == .dark ? 0.34 : 0.07) : .clear,
+                radius: elevated ? 2 : 0,
+                x: 0,
+                y: elevated ? 1 : 0
             )
     }
 }
 
 public extension View {
-    func agentFlowCard(elevated: Bool = true) -> some View {
-        modifier(SurfaceCardModifier(elevated: elevated))
+    func agentFlowCard(elevated: Bool = true, cornerRadius: CGFloat = AgentFlowRadius.xl) -> some View {
+        modifier(SurfaceCardModifier(elevated: elevated, cornerRadius: cornerRadius))
     }
 }

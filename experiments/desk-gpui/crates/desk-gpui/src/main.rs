@@ -8,6 +8,7 @@ mod inbox_pane;
 mod new_session_modal;
 mod task_pane;
 mod terminal;
+mod theme;
 mod thread_pane;
 
 use std::sync::{Arc, Mutex};
@@ -19,8 +20,8 @@ use desk_protocol::{
     ConnectionState, DeskState, DiffScope, InboxItemStatus, PtyEvent, StartSessionOutcome,
 };
 use gpui::{
-    App, Application, Bounds, Context, Entity, KeyBinding, ParentElement, Styled, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size,
+    App, Application, Bounds, Context, Entity, FontWeight, KeyBinding, ParentElement, Styled,
+    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::backend::{
@@ -33,8 +34,9 @@ use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::new_session_modal::{
     NewSessionModal, NewSessionPaste, ProjectOption, format_conflict_feedback,
 };
-use crate::task_pane::{TaskListPane, TaskRunItem, TaskSessionItem};
+use crate::task_pane::{TaskFilterPaste, TaskListPane, TaskRunItem, TaskSessionItem};
 use crate::terminal::{PasteClipboard, TerminalConnState, TerminalPane};
+use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style};
 use crate::thread_pane::{ComposerPaste, ThreadPane};
 
 actions!(
@@ -45,6 +47,8 @@ actions!(
         FocusTerminal,
         FocusDiff,
         FocusInbox,
+        FocusSearch,
+        ToggleTheme,
         OpenNewSession,
         CloseWindow,
         QuitApp
@@ -80,6 +84,7 @@ struct DeskApp {
     active_tab_id: Option<u64>,
     next_tab_id: u64,
     center_mode: CenterMode,
+    theme_mode: ThemeMode,
     backend: Arc<BackendController>,
     bench: Arc<Mutex<BenchTracker>>,
     active_session_id: Option<String>,
@@ -218,6 +223,7 @@ impl DeskApp {
             active_tab_id: None,
             next_tab_id: 1,
             center_mode,
+            theme_mode: ThemeMode::Dark,
             backend: backend.clone(),
             bench: bench.clone(),
             active_session_id: args.session_id.clone(),
@@ -297,9 +303,10 @@ impl DeskApp {
         let retry_pty_id = target_pty_id.clone();
         let retry_slot = slot_key.clone();
         let retry_sid = self.active_session_id.clone();
+        let theme_mode = self.theme_mode;
 
         let pane = cx.new(|cx| {
-            TerminalPane::new(
+            let mut pane = TerminalPane::new(
                 cx,
                 Arc::new(move |data| {
                     let _ = pty_input_tx.send(PtyCommand::Input { tab_id, data });
@@ -318,7 +325,9 @@ impl DeskApp {
                         });
                     }
                 }),
-            )
+            );
+            pane.theme_mode = theme_mode;
+            pane
         });
 
         self.terminal_tabs.push(TerminalTabEntry {
@@ -975,27 +984,67 @@ fn to_proto_scope(choice: DiffScopeChoice, turn_id: Option<String>) -> DiffScope
     }
 }
 
+impl DeskApp {
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme_mode = self.theme_mode.toggle();
+        let mode = self.theme_mode;
+        self.task_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.thread_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.inbox_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.diff_pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        self.new_session_modal.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+        for tab in &self.terminal_tabs {
+            tab.pane.update(cx, |p, cx| {
+                p.theme_mode = mode;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+}
+
 impl Render for DeskApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_modal_focus {
             self.pending_modal_focus = false;
             self.new_session_modal.read(cx).focus_handle.focus(window);
         }
+        let palette = ThemePalette::for_mode(self.theme_mode);
         let center_mode = self.center_mode;
         let active_tab_id = self.active_tab_id;
         let active_pane = self.active_tab().map(|t| t.pane.clone());
         let inbox_count = self.inbox_pane.read(cx).open_count();
+        let (action_bg, action_fg) = primary_action_style(palette, true);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let tab_bar_btn = |id: &'static str, label: String, active: bool, target: CenterMode| {
             div()
                 .id(id)
                 .px_2p5()
                 .py_1()
-                .rounded_sm()
+                .rounded_full()
                 .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
-                .bg(if active { rgb(0x264f78) } else { rgb(0x21262d) })
-                .text_color(if active { rgb(0xffffff) } else { rgb(0xc9d1d9) })
+                .bg(if active { action_bg } else { rgb(palette.s2) })
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_color(if active { action_fg } else { rgb(palette.fg2) })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.center_mode = target;
                     match target {
@@ -1023,11 +1072,11 @@ impl Render for DeskApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_2()
-                    .py_1()
-                    .bg(rgb(0x161b22))
+                    .px_3()
+                    .py_1p5()
+                    .bg(rgb(palette.s1))
                     .border_b_1()
-                    .border_color(rgb(0x2d333b))
+                    .border_color(rgba(palette.line))
                     .child(
                         div()
                             .flex()
@@ -1047,7 +1096,7 @@ impl Render for DeskApp {
                             ))
                             .child(tab_bar_btn(
                                 "mode-inbox",
-                                format!("Inbox ({inbox_count}) (Cmd+5)"),
+                                format!("대기함 ({inbox_count}) · Cmd+5"),
                                 center_mode == CenterMode::Inbox,
                                 CenterMode::Inbox,
                             )),
@@ -1056,17 +1105,19 @@ impl Render for DeskApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .id("new-terminal-btn")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x238636))
-                                    .hover(|s| s.bg(rgb(0x2ea043)))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
                                     .text_xs()
-                                    .text_color(rgb(0xffffff))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_new_terminal_tab(window, cx);
@@ -1077,13 +1128,14 @@ impl Render for DeskApp {
                                 d.child(
                                     div()
                                         .id("kill-pty-btn")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(rgb(0x3b181c))
-                                        .hover(|s| s.bg(rgb(0x5a2329)))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(danger_bg)
+                                        .border_1()
+                                        .border_color(danger_border)
                                         .text_xs()
-                                        .text_color(rgb(0xffb8b1))
+                                        .text_color(danger_fg)
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.kill_active_pty(cx);
@@ -1098,12 +1150,12 @@ impl Render for DeskApp {
             let mut pty_tabs = div()
                 .flex()
                 .items_center()
-                .gap_1()
-                .px_2()
+                .gap_1p5()
+                .px_3()
                 .py_1()
-                .bg(rgb(0x13171e))
+                .bg(rgb(palette.sunk))
                 .border_b_1()
-                .border_color(rgb(0x21262d))
+                .border_color(rgba(palette.line))
                 .overflow_hidden();
 
             for tab in &self.terminal_tabs {
@@ -1115,14 +1167,23 @@ impl Render for DeskApp {
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .px_2()
+                        .px_2p5()
                         .py_0p5()
-                        .rounded_sm()
+                        .rounded_md()
                         .text_xs()
+                        .font_family("Menlo")
                         .cursor_pointer()
-                        .bg(if is_active { rgb(0x1f2d3d) } else { rgb(0x161b22) })
+                        .bg(if is_active {
+                            rgb(palette.s2)
+                        } else {
+                            rgb(palette.s1)
+                        })
                         .border_1()
-                        .border_color(if is_active { rgb(0x539bf5) } else { rgb(0x2d333b) })
+                        .border_color(if is_active {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.active_tab_id = Some(tid);
                             if let Some(t) = this.active_tab() {
@@ -1130,12 +1191,20 @@ impl Render for DeskApp {
                             }
                             cx.notify();
                         }))
-                        .child(div().text_color(rgb(0xe6ebf2)).child(tab.label.clone()))
+                        .child(
+                            div()
+                                .text_color(if is_active {
+                                    rgb(palette.fg)
+                                } else {
+                                    rgb(palette.fg3)
+                                })
+                                .child(tab.label.clone()),
+                        )
                         .child(
                             div()
                                 .id(("pty-tab-close", tid as usize))
-                                .text_color(rgb(0x8b949e))
-                                .hover(|s| s.text_color(rgb(0xffb8b1)))
+                                .text_color(rgb(palette.fg4))
+                                .hover(|s| s.text_color(danger_fg))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.detach_terminal_tab(tid, cx);
@@ -1166,6 +1235,9 @@ impl Render for DeskApp {
         let mut root = div()
             .id("desk-app-root")
             .on_action(cx.listener(|this, _: &FocusTasks, window, cx| {
+                this.task_pane.update(cx, |p, _| {
+                    p.filter_focused = false;
+                });
                 this.task_pane.read(cx).focus_handle.focus(window);
             }))
             .on_action(cx.listener(|this, _: &FocusThread, window, cx| {
@@ -1188,6 +1260,14 @@ impl Render for DeskApp {
                 this.inbox_pane.read(cx).focus_handle.focus(window);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.task_pane.update(cx, |p, cx| {
+                    p.focus_filter(window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
+                this.toggle_theme(cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenNewSession, window, cx| {
                 this.open_new_session_modal(window, cx);
             }))
@@ -1201,36 +1281,72 @@ impl Render for DeskApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x0d1117))
-            .text_color(rgb(0xe6ebf2))
+            .bg(rgb(palette.bg))
+            .text_color(rgb(palette.fg))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .px_3()
-                    .py_1p5()
-                    .bg(rgb(0x161b22))
+                    .py_2()
+                    .bg(rgb(palette.s1))
                     .border_b_1()
-                    .border_color(rgb(0x2d333b))
+                    .border_color(rgba(palette.line))
                     .text_xs()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(div().text_color(rgb(0xf0f6fc)).child("AgentFlow Desk (GPUI)"))
+                            .gap_2p5()
                             .child(
                                 div()
-                                    .text_color(rgb(0x79c0ff))
+                                    .size(px(22.0))
+                                    .rounded_md()
+                                    .bg(rgb(0x0b0d12))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.ember))
+                                    .child("A"),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("AgentFlow Desk"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.fg3))
+                                    .child("v2.0"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.running))
                                     .child(self.server_label.clone()),
                             )
                             .child(
-                                div().text_color(rgb(0x768390)).child(
-                                    self.active_session_id
-                                        .clone()
-                                        .unwrap_or_else(|| "no session".to_string()),
-                                ),
+                                div()
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.fg3))
+                                    .child(
+                                        self.active_session_id
+                                            .clone()
+                                            .unwrap_or_else(|| "no session".to_string()),
+                                    ),
                             ),
                     )
                     .child(
@@ -1241,36 +1357,60 @@ impl Render for DeskApp {
                             .child(
                                 div()
                                     .id("topbar-inbox-pill")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .bg(if inbox_count > 0 {
-                                        rgb(0x3a2f1d)
+                                        palette.tint_bg(palette.needs)
                                     } else {
-                                        rgb(0x21262d)
+                                        rgb(palette.s2)
+                                    })
+                                    .border_1()
+                                    .border_color(if inbox_count > 0 {
+                                        palette.tint_border(palette.needs)
+                                    } else {
+                                        rgba(palette.line)
                                     })
                                     .text_color(if inbox_count > 0 {
-                                        rgb(0xe3b341)
+                                        rgb(palette.needs)
                                     } else {
-                                        rgb(0x8b949e)
+                                        rgb(palette.fg3)
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.center_mode = CenterMode::Inbox;
                                         this.inbox_pane.read(cx).focus_handle.focus(window);
                                         cx.notify();
                                     }))
-                                    .child(format!("Inbox ({inbox_count})")),
+                                    .child(format!("◉ 대기함 ({inbox_count})")),
+                            )
+                            .child(
+                                div()
+                                    .id("topbar-theme-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(rgb(palette.s2))
+                                    .border_t_1()
+                                    .border_b_1()
+                                    .border_color(rgba(palette.hl))
+                                    .text_color(rgb(palette.fg2))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_theme(cx);
+                                    }))
+                                    .child(format!("◐ {} (⌘⇧T)", self.theme_mode.label())),
                             )
                             .child(
                                 div()
                                     .id("topbar-new-session-btn")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
                                     .cursor_pointer()
-                                    .bg(rgb(0x238636))
-                                    .text_color(rgb(0xffffff))
+                                    .bg(action_bg)
+                                    .text_color(action_fg)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_new_session_modal(window, cx);
                                     }))
@@ -1278,8 +1418,9 @@ impl Render for DeskApp {
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(0x8b949e))
-                                    .child("Cmd+1..5 Panes · Cmd+N New"),
+                                    .font_family("Menlo")
+                                    .text_color(rgb(palette.fg4))
+                                    .child("⌘1..5 · ⌘K · ⌘N"),
                             ),
                     ),
             );
@@ -1292,13 +1433,13 @@ impl Render for DeskApp {
                     .justify_between()
                     .px_3()
                     .py_2()
-                    .bg(rgb(0x3b181c))
+                    .bg(danger_bg)
                     .border_b_1()
-                    .border_color(rgb(0xf47067))
+                    .border_color(danger_border)
                     .text_xs()
                     .child(
                         div()
-                            .text_color(rgb(0xffb8b1))
+                            .text_color(danger_fg)
                             .child(format!("No running Desk server found: {err}")),
                     )
                     .child(
@@ -1306,10 +1447,10 @@ impl Render for DeskApp {
                             .id("retry-server-btn")
                             .px_2p5()
                             .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x5a2329))
-                            .hover(|s| s.bg(rgb(0x742d35)))
-                            .text_color(rgb(0xffffff))
+                            .rounded_md()
+                            .bg(action_bg)
+                            .text_color(action_fg)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.server_error = None;
@@ -1328,7 +1469,7 @@ impl Render for DeskApp {
                 .flex_row()
                 .size_full()
                 .overflow_hidden()
-                .child(div().w(px(280.0)).h_full().child(self.task_pane.clone()))
+                .child(div().w(px(292.0)).h_full().child(self.task_pane.clone()))
                 .child(center)
                 .child(div().w(px(460.0)).h_full().child(self.diff_pane.clone())),
         );
@@ -1338,7 +1479,7 @@ impl Render for DeskApp {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x00000099))
+                    .bg(rgba(palette.scrim))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1402,12 +1543,15 @@ fn main() -> Result<()> {
             KeyBinding::new("cmd-3", FocusTerminal, None),
             KeyBinding::new("cmd-4", FocusDiff, None),
             KeyBinding::new("cmd-5", FocusInbox, None),
+            KeyBinding::new("cmd-k", FocusSearch, None),
+            KeyBinding::new("cmd-shift-t", ToggleTheme, None),
             KeyBinding::new("cmd-n", OpenNewSession, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("cmd-v", PasteClipboard, Some("TerminalPane")),
             KeyBinding::new("cmd-v", ComposerPaste, Some("ThreadPane")),
             KeyBinding::new("cmd-v", NewSessionPaste, Some("NewSessionModal")),
+            KeyBinding::new("cmd-v", TaskFilterPaste, Some("TaskListPane")),
         ]);
 
         let backend_close = backend_for_quit.clone();

@@ -3,8 +3,13 @@ use std::sync::Arc;
 
 use gpui::{
     App, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Styled, UniformListScrollHandle, Window, div, prelude::*, px, rgb,
+    ParentElement, Styled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, rgba,
     uniform_list,
+};
+
+use crate::theme::{
+    ThemeMode, ThemePalette, badge_for_inbox_kind, danger_pill_colors, panel_border,
+    primary_action_style, status_badge,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +56,7 @@ pub type JumpSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
 
 pub struct InboxPane {
     pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
     pub open_items: Vec<InboxItemView>,
     pub error_message: Option<String>,
     pub busy_item_id: Option<String>,
@@ -69,6 +75,7 @@ impl InboxPane {
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
             open_items: Vec::new(),
             error_message: None,
             busy_item_id: None,
@@ -98,7 +105,9 @@ impl Focusable for InboxPane {
 impl Render for InboxPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        let palette = ThemePalette::for_mode(self.theme_mode);
         let count = self.open_items.len();
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let mut root = div()
             .id("inbox-pane")
@@ -113,13 +122,9 @@ impl Render for InboxPane {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x101318))
+            .bg(rgb(palette.bg))
             .border_1()
-            .border_color(if is_focused {
-                rgb(0x539bf5)
-            } else {
-                rgb(0x2d333b)
-            })
+            .border_color(panel_border(palette, is_focused))
             .child(
                 div()
                     .flex()
@@ -127,20 +132,30 @@ impl Render for InboxPane {
                     .justify_between()
                     .px_3()
                     .py_2()
-                    .bg(rgb(0x161b22))
+                    .bg(rgb(palette.s1))
                     .border_b_1()
-                    .border_color(rgb(0x2d333b))
+                    .border_color(rgba(palette.line))
                     .text_xs()
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf0f6fc))
-                            .child(format!("Inbox ({count} open)")),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(format!("대기함 · Inbox ({count} open)")),
+                            ),
                     )
                     .child(
                         div()
-                            .text_color(rgb(0x8b949e))
-                            .child("af: items are read-only"),
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(rgba(palette.line))
+                            .text_color(rgb(palette.fg3))
+                            .child("af: read-only"),
                     ),
             );
 
@@ -148,10 +163,12 @@ impl Render for InboxPane {
             root = root.child(
                 div()
                     .px_3()
-                    .py_1()
-                    .bg(rgb(0x3b181c))
+                    .py_1p5()
+                    .bg(danger_bg)
+                    .border_b_1()
+                    .border_color(danger_border)
                     .text_xs()
-                    .text_color(rgb(0xffb8b1))
+                    .text_color(danger_fg)
                     .child(err.clone()),
             );
         }
@@ -164,13 +181,13 @@ impl Render for InboxPane {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(rgb(0x768390))
-                    .child("Inbox zero"),
+                    .text_color(rgb(palette.fg3))
+                    .child("기다리는 결정이 없습니다 · Inbox zero"),
             );
         }
 
         root.child(
-            div().flex_1().size_full().child(
+            div().flex_1().size_full().px_3().py_2().child(
                 uniform_list(
                     "inbox-items-list",
                     count,
@@ -180,7 +197,7 @@ impl Render for InboxPane {
                             let Some(item) = this.open_items.get(ix).cloned() else {
                                 continue;
                             };
-                            rows.push(render_inbox_row(ix, item, this, cx));
+                            rows.push(render_inbox_row(ix, item, this, palette, cx));
                         }
                         rows
                     }),
@@ -196,6 +213,7 @@ fn render_inbox_row(
     ix: usize,
     item: InboxItemView,
     pane: &InboxPane,
+    palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let is_busy = pane.busy_item_id.as_deref() == Some(item.id.as_str());
@@ -204,168 +222,162 @@ fn render_inbox_row(
     let can_dismiss = item.can_dismiss() && !is_busy;
     let session_id = item.session_id.clone();
 
-    let kind_bg = if item.is_approval() {
-        rgb(0x3a2f1d)
-    } else if af_managed {
-        rgb(0x262c36)
+    let spec = badge_for_inbox_kind(&item.kind, af_managed);
+    let card_border = if !af_managed && item.is_approval() {
+        palette.tint_border(palette.needs)
     } else {
-        rgb(0x1f2d3d)
+        rgba(palette.line)
     };
-    let kind_fg = if item.is_approval() {
-        rgb(0xe3b341)
-    } else if af_managed {
-        rgb(0xd2a8ff)
-    } else {
-        rgb(0x79c0ff)
-    };
+    let (action_bg, action_fg) = primary_action_style(palette, true);
+    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
     let item_for_approve = item.clone();
     let item_for_deny = item.clone();
     let id_for_dismiss = item.id.clone();
 
     div()
-        .id(("inbox-row", ix))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .h(px(86.0))
+        .id(("inbox-row-wrap", ix))
+        .h(px(94.0))
+        .w_full()
+        .pb(px(6.0))
         .overflow_hidden()
-        .border_b_1()
-        .border_color(rgb(0x21262d))
-        .bg(rgb(0x12161d))
-        .text_xs()
         .child(
             div()
+                .id(("inbox-row", ix))
                 .flex()
-                .items_center()
+                .flex_col()
                 .justify_between()
-                .gap_2()
+                .h_full()
+                .w_full()
+                .overflow_hidden()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(card_border)
+                .text_xs()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .overflow_hidden()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(kind_bg)
-                                .text_color(kind_fg)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(item.kind.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(0x8b949e))
-                                .child(item.priority.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xf0f6fc))
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap_2()
                                 .overflow_hidden()
-                                .child(item.title.clone()),
+                                .child(status_badge(palette, spec))
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_color(rgb(palette.fg3))
+                                        .child(item.priority.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(item.title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when_some(session_id, |d, sid| {
+                                    d.child(
+                                        div()
+                                            .id(("inbox-jump", ix))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(rgb(palette.s2))
+                                            .border_1()
+                                            .border_color(rgba(palette.line2))
+                                            .text_color(rgb(palette.fg2))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                (this.on_jump_session)(sid.clone());
+                                            }))
+                                            .child("Session"),
+                                    )
+                                })
+                                .when(can_decide, |d| {
+                                    d.child(
+                                        div()
+                                            .id(("inbox-approve", ix))
+                                            .px_2p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(action_bg)
+                                            .text_color(action_fg)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.busy_item_id =
+                                                    Some(item_for_approve.id.clone());
+                                                (this.on_decide)(item_for_approve.clone(), true);
+                                                cx.notify();
+                                            }))
+                                            .child("Approve"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("inbox-deny", ix))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(danger_bg)
+                                            .border_1()
+                                            .border_color(danger_border)
+                                            .text_color(danger_fg)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.busy_item_id = Some(item_for_deny.id.clone());
+                                                (this.on_decide)(item_for_deny.clone(), false);
+                                                cx.notify();
+                                            }))
+                                            .child("Deny"),
+                                    )
+                                })
+                                .when(can_dismiss, |d| {
+                                    d.child(
+                                        div()
+                                            .id(("inbox-dismiss", ix))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(rgb(palette.s2))
+                                            .border_1()
+                                            .border_color(rgba(palette.line))
+                                            .text_color(rgb(palette.fg3))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.busy_item_id = Some(id_for_dismiss.clone());
+                                                (this.on_dismiss)(id_for_dismiss.clone());
+                                                cx.notify();
+                                            }))
+                                            .child("Dismiss"),
+                                    )
+                                }),
                         ),
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .when(af_managed, |d| {
-                            d.child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x262c36))
-                                    .text_color(rgb(0xd2a8ff))
-                                    .child("af: read-only"),
-                            )
-                        })
-                        .when_some(session_id, |d, sid| {
-                            d.child(
-                                div()
-                                    .id(("inbox-jump", ix))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x21262d))
-                                    .hover(|s| s.bg(rgb(0x30363d)))
-                                    .text_color(rgb(0x79c0ff))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        (this.on_jump_session)(sid.clone());
-                                    }))
-                                    .child("Session"),
-                            )
-                        })
-                        .when(can_decide, |d| {
-                            d.child(
-                                div()
-                                    .id(("inbox-approve", ix))
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x238636))
-                                    .hover(|s| s.bg(rgb(0x2ea043)))
-                                    .text_color(rgb(0xffffff))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.busy_item_id = Some(item_for_approve.id.clone());
-                                        (this.on_decide)(item_for_approve.clone(), true);
-                                        cx.notify();
-                                    }))
-                                    .child("Approve"),
-                            )
-                            .child(
-                                div()
-                                    .id(("inbox-deny", ix))
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x5a2329))
-                                    .hover(|s| s.bg(rgb(0x742d35)))
-                                    .text_color(rgb(0xffb8b1))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.busy_item_id = Some(item_for_deny.id.clone());
-                                        (this.on_decide)(item_for_deny.clone(), false);
-                                        cx.notify();
-                                    }))
-                                    .child("Deny"),
-                            )
-                        })
-                        .when(can_dismiss, |d| {
-                            d.child(
-                                div()
-                                    .id(("inbox-dismiss", ix))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(rgb(0x21262d))
-                                    .hover(|s| s.bg(rgb(0x30363d)))
-                                    .text_color(rgb(0xc9d1d9))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.busy_item_id = Some(id_for_dismiss.clone());
-                                        (this.on_dismiss)(id_for_dismiss.clone());
-                                        cx.notify();
-                                    }))
-                                    .child("Dismiss"),
-                            )
-                        }),
+                        .w_full()
+                        .text_color(rgb(palette.fg2))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(item.body),
                 ),
-        )
-        .child(
-            div()
-                .text_color(rgb(0x8b949e))
-                .overflow_hidden()
-                .child(item.body),
         )
 }
 

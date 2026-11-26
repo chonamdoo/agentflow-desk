@@ -47,12 +47,16 @@ function main() {
   const p2E2ePath = join(BENCH_DIR, "p2-e2e-results.json");
   const p3Path = join(BENCH_DIR, "p3-gpui-samples.json");
   const p3E2ePath = join(BENCH_DIR, "p3-e2e-results.json");
+  const p4Path = join(BENCH_DIR, "p4-v2-gpui-samples.json");
+  const p4E2ePath = join(BENCH_DIR, "p4-v2-e2e-results.json");
   const p0 = JSON.parse(readFileSync(p0Path, "utf8"));
   const p1 = JSON.parse(readFileSync(p1Path, "utf8"));
   const p2 = existsSync(p2Path) ? JSON.parse(readFileSync(p2Path, "utf8")) : null;
   const p2E2e = existsSync(p2E2ePath) ? JSON.parse(readFileSync(p2E2ePath, "utf8")) : null;
   const p3 = existsSync(p3Path) ? JSON.parse(readFileSync(p3Path, "utf8")) : null;
   const p3E2e = existsSync(p3E2ePath) ? JSON.parse(readFileSync(p3E2ePath, "utf8")) : null;
+  const p4 = existsSync(p4Path) ? JSON.parse(readFileSync(p4Path, "utf8")) : null;
+  const p4E2e = existsSync(p4E2ePath) ? JSON.parse(readFileSync(p4E2ePath, "utf8")) : null;
 
   const gpuiSizeMb = roundNum(statSync(p1.gpuiBinary).size / (1024 * 1024), 2);
   const electronVer = (() => {
@@ -332,6 +336,78 @@ function main() {
       }
     : null;
 
+  const p4NonRegression = p4
+    ? {
+        gpuiBinarySizeMb: roundNum(statSync(p4.gpuiBinary).size / (1024 * 1024), 2),
+        runs: p4.runs,
+        comparisons: {
+          windowOpenMs: {
+            p0: p0s.warmFirstWindowMs.median,
+            p1: p1s.windowOpenMs.median,
+            p2: p2 ? p2.summary.windowOpenMs.median : null,
+            p3: p3 ? p3.summary.windowOpenMs.median : null,
+            p4: p4.summary.windowOpenMs.median,
+            p4VsP3DeltaPct: p3 ? pctDelta(p3.summary.windowOpenMs.median, p4.summary.windowOpenMs.median) : "n/a",
+            p4VsP0DeltaPct: pctDelta(p0s.warmFirstWindowMs.median, p4.summary.windowOpenMs.median),
+          },
+          taskListReadyMs: {
+            p0: p0s.warmInteractiveMs.median,
+            p1: p1s.taskListReadyMs.median,
+            p2: p2 ? p2.summary.taskListReadyMs.median : null,
+            p3: p3 ? p3.summary.taskListReadyMs.median : null,
+            p4: p4.summary.taskListReadyMs.median,
+            p4VsP3DeltaPct: p3 ? pctDelta(p3.summary.taskListReadyMs.median, p4.summary.taskListReadyMs.median) : "n/a",
+            p4VsP0DeltaPct: pctDelta(p0s.warmInteractiveMs.median, p4.summary.taskListReadyMs.median),
+          },
+          largeDiffOpenMs: {
+            p0: p0s.largeDiffOpenMs.median,
+            p1: p1s.largeDiffOpenMs.median,
+            p2: p2 ? p2.summary.largeDiffOpenMs.median : null,
+            p3: p3 ? p3.summary.largeDiffOpenMs.median : null,
+            p4: p4.summary.largeDiffOpenMs.median,
+            p4VsP3DeltaPct: p3 ? pctDelta(p3.summary.largeDiffOpenMs.median, p4.summary.largeDiffOpenMs.median) : "n/a",
+            p4VsP0DeltaPct: pctDelta(p0s.largeDiffOpenMs.median, p4.summary.largeDiffOpenMs.median),
+          },
+          terminalFirstOutputMs: {
+            p0: p0s.terminalFirstOutputMs.median,
+            p1: p1s.terminalFirstOutputMs.median,
+            p2: p2 ? p2.summary.terminalFirstOutputMs.median : null,
+            p3: p3 ? p3.summary.terminalFirstOutputMs.median : null,
+            p4: p4.summary.terminalFirstOutputMs.median,
+            p4VsP3DeltaPct: p3 ? pctDelta(p3.summary.terminalFirstOutputMs.median, p4.summary.terminalFirstOutputMs.median) : "n/a",
+            p4VsP0DeltaPct: pctDelta(p0s.terminalFirstOutputMs.median, p4.summary.terminalFirstOutputMs.median),
+          },
+          terminalInputEchoMs: {
+            p0: p0s.terminalInputEchoMs.median,
+            p1: p1s.terminalInputEchoMs.median,
+            p2: p2 ? p2.summary.terminalInputEchoMs.median : null,
+            p3: p3 ? p3.summary.terminalInputEchoMs.median : null,
+            p4: p4.summary.terminalInputEchoMs.median,
+            p4VsP3DeltaPct: p3 ? pctDelta(p3.summary.terminalInputEchoMs.median, p4.summary.terminalInputEchoMs.median) : "n/a",
+            p4VsP0DeltaPct: pctDelta(p0s.terminalInputEchoMs.median, p4.summary.terminalInputEchoMs.median),
+          },
+          desktopClientRssMb: {
+            p0: p0s.activeWorkspaceMemory.desktopTotalRssMb.median,
+            p1: p1s.activeWorkspaceMemory.desktopTotalRssMb.median,
+            p2: p2 ? p2.summary.activeWorkspaceMemory.desktopTotalRssMb.median : null,
+            p3: p3 ? p3.summary.activeWorkspaceMemory.desktopTotalRssMb.median : null,
+            p4: p4.summary.activeWorkspaceMemory.desktopTotalRssMb.median,
+            p4VsP3DeltaPct: p3 ? pctDelta(p3.summary.activeWorkspaceMemory.desktopTotalRssMb.median, p4.summary.activeWorkspaceMemory.desktopTotalRssMb.median) : "n/a",
+            p4VsP0DeltaPct: pctDelta(p0s.activeWorkspaceMemory.desktopTotalRssMb.median, p4.summary.activeWorkspaceMemory.desktopTotalRssMb.median),
+          },
+          desktopClientPhysFootprintMb: {
+            p0: p0s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            p1: p1s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            p2: p2 ? p2.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median : null,
+            p3: p3 ? p3.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median : null,
+            p4: p4.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median,
+            p4VsP3DeltaPct: p3 ? pctDelta(p3.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median, p4.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median) : "n/a",
+            p4VsP0DeltaPct: pctDelta(p0s.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median, p4.summary.activeWorkspaceMemory.desktopTotalPhysFootprintMb.median),
+          },
+        },
+      }
+    : null;
+
   const rawSamples = {
     schemaVersion: "desk-gpui-bench-raw/1",
     generatedAt: new Date().toISOString(),
@@ -344,6 +420,8 @@ function main() {
     ...(p2E2e ? { p2E2e } : {}),
     ...(p3 ? { p3Gpui: p3, p3NonRegression } : {}),
     ...(p3E2e ? { p3E2e } : {}),
+    ...(p4 ? { p4V2Gpui: p4, p4V2NonRegression: p4NonRegression } : {}),
+    ...(p4E2e ? { p4V2E2e: p4E2e } : {}),
   };
 
   writeFileSync(join(BENCH_DIR, "raw-samples.json"), `${JSON.stringify(rawSamples, null, 2)}\n`);
@@ -558,6 +636,37 @@ ${
 - **New Session & Inbox Dismiss:** \`passed=${p3E2e.newSessionAndInboxDismiss.passed}\` (\`sessions=${p3E2e.newSessionAndInboxDismiss.beforeSessions}\` → \`${p3E2e.newSessionAndInboxDismiss.afterSessions}\`, \`inbox=${p3E2e.newSessionAndInboxDismiss.beforeInbox}\` → \`${p3E2e.newSessionAndInboxDismiss.afterInbox}\`, GPUI \`inbox_open_count=${p3E2e.newSessionAndInboxDismiss.gpuiAfterDismissReport.inbox_open_count}\`).
 - **PTY Reattach & Negative Invalid-\`ptyId\`:** \`passed=${p3E2e.ptyReattach.passed}\` (PID ${p3E2e.ptyReattach.pid1} killed → PID ${p3E2e.ptyReattach.pid2} zero-flag relaunched to \`ptyId=${p3E2e.ptyReattach.ptyId}\`, \`runnerPtyPid=${p3E2e.ptyReattach.runnerPtyPid}\`, pre/post markers \`1\`/\`1\`, negative check \`passed=${p3E2e.ptyReattach.negativeInvalidPtyCheck.passed}\`).
 - **macOS \`.app\` Bundle Smoke:** \`passed=${p3E2e.macAppBundle.passed}\` (\`--help\` exited 0, zero-flag \`auto_discovered=${p3E2e.macAppBundle.smokeReport.auto_discovered}\`, \`inbox_open_count=${p3E2e.macAppBundle.smokeReport.inbox_open_count}\`, \`diff_file_count=${p3E2e.macAppBundle.smokeReport.diff_file_count}\`).`
+    : ""
+}
+`
+    : ""
+}${
+  p4 && p4NonRegression
+    ? `
+---
+
+## 10. P4 AgentFlow v2 Design Sync Non-Regression Comparison (P0 Electron vs P1 vs P2 vs P3 vs P4 AgentFlow v2 GPUI, n = ${p4.runs} runs)
+
+P4 applies the AgentFlow v2 visual design system (Warm Charcoal Dark + Warm Stone Light themes, \`Cmd+K\` Korean-IME-safe quick filter, status badges with glyphs, card hierarchy fixes, and macOS \`AppIcon.icns\` bundle). Binary size: **${p4NonRegression.gpuiBinarySizeMb} MB**.
+
+| Metric | P0 Electron | P1 GPUI | P2 GPUI | P3 GPUI | P4 v2 GPUI | P4 vs P3 | P4 vs P0 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Warm startup → window open | ${p4NonRegression.comparisons.windowOpenMs.p0} ms | ${p4NonRegression.comparisons.windowOpenMs.p1} ms | ${p4NonRegression.comparisons.windowOpenMs.p2 ?? "n/a"} ms | ${p4NonRegression.comparisons.windowOpenMs.p3 ?? "n/a"} ms | ${p4NonRegression.comparisons.windowOpenMs.p4} ms | ${p4NonRegression.comparisons.windowOpenMs.p4VsP3DeltaPct} | ${p4NonRegression.comparisons.windowOpenMs.p4VsP0DeltaPct} |
+| Warm startup → task-list interactive | ${p4NonRegression.comparisons.taskListReadyMs.p0} ms | ${p4NonRegression.comparisons.taskListReadyMs.p1} ms | ${p4NonRegression.comparisons.taskListReadyMs.p2 ?? "n/a"} ms | ${p4NonRegression.comparisons.taskListReadyMs.p3 ?? "n/a"} ms | ${p4NonRegression.comparisons.taskListReadyMs.p4} ms | ${p4NonRegression.comparisons.taskListReadyMs.p4VsP3DeltaPct} | ${p4NonRegression.comparisons.taskListReadyMs.p4VsP0DeltaPct} |
+| Large diff open (20 files, 5,400+ lines) | ${p4NonRegression.comparisons.largeDiffOpenMs.p0} ms | ${p4NonRegression.comparisons.largeDiffOpenMs.p1} ms | ${p4NonRegression.comparisons.largeDiffOpenMs.p2 ?? "n/a"} ms | ${p4NonRegression.comparisons.largeDiffOpenMs.p3 ?? "n/a"} ms | ${p4NonRegression.comparisons.largeDiffOpenMs.p4} ms | ${p4NonRegression.comparisons.largeDiffOpenMs.p4VsP3DeltaPct} | ${p4NonRegression.comparisons.largeDiffOpenMs.p4VsP0DeltaPct} |
+| Terminal first output | ${p4NonRegression.comparisons.terminalFirstOutputMs.p0} ms | ${p4NonRegression.comparisons.terminalFirstOutputMs.p1} ms | ${p4NonRegression.comparisons.terminalFirstOutputMs.p2 ?? "n/a"} ms | ${p4NonRegression.comparisons.terminalFirstOutputMs.p3 ?? "n/a"} ms | ${p4NonRegression.comparisons.terminalFirstOutputMs.p4} ms | ${p4NonRegression.comparisons.terminalFirstOutputMs.p4VsP3DeltaPct} | ${p4NonRegression.comparisons.terminalFirstOutputMs.p4VsP0DeltaPct} |
+| Terminal input echo | ${p4NonRegression.comparisons.terminalInputEchoMs.p0} ms | ${p4NonRegression.comparisons.terminalInputEchoMs.p1} ms | ${p4NonRegression.comparisons.terminalInputEchoMs.p2 ?? "n/a"} ms | ${p4NonRegression.comparisons.terminalInputEchoMs.p3 ?? "n/a"} ms | ${p4NonRegression.comparisons.terminalInputEchoMs.p4} ms | ${p4NonRegression.comparisons.terminalInputEchoMs.p4VsP3DeltaPct} | ${p4NonRegression.comparisons.terminalInputEchoMs.p4VsP0DeltaPct} |
+| Active Desktop Client RSS (\`ps\`) | ${p4NonRegression.comparisons.desktopClientRssMb.p0} MB | ${p4NonRegression.comparisons.desktopClientRssMb.p1} MB | ${p4NonRegression.comparisons.desktopClientRssMb.p2 ?? "n/a"} MB | ${p4NonRegression.comparisons.desktopClientRssMb.p3 ?? "n/a"} MB | ${p4NonRegression.comparisons.desktopClientRssMb.p4} MB | ${p4NonRegression.comparisons.desktopClientRssMb.p4VsP3DeltaPct} | ${p4NonRegression.comparisons.desktopClientRssMb.p4VsP0DeltaPct} |
+| Active Desktop Client \`phys_footprint\` | ${p4NonRegression.comparisons.desktopClientPhysFootprintMb.p0} MB | ${p4NonRegression.comparisons.desktopClientPhysFootprintMb.p1} MB | ${p4NonRegression.comparisons.desktopClientPhysFootprintMb.p2 ?? "n/a"} MB | ${p4NonRegression.comparisons.desktopClientPhysFootprintMb.p3 ?? "n/a"} MB | ${p4NonRegression.comparisons.desktopClientPhysFootprintMb.p4} MB | ${p4NonRegression.comparisons.desktopClientPhysFootprintMb.p4VsP3DeltaPct} | ${p4NonRegression.comparisons.desktopClientPhysFootprintMb.p4VsP0DeltaPct} |
+
+${
+  p4E2e
+    ? `### P4 v2 Automated E2E Verification (\`bench-p3-e2e.mjs\`)
+- **Overall Status:** **${p4E2e.passed ? "PASS" : "FAIL"}**
+- **Zero-flag \`AFDESK_HOME\` + INBOX + PTY:** \`passed=${p4E2e.zeroFlagInboxAndPty.passed}\`, \`auto_discovered=${p4E2e.zeroFlagInboxAndPty.report.auto_discovered}\`, \`inbox_open_count=${p4E2e.zeroFlagInboxAndPty.report.inbox_open_count}\`, \`thread_item_count=${p4E2e.zeroFlagInboxAndPty.report.thread_item_count}\`, \`diff_file_count=${p4E2e.zeroFlagInboxAndPty.report.diff_file_count}\`, \`pty_attached=${p4E2e.zeroFlagInboxAndPty.report.pty_attached}\`.
+- **New Session & Inbox Dismiss:** \`passed=${p4E2e.newSessionAndInboxDismiss.passed}\` (\`sessions=${p4E2e.newSessionAndInboxDismiss.beforeSessions}\` → \`${p4E2e.newSessionAndInboxDismiss.afterSessions}\`, \`inbox=${p4E2e.newSessionAndInboxDismiss.beforeInbox}\` → \`${p4E2e.newSessionAndInboxDismiss.afterInbox}\`).
+- **PTY Reattach & Negative Invalid-\`ptyId\`:** \`passed=${p4E2e.ptyReattach.passed}\` (PID ${p4E2e.ptyReattach.pid1} killed → PID ${p4E2e.ptyReattach.pid2} zero-flag relaunched to \`ptyId=${p4E2e.ptyReattach.ptyId}\`, \`runnerPtyPid=${p4E2e.ptyReattach.runnerPtyPid}\`, pre/post markers \`1\`/\`1\`, negative check \`passed=${p4E2e.ptyReattach.negativeInvalidPtyCheck.passed}\`).
+- **macOS \`.app\` Bundle Smoke:** \`passed=${p4E2e.macAppBundle.passed}\` (\`--help\` exited 0, zero-flag \`auto_discovered=${p4E2e.macAppBundle.smokeReport.auto_discovered}\`, \`inbox_open_count=${p4E2e.macAppBundle.smokeReport.inbox_open_count}\`, \`diff_file_count=${p4E2e.macAppBundle.smokeReport.diff_file_count}\`).`
     : ""
 }
 `

@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotIdentity
@@ -86,15 +87,14 @@ fun BandedFrame(
     content: @Composable () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
     val bandColor = tokens.agentHue(BotIdentity.of(botName).hue)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .height(IntrinsicSize.Min)
-            .clip(shape)
             .background(tokens.s1, shape)
-            .border(1.dp, tokens.line2, shape),
+            .innerTopHighlight(highlightColor = tokens.hl, shape = shape, borderColor = tokens.line),
     ) {
         Box(modifier = Modifier.width(3.dp).fillMaxHeight().background(bandColor))
         Column(
@@ -118,6 +118,7 @@ fun GenUiFormFields(
     lastImeDone: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
+    val fieldShape = RoundedCornerShape(AgentFlowRadius.md)
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         fields.forEachIndexed { index, field ->
             Text(field.label, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -136,8 +137,8 @@ fun GenUiFormFields(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 52.dp)
-                            .background(tokens.sunk, RoundedCornerShape(12.dp))
-                            .border(1.dp, tokens.line, RoundedCornerShape(12.dp))
+                            .background(tokens.sunk, fieldShape)
+                            .border(1.dp, tokens.line2, fieldShape)
                             .padding(horizontal = 16.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) {

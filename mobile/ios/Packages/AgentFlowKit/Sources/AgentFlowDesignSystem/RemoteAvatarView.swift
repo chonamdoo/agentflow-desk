@@ -7,12 +7,14 @@ public struct RemoteAvatarView: View {
     private let seed: String
     private let state: BotCharacterState
     private let size: CGFloat
+    private let groundColor: Color?
 
-    public init(url: URL?, seed: String, state: BotCharacterState, size: CGFloat = 34) {
+    public init(url: URL?, seed: String, state: BotCharacterState, size: CGFloat = 34, groundColor: Color? = nil) {
         self.url = url
         self.seed = seed
         self.state = state
         self.size = size
+        self.groundColor = groundColor
     }
 
     public var body: some View {
@@ -25,12 +27,12 @@ public struct RemoteAvatarView: View {
                         .frame(width: size, height: size)
                         .clipShape(Circle())
                 } else {
-                    BotCharacterView(seed: seed, state: state, size: size)
+                    BotCharacterView(seed: seed, state: state, size: size, groundColor: groundColor)
                 }
             }
             .frame(width: size, height: size)
         } else {
-            BotCharacterView(seed: seed, state: state, size: size)
+            BotCharacterView(seed: seed, state: state, size: size, groundColor: groundColor)
         }
     }
 }

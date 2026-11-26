@@ -12,16 +12,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
+import com.agentflow.mobile.core.designsystem.components.AuthoritySummaryCard
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
@@ -37,6 +41,7 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.DiffLineKind
@@ -209,17 +214,15 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
         if (facts == null) {
             NoticeBox("run.done 기록이 없습니다", "서버가 run.done을 기록하기 전에는 완료로 보지 않습니다.", emphasized = false)
         } else {
-            DsCard {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StatusPill(
-                        if (facts.verified) "VERIFIED" else "UNVERIFIED",
-                        if (facts.verified) AgentFlowTokens.colors.done else AgentFlowTokens.colors.needs,
-                    )
-                }
-                KeyValueRow("run", facts.afRunId)
-                KeyValueRow("card_state", facts.cardState)
-                facts.headCommitSha?.let { KeyValueRow("head", it.take(12)) }
-            }
+            AuthoritySummaryCard(
+                headerTitle = if (facts.verified) "run.done VERIFIED" else "run.done UNVERIFIED",
+                labelWidth = 92,
+                entries = buildList {
+                    add(AuthorityEntry("afRunId", facts.afRunId))
+                    add(AuthorityEntry("card_state", facts.cardState))
+                    facts.headCommitSha?.let { add(AuthorityEntry("headCommitSha", it.take(12))) }
+                },
+            )
         }
     }
     val action = detail.target.actions.firstOrNull()
@@ -253,17 +256,18 @@ private fun androidx.compose.foundation.lazy.LazyListScope.evidenceBody(
 @Composable
 private fun DiffCard(file: RunDiffFile, mode: DiffMode) {
     val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(tokens.sunk, shape)
-            .border(1.dp, tokens.line2, shape),
+            .border(1.dp, tokens.line, shape),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().background(tokens.s2).padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth().background(tokens.s1).padding(horizontal = 12.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 file.path,
@@ -273,12 +277,10 @@ private fun DiffCard(file: RunDiffFile, mode: DiffMode) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                "+${file.additions} −${file.deletions}",
-                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                color = tokens.fg3,
-            )
+            DiffCountChip("+${file.additions}", tokens.diffAdd)
+            DiffCountChip("−${file.deletions}", tokens.diffDel)
         }
+        HorizontalDivider(thickness = 1.dp, color = tokens.line)
         val lines = file.lines.take(MAX_RENDERED_LINES)
         Column(modifier = Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 6.dp)) {
             if (mode == DiffMode.UNIFIED) {
@@ -304,13 +306,27 @@ private fun DiffCard(file: RunDiffFile, mode: DiffMode) {
 }
 
 @Composable
+private fun DiffCountChip(label: String, tone: Color) {
+    val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
+    Text(
+        label,
+        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+        color = tone,
+        modifier = Modifier
+            .background(tone.copy(alpha = 0.13f), pillShape)
+            .border(1.dp, tone.copy(alpha = 0.26f), pillShape)
+            .padding(horizontal = 6.dp, vertical = 1.dp),
+    )
+}
+
+@Composable
 private fun DiffLineRow(line: RunDiffLine?, width: Int? = null) {
     val tokens = AgentFlowTokens.colors
-    val (bg, marker) = when (line?.kind) {
-        DiffLineKind.ADD -> tokens.done.copy(alpha = 0.14f) to "+"
-        DiffLineKind.DELETE -> tokens.failed.copy(alpha = 0.14f) to "−"
-        DiffLineKind.CONTEXT -> androidx.compose.ui.graphics.Color.Transparent to " "
-        null -> androidx.compose.ui.graphics.Color.Transparent to " "
+    val (bg, fg, marker) = when (line?.kind) {
+        DiffLineKind.ADD -> Triple(tokens.diffAdd.copy(alpha = 0.14f), tokens.diffAdd, "+")
+        DiffLineKind.DELETE -> Triple(tokens.diffDel.copy(alpha = 0.14f), tokens.diffDel, "−")
+        DiffLineKind.CONTEXT -> Triple(Color.Transparent, tokens.fg2, " ")
+        null -> Triple(Color.Transparent, tokens.fg4, " ")
     }
     val base = if (width != null) Modifier.androidxWidth(width) else Modifier
     Row(
@@ -325,7 +341,7 @@ private fun DiffLineRow(line: RunDiffLine?, width: Int? = null) {
         Text(
             "$marker ${line?.content.orEmpty()}",
             style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-            color = tokens.fg,
+            color = fg,
             softWrap = false,
         )
     }

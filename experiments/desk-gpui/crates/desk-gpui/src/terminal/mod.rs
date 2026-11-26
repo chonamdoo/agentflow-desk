@@ -23,7 +23,13 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::ime::{ImeComposition, offset_from_utf16, utf16_len};
 use crate::terminal::keys::{format_paste, keystroke_to_pty_bytes};
-use crate::terminal::palette::{BG_HEX, CURSOR_HEX, default_bg, resolve_cell_colors};
+use crate::terminal::palette::{
+    cursor_hex_for, default_bg_for, default_fg_for, resolve_cell_colors_for_mode,
+};
+use crate::theme::{
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
+    status_badge,
+};
 
 actions!(desk_terminal, [PasteClipboard]);
 
@@ -146,6 +152,7 @@ pub type RetryHandler = Arc<dyn Fn() + Send + Sync>;
 pub struct TerminalPane {
     pub focus_handle: FocusHandle,
     pub state: TerminalState,
+    pub theme_mode: ThemeMode,
     pub font: Font,
     pub font_size: Pixels,
     pub cell_width: Pixels,
@@ -169,6 +176,7 @@ impl TerminalPane {
         Self {
             focus_handle: cx.focus_handle(),
             state: TerminalState::new(100, 30),
+            theme_mode: ThemeMode::Dark,
             font: mono,
             font_size: px(13.0),
             cell_width: px(7.8),
@@ -470,10 +478,14 @@ impl Element for TerminalElement {
         });
 
         let pane = self.pane.read(cx);
+        let theme_mode = pane.theme_mode;
+        let palette = ThemePalette::for_mode(theme_mode);
         let state = &pane.state;
         let rows = state.rows;
         let cols = state.cols;
-        let default_background = default_bg();
+        let default_background = default_bg_for(theme_mode);
+        let default_foreground = default_fg_for(theme_mode);
+        let cursor_hex = cursor_hex_for(theme_mode);
 
         #[derive(Clone)]
         struct CellRender {
@@ -492,7 +504,7 @@ impl Element for TerminalElement {
             vec![
                 CellRender {
                     ch: ' ',
-                    fg: rgb(0xe6ebf2).into(),
+                    fg: default_foreground,
                     bg: default_background,
                     bold: false,
                     italic: false,
@@ -521,11 +533,12 @@ impl Element for TerminalElement {
                 continue;
             }
             let flags = indexed.cell.flags;
-            let (fg, bg) = resolve_cell_colors(
+            let (fg, bg) = resolve_cell_colors_for_mode(
                 indexed.cell.fg,
                 indexed.cell.bg,
                 flags,
                 content.colors,
+                theme_mode,
             );
             let skip = flags.contains(Flags::WIDE_CHAR_SPACER)
                 || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
@@ -689,7 +702,7 @@ impl Element for TerminalElement {
             let preedit_width = cell_width * preedit_cols as f32;
             bg_quads.push(fill(
                 Bounds::new(point(cursor_x, cursor_y), size(preedit_width, line_height)),
-                rgb(0x233044),
+                rgba(palette.ime_bg),
             ));
 
             let mut x_cursor = cursor_x;
@@ -699,10 +712,10 @@ impl Element for TerminalElement {
                 let run = TextRun {
                     len: s.len(),
                     font: base_font.clone(),
-                    color: rgb(0xf0f6fc).into(),
+                    color: rgb(palette.fg).into(),
                     background_color: None,
                     underline: Some(UnderlineStyle {
-                        color: Some(rgb(CURSOR_HEX).into()),
+                        color: Some(rgb(cursor_hex).into()),
                         thickness: px(2.0),
                         wavy: false,
                     }),
@@ -725,13 +738,13 @@ impl Element for TerminalElement {
                     point(x_cursor - px(1.0), cursor_y + px(1.0)),
                     size(px(2.0), line_height - px(2.0)),
                 ),
-                rgb(CURSOR_HEX),
+                rgb(cursor_hex),
             ));
         } else if show_cursor {
             let cursor_color: Hsla = if is_focused {
-                rgba(0x67b8ff99).into()
+                rgba((cursor_hex << 8) | 0x99).into()
             } else {
-                rgba(0x67b8ff44).into()
+                rgba((cursor_hex << 8) | 0x44).into()
             };
             match cursor.shape {
                 CursorShape::Underline => {
@@ -740,13 +753,13 @@ impl Element for TerminalElement {
                             point(cursor_x, cursor_y + line_height - px(2.0)),
                             size(cell_width, px(2.0)),
                         ),
-                        rgb(CURSOR_HEX),
+                        rgb(cursor_hex),
                     ));
                 }
                 CursorShape::Beam => {
                     overlay_quads.push(fill(
                         Bounds::new(point(cursor_x, cursor_y), size(px(2.0), line_height)),
-                        rgb(CURSOR_HEX),
+                        rgb(cursor_hex),
                     ));
                 }
                 _ => {
@@ -775,9 +788,13 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus_handle, line_height) = {
+        let (focus_handle, line_height, bg_color) = {
             let pane = self.pane.read(cx);
-            (pane.focus_handle.clone(), pane.line_height)
+            (
+                pane.focus_handle.clone(),
+                pane.line_height,
+                default_bg_for(pane.theme_mode),
+            )
         };
         window.handle_input(
             &focus_handle,
@@ -785,7 +802,7 @@ impl Element for TerminalElement {
             cx,
         );
 
-        window.paint_quad(fill(bounds, rgb(BG_HEX)));
+        window.paint_quad(fill(bounds, bg_color));
         for quad in prepaint.bg_quads.drain(..) {
             window.paint_quad(quad);
         }
@@ -812,6 +829,7 @@ fn styled_font(base: &Font, bold: bool, italic: bool) -> Font {
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        let palette = ThemePalette::for_mode(self.theme_mode);
         let pty_id_label = self
             .state
             .pty_id
@@ -828,12 +846,29 @@ impl Render for TerminalPane {
         let scroll_offset = self.state.display_offset();
         let on_retry = self.on_retry.clone();
 
-        let status_color = match &self.state.conn_state {
-            TerminalConnState::Attached => rgb(0x57ab5a),
-            TerminalConnState::Connecting => rgb(0xc69026),
-            TerminalConnState::Disconnected => rgb(0x768390),
-            TerminalConnState::Error(_) => rgb(0xf47067),
+        let status_spec = match &self.state.conn_state {
+            TerminalConnState::Attached => StatusBadgeSpec {
+                glyph: "✓",
+                label: "연결됨",
+                tone: StatusTone::Done,
+            },
+            TerminalConnState::Connecting => StatusBadgeSpec {
+                glyph: "◐",
+                label: "연결 중",
+                tone: StatusTone::Running,
+            },
+            TerminalConnState::Disconnected => StatusBadgeSpec {
+                glyph: "•",
+                label: "대기",
+                tone: StatusTone::Idle,
+            },
+            TerminalConnState::Error(_) => StatusBadgeSpec {
+                glyph: "⊘",
+                label: "오류",
+                tone: StatusTone::Failed,
+            },
         };
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let mut root = div()
             .id("terminal-pane")
@@ -846,13 +881,9 @@ impl Render for TerminalPane {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(BG_HEX))
+            .bg(rgb(palette.sunk))
             .border_1()
-            .border_color(if is_focused {
-                rgb(0x539bf5)
-            } else {
-                rgb(0x2d333b)
-            })
+            .border_color(panel_border(palette, is_focused))
             .child(
                 div()
                     .flex()
@@ -860,38 +891,60 @@ impl Render for TerminalPane {
                     .justify_between()
                     .px_3()
                     .py_1p5()
-                    .bg(rgb(0x161b22))
+                    .bg(rgb(palette.s1))
+                    .border_t_1()
                     .border_b_1()
-                    .border_color(rgb(0x2d333b))
+                    .border_color(rgba(palette.line))
                     .text_xs()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_color(rgb(0xf0f6fc)).font_weight(FontWeight::SEMIBOLD).child("Terminal"))
-                            .child(div().text_color(rgb(0x8b949e)).child(format!("ptyId: {pty_id_label}")))
-                            .child(div().text_color(rgb(0x8b949e)).child(format!("pid: {pid_label}")))
-                            .child(div().text_color(rgb(0x8b949e)).child(format!("attached: {attached_label}")))
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.fg))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Terminal"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.fg3))
+                                    .font_family("Menlo")
+                                    .child(format!("ptyId:{pty_id_label}")),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.fg3))
+                                    .font_family("Menlo")
+                                    .child(format!("pid:{pid_label}")),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.fg4))
+                                    .font_family("Menlo")
+                                    .child(format!("attached:{attached_label}")),
+                            )
                             .when(is_alt, |d| {
-                                d.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(rgb(0x263547))
-                                        .text_color(rgb(0x79c0ff))
-                                        .child("ALT"),
-                                )
+                                d.child(status_badge(
+                                    palette,
+                                    StatusBadgeSpec {
+                                        glyph: "▣",
+                                        label: "ALT",
+                                        tone: StatusTone::Human,
+                                    },
+                                ))
                             })
                             .when(scroll_offset > 0, |d| {
                                 d.child(
                                     div()
-                                        .px_1p5()
+                                        .px_2()
                                         .py_0p5()
-                                        .rounded_sm()
-                                        .bg(rgb(0x3a2f1d))
-                                        .text_color(rgb(0xe3b341))
+                                        .rounded_full()
+                                        .bg(palette.tint_bg(palette.needs))
+                                        .border_1()
+                                        .border_color(palette.tint_border(palette.needs))
+                                        .text_color(rgb(palette.needs))
                                         .child(format!("+{scroll_offset} lines")),
                                 )
                             }),
@@ -900,9 +953,9 @@ impl Render for TerminalPane {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .child(div().size(px(8.0)).rounded_full().bg(status_color))
-                            .child(div().text_color(rgb(0xc9d1d9)).child(conn_label)),
+                            .gap_2()
+                            .child(div().text_color(rgb(palette.fg4)).child(conn_label))
+                            .child(status_badge(palette, status_spec)),
                     ),
             );
 
@@ -914,24 +967,24 @@ impl Render for TerminalPane {
                     .justify_between()
                     .px_3()
                     .py_1p5()
-                    .bg(rgb(0x3b181c))
+                    .bg(danger_bg)
                     .border_b_1()
-                    .border_color(rgb(0xf47067))
+                    .border_color(danger_border)
                     .text_xs()
                     .child(
                         div()
-                            .text_color(rgb(0xffb8b1))
+                            .text_color(danger_fg)
                             .child(format!("PTY attach error: {err_msg}")),
                     )
                     .child(
                         div()
                             .id("pty-retry-btn")
-                            .px_2()
+                            .px_2p5()
                             .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(0x5a2329))
-                            .hover(|s| s.bg(rgb(0x742d35)))
-                            .text_color(rgb(0xffffff))
+                            .rounded_md()
+                            .bg(rgb(palette.action_bg))
+                            .text_color(rgb(palette.action_fg))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .on_click(move |_, _, _| {
                                 on_retry();
@@ -949,11 +1002,11 @@ impl Render for TerminalPane {
                 div()
                     .px_3()
                     .py_1()
-                    .bg(rgb(0x2c2416))
+                    .bg(palette.tint_bg(palette.needs))
                     .border_b_1()
-                    .border_color(rgb(0xc69026))
+                    .border_color(palette.tint_border(palette.needs))
                     .text_xs()
-                    .text_color(rgb(0xf2cc60))
+                    .text_color(rgb(palette.needs))
                     .child(format!("[process exited ({code_str})]")),
             );
         }
@@ -962,7 +1015,7 @@ impl Render for TerminalPane {
             div()
                 .flex_1()
                 .size_full()
-                .p_1()
+                .p_1p5()
                 .overflow_hidden()
                 .child(TerminalElement {
                     pane: cx.entity().clone(),

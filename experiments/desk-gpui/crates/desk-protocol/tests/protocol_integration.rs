@@ -7,7 +7,8 @@ use desk_protocol::{
     ApprovalDecision, ConnectionState, DeskClient, DeskConfig, DeskError, DiffScope,
     InboxItemKind, InboxItemStatus, Item, OutputOrigin, PtyBinding, PtyBindingStore, PtyClient,
     PtyEvent, RealtimeClient, RealtimeNotice, RealtimeOptions, ResyncReason, RuntimeResponse,
-    SendMessageStatus, SessionStatus, StartSessionOutcome, StartSessionRequest, WhenBusy,
+    SendMessageStatus, SessionStatus, StartSessionOutcome, StartSessionRequest, ToolKind,
+    TranscriptSearchQuery, TranscriptSearchRole, WhenBusy, WorktreeCleanupStatus,
     discover_local_desk,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -45,6 +46,8 @@ struct MockServerState {
     dismiss_requests: Vec<Value>,
     start_session_requests: Vec<Value>,
     stop_requests: Vec<String>,
+    archive_requests: Vec<(String, Value)>,
+    search_requests: Vec<String>,
 }
 
 impl Default for MockServerState {
@@ -73,6 +76,8 @@ impl Default for MockServerState {
             dismiss_requests: Vec::new(),
             start_session_requests: Vec::new(),
             stop_requests: Vec::new(),
+            archive_requests: Vec::new(),
+            search_requests: Vec::new(),
         }
     }
 }
@@ -513,6 +518,83 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
                 "status": "stopped",
                 "cwd": "/repo",
                 "provider": "fake"
+            }),
+        )
+        .await;
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/api/sessions/") && path.ends_with("/archive") {
+        let session_id = path
+            .trim_start_matches("/api/sessions/")
+            .trim_end_matches("/archive")
+            .to_string();
+        let parsed_body: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+        let force = parsed_body
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state
+            .lock()
+            .await
+            .archive_requests
+            .push((session_id.clone(), parsed_body));
+        let worktree = if force {
+            json!({
+                "status": "removed",
+                "message": null
+            })
+        } else {
+            json!({
+                "status": "kept_changes",
+                "message": "Dirty worktree preserved",
+                "unpushed": { "ahead": 1 }
+            })
+        };
+        let _ = write_http_response(
+            &mut stream,
+            200,
+            &json!({
+                "session": {
+                    "id": session_id,
+                    "projectId": "proj-1",
+                    "role": "agent",
+                    "title": "Archived Run",
+                    "provider": "fake",
+                    "status": "stopped",
+                    "cwd": "/repo",
+                    "archivedAt": "2026-11-26T09:15:00.000Z",
+                    "createdAt": "2026-11-26T09:00:00.000Z",
+                    "updatedAt": "2026-11-26T09:15:00.000Z"
+                },
+                "worktree": worktree
+            }),
+        )
+        .await;
+        return;
+    }
+
+    if method == "GET" && path.starts_with("/api/search/transcripts") {
+        state.lock().await.search_requests.push(path.to_string());
+        let _ = write_http_response(
+            &mut stream,
+            200,
+            &json!({
+                "query": "resync",
+                "hits": [{
+                    "sessionId": "sess-1",
+                    "threadId": "thread-1",
+                    "itemId": "item-42",
+                    "anchorItemId": "item-40",
+                    "kind": "tool_call",
+                    "toolKind": "search",
+                    "snippet": [
+                        { "text": "handle ", "match": false },
+                        { "text": "resync", "match": true }
+                    ],
+                    "ts": "2026-11-26T09:05:00.000Z"
+                }],
+                "nextCursor": "55"
             }),
         )
         .await;
@@ -1521,4 +1603,61 @@ async fn start_session_handles_200_409_conflict_and_stop_session() {
     let g = state.lock().await;
     assert_eq!(g.start_session_requests.len(), 2);
     assert_eq!(g.stop_requests, vec!["sess-new-1".to_string()]);
+}
+
+#[tokio::test]
+async fn search_transcripts_and_archive_session_roundtrip() {
+    let state = Arc::new(Mutex::new(MockServerState::default()));
+    let (url, _) = spawn_mock_server(state.clone()).await;
+    let cfg = DeskConfig::new(&url, TEST_TOKEN).unwrap();
+    let client = DeskClient::new(cfg).unwrap();
+
+    let empty_err = client
+        .search_transcripts(&TranscriptSearchQuery::new("   "))
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_err, DeskError::InvalidConfig(_)));
+
+    let results = client
+        .search_transcripts(&TranscriptSearchQuery {
+            q: "  resync  ".to_string(),
+            project_id: Some("proj-1".to_string()),
+            role: Some(TranscriptSearchRole::Agent),
+            include_archived: Some(false),
+            cursor: Some("10".to_string()),
+            limit: Some(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(results.query, "resync");
+    assert_eq!(results.hits.len(), 1);
+    assert_eq!(results.hits[0].tool_kind, Some(ToolKind::Search));
+    assert!(results.hits[0].snippet[1].is_match);
+    assert_eq!(results.next_cursor.as_deref(), Some("55"));
+
+    let kept = client.archive_session("sess-1", false).await.unwrap();
+    assert_eq!(kept.worktree.status, WorktreeCleanupStatus::KeptChanges);
+    assert_eq!(
+        kept.session.archived_at.as_deref(),
+        Some("2026-11-26T09:15:00.000Z")
+    );
+
+    let forced = client.archive_session("sess-1", true).await.unwrap();
+    assert_eq!(forced.worktree.status, WorktreeCleanupStatus::Removed);
+
+    let g = state.lock().await;
+    assert_eq!(
+        g.search_requests,
+        vec![
+            "/api/search/transcripts?q=resync&projectId=proj-1&role=agent&includeArchived=false&cursor=10&limit=5"
+                .to_string()
+        ]
+    );
+    assert_eq!(
+        g.archive_requests,
+        vec![
+            ("sess-1".to_string(), json!({ "force": false })),
+            ("sess-1".to_string(), json!({ "force": true })),
+        ]
+    );
 }

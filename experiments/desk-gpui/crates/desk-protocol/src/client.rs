@@ -9,7 +9,10 @@ use tokio_tungstenite::tungstenite::http::Request;
 use crate::config::DeskConfig;
 use crate::error::DeskError;
 use crate::inbox::{DismissInboxResponse, InboxItem, RuntimeResponse};
-use crate::sessions::{StartSessionOutcome, StartSessionRequest};
+use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
+use crate::sessions::{
+    ArchiveSessionRequest, ArchiveSessionResponse, StartSessionOutcome, StartSessionRequest,
+};
 use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
 use crate::types::{DiffResult, DiffScope, HealthResponse, Snapshot};
 
@@ -310,6 +313,36 @@ impl DeskClient {
         Ok(())
     }
 
+    /// Calls `POST /api/sessions/:id/archive` to archive a session and optionally force-remove its worktree.
+    pub async fn archive_session(
+        &self,
+        session_id: &str,
+        force: bool,
+    ) -> Result<ArchiveSessionResponse, DeskError> {
+        let url = self.session_url(session_id, "archive")?;
+        let response = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, self.config.bearer_header_value())
+            .header(HOST, self.config.host_header_value()?)
+            .json(&ArchiveSessionRequest { force })
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    /// Calls `GET /api/search/transcripts` with validated search filters.
+    pub async fn search_transcripts(
+        &self,
+        query: &TranscriptSearchQuery,
+    ) -> Result<TranscriptSearchResponse, DeskError> {
+        let mut url = self.config.http_url("api/search/transcripts")?;
+        query.write_query_pairs(&mut url)?;
+        self.get_url_json(url).await
+    }
+
     fn session_url(&self, session_id: &str, suffix: &str) -> Result<url::Url, DeskError> {
         if session_id.trim().is_empty() {
             return Err(DeskError::InvalidConfig(
@@ -349,6 +382,13 @@ impl DeskClient {
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, DeskError> {
         let url = self.config.http_url(path)?;
+        self.get_url_json(url).await
+    }
+
+    async fn get_url_json<T: serde::de::DeserializeOwned>(
+        &self,
+        url: url::Url,
+    ) -> Result<T, DeskError> {
         let response = self
             .http
             .get(url)

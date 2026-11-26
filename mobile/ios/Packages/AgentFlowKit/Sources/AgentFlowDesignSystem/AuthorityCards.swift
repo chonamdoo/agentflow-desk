@@ -11,34 +11,26 @@ public struct AuthoritySummaryCard: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            HStack(spacing: AgentFlowSpace.u2) {
-                Image(systemName: "checkmark.shield.fill")
-                    .foregroundStyle(palette.sealed)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.shield")
+                    .foregroundStyle(palette.fg2)
                     .font(.system(size: 13, weight: .semibold))
-                Text("AgentFlow 검증 요약")
-                    .font(AgentFlowFont.xxxs)
-                    .tracking(0.8)
+                Text(summary.title.isEmpty ? "AgentFlow 검증 요약" : summary.title)
+                    .font(AgentFlowFont.monoXxs)
+                    .tracking(1.0)
                     .foregroundStyle(palette.fg2)
                 Spacer(minLength: 0)
-                if !summary.title.isEmpty {
-                    CardStateBadge(state: summary.cardState)
-                }
             }
 
-            if !summary.title.isEmpty {
-                Text(summary.title)
-                    .font(AgentFlowFont.title)
-                    .foregroundStyle(palette.fg)
-            }
-
-            VStack(spacing: AgentFlowSpace.u2) {
+            VStack(spacing: 4) {
                 ForEach(summary.facts) { fact in
                     HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
                         Text(fact.label)
-                            .font(AgentFlowFont.xxs)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
-                            .frame(minWidth: 76, alignment: .leading)
+                            .frame(minWidth: 78, alignment: .leading)
                         Text(fact.value)
                             .font(AgentFlowFont.monoSmall)
                             .foregroundStyle(palette.fg)
@@ -49,28 +41,25 @@ public struct AuthoritySummaryCard: View {
                 if !summary.sha256.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
                         Text("sha256")
-                            .font(AgentFlowFont.xxs)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
-                            .frame(minWidth: 76, alignment: .leading)
+                            .frame(minWidth: 78, alignment: .leading)
                         Text(String(summary.sha256.prefix(12)))
                             .font(AgentFlowFont.monoSmall)
-                            .foregroundStyle(palette.sealed)
+                            .foregroundStyle(palette.fg)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
-            .padding(AgentFlowSpace.u3)
-            .background(
-                RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                    .fill(palette.s2)
-            )
 
             if let exitCode = summary.exitCode {
                 ExitCodeBadge(exitCode: exitCode)
             }
         }
-        .padding(AgentFlowSpace.u4)
-        .agentFlowCard(elevated: true)
+        .padding(AgentFlowSpace.u3)
+        .background(shape.fill(palette.s2))
+        .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
+        .overlay(shape.strokeBorder(palette.fg.opacity(0.20), lineWidth: 1))
     }
 }
 
@@ -88,14 +77,13 @@ public struct BotProseCard: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: AgentFlowSpace.u2) {
-                Image(systemName: "text.bubble")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.fg3)
                 Text("봇이 쓴 글 (참고용, 판단 근거 아님) · \(agentName)")
-                    .font(AgentFlowFont.monoSmall)
-                    .foregroundStyle(palette.fg3)
+                    .font(AgentFlowFont.monoXxs)
+                    .tracking(0.8)
+                    .foregroundStyle(palette.fg4)
                 Spacer(minLength: 0)
             }
 
@@ -106,21 +94,18 @@ public struct BotProseCard: View {
             }
 
             Text(verbatim: text)
-                .font(AgentFlowFont.mono)
-                .foregroundStyle(palette.fg2)
+                .font(AgentFlowFont.monoSmall)
+                .lineSpacing(4)
+                .foregroundStyle(palette.fg3)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(AgentFlowSpace.u3)
-        .background(
-            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                .fill(palette.sunk)
-        )
+        .background(shape.fill(palette.fg.opacity(0.04)))
         .overlay(
-            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                .strokeBorder(
-                    palette.line2,
-                    style: StrokeStyle(lineWidth: 1, dash: [5, 4])
-                )
+            shape.strokeBorder(
+                palette.fg.opacity(0.22),
+                style: StrokeStyle(lineWidth: 1, dash: [5, 4])
+            )
         )
     }
 }

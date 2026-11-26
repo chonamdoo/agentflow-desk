@@ -1,0 +1,127 @@
+{
+  "schemaVersion": "desk-p3-e2e/1",
+  "capturedAt": "2026-11-26T11:16:21.159Z",
+  "gpuiBinary": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/target/release/desk-gpui",
+  "appBinary": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/dist/AgentFlow Desk GPUI.app/Contents/MacOS/desk-gpui",
+  "passed": true,
+  "zeroFlagInboxAndPty": {
+    "passed": true,
+    "report": {
+      "pid": 54811,
+      "auto_discovered": true,
+      "window_open_ms": 96.695875,
+      "task_list_ready_ms": 165.242583,
+      "thread_loaded_ms": 170.613708,
+      "thread_item_count": 2,
+      "inbox_open_count": 2,
+      "pty_attached_ms": 166.73950000000002,
+      "pty_id": "bench-pty-fixed-01",
+      "pty_pid": 54805,
+      "pty_attached": true,
+      "first_pty_output_ms": 166.883833,
+      "pty_marker_seen": true,
+      "terminal_tab_count": 1,
+      "diff_loaded_ms": 397.119708,
+      "diff_file_count": 20,
+      "diff_line_count": 5460,
+      "snapshot_seq": 4
+    }
+  },
+  "newSessionAndInboxDismiss": {
+    "passed": true,
+    "beforeSessions": 6,
+    "afterSessions": 7,
+    "createdSessionId": "44059271-49be-47c5-b54c-d675f2e880cf",
+    "createdSessionVisible": true,
+    "beforeInbox": 2,
+    "afterInbox": 1,
+    "dismissResponse": {
+      "dismissed": 1,
+      "ids": [
+        "bench-inbox-notice-01"
+      ],
+      "kept": 0
+    },
+    "gpuiAfterDismissReport": {
+      "pid": 54891,
+      "auto_discovered": true,
+      "window_open_ms": 107.119959,
+      "task_list_ready_ms": 141.354167,
+      "thread_loaded_ms": 143.1285,
+      "thread_item_count": 2,
+      "inbox_open_count": 1,
+      "pty_attached_ms": null,
+      "pty_id": null,
+      "pty_pid": null,
+      "pty_attached": null,
+      "first_pty_output_ms": null,
+      "pty_marker_seen": false,
+      "terminal_tab_count": 1,
+      "diff_loaded_ms": null,
+      "diff_file_count": 0,
+      "diff_line_count": 0,
+      "snapshot_seq": 12
+    }
+  },
+  "ptyReattach": {
+    "passed": true,
+    "ptyId": "bench-pty-fixed-01",
+    "runnerPtyPid": 54805,
+    "pid1": 54922,
+    "pid2": 54994,
+    "pid1Dead": true,
+    "scrollbackMarkerCounts": {
+      "preCloseOutputLineCount": 1,
+      "postCloseOutputLineCount": 1
+    },
+    "negativeInvalidPtyCheck": {
+      "passed": true,
+      "gpuiReport": {
+        "pid": 55064,
+        "auto_discovered": true,
+        "window_open_ms": 104.56866600000001,
+        "task_list_ready_ms": 170.925458,
+        "thread_loaded_ms": 173.623125,
+        "thread_item_count": 2,
+        "inbox_open_count": 1,
+        "pty_attached_ms": null,
+        "pty_id": null,
+        "pty_pid": null,
+        "pty_attached": null,
+        "first_pty_output_ms": null,
+        "pty_marker_seen": false,
+        "terminal_tab_count": 1,
+        "diff_loaded_ms": 417.0675,
+        "diff_file_count": 20,
+        "diff_line_count": 5460,
+        "snapshot_seq": 13
+      },
+      "runnerRejectedNonexistent": true
+    }
+  },
+  "macAppBundle": {
+    "passed": true,
+    "appBinary": "/Users/namdoo/Developer/Aiproject/agentflow-desk/experiments/desk-gpui/dist/AgentFlow Desk GPUI.app/Contents/MacOS/desk-gpui",
+    "helpExitedZero": true,
+    "smokeReport": {
+      "pid": 55186,
+      "auto_discovered": true,
+      "window_open_ms": 103.796167,
+      "task_list_ready_ms": 162.381167,
+      "thread_loaded_ms": 167.001083,
+      "thread_item_count": 2,
+      "inbox_open_count": 1,
+      "pty_attached_ms": 163.956583,
+      "pty_id": "bench-pty-fixed-01",
+      "pty_pid": 54805,
+      "pty_attached": true,
+      "first_pty_output_ms": 164.10766700000002,
+      "pty_marker_seen": true,
+      "terminal_tab_count": 1,
+      "diff_loaded_ms": 393.754083,
+      "diff_file_count": 20,
+      "diff_line_count": 5460,
+      "snapshot_seq": 13
+    }
+  }
+}

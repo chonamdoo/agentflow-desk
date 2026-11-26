@@ -3,38 +3,72 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use gpui::{Hsla, Rgba, rgb};
 
-pub const BG_HEX: u32 = 0x101318;
-pub const FG_HEX: u32 = 0xe6ebf2;
-pub const CURSOR_HEX: u32 = 0x67b8ff;
+use crate::theme::{ThemeMode, ThemePalette};
 
-const ANSI_16: [u32; 16] = [
-    0x1c2128, // Black
-    0xf47067, // Red
-    0x57ab5a, // Green
-    0xc69026, // Yellow
-    0x539bf5, // Blue
-    0xb083f0, // Magenta
-    0x39c5cf, // Cyan
-    0xadbac7, // White
-    0x636e7b, // Bright Black
-    0xff938a, // Bright Red
-    0x6bc46d, // Bright Green
-    0xdaaa3f, // Bright Yellow
-    0x6cb6ff, // Bright Blue
-    0xdcbdfb, // Bright Magenta
-    0x56d4dd, // Bright Cyan
-    0xf0f6fc, // Bright White
+const DARK_ANSI_16: [u32; 16] = [
+    0x151920, // Black
+    0xfd595f, // Red
+    0x43cc87, // Green
+    0xfbad35, // Yellow
+    0x3cb2f9, // Blue
+    0xbd96f6, // Magenta
+    0x00c0de, // Cyan
+    0xbabec5, // White
+    0x656971, // Bright Black
+    0xff8a8e, // Bright Red
+    0x74dfa9, // Bright Green
+    0xffc76e, // Bright Yellow
+    0x78cbff, // Bright Blue
+    0xd3b9fb, // Bright Magenta
+    0x5bd9ee, // Bright Cyan
+    0xf1f2f5, // Bright White
 ];
 
-pub fn default_bg() -> Hsla {
-    rgb(BG_HEX).into()
+const LIGHT_ANSI_16: [u32; 16] = [
+    0x12151b, // Black
+    0xd01d21, // Red
+    0x007f43, // Green
+    0xb26200, // Yellow
+    0x006dbd, // Blue
+    0x7444b4, // Magenta
+    0x00779a, // Cyan
+    0x636870, // White
+    0x70757d, // Bright Black
+    0xe03b3f, // Bright Red
+    0x19995a, // Bright Green
+    0xda7000, // Bright Yellow
+    0x1b84d4, // Bright Blue
+    0x8b5ad0, // Bright Magenta
+    0x0b91b5, // Bright Cyan
+    0x3d4149, // Bright White
+];
+
+pub fn default_bg_for(mode: ThemeMode) -> Hsla {
+    rgb(ThemePalette::for_mode(mode).sunk).into()
 }
 
-pub fn default_fg() -> Hsla {
-    rgb(FG_HEX).into()
+pub fn default_fg_for(mode: ThemeMode) -> Hsla {
+    rgb(ThemePalette::for_mode(mode).fg).into()
 }
 
-pub fn resolve_color(color: Color, overrides: &Colors, is_bold: bool, is_dim: bool) -> Hsla {
+pub fn cursor_hex_for(mode: ThemeMode) -> u32 {
+    ThemePalette::for_mode(mode).term_cursor
+}
+
+pub fn ansi_16_for(mode: ThemeMode) -> &'static [u32; 16] {
+    match mode {
+        ThemeMode::Dark => &DARK_ANSI_16,
+        ThemeMode::Light => &LIGHT_ANSI_16,
+    }
+}
+
+pub fn resolve_color_for_mode(
+    color: Color,
+    overrides: &Colors,
+    is_bold: bool,
+    is_dim: bool,
+    mode: ThemeMode,
+) -> Hsla {
     let base = match color {
         Color::Spec(Rgb { r, g, b }) => Rgba {
             r: r as f32 / 255.0,
@@ -53,7 +87,7 @@ pub fn resolve_color(color: Color, overrides: &Colors, is_bold: bool, is_dim: bo
                 }
                 .into()
             } else {
-                resolve_named(named, is_bold)
+                resolve_named(named, is_bold, mode)
             }
         }
         Color::Indexed(idx) => {
@@ -66,7 +100,7 @@ pub fn resolve_color(color: Color, overrides: &Colors, is_bold: bool, is_dim: bo
                 }
                 .into()
             } else {
-                resolve_indexed(idx)
+                resolve_indexed(idx, mode)
             }
         }
     };
@@ -81,16 +115,17 @@ pub fn resolve_color(color: Color, overrides: &Colors, is_bold: bool, is_dim: bo
     }
 }
 
-pub fn resolve_cell_colors(
+pub fn resolve_cell_colors_for_mode(
     fg: Color,
     bg: Color,
     flags: Flags,
     overrides: &Colors,
+    mode: ThemeMode,
 ) -> (Hsla, Hsla) {
     let is_bold = flags.contains(Flags::BOLD);
     let is_dim = flags.contains(Flags::DIM);
-    let mut fg_hsla = resolve_color(fg, overrides, is_bold, is_dim);
-    let mut bg_hsla = resolve_color(bg, overrides, false, false);
+    let mut fg_hsla = resolve_color_for_mode(fg, overrides, is_bold, is_dim, mode);
+    let mut bg_hsla = resolve_color_for_mode(bg, overrides, false, false, mode);
 
     if flags.contains(Flags::INVERSE) {
         std::mem::swap(&mut fg_hsla, &mut bg_hsla);
@@ -102,40 +137,51 @@ pub fn resolve_cell_colors(
     (fg_hsla, bg_hsla)
 }
 
-fn resolve_named(named: NamedColor, is_bold: bool) -> Hsla {
+#[allow(dead_code)]
+pub fn resolve_cell_colors(
+    fg: Color,
+    bg: Color,
+    flags: Flags,
+    overrides: &Colors,
+) -> (Hsla, Hsla) {
+    resolve_cell_colors_for_mode(fg, bg, flags, overrides, ThemeMode::Dark)
+}
+
+fn resolve_named(named: NamedColor, is_bold: bool, mode: ThemeMode) -> Hsla {
+    let palette = ansi_16_for(mode);
     match named {
-        NamedColor::Foreground => default_fg(),
-        NamedColor::Background => default_bg(),
-        NamedColor::Cursor => rgb(CURSOR_HEX).into(),
-        NamedColor::BrightForeground => rgb(0xf0f6fc).into(),
+        NamedColor::Foreground => default_fg_for(mode),
+        NamedColor::Background => default_bg_for(mode),
+        NamedColor::Cursor => rgb(cursor_hex_for(mode)).into(),
+        NamedColor::BrightForeground => rgb(ThemePalette::for_mode(mode).fg).into(),
         NamedColor::DimForeground => Hsla {
             a: 0.65,
-            ..default_fg()
+            ..default_fg_for(mode)
         },
-        NamedColor::Black => rgb(ANSI_16[if is_bold { 8 } else { 0 }]).into(),
-        NamedColor::Red => rgb(ANSI_16[if is_bold { 9 } else { 1 }]).into(),
-        NamedColor::Green => rgb(ANSI_16[if is_bold { 10 } else { 2 }]).into(),
-        NamedColor::Yellow => rgb(ANSI_16[if is_bold { 11 } else { 3 }]).into(),
-        NamedColor::Blue => rgb(ANSI_16[if is_bold { 12 } else { 4 }]).into(),
-        NamedColor::Magenta => rgb(ANSI_16[if is_bold { 13 } else { 5 }]).into(),
-        NamedColor::Cyan => rgb(ANSI_16[if is_bold { 14 } else { 6 }]).into(),
-        NamedColor::White => rgb(ANSI_16[if is_bold { 15 } else { 7 }]).into(),
-        NamedColor::BrightBlack => rgb(ANSI_16[8]).into(),
-        NamedColor::BrightRed => rgb(ANSI_16[9]).into(),
-        NamedColor::BrightGreen => rgb(ANSI_16[10]).into(),
-        NamedColor::BrightYellow => rgb(ANSI_16[11]).into(),
-        NamedColor::BrightBlue => rgb(ANSI_16[12]).into(),
-        NamedColor::BrightMagenta => rgb(ANSI_16[13]).into(),
-        NamedColor::BrightCyan => rgb(ANSI_16[14]).into(),
-        NamedColor::BrightWhite => rgb(ANSI_16[15]).into(),
-        NamedColor::DimBlack => dim_of(ANSI_16[0]),
-        NamedColor::DimRed => dim_of(ANSI_16[1]),
-        NamedColor::DimGreen => dim_of(ANSI_16[2]),
-        NamedColor::DimYellow => dim_of(ANSI_16[3]),
-        NamedColor::DimBlue => dim_of(ANSI_16[4]),
-        NamedColor::DimMagenta => dim_of(ANSI_16[5]),
-        NamedColor::DimCyan => dim_of(ANSI_16[6]),
-        NamedColor::DimWhite => dim_of(ANSI_16[7]),
+        NamedColor::Black => rgb(palette[if is_bold { 8 } else { 0 }]).into(),
+        NamedColor::Red => rgb(palette[if is_bold { 9 } else { 1 }]).into(),
+        NamedColor::Green => rgb(palette[if is_bold { 10 } else { 2 }]).into(),
+        NamedColor::Yellow => rgb(palette[if is_bold { 11 } else { 3 }]).into(),
+        NamedColor::Blue => rgb(palette[if is_bold { 12 } else { 4 }]).into(),
+        NamedColor::Magenta => rgb(palette[if is_bold { 13 } else { 5 }]).into(),
+        NamedColor::Cyan => rgb(palette[if is_bold { 14 } else { 6 }]).into(),
+        NamedColor::White => rgb(palette[if is_bold { 15 } else { 7 }]).into(),
+        NamedColor::BrightBlack => rgb(palette[8]).into(),
+        NamedColor::BrightRed => rgb(palette[9]).into(),
+        NamedColor::BrightGreen => rgb(palette[10]).into(),
+        NamedColor::BrightYellow => rgb(palette[11]).into(),
+        NamedColor::BrightBlue => rgb(palette[12]).into(),
+        NamedColor::BrightMagenta => rgb(palette[13]).into(),
+        NamedColor::BrightCyan => rgb(palette[14]).into(),
+        NamedColor::BrightWhite => rgb(palette[15]).into(),
+        NamedColor::DimBlack => dim_of(palette[0]),
+        NamedColor::DimRed => dim_of(palette[1]),
+        NamedColor::DimGreen => dim_of(palette[2]),
+        NamedColor::DimYellow => dim_of(palette[3]),
+        NamedColor::DimBlue => dim_of(palette[4]),
+        NamedColor::DimMagenta => dim_of(palette[5]),
+        NamedColor::DimCyan => dim_of(palette[6]),
+        NamedColor::DimWhite => dim_of(palette[7]),
     }
 }
 
@@ -147,9 +193,10 @@ fn dim_of(hex: u32) -> Hsla {
     }
 }
 
-fn resolve_indexed(idx: u8) -> Hsla {
+fn resolve_indexed(idx: u8, mode: ThemeMode) -> Hsla {
+    let palette = ansi_16_for(mode);
     match idx {
-        0..=15 => rgb(ANSI_16[idx as usize]).into(),
+        0..=15 => rgb(palette[idx as usize]).into(),
         16..=231 => {
             let v = idx - 16;
             let r = v / 36;
