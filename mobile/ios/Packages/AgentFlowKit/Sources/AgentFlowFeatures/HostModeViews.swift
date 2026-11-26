@@ -37,14 +37,32 @@ public struct HostModeBannerView: View {
                 .buttonStyle(.plain)
 
                 if state.canShowResumeButton {
-                    Button(state.isResuming ? "재개 중…" : "재개", action: onResume)
-                        .disabled(state.isResuming)
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.actionInk)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 36)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.action))
-                        .accessibilityIdentifier("host-boot-hold-resume-button")
+                    let isDark = colorScheme == .dark
+                    Button(action: onResume) {
+                        Text(state.isResuming ? "재개 중…" : "재개")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.actionInk)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
+                            .background(
+                                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                    .fill(
+                                        palette.action
+                                            .opacity(state.isResuming ? 0.36 : 1.0)
+                                            .shadow(
+                                                .drop(
+                                                    color: AgentFlowElevation.lift1.shadowColor(isDark: isDark),
+                                                    radius: AgentFlowElevation.lift1.shadowRadius(isDark: isDark),
+                                                    x: 0,
+                                                    y: AgentFlowElevation.lift1.shadowY()
+                                                )
+                                            )
+                                    )
+                            )
+                    }
+                    .buttonStyle(TactilePillButtonStyle())
+                    .disabled(state.isResuming)
+                    .accessibilityIdentifier("host-boot-hold-resume-button")
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
@@ -130,9 +148,12 @@ public struct HostModeResumeDetailView: View {
                 }
                 .padding(15)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous).fill(palette.needs.opacity(0.09)))
-                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
-                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous).strokeBorder(palette.needs.opacity(0.44), lineWidth: 1))
+                .agentFlowCard(
+                    cornerRadius: AgentFlowRadius.xl,
+                    elevation: .lift1,
+                    borderColor: palette.needs.opacity(0.44),
+                    tintColor: palette.needs.opacity(0.09)
+                )
 
                 SectionHeading(text: "재개하면 돌아오는 것")
                 VStack(spacing: 0) {
@@ -241,18 +262,21 @@ public struct RemoteStopHandoffView: View {
                 }
                 .padding(15)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous).fill(palette.needs.opacity(0.10)))
-                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
-                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous).strokeBorder(palette.needs.opacity(0.46), lineWidth: 1))
+                .agentFlowCard(
+                    cornerRadius: AgentFlowRadius.xl,
+                    elevation: .lift1,
+                    borderColor: palette.needs.opacity(0.46),
+                    tintColor: palette.needs.opacity(0.10)
+                )
 
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    Text("전부 멈추기 — 전역 정지")
+                    Text("전부 멈추기 — 전체 봇 멈춤")
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.failed)
                     Text("전 봇의 턴과 루틴이 서고 대기 중인 승인이 전량 폐기됩니다. 세션 하나 때문에 누를 자리가 아닙니다.")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg2)
-                    Button("전역 정지 화면 열기", action: onOpenGlobalHalt)
+                    Button("전체 봇 멈춤 화면 열기", action: onOpenGlobalHalt)
                         .buttonStyle(DangerButtonStyle())
                 }
                 .padding(AgentFlowSpace.u3)

@@ -213,7 +213,7 @@ public enum AgentFlowElevation: Sendable {
     case lift2
     case lift3
 
-    func shadowRadius(isDark: Bool) -> CGFloat {
+    public func shadowRadius(isDark: Bool) -> CGFloat {
         switch self {
         case .flat: return 0
         case .lift1: return 2
@@ -222,7 +222,7 @@ public enum AgentFlowElevation: Sendable {
         }
     }
 
-    func shadowY() -> CGFloat {
+    public func shadowY() -> CGFloat {
         switch self {
         case .flat: return 0
         case .lift1: return 1
@@ -231,7 +231,7 @@ public enum AgentFlowElevation: Sendable {
         }
     }
 
-    func shadowColor(isDark: Bool) -> Color {
+    public func shadowColor(isDark: Bool) -> Color {
         switch self {
         case .flat:
             return .clear
@@ -244,7 +244,7 @@ public enum AgentFlowElevation: Sendable {
         }
     }
 
-    func highlightColor(in palette: AgentFlowPalette) -> Color? {
+    public func highlightColor(in palette: AgentFlowPalette) -> Color? {
         switch self {
         case .flat: return nil
         case .lift1: return palette.hl
@@ -252,7 +252,7 @@ public enum AgentFlowElevation: Sendable {
         }
     }
 
-    func borderColor(in palette: AgentFlowPalette) -> Color {
+    public func borderColor(in palette: AgentFlowPalette) -> Color {
         switch self {
         case .flat, .lift1: return palette.line
         case .lift2, .lift3: return palette.line2
@@ -403,16 +403,19 @@ public struct SurfaceCardModifier: ViewModifier {
     private let elevation: AgentFlowElevation
     private let cornerRadius: CGFloat
     private let borderColor: Color?
+    private let tintColor: Color?
 
     public init(
         elevated: Bool = true,
         cornerRadius: CGFloat = AgentFlowRadius.xl,
         elevation: AgentFlowElevation? = nil,
-        borderColor: Color? = nil
+        borderColor: Color? = nil,
+        tintColor: Color? = nil
     ) {
         self.elevation = elevation ?? (elevated ? .lift1 : .flat)
         self.cornerRadius = cornerRadius
         self.borderColor = borderColor
+        self.tintColor = tintColor
     }
 
     public func body(content: Content) -> some View {
@@ -424,9 +427,14 @@ public struct SurfaceCardModifier: ViewModifier {
         let shadowY = elevation.shadowY()
         content
             .background(
-                shape.fill(
-                    palette.s1.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY))
-                )
+                ZStack {
+                    shape.fill(
+                        palette.s1.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY))
+                    )
+                    if let tintColor {
+                        shape.fill(tintColor)
+                    }
+                }
             )
             .overlay {
                 if let highlight = elevation.highlightColor(in: palette) {
@@ -442,14 +450,16 @@ public extension View {
         elevated: Bool = true,
         cornerRadius: CGFloat = AgentFlowRadius.xl,
         elevation: AgentFlowElevation? = nil,
-        borderColor: Color? = nil
+        borderColor: Color? = nil,
+        tintColor: Color? = nil
     ) -> some View {
         modifier(
             SurfaceCardModifier(
                 elevated: elevated,
                 cornerRadius: cornerRadius,
                 elevation: elevation,
-                borderColor: borderColor
+                borderColor: borderColor,
+                tintColor: tintColor
             )
         )
     }

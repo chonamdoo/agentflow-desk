@@ -185,8 +185,7 @@ public struct QaRequestListView: View {
                     }
                 }
 
-                InlineNotice(
-                    tone: .idle,
+                QaDenyNotice(
                     icon: "desktopcomputer",
                     title: "여기서 새 요청을 만들지 않습니다",
                     detail: "커밋과 suite를 고르는 일은 데스크톱에서 합니다. 폰은 승인하고 결과를 봅니다."
@@ -283,8 +282,7 @@ public struct QaApprovalSheetView: View {
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     } else if !state.canMutate {
-                        InlineNotice(
-                            tone: .refusal,
+                        QaDenyNotice(
                             icon: "eye",
                             title: "보기 전용 프로필에서는 승인할 수 없습니다",
                             detail: "읽기 전용 프로필(mobile:readonly)에서는 승인·취소·다시 실행 버튼이 표시되지 않으며 서버도 403으로 거절합니다."
@@ -296,8 +294,7 @@ public struct QaApprovalSheetView: View {
                         .buttonStyle(AchromaticPrimaryButtonStyle())
                     }
 
-                    InlineNotice(
-                        tone: .needs,
+                    QaDenyNotice(
                         icon: "shield.lefthalf.filled",
                         title: "통과해도 병합·완료는 승인되지 않습니다",
                         detail: "모바일 QA 결과는 참고 검증이며 실제 작업 완료나 병합을 자동 승인하지 않습니다."
@@ -378,8 +375,7 @@ public struct QaResultDetailView: View {
 
                     realDeviceManualSection(request: request, palette: palette)
 
-                    InlineNotice(
-                        tone: .idle,
+                    QaDenyNotice(
                         icon: "lock.doc",
                         title: "증거는 세션이 있어야 열립니다",
                         detail: "캡처는 시각이 찍힌 고정 기록이며 자동으로 가려지지 않습니다. 시도(attempt)마다 증거가 분리됩니다."
@@ -436,7 +432,7 @@ public struct QaResultDetailView: View {
         let displayed = state.displayedAttempt(for: request, platform: platform)
         let isOpen = displayed?.effectiveStatus.isOpenVerdict == true
 
-        VStack(alignment: .leading, spacing: 0) {
+        let cardContent = VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Image(systemName: platform.symbolName)
                     .foregroundStyle(palette.fg3)
@@ -538,24 +534,16 @@ public struct QaResultDetailView: View {
             .padding(.vertical, 13)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            if !isOpen {
-                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s1)
-            }
-        }
-        .overlay {
-            if !isOpen {
-                TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl)
-            }
-        }
-        .overlay {
-            if isOpen {
-                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                    .strokeBorder(palette.fg.opacity(0.26), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-            } else {
-                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                    .strokeBorder(palette.line, lineWidth: 1)
-            }
+
+        if isOpen {
+            cardContent
+                .overlay(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                        .strokeBorder(palette.fg.opacity(0.26), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                )
+        } else {
+            cardContent
+                .agentFlowCard(cornerRadius: AgentFlowRadius.lg, elevation: .lift1)
         }
     }
 
@@ -605,6 +593,39 @@ public struct QaResultDetailView: View {
             }
             .agentFlowCard()
         }
+    }
+}
+
+/// Readonly/deny boundary notice matching `ios.html` `.m-deny` (`failed` 11% tint + 32% border, `r-md`).
+private struct QaDenyNotice: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let icon: String
+    let title: String
+    let detail: String
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(palette.failed)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(AgentFlowFont.xxs.weight(.bold))
+                    .foregroundStyle(palette.fg)
+                Text(detail)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(palette.failed.opacity(0.11)))
+        .overlay(shape.strokeBorder(palette.failed.opacity(0.32), lineWidth: 1))
     }
 }
 
