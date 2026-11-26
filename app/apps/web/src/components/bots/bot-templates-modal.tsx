@@ -2,8 +2,8 @@ import type { BotTemplateListingV1 } from "@codeden/contracts";
 import { useState } from "react";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
 import { AF_BTN_ACTION, AF_BTN_SECONDARY, AF_INPUT_CLASS, ToneBadge } from "./bot-design-tokens";
-import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import { BotImportPanel } from "./bot-import-panel";
+import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import {
   type BotTemplateCategory,
   type BotTemplateInstallSelection,

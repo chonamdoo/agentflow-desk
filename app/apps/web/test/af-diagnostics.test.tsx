@@ -67,7 +67,7 @@ describe("Desk #77 UI monotonic diagnostic observer", () => {
                   title: "Active work",
                   provider: "fake",
                   host: "h1",
-                  request_id: null,
+                  request_id: "11111111-1111-4111-8111-111111111111",
                   run: null,
                   card_state: currentState,
                 },

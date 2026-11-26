@@ -1,4 +1,10 @@
-import type { RunnerConnectionStatus, RunnerRecord } from "@codeden/contracts";
+import type {
+  HealthResponse,
+  HostMode,
+  HostStatusResponse,
+  RunnerConnectionStatus,
+  RunnerRecord,
+} from "@codeden/contracts";
 import { create } from "zustand";
 
 export type SocketState = "connecting" | "open" | "closed";
@@ -6,33 +12,102 @@ export type AuthState = "unknown" | "ok" | "unauthorized" | "signin";
 
 interface ConnectionState {
   socket: SocketState;
-  /**
-   * `unauthorized` after a 401: the browser has no valid CodeDen cookie. `signin`: a remote
-   * device (network access, §15.1) that has to sign in with the password.
-   */
   auth: AuthState;
-  /** Highest event seq applied by this client. */
   seq: number;
-  /** The home runner's connection: what the shell shows. */
   runner: RunnerConnectionStatus | null;
-  /** Every runner the server drives, the home runner first, with its live state. */
   runners: RunnerRecord[];
+  disconnected: boolean;
+  disconnectedAt: number | null;
+  lastHealthyAt: number | null;
+  missedHeartbeats: number;
+  hostMode: HostMode;
+  hostCanResume: boolean;
+  headlessHost: boolean;
+  hostInstanceId: string | null;
   setSocket: (socket: SocketState) => void;
   setAuth: (auth: AuthState) => void;
   setSeq: (seq: number) => void;
-  /** The home runner's status and, from servers that send it, the list of runners. */
   setRunner: (runner: RunnerConnectionStatus, runners?: RunnerRecord[]) => void;
+  markHealthy: (timestampMs: number, health?: Partial<HealthResponse>) => void;
+  recordHeartbeatMiss: (timestampMs: number, missThreshold?: number) => void;
+  markDisconnected: (timestampMs: number) => void;
+  setHostMode: (mode: HostMode, instanceId?: string) => void;
+  setHostStatus: (status: HostStatusResponse) => void;
+  resetHostConnection: () => void;
 }
 
-/** Live connection state fed by the realtime WebSocket. */
 export const useConnectionStore = create<ConnectionState>()((set) => ({
   socket: "connecting",
   auth: "unknown",
   seq: 0,
   runner: null,
   runners: [],
+  disconnected: false,
+  disconnectedAt: null,
+  lastHealthyAt: null,
+  missedHeartbeats: 0,
+  hostMode: "normal",
+  hostCanResume: false,
+  headlessHost: false,
+  hostInstanceId: null,
   setSocket: (socket) => set({ socket }),
   setAuth: (auth) => set({ auth }),
   setSeq: (seq) => set({ seq }),
   setRunner: (runner, runners) => set(runners ? { runner, runners } : { runner }),
+  markHealthy: (timestampMs, health) =>
+    set((state) => ({
+      disconnected: false,
+      disconnectedAt: null,
+      lastHealthyAt: timestampMs,
+      missedHeartbeats: 0,
+      hostMode: health?.hostMode ?? state.hostMode,
+      hostInstanceId: health?.instanceId ?? state.hostInstanceId,
+      hostCanResume:
+        health?.hostMode !== undefined
+          ? health.hostMode === "boot-hold"
+            ? state.hostCanResume || true
+            : false
+          : state.hostCanResume,
+    })),
+  recordHeartbeatMiss: (timestampMs, missThreshold = 2) =>
+    set((state) => {
+      const nextMisses = state.missedHeartbeats + 1;
+      if (nextMisses < missThreshold) {
+        return { missedHeartbeats: nextMisses };
+      }
+      return {
+        missedHeartbeats: nextMisses,
+        disconnected: true,
+        disconnectedAt: state.disconnectedAt ?? state.lastHealthyAt ?? timestampMs,
+      };
+    }),
+  markDisconnected: (timestampMs) =>
+    set((state) => ({
+      disconnected: true,
+      disconnectedAt: state.disconnectedAt ?? state.lastHealthyAt ?? timestampMs,
+    })),
+  setHostMode: (mode, instanceId) =>
+    set((state) => ({
+      hostMode: mode,
+      hostCanResume: mode === "boot-hold" ? state.hostCanResume : false,
+      ...(instanceId !== undefined ? { hostInstanceId: instanceId } : {}),
+    })),
+  setHostStatus: (status) =>
+    set({
+      hostMode: status.mode,
+      hostCanResume: status.canResume,
+      headlessHost: status.headlessHost,
+      hostInstanceId: status.instanceId,
+    }),
+  resetHostConnection: () =>
+    set({
+      disconnected: false,
+      disconnectedAt: null,
+      lastHealthyAt: null,
+      missedHeartbeats: 0,
+      hostMode: "normal",
+      hostCanResume: false,
+      headlessHost: false,
+      hostInstanceId: null,
+    }),
 }));

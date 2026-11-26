@@ -193,6 +193,9 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
     case "settings.updated":
       next.settings = env.payload.settings;
       break;
+    case "host.mode_changed":
+      next.hostMode = env.payload.mode;
+      break;
     default:
       break;
   }
