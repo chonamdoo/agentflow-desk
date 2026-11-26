@@ -2,6 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use desk_protocol::{ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
@@ -260,6 +261,7 @@ pub struct ThreadPane {
     pub sending: bool,
     pub error_message: Option<String>,
     pub pending_approvals: Vec<InboxItemView>,
+    pub folded_approvals: Vec<FoldedApprovalRecord>,
     cursor_blink: CursorBlink,
     list_state: ListState,
     composer_bounds: Option<Bounds<Pixels>>,
@@ -302,6 +304,7 @@ impl ThreadPane {
             sending: false,
             error_message: None,
             pending_approvals: Vec::new(),
+            folded_approvals: Vec::new(),
             cursor_blink: CursorBlink::default(),
             list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
             composer_bounds: None,
@@ -325,6 +328,44 @@ impl ThreadPane {
 
     pub fn set_on_decide_approval(&mut self, handler: ApproveHandler) {
         self.on_decide_approval = Some(handler);
+    }
+
+    pub fn record_inline_approval_decision(&mut self, item: &InboxItemView, approved: bool) {
+        self.pending_approvals
+            .retain(|pending| pending.id != item.id);
+        let record =
+            FoldedApprovalRecord::from_inline_decision(item.id.clone(), item.title.clone(), approved);
+        self.upsert_folded_approval(record);
+    }
+
+    pub fn mark_last_approval_outcome(&mut self, outcome: ApprovalOutcome) {
+        if let Some(last) = self.folded_approvals.last_mut() {
+            last.decision = match &outcome {
+                ApprovalOutcome::DeclinedByPerson => FoldedApprovalDecision::Declined,
+                ApprovalOutcome::AlreadyWaiting => FoldedApprovalDecision::Deferred,
+                ApprovalOutcome::OutcomeUnknown | ApprovalOutcome::NotRun { .. } => {
+                    FoldedApprovalDecision::Unknown
+                }
+            };
+            last.outcome = Some(outcome);
+        }
+    }
+
+    fn upsert_folded_approval(&mut self, record: FoldedApprovalRecord) {
+        if let Some(existing) = self
+            .folded_approvals
+            .iter_mut()
+            .find(|r| r.item_id == record.item_id)
+        {
+            *existing = record;
+        } else {
+            self.folded_approvals.push(record);
+        }
+        const MAX_FOLDED_HISTORY: usize = 8;
+        if self.folded_approvals.len() > MAX_FOLDED_HISTORY {
+            let drop_count = self.folded_approvals.len() - MAX_FOLDED_HISTORY;
+            self.folded_approvals.drain(..drop_count);
+        }
     }
 
     pub fn set_context_callbacks(
@@ -355,6 +396,7 @@ impl ThreadPane {
             self.displayed_session_id = None;
             self.items.clear();
             self.pending_approvals.clear();
+            self.folded_approvals.clear();
             self.search_match_indices.clear();
             self.list_state.reset(0);
             self.selected_item_id = None;
@@ -1699,138 +1741,145 @@ impl Render for ThreadPane {
                     ),
             );
 
-        if !self.pending_approvals.is_empty() {
-            let (approve_bg, approve_fg) = primary_action_style(palette, true);
-            let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
+        if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
             let mut approvals_col = div().w_full().flex_shrink_0().flex().flex_col().gap(px(8.0));
-            for (ix, item) in self.pending_approvals.iter().enumerate() {
-                let approve_item = item.clone();
-                let reject_item = item.clone();
-                let approve_cb = self.on_decide_approval.clone();
-                let reject_cb = self.on_decide_approval.clone();
-                let mut card = amber_rimmed_card(palette)
-                    .flex_shrink_0()
-                    .w_full()
-                    .px(px(16.0))
-                    .pt(px(14.0))
-                    .pb(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(palette.needs))
-                                            .child("◉"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(palette.needs))
-                                            .child("승인 필요"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .truncate()
-                                    .child(item.title.clone()),
-                            ),
-                    );
-                if !item.body.trim().is_empty() {
+            for (ix, record) in self.folded_approvals.iter().enumerate() {
+                approvals_col = approvals_col.child(render_folded_approval_row(ix, record, palette));
+            }
+            if !self.pending_approvals.is_empty() {
+                let (approve_bg, approve_fg) = primary_action_style(palette, true);
+                let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
+                for (ix, item) in self.pending_approvals.iter().enumerate() {
+                    let approve_item = item.clone();
+                    let reject_item = item.clone();
+                    let mut card = amber_rimmed_card(palette)
+                        .flex_shrink_0()
+                        .w_full()
+                        .px(px(16.0))
+                        .pt(px(14.0))
+                        .pb(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(palette.needs))
+                                                .child("◉"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(palette.needs))
+                                                .child("승인 필요"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .truncate()
+                                        .child(item.title.clone()),
+                                ),
+                        );
+                    if !item.body.trim().is_empty() {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .line_height(px(18.0))
+                                .text_color(rgb(palette.fg2))
+                                .child(item.body.clone()),
+                        );
+                    }
                     card = card.child(
                         div()
                             .w_full()
-                            .min_w_0()
-                            .text_xs()
-                            .line_height(px(18.0))
-                            .text_color(rgb(palette.fg2))
-                            .child(item.body.clone()),
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id(("thread-inline-reject", ix))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px(px(14.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(reject_bg)
+                                    .hover(|s| s.shadow(palette.lift_2()))
+                                    .active(|s| s.shadow(palette.lift_1()))
+                                    .border_1()
+                                    .border_color(reject_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(reject_fg)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.record_inline_approval_decision(&reject_item, false);
+                                        if let Some(cb) = &this.on_decide_approval {
+                                            cb(reject_item.clone(), false);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("거절"),
+                            )
+                            .child(
+                                div()
+                                    .id(("thread-inline-approve", ix))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px(px(14.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(approve_bg)
+                                    .hover(|s| s.shadow(palette.lift_2()))
+                                    .active(|s| s.shadow(palette.lift_1()))
+                                    .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(approve_fg)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.record_inline_approval_decision(&approve_item, true);
+                                        if let Some(cb) = &this.on_decide_approval {
+                                            cb(approve_item.clone(), true);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("승인"),
+                            ),
                     );
+                    approvals_col = approvals_col.child(card);
                 }
-                card = card.child(
-                    div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .id(("thread-inline-reject", ix))
-                                .h(px(32.0))
-                                .flex_shrink_0()
-                                .px(px(14.0))
-                                .rounded(px(radius::MD))
-                                .bg(reject_bg)
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
-                                .border_1()
-                                .border_color(reject_border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(reject_fg)
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(move |_, _, _| {
-                                    if let Some(cb) = &reject_cb {
-                                        cb(reject_item.clone(), false);
-                                    }
-                                })
-                                .child("거절"),
-                        )
-                        .child(
-                            div()
-                                .id(("thread-inline-approve", ix))
-                                .h(px(32.0))
-                                .flex_shrink_0()
-                                .px(px(14.0))
-                                .rounded(px(radius::MD))
-                                .bg(approve_bg)
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
-                                .shadow(palette.lift_1())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(approve_fg)
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(move |_, _, _| {
-                                    if let Some(cb) = &approve_cb {
-                                        cb(approve_item.clone(), true);
-                                    }
-                                })
-                                .child("승인"),
-                        ),
-                );
-                approvals_col = approvals_col.child(card);
             }
             root = root.child(
                 div()
@@ -2779,6 +2828,60 @@ fn render_other_row(
     .into_any_element()
 }
 
+fn folded_approval_tone(decision: FoldedApprovalDecision) -> StatusTone {
+    match decision {
+        FoldedApprovalDecision::Approved => StatusTone::Done,
+        FoldedApprovalDecision::Declined => StatusTone::Failed,
+        FoldedApprovalDecision::Deferred | FoldedApprovalDecision::Unknown => StatusTone::Needs,
+    }
+}
+
+fn render_folded_approval_row(
+    ix: usize,
+    record: &FoldedApprovalRecord,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    let tone = folded_approval_tone(record.decision);
+    let badge_spec = StatusBadgeSpec {
+        glyph: record.decision.glyph(),
+        label: record.decision.label_ko(),
+        tone,
+    };
+    let summary_text = {
+        let outcome = record.person_outcome_text();
+        if record.title.trim().is_empty() {
+            outcome
+        } else {
+            format!("{} · {outcome}", record.title)
+        }
+    };
+
+    div()
+        .id(("thread-folded-approval", ix))
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(status_badge(palette, badge_spec))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(palette.fg2))
+                .truncate()
+                .child(summary_text),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2894,5 +2997,35 @@ mod tests {
         assert!(!is_session_halted("idle"));
         assert!(!can_interrupt_session("idle"));
         assert!(can_stop_session("idle"));
+    }
+
+    #[test]
+    fn inline_approval_decision_folds_into_single_line_person_outcome_record() {
+        let item = InboxItemView {
+            id: "apr-101".to_string(),
+            kind: "approval".to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            title: "외부 보고서 전송".to_string(),
+            body: "이메일 초안을 보냅니다.".to_string(),
+            session_id: Some("sess-1".to_string()),
+            request_id: Some("req-1".to_string()),
+        };
+
+        let rejected = FoldedApprovalRecord::from_inline_decision(&item.id, &item.title, false);
+        assert_eq!(rejected.decision, FoldedApprovalDecision::Declined);
+        assert_eq!(folded_approval_tone(rejected.decision), StatusTone::Failed);
+        let line = rejected.compact_summary_line();
+        assert!(!line.contains('\n'));
+        assert!(line.contains("거절됨"));
+        assert!(line.contains("사람이 거절해 실행하지 않았습니다."));
+        assert!(!desk_protocol::contains_model_instruction_leakage(&line));
+
+        let approved = FoldedApprovalRecord::from_inline_decision(&item.id, &item.title, true);
+        assert_eq!(approved.decision, FoldedApprovalDecision::Approved);
+        assert_eq!(folded_approval_tone(approved.decision), StatusTone::Done);
+        let approved_line = approved.compact_summary_line();
+        assert!(approved_line.contains("승인됨"));
+        assert!(approved_line.contains("승인되어 실행을 진행합니다."));
     }
 }

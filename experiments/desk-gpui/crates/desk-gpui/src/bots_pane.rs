@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use desk_protocol::{BotResponseStreamCleaner, GenUiBlock, HostMode, clean_bot_response};
+use desk_protocol::{
+    BotResponseStreamCleaner, BotWorkloadScope, GenUiBlock, HostMode, QuietRunAction,
+    QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy, SessionLiveness,
+    clean_bot_response, is_broken_stream, project_bot_liveness,
+};
 use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
@@ -182,6 +186,7 @@ pub struct BotsPaneCallbacks {
     pub on_set_approval_mode: Arc<dyn Fn(String, String, u8) + Send + Sync>,
     pub on_toggle_estop: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_refresh: Arc<dyn Fn() + Send + Sync>,
+    pub on_resync_bot: Arc<dyn Fn(String) + Send + Sync>,
     pub on_open_web_bots: Arc<dyn Fn() + Send + Sync>,
     pub on_open_confirm: Arc<dyn Fn() + Send + Sync>,
     pub on_open_new_session: Arc<dyn Fn() + Send + Sync>,
@@ -965,6 +970,13 @@ pub struct BotsPane {
     text_selection: SharedChatTextSelection,
     last_delta_seq_by_msg: HashMap<(String, String), u64>,
     stream_cleaners_by_msg: HashMap<(String, String), BotResponseStreamCleaner>,
+    liveness_epoch: Instant,
+    last_liveness_tick_ms: u64,
+    quiet_watchers: HashMap<String, QuietRunWatcher>,
+    recovery_policies: HashMap<String, RecoveryPolicy>,
+    liveness_poll_gen: u64,
+    liveness_poll_task: Option<gpui::Task<()>>,
+    was_window_active: bool,
     copied_item_id: Option<String>,
     copy_feedback_gen: u64,
     search_open: bool,
@@ -1009,6 +1021,13 @@ impl BotsPane {
             text_selection: ChatTextSelection::shared(),
             last_delta_seq_by_msg: HashMap::new(),
             stream_cleaners_by_msg: HashMap::new(),
+            liveness_epoch: Instant::now(),
+            last_liveness_tick_ms: 0,
+            quiet_watchers: HashMap::new(),
+            recovery_policies: HashMap::new(),
+            liveness_poll_gen: 0,
+            liveness_poll_task: None,
+            was_window_active: true,
             copied_item_id: None,
             copy_feedback_gen: 0,
             search_open: false,
@@ -1075,12 +1094,14 @@ impl BotsPane {
             self.context_menu = None;
             self.text_selection.borrow_mut().clear();
         }
+        self.sync_liveness_watchers(cx);
         self.sync_auto_fill();
         cx.notify();
     }
 
     pub fn set_runs(&mut self, bot_id: &str, runs: Vec<BotRunItemView>, cx: &mut Context<Self>) {
         self.runs_by_bot.insert(bot_id.to_string(), runs);
+        self.sync_liveness_watchers(cx);
         if self.selected_bot_id.as_deref() == Some(bot_id) {
             if let Some(sel) = &self.selected_run_id
                 && !self
@@ -1129,6 +1150,15 @@ impl BotsPane {
             }
             self.last_delta_seq_by_msg.insert(key.clone(), seq);
         }
+        let now = self.now_ms();
+        self.quiet_watchers
+            .entry(bot_id.to_string())
+            .or_default()
+            .on_activity(now);
+        if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
+            policy.reset();
+        }
+        self.sync_liveness_poll_timer(cx);
         let cleaned_delta = self
             .stream_cleaners_by_msg
             .entry(key)
@@ -1190,6 +1220,13 @@ impl BotsPane {
                 work_titles: Vec::new(),
             });
         }
+        if let Some(watcher) = self.quiet_watchers.get_mut(bot_id) {
+            watcher.stop();
+        }
+        if let Some(policy) = self.recovery_policies.get_mut(bot_id) {
+            policy.reset();
+        }
+        self.sync_liveness_poll_timer(cx);
         if self.selected_bot_id.as_deref() == Some(bot_id) {
             self.sync_auto_fill();
         }
@@ -1250,6 +1287,7 @@ impl BotsPane {
 
     pub fn set_estop(&mut self, active: bool, cx: &mut Context<Self>) {
         self.estop_active = active;
+        self.sync_liveness_watchers(cx);
         self.sync_auto_fill();
         cx.notify();
     }
@@ -1260,7 +1298,190 @@ impl BotsPane {
     }
 
     pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        if let Some(ref err_text) = error
+            && is_broken_stream(err_text)
+            && let Some(bot) = self.active_bot().cloned()
+        {
+            let now = self.now_ms();
+            let watcher = self.quiet_watchers.entry(bot.bot_id.clone()).or_default();
+            if !watcher.is_active() {
+                watcher.start(now);
+            }
+            watcher.mark_broken_stream();
+            let scope = BotWorkloadScope::classify(&bot.role, false);
+            if scope == BotWorkloadScope::NonCodingBot {
+                let decision = self
+                    .recovery_policies
+                    .entry(bot.bot_id.clone())
+                    .or_default()
+                    .record_failure(scope, RecoveryFailureKind::BrokenStream);
+                if matches!(decision, RecoveryDecision::RetryOnce { .. }) {
+                    (self.callbacks.on_resync_bot)(bot.bot_id.clone());
+                }
+            }
+            self.error_message = None;
+            self.sync_liveness_poll_timer(cx);
+            cx.notify();
+            return;
+        }
         self.error_message = error;
+        cx.notify();
+    }
+
+    pub fn notify_wake(&mut self, cx: &mut Context<Self>) {
+        let now = self.now_ms();
+        self.notify_wake_at(now);
+        cx.notify();
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.liveness_epoch
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+
+    fn notify_wake_at(&mut self, now_ms: u64) {
+        self.last_liveness_tick_ms = now_ms;
+        for watcher in self.quiet_watchers.values_mut() {
+            watcher.on_wake(now_ms);
+        }
+    }
+
+    fn bot_liveness(&self, bot: &BotListItemView) -> SessionLiveness {
+        let scope = BotWorkloadScope::classify(&bot.role, false);
+        let watcher = self.quiet_watchers.get(&bot.bot_id);
+        let recovery = self.recovery_policies.get(&bot.bot_id);
+        project_bot_liveness(scope, &bot.state, self.estop_active, watcher, recovery)
+    }
+
+    fn sync_liveness_watchers(&mut self, cx: &mut Context<Self>) {
+        let now = self.now_ms();
+        for bot in &self.bots {
+            let runs = self
+                .runs_by_bot
+                .get(&bot.bot_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let active = !self.estop_active
+                && roster_status_badge(bot, runs).tone == StatusTone::Running;
+            if active {
+                let watcher = self.quiet_watchers.entry(bot.bot_id.clone()).or_default();
+                if !watcher.is_active() {
+                    watcher.start(now);
+                }
+            } else if let Some(watcher) = self.quiet_watchers.get_mut(&bot.bot_id) {
+                watcher.stop();
+                if let Some(policy) = self.recovery_policies.get_mut(&bot.bot_id)
+                    && !matches!(
+                        bot.state.trim().to_ascii_lowercase().as_str(),
+                        "waiting" | "needs_you" | "waiting_approval" | "waiting_human_wall"
+                    )
+                {
+                    policy.reset();
+                }
+            }
+        }
+        self.sync_liveness_poll_timer(cx);
+    }
+
+    fn sync_liveness_poll_timer(&mut self, cx: &mut Context<Self>) {
+        let any_active = self.quiet_watchers.values().any(QuietRunWatcher::is_active);
+        if !any_active {
+            if self.liveness_poll_task.is_some() {
+                self.liveness_poll_gen = self.liveness_poll_gen.wrapping_add(1);
+                self.liveness_poll_task = None;
+            }
+            return;
+        }
+        if self.liveness_poll_task.is_some() {
+            return;
+        }
+        self.last_liveness_tick_ms = self.now_ms();
+        self.liveness_poll_gen = self.liveness_poll_gen.wrapping_add(1);
+        let poll_gen = self.liveness_poll_gen;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(5))
+                    .await;
+                let keep_going = this
+                    .update(cx, |pane, cx| pane.on_liveness_poll_tick(poll_gen, cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self.liveness_poll_task = Some(task);
+    }
+
+    fn on_liveness_poll_tick(&mut self, poll_gen: u64, cx: &mut Context<Self>) -> bool {
+        if self.liveness_poll_gen != poll_gen {
+            return false;
+        }
+        let now = self.now_ms();
+        if now.saturating_sub(self.last_liveness_tick_ms) > 30_000 {
+            self.notify_wake_at(now);
+            cx.notify();
+            return self.quiet_watchers.values().any(QuietRunWatcher::is_active);
+        }
+        self.last_liveness_tick_ms = now;
+
+        let mut resync_ids = Vec::new();
+        let bots_snapshot: Vec<(String, BotWorkloadScope)> = self
+            .bots
+            .iter()
+            .map(|b| (b.bot_id.clone(), BotWorkloadScope::classify(&b.role, false)))
+            .collect();
+
+        for (bot_id, scope) in bots_snapshot {
+            let Some(watcher) = self.quiet_watchers.get_mut(&bot_id) else {
+                continue;
+            };
+            if !watcher.is_active() {
+                continue;
+            }
+            let was_timed_out = watcher.is_timed_out();
+            match watcher.tick(now) {
+                QuietRunAction::Probe { .. } => {
+                    resync_ids.push(bot_id);
+                }
+                QuietRunAction::TimedOutNeedsResync { .. } if !was_timed_out => {
+                    if scope == BotWorkloadScope::NonCodingBot {
+                        let _ = self
+                            .recovery_policies
+                            .entry(bot_id.clone())
+                            .or_default()
+                            .record_failure(scope, RecoveryFailureKind::QuietRunUnresponsive);
+                    }
+                    resync_ids.push(bot_id);
+                }
+                QuietRunAction::Inactive
+                | QuietRunAction::Healthy { .. }
+                | QuietRunAction::AwaitingProbe { .. }
+                | QuietRunAction::TimedOutNeedsResync { .. } => {}
+            }
+        }
+
+        for bot_id in resync_ids {
+            (self.callbacks.on_resync_bot)(bot_id);
+        }
+        let still_active = self.quiet_watchers.values().any(QuietRunWatcher::is_active);
+        if !still_active {
+            self.liveness_poll_task = None;
+        }
+        cx.notify();
+        still_active
+    }
+
+    fn resync_active_bot(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        let now = self.now_ms();
+        if let Some(watcher) = self.quiet_watchers.get_mut(&bot_id) {
+            watcher.on_wake(now);
+        }
+        self.error_message = None;
+        (self.callbacks.on_resync_bot)(bot_id);
         cx.notify();
     }
 
@@ -1548,6 +1769,15 @@ impl BotsPane {
         }
         self.auto_fill.mark_manual_edit(Some(&bot_id));
         self.error_message = None;
+        let now = self.now_ms();
+        self.quiet_watchers
+            .entry(bot_id.clone())
+            .or_default()
+            .on_activity(now);
+        if let Some(policy) = self.recovery_policies.get_mut(&bot_id) {
+            policy.reset();
+        }
+        self.sync_liveness_poll_timer(cx);
         (self.callbacks.on_run_prompt)(bot_id, trimmed);
         cx.notify();
     }
@@ -2310,6 +2540,10 @@ impl Render for BotsPane {
         let composer_focused = is_focused && !self.search_focused;
         let search_focused = is_focused && self.search_open && self.search_focused;
         let window_active = window.is_window_active();
+        if window_active && !self.was_window_active {
+            self.notify_wake_at(self.now_ms());
+        }
+        self.was_window_active = window_active;
         let composer_disabled = self.is_input_disabled();
         let composer_caret_visible = CursorBlink::sync(
             self,
@@ -2737,6 +2971,7 @@ impl BotsPane {
         };
 
         let pack_copy = resolve_builtin_pack_copy(bot);
+        let liveness = self.bot_liveness(bot);
         let history_len = runs.len() + messages.len();
         let mut col = div()
             .flex_1()
@@ -2746,7 +2981,11 @@ impl BotsPane {
             .flex_col()
             .bg(rgb(palette.bg))
             .overflow_hidden()
-            .child(self.render_bot_hero_header(bot, runs, palette, cx));
+            .child(self.render_bot_hero_header(bot, runs, liveness, palette, cx));
+
+        if liveness.calm_notice_ko().is_some() {
+            col = col.child(self.render_liveness_banner(bot, liveness, palette, cx));
+        }
 
         if shows_safety_banner(bot) {
             col = col.child(self.render_safety_banner(palette, cx));
@@ -2777,15 +3016,20 @@ impl BotsPane {
         &self,
         bot: &BotListItemView,
         runs: &[BotRunItemView],
+        liveness: SessionLiveness,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let display_title = display_bot_title(bot).to_string();
-        let subtitle = format!(
-            "{} · {}",
-            bot_role_subtitle(bot),
-            roster_status_badge(bot, runs).label
-        );
+        let status_text = match liveness {
+            SessionLiveness::QuietProbing | SessionLiveness::Stalled | SessionLiveness::NeedsYou => {
+                liveness.label_ko()
+            }
+            SessionLiveness::Active | SessionLiveness::Idle | SessionLiveness::Stopped => {
+                roster_status_badge(bot, runs).label
+            }
+        };
+        let subtitle = format!("{} · {}", bot_role_subtitle(bot), status_text);
         let paused = is_bot_paused(bot);
         let next_state = if paused { "active" } else { "paused" }.to_string();
         let toggle_label = if paused { "다시 켜기" } else { "이 봇 멈추기" };
@@ -4249,6 +4493,83 @@ impl BotsPane {
         }
 
         card
+    }
+
+    fn render_liveness_banner(
+        &self,
+        bot: &BotListItemView,
+        liveness: SessionLiveness,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let notice = liveness
+            .calm_notice_ko()
+            .unwrap_or("상태를 확인하고 있습니다.");
+        let accent = match liveness {
+            SessionLiveness::QuietProbing => palette.running,
+            SessionLiveness::Stalled | SessionLiveness::NeedsYou => palette.needs,
+            SessionLiveness::Active | SessionLiveness::Idle | SessionLiveness::Stopped => {
+                palette.fg3
+            }
+        };
+        let bot_id = bot.bot_id.clone();
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .px(px(20.0))
+            .py(px(8.0))
+            .bg(rgb(palette.s1))
+            .border_b_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(accent))
+                            .flex_shrink_0()
+                            .child(if liveness.needs_resync() { "◉" } else { "◐" }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.fg2))
+                            .truncate()
+                            .child(notice),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bots-liveness-resync-btn")
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
+                    .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .shadow(palette.lift_1())
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg))
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.resync_active_bot(bot_id.clone(), cx);
+                    }))
+                    .child("다시 동기화"),
+            )
     }
 
     fn render_safety_banner(
@@ -5868,5 +6189,82 @@ mod tests {
         let cleaned = clean_bot_response(&streamed);
         assert_eq!(cleaned, "검토가 완료되었습니다.");
         assert!(detect_artifact_leakage(&cleaned).is_empty());
+    }
+
+    #[test]
+    fn liveness_projection_uses_calm_korean_copy_and_respects_af_boundary() {
+        use desk_protocol::detect_artifact_leakage;
+
+        let mut watcher = QuietRunWatcher::started_at(0);
+        assert_eq!(
+            project_bot_liveness(
+                BotWorkloadScope::NonCodingBot,
+                "running",
+                false,
+                Some(&watcher),
+                None,
+            ),
+            SessionLiveness::Active
+        );
+
+        watcher.tick(45_000);
+        let probing = project_bot_liveness(
+            BotWorkloadScope::NonCodingBot,
+            "running",
+            false,
+            Some(&watcher),
+            None,
+        );
+        assert_eq!(probing, SessionLiveness::QuietProbing);
+
+        watcher.tick(55_000);
+        watcher.tick(65_000);
+        watcher.tick(75_000);
+        let stalled = project_bot_liveness(
+            BotWorkloadScope::NonCodingBot,
+            "running",
+            false,
+            Some(&watcher),
+            None,
+        );
+        assert_eq!(stalled, SessionLiveness::Stalled);
+        assert!(stalled.needs_resync());
+
+        watcher.on_wake(80_000);
+        assert_eq!(
+            project_bot_liveness(
+                BotWorkloadScope::NonCodingBot,
+                "running",
+                false,
+                Some(&watcher),
+                None,
+            ),
+            SessionLiveness::Active
+        );
+
+        let mut policy = RecoveryPolicy::new();
+        assert_eq!(
+            policy.record_failure(
+                BotWorkloadScope::AfCodingRun,
+                RecoveryFailureKind::BrokenStream,
+            ),
+            RecoveryDecision::DelegateToAfCore
+        );
+
+        for state in [
+            SessionLiveness::Active,
+            SessionLiveness::QuietProbing,
+            SessionLiveness::Stalled,
+            SessionLiveness::NeedsYou,
+            SessionLiveness::Idle,
+            SessionLiveness::Stopped,
+        ] {
+            let label = state.label_ko();
+            assert!(detect_artifact_leakage(label).is_empty());
+            if let Some(notice) = state.calm_notice_ko() {
+                assert!(detect_artifact_leakage(notice).is_empty());
+                assert!(!notice.contains("당신"));
+            }
+        }
     }
 }
