@@ -15,7 +15,7 @@ import { BROWSER_LOOPBACK_ONLY_PATHS } from "./realtime/browser-routes";
 import type { RunnerClient } from "./runner/client";
 import type { RunnerHub } from "./runner/hub";
 import { defaultRunnerLaunch } from "./runner/launcher";
-import { securityMiddleware } from "./security";
+import { matchesBearerBoundHost, securityMiddleware } from "./security";
 import type { StartServerOptions } from "./server-types";
 import type { Exec } from "./services/exec";
 import { FILE_RESET_NOTICES, reportFileReset } from "./services/file-reset-notice";
@@ -78,7 +78,7 @@ export function createServerHttpHost(opts: {
       token: serverOpts.token,
       cookieName: tokenCookie,
       allowedOrigins,
-      publicPaths: new Set(["/api/health", "/mcp"]),
+      publicPaths: new Set(["/api/health", "/mcp", "/.well-known/afdesk/environment"]),
       loopbackOnlyPaths: new Set(["/mcp", ...BROWSER_LOOPBACK_ONLY_PATHS]),
       remote: {
         enabled: () => network.enabled,
@@ -93,7 +93,7 @@ export function createServerHttpHost(opts: {
           if (!token) return undefined;
           const session = network.store.verifySession(token);
           if (!session?.scope || !session.boundHost) return undefined;
-          if (session.boundHost.trim().toLowerCase() !== host.trim().toLowerCase()) {
+          if (!matchesBearerBoundHost(session.boundHost, host)) {
             return undefined;
           }
           return {

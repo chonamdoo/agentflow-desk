@@ -8,7 +8,8 @@ import {
 } from "./network/ingress";
 import { tokensEqual } from "./token";
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1", "10.0.2.2"]);
+const MOBILE_TOKEN_PREFIX = "cds_";
 
 const FORBIDDEN_LOCAL_PROXY_HEADERS = [
   "tailscale-user-login",
@@ -90,6 +91,29 @@ export function hostnameOf(host: string): string {
   if (host.startsWith("[")) return host.slice(0, host.indexOf("]") + 1);
   const colon = host.lastIndexOf(":");
   return colon === -1 ? host : host.slice(0, colon);
+}
+
+function portOf(host: string): string {
+  if (host.startsWith("[")) {
+    const close = host.indexOf("]");
+    if (close === -1) return "";
+    return host[close + 1] === ":" ? host.slice(close + 2) : "";
+  }
+  const colon = host.lastIndexOf(":");
+  return colon === -1 ? "" : host.slice(colon + 1);
+}
+
+/** Whether a bearer session's bound host matches `requestHost` (including loopback aliases on the same port). */
+export function matchesBearerBoundHost(boundHost: string, requestHost: string): boolean {
+  const bound = boundHost.trim().toLowerCase();
+  const req = requestHost.trim().toLowerCase();
+  if (!bound || !req) return false;
+  if (bound === req) return true;
+  return (
+    LOOPBACK_HOSTS.has(hostnameOf(bound)) &&
+    LOOPBACK_HOSTS.has(hostnameOf(req)) &&
+    portOf(bound) === portOf(req)
+  );
 }
 
 /** Origins for a server listening on `port`. */
@@ -245,7 +269,7 @@ export function securityMiddleware(opts: SecurityOptions): MiddlewareHandler {
     const hostName = host ? hostnameOf(host).toLowerCase() : "";
     const hostOk =
       Boolean(host) &&
-      (LOOPBACK_HOSTS.has(hostName) ||
+      ((!remote && LOOPBACK_HOSTS.has(hostName)) ||
         (networkOn && opts.remote !== undefined && ownHostValues(opts.remote).has(host as string)));
     if (!hostOk) return c.text("Forbidden host", 403);
 
@@ -276,10 +300,18 @@ export function securityMiddleware(opts: SecurityOptions): MiddlewareHandler {
     }
 
     const bearer = extractBearerToken(c);
-    if (
-      tokensEqual(bearer, opts.token) ||
-      tokensEqual(getCookie(c, opts.cookieName()), opts.token)
-    ) {
+    if (bearer !== undefined) {
+      if (tokensEqual(bearer, opts.token)) {
+        return next();
+      }
+      if (bearer.startsWith(MOBILE_TOKEN_PREFIX) && opts.remote?.verifyBearerSession) {
+        const normalizedHost = (host ?? "").trim().toLowerCase();
+        const mobileSession = opts.remote.verifyBearerSession(bearer, normalizedHost);
+        if (mobileSession) {
+          return enforceMobileSessionGate(c, next, opts, mobileSession);
+        }
+      }
+    } else if (tokensEqual(getCookie(c, opts.cookieName()), opts.token)) {
       return next();
     }
 
@@ -403,6 +435,60 @@ async function tailscaleGate(
   return;
 }
 
+async function enforceMobileSessionGate(
+  c: Context,
+  next: () => Promise<void>,
+  opts: SecurityOptions,
+  mobileSession: AuthenticatedMobileSession,
+): Promise<Response | undefined> {
+  const path = c.req.path;
+  const method = c.req.method.toUpperCase();
+  if (isLoopbackOnlyPath(path, opts.loopbackOnlyPaths)) {
+    return c.text("Not found", 404);
+  }
+  if (isTailscaleDeniedPath(method, path)) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "This endpoint is restricted to the local machine.",
+        },
+      },
+      403,
+    );
+  }
+  if (path !== "/ws" && c.req.header("upgrade")?.trim()) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "Only the primary event WebSocket is reachable for mobile sessions.",
+        },
+      },
+      403,
+    );
+  }
+  if (
+    mobileSession.scope === "mobile:readonly" &&
+    method !== "GET" &&
+    method !== "HEAD" &&
+    !isReadOnlyAllowedMutation(method, path)
+  ) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "Read-only mobile session cannot perform mutations.",
+        },
+      },
+      403,
+    );
+  }
+  setRequestMobileSession(c.req.raw, mobileSession);
+  await next();
+  return;
+}
+
 /** Remote peers: loopback-only paths are hidden, everything else needs a session. */
 async function remoteGate(
   c: Context,
@@ -410,7 +496,6 @@ async function remoteGate(
   opts: SecurityOptions,
 ): Promise<Response | undefined> {
   const path = c.req.path;
-  const method = c.req.method.toUpperCase();
   if (opts.loopbackOnlyPaths?.has(path)) return c.text("Not found", 404);
   if (path === "/api/health" || AUTH_PATHS.has(path) || PWA_FILES.has(path)) {
     await next();
@@ -426,50 +511,7 @@ async function remoteGate(
     const host = c.req.header("host")?.trim().toLowerCase() ?? "";
     const mobileSession = opts.remote.verifyBearerSession(bearer, host);
     if (mobileSession) {
-      if (isLoopbackOnlyPath(path, opts.loopbackOnlyPaths)) {
-        return c.text("Not found", 404);
-      }
-      if (isTailscaleDeniedPath(method, path)) {
-        return c.json(
-          {
-            error: {
-              code: "mobile_scope_denied",
-              message: "This endpoint is restricted to the local machine.",
-            },
-          },
-          403,
-        );
-      }
-      if (path !== "/ws" && c.req.header("upgrade")?.trim()) {
-        return c.json(
-          {
-            error: {
-              code: "mobile_scope_denied",
-              message: "Only the primary event WebSocket is reachable for mobile sessions.",
-            },
-          },
-          403,
-        );
-      }
-      if (
-        mobileSession.scope === "mobile:readonly" &&
-        method !== "GET" &&
-        method !== "HEAD" &&
-        !isReadOnlyAllowedMutation(method, path)
-      ) {
-        return c.json(
-          {
-            error: {
-              code: "mobile_scope_denied",
-              message: "Read-only mobile session cannot perform mutations.",
-            },
-          },
-          403,
-        );
-      }
-      setRequestMobileSession(c.req.raw, mobileSession);
-      await next();
-      return;
+      return enforceMobileSessionGate(c, next, opts, mobileSession);
     }
   }
   // The UI itself is public (it is the open-source bundle): it shows the sign-in page.
