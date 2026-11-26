@@ -63,6 +63,7 @@ import {
   createAppQaCliExecutor,
   loadQaSuiteCatalog,
   QaArtifactStore,
+  QaNodeLeaseManager,
   QaP0LocalRunner,
   QaService,
 } from "./qa";
@@ -683,6 +684,12 @@ async function startServerWithLock(
     appQaSha: opts.qa?.appQaSha,
     log,
   });
+  const qaNodeLease = new QaNodeLeaseManager({
+    db: database.db,
+    qaService,
+    artifactStore: qaArtifactStore,
+    leaseTtlMs: opts.qa?.leaseTtlMs,
+  });
   const shutdownServer = ({ stopRunner }: { stopRunner: boolean }) => {
     opts.onShutdownStart?.();
     const timeoutMs = opts.shutdownTimeoutMs ?? 15_000;
@@ -750,6 +757,7 @@ async function startServerWithLock(
     push,
     qaService,
     qaArtifactStore,
+    qaNodeLease,
     hostMode: () => currentHostMode,
     headlessHost: hostResolution.headlessHost,
     instanceId,
@@ -841,6 +849,7 @@ async function startServerWithLock(
       qaStartup: async () => {
         qaArtifactStore.cleanupOrphans();
         await qaRunner.reconcileOnStartup();
+        qaNodeLease.start();
       },
       afPrepareHost: () => af.prepareHost(),
       tailscaleRecoverPendingCleanup: async () => {
@@ -957,6 +966,7 @@ async function startServerWithLock(
       stopUpdateEvents();
       detachPush();
       detachQaPush();
+      qaNodeLease.stop();
       qaRunner?.stop();
       stopTerminalEvents();
       await runners.close({ stopHome: closeOpts.stopRunner });
@@ -1009,6 +1019,7 @@ async function startServerWithLock(
     projector,
     qaService,
     qaRunner,
+    qaNodeLease,
     broadcastResync: (
       reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",
     ) => hub.broadcastResync(reason),

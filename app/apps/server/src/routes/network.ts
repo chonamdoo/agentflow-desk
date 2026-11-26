@@ -76,6 +76,9 @@ export interface NetworkRouteContext {
   tokenCookie: () => string;
   token: string;
   flags?: Readonly<AfdeskFlags>;
+  onQaNodePaired?: (input: { readonly sessionId: string; readonly label: string }) => void;
+  onSessionRevoked?: (sessionId: string) => void;
+  onAllSessionsRevoked?: () => void;
 }
 
 /** Session id of a remote caller, from its cookie. */
@@ -287,6 +290,7 @@ export function networkRoutes(ctx: NetworkRouteContext) {
       if (!network.revoke(id)) throw notFound("No such device");
       ctx.tailscale?.revokeSession(id);
       ctx.sshAttach?.revokeSession(id);
+      ctx.onSessionRevoked?.(id);
       return c.json(statusFor(c));
     })
     .delete("/devices", anyGuard, (c) => {
@@ -296,6 +300,7 @@ export function networkRoutes(ctx: NetworkRouteContext) {
       network.revokeAll();
       ctx.tailscale?.revokeAllSessions();
       ctx.sshAttach?.revokeAllSessions();
+      ctx.onAllSessionsRevoked?.();
       return c.json(statusFor(c));
     })
     .get("/tailscale", tailscaleGuard, async (c) => {
@@ -570,6 +575,12 @@ export function authRoutes(ctx: NetworkRouteContext) {
         }
         return c.json({ error: { code: outcome.code, message: outcome.message } }, outcome.status);
       }
+      if (outcome.response.scope === "qa:node") {
+        ctx.onQaNodePaired?.({
+          sessionId: outcome.response.sessionId,
+          label: input.deviceLabel,
+        });
+      }
       return c.json(outcome.response, 200);
     })
     .post("/device/issue", jsonBody(DeviceIssueRequestSchema), (c) => {
@@ -637,6 +648,17 @@ export function authRoutes(ctx: NetworkRouteContext) {
           401,
         );
       }
+      if (session.scope !== "mobile:standard" && session.scope !== "mobile:readonly") {
+        return c.json(
+          {
+            error: {
+              code: "mobile_scope_denied",
+              message: "This session scope cannot mint a WebSocket ticket.",
+            },
+          },
+          403,
+        );
+      }
       return c.json(requireTailscale(ctx).mintWsTicket(session), 200);
     })
     .post("/sign-out", (c) => {
@@ -646,6 +668,7 @@ export function authRoutes(ctx: NetworkRouteContext) {
         network.store.revoke(id);
         ctx.tailscale?.revokeSession(id);
         ctx.sshAttach?.revokeSession(id);
+        ctx.onSessionRevoked?.(id);
       }
       deleteCookie(c, ctx.sessionCookie(), { path: "/" });
       if (isSshAttachIngress(c)) {

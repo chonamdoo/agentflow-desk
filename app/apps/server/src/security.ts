@@ -641,6 +641,44 @@ async function remoteGate(
       if (isLoopbackOnlyPath(path, opts.loopbackOnlyPaths)) {
         return c.text("Not found", 404);
       }
+      if (mobileSession.scope === "qa:node") {
+        if (!isQaNodePath(path)) {
+          return c.json(
+            {
+              error: {
+                code: "mobile_scope_denied",
+                message: "QA node session is restricted to /api/qa-node/*.",
+              },
+            },
+            403,
+          );
+        }
+        setRequestMobileSession(c.req.raw, mobileSession);
+        await next();
+        return;
+      }
+      if (mobileSession.scope !== "mobile:standard" && mobileSession.scope !== "mobile:readonly") {
+        return c.json(
+          {
+            error: {
+              code: "mobile_scope_denied",
+              message: "Session scope is not permitted on remote ingress.",
+            },
+          },
+          403,
+        );
+      }
+      if (isQaNodePath(path)) {
+        return c.json(
+          {
+            error: {
+              code: "mobile_scope_denied",
+              message: "Mobile sessions cannot access QA node endpoints.",
+            },
+          },
+          403,
+        );
+      }
       if (isTailscaleDeniedPath(method, path)) {
         return c.json(
           {

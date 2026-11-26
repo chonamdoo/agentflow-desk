@@ -25,7 +25,7 @@ import {
   type TailscaleStatus,
   type WsTicketResponse,
 } from "@codeden/contracts";
-import { conflict, featureDisabledError } from "../services/errors";
+import { conflict, featureDisabledError, forbidden } from "../services/errors";
 import type { AuthenticatedMobileSession } from "./ingress";
 import { HttpListener } from "./listener";
 import type { RemoteAccessStore } from "./store";
@@ -756,6 +756,9 @@ export class TailscaleMobileManager {
   }
 
   mintWsTicket(session: AuthenticatedMobileSession): WsTicketResponse {
+    if (session.scope !== "mobile:standard" && session.scope !== "mobile:readonly") {
+      throw forbidden("This session scope cannot mint a WebSocket ticket.", "mobile_scope_denied");
+    }
     const boundHost = (session.boundHost ?? "").trim().toLowerCase();
     if (!boundHost) {
       throw conflict("Tailscale mobile session has no bound host.", "tailscale_not_enabled");
@@ -793,8 +796,9 @@ export class TailscaleMobileManager {
     if (entry.expiresAt <= now) return undefined;
     const normalizedHost = requestHost.trim().toLowerCase();
     if (entry.boundHost.toLowerCase() !== normalizedHost) return undefined;
+    if (entry.scope !== "mobile:standard" && entry.scope !== "mobile:readonly") return undefined;
     const live = this.store.liveSessions().find((s) => s.id === entry.sessionId);
-    if (!live) return undefined;
+    if (!live || live.scope !== entry.scope) return undefined;
     return {
       id: entry.sessionId,
       scope: entry.scope,
