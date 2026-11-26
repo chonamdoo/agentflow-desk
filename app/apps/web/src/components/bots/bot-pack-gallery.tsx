@@ -6,6 +6,7 @@ import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { BotCharacter } from "./bot-character";
 import { AF_BTN_ACTION, AF_BTN_SECONDARY, AF_SURFACE_CARD, ToneBadge } from "./bot-design-tokens";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
+import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import {
   type BotTemplateInstallSelection,
   type BotTemplatesResponse,
@@ -178,7 +179,7 @@ export function BotPackGallery({
                   </span>
                 </div>
                 <p className="line-clamp-3 text-[11.5px] leading-[1.5] text-muted-foreground">
-                  {localizedCopy.summary}
+                  {sanitizeBotSummaryDisplay(localizedCopy.summary)}
                 </p>
               </div>
               <div className="flex items-center justify-end gap-2 border-t border-[var(--line,var(--border))] pt-2.5">

@@ -7,6 +7,7 @@ import { AddProjectDialog, ProjectSourcePicker } from "@/components/setup/add-pr
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { projects as fixtureProjects } from "@/lib/api/mock/fixtures/world";
+import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
 import { useUiStore } from "@/stores/ui";
 
@@ -204,4 +205,55 @@ describe("ProjectSourcePicker", () => {
       expect(toast.error).not.toHaveBeenCalled();
     },
   );
+
+  it("renders direct remote folder path input without pickFolder or listDirectory in remote attach mode", async () => {
+    const mockClient = createMockClient();
+    const listDirectory = vi.fn();
+    const afOp = vi.fn(async () => ({
+      code: 0,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      registration: {
+        project: { id: "p-remote", path: "/srv/repos/demo" },
+        added: true,
+        kit: { action: "installed" as const, version: "0.2.0", capabilities: [] },
+      },
+    }));
+    const client: CodeDenClient = {
+      ...mockClient,
+      kind: "http",
+      listDirectory,
+      afOp,
+    };
+
+    vi.spyOn(platform.capabilities, "folderPicker", "get").mockReturnValue(true);
+    const remoteAttachSpy = vi.spyOn(platform, "remoteAttach").mockResolvedValue(true);
+    const pickFolderSpy = vi.spyOn(platform, "pickFolder");
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <ProjectSourcePicker onCreated={vi.fn()} />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const input = await screen.findByTestId("remote-folder-path-input");
+    expect(remoteAttachSpy).toHaveBeenCalled();
+    expect(pickFolderSpy).not.toHaveBeenCalled();
+    expect(listDirectory).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("native-folder-field")).toBeNull();
+
+    fireEvent.change(input, { target: { value: "/srv/repos/demo" } });
+    const submitBtn = screen.getByTestId("add-project-submit");
+    expect((submitBtn as HTMLButtonElement).disabled).toBe(false);
+
+    await act(async () => fireEvent.click(submitBtn));
+    expect(afOp).toHaveBeenCalledWith("project-add", { path: "/srv/repos/demo" });
+    expect(listDirectory).not.toHaveBeenCalled();
+  });
 });

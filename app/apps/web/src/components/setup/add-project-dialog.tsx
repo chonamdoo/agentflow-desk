@@ -36,7 +36,21 @@ export function ProjectSourcePicker({
   const [source, setSource] = useState<"folder" | "clone">("folder");
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
+  const [isRemoteAttach, setIsRemoteAttach] = useState<boolean | null>(() =>
+    platform.capabilities.folderPicker ? null : false,
+  );
   const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!platform.capabilities.folderPicker) return;
+    let active = true;
+    void platform.remoteAttach().then((remote) => {
+      if (active) setIsRemoteAttach(remote);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const { data: projectedProjectId } = useQuery({
     ...snapshotQuery(client),
     enabled: pendingProjectId !== null,
@@ -82,7 +96,12 @@ export function ProjectSourcePicker({
       <div className="grid grid-cols-2 gap-3.5">
         {(
           [
-            ["folder", FolderOpen, t("addProject.folderTitle"), t("addProject.folderDesc")],
+            [
+              "folder",
+              FolderOpen,
+              isRemoteAttach ? t("addProject.remoteFolderTitle") : t("addProject.folderTitle"),
+              isRemoteAttach ? t("addProject.remoteFolderDesc") : t("addProject.folderDesc"),
+            ],
             ["clone", GitBranch, t("addProject.cloneTitle"), t("addProject.cloneDesc")],
           ] as const
         ).map(([id, Icon, title, desc]) => (
@@ -100,8 +119,23 @@ export function ProjectSourcePicker({
         ))}
       </div>
       {source === "folder" ? (
-        platform.capabilities.folderPicker ? (
-          <NativeFolderField value={folder} onChange={setFolder} />
+        isRemoteAttach ? (
+          <div className="space-y-2" data-testid="remote-folder-field">
+            <Input
+              value={folder ?? ""}
+              onChange={(e) => setFolder(e.target.value.trim() || null)}
+              placeholder={t("addProject.remoteFolderPlaceholder")}
+              aria-label="Remote folder path"
+              data-testid="remote-folder-path-input"
+              className="font-mono text-[13px]"
+              autoFocus
+            />
+            <p className="t-2xs ink3 leading-snug">{t("addProject.remoteFolderHint")}</p>
+          </div>
+        ) : platform.capabilities.folderPicker ? (
+          isRemoteAttach === false ? (
+            <NativeFolderField value={folder} onChange={setFolder} />
+          ) : null
         ) : (
           <FolderBrowser value={folder} onChange={setFolder} />
         )

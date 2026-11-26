@@ -1,6 +1,8 @@
 package com.agentflow.mobile.core.model
 
-/** One card of the board, read from the `af` projection (and bot approvals). Never decided on the client. */
+import androidx.compose.runtime.Immutable
+
+@Immutable
 data class BoardCard(
     val id: String,
     val title: String,
@@ -87,6 +89,7 @@ object BoardProjection {
         "AgentFlow · ${working}개 실행 중 · 확인 필요 $needsYou"
 }
 
+@Immutable
 data class ThreadBot(
     val botId: String,
     val displayName: String,
@@ -96,6 +99,7 @@ data class ThreadBot(
     val pendingCount: Int,
 )
 
+@Immutable
 data class RoomSummary(
     val roomId: String,
     val name: String,
@@ -119,6 +123,7 @@ enum class NotificationFilter(val labelKo: String) {
     ERROR("오류"),
 }
 
+@Immutable
 data class NotificationEntry(
     val id: String,
     val title: String,

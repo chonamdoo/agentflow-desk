@@ -3,6 +3,7 @@ import { join, resolve, sep } from "node:path";
 import {
   type DesktopFirstRunAfNotice,
   type DesktopInfo,
+  type DesktopRemoteDisconnect,
   type DesktopUpdateCommand,
   deepLinkPath,
   parseDeepLink,
@@ -345,10 +346,32 @@ export class DesktopApp {
     };
   }
 
+  private toWireRemoteDisconnect(
+    info: RemoteDisconnectInfo | null,
+  ): DesktopRemoteDisconnect | null {
+    if (!info) return null;
+    return {
+      reason: info.reason,
+      exitCode: info.exitCode,
+      signal: info.signal,
+      lastSeenAt: info.lastSeenAt,
+      bannerText: info.bannerText,
+    };
+  }
+
+  private emitRemoteDisconnect(info: RemoteDisconnectInfo | null): void {
+    if (!this.window || this.window.isDestroyed() || !this.loaded) return;
+    this.window.window.webContents.send(
+      CHANNELS.remoteDisconnect,
+      this.toWireRemoteDisconnect(info),
+    );
+  }
+
   private onRemoteDisconnect(info: RemoteDisconnectInfo): void {
     this.lastRemoteDisconnect = info;
     this.monitor?.stop();
     this.status = { ...this.status, connected: false };
+    this.emitRemoteDisconnect(info);
     this.refresh();
   }
 
@@ -375,6 +398,7 @@ export class DesktopApp {
         remote,
       };
       this.lastRemoteDisconnect = null;
+      this.emitRemoteDisconnect(null);
     } catch (error) {
       if (this.quitting) return;
       this.log(`app: remote attach failed: ${String(error)}`);
@@ -489,6 +513,9 @@ export class DesktopApp {
       );
       if (this.quitting || this.conn !== conn) return;
       this.loaded = true;
+      if (this.lastRemoteDisconnect) {
+        this.emitRemoteDisconnect(this.lastRemoteDisconnect);
+      }
       const nextPath = this.pendingPath;
       this.pendingPath = null;
       if (nextPath && nextPath !== pendingPath) this.navigate(nextPath);
@@ -1289,6 +1316,8 @@ export class DesktopApp {
       ownsServer: Boolean(this.conn?.server),
       launchAtLoginSupported,
       nativeBrowser: !this.isRemoteMode(),
+      remoteAttach: this.isRemoteMode(),
+      remoteDisconnect: this.toWireRemoteDisconnect(this.lastRemoteDisconnect),
       firstRunAf: this.firstRunAf,
     };
   }

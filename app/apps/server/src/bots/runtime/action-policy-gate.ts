@@ -367,7 +367,7 @@ export async function evaluateAndGateBotToolCall(input: {
       kind: "denied",
       statusCode: "action_denied",
       reasonCode: decision.rule,
-      summary: `정책에 의해 '${input.proposed.tool}' 실행이 거부되었습니다.`,
+      summary: `안전 규칙에 의해 '${input.proposed.tool}' 실행이 거절되었습니다.`,
     };
   }
 

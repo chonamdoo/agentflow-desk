@@ -144,6 +144,7 @@ const FALLBACK_ALIASES = new Map<string, BuiltinBotPackId>([
   ["tinkerbot (http 도구 명세 작성)", "tinkerbot"],
   ["dr. eggbot (0-llm routine doctor)", "eggbot"],
   ["dr. eggbot (0-llm 루틴 진단)", "eggbot"],
+  ["dr. eggbot (자동 점검 봇)", "eggbot"],
 ]);
 
 function normalizeIdCandidate(raw: string | null | undefined): BuiltinBotPackId | null {

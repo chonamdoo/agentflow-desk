@@ -42,7 +42,7 @@ import { isBootHoldBlockedStartPath } from "../host/host-mode";
 import { getRequestMobileSession } from "../network/ingress";
 import type { PushDispatcher } from "../push/push-dispatcher";
 import type { PushTokenStore } from "../push/push-store";
-import { QaArtifactStore, QaService } from "../qa";
+import { QaArtifactStore, QaNodeLeaseManager, QaService } from "../qa";
 import { QaEvidenceCollector } from "../qa-evidence";
 import {
   type BotRealtimeBroadcaster,
@@ -84,6 +84,7 @@ import { authRoutes, type NetworkRouteContext, networkRoutes } from "./network";
 import { conflictRoutes, orchestrationRoutes } from "./orchestration";
 import { projectRoutes } from "./projects";
 import { createQaRoutes } from "./qa";
+import { createQaNodeRoutes } from "./qa-node";
 import { remoteImageRoutes } from "./remote-image";
 import { searchRoutes } from "./search";
 import { sessionFileRoutes } from "./session-files";
@@ -146,6 +147,7 @@ export interface ApiContext {
   push?: PushDispatcher;
   qaService?: QaService;
   qaArtifactStore?: QaArtifactStore;
+  qaNodeLease?: QaNodeLeaseManager;
   qaDispatchEnabled?: boolean | (() => boolean);
   hostMode?: HostMode | (() => HostMode);
   headlessHost?: boolean;
@@ -229,6 +231,26 @@ export function createApi(ctx: ApiContext) {
       eventStore: s.store,
       dispatchEnabled: ctx.qaDispatchEnabled,
     });
+  const qaNodeLease =
+    ctx.qaNodeLease ??
+    new QaNodeLeaseManager({
+      db: s.db,
+      qaService,
+      artifactStore: qaArtifactStore,
+    });
+  const networkRouteCtx: NetworkRouteContext = {
+    ...ctx.network,
+    flags: s.flags,
+    onQaNodePaired: ({ sessionId, label }) => {
+      qaNodeLease.registerNode({ sessionId, label });
+    },
+    onSessionRevoked: (sessionId) => {
+      qaNodeLease.revokeNodeBySessionId(sessionId);
+    },
+    onAllSessionsRevoked: () => {
+      qaNodeLease.revokeAllNodes();
+    },
+  };
   const botBroadcaster =
     ctx.botBroadcaster ??
     (ctx.botRealtimeHub
@@ -557,6 +579,13 @@ export function createApi(ctx: ApiContext) {
         }),
       )
       .route(
+        "/qa-node",
+        createQaNodeRoutes({
+          leaseManager: qaNodeLease,
+          log: ctx.log,
+        }),
+      )
+      .route(
         "/",
         createHarnessProgressRoutes({
           qaEvidence: qaEvidenceCollector,
@@ -589,8 +618,8 @@ export function createApi(ctx: ApiContext) {
               : undefined,
         }),
       )
-      .route("/network", networkRoutes({ ...ctx.network, flags: s.flags }))
-      .route("/auth", authRoutes({ ...ctx.network, flags: s.flags }))
+      .route("/network", networkRoutes(networkRouteCtx))
+      .route("/auth", authRoutes(networkRouteCtx))
       .route(
         "/mobile",
         mobileRoutes({

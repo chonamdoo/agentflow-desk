@@ -115,7 +115,7 @@ fun SettingsScreen(
         item {
             SettingsRow(
                 title = "지문 인증",
-                subtitle = "결제·영구 삭제 승인과 전체 정지 해제에 필수",
+                subtitle = "결제·영구 삭제 승인과 전체 봇 멈춤 해제에 필수",
                 trailing = {
                     when (keyRegistered) {
                         true -> StatusPill("등록됨", StatusTone.DONE)
@@ -162,7 +162,13 @@ fun SettingsScreen(
                     trailing = { StatusPill(if (reachable) "연결됨" else "응답 없음", if (reachable) StatusTone.DONE else StatusTone.NEEDS) },
                 )
             }
-            item { SettingsRow(title = "권한 범위", subtitle = host.scope, subtitleMono = true, onClick = onOpenScope) }
+            item {
+                SettingsRow(
+                    title = "권한 범위",
+                    subtitle = PrimaryUiLabels.mobileScopeLabelKo(host.scope),
+                    onClick = onOpenScope,
+                )
+            }
             item {
                 SettingsRow(
                     title = "연결 해제",
@@ -180,7 +186,7 @@ fun SettingsScreen(
         item { SectionLabel("데스크톱에서만") }
         item {
             SettingsRow(
-                title = "승인 방식",
+                title = "확인 기준",
                 subtitle = PrimaryUiLabels.APPROVAL_MODES_SUMMARY,
                 locked = true,
             )
@@ -200,7 +206,7 @@ fun SettingsScreen(
         serverVersion?.let { item { KeyValueRow("서버", it) } }
         item {
             CollapsibleDiagnosticsCard(
-                title = "진단",
+                title = "문제 해결 정보",
                 subtitle = "연결 메타·디자인 기준·상태 코드 보기",
                 entries = buildList {
                     host?.let {

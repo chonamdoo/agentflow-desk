@@ -36,6 +36,7 @@ import {
   type RemoteAttachConnection,
   RemoteAttachError,
   type RemoteAttachSessionLike,
+  RemoteSessionGate,
   readRemoteAttachSettings,
   SSH_ATTACH_COOKIE_NAME,
   SSH_SERVER_ALIVE_COUNT_MAX,
@@ -1013,5 +1014,97 @@ describe("CD-8 DesktopApp remote-mode integration (no local server fallback & lo
     )) as { ok: boolean; errorCode?: string };
     expect(fillResult.ok).toBe(false);
     expect(opaqueExecute).not.toHaveBeenCalled();
+  });
+
+  it("keeps gate cancellation and timeout active while streaming response body (§4.4)", async () => {
+    let signalAtBodyAborted = false;
+    const srv = createServer((req, res) => {
+      if (req.url === "/slow-body") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.write("chunk-1");
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) res.end("-chunk-2");
+        }, 5_000);
+        req.on("close", () => {
+          signalAtBodyAborted = true;
+          clearTimeout(timer);
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    activeServers.push(srv);
+    const { port } = srv.address() as AddressInfo;
+    const origin = `http://127.0.0.1:${port}`;
+
+    const gateTimeout = new RemoteSessionGate(origin);
+    const timeoutStart = Date.now();
+    const timeoutRes = await gateTimeout.fetch("/slow-body", {
+      signal: AbortSignal.timeout(80),
+    });
+    expect(timeoutRes.status).toBe(200);
+    await expect(timeoutRes.text()).rejects.toThrow();
+    expect(Date.now() - timeoutStart).toBeLessThan(1_000);
+    await vi.waitFor(() => expect(signalAtBodyAborted).toBe(true));
+
+    const gateRevoke = new RemoteSessionGate(origin);
+    const revokeStart = Date.now();
+    const revokeRes = await gateRevoke.fetch("/slow-body");
+    expect(revokeRes.status).toBe(200);
+    setTimeout(() => gateRevoke.revoke(), 40);
+    await expect(revokeRes.text()).rejects.toThrow();
+    expect(Date.now() - revokeStart).toBeLessThan(1_000);
+  });
+
+  it("propagates remote disconnect info over IPC and DesktopInfo", () => {
+    const profileDir = makeTempDir("afdesk-cd8-app-disconnect-");
+    const desktop = new DesktopApp({
+      home: profileDir,
+      port: null,
+      hidden: true,
+      fake: false,
+      deepLink: null,
+      remote: { destination: "afdesk@vm.tail.ts.net" },
+    });
+    const send = vi.fn();
+    const internals = desktop as unknown as {
+      loaded: boolean;
+      window: {
+        isDestroyed(): boolean;
+        window: { webContents: { send: ReturnType<typeof vi.fn> } };
+      };
+      onRemoteDisconnect(info: {
+        reason: "ssh_exit";
+        exitCode: number | null;
+        signal: NodeJS.Signals | null;
+        lastSeenAt: string;
+        bannerText: string;
+      }): void;
+      info(): {
+        remoteAttach?: boolean;
+        remoteDisconnect?: { reason: string; bannerText: string } | null;
+      };
+    };
+    internals.loaded = true;
+    internals.window = {
+      isDestroyed: () => false,
+      window: { webContents: { send } },
+    };
+
+    const disconnect = {
+      reason: "ssh_exit" as const,
+      exitCode: 255,
+      signal: null,
+      lastSeenAt: "2026-11-27T08:05:00.000Z",
+      bannerText: "연결 끊김 — 08:05:00 기준",
+    };
+    internals.onRemoteDisconnect(disconnect);
+
+    expect(send).toHaveBeenCalledWith(CHANNELS.remoteDisconnect, disconnect);
+    const snapshotInfo = internals.info();
+    expect(snapshotInfo.remoteAttach).toBe(true);
+    expect(snapshotInfo.remoteDisconnect).toEqual(disconnect);
   });
 });

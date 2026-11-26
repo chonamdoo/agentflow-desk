@@ -10,8 +10,8 @@ import type { OcModel, OcModelRef, OcSession } from "./protocol";
  * it in the worktree, archiving it in OpenCode's own list and giving it CodeDen's role prompt.
  */
 
-/** Key of CodeDen's entry in the session's instructions (`<context key="codeden">`). */
-const INSTRUCTIONS_KEY = "codeden";
+/** Key of AgentFlow's entry in the session's instructions (`<context key="agentflow">`). */
+const INSTRUCTIONS_KEY = "agentflow";
 
 /** The session's model and effort, and a change `configure()` queued for the next turn. */
 export class OpenCodeModelChoice {

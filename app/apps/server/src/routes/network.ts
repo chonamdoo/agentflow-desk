@@ -1,5 +1,7 @@
 import {
   type AuthStatus,
+  DeviceExchangeRequest,
+  DeviceIssueRequest,
   MOBILE_SESSION_DAYS,
   MobileScope,
   PairExchangeRequest,
@@ -27,6 +29,7 @@ import { PasswordRuleError } from "../network/store";
 import { TailscaleCliError } from "../network/tailscale";
 import type { TailscaleMobileManager } from "../network/tailscale-mobile";
 import {
+  formatHostPort,
   isLocalIngress,
   isRemoteRequest,
   isSshAttachIngress,
@@ -53,18 +56,6 @@ const MobilePairRequestSchema = z
   })
   .strict();
 
-const DeviceIssueRequestSchema = z
-  .object({
-    scope: z.literal("desktop:attach"),
-  })
-  .strict();
-
-const DeviceExchangeRequestSchema = z.object({
-  code: z.string().min(1).max(256),
-  deviceLabel: z.string().trim().min(1).max(200).optional(),
-  instanceId: z.string().min(1).max(128).optional(),
-});
-
 export interface NetworkRouteContext {
   network: NetworkAccess;
   tailscale?: TailscaleMobileManager;
@@ -76,6 +67,9 @@ export interface NetworkRouteContext {
   tokenCookie: () => string;
   token: string;
   flags?: Readonly<AfdeskFlags>;
+  onQaNodePaired?: (input: { readonly sessionId: string; readonly label: string }) => void;
+  onSessionRevoked?: (sessionId: string) => void;
+  onAllSessionsRevoked?: () => void;
 }
 
 /** Session id of a remote caller, from its cookie. */
@@ -138,6 +132,11 @@ function validateMobilePairOrigin(
     .filter((entry) => entry.kind === "lan")
     .map((entry) => entry.host);
   const serveStatus = ctx.tailscale?.status() ?? null;
+  const attachSession = isSshAttachIngress(c) ? getRequestMobileSession(c.req.raw) : undefined;
+  const extraOrigins =
+    attachSession?.scope === "desktop:attach" && attachSession.boundOrigin
+      ? [attachSession.boundOrigin]
+      : undefined;
   const allowed = isAllowedTailscaleOrigin(origin, {
     expectedOrigin: ctx.tailscale?.expectedOrigin() ?? null,
     magicDnsName: serveStatus?.magicDnsName ?? probe.magicDnsName,
@@ -145,6 +144,7 @@ function validateMobilePairOrigin(
     tailscaleIps: probe.tailscaleIps,
     serverPort: ctx.network.port,
     lanHosts,
+    extraOrigins,
   });
   if (!allowed) {
     return c.json(
@@ -166,6 +166,9 @@ function validateMobilePairOrigin(
 function resolvePairingBoundHost(ctx: NetworkRouteContext, probe: TailscaleProbeResult): string {
   const serveHost = ctx.tailscale?.expectedHost();
   if (serveHost) return serveHost;
+  if (!isAfdeskFeatureEnabled(ctx.flags, "remoteAccess")) {
+    return `127.0.0.1:${ctx.network.port}`;
+  }
   if (probe.connected && probe.magicDnsName) {
     return probe.httpsServeEnabled
       ? probe.magicDnsName
@@ -175,7 +178,7 @@ function resolvePairingBoundHost(ctx: NetworkRouteContext, probe: TailscaleProbe
     return `${probe.tailscaleIpv4}:${ctx.network.port}`;
   }
   const lan = ctx.network.candidates().find((entry) => entry.kind === "lan");
-  if (lan) return `${lan.host}:${ctx.network.port}`;
+  if (lan) return formatHostPort(lan.host, ctx.network.port);
   return `127.0.0.1:${ctx.network.port}`;
 }
 
@@ -287,6 +290,7 @@ export function networkRoutes(ctx: NetworkRouteContext) {
       if (!network.revoke(id)) throw notFound("No such device");
       ctx.tailscale?.revokeSession(id);
       ctx.sshAttach?.revokeSession(id);
+      ctx.onSessionRevoked?.(id);
       return c.json(statusFor(c));
     })
     .delete("/devices", anyGuard, (c) => {
@@ -296,6 +300,7 @@ export function networkRoutes(ctx: NetworkRouteContext) {
       network.revokeAll();
       ctx.tailscale?.revokeAllSessions();
       ctx.sshAttach?.revokeAllSessions();
+      ctx.onAllSessionsRevoked?.();
       return c.json(statusFor(c));
     })
     .get("/tailscale", tailscaleGuard, async (c) => {
@@ -570,9 +575,15 @@ export function authRoutes(ctx: NetworkRouteContext) {
         }
         return c.json({ error: { code: outcome.code, message: outcome.message } }, outcome.status);
       }
+      if (outcome.response.scope === "qa:node") {
+        ctx.onQaNodePaired?.({
+          sessionId: outcome.response.sessionId,
+          label: input.deviceLabel,
+        });
+      }
       return c.json(outcome.response, 200);
     })
-    .post("/device/issue", jsonBody(DeviceIssueRequestSchema), (c) => {
+    .post("/device/issue", jsonBody(DeviceIssueRequest), (c) => {
       setNoStore(c);
       if (!isLocalIngress(c)) {
         return c.json(
@@ -590,7 +601,7 @@ export function authRoutes(ctx: NetworkRouteContext) {
       }
       return c.json(ctx.sshAttach.issueCode(), 200);
     })
-    .post("/device/exchange", jsonBody(DeviceExchangeRequestSchema), (c) => {
+    .post("/device/exchange", jsonBody(DeviceExchangeRequest), (c) => {
       setNoStore(c);
       if (!isSshAttachIngress(c)) {
         return c.json(
@@ -628,13 +639,24 @@ export function authRoutes(ctx: NetworkRouteContext) {
       });
       return c.json(outcome.response, 200);
     })
-    .post("/ws-ticket", tailscaleGuard, (c) => {
+    .post("/ws-ticket", (c) => {
       setNoStore(c);
       const session = getRequestMobileSession(c.req.raw);
       if (!session) {
         return c.json(
           { error: { code: "sign_in_required", message: "Sign in to AgentFlow" } },
           401,
+        );
+      }
+      if (session.scope !== "mobile:standard" && session.scope !== "mobile:readonly") {
+        return c.json(
+          {
+            error: {
+              code: "mobile_scope_denied",
+              message: "This session scope cannot mint a WebSocket ticket.",
+            },
+          },
+          403,
         );
       }
       return c.json(requireTailscale(ctx).mintWsTicket(session), 200);
@@ -646,6 +668,7 @@ export function authRoutes(ctx: NetworkRouteContext) {
         network.store.revoke(id);
         ctx.tailscale?.revokeSession(id);
         ctx.sshAttach?.revokeSession(id);
+        ctx.onSessionRevoked?.(id);
       }
       deleteCookie(c, ctx.sessionCookie(), { path: "/" });
       if (isSshAttachIngress(c)) {

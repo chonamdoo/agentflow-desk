@@ -1,5 +1,7 @@
 package com.agentflow.mobile.core.model
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -125,7 +127,9 @@ object GenUiStatus {
     const val SUBMITTED = "submitted"
 }
 
+@Stable
 sealed interface GenUiGateResult {
+    @Immutable
     data class Allowed(
         val id: String,
         val botDisplayName: String,
@@ -139,6 +143,7 @@ sealed interface GenUiGateResult {
         val isSubmitted: Boolean get() = status.equals(GenUiStatus.SUBMITTED, ignoreCase = true)
     }
 
+    @Immutable
     data class DegradedToProse(
         val id: String,
         val botDisplayName: String,

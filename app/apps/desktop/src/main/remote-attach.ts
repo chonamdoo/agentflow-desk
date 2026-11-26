@@ -12,7 +12,7 @@ export const SSH_SERVER_ALIVE_INTERVAL_SEC = 5;
 export const SSH_SERVER_ALIVE_COUNT_MAX = 3;
 export const REMOTE_HEARTBEAT_INTERVAL_MS = 5_000;
 export const REMOTE_HEARTBEAT_MISS_THRESHOLD = 2;
-export const REMOTE_PARTITION_PREFIX = "remote-attach-";
+const REMOTE_PARTITION_PREFIX = "remote-attach-";
 const REMOTE_SETTINGS_FILENAME = "remote-attach.json";
 const DEFAULT_ISSUE_TIMEOUT_MS = 15_000;
 const DEFAULT_FORWARD_TIMEOUT_MS = 15_000;
@@ -158,7 +158,7 @@ const PersistedRemoteSettingsSchema = z.object({
 
 const VALID_SSH_DESTINATION_RE = /^[A-Za-z0-9._:@[\]-]+$/;
 
-export function validateSshDestination(raw: string): string {
+function validateSshDestination(raw: string): string {
   const destination = raw.trim();
   if (
     destination.length === 0 ||
@@ -181,7 +181,7 @@ export function createEphemeralRemotePartition(): string {
   return `${REMOTE_PARTITION_PREFIX}${randomUUID()}`;
 }
 
-export function redactRemoteSecrets(
+function redactRemoteSecrets(
   text: string,
   secrets: readonly (string | null | undefined)[],
 ): string {
@@ -246,7 +246,7 @@ export function buildSshForwardArgs(
   return args;
 }
 
-export function parseIssuedAttachCode(rawStdout: string): IssuedAttachCode {
+function parseIssuedAttachCode(rawStdout: string): IssuedAttachCode {
   const trimmed = rawStdout.trim();
   if (!trimmed) {
     throw new RemoteAttachError(
@@ -273,7 +273,7 @@ export function parseIssuedAttachCode(rawStdout: string): IssuedAttachCode {
   return validated.data;
 }
 
-export function extractAttachCookieValue(setCookieHeaders: readonly string[]): string | null {
+function extractAttachCookieValue(setCookieHeaders: readonly string[]): string | null {
   const prefix = `${SSH_ATTACH_COOKIE_NAME}=`;
   for (const header of setCookieHeaders) {
     const firstPart = header.split(";")[0]?.trim() ?? "";
@@ -294,7 +294,7 @@ function getSetCookieHeaders(headers: Headers): string[] {
   return single ? [single] : [];
 }
 
-export async function allocateLoopbackPort(): Promise<number> {
+async function allocateLoopbackPort(): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     const server = createServer();
     server.unref();
@@ -489,18 +489,60 @@ export class RemoteSessionGate {
       headers.delete("cookie");
     }
 
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      this.inFlight.delete(controller);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    };
+
     try {
       if (this.revoked) {
         throw new RemoteAttachError("session_blocked", "Remote attach session is closed.");
       }
-      return await this.fetchImpl(targetUrl.href, {
+      const response = await this.fetchImpl(targetUrl.href, {
         ...init,
         headers,
         signal: controller.signal,
       });
-    } finally {
-      this.inFlight.delete(controller);
-      externalSignal?.removeEventListener("abort", onExternalAbort);
+      const body = response.body;
+      if (!body || typeof body.getReader !== "function") {
+        cleanup();
+        return response;
+      }
+      const reader = body.getReader();
+      const wrappedBody = new ReadableStream<Uint8Array>({
+        async pull(streamController) {
+          try {
+            const chunk = await reader.read();
+            if (chunk.done) {
+              cleanup();
+              streamController.close();
+              return;
+            }
+            streamController.enqueue(chunk.value);
+          } catch (error) {
+            cleanup();
+            streamController.error(error);
+          }
+        },
+        async cancel(reason) {
+          try {
+            await reader.cancel(reason);
+          } finally {
+            cleanup();
+          }
+        },
+      });
+      return new Response(wrappedBody, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    } catch (error) {
+      cleanup();
+      throw error;
     }
   }
 }
@@ -661,6 +703,7 @@ async function waitForHealthThroughTunnel(opts: {
           "Target server returned an invalid /api/health payload.",
         );
       }
+      void response.body?.cancel();
       lastError = new Error(`HTTP ${response.status}`);
     } catch (error) {
       if (error instanceof RemoteAttachError && error.code !== "session_blocked") {
@@ -852,6 +895,7 @@ export async function attachRemoteServer(
     });
 
     if (!exchangeRes.ok) {
+      void exchangeRes.body?.cancel();
       await abortTunnel();
       throw new RemoteAttachError(
         "exchange_failed",
@@ -861,6 +905,7 @@ export async function attachRemoteServer(
 
     const cookieToken = extractAttachCookieValue(getSetCookieHeaders(exchangeRes.headers));
     if (!cookieToken) {
+      void exchangeRes.body?.cancel();
       await abortTunnel();
       throw new RemoteAttachError(
         "exchange_failed",
@@ -896,7 +941,10 @@ export async function attachRemoteServer(
           headers: { accept: "application/json" },
           signal: AbortSignal.timeout(healthTimeoutMs),
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          void res.body?.cancel();
+          throw new Error(`HTTP ${res.status}`);
+        }
         const parsed = HealthResponse.safeParse(await res.json().catch(() => null));
         if (!parsed.success) throw new Error("invalid health payload");
         if (parsed.data.instanceId && parsed.data.instanceId !== issued.instanceId) {

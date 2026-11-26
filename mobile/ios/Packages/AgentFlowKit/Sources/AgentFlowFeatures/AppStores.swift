@@ -18,6 +18,8 @@ public typealias NotificationsStore = MviStore<NotificationsState, Notifications
 public typealias UsageStore = MviStore<UsageState, UsageIntent, UsageEffect>
 public typealias IncidentsStore = MviStore<IncidentsState, IncidentsIntent, IncidentsEffect>
 public typealias EvidenceStore = MviStore<EvidenceState, EvidenceIntent, EvidenceEffect>
+public typealias HostModeStore = MviStore<HostModeState, HostModeIntent, HostModeEffect>
+public typealias QaStore = MviStore<QaState, QaIntent, QaEffect>
 
 @MainActor
 public final class AppStores {
@@ -32,13 +34,18 @@ public final class AppStores {
     public let usage: UsageStore
     public let incidents: IncidentsStore
     public let evidence: EvidenceStore
+    public let hostMode: HostModeStore
+    public let qa: QaStore
+
+    public var onQaPushNavigation: ((QaPushNotificationPayload) -> Void)?
 
     private let biometrics: any BiometricAuthenticator
     private let signer: any BiometricSigner
     private let evidenceRepo: any EvidenceRepository
     private let pushRepo: any PushRegistrationRepository
+    private let qaRepo: any QaRepository
     #if canImport(UserNotifications)
-    private let alertDelegate = ForegroundAlertDelegate()
+    private var alertDelegate: ForegroundAlertDelegate?
     #endif
 
     public init() {
@@ -56,92 +63,24 @@ public final class AppStores {
         let deviceRepo = container.deviceRepository()
         let biometrics = container.biometricAuthenticator()
         let pushRepo = container.pushRegistrationRepository()
+        let hostModeRepo = container.hostModeRepository()
+        let qaRepo = container.qaRepository()
         let signer = container.biometricSigner()
         self.biometrics = biometrics
         self.signer = signer
         self.evidenceRepo = evidenceRepo
         self.pushRepo = pushRepo
+        self.qaRepo = qaRepo
         let readStore = ReadNotificationStore()
+        let qaAnchorStore = QaResumeAnchorStore()
         let approvalAlerts = ApprovalAlertService()
-        #if canImport(UserNotifications)
-        UNUserNotificationCenter.current().delegate = alertDelegate
-        #endif
 
         let loadApprovals = LoadPendingApprovalsUseCase(repository: inboxRepo)
         let resolveApproval = ResolveApprovalUseCase(repository: inboxRepo, biometrics: biometrics)
         let pairRemoteHost = PairRemoteHostUseCase(repository: connectionRepo)
         let haltUseCase = GlobalHaltUseCase(repository: estopRepo, signer: signer)
 
-        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchBoard:
-                    do { dispatch(.loaded(try await boardRepo.fetchBoard())) } catch { dispatch(.loadFailed(error.localizedDescription)) }
-                }
-            }
-        }
-        self.board = board
-
-        self.inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchApprovals:
-                    do {
-                        let approvals = try await loadApprovals.execute()
-                        dispatch(.loaded(approvals))
-                        await approvalAlerts.observe(approvals)
-                    } catch {
-                        dispatch(.loadFailed(error.localizedDescription))
-                    }
-                case .executeDecision(let approval, let decision, let reason):
-                    do {
-                        dispatch(.decisionSubmitted(try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)))
-                    } catch {
-                        dispatch(.decisionFailed(approvalId: approval.id, message: error.localizedDescription))
-                    }
-                }
-            }
-        }
-
-        self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchBots:
-                    do { dispatch(.loaded(try await botRepo.fetchBots())) } catch { dispatch(.loadFailed(error.localizedDescription)) }
-                case .fetchRooms:
-                    do { dispatch(.roomsLoaded(try await botRepo.fetchRooms())) } catch { dispatch(.detailFailed("룸을 불러오지 못했습니다: \(error.localizedDescription)")) }
-                case .fetchDeliverables(let botId):
-                    do { dispatch(.deliverablesLoaded(try await botRepo.fetchDeliverables(botId: botId))) } catch { dispatch(.detailFailed("산출물을 불러오지 못했습니다: \(error.localizedDescription)")) }
-                case .fetchRunDiff(let runId):
-                    do { dispatch(.diffLoaded(try await botRepo.fetchRunDiff(runId: runId))) } catch { dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(error.localizedDescription)")) }
-                case .dispatchPrompt(let botId, let prompt):
-                    do {
-                        dispatch(.promptQueued(botId: botId, runId: try await botRepo.sendBotPrompt(botId: botId, prompt: prompt)))
-                    } catch {
-                        dispatch(.promptFailed(botId: botId, message: error.localizedDescription))
-                    }
-                case .submitGenUi(let botId, let blockId, let values):
-                    do {
-                        dispatch(.genUiSubmitted(try await botRepo.submitGenUi(botId: botId, blockId: blockId, values: values)))
-                    } catch {
-                        dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
-                    }
-                }
-            }
-        }
-
-        self.projects = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchProjects:
-                    do { dispatch(.loaded(try await projectRepo.fetchProjects())) } catch { dispatch(.loadFailed(error.localizedDescription)) }
-                case .fetchIssues(let projectId):
-                    do { dispatch(.issuesLoaded(try await projectRepo.fetchIssues(projectId: projectId))) } catch { dispatch(.issuesLoaded([])) }
-                }
-            }
-        }
-
-        self.connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { effect, dispatch in
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { effect, dispatch in
             Task {
                 switch effect {
                 case .loadConnectionState:
@@ -158,30 +97,63 @@ public final class AppStores {
                 case .activateProfile(let id):
                     do {
                         let profile = try await connectionRepo.selectProfile(id: id)
-                        do { dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile))) } catch { dispatch(.healthFailed(error.localizedDescription)) }
+                        do {
+                            dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
+                        } catch DomainError.unauthorized {
+                            dispatch(.sessionUnauthorized)
+                        } catch {
+                            dispatch(.healthFailed(error.localizedDescription))
+                        }
                     } catch {
                         dispatch(.profileActionFailed("호스트를 선택하지 못했습니다: \(error.localizedDescription)"))
                     }
                 case .removeProfile(let id):
                     do { try await connectionRepo.deleteProfile(id: id) } catch { dispatch(.profileActionFailed("호스트를 지우지 못했습니다: \(error.localizedDescription)")) }
                 case .probeHealth(let profile):
-                    do { dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile))) } catch { dispatch(.healthFailed(error.localizedDescription)) }
+                    do {
+                        dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
+                    } catch DomainError.unauthorized {
+                        dispatch(.sessionUnauthorized)
+                    } catch {
+                        dispatch(.healthFailed(error.localizedDescription))
+                    }
                 case .fetchDevices:
                     do {
                         var directory = try await deviceRepo.fetchDevices()
-                        // A key made on this phone but unknown to the Desk (direct-token pairing, or a
-                        // pairing before the key existed) is registered now. The Desk refuses a second key.
-                        if let key = signer.existingPublicKey(),
-                           directory.devices.first(where: \.isCurrent)?.biometricKeyRegistered == false {
+                        let activeScope = await connectionRepo.activeProfile()?.scope
+                        if Self.shouldAutoRegisterBiometricKey(
+                            scope: activeScope,
+                            existingPublicKey: signer.existingPublicKey(),
+                            directory: directory
+                        ), let key = signer.existingPublicKey() {
                             try await deviceRepo.registerBiometricKey(publicKey: key)
                             directory = try await deviceRepo.fetchDevices()
                         }
                         dispatch(.devicesLoaded(directory))
+                    } catch DomainError.unauthorized {
+                        dispatch(.sessionUnauthorized)
                     } catch {
                         dispatch(.devicesFailed(error.localizedDescription))
                     }
                 case .fetchHostEnvironment(let url):
                     do { dispatch(.hostEnvironmentLoaded(try await connectionRepo.fetchHostEnvironment(baseURL: url))) } catch { dispatch(.hostEnvironmentFailed(error.localizedDescription)) }
+                case .registerPendingPush:
+                    if let token = PushTokenCenter.shared.currentToken {
+                        do {
+                            try await pushRepo.registerApnsToken(token)
+                            dispatch(.pushRegistration(.registered))
+                        } catch DomainError.noActiveProfile {
+                            break
+                        } catch DomainError.unauthorized {
+                            dispatch(.sessionUnauthorized)
+                        } catch {
+                            dispatch(.pushRegistration(.failed(error.localizedDescription)))
+                        }
+                    } else if await NotificationPermission.isAuthorized() {
+                        await MainActor.run {
+                            PushTokenCenter.requestRemoteRegistration()
+                        }
+                    }
                 case .disconnectCurrent(let profileId):
                     do {
                         try await deviceRepo.revokeCurrentDevice()
@@ -193,16 +165,146 @@ public final class AppStores {
                 }
             }
         }
+        self.connection = connection
+
+        let notifyIfUnauthorized: @MainActor (Error) -> Void = { error in
+            if case DomainError.unauthorized = error {
+                connection.send(.sessionUnauthorized)
+            }
+        }
+
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchBoard:
+                    do {
+                        dispatch(.loaded(try await boardRepo.fetchBoard()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(error.localizedDescription))
+                    }
+                }
+            }
+        }
+        self.board = board
+
+        self.inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchApprovals:
+                    do {
+                        let approvals = try await loadApprovals.execute()
+                        dispatch(.loaded(approvals))
+                        await approvalAlerts.observe(approvals)
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(error.localizedDescription))
+                    }
+                case .executeDecision(let approval, let decision, let reason):
+                    do {
+                        dispatch(.decisionSubmitted(try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.decisionFailed(approvalId: approval.id, message: error.localizedDescription))
+                    }
+                }
+            }
+        }
+
+        self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchBots:
+                    do {
+                        dispatch(.loaded(try await botRepo.fetchBots()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(error.localizedDescription))
+                    }
+                case .fetchRooms:
+                    do {
+                        dispatch(.roomsLoaded(try await botRepo.fetchRooms()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.detailFailed("룸을 불러오지 못했습니다: \(error.localizedDescription)"))
+                    }
+                case .fetchDeliverables(let botId):
+                    do {
+                        dispatch(.deliverablesLoaded(try await botRepo.fetchDeliverables(botId: botId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.detailFailed("산출물을 불러오지 못했습니다: \(error.localizedDescription)"))
+                    }
+                case .fetchRunDiff(let runId):
+                    do {
+                        dispatch(.diffLoaded(try await botRepo.fetchRunDiff(runId: runId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(error.localizedDescription)"))
+                    }
+                case .dispatchPrompt(let botId, let prompt):
+                    do {
+                        dispatch(.promptQueued(botId: botId, runId: try await botRepo.sendBotPrompt(botId: botId, prompt: prompt)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.promptFailed(botId: botId, message: error.localizedDescription))
+                    }
+                case .submitGenUi(let botId, let blockId, let values):
+                    do {
+                        dispatch(.genUiSubmitted(try await botRepo.submitGenUi(botId: botId, blockId: blockId, values: values)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
+                    }
+                }
+            }
+        }
+
+        self.projects = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchProjects:
+                    do {
+                        dispatch(.loaded(try await projectRepo.fetchProjects()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(error.localizedDescription))
+                    }
+                case .fetchIssues(let projectId):
+                    do {
+                        dispatch(.issuesLoaded(try await projectRepo.fetchIssues(projectId: projectId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.issuesLoaded([]))
+                    }
+                }
+            }
+        }
 
         self.halt = HaltStore(initialState: GlobalHaltState(), reducer: GlobalHaltReducer()) { effect, dispatch in
             Task {
                 switch effect {
                 case .fetchEstop:
-                    do { dispatch(.updated(try await estopRepo.fetchEstopState())) } catch { dispatch(.failed("정지 상태를 확인하지 못했습니다: \(error.localizedDescription)")) }
+                    do {
+                        dispatch(.updated(try await estopRepo.fetchEstopState()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.failed("정지 상태를 확인하지 못했습니다: \(error.localizedDescription)"))
+                    }
                 case .engageEstop(let reason):
-                    do { dispatch(.updated(try await haltUseCase.engage(reason: reason))) } catch { dispatch(.failed(error.localizedDescription)) }
+                    do {
+                        dispatch(.updated(try await haltUseCase.engage(reason: reason)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.failed(error.localizedDescription))
+                    }
                 case .releaseEstop:
-                    do { dispatch(.updated(try await haltUseCase.release())) } catch { dispatch(.failed(error.localizedDescription)) }
+                    do {
+                        dispatch(.updated(try await haltUseCase.release()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.failed(error.localizedDescription))
+                    }
                 }
             }
         }
@@ -211,7 +313,12 @@ public final class AppStores {
             Task {
                 switch effect {
                 case .sendPrompt(let prompt):
-                    do { dispatch(.responseReceived(try await projectRepo.sendOrchestratorPrompt(prompt))) } catch { dispatch(.sendFailed(error.localizedDescription)) }
+                    do {
+                        dispatch(.responseReceived(try await projectRepo.sendOrchestratorPrompt(prompt)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.sendFailed(error.localizedDescription))
+                    }
                 }
             }
         }
@@ -222,7 +329,12 @@ public final class AppStores {
                 case .restoreReadIds:
                     dispatch(.readIdsRestored(readStore.load()))
                 case .fetchNotifications:
-                    do { dispatch(.loaded(try await notificationRepo.fetchNotifications())) } catch { dispatch(.loadFailed(error.localizedDescription)) }
+                    do {
+                        dispatch(.loaded(try await notificationRepo.fetchNotifications()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(error.localizedDescription))
+                    }
                 case .persistReadIds(let ids):
                     readStore.save(ids)
                 }
@@ -263,6 +375,102 @@ public final class AppStores {
             }
         }
 
+        let extractRefusal: @Sendable (Error) -> (code: String?, message: String) = { error in
+            if case DomainError.serverRefused(let code, let message) = error {
+                return (code, message)
+            }
+            return (nil, error.localizedDescription)
+        }
+
+        let hostMode = HostModeStore(initialState: HostModeState(), reducer: HostModeReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchHostStatus:
+                    do {
+                        dispatch(.statusLoaded(try await hostModeRepo.fetchHostStatus()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.loadFailed(code: code, message: message))
+                    }
+                case .resumeHost:
+                    do {
+                        dispatch(.resumeSucceeded(try await hostModeRepo.resumeHost()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.resumeFailed(code: code, message: message))
+                    }
+                }
+            }
+        }
+        self.hostMode = hostMode
+
+        let qa = QaStore(initialState: QaState(), reducer: QaReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .restoreResumeAnchor:
+                    dispatch(.resumeAnchorRestored(qaAnchorStore.load()))
+                case .persistResumeAnchor(let anchor):
+                    qaAnchorStore.save(anchor)
+                case .fetchQaRequests(let projectId, let afRun):
+                    do {
+                        dispatch(.requestsLoaded(try await qaRepo.fetchQaRequests(projectId: projectId, afRun: afRun)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.loadFailed(code: code, message: message))
+                    }
+                case .fetchQaRequest(let requestId):
+                    do {
+                        dispatch(.requestLoaded(try await qaRepo.fetchQaRequest(requestId: requestId)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.loadFailed(code: code, message: message))
+                    }
+                case .approveQaRequest(let requestId, let expectedPayloadSha256):
+                    do {
+                        dispatch(.requestLoaded(try await qaRepo.approveQaRequest(requestId: requestId, expectedPayloadSha256: expectedPayloadSha256)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.mutationFailed(code: code, message: message))
+                    }
+                case .cancelQaAttempt(let requestId, let platform, let attempt):
+                    do {
+                        dispatch(.attemptUpdated(try await qaRepo.cancelQaAttempt(requestId: requestId, platform: platform, attempt: attempt)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.mutationFailed(code: code, message: message))
+                    }
+                case .rerunQaPlatform(let requestId, let platform):
+                    do {
+                        dispatch(.attemptUpdated(try await qaRepo.rerunQaPlatform(requestId: requestId, platform: platform)))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let (code, message) = extractRefusal(error)
+                        dispatch(.mutationFailed(code: code, message: message))
+                    }
+                }
+            }
+        }
+        self.qa = qa
+
+        #if canImport(UserNotifications)
+        let delegate = ForegroundAlertDelegate { [weak self] payload in
+            Task { @MainActor in
+                self?.qa.send(.handlePushPayload(payload))
+                self?.onQaPushNavigation?(payload)
+            }
+        }
+        self.alertDelegate = delegate
+        UNUserNotificationCenter.current().delegate = delegate
+        #endif
+
+        qa.send(.restoreResumeAnchor)
+
         PushTokenCenter.shared.observe { [weak self] result in
             Task { @MainActor in self?.pushTokenArrived(result) }
         }
@@ -279,15 +487,28 @@ public final class AppStores {
         #endif
     }
 
+    public func syncSessionScope() {
+        let scope = connection.state.activeProfile?.scope
+        hostMode.send(.updateScope(scope))
+        qa.send(.updateScope(scope))
+    }
+
     public func refreshAll() {
         if let token = PushTokenCenter.shared.currentToken { registerPush(token: token) }
         connection.send(.load)
+        syncSessionScope()
         board.send(.load)
         inbox.send(.load)
         bots.send(.load)
         projects.send(.load)
         notifications.send(.load)
         halt.send(.refresh)
+        hostMode.send(.load)
+        qa.send(.load(projectId: nil, afRun: nil))
+    }
+
+    public var isHardwareSecureEnclaveAvailable: Bool {
+        signer.isHardwareSecureEnclaveAvailable
     }
 
     public func authenticate(reason: String) async -> Bool {
@@ -328,11 +549,34 @@ public final class AppStores {
         try await evidenceRepo.fetchEvidenceImage(item)
     }
 
+    /// Authenticated artifact bytes for a specific `(requestId, platform, attempt)` QA artifact.
+    public func loadQaArtifact(
+        requestId: String,
+        platform: QaPlatform,
+        attempt: Int,
+        artifact: QaArtifact
+    ) async throws -> Data {
+        try await qaRepo.fetchQaArtifactData(requestId: requestId, platform: platform, attempt: attempt, artifact: artifact)
+    }
+
     private func pushTokenArrived(_ result: Result<String, DomainError>) {
         switch result {
         case .success(let token): registerPush(token: token)
         case .failure(let error): connection.send(.pushRegistration(.failed(error.localizedDescription)))
         }
+    }
+
+    public static func shouldAutoRegisterBiometricKey(
+        scope: MobileScope?,
+        existingPublicKey: String?,
+        directory: DeviceDirectory
+    ) -> Bool {
+        guard scope != .readonly,
+              let key = existingPublicKey,
+              !key.isEmpty else {
+            return false
+        }
+        return directory.devices.first(where: \.isCurrent)?.biometricKeyRegistered == false
     }
 
     /// Hands the APNs token to the connected Desk. Without a connection the token stays held and
@@ -344,6 +588,8 @@ public final class AppStores {
                 connection.send(.pushRegistration(.registered))
             } catch DomainError.noActiveProfile {
                 return
+            } catch DomainError.unauthorized {
+                connection.send(.sessionUnauthorized)
             } catch {
                 connection.send(.pushRegistration(.failed(error.localizedDescription)))
             }
@@ -352,12 +598,20 @@ public final class AppStores {
 }
 
 extension AppStores {
+    public var shouldPoll: Bool {
+        connection.state.shouldPollInForeground
+    }
+
     public func refreshData() {
+        guard !connection.state.requiresRepair else { return }
+        syncSessionScope()
         board.send(.load)
         inbox.send(.load)
         bots.send(.load)
         projects.send(.load)
         notifications.send(.load)
         halt.send(.refresh)
+        hostMode.send(.load)
+        qa.send(.resumeFromBackgroundOrReconnect)
     }
 }

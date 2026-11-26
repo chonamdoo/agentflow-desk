@@ -194,7 +194,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
 
     const toggleBtn = await screen.findByTestId("routine-toggle-rt-watch");
-    expect(toggleBtn.textContent).toBe("활성화");
+    expect(toggleBtn.textContent).toBe("다시 켜기");
     fireEvent.click(toggleBtn);
 
     await waitFor(() => {
@@ -206,7 +206,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
             (c.body as { paused?: boolean })?.paused === false,
         ),
       ).toBe(true);
-      expect(screen.getByTestId("routine-toggle-rt-watch").textContent).toBe("일시정지");
+      expect(screen.getByTestId("routine-toggle-rt-watch").textContent).toBe("멈춤");
     });
 
     fireEvent.click(screen.getByTestId("routine-toggle-rt-watch"));
@@ -219,12 +219,12 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
             (c.body as { paused?: boolean })?.paused === true,
         ),
       ).toBe(true);
-      expect(screen.getByTestId("routine-toggle-rt-watch").textContent).toBe("활성화");
+      expect(screen.getByTestId("routine-toggle-rt-watch").textContent).toBe("다시 켜기");
     });
 
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("긴급 정지 활성");
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
     });
 
     fireEvent.change(screen.getByTestId("bot-run-prompt-input"), {

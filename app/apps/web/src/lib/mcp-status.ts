@@ -7,8 +7,13 @@ import {
   type Session,
 } from "@codeden/contracts";
 
-/** CodeDen's own MCP server, as every provider names it. */
-export const CODEDEN_MCP_SERVER = "codeden";
+/** AgentFlow's own MCP server, as providers name it. */
+const AGENTFLOW_MCP_SERVER = "agentflow";
+export const CODEDEN_MCP_SERVER = AGENTFLOW_MCP_SERVER;
+
+export function isBuiltInMcpServerName(name: string): boolean {
+  return name === AGENTFLOW_MCP_SERVER || name === "codeden";
+}
 
 /** A server's live state in a few words. */
 export const mcpStateLabel: Record<McpServerLiveState, string> = {

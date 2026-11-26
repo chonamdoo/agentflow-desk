@@ -5,21 +5,42 @@ import SwiftUI
 /// 기기 연결: QR 읽기 → 호스트 확인 → 권한 범위 → Face ID·알림 → 연결 완료. The server decides
 /// whether the ticket is accepted; the phone only reports what happened.
 public struct PairingFlowView: View {
+    private enum EntryMode: String, CaseIterable {
+        case uri
+        case manual
+
+        var title: String {
+            switch self {
+            case .uri: return "QR · 연결 주소"
+            case .manual: return "직접 입력"
+            }
+        }
+    }
+
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let connection: ConnectionStore
+    private let hardwareSecureEnclaveAvailable: Bool
     private let onRegisterBiometrics: () -> Void
     private let onRequestNotifications: () -> Void
     private let onClose: () -> Void
+    @State private var entryMode: EntryMode = .uri
     @State private var pasted = ""
+    @State private var manualHost = ""
+    @State private var manualCredential = ""
+    @State private var manualScope: MobileScope = .standard
+    @State private var manualError: String?
     @State private var showingRelaunchGuide = false
 
     public init(
         connection: ConnectionStore,
+        hardwareSecureEnclaveAvailable: Bool = true,
         onRegisterBiometrics: @escaping () -> Void,
         onRequestNotifications: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
         self.connection = connection
+        self.hardwareSecureEnclaveAvailable = hardwareSecureEnclaveAvailable
         self.onRegisterBiometrics = onRegisterBiometrics
         self.onRequestNotifications = onRequestNotifications
         self.onClose = onClose
@@ -50,6 +71,7 @@ public struct PairingFlowView: View {
                     }
                 }
                 .padding(AgentFlowSpace.u4)
+                .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: connection.state.stage)
             }
             .screenBackground(palette)
             .navigationTitle("기기 연결")
@@ -76,46 +98,123 @@ public struct PairingFlowView: View {
         }
     }
 
-    private func startPairing(_ uri: String) {
+    @discardableResult
+    private func startPairing(_ uri: String) -> Bool {
+        manualError = nil
         connection.send(.submitPairingURI(uri))
         connection.send(.confirmPendingPairing)
+        return connection.state.stage != .idle
+    }
+
+    private func startManualPairing() {
+        do {
+            let uri = try PairingUriParser.buildManualPairingURI(
+                host: manualHost,
+                credential: manualCredential,
+                scope: manualScope
+            )
+            startPairing(uri)
+        } catch {
+            manualError = error.localizedDescription
+        }
     }
 
     private func scanStep(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             Text("기기 연결").font(AgentFlowFont.display).foregroundStyle(palette.fg)
-            if QrScannerView.isAvailable {
-                QrScannerView { code in startPairing(code) }
-                    .frame(height: 240)
-                    .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+            HStack(spacing: AgentFlowSpace.u2) {
+                ForEach(EntryMode.allCases, id: \.self) { mode in
+                    FilterChip(title: mode.title, isSelected: entryMode == mode) {
+                        entryMode = mode
+                        manualError = nil
+                    }
+                }
             }
-            Text("데스크톱의 기기 연결 화면에 뜬 QR을 읽거나, 연결 주소를 붙여 넣으세요.")
-                .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
-            TextField("agentflow://pair?…", text: $pasted, axis: .vertical)
-                .urlInputTraits()
-                .font(AgentFlowFont.monoSmall)
+
+            if entryMode == .uri {
+                if QrScannerView.isAvailable {
+                    QrScannerView { code in startPairing(code) }
+                        .frame(height: 240)
+                        .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                }
+                Text("데스크톱의 기기 연결 화면에 뜬 QR을 읽거나, 연결 주소를 붙여 넣으세요.")
+                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
+                TextField("agentflow://pair?…", text: $pasted, axis: .vertical)
+                    .urlInputTraits()
+                    .font(AgentFlowFont.monoSmall)
+                    .padding(AgentFlowSpace.u3)
+                    .frame(minHeight: 44)
+                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
+                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                if let error = connection.state.errorMessage {
+                    RefusalNoticeBanner(title: "주소를 읽지 못했습니다", detail: error)
+                }
+                InlineNotice(
+                    tone: .failed,
+                    icon: "exclamationmark.shield",
+                    title: "본인 소유의 Tailnet 호스트인지 확인하세요",
+                    detail: "이름이 비슷한 다른 호스트에 붙으면 승인 권한이 넘어갑니다."
+                )
+                Button("호스트 확인하고 연결") { startPairing(pasted) }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .disabled(pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } else {
+                Text("데스크톱 호스트 주소와 연결 코드 또는 세션 토큰을 직접 입력하세요.")
+                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text("호스트 주소")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                    TextField("https://desk.tail.ts.net 또는 http://127.0.0.1:4317", text: $manualHost)
+                        .urlInputTraits()
+                        .font(AgentFlowFont.monoSmall)
+                        .padding(AgentFlowSpace.u3)
+                        .frame(minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                    Text("연결 코드 또는 세션 토큰")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                    SecureField("연결 코드(afp_…) 또는 토큰(cds_…)", text: $manualCredential)
+                        .urlInputTraits()
+                        .font(AgentFlowFont.monoSmall)
+                        .padding(AgentFlowSpace.u3)
+                        .frame(minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                    Text("권한")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ForEach(MobileScope.allCases, id: \.self) { scope in
+                            FilterChip(title: scope.localizedLabelKo, isSelected: manualScope == scope) {
+                                manualScope = scope
+                            }
+                        }
+                    }
+                }
                 .padding(AgentFlowSpace.u3)
-                .frame(minHeight: 44)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
-            if let error = connection.state.errorMessage {
-                RefusalNoticeBanner(title: "주소를 읽지 못했습니다", detail: error)
+                .agentFlowCard()
+
+                if let error = manualError ?? connection.state.errorMessage {
+                    RefusalNoticeBanner(title: "연결 정보를 확인해 주세요", detail: error)
+                }
+                InlineNotice(
+                    tone: .failed,
+                    icon: "exclamationmark.shield",
+                    title: "본인 소유의 Tailnet 호스트인지 확인하세요",
+                    detail: "이름이 비슷한 다른 호스트에 붙으면 승인 권한이 넘어갑니다."
+                )
+                Button("호스트 확인하고 연결") { startManualPairing() }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .disabled(
+                        manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || manualCredential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
             }
-            InlineNotice(
-                tone: .failed,
-                icon: "exclamationmark.shield",
-                title: "본인 소유의 Tailnet 호스트인지 확인하세요",
-                detail: "이름이 비슷한 다른 호스트에 붙으면 승인 권한이 넘어갑니다."
-            )
-            Button("호스트 확인하고 연결") { startPairing(pasted) }
-                .buttonStyle(AchromaticPrimaryButtonStyle())
-                .disabled(pasted.trimmingCharacters(in: .whitespaces).isEmpty)
             Text("기기 키는 기기 보안 저장소에 보관되고 서버로 나가지 않습니다.")
                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-        }
-        .onAppear {
-            if let uri = connection.state.pendingConfirmation?.rawURI, pasted.isEmpty { pasted = uri }
         }
     }
 
@@ -170,12 +269,11 @@ public struct PairingFlowView: View {
         }
     }
 
-    // 2 / 4
     @ViewBuilder
     private func qrSummaryStep(palette: AgentFlowPalette) -> some View {
         if let pending = connection.state.pendingConfirmation {
             stepHeader("QR 읽기", counter: "2 / 4", palette: palette)
-            KindTag(pending.rawURI)
+            KindTag(pending.redactedSummaryURI)
             KeyValueCard(rows: [
                 ("호스트", pending.targetHost),
                 ("환경", pending.payload.environmentId ?? "—"),
@@ -199,7 +297,7 @@ public struct PairingFlowView: View {
             ("인계 받기", "데스크톱 로컬 전용"),
             ("비밀 키 원문 보기", "차단"),
             ("원시 백업 내보내기", "차단"),
-            ("승인 방식·안전 규칙 편집", "금지")
+            ("확인 기준·안전 규칙 편집", "금지")
         ])
         Button("이 권한으로 연결") { connection.send(.scopeAccepted) }
             .buttonStyle(AchromaticPrimaryButtonStyle())
@@ -224,20 +322,35 @@ public struct PairingFlowView: View {
         .opacity(selected ? 1 : 0.5)
     }
 
-    // 4 / 4
     @ViewBuilder
     private func permissionsStep(palette: AgentFlowPalette) -> some View {
         let state = connection.state
-        stepHeader("권한 등록", counter: "4 / 4", palette: palette)
-        permissionCard(
-            title: "Face ID",
-            badge: "필수",
-            detail: "결제와 영구 삭제 승인, 전체 정지 해제에 쓰입니다.",
-            done: state.biometricRegistered,
-            actionTitle: "Face ID 등록",
-            action: onRegisterBiometrics,
-            palette: palette
+        let canFinish = PairingVerification.canCompletePairing(
+            biometricRegistered: state.biometricRegistered,
+            hardwareSecureEnclaveAvailable: hardwareSecureEnclaveAvailable
         )
+        stepHeader("권한 등록", counter: "4 / 4", palette: palette)
+        if hardwareSecureEnclaveAvailable {
+            permissionCard(
+                title: "Face ID",
+                badge: "필수",
+                detail: "결제와 영구 삭제 승인, 전체 봇 멈춤 해제에 쓰입니다.",
+                done: state.biometricRegistered,
+                actionTitle: "Face ID 등록",
+                action: onRegisterBiometrics,
+                palette: palette
+            )
+        } else {
+            InlineNotice(
+                tone: .needs,
+                icon: "desktopcomputer",
+                title: "시뮬레이터 · 보안 칩 없음",
+                detail: "이 환경에서는 보안 칩과 Face ID를 사용할 수 없습니다. 생체 인증 없이 연결을 완료할 수 있으며, 고위험 승인은 실제 기기나 데스크톱에서 확인해야 합니다."
+            )
+        }
+        if let error = state.errorMessage {
+            RefusalNoticeBanner(title: "권한 등록을 완료하지 못했습니다", detail: error)
+        }
         permissionCard(
             title: "알림",
             badge: "권장",
@@ -248,12 +361,14 @@ public struct PairingFlowView: View {
             palette: palette
         )
         KeyValueCard(rows: [
-            ("기기 키", "기기 보안 저장소에 보관 · 서버로 나가지 않음"),
+            ("기기 키", hardwareSecureEnclaveAvailable ? "기기 보안 저장소에 보관 · 서버로 나가지 않음" : "보안 칩 없음 · 생체 인증 없이 연결"),
             ("티켓", "1회용 · 짧은 시간 뒤 만료")
         ])
-        Button("완료") { connection.send(.finishPairing) }
-            .buttonStyle(AchromaticPrimaryButtonStyle())
-            .disabled(!state.biometricRegistered)
+        Button(hardwareSecureEnclaveAvailable || state.biometricRegistered ? "완료" : "생체 인증 없이 완료") {
+            connection.send(.finishPairing)
+        }
+        .buttonStyle(AchromaticPrimaryButtonStyle())
+        .disabled(!canFinish)
     }
 
     private func permissionCard(title: String, badge: String, detail: String, done: Bool, actionTitle: String, action: @escaping () -> Void, palette: AgentFlowPalette) -> some View {
@@ -335,6 +450,7 @@ public struct PairingFlowView: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("닫기") { showingRelaunchGuide = false } } }
         }
         .presentationDetents([.medium])
+        .presentationCornerRadius(AgentFlowRadius.xl2)
     }
 
     private func failureCard(_ title: String, _ detail: String, active: Bool, palette: AgentFlowPalette) -> some View {

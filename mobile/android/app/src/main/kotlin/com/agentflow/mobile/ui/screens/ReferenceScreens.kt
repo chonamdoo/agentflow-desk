@@ -71,13 +71,13 @@ fun ReferenceScreen(
     }
 }
 
-private val BiometricGated = listOf("결제 승인", "영구 삭제 승인", "전체 정지 해제", "Diff·증거 열람")
+private val BiometricGated = listOf("결제 승인", "영구 삭제 승인", "전체 봇 멈춤 해제", "Diff·증거 열람")
 private val BiometricFree = listOf("외부 전송 · 범위 밖에 쓰기", "산출물 검수 서명", "거버넌스 1-클릭 조치", "작업 상태 조회 · 허용된 조치 실행")
 private val Forbidden = listOf(
     "작업 넘겨받기" to "데스크톱 전용",
     "시크릿 원문 보기" to "차단",
     "백업 원본 API" to "403",
-    "승인 방식·안전 규칙 편집" to "금지",
+    "확인 기준·안전 규칙 편집" to "금지",
     "음성 승인" to "금지",
 )
 

@@ -8,6 +8,7 @@ import {
   HostStatusResponse,
   type ServerLock,
 } from "@codeden/contracts";
+import { applyLoginShellPath } from "@codeden/providers";
 import {
   type AdoptGlobalHoldInput,
   type AdoptRestoredHostResult,
@@ -17,7 +18,9 @@ import {
   HostAdoptError,
   HostModeError,
   homePaths,
+  isLoginShellPathApplied,
   isProcessAlive,
+  markLoginShellPathApplied,
   readHostMode,
   resolveCliHeadlessHost,
   resolveHostModeFilePath,
@@ -31,7 +34,7 @@ const DESK_SERVER_LOCK_FILENAME = "desk.server.lock";
 const AFDESK_HOSTCTL_BIN_ENV = "AFDESK_HOSTCTL_BIN";
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
-export const HOST_HELP = `Usage:
+const HOST_HELP = `Usage:
   codeden host status [--json] [--home <dir>] [--mode-file <path>]
   codeden host resume [--json] [--home <dir>] [--mode-file <path>]
   codeden host adopt --original-retired <instanceId> [--json] [--home <dir>]
@@ -132,7 +135,7 @@ function resolveHostctlBin(
   return explicit?.trim() || env[AFDESK_HOSTCTL_BIN_ENV]?.trim() || DEFAULT_HOSTCTL_BIN;
 }
 
-export function createDefaultHostctlRunner(hostctlBin = DEFAULT_HOSTCTL_BIN): HostctlRunner {
+function createDefaultHostctlRunner(hostctlBin = DEFAULT_HOSTCTL_BIN): HostctlRunner {
   return async (action: HostctlAction) => {
     const args = ["-n", hostctlBin];
     if (action.kind === "resume") {
@@ -277,6 +280,10 @@ async function findActiveServerForAdopt(
 }
 
 async function readGlobalHoldFromAf(home: string): Promise<AdoptGlobalHoldInput | null> {
+  if (!isLoginShellPathApplied()) {
+    await applyLoginShellPath();
+    markLoginShellPathApplied();
+  }
   const invoker = createAfInvoker({ home });
   const result = await invoker.af({
     argv: ["status", "--all", "--board"],

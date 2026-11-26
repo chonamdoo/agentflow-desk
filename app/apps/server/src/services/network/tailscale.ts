@@ -65,6 +65,7 @@ export interface TailscaleOriginValidationOptions {
   readonly tailscaleIps?: readonly string[];
   readonly serverPort?: number;
   readonly lanHosts?: readonly string[];
+  readonly extraOrigins?: readonly string[];
 }
 
 export interface MobilePairCandidate {
@@ -480,6 +481,11 @@ export function isAllowedTailscaleOrigin(
       const lan = rawLan.trim();
       if (lan) allowed.add(`http://${lan}:${opts.serverPort}`);
     }
+  }
+
+  for (const rawExtra of opts.extraOrigins ?? []) {
+    const extra = rawExtra.trim();
+    if (extra) allowed.add(extra);
   }
 
   return allowed.has(trimmed);

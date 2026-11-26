@@ -1,6 +1,14 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.VisualEvidence
+import com.agentflow.mobile.core.network.dto.BotChatMessageDto
+import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
+import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
+import com.agentflow.mobile.core.network.dto.BotChatSendResponseDto
+import com.agentflow.mobile.core.network.dto.BotRunCreatedDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
+import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
 import com.agentflow.mobile.core.network.dto.EstopReleaseChallengeResponseDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.EstopResponseDto
@@ -233,5 +241,121 @@ class HostFeatureRepositoriesTest {
         val refusedSigner = FakeSigner(Result.failure(IllegalStateException("지문 인증을 마치지 못했습니다")))
         assertTrue(BiometricKeyRepositoryImpl(FakeHostRepository(), api, keys, refusedSigner).register().isFailure)
         assertNull(posted)
+    }
+
+    @Test
+    fun botChatLoadsHistoryAndSendsMessagesViaMessagesEndpoint() = runTest {
+        var sentRequest: BotChatSendRequestDto? = null
+        val api = object : StubApiService() {
+            override suspend fun getBotMessages(
+                botId: String,
+                conversationId: String?,
+                afterSeq: Int?,
+                limit: Int?,
+            ): Response<BotChatMessagesResponseDto> = Response.success(
+                BotChatMessagesResponseDto(
+                    ok = true,
+                    conversationId = "conv_1",
+                    botId = botId,
+                    messages = listOf(
+                        BotChatMessageDto(
+                            messageId = "m1",
+                            conversationId = "conv_1",
+                            botId = botId,
+                            seq = 1,
+                            role = "user",
+                            content = "오늘 일정 요약해줘",
+                            createdAt = 1_795_651_200L,
+                        ),
+                        BotChatMessageDto(
+                            messageId = "m2",
+                            conversationId = "conv_1",
+                            botId = botId,
+                            seq = 2,
+                            role = "assistant",
+                            content = "오후 2시 리뷰가 있습니다.",
+                            createdAt = 1_795_651_205L,
+                        ),
+                    ),
+                ),
+            )
+
+            override suspend fun sendBotMessage(
+                botId: String,
+                request: BotChatSendRequestDto,
+            ): Response<BotChatSendResponseDto> {
+                sentRequest = request
+                return Response.success(
+                    201,
+                    BotChatSendResponseDto(
+                        ok = true,
+                        conversationId = "conv_1",
+                        userMessage = BotChatMessageDto(
+                            messageId = "m3",
+                            conversationId = "conv_1",
+                            botId = botId,
+                            seq = 3,
+                            role = "user",
+                            content = request.prompt,
+                        ),
+                        assistantMessage = BotChatMessageDto(
+                            messageId = "m4",
+                            conversationId = "conv_1",
+                            botId = botId,
+                            seq = 4,
+                            role = "assistant",
+                            content = "확인이 필요한 작업 1건이 있습니다.",
+                        ),
+                    ),
+                )
+            }
+        }
+        val repo = BotChatRepositoryImpl(FakeHostRepository(), api)
+        val thread = repo.loadMessages("bot-coord").getOrThrow()
+        assertEquals("conv_1", thread.conversationId)
+        assertEquals(2, thread.messages.size)
+        assertEquals(BotChatRole.USER, thread.messages[0].role)
+        assertEquals(BotChatRole.ASSISTANT, thread.messages[1].role)
+
+        val result = repo.sendMessage("bot-coord", "상태 확인해줘", thread.conversationId).getOrThrow()
+        assertEquals("상태 확인해줘", sentRequest?.prompt)
+        assertEquals("conv_1", sentRequest?.conversationId)
+        assertEquals("m3", result.userMessage?.messageId)
+        assertEquals("m4", result.assistantMessage?.messageId)
+    }
+
+    @Test
+    fun botChatFallsBackToRunsEndpointWhenMessagesRouteReturns404() = runTest {
+        var runPrompt: String? = null
+        val api = object : StubApiService() {
+            override suspend fun getBotMessages(
+                botId: String,
+                conversationId: String?,
+                afterSeq: Int?,
+                limit: Int?,
+            ): Response<BotChatMessagesResponseDto> = Response.error(404, "{}".toResponseBody())
+
+            override suspend fun sendBotMessage(
+                botId: String,
+                request: BotChatSendRequestDto,
+            ): Response<BotChatSendResponseDto> = Response.error(404, "{}".toResponseBody())
+
+            override suspend fun startBotRun(
+                botId: String,
+                request: BotRunPromptRequestDto,
+            ): Response<BotRunPromptResponseDto> {
+                runPrompt = request.prompt
+                return Response.success(201, BotRunPromptResponseDto(run = BotRunCreatedDto(runId = "run_fallback_1")))
+            }
+        }
+        val repo = BotChatRepositoryImpl(FakeHostRepository(), api)
+        val emptyHistory = repo.loadMessages("bot-legacy").getOrThrow()
+        assertTrue(emptyHistory.messages.isEmpty())
+
+        val fallback = repo.sendMessage("bot-legacy", "빌드 확인").getOrThrow()
+        assertEquals("빌드 확인", runPrompt)
+        assertEquals("run_fallback_1", fallback.linkedRunId)
+        assertEquals(BotChatRole.USER, fallback.userMessage?.role)
+        assertEquals("빌드 확인", fallback.userMessage?.content)
     }
 }

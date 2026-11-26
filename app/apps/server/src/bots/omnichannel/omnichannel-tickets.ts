@@ -366,8 +366,8 @@ function runImmediateTx<T>(db: DatabaseSync, fn: () => T): T {
       try {
         db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
         db.exec(`RELEASE SAVEPOINT ${sp}`);
-      } catch {
-        undefined;
+      } catch (rbErr) {
+        console.error("Failed to rollback ticket SQLite savepoint", rbErr);
       }
       throw error;
     }
@@ -380,8 +380,8 @@ function runImmediateTx<T>(db: DatabaseSync, fn: () => T): T {
   } catch (error) {
     try {
       db.exec("ROLLBACK");
-    } catch {
-      undefined;
+    } catch (rbErr) {
+      console.error("Failed to rollback ticket SQLite transaction", rbErr);
     }
     throw error;
   }
@@ -1101,7 +1101,7 @@ const PUSH_KIND_LABELS: Record<PushNotificationKind, string> = {
   question: "질문",
   takeover: "직접 제어",
   signoff: "산출물 검수",
-  delegation: "코딩 위임",
+  delegation: "작업 맡기기",
   governance: "비용 점검",
   estop: "긴급 정지",
 };

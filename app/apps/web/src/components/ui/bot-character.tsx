@@ -45,17 +45,17 @@ export const BOT_STATE_META: Readonly<
   Record<BotCharacterState, { pip: string; labelKo: string; labelEn: string }>
 > = {
   WORKING: { pip: "var(--running)", labelKo: "실행 중", labelEn: "Working" },
-  NEEDS_YOU: { pip: "var(--needs)", labelKo: "사람 승인", labelEn: "Needs you" },
+  NEEDS_YOU: { pip: "var(--needs)", labelKo: "확인 필요", labelEn: "Needs you" },
   BLOCKED: { pip: "var(--failed)", labelKo: "막힘", labelEn: "Blocked" },
   HUMAN_CONTROL: {
     pip: "var(--human)",
     labelKo: "사람이 조작 중 · 봇 관측 차단",
     labelEn: "Human control",
   },
-  PAUSED: { pip: "var(--idle)", labelKo: "일시정지", labelEn: "Paused" },
+  PAUSED: { pip: "var(--idle)", labelKo: "멈춤", labelEn: "Paused" },
   READY_TO_MERGE: { pip: "var(--done)", labelKo: "머지 준비", labelEn: "Ready to merge" },
-  CANCELLED: { pip: "var(--idle)", labelKo: "취소됨", labelEn: "Cancelled" },
-  ESTOPPED: { pip: "var(--failed)", labelKo: "전체 정지", labelEn: "E-Stopped" },
+  CANCELLED: { pip: "var(--idle)", labelKo: "종료됨", labelEn: "Cancelled" },
+  ESTOPPED: { pip: "var(--failed)", labelKo: "전체 봇 멈춤", labelEn: "E-Stopped" },
   IDLE: { pip: "var(--idle)", labelKo: "쉬는 중", labelEn: "Idle" },
 };
 
@@ -275,7 +275,7 @@ export function BotCharacter({
       ? `var(--${ground})`
       : ground;
   const meta = BOT_STATE_META[state];
-  const compact = size <= 20;
+  const compact = size <= 22;
   const decorative = label === undefined;
   const headPath = compact ? SMALL_MASTER_HEAD_PATH : BOT_SILHOUETTE_PATHS[resolvedSilhouette];
   const notchRadius = compact ? 23 : 20;

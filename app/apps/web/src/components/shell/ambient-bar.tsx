@@ -158,11 +158,11 @@ export function AmbientTopBar({
             <Link
               to="/inbox"
               data-testid="ambient-needs-you"
-              className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-2xs font-semibold tabular-nums transition-opacity hover:opacity-90"
+              className="ds-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-2xs font-semibold tabular-nums"
               style={{
                 color: "var(--needs, var(--status-waiting))",
                 background:
-                  "color-mix(in oklch, var(--needs, var(--status-waiting)) 14%, transparent)",
+                  "color-mix(in oklch, var(--needs, var(--status-waiting)) 15%, transparent)",
                 boxShadow:
                   "inset 0 0 0 1px color-mix(in oklch, var(--needs, var(--status-waiting)) 30%, transparent)",
               }}
@@ -212,7 +212,7 @@ export function AmbientTopBar({
             type="button"
             data-testid="ambient-palette-trigger"
             onClick={() => openPalette(true)}
-            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--s2,var(--secondary))] px-2.5 text-2xs font-medium text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border))] transition-colors hover:bg-[var(--s3,var(--accent))]"
+            className="ds-press inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--s2,var(--secondary))] px-2.5 text-2xs font-medium text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border)),var(--lift-1)] hover:bg-[var(--s3,var(--accent))] hover:shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),inset_0_0_0_1px_var(--line-2,var(--border)),var(--lift-2)]"
           >
             <Search className="size-3 text-muted-foreground" />
             <Hotkey keys={formatCombo(shortcut("palette").combo)} />
@@ -224,10 +224,10 @@ export function AmbientTopBar({
             onClick={openEstopDialog}
             disabled={estopBusy}
             className={cn(
-              "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-2xs font-semibold transition-colors",
+              "ds-press inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-2xs font-semibold",
               estopActive
-                ? "bg-[var(--failed,var(--status-failed))] text-white shadow-xs hover:opacity-90"
-                : "bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_38%,transparent)] hover:bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_22%,transparent)]",
+                ? "bg-[var(--failed,var(--status-failed))] text-white shadow-[var(--lift-1)] hover:opacity-90"
+                : "bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_15%,transparent)] text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_30%,transparent)] hover:bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_22%,transparent)]",
             )}
           >
             <Square className="size-2.5 fill-current" />

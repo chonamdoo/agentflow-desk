@@ -9,8 +9,9 @@ use gpui::{
     prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
-use crate::composer::ComposerBuffer;
-use crate::icons::{IconName, icon_svg};
+use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::icons::{IconName, bot_character_avatar, icon_svg};
+use crate::qa_state::OverallQaVerdict;
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state, danger_pill_colors,
     kbd_chip, radius, top_highlight_hairline,
@@ -58,7 +59,7 @@ pub struct ProjectLiveBadge {
 pub fn project_live_status_badge(project: &ProjectSidebarItem) -> Option<ProjectLiveBadge> {
     if project.held {
         return Some(ProjectLiveBadge {
-            label: "보류됨".to_string(),
+            label: "잠김".to_string(),
             tone: StatusTone::Failed,
         });
     }
@@ -86,7 +87,7 @@ pub fn project_live_status_badge(project: &ProjectSidebarItem) -> Option<Project
 pub fn bot_live_status_badge(bot: &BotSidebarItem) -> Option<ProjectLiveBadge> {
     if bot.estopped {
         return Some(ProjectLiveBadge {
-            label: "비상 정지".to_string(),
+            label: "전체 봇 멈춤".to_string(),
             tone: StatusTone::Failed,
         });
     }
@@ -104,7 +105,7 @@ pub fn bot_live_status_badge(bot: &BotSidebarItem) -> Option<ProjectLiveBadge> {
     }
     if bot.paused {
         return Some(ProjectLiveBadge {
-            label: "일시정지".to_string(),
+            label: "멈춤".to_string(),
             tone: StatusTone::Refusal,
         });
     }
@@ -117,6 +118,7 @@ pub struct TaskRunItem {
     pub card_state: String,
     pub desired: String,
     pub worktree: String,
+    pub qa_verdict: Option<OverallQaVerdict>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +153,7 @@ pub struct SidebarCallbacks {
     pub on_select_settings: NavClickHandler,
     pub on_open_web: NavClickHandler,
     pub on_toggle_theme: NavClickHandler,
+    pub on_open_task_qa: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 pub struct TaskListPane {
@@ -170,6 +173,7 @@ pub struct TaskListPane {
     pub error_message: Option<String>,
     pub filter_composer: ComposerBuffer,
     pub filter_focused: bool,
+    cursor_blink: CursorBlink,
     filter_bounds: Option<Bounds<Pixels>>,
     filter_caret_x: Option<Pixels>,
     scroll_handle: UniformListScrollHandle,
@@ -196,6 +200,7 @@ impl TaskListPane {
             error_message: None,
             filter_composer: ComposerBuffer::new(),
             filter_focused: false,
+            cursor_blink: CursorBlink::default(),
             filter_bounds: None,
             filter_caret_x: None,
             scroll_handle: UniformListScrollHandle::new(),
@@ -206,6 +211,7 @@ impl TaskListPane {
 
     pub fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_focused = true;
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -257,30 +263,41 @@ impl TaskListPane {
     fn clear_filter(&mut self, cx: &mut Context<Self>) {
         self.filter_composer = ComposerBuffer::new();
         self.clamp_selection();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
     fn activate_index(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.selected_index = ix;
-        if let Some(TaskEntry::Session(session)) = self.entry_at(ix) {
-            self.active_session_id = Some(session.id.clone());
-            (self.callbacks.on_select_session)(session.id);
+        match self.entry_at(ix) {
+            Some(TaskEntry::Session(session)) => {
+                self.active_session_id = Some(session.id.clone());
+                (self.callbacks.on_select_session)(session.id);
+            }
+            Some(TaskEntry::Run(run)) => {
+                (self.callbacks.on_open_task_qa)(run.run_id);
+            }
+            None => {}
         }
         cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
-        if ks.modifiers.platform {
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             return;
         }
         if self.filter_focused {
             match ks.key.as_str() {
                 "escape" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     self.filter_composer.unmark_text();
                     if !self.filter_composer.text().is_empty() {
                         self.filter_composer = ComposerBuffer::new();
                         self.clamp_selection();
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     } else {
                         self.filter_focused = false;
                     }
@@ -288,42 +305,71 @@ impl TaskListPane {
                     cx.notify();
                     return;
                 }
+                "enter" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
+                }
                 "backspace" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     if self.filter_composer.backspace() {
                         self.clamp_selection();
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
                     return;
                 }
                 "delete" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     if self.filter_composer.delete() {
                         self.clamp_selection();
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }
                     return;
                 }
                 "left" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     self.filter_composer.move_left();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "right" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     self.filter_composer.move_right();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "home" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     self.filter_composer.move_home();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "end" => {
+                    if self.filter_composer.is_composing() {
+                        return;
+                    }
                     self.filter_composer.move_end();
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -367,6 +413,7 @@ impl TaskListPane {
             self.filter_composer
                 .replace_text_in_range(None, &text.replace('\n', " "));
             self.clamp_selection();
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
     }
@@ -418,6 +465,9 @@ impl EntityInputHandler for TaskListPane {
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.filter_composer.unmark_text();
+        if self.filter_focused {
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        }
         cx.notify();
     }
 
@@ -434,6 +484,7 @@ impl EntityInputHandler for TaskListPane {
         self.filter_composer
             .replace_text_in_range(range_utf16, &text.replace('\n', " "));
         self.clamp_selection();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -454,6 +505,7 @@ impl EntityInputHandler for TaskListPane {
             new_selected_range,
         );
         self.clamp_selection();
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
 
@@ -489,6 +541,7 @@ struct SidebarFilterHook {
     selected: Range<usize>,
     marked: Option<Range<usize>>,
     focused: bool,
+    caret_visible: bool,
 }
 
 impl IntoElement for SidebarFilterHook {
@@ -632,7 +685,7 @@ impl gpui::Element for SidebarFilterHook {
         if let Some(line) = prepaint.take() {
             let origin = gpui::point(bounds.left() + px(4.0), bounds.top() + px(6.0));
             let _ = line.paint(origin, px(16.0), window, cx);
-            if self.focused {
+            if self.caret_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
                 } else {
@@ -747,12 +800,12 @@ fn session_status_spec(status: &str) -> StatusBadgeSpec {
         },
         "paused" => StatusBadgeSpec {
             glyph: "⏸",
-            label: "일시정지",
+            label: "멈춤",
             tone: StatusTone::Idle,
         },
         "stopped" | "closed" | "aborted" | "cancelled" | "interrupted" => StatusBadgeSpec {
             glyph: "✕",
-            label: "중단됨",
+            label: "종료됨",
             tone: StatusTone::Refusal,
         },
         _ => StatusBadgeSpec {
@@ -771,15 +824,27 @@ impl Render for TaskListPane {
         let has_query = !query.is_empty();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let filter_active = is_focused && self.filter_focused;
+        let filter_caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            filter_active && window.is_window_active(),
+            cx,
+        );
         let on_brand_home = self.callbacks.on_select_home.clone();
 
+        let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > 0.0 {
+            crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
+        } else {
+            14.0
+        };
         let brand_header = div()
             .id("sidebar-brand-header")
-            .h(px(48.0))
+            .h(px(52.0))
             .w_full()
             .flex_shrink_0()
-            .pl(px(80.0))
+            .pl(px(brand_header_pad_left))
             .pr(px(14.0))
+            .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
             .flex()
@@ -797,15 +862,15 @@ impl Render for TaskListPane {
                         div()
                             .relative()
                             .overflow_hidden()
-                            .size(px(22.0))
-                            .rounded(px(6.0))
+                            .size(px(23.0))
+                            .rounded(px(6.5))
                             .bg(rgb(palette.brand_tile_bg))
                             .border_1()
                             .border_color(rgba(palette.line2))
+                            .shadow(palette.lift_1())
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(top_highlight_hairline(palette, false))
                             .child(icon_svg(
                                 IconName::BrandMark,
                                 14.0,
@@ -831,11 +896,13 @@ impl Render for TaskListPane {
             .child(
                 div()
                     .id("tasks-filter-box")
-                    .h(px(32.0))
+                    .relative()
+                    .overflow_hidden()
+                    .h(px(33.0))
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .px(px(9.0))
+                    .px(px(10.0))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s1))
                     .border_1()
@@ -844,6 +911,7 @@ impl Render for TaskListPane {
                     } else {
                         rgba(palette.line2)
                     })
+                    .shadow(palette.lift_1())
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -852,9 +920,10 @@ impl Render for TaskListPane {
                             this.focus_filter(window, cx);
                         }),
                     )
+                    .child(top_highlight_hairline(palette, false))
                     .child(icon_svg(
                         IconName::Search,
-                        13.0,
+                        13.5,
                         Hsla::from(rgb(palette.fg4)),
                     ))
                     .child(div().flex_1().overflow_hidden().child(SidebarFilterHook {
@@ -864,6 +933,7 @@ impl Render for TaskListPane {
                         selected: self.filter_composer.selected_range(),
                         marked: self.filter_composer.marked_range(),
                         focused: filter_active,
+                        caret_visible: filter_caret_visible,
                     }))
                     .child(if has_query {
                         div()
@@ -888,7 +958,7 @@ impl Render for TaskListPane {
                                 Hsla::from(rgb(palette.fg3)),
                             ))
                     } else {
-                        kbd_chip(palette, "⌘K").id("tasks-filter-kbd")
+                        kbd_chip(palette, crate::theme::SHORTCUT_SEARCH_HINT).id("tasks-filter-kbd")
                     }),
             );
 
@@ -896,9 +966,9 @@ impl Render for TaskListPane {
         let on_settings = self.callbacks.on_select_settings.clone();
         let on_open_web = self.callbacks.on_open_web.clone();
         let on_toggle_theme = self.callbacks.on_toggle_theme.clone();
-        let (theme_icon, theme_mode_label) = match self.theme_mode {
-            ThemeMode::Dark => (IconName::Sun, "다크"),
-            ThemeMode::Light => (IconName::Moon, "라이트"),
+        let theme_icon = match self.theme_mode {
+            ThemeMode::Dark => IconName::Sun,
+            ThemeMode::Light => IconName::Moon,
         };
 
         let footer = div()
@@ -906,38 +976,47 @@ impl Render for TaskListPane {
             .flex_shrink_0()
             .border_t_1()
             .border_color(rgba(palette.line))
-            .px(px(8.0))
-            .py(px(8.0))
+            .px(px(14.0))
+            .py(px(10.0))
             .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(render_sidebar_utility_row(
-                "sidebar-footer-settings",
-                IconName::Settings,
-                "설정",
-                settings_active,
-                None,
-                palette,
-                move || on_settings(),
-            ))
-            .child(render_sidebar_utility_row(
-                "sidebar-footer-web",
-                IconName::ExternalLink,
-                "웹 열기",
-                false,
-                None,
-                palette,
-                move || on_open_web(),
-            ))
-            .child(render_sidebar_utility_row(
-                "sidebar-footer-theme",
-                theme_icon,
-                "테마",
-                false,
-                Some(theme_mode_label),
-                palette,
-                move || on_toggle_theme(),
-            ));
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .whitespace_nowrap()
+                    .child("AgentFlow"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(render_sidebar_footer_icon_btn(
+                        "sidebar-footer-settings",
+                        IconName::Settings,
+                        settings_active,
+                        palette,
+                        move || on_settings(),
+                    ))
+                    .child(render_sidebar_footer_icon_btn(
+                        "sidebar-footer-web",
+                        IconName::ExternalLink,
+                        false,
+                        palette,
+                        move || on_open_web(),
+                    ))
+                    .child(render_sidebar_footer_icon_btn(
+                        "sidebar-footer-theme",
+                        theme_icon,
+                        false,
+                        palette,
+                        move || on_toggle_theme(),
+                    )),
+            );
 
         let mut root = div()
             .id("task-list-pane")
@@ -958,6 +1037,7 @@ impl Render for TaskListPane {
         if let Some(err) = &self.error_message {
             root = root.child(
                 div()
+                    .flex_shrink_0()
                     .px_3()
                     .py_1p5()
                     .bg(danger_bg)
@@ -1052,6 +1132,7 @@ impl Render for TaskListPane {
             ))
             .child(
                 div()
+                    .flex_shrink_0()
                     .mt(px(16.0))
                     .mb(px(4.0))
                     .px(px(10.0))
@@ -1089,6 +1170,7 @@ impl Render for TaskListPane {
         if self.projects.is_empty() {
             flat_nav = flat_nav.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(10.0))
                     .py(px(6.0))
                     .text_size(px(12.0))
@@ -1105,6 +1187,7 @@ impl Render for TaskListPane {
                 flat_nav = flat_nav.child(render_flat_entity_row(
                     ("sidebar-project", ix),
                     IconName::Folder,
+                    None,
                     project.name.clone(),
                     is_active,
                     live_badge,
@@ -1116,6 +1199,7 @@ impl Render for TaskListPane {
 
         flat_nav = flat_nav.child(
             div()
+                .flex_shrink_0()
                 .mt(px(16.0))
                 .mb(px(4.0))
                 .px(px(10.0))
@@ -1153,6 +1237,7 @@ impl Render for TaskListPane {
         if self.bots.is_empty() {
             flat_nav = flat_nav.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(10.0))
                     .py(px(6.0))
                     .text_size(px(12.0))
@@ -1166,9 +1251,17 @@ impl Render for TaskListPane {
                 let live_badge = bot_live_status_badge(bot);
                 let bot_id = bot.bot_id.clone();
                 let on_bot = self.callbacks.on_select_bot.clone();
-                flat_nav = flat_nav.child(render_flat_entity_row(
+                let pip_hex = Some(palette.tone_hex(
+                    live_badge
+                        .as_ref()
+                        .map(|b| b.tone)
+                        .unwrap_or(StatusTone::Idle),
+                ));
+                flat_nav = flat_nav.child(render_sidebar_bot_row(
                     ("sidebar-bot", ix),
-                    IconName::Bots,
+                    ix,
+                    palette.agent_color(ix),
+                    pip_hex,
                     bot.title.clone(),
                     is_active,
                     live_badge,
@@ -1201,20 +1294,22 @@ fn render_primary_sidebar_row(
         .relative()
         .overflow_hidden()
         .w_full()
+        .flex_shrink_0()
         .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(radius::SM))
+        .py(px(7.5))
+        .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
         .cursor_pointer()
         .bg(if active {
-            rgb(palette.s2)
+            palette.sidebar_active_bg()
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgb(palette.s1)))
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .active(|s| s.bg(palette.sidebar_active_bg()))
         .border_1()
         .border_color(if active {
             rgba(palette.line2)
@@ -1230,9 +1325,9 @@ fn render_primary_sidebar_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(9.0))
                 .min_w_0()
-                .child(icon_svg(icon, 14.5, Hsla::from(icon_color)))
+                .child(icon_svg(icon, 15.0, Hsla::from(icon_color)))
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -1251,23 +1346,14 @@ fn render_primary_sidebar_row(
         );
 
     if let Some((count_text, tone)) = badge {
-        let (fg, bg, border) = palette.badge_colors(tone);
+        let count_color = rgb(palette.tone_hex(tone));
         row = row.child(
             div()
-                .min_w(px(19.0))
-                .h(px(19.0))
-                .px(px(6.0))
-                .rounded_full()
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family("Menlo")
-                .text_size(px(10.5))
+                .px(px(4.0))
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(11.5))
                 .font_weight(FontWeight::BOLD)
-                .text_color(fg)
+                .text_color(count_color)
                 .child(count_text),
         );
     }
@@ -1275,12 +1361,10 @@ fn render_primary_sidebar_row(
     row
 }
 
-fn render_sidebar_utility_row(
+fn render_sidebar_footer_icon_btn(
     id: &'static str,
     icon: IconName,
-    label: &'static str,
     active: bool,
-    trailing: Option<&'static str>,
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1293,21 +1377,19 @@ fn render_sidebar_utility_row(
         .id(id)
         .relative()
         .overflow_hidden()
-        .w_full()
-        .px(px(10.0))
-        .py(px(6.5))
+        .size(px(26.0))
         .rounded(px(radius::SM))
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(8.0))
+        .justify_center()
         .cursor_pointer()
         .bg(if active {
-            rgb(palette.s2)
+            palette.sidebar_active_bg()
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgb(palette.s1)))
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .active(|s| s.bg(rgb(palette.s3)))
         .border_1()
         .border_color(if active {
             rgba(palette.line2)
@@ -1316,82 +1398,52 @@ fn render_sidebar_utility_row(
         })
         .when(active, |d| {
             d.shadow(palette.lift_1())
-                .child(top_highlight_hairline(palette, true))
         })
         .on_click(move |_, _, _| on_click())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .min_w_0()
-                .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            rgb(palette.fg)
-                        } else {
-                            rgb(palette.fg2)
-                        })
-                        .child(label),
-                ),
-        )
-        .when_some(trailing, |d, value| {
-            d.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded(px(radius::XS))
-                    .bg(rgb(palette.s1))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg4))
-                    .child(value),
-            )
-        })
+        .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
 }
 
-fn render_flat_entity_row(
+#[allow(clippy::too_many_arguments)]
+fn render_sidebar_bot_row(
     id: (&'static str, usize),
-    icon: IconName,
+    shape_index: usize,
+    hue: gpui::Rgba,
+    pip_hex: Option<u32>,
     label: String,
     active: bool,
     badge: Option<ProjectLiveBadge>,
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let icon_color = if active {
-        rgb(palette.fg)
+    let ground_hex = if active {
+        match palette.mode {
+            ThemeMode::Dark => palette.s2,
+            ThemeMode::Light => palette.s1,
+        }
     } else {
-        rgb(palette.fg3)
+        palette.sunk
     };
     let mut row = div()
         .id(id)
         .relative()
         .overflow_hidden()
         .w_full()
+        .flex_shrink_0()
         .px(px(10.0))
         .py(px(7.0))
-        .rounded(px(radius::SM))
+        .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(6.0))
         .cursor_pointer()
         .bg(if active {
-            rgb(palette.s2)
+            palette.sidebar_active_bg()
         } else {
             rgba(0x00000000)
         })
-        .hover(|s| s.bg(rgb(palette.s1)))
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .active(|s| s.bg(palette.sidebar_active_bg()))
         .border_1()
         .border_color(if active {
             rgba(palette.line2)
@@ -1409,9 +1461,117 @@ fn render_flat_entity_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(9.0))
                 .overflow_hidden()
-                .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
+                .child(bot_character_avatar(
+                    shape_index,
+                    hue,
+                    pip_hex,
+                    18.0,
+                    ground_hex,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(13.0))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .child(label),
+                ),
+        );
+
+    if let Some(pill) = badge {
+        let (fg, bg, border) = palette.badge_colors(pill.tone);
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(pill.label),
+        );
+    }
+
+    row
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_flat_entity_row(
+    id: (&'static str, usize),
+    icon: IconName,
+    icon_tint: Option<gpui::Rgba>,
+    label: String,
+    active: bool,
+    badge: Option<ProjectLiveBadge>,
+    palette: &'static ThemePalette,
+    on_click: impl Fn() + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let icon_color = icon_tint.unwrap_or_else(|| {
+        if active {
+            rgb(palette.fg)
+        } else {
+            rgb(palette.fg3)
+        }
+    });
+    let mut row = div()
+        .id(id)
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .bg(if active {
+            palette.sidebar_active_bg()
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .active(|s| s.bg(palette.sidebar_active_bg()))
+        .border_1()
+        .border_color(if active {
+            rgba(palette.line2)
+        } else {
+            rgba(0x00000000)
+        })
+        .when(active, |d| {
+            d.shadow(palette.lift_1())
+                .child(top_highlight_hairline(palette, true))
+        })
+        .on_click(move |_, _, _| on_click())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .overflow_hidden()
+                .child(icon_svg(icon, 14.5, Hsla::from(icon_color)))
                 .child(
                     div()
                         .flex_1()
@@ -1551,11 +1711,12 @@ fn render_task_row(
     palette: &'static ThemePalette,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
-    let (title, subtitle, spec, is_active, is_run) = match entry {
+    let (title, subtitle, spec, qa_verdict, is_active, is_run) = match entry {
         TaskEntry::Run(run) => (
             run.run_id.clone(),
             clean_run_subtitle(run),
             badge_for_card_state(&run.card_state),
+            run.qa_verdict,
             false,
             true,
         ),
@@ -1563,6 +1724,7 @@ fn render_task_row(
             display_session_title(&session.title),
             None,
             session_status_spec(&session.status),
+            None,
             active_sid == Some(session.id.as_str()),
             false,
         ),
@@ -1616,6 +1778,28 @@ fn render_task_row(
                             .child("작업"),
                     )
                 })
+                .when_some(qa_verdict, |d, verdict| {
+                    let tone = match verdict {
+                        OverallQaVerdict::Pass => StatusTone::Done,
+                        OverallQaVerdict::Fail => StatusTone::Failed,
+                        OverallQaVerdict::Blocked => StatusTone::Refusal,
+                        OverallQaVerdict::Unknown | OverallQaVerdict::Queued => StatusTone::Idle,
+                    };
+                    let (qfg, qbg, qborder) = palette.badge_colors(tone);
+                    d.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(qbg)
+                            .border_1()
+                            .border_color(qborder)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(qfg)
+                            .child(format!("QA {}", verdict.label())),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -1639,7 +1823,7 @@ fn render_task_row(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_xs()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_color(rgb(palette.fg4))
                 .child(sub),
         );
@@ -1715,6 +1899,7 @@ mod tests {
             card_state: "NEEDS_YOU".to_string(),
             desired: "approve".to_string(),
             worktree: "wt/auth".to_string(),
+            qa_verdict: None,
         }];
         let sessions = vec![
             TaskSessionItem {
@@ -1767,7 +1952,7 @@ mod tests {
         assert_eq!(session_status_spec("running").label, "작업 중");
         assert_eq!(session_status_spec("idle").label, "대기");
         assert_eq!(session_status_spec("completed").label, "완료");
-        assert_eq!(session_status_spec("stopped").label, "중단됨");
+        assert_eq!(session_status_spec("stopped").label, "종료됨");
         assert_eq!(session_status_spec("waiting").label, "확인 필요");
     }
 
@@ -1778,6 +1963,7 @@ mod tests {
             card_state: "WORKING".to_string(),
             desired: "-".to_string(),
             worktree: "-".to_string(),
+            qa_verdict: None,
         };
         assert_eq!(clean_run_subtitle(&blank_run), None);
 
@@ -1786,6 +1972,7 @@ mod tests {
             card_state: "WORKING".to_string(),
             desired: "merge".to_string(),
             worktree: "wt/payments".to_string(),
+            qa_verdict: Some(OverallQaVerdict::Pass),
         };
         assert_eq!(clean_run_subtitle(&wt_run).as_deref(), Some("wt/payments"));
     }
@@ -1836,7 +2023,7 @@ mod tests {
         };
         assert_eq!(
             project_live_status_badge(&held).map(|b| (b.label, b.tone)),
-            Some(("보류됨".to_string(), StatusTone::Failed))
+            Some(("잠김".to_string(), StatusTone::Failed))
         );
 
         let bot = BotSidebarItem {

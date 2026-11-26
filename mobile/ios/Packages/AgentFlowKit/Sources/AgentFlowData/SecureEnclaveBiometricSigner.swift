@@ -1,4 +1,5 @@
 import AgentFlowDomain
+import CryptoKit
 import Foundation
 import LocalAuthentication
 @preconcurrency import Security
@@ -11,12 +12,27 @@ public final class SecureEnclaveBiometricSigner: BiometricSigner, Sendable {
 
     public init() {}
 
+    public static var isHardwareSecureEnclaveAvailable: Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        return SecureEnclave.isAvailable
+        #endif
+    }
+
+    public var isHardwareSecureEnclaveAvailable: Bool {
+        Self.isHardwareSecureEnclaveAvailable
+    }
+
     public func existingPublicKey() -> String? {
         guard let key = loadPrivateKey(context: nil) else { return nil }
         return try? Self.spkiBase64(of: key)
     }
 
     public func createKeyIfNeeded() throws -> String {
+        #if targetEnvironment(simulator)
+        throw DomainError.biometricFailed("시뮬레이터에서는 보안 칩을 사용할 수 없습니다. 생체 인증 없이 연결을 완료할 수 있습니다.")
+        #else
         if let existing = existingPublicKey() { return existing }
         var error: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
@@ -41,6 +57,7 @@ public final class SecureEnclaveBiometricSigner: BiometricSigner, Sendable {
             throw DomainError.biometricFailed("이 기기에서는 생체 인증 키를 만들 수 없습니다. 보안 칩과 Face ID가 필요합니다.")
         }
         return try Self.spkiBase64(of: key)
+        #endif
     }
 
     public func sign(payload: String, reason: String) async -> Result<String, DomainError> {

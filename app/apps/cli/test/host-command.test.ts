@@ -1,10 +1,23 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CODEDEN_VERSION, type HostMode } from "@codeden/contracts";
-import { ensureHome, RemoteAccessStore } from "@codeden/server";
+import {
+  ensureHome,
+  isLoginShellPathApplied,
+  RemoteAccessStore,
+  resetLoginShellPathApplied,
+} from "@codeden/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseCli } from "../src/args";
 import { runCommand } from "../src/commands";
@@ -630,5 +643,72 @@ describe("codeden host status | resume | adopt", () => {
     expect(resumeHits).toBe(0);
     expect(errors.join("\n")).toMatch(/boot-hold/i);
     expect(errors.join("\n")).not.toContain(installToken);
+  });
+
+  it("initializes login-shell path for af global-hold check and adopts cleanly when stale server.json references a dead PID", async () => {
+    const paths = ensureHome(homeDir);
+    seedAdoptableHome(homeDir);
+    writeMode(modeFile, "adopting");
+    writeFileSync(
+      paths.serverLock,
+      JSON.stringify({
+        pid: 999_999_999,
+        port: 4317,
+        version: CODEDEN_VERSION,
+        startedAt: "2026-11-26T00:00:00.000Z",
+      }),
+      { mode: 0o600 },
+    );
+
+    const stateRoot = join(tempDir, "af-state");
+    mkdirSync(stateRoot, { recursive: true });
+    const fakeAf = join(tempDir, "fake-af.sh");
+    writeFileSync(
+      fakeAf,
+      `#!/bin/sh
+printf '{"global":{"hold":{"mode":"pause","drained":true}}}\n'
+`,
+      "utf8",
+    );
+    chmodSync(fakeAf, 0o755);
+    writeFileSync(
+      join(stateRoot, "tools.lock.json"),
+      JSON.stringify({
+        schema: 1,
+        af: { path: fakeAf, sha256: "stub-sha256", version: "2.0.0-stub" },
+        providers: {
+          claude: { path: "/usr/local/bin/claude-stub", sha256: "claude-sha" },
+          codex: null,
+        },
+        path_env: "/usr/local/bin:/usr/bin:/bin",
+      }),
+      "utf8",
+    );
+
+    const prevStateRoot = process.env.AGENT_FLOW_STATE_ROOT;
+    process.env.AGENT_FLOW_STATE_ROOT = stateRoot;
+    resetLoginShellPathApplied();
+    try {
+      expect(isLoginShellPathApplied()).toBe(false);
+      const code = await hostCommand(homeDir, ["adopt"], {
+        commit: true,
+        json: true,
+        modeFile,
+        runHostctl: async (action) => {
+          if (action.kind === "adopt-commit") writeMode(modeFile, "boot-hold");
+        },
+      });
+      expect(code, errors.join("\n")).toBe(0);
+      expect(isLoginShellPathApplied()).toBe(true);
+      expect(readFileSync(modeFile, "utf8").trim()).toBe("boot-hold");
+      expect(existsSync(paths.serverLock)).toBe(false);
+    } finally {
+      if (prevStateRoot === undefined) {
+        delete process.env.AGENT_FLOW_STATE_ROOT;
+      } else {
+        process.env.AGENT_FLOW_STATE_ROOT = prevStateRoot;
+      }
+      resetLoginShellPathApplied();
+    }
   });
 });
