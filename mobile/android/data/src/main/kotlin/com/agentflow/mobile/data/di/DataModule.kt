@@ -17,6 +17,9 @@ import com.agentflow.mobile.data.repository.BotStreamRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.EstopRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
+import com.agentflow.mobile.data.repository.HostModeRepositoryImpl
+import com.agentflow.mobile.data.repository.QaRepositoryImpl
+import com.agentflow.mobile.data.repository.SharedPrefsQaResumeStore
 import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
@@ -34,6 +37,9 @@ import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostModeRepository
+import com.agentflow.mobile.domain.repository.QaRepository
+import com.agentflow.mobile.domain.repository.QaResumeStore
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -123,4 +129,16 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindNotificationReadStore(impl: SharedPrefsNotificationReadStore): NotificationReadStore
+
+    @Binds
+    @Singleton
+    abstract fun bindHostModeRepository(impl: HostModeRepositoryImpl): HostModeRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindQaRepository(impl: QaRepositoryImpl): QaRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindQaResumeStore(impl: SharedPrefsQaResumeStore): QaResumeStore
 }

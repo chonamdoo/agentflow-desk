@@ -67,6 +67,30 @@ sealed interface AppDestination : NavKey {
     @Immutable
     @Serializable
     data class BotThread(val botId: String) : AppDestination
+
+    @Immutable
+    @Serializable
+    data object QaList : AppDestination
+
+    @Immutable
+    @Serializable
+    data class QaDetail(
+        val afRun: String,
+        val requestId: String,
+        val attempt: Int? = null,
+        val platform: String? = null,
+    ) : AppDestination
+
+    @Immutable
+    @Serializable
+    data object HostModeDetail : AppDestination
+
+    @Immutable
+    @Serializable
+    data class StopHandoff(
+        val runId: String,
+        val exitCode: Int? = null,
+    ) : AppDestination
 }
 
 enum class TopLevelTab(

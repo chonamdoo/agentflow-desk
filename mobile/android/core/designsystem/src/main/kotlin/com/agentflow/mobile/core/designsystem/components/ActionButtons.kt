@@ -39,7 +39,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 enum class ButtonPhase { IDLE, SUBMITTING, WAITING_SNAPSHOT }
 
-private val ButtonShape = RoundedCornerShape(AgentFlowRadius.lg)
+private val ButtonShape = RoundedCornerShape(AgentFlowRadius.pill)
 private val ButtonPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
 
 @Composable
