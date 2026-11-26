@@ -115,6 +115,17 @@ const PACK_KEYS = new Map<BuiltinBotPackId, PackMessageKeys>([
 
 const BUILTIN_ID_SET: ReadonlySet<string> = new Set(BUILTIN_BOT_PACK_IDS);
 
+const PACK_CANONICAL_ROLE = new Map<BuiltinBotPackId, string>([
+  ["research_watch", "research_watch"],
+  ["content_studio", "content"],
+  ["inbox_triage", "inbox_calendar_draft"],
+  ["ops_incident", "ops_incident"],
+  ["data_analyst", "data_analysis"],
+  ["coding_coordinator", "coding"],
+  ["tinkerbot", "tool_builder"],
+  ["eggbot", "ops_doctor"],
+]);
+
 const FALLBACK_ALIASES = new Map<string, BuiltinBotPackId>([
   ["research & watch bot", "research_watch"],
   ["자료 조사·모니터링 봇", "research_watch"],
@@ -159,6 +170,13 @@ export function resolveBuiltinPackId(input: PackCopyLookupInput): BuiltinBotPack
   if (fromOrigin) return fromOrigin;
   if (input.allowTitleAliasFallback === true) {
     return matchAlias(input.title) ?? matchAlias(input.name);
+  }
+  const aliasMatch = matchAlias(input.title) ?? matchAlias(input.name);
+  if (aliasMatch && typeof input.role === "string" && input.role.trim().length > 0) {
+    const normalizedRole = input.role.trim().toLowerCase().replace(/-/g, "_");
+    if (normalizedRole === PACK_CANONICAL_ROLE.get(aliasMatch)) {
+      return aliasMatch;
+    }
   }
   return null;
 }

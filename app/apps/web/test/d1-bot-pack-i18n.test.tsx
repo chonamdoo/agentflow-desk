@@ -569,4 +569,114 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     const eggKo = resolveLocalizedPackCopy({ packId: "eggbot" }, "ko").summary;
     expect(eggKo).toContain("0회");
   });
+
+  it("matches legacy built-in bots missing originTemplateId via canonical role+alias and auto-fills first starter prompt when idle with zero runs", () => {
+    const legacyCodingBot = makeBot({
+      botId: "bot-legacy-cc",
+      name: "Coding Coordinator Bot",
+      role: "coding",
+      originTemplateId: null,
+    });
+    const legacyContentBot = makeBot({
+      botId: "bot-legacy-cs",
+      name: "Content Studio Bot",
+      role: "content",
+      originTemplateId: null,
+    });
+    const collidingCustomBot = makeBot({
+      botId: "bot-collide-role",
+      name: "Coding Coordinator Bot",
+      role: "data_analysis",
+      originTemplateId: null,
+    });
+
+    expect(resolveBuiltinPackId(legacyCodingBot)).toBe("coding_coordinator");
+    expect(resolveBuiltinPackId(legacyContentBot)).toBe("content_studio");
+    expect(resolveBuiltinPackId(collidingCustomBot)).toBeNull();
+
+    const onRunBot = vi.fn();
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+    });
+
+    const { rerender } = render(
+      <BotWorkspace
+        bots={[legacyCodingBot, legacyContentBot]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        botRuns={[]}
+        focusBotTrigger={1}
+        onDispatchTicket={() => {}}
+        onRunBot={onRunBot}
+      />,
+      { wrapper: clientWrapper },
+    );
+
+    const textarea = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    expect(screen.getByTestId("bot-starter-chips")).toBeTruthy();
+    expect(textarea.value).toBe(translate("ko", "bots.pack.coding_coordinator.starter1"));
+    expect(onRunBot).not.toHaveBeenCalled();
+
+    act(() => {
+      useLocaleStore.getState().setLanguage("en");
+    });
+    expect(textarea.value).toBe(translate("en", "bots.pack.coding_coordinator.starter1"));
+
+    fireEvent.click(screen.getByTestId("bot-run-clear-btn"));
+    expect(textarea.value).toBe("");
+
+    fireEvent.change(textarea, { target: { value: "User custom brief" } });
+    expect(textarea.value).toBe("User custom brief");
+
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+    });
+    expect(textarea.value).toBe("User custom brief");
+
+    fireEvent.click(screen.getByTestId("bot-run-clear-btn"));
+    expect(textarea.value).toBe("");
+
+    rerender(
+      <BotWorkspace
+        bots={[legacyContentBot]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        botRuns={[]}
+        focusBotTrigger={1}
+        onDispatchTicket={() => {}}
+        onRunBot={onRunBot}
+      />,
+    );
+    expect(textarea.value).toBe(translate("ko", "bots.pack.content_studio.starter1"));
+
+    rerender(
+      <BotWorkspace
+        bots={[legacyContentBot]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        botRuns={[
+          {
+            runId: "run-done-1",
+            botId: "bot-legacy-cs",
+            state: "done",
+            prompt: "Previous prompt",
+            summary: "Done",
+            createdAt: 1000,
+            updatedAt: 2000,
+          },
+        ]}
+        focusBotTrigger={1}
+        onDispatchTicket={() => {}}
+        onRunBot={onRunBot}
+      />,
+    );
+    expect(textarea.value).toBe("");
+    expect(screen.queryByTestId("bot-starter-chips")).toBeNull();
+  });
 });

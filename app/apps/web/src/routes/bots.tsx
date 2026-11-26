@@ -1027,6 +1027,8 @@ export function BotsPage({
             graph={activeWalkthrough}
             selectedNodeId={selectedNodeId}
             onSelectNode={setSelectedNodeId}
+            collapsibleWhenSingleNode
+            showGuideAndDetail
           />
         ) : null}
 
