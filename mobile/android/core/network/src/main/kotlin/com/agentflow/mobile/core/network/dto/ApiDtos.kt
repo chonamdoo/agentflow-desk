@@ -18,6 +18,8 @@ data class EnvironmentInfoDto(
     val environmentId: String = "",
     val serverVersion: String = "",
     val tailscaleIngress: Boolean = false,
+    /** `af` version from the host's tools lock; absent when the host does not know it. */
+    val afVersion: String? = null,
 )
 
 @Serializable
@@ -32,6 +34,8 @@ data class PairExchangeRequestDto(
     val code: String,
     val deviceLabel: String,
     val env: String,
+    /** Base64 X.509 SPKI of this phone's biometric-bound signing key; omitted when the phone cannot make one. */
+    val biometricPublicKey: String? = null,
 )
 
 @Serializable
@@ -70,6 +74,26 @@ data class BotsStatusDto(
 )
 
 @Serializable
+data class ApprovalAmountDto(
+    val minor: Long = 0L,
+    val currency: String = "",
+    val display: String = "",
+)
+
+/** Verified facts the server recorded for an approval. `tool`, `target` and `amount` exist only when the creating code recorded them. */
+@Serializable
+data class ApprovalSummaryDto(
+    val tool: String? = null,
+    val target: String? = null,
+    val amount: ApprovalAmountDto? = null,
+    val actionClass: String = "",
+    val sha256: String = "",
+    val epoch: Int = 0,
+    val botName: String = "",
+    val createdAt: Long = 0L,
+)
+
+@Serializable
 data class BotApprovalDto(
     val approvalId: String,
     val cardId: String = "",
@@ -85,6 +109,7 @@ data class BotApprovalDto(
     val status: String = "pending",
     val createdAt: String = "",
     val expiresAtMs: Long = 0L,
+    val summary: ApprovalSummaryDto? = null,
 )
 
 @Serializable
@@ -104,6 +129,7 @@ data class NeedsYouCardDto(
     val descriptor: NeedsYouDescriptorDto? = null,
     val payloadSha256: String = "",
     val policyEpoch: Int = 1,
+    val summary: ApprovalSummaryDto? = null,
 )
 
 @Serializable
@@ -120,7 +146,6 @@ data class IssueBotTicketRequestDto(
     val action: String,
     val payloadSha256: String,
     val policyEpoch: Int,
-    val biometricVerified: Boolean = false,
 )
 
 @Serializable
@@ -159,6 +184,23 @@ data class IssueBotTicketResponseDto(
 data class SignedTicketDispatchRequestDto(
     val kind: String = "ticket",
     val ticket: SignedActionTicketDto,
+    /** Owner's deny reason; the server only honours it for a `deny` ticket. */
+    val reason: String? = null,
+    val biometricChallengeId: String? = null,
+    /** Base64 DER ECDSA signature over the challenge's `signingPayload`, made by the hardware key after a strong biometric. */
+    val biometricSignature: String? = null,
+)
+
+@Serializable
+data class BiometricChallengeRequestDto(
+    val ticketId: String,
+)
+
+@Serializable
+data class BiometricChallengeResponseDto(
+    val biometricChallengeId: String = "",
+    val expiresAt: String = "",
+    val signingPayload: String = "",
 )
 
 @Serializable
@@ -167,12 +209,27 @@ data class TicketDispatchResponseDto(
     val ok: Boolean = false,
     val code: String? = null,
     val message: String? = null,
+    val reworkInstructionRecorded: Boolean? = null,
 )
 
 @Serializable
 data class EstopRequestDto(
     val active: Boolean,
     val reason: String,
+    val biometricChallengeId: String? = null,
+    val biometricSignature: String? = null,
+)
+
+@Serializable
+data class EstopReleaseChallengeResponseDto(
+    val biometricChallengeId: String = "",
+    val expiresAt: String = "",
+    val signingPayload: String = "",
+)
+
+@Serializable
+data class BiometricKeyRequestDto(
+    val publicKey: String,
 )
 
 @Serializable
@@ -500,11 +557,64 @@ data class AfOperationResponseDto(
 )
 
 @Serializable
-data class BotRunPromptRequestDto(
-    val prompt: String,
+data class GenUiSubmitRequestDto(
+    val values: Map<String, String>,
 )
 
 @Serializable
-data class BotRunPromptResponseDto(
-    val runId: String? = null,
+data class GenUiSubmitResponseDto(
+    val blockId: String = "",
+    val approvalId: String = "",
+    val cardId: String = "",
+    val runId: String = "",
+    val actionClass: String = "",
+    val payloadSha256: String = "",
+    val policyEpoch: Int = 0,
+    val expiresAt: String = "",
+)
+
+@Serializable
+data class MobileDeviceDto(
+    val id: String,
+    val label: String = "",
+    val scope: String = "",
+    @SerialName("last_seen_at") val lastSeenAt: String = "",
+    @SerialName("is_current") val isCurrent: Boolean = false,
+    val biometricKeyRegistered: Boolean = false,
+)
+
+@Serializable
+data class PushEnabledDto(
+    val apns: Boolean = false,
+    val fcm: Boolean = false,
+)
+
+@Serializable
+data class MobileDevicesResponseDto(
+    val devices: List<MobileDeviceDto> = emptyList(),
+    val push: PushEnabledDto = PushEnabledDto(),
+)
+
+@Serializable
+data class RevokeDeviceResponseDto(
+    val revoked: Boolean = false,
+    val id: String = "",
+)
+
+@Serializable
+data class PushTokenRequestDto(
+    val platform: String,
+    val token: String,
+)
+
+@Serializable
+data class PushTokenResponseDto(
+    val registered: Boolean = false,
+    val platform: String = "",
+    val serverPushEnabled: Boolean = false,
+)
+
+@Serializable
+data class PushTokenRemovedDto(
+    val removed: Boolean = false,
 )

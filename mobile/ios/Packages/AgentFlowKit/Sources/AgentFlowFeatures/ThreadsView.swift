@@ -109,7 +109,8 @@ public struct BotLiveRunView: View {
     private let failedSubmissions: [String: String]
     private let pendingSubmissions: Set<String>
     private let onSendPrompt: (String) -> Void
-    private let onSubmitForm: (String, String) -> Void
+    private let onSubmitForm: (String, [String: String]) -> Void
+    private let onOpenApproval: (String) -> Void
     private let onOpenApprovals: () -> Void
     @State private var viewModel = BotLiveStreamViewModel()
     @State private var draft = ""
@@ -125,7 +126,8 @@ public struct BotLiveRunView: View {
         failedSubmissions: [String: String] = [:],
         pendingSubmissions: Set<String> = [],
         onSendPrompt: @escaping (String) -> Void,
-        onSubmitForm: @escaping (String, String) -> Void,
+        onSubmitForm: @escaping (String, [String: String]) -> Void,
+        onOpenApproval: @escaping (String) -> Void,
         onOpenApprovals: @escaping () -> Void
     ) {
         self.botId = botId
@@ -138,6 +140,7 @@ public struct BotLiveRunView: View {
         self.pendingSubmissions = pendingSubmissions
         self.onSendPrompt = onSendPrompt
         self.onSubmitForm = onSubmitForm
+        self.onOpenApproval = onOpenApproval
         self.onOpenApprovals = onOpenApprovals
     }
 
@@ -185,20 +188,24 @@ public struct BotLiveRunView: View {
 
                 ForEach(state.activities) { activity in
                     if let block = GenUiActivityMapper.block(from: activity, agentName: botName) {
-                        // 접수 only once the server returned a run id for this submission.
-                        let accepted = acceptedSubmissions[block.id]
+                        // 접수 only once the server returned the approval it created for this block.
+                        let approvalId = acceptedSubmissions[block.id]
                         GenUiFrameView(
                             block: block,
-                            isSubmitted: accepted != nil,
+                            isSubmitted: approvalId != nil || block.isSubmitted,
                             isSending: pendingSubmissions.contains(block.id)
                         ) { values in
-                            let lines = block.fields.map { "\($0.label): \(values[$0.id] ?? $0.value)" }
-                            onSubmitForm(block.id, lines.joined(separator: "\n"))
+                            onSubmitForm(block.id, values)
                         }
                         if pendingSubmissions.contains(block.id) {
                             InlineNotice(tone: .needs, icon: "hourglass", title: "보내는 중", detail: "호스트의 답을 기다립니다.")
-                        } else if let runId = accepted {
-                            InlineNotice(tone: .done, icon: "checkmark", title: "접수했습니다", detail: "run \(runId) · 다음 스냅샷에서 반영됩니다.")
+                        } else if let approvalId {
+                            InlineNotice(tone: .done, icon: "checkmark", title: "승인 카드가 만들어졌습니다", detail: "승인 \(approvalId) · 사람이 결정하기 전에는 아무것도 실행되지 않습니다.")
+                            Button("승인 보기") { onOpenApproval(approvalId) }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .accessibilityIdentifier("genui-open-approval")
+                        } else if block.isSubmitted {
+                            InlineNotice(tone: .done, icon: "checkmark", title: "이미 보냈습니다", detail: "이 화면은 한 번만 보낼 수 있습니다.")
                         } else if let failure = failedSubmissions[block.id] {
                             RefusalNoticeBanner(title: "보내지 못했습니다", detail: failure)
                         }

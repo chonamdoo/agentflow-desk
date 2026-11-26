@@ -43,6 +43,16 @@ public struct SettingsView: View {
         self.onPair = onPair
     }
 
+    /// 등록됨 only when the Desk itself reports this phone's key as registered.
+    static func biometricKeyLabel(faceIdAvailable: Bool, registered: Bool?) -> String {
+        guard faceIdAvailable else { return "사용 불가" }
+        switch registered {
+        case true?: return "등록됨"
+        case false?: return "등록 안 됨"
+        case nil: return "확인 중"
+        }
+    }
+
     private static let desktopOnly = ["프로바이더와 모델", "자율성 기본값", "이미지 생성", "네트워크 접근", "에이전트 구성", "단축키"]
 
     public var body: some View {
@@ -53,7 +63,7 @@ public struct SettingsView: View {
                 SectionHeading(text: "이 기기")
                 group([
                     AnyView(valueRow("알림", detail: "결정이 기다릴 때만 보냅니다", value: notificationsAuthorized.map { $0 ? "허용됨" : "꺼짐" } ?? "확인 중", palette: palette)),
-                    AnyView(valueRow("Face ID", detail: "결제·영구 삭제 승인과 정지 해제에 필요합니다", value: faceIdAvailable ? "사용 가능" : "사용 불가", palette: palette)),
+                    AnyView(valueRow("Face ID", detail: "결제·영구 삭제 승인과 정지 해제에 필요합니다", value: Self.biometricKeyLabel(faceIdAvailable: faceIdAvailable, registered: state.currentDeviceBiometricKeyRegistered), palette: palette)),
                     AnyView(
                         Toggle(isOn: $readAloud) {
                             VStack(alignment: .leading, spacing: 2) {

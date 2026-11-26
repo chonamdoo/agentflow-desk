@@ -179,6 +179,20 @@ function isReadOnlyAllowedPostPath(path: string): boolean {
   );
 }
 
+/**
+ * A read-only phone may still manage itself: register or drop its push token and disconnect
+ * itself. None of these touch bot, project or host state.
+ */
+function isReadOnlyAllowedMutation(method: string, path: string): boolean {
+  if (method === "POST") {
+    return isReadOnlyAllowedPostPath(path) || path === "/api/mobile/push-token";
+  }
+  return (
+    method === "DELETE" &&
+    (path === "/api/mobile/push-token" || path === "/api/mobile/devices/current")
+  );
+}
+
 /** `Host` values for the machine's own addresses on `port`. */
 function ownHostValues(remote: RemoteAuth): Set<string> {
   const port = remote.port();
@@ -372,7 +386,7 @@ async function tailscaleGate(
     session.scope === "mobile:readonly" &&
     method !== "GET" &&
     method !== "HEAD" &&
-    !(method === "POST" && isReadOnlyAllowedPostPath(path))
+    !isReadOnlyAllowedMutation(method, path)
   ) {
     return c.json(
       {
@@ -441,7 +455,7 @@ async function remoteGate(
         mobileSession.scope === "mobile:readonly" &&
         method !== "GET" &&
         method !== "HEAD" &&
-        !(method === "POST" && isReadOnlyAllowedPostPath(path))
+        !isReadOnlyAllowedMutation(method, path)
       ) {
         return c.json(
           {

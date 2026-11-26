@@ -139,6 +139,22 @@ export const BotPageUpdatedPayload = z
   .strict();
 export type BotPageUpdatedPayload = z.infer<typeof BotPageUpdatedPayload>;
 
+/**
+ * A bot-drawn UI block (form, progress group, ...). `content` is the AG-UI activity content the
+ * server built from the validated block; it never carries approval or authority chrome.
+ */
+export const BotGenUiBlockPayload = z
+  .object({
+    blockId: z.string().min(1).max(128),
+    botId: z.string().min(1).max(128),
+    runId: z.string().min(1).max(128).nullable().optional(),
+    status: z.enum(["open", "submitted"]),
+    content: z.record(z.string(), z.unknown()),
+    updatedAt: Timestamp,
+  })
+  .strict();
+export type BotGenUiBlockPayload = z.infer<typeof BotGenUiBlockPayload>;
+
 export const BOT_EVENT_PAYLOADS = {
   "bot.updated": BotUpdatedPayload,
   "bot.status_changed": BotStatusChangedPayload,
@@ -148,6 +164,7 @@ export const BOT_EVENT_PAYLOADS = {
   "bot.deliverable_sealed": BotDeliverableSealedPayload,
   "bot.workflow_updated": BotWorkflowUpdatedPayload,
   "bot.page_updated": BotPageUpdatedPayload,
+  "bot.genui_block": BotGenUiBlockPayload,
 } as const;
 
 export const BOT_EVENT_TYPES = [
@@ -159,6 +176,7 @@ export const BOT_EVENT_TYPES = [
   "bot.deliverable_sealed",
   "bot.workflow_updated",
   "bot.page_updated",
+  "bot.genui_block",
 ] as const;
 
 export type BotEventType = (typeof BOT_EVENT_TYPES)[number];
@@ -219,6 +237,13 @@ export const BotRealtimeEvent = z.discriminatedUnion("type", [
     .object({
       type: z.literal("bot.page_updated"),
       payload: BotPageUpdatedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.genui_block"),
+      payload: BotGenUiBlockPayload,
       ts: Timestamp,
     })
     .strict(),
@@ -394,6 +419,7 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("bot.deliverable_sealed", BOT_EVENT_PAYLOADS["bot.deliverable_sealed"]),
   globalEvent("bot.workflow_updated", BOT_EVENT_PAYLOADS["bot.workflow_updated"]),
   globalEvent("bot.page_updated", BOT_EVENT_PAYLOADS["bot.page_updated"]),
+  globalEvent("bot.genui_block", BOT_EVENT_PAYLOADS["bot.genui_block"]),
 ]);
 export type EventEnvelope = z.infer<typeof EventEnvelope>;
 export type EventType = EventEnvelope["type"];

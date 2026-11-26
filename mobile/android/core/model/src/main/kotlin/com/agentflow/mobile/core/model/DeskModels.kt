@@ -53,6 +53,27 @@ data class ActionDescriptor(
 )
 
 @Serializable
+data class ApprovalAmount(
+    val minor: Long,
+    val currency: String,
+    /** Built by the server (ko-KR), e.g. `₩420,000`. The phone never formats money itself. */
+    val display: String,
+)
+
+/** What the server recorded and verified for an approval. `tool`, `target` and `amount` are present only if the creating code recorded them. */
+@Serializable
+data class ApprovalSummary(
+    val tool: String? = null,
+    val target: String? = null,
+    val amount: ApprovalAmount? = null,
+    val actionClass: ActionClass,
+    val sha256: String,
+    val epoch: Int,
+    val botName: String,
+    val createdAtEpochMs: Long,
+)
+
+@Serializable
 data class BotApprovalItem(
     val approvalId: String,
     val botId: String,
@@ -65,6 +86,7 @@ data class BotApprovalItem(
     val expiresAtEpochMs: Long,
     val cardState: CardState = CardState.NEEDS_YOU,
     val cardId: String = "",
+    val summary: ApprovalSummary? = null,
 )
 
 enum class ApprovalScopeChoice {
@@ -79,10 +101,13 @@ data class ApprovalDecision(
     val approvalId: String,
     val scope: ApprovalScopeChoice,
     val rejectionReason: String? = null,
-    val biometricVerified: Boolean = false,
+    /** Text of the biometric prompt shown when the decision needs a signature. */
+    val biometricPrompt: String = "",
     val cardId: String? = null,
     val payloadSha256: String = "",
     val policyEpoch: Int = 0,
+    /** Approving financial or destructive work needs a server challenge signed by the biometric-bound key before dispatch. */
+    val needsBiometricChallenge: Boolean = false,
 )
 
 @Serializable

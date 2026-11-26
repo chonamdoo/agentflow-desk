@@ -1,10 +1,11 @@
 import AgentFlowDomain
+import CryptoKit
 import Foundation
 
 /// Read models for the board, notification inbox, usage, incidents, evidence and device list.
 /// Every call goes to an existing Desk server route; nothing is cached or computed locally.
 public final class LiveSurfaceRepository: BoardRepository, NotificationRepository, UsageRepository,
-    IncidentRepository, EvidenceRepository, DeviceRepository, Sendable {
+    IncidentRepository, EvidenceRepository, DeviceRepository, PushRegistrationRepository, Sendable {
     private let apiClient: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
     private let approvals: any InboxRepository
@@ -113,7 +114,8 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                         kind: artifact.kind,
                         mimeType: artifact.mimeType,
                         sha256: artifact.sha256,
-                        capturedAt: artifact.capturedAt
+                        capturedAt: artifact.capturedAt,
+                        evidenceId: record.evidenceId
                     )
                 )
             }
@@ -142,19 +144,64 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         return ActionResult(exitCode: result.code, stderr: result.stderr ?? "")
     }
 
-    public func fetchDevices() async throws -> [PairedDevice] {
+    public func fetchDevices() async throws -> DeviceDirectory {
         let (profile, token) = try await activeContext()
-        let dto: NetworkStatusDTO = try await apiClient.get(baseURL: profile.baseURL, path: "/api/network", bearerToken: token)
-        return dto.devices.map {
-            PairedDevice(id: $0.id, label: $0.label, lastSeenAt: $0.lastSeenAt.date, isCurrent: $0.current)
+        let dto: MobileDevicesDTO = try await apiClient.get(baseURL: profile.baseURL, path: "/api/mobile/devices", bearerToken: token)
+        return DeviceDirectory(
+            devices: dto.devices.map {
+                PairedDevice(id: $0.id, label: $0.label, lastSeenAt: $0.lastSeenAt?.date, isCurrent: $0.isCurrent, scope: $0.scope, biometricKeyRegistered: $0.biometricKeyRegistered)
+            },
+            push: ServerPushStatus(apns: dto.push?.apns ?? false, fcm: dto.push?.fcm ?? false)
+        )
+    }
+
+    public func revokeCurrentDevice() async throws {
+        let (profile, token) = try await activeContext()
+        try await apiClient.delete(baseURL: profile.baseURL, path: "/api/mobile/devices/current", bearerToken: token)
+    }
+
+    public func registerBiometricKey(publicKey: String) async throws {
+        let (profile, token) = try await activeContext()
+        let _: BiometricKeyResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/mobile/biometric-key",
+            body: BiometricKeyRequestDTO(publicKey: publicKey),
+            bearerToken: token
+        )
+    }
+
+    public func registerApnsToken(_ tokenHex: String) async throws {
+        let (profile, token) = try await activeContext()
+        let response: PushTokenResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/mobile/push-token",
+            body: PushTokenRequestDTO(platform: "apns", token: tokenHex),
+            bearerToken: token
+        )
+        guard response.registered else {
+            throw DomainError.networkFailure("호스트가 푸시 토큰을 등록하지 않았습니다.")
         }
     }
 
-    public func revokeDevice(id: String) async throws {
+    /// Loads one evidence image through the authenticated route. The bytes are shown only when
+    /// their SHA-256 equals the hash the server recorded for the artifact.
+    public func fetchEvidenceImage(_ item: VisualEvidenceItem) async throws -> Data {
         let (profile, token) = try await activeContext()
-        guard let encoded = RemoteHostProfile.encodePathSegment(id) else {
-            throw DomainError.invalidInput("기기 ID가 올바르지 않습니다.")
+        guard let encoded = RemoteHostProfile.encodePathSegment(item.evidenceId) else {
+            throw DomainError.invalidInput("증거 ID가 올바르지 않습니다.")
         }
-        try await apiClient.delete(baseURL: profile.baseURL, path: "/api/network/devices/\(encoded)", bearerToken: token)
+        let (data, response) = try await apiClient.getData(
+            baseURL: profile.baseURL,
+            path: "/api/qa-evidence/\(encoded)/image",
+            queryItems: [URLQueryItem(name: "artifactId", value: item.id)],
+            bearerToken: token,
+            accept: "image/*"
+        )
+        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let served = response.value(forHTTPHeaderField: "X-Content-SHA256")?.lowercased()
+        guard actual == item.sha256.lowercased(), served == nil || served == actual else {
+            throw DomainError.networkFailure("이미지 해시가 기록과 달라 표시하지 않습니다.")
+        }
+        return data
     }
 }

@@ -1,6 +1,11 @@
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 /// 증거 tab root: every `af` run on the board, newest evidence one tap away.
 public struct EvidenceListView: View {
@@ -59,13 +64,20 @@ public struct EvidenceDetailView: View {
     private let evidence: EvidenceStore
     private let card: BoardCard
     private let authenticate: () async -> Bool
+    private let loadImage: (VisualEvidenceItem) async throws -> Data
     @State private var unlocked = false
     @State private var lockMessage: String?
 
-    public init(evidence: EvidenceStore, card: BoardCard, authenticate: @escaping () async -> Bool) {
+    public init(
+        evidence: EvidenceStore,
+        card: BoardCard,
+        authenticate: @escaping () async -> Bool,
+        loadImage: @escaping (VisualEvidenceItem) async throws -> Data
+    ) {
         self.evidence = evidence
         self.card = card
         self.authenticate = authenticate
+        self.loadImage = loadImage
     }
 
     /// Evidence is fetched only after Face ID succeeds for this run.
@@ -232,7 +244,7 @@ public struct EvidenceDetailView: View {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: AgentFlowSpace.u2) {
                 ForEach(item.visualItems) { visual in
                     VStack(alignment: .leading, spacing: 4) {
-                        Image(systemName: "photo").foregroundStyle(palette.fg3)
+                        EvidenceImageView(item: visual, load: loadImage)
                         Text(visual.kind).font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg)
                         Text("sha256 \(visual.shaPrefix)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.sealed)
                     }
@@ -286,5 +298,64 @@ public struct EvidenceDetailView: View {
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
         }
+    }
+}
+
+/// One visual evidence image, loaded on demand through the authenticated route. The loader has
+/// already checked the bytes against the recorded SHA-256; a failure is shown, not hidden.
+private struct EvidenceImageView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let item: VisualEvidenceItem
+    let load: (VisualEvidenceItem) async throws -> Data
+    @State private var phase: Phase = .loading
+
+    private enum Phase {
+        case loading
+        case loaded(Image)
+        case failed(String)
+    }
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        Group {
+            switch phase {
+            case .loading:
+                ProgressView().frame(maxWidth: .infinity, minHeight: 96)
+            case .loaded(let image):
+                image
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous))
+                    .accessibilityLabel("\(item.kind) 시각 증거")
+            case .failed(let message):
+                VStack(alignment: .leading, spacing: 4) {
+                    Image(systemName: "photo.badge.exclamationmark").foregroundStyle(palette.failed)
+                    Text(message).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
+                }
+                .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+            }
+        }
+        .task(id: item.id) {
+            do {
+                let data = try await load(item)
+                if let image = Self.image(from: data) {
+                    phase = .loaded(image)
+                } else {
+                    phase = .failed("이미지를 해석하지 못했습니다.")
+                }
+            } catch {
+                phase = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private static func image(from data: Data) -> Image? {
+        #if canImport(UIKit)
+        return UIImage(data: data).map { Image(uiImage: $0) }
+        #elseif canImport(AppKit)
+        return NSImage(data: data).map { Image(nsImage: $0) }
+        #else
+        return nil
+        #endif
     }
 }

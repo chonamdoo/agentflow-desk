@@ -274,20 +274,106 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertTrue(QuietHours(startMinute: 13 * 60, endMinute: 14 * 60).contains(at(13, 10), calendar: calendar))
     }
 
-    // MARK: - Prompt / form submission outcome
+    // MARK: - GenUI submit
 
-    func testFormSubmissionIsAcceptedOnlyWhenServerReturnsRunId() {
+    func testGenUiSubmissionIsAcceptedOnlyWhenServerReturnsApproval() {
         let reducer = BotsReducer()
-        var state = reducer.reduce(state: BotsState(), intent: .sendPrompt(botId: "b", prompt: "x", tag: "blk")).state
-        XCTAssertTrue(state.pendingSubmissions.contains("blk"))
-        XCTAssertNil(state.acceptedSubmissions["blk"])
-        state = reducer.reduce(state: state, intent: .promptFailed(botId: "b", message: "오프라인", tag: "blk")).state
-        XCTAssertEqual(state.failedSubmissions["blk"], "오프라인")
-        XCTAssertFalse(state.pendingSubmissions.contains("blk"))
-        state = reducer.reduce(state: state, intent: .sendPrompt(botId: "b", prompt: "x", tag: "blk")).state
-        XCTAssertNil(state.failedSubmissions["blk"])
-        state = reducer.reduce(state: state, intent: .promptQueued(botId: "b", runId: "run_1", tag: "blk")).state
-        XCTAssertEqual(state.acceptedSubmissions["blk"], "run_1")
+        let sent = reducer.reduce(state: BotsState(), intent: .submitGenUi(botId: "b", blockId: "gen_1", values: ["name": "카페"]))
+        XCTAssertTrue(sent.state.pendingSubmissions.contains("gen_1"))
+        XCTAssertEqual(sent.effects, [.submitGenUi(botId: "b", blockId: "gen_1", values: ["name": "카페"])])
+        XCTAssertNil(sent.state.acceptedSubmissions["gen_1"])
+
+        // A second tap while the request is out sends nothing.
+        XCTAssertTrue(reducer.reduce(state: sent.state, intent: .submitGenUi(botId: "b", blockId: "gen_1", values: [:])).effects.isEmpty)
+
+        var state = reducer.reduce(state: sent.state, intent: .genUiFailed(blockId: "gen_1", message: "[invalid_values] required")).state
+        XCTAssertEqual(state.failedSubmissions["gen_1"], "[invalid_values] required")
+        XCTAssertFalse(state.pendingSubmissions.contains("gen_1"))
+
+        state = reducer.reduce(state: state, intent: .submitGenUi(botId: "b", blockId: "gen_1", values: [:])).state
+        XCTAssertNil(state.failedSubmissions["gen_1"])
+        state = reducer.reduce(
+            state: state,
+            intent: .genUiSubmitted(GenUiSubmission(blockId: "gen_1", approvalId: "apr_9", cardId: "apr:apr_9"))
+        ).state
+        XCTAssertEqual(state.acceptedSubmissions["gen_1"], "apr_9")
+        XCTAssertTrue(reducer.reduce(state: state, intent: .submitGenUi(botId: "b", blockId: "gen_1", values: [:])).effects.isEmpty)
+    }
+
+    func testServerGenUiSnapshotMapsBlockIdStatusAndRequiredFields() {
+        let item = AgUiActivityItem(
+            id: "genui:gen_ab12",
+            activityType: "GENUI",
+            content: [
+                "blockId": .string("gen_ab12"),
+                "status": .string("submitted"),
+                "kind": .string("form"),
+                "componentType": .string("form"),
+                "title": .string("가게 정보"),
+                "fields": .array([
+                    .object(["id": .string("name"), "label": .string("상호"), "value": .string(""), "placeholder": .string("상호"), "required": .bool(true)])
+                ]),
+                "fallback": .string("가게 정보 입력")
+            ],
+            timestamp: 0
+        )
+        let block = GenUiActivityMapper.block(from: item, agentName: "마케팅")
+        XCTAssertEqual(block?.id, "gen_ab12")
+        XCTAssertEqual(block?.isSubmitted, true)
+        XCTAssertEqual(block?.fields.first?.isRequired, true)
+        XCTAssertEqual(block?.plainTextFallback, "가게 정보 입력")
+
+        let withoutBlockId = AgUiActivityItem(id: "genui:gen_zz", activityType: "genui", content: ["kind": .string("form")], timestamp: 0)
+        XCTAssertEqual(GenUiActivityMapper.block(from: withoutBlockId, agentName: "x")?.id, "gen_zz")
+        XCTAssertEqual(GenUiActivityMapper.block(from: withoutBlockId, agentName: "x")?.isSubmitted, false)
+    }
+
+    // MARK: - Pairing host check, device list
+
+    func testHostCheckFetchesEnvironmentAndDeviceListCarriesScopeAndPush() throws {
+        let reducer = ConnectionReducer()
+        let payload = try PairingUriParser.parse("agentflow://pair?host=https://desk.tail.ts.net&token=cds_tok1&env=env-1")
+        var state = ConnectionState(
+            pendingConfirmation: PendingPairingConfirmation(rawURI: "agentflow://pair?host=https://desk.tail.ts.net&token=cds_tok1&env=env-1", payload: payload, existingProfile: nil),
+            stage: .scanned
+        )
+        let confirmed = reducer.reduce(state: state, intent: .confirmPendingPairing)
+        XCTAssertEqual(confirmed.state.stage, .hostCheck)
+        XCTAssertEqual(confirmed.state.hostEnvironment, .loading)
+        XCTAssertEqual(confirmed.effects, [.fetchHostEnvironment(payload.primaryURL)])
+
+        let env = HostEnvironment(environmentId: "env-1", serverVersion: "0.7.10", afVersion: "1.97.0")
+        state = reducer.reduce(state: confirmed.state, intent: .hostEnvironmentLoaded(env)).state
+        XCTAssertEqual(state.hostEnvironment, .loaded(env))
+
+        let directory = DeviceDirectory(
+            devices: [PairedDevice(id: "d1", label: "iPhone 16 Pro", lastSeenAt: nil, isCurrent: true, scope: "mobile:standard")],
+            push: ServerPushStatus(apns: false, fcm: false)
+        )
+        state = reducer.reduce(state: state, intent: .devicesLoaded(directory)).state
+        XCTAssertEqual(state.devices.first?.scopeLabel, "승인·검토 (mobile:standard)")
+        XCTAssertEqual(state.serverPush, ServerPushStatus(apns: false, fcm: false))
+        state = reducer.reduce(state: state, intent: .pushRegistration(.registered)).state
+        XCTAssertEqual(state.pushRegistration, .registered)
+    }
+
+    func testFaceIdReasonNamesTheAmountWhenTheServerRecordedOne() {
+        let summary = ApprovalSummary(
+            tool: "pay.invoice", target: "Vendor A",
+            amount: ApprovalAmount(minor: 420000, currency: "KRW", display: "₩420,000"),
+            actionClass: .financial, sha256: "sha", epoch: 7, botName: "Finance Recon",
+            createdAt: Date(timeIntervalSince1970: 0)
+        )
+        func approval(summary: ApprovalSummary?) -> ApprovalRequest {
+            ApprovalRequest(
+                id: "a", botId: "b", botName: "Finance Recon", runId: "r", actionId: "x", actionClass: .financial,
+                title: "t", authorityTool: "pay.invoice", authorityTarget: "Vendor A", payloadSha256: "sha",
+                botExplanation: "", reversible: false, tainted: false, policyEpoch: 7,
+                createdAt: Date(timeIntervalSince1970: 0), expiresAt: Date(timeIntervalSince1970: 300), summary: summary
+            )
+        }
+        XCTAssertEqual(approval(summary: summary).biometricReason(for: .approve), "₩420,000 결제를 승인합니다")
+        XCTAssertEqual(approval(summary: nil).biometricReason(for: .approve), "pay.invoice → Vendor A 승인")
     }
 
     func testHaltStatusIsUnknownUntilServerAnswers() {

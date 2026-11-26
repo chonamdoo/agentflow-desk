@@ -15,6 +15,7 @@ import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
 import { type AfdeskFlags, isAfdeskFeatureEnabled } from "../afdesk-flags";
+import { normalizeBiometricPublicKey } from "../bots/core/biometric-signing";
 import type { NetworkAccess } from "../network/access";
 import { getRequestMobileSession } from "../network/ingress";
 import { PasswordRuleError } from "../network/store";
@@ -507,7 +508,23 @@ export function authRoutes(ctx: NetworkRouteContext) {
       }
       const ts = requireTailscale(ctx);
       const input = c.req.valid("json");
+      const biometricPublicKey =
+        input.biometricPublicKey === undefined
+          ? undefined
+          : normalizeBiometricPublicKey(input.biometricPublicKey);
+      if (biometricPublicKey === null) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_biometric_key",
+              message: "biometricPublicKey must be a base64 X.509 ECDSA P-256 public key",
+            },
+          },
+          400,
+        );
+      }
       const outcome = ts.exchangePairingCode({
+        ...(biometricPublicKey !== undefined ? { biometricPublicKey } : {}),
         code: input.code,
         deviceLabel: input.deviceLabel,
         env: input.env,

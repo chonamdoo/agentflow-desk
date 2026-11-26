@@ -38,11 +38,14 @@ public struct ResolveApprovalUseCase: Sendable {
         }
 
         var biometricAttested = false
-        let requiresBiometricVerification = approval.source == .botApproval
-            || (decision != .deny && approval.requiresBiometric)
+        // A bot approve of a financial/destructive action is proven by the hardware-key signature the
+        // repository collects after the server's challenge; every other decision keeps a Face ID check.
+        let signedByKey = approval.source == .botApproval && decision != .deny && approval.requiresBiometric
+        let requiresBiometricVerification = !signedByKey
+            && (approval.source == .botApproval || (decision != .deny && approval.requiresBiometric))
         if requiresBiometricVerification {
             let authResult = await biometrics.authenticate(
-                reason: "\(approval.authorityTool) → \(approval.authorityTarget) 승인"
+                reason: approval.biometricReason(for: decision)
             )
             switch authResult {
             case .success:
@@ -79,7 +82,7 @@ public struct PairRemoteHostUseCase: Sendable {
         return PendingPairingConfirmation(rawURI: trimmed, payload: payload, existingProfile: existing)
     }
 
-    public func execute(rawURI: String, deviceLabel: String) async throws -> RemoteHostProfile {
+    public func execute(rawURI: String, deviceLabel: String, biometricPublicKey: String? = nil) async throws -> RemoteHostProfile {
         let payload = try PairingUriParser.parse(rawURI)
         let label = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !label.isEmpty else {
@@ -102,7 +105,7 @@ public struct PairRemoteHostUseCase: Sendable {
             return try await repository.selectProfile(id: profile.id)
         }
 
-        let exchanged = try await repository.exchangePairing(payload: payload, deviceLabel: label)
+        let exchanged = try await repository.exchangePairing(payload: payload, deviceLabel: label, biometricPublicKey: biometricPublicKey)
         try await repository.saveProfile(exchanged.profile, bearerToken: exchanged.bearerToken)
         return try await repository.selectProfile(id: exchanged.profile.id)
     }
@@ -110,14 +113,14 @@ public struct PairRemoteHostUseCase: Sendable {
 
 public struct GlobalHaltUseCase: Sendable {
     private let repository: any EstopRepository
-    private let biometrics: any BiometricAuthenticator
+    private let signer: any BiometricSigner
 
     public init(
         repository: any EstopRepository,
-        biometrics: any BiometricAuthenticator
+        signer: any BiometricSigner
     ) {
         self.repository = repository
-        self.biometrics = biometrics
+        self.signer = signer
     }
 
     public func engage(reason: String) async throws -> EstopState {
@@ -126,11 +129,13 @@ public struct GlobalHaltUseCase: Sendable {
         return try await repository.engageEstop(reason: finalReason)
     }
 
+    /// Challenge from the server, then the biometric prompt signs it, then the release carries the
+    /// signature. A refused challenge never reaches the prompt; a cancelled prompt sends nothing.
     public func release() async throws -> EstopState {
-        let authResult = await biometrics.authenticate(reason: "전체 정지를 해제합니다")
-        switch authResult {
-        case .success:
-            return try await repository.releaseEstop()
+        let challenge = try await repository.requestReleaseChallenge()
+        switch await signer.sign(payload: challenge.signingPayload, reason: "전체 정지를 해제합니다") {
+        case .success(let signature):
+            return try await repository.releaseEstop(challengeId: challenge.id, biometricSignature: signature)
         case .failure(let error):
             throw error
         }

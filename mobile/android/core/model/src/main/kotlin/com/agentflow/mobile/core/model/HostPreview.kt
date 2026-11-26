@@ -4,4 +4,6 @@ package com.agentflow.mobile.core.model
 data class HostPreview(
     val environmentId: String? = null,
     val serverVersion: String? = null,
+    /** `af` version the host reports; null when it does not know it. Never filled from the server version. */
+    val afVersion: String? = null,
 )

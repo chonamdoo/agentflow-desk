@@ -105,7 +105,25 @@ data class GenUiRequest(
     val componentType: String,
     val title: String,
     val payload: GenUiPayload = GenUiPayload(),
+    /** Server block id; submit goes to `/genui/{blockId}/submit`. */
+    val blockId: String = id,
+    /** `open` or `submitted`, as the host reports it. */
+    val status: String = GenUiStatus.OPEN,
+    val submitLabel: String? = null,
 )
+
+/** The approval the host created from a submitted form block. */
+data class GenUiSubmission(
+    val blockId: String,
+    val approvalId: String,
+    val cardId: String,
+    val actionClass: String,
+)
+
+object GenUiStatus {
+    const val OPEN = "open"
+    const val SUBMITTED = "submitted"
+}
 
 sealed interface GenUiGateResult {
     data class Allowed(
@@ -114,7 +132,12 @@ sealed interface GenUiGateResult {
         val kind: GenUiAllowedKind,
         val title: String,
         val payload: GenUiPayload,
-    ) : GenUiGateResult
+        val blockId: String = id,
+        val status: String = GenUiStatus.OPEN,
+        val submitLabel: String? = null,
+    ) : GenUiGateResult {
+        val isSubmitted: Boolean get() = status.equals(GenUiStatus.SUBMITTED, ignoreCase = true)
+    }
 
     data class DegradedToProse(
         val id: String,
@@ -169,6 +192,9 @@ object GenUiPolicyGate {
             kind = allowed,
             title = request.title,
             payload = request.payload,
+            blockId = request.blockId,
+            status = request.status,
+            submitLabel = request.submitLabel,
         )
     }
 
@@ -201,18 +227,6 @@ object GenUiPolicyGate {
 }
 
 enum class GenUiFormPlacement { INLINE_WITH_KEYBOARD_BAR, BOTTOM_SHEET }
-
-/** Turns a filled form into the prompt text sent to the bot's existing run verb. */
-object GenUiFormPrompt {
-    fun compose(title: String, fields: List<GenUiFormField>, values: Map<String, String>): String =
-        buildString {
-            append(title.ifBlank { "폼 응답" })
-            fields.forEach { field ->
-                val value = (values[field.id] ?: field.value).trim()
-                if (value.isNotEmpty()) append("\n- ").append(field.label).append(": ").append(value)
-            }
-        }
-}
 
 object GenUiLayout {
     /** Up to three fields stay in the thread with 보내기 anchored above the keyboard; longer forms open in a sheet. */

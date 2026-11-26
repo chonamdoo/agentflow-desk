@@ -25,6 +25,7 @@ public enum PairingStage: Sendable, Equatable {
     case idle
     case scanned
     case hostCheck
+    case qrSummary
     case scope
     case permissions
     case connecting
@@ -32,6 +33,21 @@ public enum PairingStage: Sendable, Equatable {
     case failed(PairingFailureReason)
 
     public var isActive: Bool { self != .idle }
+}
+
+/// Whether this device's APNs token reached the Desk. Only the server's answer sets `.registered`.
+public enum PushRegistrationStatus: Sendable, Equatable {
+    case notRegistered
+    case registered
+    case failed(String)
+}
+
+/// The host-check read of `/.well-known/afdesk/environment`.
+public enum HostEnvironmentState: Sendable, Equatable {
+    case idle
+    case loading
+    case loaded(HostEnvironment)
+    case failed(String)
 }
 
 public struct ConnectionState: Sendable, Equatable {
@@ -47,6 +63,9 @@ public struct ConnectionState: Sendable, Equatable {
     public var biometricRegistered: Bool
     public var notificationsAllowed: Bool?
     public var devices: [PairedDevice]
+    public var serverPush: ServerPushStatus?
+    public var pushRegistration: PushRegistrationStatus
+    public var hostEnvironment: HostEnvironmentState
     public var devicesError: String?
     public var errorMessage: String?
 
@@ -68,6 +87,9 @@ public struct ConnectionState: Sendable, Equatable {
         biometricRegistered: Bool = false,
         notificationsAllowed: Bool? = nil,
         devices: [PairedDevice] = [],
+        serverPush: ServerPushStatus? = nil,
+        pushRegistration: PushRegistrationStatus = .notRegistered,
+        hostEnvironment: HostEnvironmentState = .idle,
         devicesError: String? = nil,
         errorMessage: String? = nil
     ) {
@@ -83,8 +105,16 @@ public struct ConnectionState: Sendable, Equatable {
         self.biometricRegistered = biometricRegistered
         self.notificationsAllowed = notificationsAllowed
         self.devices = devices
+        self.serverPush = serverPush
+        self.pushRegistration = pushRegistration
+        self.hostEnvironment = hostEnvironment
         self.devicesError = devicesError
         self.errorMessage = errorMessage
+    }
+
+    /// Whether the Desk holds this phone's biometric key; nil until the server says.
+    public var currentDeviceBiometricKeyRegistered: Bool? {
+        devices.first(where: \.isCurrent)?.biometricKeyRegistered
     }
 
     public var activeProfile: RemoteHostProfile? {
@@ -101,6 +131,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case submitPairingURI(String)
     case confirmPendingPairing
     case hostCodeMatches
+    case qrSummaryConfirmed
     case hostCodeMismatch
     case scopeAccepted
     case biometricRegistration(Bool)
@@ -118,10 +149,11 @@ public enum ConnectionIntent: Sendable, Equatable {
     case profileActionFailed(String)
     case vpnUpdated(VpnInterfaceStatus)
     case loadDevices
-    case devicesLoaded([PairedDevice])
+    case devicesLoaded(DeviceDirectory)
     case devicesFailed(String)
-    case revokeDevice(String)
-    case deviceRevoked(String)
+    case hostEnvironmentLoaded(HostEnvironment)
+    case hostEnvironmentFailed(String)
+    case pushRegistration(PushRegistrationStatus)
     case disconnectThisDevice
     case disconnected(String)
 }
@@ -133,7 +165,7 @@ public enum ConnectionEffect: Sendable, Equatable {
     case removeProfile(String)
     case probeHealth(RemoteHostProfile)
     case fetchDevices
-    case revokeDevice(String)
+    case fetchHostEnvironment(URL)
     case disconnectCurrent(profileId: String)
 }
 
@@ -211,10 +243,19 @@ public struct ConnectionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.stage = .hostCheck
+            if let url = next.pendingConfirmation?.payload.primaryURL {
+                next.hostEnvironment = .loading
+                return ReduceResult(state: next, effects: [.fetchHostEnvironment(url)])
+            }
             return ReduceResult(state: next)
 
         case .hostCodeMatches:
             guard next.stage == .hostCheck else { return ReduceResult(state: next) }
+            next.stage = .qrSummary
+            return ReduceResult(state: next)
+
+        case .qrSummaryConfirmed:
+            guard next.stage == .qrSummary else { return ReduceResult(state: next) }
             next.stage = .scope
             return ReduceResult(state: next)
 
@@ -248,6 +289,7 @@ public struct ConnectionReducer: MviReducer {
 
         case .cancelPendingPairing:
             next.pendingConfirmation = nil
+            next.hostEnvironment = .idle
             next.stage = .idle
             return ReduceResult(state: next)
 
@@ -328,23 +370,26 @@ public struct ConnectionReducer: MviReducer {
             next.devicesError = nil
             return ReduceResult(state: next, effects: [.fetchDevices])
 
-        case .devicesLoaded(let devices):
-            next.devices = devices
+        case .devicesLoaded(let directory):
+            next.devices = directory.devices
+            next.serverPush = directory.push
             next.devicesError = nil
+            return ReduceResult(state: next)
+
+        case .hostEnvironmentLoaded(let environment):
+            next.hostEnvironment = .loaded(environment)
+            return ReduceResult(state: next)
+
+        case .hostEnvironmentFailed(let message):
+            next.hostEnvironment = .failed(message)
+            return ReduceResult(state: next)
+
+        case .pushRegistration(let status):
+            next.pushRegistration = status
             return ReduceResult(state: next)
 
         case .devicesFailed(let message):
             next.devicesError = message
-            return ReduceResult(state: next)
-
-        case .revokeDevice(let id):
-            guard let device = next.devices.first(where: { $0.id == id }), !device.isCurrent else {
-                return ReduceResult(state: next)
-            }
-            return ReduceResult(state: next, effects: [.revokeDevice(id)])
-
-        case .deviceRevoked(let id):
-            next.devices.removeAll { $0.id == id }
             return ReduceResult(state: next)
 
         case .disconnectThisDevice:
@@ -357,6 +402,8 @@ public struct ConnectionReducer: MviReducer {
             next.activeProfileId = next.profiles.first?.id
             next.health = nil
             next.devices = []
+            next.serverPush = nil
+            next.pushRegistration = .notRegistered
             return ReduceResult(state: next)
         }
     }

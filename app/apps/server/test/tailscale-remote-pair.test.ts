@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -729,6 +729,52 @@ describe("Network mobile pairing & Tailscale probe routes (integration)", () => 
     expect(exchanged.scope).toBe("mobile:standard");
   });
 
+  it("stores a biometric-bound device key from the pairing exchange, and refuses a malformed one without burning the code", async () => {
+    const harness = createRouteTestHarness({
+      probe: makeConnectedProbe(),
+      withTailscaleServe: true,
+    });
+    const authHeaders = { authorization: `Bearer ${INSTALL_TOKEN}` };
+    await harness.send("/api/network/tailscale/enable", {
+      method: "POST",
+      headers: authHeaders,
+      body: {},
+    });
+    const pairRes = await harness.send("/api/network/mobile-pair", {
+      method: "POST",
+      headers: authHeaders,
+      body: { scope: "mobile:standard" },
+    });
+    const pairBody = (await pairRes.json()) as MobilePairResponse;
+    const exchange = (biometricPublicKey: string) =>
+      harness.send("/api/auth/pair/exchange", {
+        method: "POST",
+        tailscaleIngress: true,
+        host: MAGIC_DNS,
+        headers: { origin: `https://${MAGIC_DNS}` },
+        body: {
+          code: pairBody.pairing?.code,
+          deviceLabel: "iPhone 16 Pro",
+          env: HOST_ID,
+          biometricPublicKey,
+        },
+      });
+
+    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey;
+    const rsaSpki = rsa.export({ format: "der", type: "spki" }).toString("base64");
+    expect((await exchange(rsaSpki)).status).toBe(400);
+    expect((await exchange("not-a-key!")).status).toBe(400);
+
+    const ec = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey;
+    const spki = ec.export({ format: "der", type: "spki" }).toString("base64");
+    const ok = await exchange(spki);
+    expect(ok.status).toBe(200);
+    const { sessionId } = (await ok.json()) as { sessionId: string };
+    expect(
+      harness.store.liveSessions().find((session) => session.id === sessionId)?.biometricPublicKey,
+    ).toBe(spki);
+  });
+
   it("authenticates minted mobile Bearer sessions through remoteGate on allowed routes + AG-UI SSE and fails closed on wrong host, denied paths, or readonly mutations", async () => {
     const dir = createTempDir();
     const store = new RemoteAccessStore(join(dir, "remote-access.json"));
@@ -1220,10 +1266,8 @@ describe("Network mobile pairing & Tailscale probe routes (integration)", () => 
           policyEpoch: 1,
         },
       });
-      expect(noBioRes.status).toBe(403);
-      expect(((await noBioRes.json()) as { error?: { code?: string } }).error?.code).toBe(
-        "biometric_verification_required",
-      );
+      // Issuing a ticket is harmless; the biometric gate is at dispatch (see bots-biometric-signing).
+      expect(noBioRes.status).toBe(201);
 
       const falseBioRes = await sendReq("/api/bots/tickets/issue", {
         method: "POST",
@@ -1238,10 +1282,7 @@ describe("Network mobile pairing & Tailscale probe routes (integration)", () => 
           biometricVerified: false,
         },
       });
-      expect(falseBioRes.status).toBe(403);
-      expect(((await falseBioRes.json()) as { error?: { code?: string } }).error?.code).toBe(
-        "biometric_verification_required",
-      );
+      expect(falseBioRes.status).toBe(201);
 
       const spoofedRes = await sendReq("/api/bots/tickets/issue", {
         method: "POST",

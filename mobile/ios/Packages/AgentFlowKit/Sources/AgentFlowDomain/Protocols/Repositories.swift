@@ -41,6 +41,8 @@ public protocol BotRepository: Sendable {
     func fetchDeliverables(botId: String) async throws -> [DeliverableReceipt]
     func fetchRunDiff(runId: String) async throws -> [DiffFile]
     func sendBotPrompt(botId: String, prompt: String) async throws -> String
+    /// Submits a bot-drawn form. The server answers with the pending approval it created.
+    func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission
 }
 
 public protocol InboxRepository: Sendable {
@@ -77,7 +79,10 @@ public protocol ProjectRepository: Sendable {
 public protocol EstopRepository: Sendable {
     func fetchEstopState() async throws -> EstopState
     func engageEstop(reason: String) async throws -> EstopState
-    func releaseEstop() async throws -> EstopState
+    /// Step 1 of a mobile release: a single-use challenge bound to this device and the E-Stop epoch.
+    func requestReleaseChallenge() async throws -> BiometricChallenge
+    /// `biometricSignature` is the base64 DER signature over the challenge's `signingPayload`.
+    func releaseEstop(challengeId: String, biometricSignature: String) async throws -> EstopState
 }
 
 public protocol BoardRepository: Sendable {
@@ -100,11 +105,21 @@ public protocol IncidentRepository: Sendable {
 public protocol EvidenceRepository: Sendable {
     func fetchEvidence(project: String, run: String, state: CardState, title: String, pullRequests: [RunPullRequest]) async throws -> RunEvidence
     func performAction(project: String, run: String, action: RunAction) async throws -> ActionResult
+    /// Image bytes for one visual artifact, already checked against the recorded SHA-256.
+    func fetchEvidenceImage(_ item: VisualEvidenceItem) async throws -> Data
 }
 
 public protocol DeviceRepository: Sendable {
-    func fetchDevices() async throws -> [PairedDevice]
-    func revokeDevice(id: String) async throws
+    func fetchDevices() async throws -> DeviceDirectory
+    /// A paired phone can only revoke itself; other devices are revoked on the desktop.
+    func revokeCurrentDevice() async throws
+    /// Registers this phone's biometric public key (base64 SPKI). The server refuses a second key.
+    func registerBiometricKey(publicKey: String) async throws
+}
+
+public protocol PushRegistrationRepository: Sendable {
+    /// Registers this device's APNs token with the connected Desk.
+    func registerApnsToken(_ token: String) async throws
 }
 
 public protocol ConnectionRepository: Sendable {
@@ -116,11 +131,49 @@ public protocol ConnectionRepository: Sendable {
     func checkHealth(profile: RemoteHostProfile) async throws -> ServerHealth
     func exchangePairing(
         payload: PairingPayload,
-        deviceLabel: String
+        deviceLabel: String,
+        biometricPublicKey: String?
     ) async throws -> (profile: RemoteHostProfile, bearerToken: String)
     func currentVpnStatus() async -> VpnInterfaceStatus
+    /// Unauthenticated host facts shown while the user compares hosts during pairing.
+    func fetchHostEnvironment(baseURL: URL) async throws -> HostEnvironment
 }
 
 public protocol BiometricAuthenticator: Sendable {
     func authenticate(reason: String) async -> Result<Void, DomainError>
+}
+
+/// A server challenge the biometric key must sign. `signingPayload` is signed byte for byte.
+public struct BiometricChallenge: Sendable, Equatable {
+    public let id: String
+    public let signingPayload: String
+
+    public init(id: String, signingPayload: String) {
+        self.id = id
+        self.signingPayload = signingPayload
+    }
+}
+
+/// The device's hardware-bound biometric key. The private key never leaves the secure hardware and
+/// is released only after a strong biometric; a signature is the proof the server accepts.
+public protocol BiometricSigner: Sendable {
+    /// Base64 X.509 SPKI of the existing key, or nil when none was created.
+    func existingPublicKey() -> String?
+    /// Returns the existing key or creates one. Throws when this device cannot hold such a key.
+    func createKeyIfNeeded() throws -> String
+    /// Shows the biometric prompt and signs the UTF-8 bytes of `payload`; returns base64 DER ECDSA.
+    func sign(payload: String, reason: String) async -> Result<String, DomainError>
+}
+
+/// Wraps a raw ANSI x9.63 P-256 public key into X.509 SubjectPublicKeyInfo DER.
+public enum P256SPKI {
+    private static let header: [UInt8] = [
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00
+    ]
+
+    public static func encode(x963 raw: Data) -> Data? {
+        guard raw.count == 65, raw.first == 0x04 else { return nil }
+        return Data(header) + raw
+    }
 }

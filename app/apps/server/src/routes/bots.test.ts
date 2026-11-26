@@ -661,10 +661,11 @@ describe("bots HTTP routes & actor boundaries", () => {
       });
       setRequestMobileSession(mobileIssueReq, { id: "mob-owner-1", scope: "mobile:standard" });
       const mobileIssueRes = await h.routes.request(mobileIssueReq, undefined, REMOTE_ENV);
-      expect(mobileIssueRes.status).toBe(403);
-      expect(((await mobileIssueRes.json()) as { error?: { code?: string } }).error?.code).toBe(
-        "biometric_verification_required",
-      );
+      // Issuing is harmless; the biometric gate is at dispatch (bots-biometric-signing.test.ts).
+      expect(mobileIssueRes.status).toBe(201);
+      expect(
+        ((await mobileIssueRes.json()) as { ticket: { channel: string } }).ticket.channel,
+      ).toBe("mobile");
 
       const issueSendRes = await h.routes.request(
         "/tickets/issue",

@@ -5,7 +5,11 @@ import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.AfActionRef
+import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.EvidenceImage
+import com.agentflow.mobile.core.model.GenUiSubmission
+import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.IncidentOverview
@@ -51,8 +55,36 @@ interface BotStreamRepository {
     fun observeBotStream(botId: String, runId: String? = null): Flow<AgUiStreamSignal>
 }
 
+/** What the host wants signed: a single-use challenge (60 s) bound to this device and a subject (ticket or E-Stop epoch). */
+data class BiometricChallenge(val id: String, val signingPayload: String)
+
+/** One biometric prompt that signs `payload` (the host's `signingPayload`) with the hardware-bound key. */
+class BiometricSignRequest(val title: String, val subtitle: String, val payload: String)
+
+interface BiometricSigner {
+    /** Base64 DER ECDSA signature. Fails when the prompt is cancelled or the key is missing or invalidated; nothing is signed then. */
+    suspend fun sign(request: BiometricSignRequest): Result<String>
+}
+
+/** The phone's biometric-bound signing key; the private half never leaves the secure hardware. */
+interface BiometricKeyProvider {
+    /** Base64 X.509 SPKI of the key, creating it if needed; null when this phone cannot make one (no strong biometric enrolled). */
+    fun publicKeyBase64(): String?
+}
+
+interface BiometricKeyRepository {
+    /** Creates the key, proves it with one biometric prompt, and registers it with the paired host. */
+    suspend fun register(): Result<Unit>
+}
+
 interface EstopRepository {
-    suspend fun setGlobalHalt(active: Boolean, reason: String): Result<EstopState>
+    suspend fun engage(reason: String): Result<EstopState>
+
+    /** Release step 1: the host's challenge for this device and the current E-Stop epoch. */
+    suspend fun requestReleaseChallenge(): Result<BiometricChallenge>
+
+    /** Release step 2: with the challenge signed by the biometric-bound key. */
+    suspend fun release(challengeId: String, signature: String, reason: String): Result<EstopState>
 }
 
 interface EvidenceRepository {
@@ -72,9 +104,28 @@ interface IncidentRepository {
     suspend fun load(): Result<IncidentOverview>
 }
 
-interface BotPromptRepository {
-    /** POST /api/bots/{botId}/runs. Returns the run id only after the server acknowledged the prompt. */
-    suspend fun sendBotPrompt(botId: String, prompt: String): Result<String?>
+interface GenUiRepository {
+    /** Submits a form block. The host answers with the pending approval it created; nothing is reported before that. */
+    suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission>
+}
+
+interface DeviceRepository {
+    suspend fun load(): Result<DeviceOverview>
+
+    /** Revokes this phone's own session on the host, then forgets the host profile locally. */
+    suspend fun revokeCurrent(): Result<Unit>
+}
+
+interface PushRegistrationRepository {
+    /** Registers an FCM token for this paired device. Returns whether the host can actually send pushes. */
+    suspend fun registerFcmToken(token: String): Result<Boolean>
+
+    suspend fun remove(): Result<Unit>
+}
+
+interface EvidenceImageRepository {
+    /** Fetches the image bytes with the session bearer and checks them against the recorded sha256. */
+    suspend fun load(visual: VisualEvidence): Result<EvidenceImage>
 }
 
 interface QuickInstructionRepository {

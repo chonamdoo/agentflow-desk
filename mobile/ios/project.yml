@@ -20,6 +20,14 @@ targets:
     platform: iOS
     sources:
       - path: AgentFlowApp
+    entitlements:
+      path: AgentFlowApp/AgentFlow.entitlements
+      properties:
+        aps-environment: development
+    attributes:
+      SystemCapabilities:
+        com.apple.Push:
+          enabled: 1
     info:
       path: AgentFlowApp/Info.plist
       properties:

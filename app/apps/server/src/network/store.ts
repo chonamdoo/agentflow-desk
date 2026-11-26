@@ -100,6 +100,7 @@ export class RemoteAccessStore {
     scope?: MobileScope;
     boundHost?: string;
     ttlDays?: number;
+    biometricPublicKey?: string;
   }): {
     token: string;
     session: RemoteSessionRecord;
@@ -117,6 +118,9 @@ export class RemoteAccessStore {
       expiresAt: new Date(now + ttlMs).toISOString(),
       ...(device.scope !== undefined ? { scope: device.scope } : {}),
       ...(device.boundHost !== undefined ? { boundHost: device.boundHost } : {}),
+      ...(device.biometricPublicKey !== undefined
+        ? { biometricPublicKey: device.biometricPublicKey }
+        : {}),
     };
     this.data = { ...this.data, sessions: [...this.liveSessions(), session] };
     this.save();
@@ -137,6 +141,19 @@ export class RemoteAccessStore {
       this.save();
     }
     return session;
+  }
+
+  /**
+   * Registers a device's biometric key once. A key that is already there is never replaced, so a
+   * stolen bearer cannot swap in its own; re-keying needs a desktop re-pair.
+   */
+  setBiometricKey(id: string, publicKey: string): "set" | "exists" | "unknown" {
+    const session = this.data.sessions.find((s) => s.id === id);
+    if (!session) return "unknown";
+    if (session.biometricPublicKey !== undefined) return "exists";
+    session.biometricPublicKey = publicKey;
+    this.save();
+    return "set";
   }
 
   /** Unexpired sessions, oldest first. */

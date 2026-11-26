@@ -85,10 +85,18 @@ const VALID_PAYLOADS = {
     bundleSha256: VALID_SHA256,
     updatedAt: NOW_ISO,
   },
+  "bot.genui_block": {
+    blockId: "blk-1",
+    botId: "bot-research-1",
+    runId: "run-1",
+    status: "open" as const,
+    content: { kind: "form", title: "Shop info", fields: [] },
+    updatedAt: NOW_ISO,
+  },
 } as const;
 
 describe("Bot Platform realtime WS event contracts", () => {
-  it("validates all 8 bot event types across payloads, BotRealtimeEvent, EventEnvelope, and WS messages", () => {
+  it("validates all 9 bot event types across payloads, BotRealtimeEvent, EventEnvelope, and WS messages", () => {
     expect(BOT_EVENT_TYPES).toEqual([
       "bot.updated",
       "bot.status_changed",
@@ -98,6 +106,7 @@ describe("Bot Platform realtime WS event contracts", () => {
       "bot.deliverable_sealed",
       "bot.workflow_updated",
       "bot.page_updated",
+      "bot.genui_block",
     ]);
 
     for (const type of BOT_EVENT_TYPES) {

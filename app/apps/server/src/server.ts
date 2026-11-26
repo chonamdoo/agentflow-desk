@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { CODEDEN_VERSION, type ServerLock } from "@codeden/contracts";
 import { ImageEngineRegistry } from "@codeden/providers";
 import { upgradeWebSocket } from "@hono/node-server";
+import { readAfVersion } from "./af/host-posture";
 import { projectionSnapshot } from "./af/projection-snapshot";
 import { presentAfDomainEvents } from "./af/realtime";
 import { createAfInboxBridge } from "./af/server-inbox";
@@ -31,6 +32,9 @@ import { createMcpHandler } from "./mcp/endpoint";
 import type { McpExtensionMethodHandler } from "./mcp/registry";
 import { getRequestMobileSession } from "./network/ingress";
 import { ensureHome } from "./paths";
+import { readPushConfig } from "./push/push-config";
+import { createPushSenders, PushDispatcher } from "./push/push-dispatcher";
+import { PushTokenStore } from "./push/push-store";
 import { createBotRealtimeBroadcaster } from "./realtime/bot-events";
 import { mountBrowserSockets } from "./realtime/browser-routes";
 import { WsHub } from "./realtime/hub";
@@ -405,8 +409,26 @@ async function startServerWithLock(
       onCloseSessionWs: (sessionId) => hub.closeSession(sessionId),
       onCloseAllMobileWs: () => hub.closeMobileSessions(),
     });
+  const pushStore = new PushTokenStore(database.client);
+  const pushSenders = createPushSenders(readPushConfig());
+  const push = new PushDispatcher({
+    db: database.client,
+    store: pushStore,
+    senders: pushSenders,
+    liveDeviceIds: () =>
+      new Set(
+        network.store
+          .liveSessions()
+          .filter((session) => session.scope !== undefined)
+          .map((session) => session.id),
+      ),
+    log,
+  });
+  const detachPush = pushSenders.length > 0 ? push.attach(botBroadcaster) : () => {};
   const api = createApi({
     services,
+    pushStore,
+    push,
     botDb: database.client,
     botRunDriver,
     botPlatform,
@@ -475,9 +497,13 @@ async function startServerWithLock(
     },
     testMode: af.testMode,
   });
-  app.get("/.well-known/afdesk/environment", async (c) =>
-    c.json(await tailscale.environmentInfo()),
-  );
+  app.get("/.well-known/afdesk/environment", async (c) => {
+    const afVersion = await readAfVersion(af.getMachineStateRoot);
+    return c.json({
+      ...(await tailscale.environmentInfo()),
+      ...(afVersion !== undefined ? { afVersion } : {}),
+    });
+  });
   app.route("/api/ag-ui", agUiRoutes({ db: database.client, broadcaster: botBroadcaster }));
   app.route("/api", api);
   const mcp = createMcpHandler({
@@ -603,6 +629,7 @@ async function startServerWithLock(
       await services.localStt.stop();
       await redetectorStopped;
       stopUpdateEvents();
+      detachPush();
       stopTerminalEvents();
       await runners.close({ stopHome: closeOpts.stopRunner });
       await afStopped;

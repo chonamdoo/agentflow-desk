@@ -156,4 +156,31 @@ class DeskMappersTest {
         assertFalse(overview.publishSupported)
         assertEquals(0, overview.unobservedCount)
     }
+
+    @Test
+    fun approvalSummaryFeedsDescriptorBoardCardAndKeepsAmount() {
+        val dto = com.agentflow.mobile.core.network.dto.BotApprovalDto(
+            approvalId = "apr_1", cardId = "apr:apr_1", botId = "bot-fin", botName = "Finance Recon", runId = "run_91c4",
+            actionId = "act-1", actionClass = "financial", payloadSha256 = "b".repeat(64), policyEpoch = 7,
+            createdAt = "2023-11-14T22:03:20Z", expiresAtMs = now + 5 * 60_000L,
+            summary = com.agentflow.mobile.core.network.dto.ApprovalSummaryDto(
+                tool = "pay.invoice", target = "Vendor A",
+                amount = com.agentflow.mobile.core.network.dto.ApprovalAmountDto(420000, "KRW", "₩420,000"),
+                actionClass = "financial", sha256 = "b".repeat(64), epoch = 7, botName = "Finance Recon", createdAt = now - 60_000L,
+            ),
+        )
+        val item = DeskMappers.mapApproval(dto, null)
+        assertEquals("pay.invoice", item.descriptor.toolName)
+        assertEquals("Vendor A", item.descriptor.target)
+        assertEquals("₩420,000", item.summary?.amount?.display)
+        assertEquals(420000L, item.summary?.amount?.minor)
+        val card = DeskMappers.mapBoard(null, listOf(item), now).single()
+        assertTrue(card.meta.startsWith("₩420,000 · "))
+        assertEquals("pay.invoice → Vendor A", card.title)
+
+        val plain = DeskMappers.mapApproval(dto.copy(summary = null), null)
+        assertNull(plain.summary)
+        assertEquals("act-1", plain.descriptor.toolName)
+        assertFalse(DeskMappers.mapBoard(null, listOf(plain), now).single().meta.contains("₩"))
+    }
 }

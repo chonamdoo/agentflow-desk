@@ -4,11 +4,22 @@ import androidx.lifecycle.ViewModel
 import android.os.Build
 import com.agentflow.mobile.core.model.ApprovalAlertPolicy
 import com.agentflow.mobile.core.model.BotApprovalItem
-import com.agentflow.mobile.core.model.GenUiFormPrompt
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.domain.mvi.FormSubmitState
-import com.agentflow.mobile.domain.repository.BotPromptRepository
+import com.agentflow.mobile.domain.repository.BiometricKeyRepository
+import com.agentflow.mobile.domain.repository.DeviceRepository
+import com.agentflow.mobile.domain.repository.EvidenceImageRepository
+import com.agentflow.mobile.domain.repository.GenUiRepository
+import com.agentflow.mobile.core.model.DeviceOverview
+import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.notification.ApprovalNotifier
+import com.agentflow.mobile.push.PushRegistrar
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.EvidenceDetail
@@ -86,6 +97,7 @@ class HomeViewModel @Inject constructor(
     private val notifier: OngoingStatusNotifier,
     private val approvalNotifier: ApprovalNotifier,
     private val devicePrefs: DevicePrefs,
+    private val pushRegistrar: PushRegistrar,
 ) : ViewModel() {
 
     private val mutableState = MutableStateFlow(HomeUiState())
@@ -107,6 +119,7 @@ class HomeViewModel @Inject constructor(
                     mutableState.value = mutableState.value.copy(snapshot = null, isLoading = false, errorMessage = null)
                     notifier.clear()
                 } else {
+                    viewModelScope.launch { pushRegistrar.sync() }
                     pollJob = viewModelScope.launch {
                         while (true) {
                             refreshNow()
@@ -191,37 +204,13 @@ class InboxViewModel @Inject constructor(
         mutableState.value = reduction.state
         reduction.effects.forEach { effect ->
             when (effect) {
-                is InboxUiEffect.ExecuteDecision -> submitDecision(
-                    item = effect.item,
-                    scope = effect.scope,
-                    rejectionReason = effect.rejectionReason,
-                    biometricVerified = effect.biometricVerified,
-                )
+                is InboxUiEffect.ExecuteDecision -> submitDecision(effect.item, effect.scope, effect.rejectionReason)
                 else -> effectChannel.trySend(effect)
             }
         }
     }
 
-    fun onBiometricCompleted(item: BotApprovalItem, scope: ApprovalScopeChoice, verified: Boolean) {
-        if (!verified) {
-            effectChannel.trySend(InboxUiEffect.ShowMessage("지문 인증을 마치지 못해 승인을 보내지 않았습니다. 지문이 등록돼 있어야 합니다.", isRefusal = true))
-            return
-        }
-        dispatch(InboxUiIntent.DecisionSubmitted(item.approvalId))
-        submitDecision(
-            item = item,
-            scope = scope,
-            rejectionReason = mutableState.value.rejectDraftById[item.approvalId],
-            biometricVerified = true,
-        )
-    }
-
-    private fun submitDecision(
-        item: BotApprovalItem,
-        scope: ApprovalScopeChoice,
-        rejectionReason: String?,
-        biometricVerified: Boolean,
-    ) {
+    private fun submitDecision(item: BotApprovalItem, scope: ApprovalScopeChoice, rejectionReason: String?) {
         viewModelScope.launch {
             resolveApproval(
                 item = item,
@@ -229,7 +218,6 @@ class InboxViewModel @Inject constructor(
                     approvalId = item.approvalId,
                     scope = scope,
                     rejectionReason = rejectionReason,
-                    biometricVerified = biometricVerified,
                     cardId = item.cardId.ifBlank { "apr:${item.approvalId}" },
                     payloadSha256 = item.descriptor.payloadSha256,
                     policyEpoch = item.descriptor.policyEpoch,
@@ -249,25 +237,32 @@ class InboxViewModel @Inject constructor(
 @HiltViewModel
 class BotLiveViewModel @Inject constructor(
     private val observeBotLiveRun: ObserveBotLiveRunUseCase,
-    private val botPrompts: BotPromptRepository,
+    private val genUi: GenUiRepository,
 ) : ViewModel() {
 
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
 
+    private val submittedChannel = Channel<String>(Channel.BUFFERED)
+
+    /** Ids of approvals the host created from a submitted form; the shell refreshes the board when one arrives. */
+    val submittedApprovals: Flow<String> = submittedChannel.receiveAsFlow()
+
     private val mutableForms = MutableStateFlow<Map<String, FormSubmitState>>(emptyMap())
     val formStates: StateFlow<Map<String, FormSubmitState>> = mutableForms.asStateFlow()
 
-    /** Sends the filled form to the bot's run verb. 접수 is reported only after the server acknowledged it. */
+    /** Submits the filled form to the host. 접수 is reported only after the host created the approval. */
     fun submitForm(botId: String, block: GenUiGateResult.Allowed, values: Map<String, String>) {
         if (mutableForms.value[block.id] is FormSubmitState.Submitting) return
         mutableForms.value = mutableForms.value + (block.id to FormSubmitState.Submitting)
-        val prompt = GenUiFormPrompt.compose(block.title, block.payload.fields, values)
+        val submitted = block.payload.fields.associate { field -> field.id to (values[field.id] ?: field.value).trim() }
+            .filterValues { it.isNotEmpty() }
         viewModelScope.launch {
-            botPrompts.sendBotPrompt(botId, prompt)
+            genUi.submit(botId, block.blockId, submitted)
                 .onSuccess {
-                    mutableForms.value = mutableForms.value + (block.id to FormSubmitState.Accepted(it))
-                    effectChannel.trySend("접수했습니다")
+                    mutableForms.value = mutableForms.value + (block.id to FormSubmitState.Accepted(it.approvalId))
+                    submittedChannel.trySend(it.approvalId)
+                    effectChannel.trySend("접수했습니다 · 승인 카드로 올라갔습니다")
                 }
                 .onFailure {
                     val message = it.message ?: "봇에 보내지 못했습니다"
@@ -477,46 +472,31 @@ class GlobalHaltViewModel @Inject constructor(
     fun engageGlobalHalt() {
         mutableState.value = GlobalHaltReducer.reduce(mutableState.value, GlobalHaltUiIntent.SubmitStarted).state
         viewModelScope.launch {
-            toggleGlobalHalt(
-                currentlyActive = false,
-                releaseStepOneConfirmed = false,
-                biometricVerified = false,
-                reason = "mobile_global_estop",
-            ).onSuccess { next ->
-                syncFromSnapshot(next)
-            }.onFailure { error ->
-                mutableState.value = GlobalHaltReducer.reduce(
-                    mutableState.value,
-                    GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 정지 요청 실패"),
-                ).state
-            }
+            toggleGlobalHalt.engage("mobile_global_estop")
+                .onSuccess { next -> syncFromSnapshot(next) }
+                .onFailure { error ->
+                    mutableState.value = GlobalHaltReducer.reduce(
+                        mutableState.value,
+                        GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 정지 요청 실패"),
+                    ).state
+                }
         }
     }
 
-    fun completeBiometricRelease(verified: Boolean) {
-        if (!verified) {
-            mutableState.value = GlobalHaltReducer.reduce(
-                mutableState.value,
-                GlobalHaltUiIntent.SubmitFailed("지문 인증을 마치지 못해 전체 정지를 유지합니다"),
-            ).state
-            return
-        }
+    /** Release: the host's challenge, one biometric prompt that signs it, then the release request. */
+    fun release() {
         val current = mutableState.value
+        if (current.isSubmitting) return
         mutableState.value = GlobalHaltReducer.reduce(current, GlobalHaltUiIntent.SubmitStarted).state
         viewModelScope.launch {
-            toggleGlobalHalt(
-                currentlyActive = true,
-                releaseStepOneConfirmed = current.releaseStepOneConfirmed,
-                biometricVerified = true,
-                reason = "mobile_estop_release",
-            ).onSuccess { next ->
-                syncFromSnapshot(next)
-            }.onFailure { error ->
-                mutableState.value = GlobalHaltReducer.reduce(
-                    mutableState.value,
-                    GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 정지 해제 거부"),
-                ).state
-            }
+            toggleGlobalHalt.release(current.releaseStepOneConfirmed, "전체 정지 해제 (2단계)", "mobile_estop_release")
+                .onSuccess { next -> syncFromSnapshot(next) }
+                .onFailure { error ->
+                    mutableState.value = GlobalHaltReducer.reduce(
+                        mutableState.value,
+                        GlobalHaltUiIntent.SubmitFailed(error.message ?: "전체 정지 해제 거부"),
+                    ).state
+                }
         }
     }
 }
@@ -540,7 +520,15 @@ class NotificationsViewModel @Inject constructor(
 class EvidenceViewModel @Inject constructor(
     private val evidenceRepository: EvidenceRepository,
     private val afActionRepository: AfActionRepository,
+    private val imageRepository: EvidenceImageRepository,
 ) : ViewModel() {
+
+    sealed interface ImageState {
+        data object Loading : ImageState
+        /** `sha256` is what this phone computed over the received bytes; it equals the recorded hash, or the image is not shown. */
+        data class Loaded(val bitmap: ImageBitmap, val sha256: String) : ImageState
+        data class Failed(val message: String) : ImageState
+    }
 
     data class State(
         val detail: Loadable<EvidenceDetail> = Loadable.Idle,
@@ -548,6 +536,7 @@ class EvidenceViewModel @Inject constructor(
         val action: ActionButtonState = ActionButtonState.Idle,
         /** Diff and evidence open only after a biometric check on this device. */
         val unlockedRunId: String? = null,
+        val images: Map<String, ImageState> = emptyMap(),
     )
 
     private val mutableState = MutableStateFlow(State())
@@ -569,6 +558,44 @@ class EvidenceViewModel @Inject constructor(
                     mutableState.value = mutableState.value.copy(detail = Loadable.Failed(it.message ?: "증거를 불러오지 못했습니다"))
                 }
         }
+    }
+
+    /** Loads one visual-evidence image through the authenticated API; skipped when it is already loading or loaded. */
+    fun loadImage(visual: VisualEvidence) {
+        val key = visual.artifactId
+        if (mutableState.value.images[key] != null) return
+        setImage(key, ImageState.Loading)
+        viewModelScope.launch {
+            val result = imageRepository.load(visual)
+            val next = result.fold(
+                onSuccess = { image ->
+                    if (!image.matchesRecorded) {
+                        ImageState.Failed("받은 파일의 sha256이 기록된 값과 달라 표시하지 않습니다")
+                    } else {
+                        val bitmap = withContext(Dispatchers.Default) { decodeBounded(image.bytes) }
+                        if (bitmap == null) ImageState.Failed("이미지를 해석하지 못했습니다") else ImageState.Loaded(bitmap.asImageBitmap(), image.sha256)
+                    }
+                },
+                onFailure = { ImageState.Failed(it.message ?: "이미지를 불러오지 못했습니다") },
+            )
+            setImage(key, next)
+        }
+    }
+
+    private fun setImage(key: String, value: ImageState) {
+        mutableState.value = mutableState.value.copy(images = mutableState.value.images + (key to value))
+    }
+
+    private fun decodeBounded(bytes: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > MAX_IMAGE_EDGE || bounds.outHeight / sample > MAX_IMAGE_EDGE) sample *= 2
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
+    private companion object {
+        const val MAX_IMAGE_EDGE = 1600
     }
 
     fun setMode(mode: DiffMode) {
@@ -594,6 +621,48 @@ class EvidenceViewModel @Inject constructor(
                     val message = it.message ?: "전송 오류"
                     mutableState.value = mutableState.value.copy(action = ActionButtonReducer.failure(message))
                 }
+        }
+    }
+}
+
+@HiltViewModel
+class DevicesViewModel @Inject constructor(
+    private val deviceRepository: DeviceRepository,
+    private val biometricKeys: BiometricKeyRepository,
+) : ViewModel() {
+    private val mutableState = MutableStateFlow<Loadable<DeviceOverview>>(Loadable.Idle)
+    val state: StateFlow<Loadable<DeviceOverview>> = mutableState.asStateFlow()
+
+    private val effectChannel = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = effectChannel.receiveAsFlow()
+
+    fun load() {
+        mutableState.value = Loadable.Loading
+        viewModelScope.launch {
+            deviceRepository.load()
+                .onSuccess { mutableState.value = Loadable.Loaded(it) }
+                .onFailure { mutableState.value = Loadable.Failed(it.message ?: "기기 목록을 불러오지 못했습니다") }
+        }
+    }
+
+    /** Creates the hardware key, proves it with one prompt and registers it; the list is re-read so 등록됨 comes from the host. */
+    fun registerBiometricKey() {
+        viewModelScope.launch {
+            biometricKeys.register()
+                .onSuccess { effectChannel.trySend("지문 인증 키를 등록했습니다"); load() }
+                .onFailure { effectChannel.trySend(it.message ?: "지문 인증 키를 등록하지 못했습니다"); load() }
+        }
+    }
+
+    /** Revokes only this phone's own session; other devices are revoked on the desktop. */
+    fun revokeCurrent() {
+        viewModelScope.launch {
+            deviceRepository.revokeCurrent()
+                .onSuccess {
+                    mutableState.value = Loadable.Idle
+                    effectChannel.trySend("이 기기의 연결을 해제했습니다")
+                }
+                .onFailure { effectChannel.trySend(it.message ?: "연결을 해제하지 못했습니다") }
         }
     }
 }

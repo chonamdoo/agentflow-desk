@@ -4,7 +4,11 @@ import com.agentflow.mobile.data.repository.AfActionRepositoryImpl
 import com.agentflow.mobile.data.repository.ApprovalRepositoryImpl
 import com.agentflow.mobile.data.repository.EvidenceRepositoryImpl
 import com.agentflow.mobile.data.repository.IncidentRepositoryImpl
-import com.agentflow.mobile.data.repository.BotPromptRepositoryImpl
+import com.agentflow.mobile.data.repository.BiometricKeyRepositoryImpl
+import com.agentflow.mobile.data.repository.DeviceRepositoryImpl
+import com.agentflow.mobile.data.repository.EvidenceImageRepositoryImpl
+import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
+import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
 import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsNotificationReadStore
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
@@ -17,7 +21,11 @@ import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
 import com.agentflow.mobile.domain.repository.IncidentRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
-import com.agentflow.mobile.domain.repository.BotPromptRepository
+import com.agentflow.mobile.domain.repository.BiometricKeyRepository
+import com.agentflow.mobile.domain.repository.DeviceRepository
+import com.agentflow.mobile.domain.repository.EvidenceImageRepository
+import com.agentflow.mobile.domain.repository.GenUiRepository
+import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.UsageRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
@@ -86,7 +94,23 @@ abstract class DataModule {
 
     @Binds
     @Singleton
-    abstract fun bindBotPromptRepository(impl: BotPromptRepositoryImpl): BotPromptRepository
+    abstract fun bindGenUiRepository(impl: GenUiRepositoryImpl): GenUiRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindBiometricKeyRepository(impl: BiometricKeyRepositoryImpl): BiometricKeyRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindDeviceRepository(impl: DeviceRepositoryImpl): DeviceRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindPushRegistrationRepository(impl: PushRegistrationRepositoryImpl): PushRegistrationRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindEvidenceImageRepository(impl: EvidenceImageRepositoryImpl): EvidenceImageRepository
 
     @Binds
     @Singleton

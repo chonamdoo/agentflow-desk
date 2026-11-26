@@ -138,7 +138,7 @@ public struct BotsState: Sendable, Equatable {
     public var diffFiles: [DiffFile]
     /// Runs the server accepted for a prompt, by bot; the transcript only changes via the stream.
     public var queuedRunIds: [String: String]
-    /// Form submissions (keyed by the submission tag) the server accepted, with the run id it returned.
+    /// Form submissions (keyed by GenUI block id) the server accepted, with the approval id it created.
     public var acceptedSubmissions: [String: String]
     /// Form submissions the server refused or that failed in transit, with the reason.
     public var failedSubmissions: [String: String]
@@ -188,9 +188,12 @@ public enum BotsIntent: Sendable, Equatable {
     case selectBot(String)
     case deliverablesLoaded([DeliverableReceipt])
     case diffLoaded([DiffFile])
-    case sendPrompt(botId: String, prompt: String, tag: String? = nil)
-    case promptQueued(botId: String, runId: String, tag: String? = nil)
-    case promptFailed(botId: String, message: String, tag: String? = nil)
+    case sendPrompt(botId: String, prompt: String)
+    case promptQueued(botId: String, runId: String)
+    case promptFailed(botId: String, message: String)
+    case submitGenUi(botId: String, blockId: String, values: [String: String])
+    case genUiSubmitted(GenUiSubmission)
+    case genUiFailed(blockId: String, message: String)
     case roomsLoaded([RoomSummary])
     case detailFailed(String)
 }
@@ -200,7 +203,8 @@ public enum BotsEffect: Sendable, Equatable {
     case fetchRooms
     case fetchDeliverables(botId: String)
     case fetchRunDiff(runId: String)
-    case dispatchPrompt(botId: String, prompt: String, tag: String? = nil)
+    case dispatchPrompt(botId: String, prompt: String)
+    case submitGenUi(botId: String, blockId: String, values: [String: String])
 }
 
 public struct BotsReducer: MviReducer {
@@ -241,33 +245,36 @@ public struct BotsReducer: MviReducer {
             next.diffFiles = files
             return ReduceResult(state: next)
 
-        case .sendPrompt(let botId, let prompt, let tag):
+        case .sendPrompt(let botId, let prompt):
             let cleaned = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { return ReduceResult(state: next) }
-            if let tag {
-                guard !next.pendingSubmissions.contains(tag) else { return ReduceResult(state: next) }
-                next.pendingSubmissions.insert(tag)
-                next.failedSubmissions[tag] = nil
-            } else {
-                next.promptErrors[botId] = nil
-            }
-            return ReduceResult(state: next, effects: [.dispatchPrompt(botId: botId, prompt: cleaned, tag: tag)])
+            next.promptErrors[botId] = nil
+            return ReduceResult(state: next, effects: [.dispatchPrompt(botId: botId, prompt: cleaned)])
 
-        case .promptQueued(let botId, let runId, let tag):
+        case .promptQueued(let botId, let runId):
             next.queuedRunIds[botId] = runId
-            if let tag {
-                next.pendingSubmissions.remove(tag)
-                next.acceptedSubmissions[tag] = runId
-            }
             return ReduceResult(state: next, effects: [.fetchBots])
 
-        case .promptFailed(let botId, let message, let tag):
-            if let tag {
-                next.pendingSubmissions.remove(tag)
-                next.failedSubmissions[tag] = message
-            } else {
-                next.promptErrors[botId] = message
+        case .promptFailed(let botId, let message):
+            next.promptErrors[botId] = message
+            return ReduceResult(state: next)
+
+        case .submitGenUi(let botId, let blockId, let values):
+            guard !next.pendingSubmissions.contains(blockId), next.acceptedSubmissions[blockId] == nil else {
+                return ReduceResult(state: next)
             }
+            next.pendingSubmissions.insert(blockId)
+            next.failedSubmissions[blockId] = nil
+            return ReduceResult(state: next, effects: [.submitGenUi(botId: botId, blockId: blockId, values: values)])
+
+        case .genUiSubmitted(let submission):
+            next.pendingSubmissions.remove(submission.blockId)
+            next.acceptedSubmissions[submission.blockId] = submission.approvalId
+            return ReduceResult(state: next, effects: [.fetchBots])
+
+        case .genUiFailed(let blockId, let message):
+            next.pendingSubmissions.remove(blockId)
+            next.failedSubmissions[blockId] = message
             return ReduceResult(state: next)
 
         case .detailFailed(let message):

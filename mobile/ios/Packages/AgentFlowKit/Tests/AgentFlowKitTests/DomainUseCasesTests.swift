@@ -17,6 +17,22 @@ private final class StubBiometrics: BiometricAuthenticator, @unchecked Sendable 
     }
 }
 
+final class StubSigner: BiometricSigner, @unchecked Sendable {
+    private let result: Result<String, DomainError>
+    private(set) var signedPayloads: [String] = []
+    private(set) var reasons: [String] = []
+
+    init(result: Result<String, DomainError> = .success("c2ln")) { self.result = result }
+
+    func existingPublicKey() -> String? { "a2V5" }
+    func createKeyIfNeeded() throws -> String { "a2V5" }
+    func sign(payload: String, reason: String) async -> Result<String, DomainError> {
+        signedPayloads.append(payload)
+        reasons.append(reason)
+        return result
+    }
+}
+
 private final class StubInboxRepository: InboxRepository, @unchecked Sendable {
     var items: [ApprovalRequest] = []
     private(set) var lastSubmittedBiometric: Bool?
@@ -51,7 +67,18 @@ private final class StubEstopRepository: EstopRepository, @unchecked Sendable {
         return current
     }
 
-    func releaseEstop() async throws -> EstopState {
+    private(set) var challengesRequested = 0
+    private(set) var releasedWith: String?
+    private(set) var releasedSignature: String?
+
+    func requestReleaseChallenge() async throws -> BiometricChallenge {
+        challengesRequested += 1
+        return BiometricChallenge(id: "rc_\(challengesRequested)", signingPayload: "agentflow-bio-v1\nrc_\(challengesRequested)\nestop-release:3\n-")
+    }
+
+    func releaseEstop(challengeId: String, biometricSignature: String) async throws -> EstopState {
+        releasedWith = challengeId
+        releasedSignature = biometricSignature
         current = EstopState(active: false, estopEpoch: current.estopEpoch + 1, reason: nil)
         return current
     }
@@ -94,7 +121,8 @@ private actor StubConnectionRepository: ConnectionRepository {
 
     func exchangePairing(
         payload: PairingPayload,
-        deviceLabel: String
+        deviceLabel: String,
+        biometricPublicKey: String?
     ) async throws -> (profile: RemoteHostProfile, bearerToken: String) {
         let profile = RemoteHostProfile(
             id: payload.canonicalProfileId,
@@ -108,6 +136,10 @@ private actor StubConnectionRepository: ConnectionRepository {
 
     func currentVpnStatus() async -> VpnInterfaceStatus {
         VpnInterfaceStatus(isConnected: true, hasUtunInterface: true, tailscaleIPv4: "100.72.1.5", interfaceNames: ["utun4"])
+    }
+
+    func fetchHostEnvironment(baseURL: URL) async throws -> HostEnvironment {
+        HostEnvironment(environmentId: "env-1", serverVersion: "0.7.10", afVersion: "1.97.0")
     }
 }
 
@@ -192,14 +224,11 @@ final class DomainUseCasesTests: XCTestCase {
         let failingBio = StubBiometrics(result: .failure(.biometricFailed("Cancelled")))
         let failingUseCase = ResolveApprovalUseCase(repository: repo, biometrics: failingBio, now: { now })
 
-        do {
-            _ = try await failingUseCase.execute(approval: financial, decision: .approve)
-            XCTFail("Expected biometric failure to block financial approval")
-        } catch let error as DomainError {
-            XCTAssertEqual(error, .biometricFailed("Cancelled"))
-        }
-        XCTAssertEqual(failingBio.callCount, 1)
-        XCTAssertNil(repo.lastSubmittedBiometric)
+        // A financial bot approve is proven by the hardware-key signature the repository collects
+        // after the server challenge, so the use case itself shows no second Face ID prompt.
+        _ = try await failingUseCase.execute(approval: financial, decision: .approve)
+        XCTAssertEqual(failingBio.callCount, 0)
+        XCTAssertEqual(repo.lastSubmittedBiometric, false)
 
         do {
             _ = try await failingUseCase.execute(approval: standardSendBot, decision: .approve)
@@ -207,24 +236,18 @@ final class DomainUseCasesTests: XCTestCase {
         } catch let error as DomainError {
             XCTAssertEqual(error, .biometricFailed("Cancelled"))
         }
-        XCTAssertEqual(failingBio.callCount, 2)
-        XCTAssertNil(repo.lastSubmittedBiometric)
+        XCTAssertEqual(failingBio.callCount, 1)
 
         let inboxDenyOutcome = try await failingUseCase.execute(approval: inboxItem, decision: .deny)
         XCTAssertTrue(inboxDenyOutcome.acceptedByServer)
-        XCTAssertEqual(failingBio.callCount, 2)
+        XCTAssertEqual(failingBio.callCount, 1)
         XCTAssertEqual(repo.lastSubmittedBiometric, false)
 
         let passingBio = StubBiometrics(result: .success(()))
         let passingUseCase = ResolveApprovalUseCase(repository: repo, biometrics: passingBio, now: { now })
-        let approveOutcome = try await passingUseCase.execute(approval: financial, decision: .approve)
-        XCTAssertTrue(approveOutcome.acceptedByServer)
-        XCTAssertEqual(passingBio.callCount, 1)
-        XCTAssertEqual(repo.lastSubmittedBiometric, true)
-
         let sendOutcome = try await passingUseCase.execute(approval: standardSendBot, decision: .approve)
         XCTAssertTrue(sendOutcome.acceptedByServer)
-        XCTAssertEqual(passingBio.callCount, 2)
+        XCTAssertEqual(passingBio.callCount, 1)
         XCTAssertEqual(repo.lastSubmittedBiometric, true)
 
         let expiredUseCase = ResolveApprovalUseCase(
@@ -242,15 +265,15 @@ final class DomainUseCasesTests: XCTestCase {
 
     func testGlobalHaltUseCaseAndPairingUseCase() async throws {
         let estopRepo = StubEstopRepository()
-        let bio = StubBiometrics(result: .success(()))
-        let halt = GlobalHaltUseCase(repository: estopRepo, biometrics: bio)
+        let signer = StubSigner()
+        let halt = GlobalHaltUseCase(repository: estopRepo, signer: signer)
 
         let engaged = try await halt.engage(reason: "Suspicious egress")
         XCTAssertTrue(engaged.active)
         XCTAssertEqual(engaged.estopEpoch, 1)
 
-        let deniedBio = StubBiometrics(result: .failure(.biometricFailed("취소됨")))
-        let deniedHalt = GlobalHaltUseCase(repository: estopRepo, biometrics: deniedBio)
+        let deniedSigner = StubSigner(result: .failure(.biometricFailed("취소됨")))
+        let deniedHalt = GlobalHaltUseCase(repository: estopRepo, signer: deniedSigner)
         do {
             _ = try await deniedHalt.release()
             XCTFail("Face ID가 거절되면 해제하지 않아야 합니다")
@@ -258,10 +281,15 @@ final class DomainUseCasesTests: XCTestCase {
             XCTAssertEqual(error, .biometricFailed("취소됨"))
         }
         XCTAssertTrue(estopRepo.current.active)
+        XCTAssertNil(estopRepo.releasedWith, "Face ID가 거절되면 해제 요청이 나가면 안 됩니다")
+        XCTAssertEqual(estopRepo.challengesRequested, 1)
 
         let released = try await halt.release()
         XCTAssertFalse(released.active)
-        XCTAssertEqual(bio.callCount, 1)
+        XCTAssertEqual(signer.signedPayloads, ["agentflow-bio-v1\nrc_2\nestop-release:3\n-"])
+        XCTAssertEqual(estopRepo.challengesRequested, 2)
+        XCTAssertEqual(estopRepo.releasedWith, "rc_2")
+        XCTAssertEqual(estopRepo.releasedSignature, "c2ln")
 
         let connRepo = StubConnectionRepository()
         let pair = PairRemoteHostUseCase(repository: connRepo)
