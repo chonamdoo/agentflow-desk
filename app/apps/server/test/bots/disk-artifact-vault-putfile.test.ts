@@ -1,0 +1,105 @@
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createDiskArtifactVault } from "../../src/bots/p45-wiring/adapters";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("DiskArtifactVault putFile", () => {
+  it("streams and atomically commits temp file into content-addressed vault path", async () => {
+    const homeDir = makeTempDir("af-vault-home-");
+    const stageDir = makeTempDir("af-vault-stage-");
+    const vault = createDiskArtifactVault(homeDir);
+
+    const payload = Buffer.alloc(256 * 1024);
+    for (let i = 0; i < payload.length; i += 1) {
+      payload[i] = i & 0xff;
+    }
+    const expectedSha = createHash("sha256").update(payload).digest("hex");
+    const tmpPath = join(stageDir, "media-output.mp4");
+    writeFileSync(tmpPath, payload);
+
+    const result = await vault.putFile(tmpPath, expectedSha);
+    expect(result.vaultRef).toBe(`sha256:${expectedSha}`);
+    expect(result.sha256).toBe(expectedSha);
+    expect(result.bytes).toBe(payload.length);
+    expect(result.path).toBe(join(homeDir, "deliverables", "sha256", expectedSha));
+    expect(existsSync(result.path)).toBe(true);
+    expect(existsSync(tmpPath)).toBe(false);
+
+    const fetched = vault.get(result.vaultRef);
+    expect(fetched).not.toBeNull();
+    expect(fetched?.sha256).toBe(expectedSha);
+    expect(fetched?.bytes).toEqual(payload);
+
+    const duplicateTmpPath = join(stageDir, "media-output-dup.mp4");
+    writeFileSync(duplicateTmpPath, payload);
+    const dedupResult = await vault.putFile(duplicateTmpPath, expectedSha);
+    expect(dedupResult).toEqual(result);
+    expect(existsSync(duplicateTmpPath)).toBe(false);
+    expect(readFileSync(result.path)).toEqual(payload);
+  });
+
+  it("rejects sha256 mismatch without committing anything to the vault", async () => {
+    const homeDir = makeTempDir("af-vault-home-");
+    const stageDir = makeTempDir("af-vault-stage-");
+    const vault = createDiskArtifactVault(homeDir);
+
+    const payload = Buffer.from("actual-streamed-media-content");
+    const actualSha = createHash("sha256").update(payload).digest("hex");
+    const wrongSha = "0".repeat(64);
+    const tmpPath = join(stageDir, "mismatched.bin");
+    writeFileSync(tmpPath, payload);
+
+    await expect(vault.putFile(tmpPath, wrongSha)).rejects.toThrow(/sha256 mismatch/i);
+
+    const vaultDir = join(homeDir, "deliverables", "sha256");
+    expect(readdirSync(vaultDir)).toEqual([]);
+    expect(vault.get(`sha256:${actualSha}`)).toBeNull();
+    expect(vault.get(`sha256:${wrongSha}`)).toBeNull();
+  });
+
+  it("rejects invalid expectedSha256 format and symlink inputs while preserving put/get behavior", async () => {
+    const homeDir = makeTempDir("af-vault-home-");
+    const stageDir = makeTempDir("af-vault-stage-");
+    const vault = createDiskArtifactVault(homeDir);
+
+    const realFile = join(stageDir, "real.bin");
+    const linkFile = join(stageDir, "link.bin");
+    writeFileSync(realFile, "hello-vault");
+    symlinkSync(realFile, linkFile);
+
+    await expect(vault.putFile(realFile, "not-a-sha256")).rejects.toThrow(/expectedSha256/i);
+    await expect(vault.putFile(linkFile)).rejects.toThrow(/non-symlink/i);
+
+    const stored = vault.put("legacy-put-content");
+    expect(vault.get(stored.vaultRef)?.sha256).toBe(stored.sha256);
+    expect(vault.get(stored.vaultRef)?.bytes.toString("utf8")).toBe("legacy-put-content");
+
+    writeFileSync(join(homeDir, "deliverables", "sha256", stored.sha256), "tampered");
+    expect(vault.get(stored.vaultRef)).toBeNull();
+  });
+});
