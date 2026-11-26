@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { extname, join, relative, resolve } from "node:path";
+import { extname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 let cachedParseSync = null;
@@ -122,6 +122,19 @@ const AF_LEDGER_EXACT_TOKENS = new Set([
 
 const AF_LEDGER_FRAGMENT_RE =
   /(?:^|[\\/])\.?agent-flow(?:[\\/]|$)|(?:^|[\\/])(?:ledger\.jsonl|control\.jsonl|abort\.intent|tools\.lock\.json|run\.lock)(?:$|[\\/])/i;
+
+const QA_BOUNDARY_PREFIXES = ["apps/server/src/qa/", "apps/server/src/qa-evidence/"];
+const AF_SERVER_SRC_PREFIX = "apps/server/src/af/";
+const QA_ALLOWED_AF_SUBPATHS = new Set([
+  "projection-db",
+  "projection-git",
+  "projection-snapshot",
+  "projection-sqlite",
+  "projection-store",
+  "projection-types",
+  "projection-validate",
+]);
+const STRIP_MODULE_EXT_RE = /\.(?:[cm]?ts|[cm]?js|tsx|jsx)$/i;
 
 const TEST_ROOT_NAMES = new Set(["it", "test", "describe", "suite", "context", "specify"]);
 const FOCUSED_TEST_IDENTIFIERS = new Set(["fit", "fdescribe"]);
@@ -855,6 +868,109 @@ export function scanDirectAfLedgerWrites(source, relPosix, parsed = null) {
   return violations;
 }
 
+function isQaBoundaryFile(relPosix) {
+  return QA_BOUNDARY_PREFIXES.some((prefix) => relPosix.startsWith(prefix));
+}
+
+function staticStringValue(rawNode) {
+  const node = unwrapExpr(rawNode);
+  if (!node) return null;
+  if (node.type === "Literal" && typeof node.value === "string") return node.value;
+  if (
+    node.type === "TemplateLiteral" &&
+    node.expressions.length === 0 &&
+    node.quasis.length === 1
+  ) {
+    return node.quasis[0]?.value?.cooked ?? node.quasis[0]?.value?.raw ?? null;
+  }
+  if (node.type === "BinaryExpression" && node.operator === "+") {
+    const left = staticStringValue(node.left);
+    const right = staticStringValue(node.right);
+    if (left !== null && right !== null) return left + right;
+  }
+  return null;
+}
+
+function resolveAfSubpath(specifier, relPosix) {
+  const cleaned = specifier
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/[?#].*$/, "");
+  if (!cleaned) return null;
+
+  let normalized;
+  if (cleaned.startsWith(".")) {
+    normalized = posix.normalize(posix.join(posix.dirname(relPosix), cleaned));
+  } else if (cleaned.startsWith(AF_SERVER_SRC_PREFIX) || cleaned === "apps/server/src/af") {
+    normalized = posix.normalize(cleaned);
+  } else if (cleaned.startsWith("af/") || cleaned === "af") {
+    normalized = posix.normalize(`${AF_SERVER_SRC_PREFIX}${cleaned.slice(2).replace(/^\//, "")}`);
+  } else {
+    return null;
+  }
+
+  const withoutExt = normalized
+    .replace(/\/+$/, "")
+    .replace(STRIP_MODULE_EXT_RE, "")
+    .replace(/\/index$/, "");
+  if (withoutExt === "apps/server/src/af") return "";
+  if (!withoutExt.startsWith(AF_SERVER_SRC_PREFIX)) return null;
+  return withoutExt.slice(AF_SERVER_SRC_PREFIX.length);
+}
+
+function isForbiddenQaAfSpecifier(specifier, relPosix) {
+  const afSubpath = resolveAfSubpath(specifier, relPosix);
+  if (afSubpath === null) return false;
+  return !QA_ALLOWED_AF_SUBPATHS.has(afSubpath);
+}
+
+export function scanQaAfImports(source, relPosix, parsed = null) {
+  if (!isQaBoundaryFile(relPosix)) return [];
+  const ast = parsed ?? parseSourceAst(source, relPosix);
+  const violations = [];
+
+  const checkSpecifier = (specifier, node) => {
+    if (typeof specifier !== "string") return;
+    if (!isForbiddenQaAfSpecifier(specifier, relPosix)) return;
+    violations.push({
+      rule: "no-af-import-from-qa",
+      file: relPosix,
+      line: lineNumberAt(source, node.start ?? 0),
+      call: specifier,
+    });
+  };
+
+  walkEstree(ast.program, (node) => {
+    if (
+      node.type === "ImportDeclaration" ||
+      node.type === "ExportNamedDeclaration" ||
+      node.type === "ExportAllDeclaration"
+    ) {
+      checkSpecifier(node.source?.value, node);
+      return;
+    }
+    if (node.type === "ImportExpression") {
+      checkSpecifier(staticStringValue(node.source), node);
+      return;
+    }
+    if (
+      node.type === "TSImportEqualsDeclaration" &&
+      node.moduleReference?.type === "TSExternalModuleReference"
+    ) {
+      checkSpecifier(node.moduleReference.expression?.value, node);
+      return;
+    }
+    if (node.type === "CallExpression") {
+      const callee = unwrapExpr(node.callee);
+      if (callee?.type === "Identifier" && callee.name === "require") {
+        checkSpecifier(staticStringValue(node.arguments?.[0]), node);
+      }
+    }
+  });
+
+  return violations;
+}
+
 function collectMemberChain(rawExpr) {
   const props = [];
   let cur = unwrapExpr(rawExpr);
@@ -1105,6 +1221,7 @@ export function scanAfBoundaries(rootDir) {
     const stripped = stripCommentsPreservingStrings(raw);
     scanRoleWakeViolations(relPosix, stripped, violations);
     violations.push(...scanDirectAfLedgerWrites(raw, relPosix, parsed));
+    violations.push(...scanQaAfImports(raw, relPosix, parsed));
     if (isAfOwnedCommentChecked(relPosix)) {
       violations.push(...scanLowValueComments(raw, relPosix, parsed));
     }
@@ -1194,13 +1311,18 @@ function parseCliArgs(argv) {
   return { rootDir, checkDiffComments, baseRef };
 }
 
+const RULE_VIOLATION_KINDS = {
+  "no-af-outside-invoker": "af/afx invocation",
+  "no-role-input-outside-wake": "role input outside wake.ts",
+  "no-direct-af-ledger-write": "direct .agent-flow ledger/control write",
+  "no-af-import-from-qa": "af invoker/mutator import from qa",
+  "no-focused-test": "focused test (.only/fit/fdescribe)",
+  "no-unreasoned-test-skip": "skipped or todo test",
+  "no-low-value-comments": "ADR-0001 low-value comment",
+};
+
 function formatViolationKind(rule) {
-  if (rule === "no-role-input-outside-wake") return "role input outside wake.ts";
-  if (rule === "no-direct-af-ledger-write") return "direct .agent-flow ledger/control write";
-  if (rule === "no-focused-test") return "focused test (.only/fit/fdescribe)";
-  if (rule === "no-unreasoned-test-skip") return "skipped or todo test";
-  if (rule === "no-low-value-comments") return "ADR-0001 low-value comment";
-  return "af/afx invocation";
+  return RULE_VIOLATION_KINDS[rule] ?? "af/afx invocation";
 }
 
 function isCliEntrypoint() {

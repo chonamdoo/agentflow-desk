@@ -294,4 +294,104 @@ describe("lint-af-boundaries AST and boundary guards", () => {
       },
     ]);
   });
+
+  it("QA boundary guard: flags af invoker, control-bridge, and mutator imports from qa and qa-evidence", () => {
+    const root = createTempTree({
+      "apps/server/src/qa/x.ts": [
+        'import { createAfInvoker } from "../af/invoke";',
+        'import { createAfControlBridge } from "../af/control-bridge";',
+        "export const refs = [createAfInvoker, createAfControlBridge];",
+      ].join("\n"),
+      "apps/server/src/qa/nested/runner.ts": [
+        'import type { AfInvoker } from "../../af/invoke.ts";',
+        "export async function load() {",
+        '  const routes = await import("../../af/routes-table");',
+        '  const pm = require("../../af/pm-af");',
+        "  return [routes, pm];",
+        "}",
+        "export type Inv = AfInvoker;",
+      ].join("\n"),
+      "apps/server/src/qa-evidence/y.ts": [
+        'import { af } from "../af/invoke";',
+        'export { createAfControlBridge } from "../af/control-bridge.js";',
+        "export const fn = af;",
+      ].join("\n"),
+    });
+
+    const violations = scanAfBoundaries(root).sort(
+      (a, b) => a.file.localeCompare(b.file) || a.line - b.line,
+    );
+    expect(violations).toEqual([
+      {
+        rule: "no-af-import-from-qa",
+        file: "apps/server/src/qa-evidence/y.ts",
+        line: 1,
+        call: "../af/invoke",
+      },
+      {
+        rule: "no-af-import-from-qa",
+        file: "apps/server/src/qa-evidence/y.ts",
+        line: 2,
+        call: "../af/control-bridge.js",
+      },
+      {
+        rule: "no-af-import-from-qa",
+        file: "apps/server/src/qa/nested/runner.ts",
+        line: 1,
+        call: "../../af/invoke.ts",
+      },
+      {
+        rule: "no-af-import-from-qa",
+        file: "apps/server/src/qa/nested/runner.ts",
+        line: 3,
+        call: "../../af/routes-table",
+      },
+      {
+        rule: "no-af-import-from-qa",
+        file: "apps/server/src/qa/nested/runner.ts",
+        line: 4,
+        call: "../../af/pm-af",
+      },
+      {
+        rule: "no-af-import-from-qa",
+        file: "apps/server/src/qa/x.ts",
+        line: 1,
+        call: "../af/invoke",
+      },
+      {
+        rule: "no-af-import-from-qa",
+        file: "apps/server/src/qa/x.ts",
+        line: 2,
+        call: "../af/control-bridge",
+      },
+    ]);
+  });
+
+  it("QA boundary guard: allows projection and type-only projection imports from qa and qa-evidence, and leaves non-qa files unaffected", () => {
+    const root = createTempTree({
+      "apps/server/src/qa/read-only.ts": [
+        'import type { AfBoardPrRow, AfBoardRunRow } from "../af/projection-types";',
+        'import { ProjectionDb } from "../af/projection-db";',
+        'import { projectionSnapshot } from "../af/projection-snapshot";',
+        'import type { QaEvidenceSubmitRequest } from "@codeden/contracts";',
+        'export const docNote = "../af/invoke";',
+        "export type Row = AfBoardPrRow | AfBoardRunRow | QaEvidenceSubmitRequest;",
+        "export const readers = [ProjectionDb, projectionSnapshot];",
+      ].join("\n"),
+      "apps/server/src/qa-evidence/clean.ts": [
+        'import type { AfBoardAllSnapshot } from "../af/projection-types.ts";',
+        'import { readRunFromDb } from "../af/projection-store";',
+        'import { QaEvidenceCollector } from "./store";',
+        "export type Snap = AfBoardAllSnapshot;",
+        "export const refs = [readRunFromDb, QaEvidenceCollector];",
+      ].join("\n"),
+      "apps/server/src/server.ts": [
+        'import { createAfControlBridge } from "./af/control-bridge";',
+        'import { createAfInvoker } from "./af/invoke";',
+        "export const wired = [createAfInvoker, createAfControlBridge];",
+      ].join("\n"),
+    });
+
+    expect(scanAfBoundaries(root)).toEqual([]);
+  });
 });
