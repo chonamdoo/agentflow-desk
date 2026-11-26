@@ -1,0 +1,392 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::types::{Project, RawEventEnvelope, Session, Snapshot};
+
+/// Connection lifecycle state for `/ws` realtime synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Open,
+}
+
+/// Client mirror of Desk's server-projected state, updated strictly via snapshot and `/ws`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeskState {
+    pub snapshot: Option<Snapshot>,
+    pub last_seq: u64,
+    pub connection: ConnectionState,
+    pub resync_count: u64,
+    pub last_error: Option<String>,
+}
+
+impl Default for DeskState {
+    fn default() -> Self {
+        Self {
+            snapshot: None,
+            last_seq: 0,
+            connection: ConnectionState::Disconnected,
+            resync_count: 0,
+            last_error: None,
+        }
+    }
+}
+
+/// Outcome of applying a single `RawEventEnvelope` to `Snapshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppliedEvent {
+    /// Domain event updated the snapshot.
+    Applied,
+    /// Event sequence number was already covered by the current snapshot.
+    StaleSkipped,
+    /// Unknown or non-domain event type skipped without error.
+    UnknownSkipped,
+}
+
+/// Compares two projects using Desk's canonical order (`pinned`, `sortOrder`, `name`, `id`).
+pub fn compare_projects(a: &Project, b: &Project) -> Ordering {
+    b.pinned
+        .cmp(&a.pinned)
+        .then_with(|| a.sort_order.cmp(&b.sort_order))
+        .then_with(|| a.name.cmp(&b.name))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Sorts projects in Desk's canonical order.
+pub fn sort_projects(projects: &mut [Project]) {
+    projects.sort_by(compare_projects);
+}
+
+/// Applies a single `/ws` event envelope to `Snapshot`, mirroring `snapshot-reducer.ts`.
+///
+/// Unknown event types or malformed payloads are skipped gracefully without failing.
+pub fn apply_domain_event(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> AppliedEvent {
+    if raw.seq <= snapshot.seq {
+        return AppliedEvent::StaleSkipped;
+    }
+
+    let applied = match raw.event_type.as_str() {
+        "project.created" | "project.updated" => apply_project_upsert(snapshot, &raw.payload),
+        "project.rekeyed" => apply_project_rekeyed(snapshot, &raw.payload),
+        "project.archived" => apply_project_archived(snapshot, &raw.payload),
+        "projects.reordered" => apply_projects_reordered(snapshot, &raw.payload),
+        "session.created" => apply_session_event(snapshot, &raw.payload, true),
+        "session.updated" => apply_session_event(snapshot, &raw.payload, false),
+        "inbox.created" | "inbox.updated" => apply_value_upsert(&mut snapshot.inbox, &raw.payload, "item"),
+        "automation.saved" => apply_value_upsert(&mut snapshot.automations, &raw.payload, "automation"),
+        "automation.deleted" => apply_automation_deleted(snapshot, &raw.payload),
+        "settings.updated" => apply_settings_updated(snapshot, &raw.payload),
+        _ => false,
+    };
+
+    snapshot.seq = raw.seq;
+    if applied {
+        AppliedEvent::Applied
+    } else {
+        AppliedEvent::UnknownSkipped
+    }
+}
+
+#[derive(Deserialize)]
+struct ProjectPayload {
+    project: Project,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectRekeyPayload {
+    from_id: String,
+    to_id: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectArchivedPayload {
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectsReorderedPayload {
+    project_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionPayload {
+    session: Session,
+    #[serde(default)]
+    original_project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutomationDeletedPayload {
+    automation_id: String,
+}
+
+#[derive(Deserialize)]
+struct SettingsPayload {
+    settings: Value,
+}
+
+fn apply_project_upsert(snapshot: &mut Snapshot, payload: &Value) -> bool {
+    let Ok(parsed) = serde_json::from_value::<ProjectPayload>(payload.clone()) else {
+        return false;
+    };
+    let project = parsed.project;
+    if let Some(af) = snapshot.af.as_ref() {
+        if let Some(matching_af) = af.projects.iter().find(|p| p.id == project.id)
+            && let Some(existing) = snapshot.projects.iter_mut().find(|p| p.id == matching_af.id)
+        {
+            let mut updated = project;
+            updated.id = matching_af.id.clone();
+            updated.path = matching_af.path.clone();
+            *existing = updated;
+        }
+        return true;
+    }
+
+    if project.archived_at.is_some() {
+        snapshot.projects.retain(|p| p.id != project.id);
+    } else {
+        upsert_by_id(&mut snapshot.projects, project, |p| p.id.as_str());
+        sort_projects(&mut snapshot.projects);
+    }
+    true
+}
+
+fn apply_project_rekeyed(snapshot: &mut Snapshot, payload: &Value) -> bool {
+    let Ok(rekey) = serde_json::from_value::<ProjectRekeyPayload>(payload.clone()) else {
+        return false;
+    };
+
+    if let Some(af) = snapshot.af.as_ref() {
+        let matching_af = af.projects.iter().find(|p| p.id == rekey.to_id);
+        let already_has_target = snapshot.projects.iter().any(|p| p.id == rekey.to_id);
+        if let Some(target_af) = matching_af
+            && !already_has_target
+        {
+            for p in &mut snapshot.projects {
+                if p.id == rekey.from_id {
+                    p.id = target_af.id.clone();
+                    p.path = target_af.path.clone();
+                }
+            }
+        } else {
+            snapshot.projects.retain(|p| p.id != rekey.from_id);
+        }
+    } else {
+        let already_has_target = snapshot.projects.iter().any(|p| p.id == rekey.to_id);
+        if already_has_target {
+            snapshot.projects.retain(|p| p.id != rekey.from_id);
+            if let Some(path) = rekey.path.as_ref() {
+                for p in &mut snapshot.projects {
+                    if p.id == rekey.to_id {
+                        p.path = path.clone();
+                    }
+                }
+            }
+        } else {
+            for p in &mut snapshot.projects {
+                if p.id == rekey.from_id {
+                    p.id = rekey.to_id.clone();
+                    if let Some(path) = rekey.path.as_ref() {
+                        p.path = path.clone();
+                    }
+                }
+            }
+        }
+        sort_projects(&mut snapshot.projects);
+    }
+
+    for session in &mut snapshot.sessions {
+        if session.project_id.as_deref() == Some(rekey.from_id.as_str()) {
+            session.project_id = Some(rekey.to_id.clone());
+        }
+        if let Some(scope) = session.scope.as_mut()
+            && let Some(obj) = scope.as_object_mut()
+            && obj.get("projectId").and_then(Value::as_str) == Some(rekey.from_id.as_str())
+        {
+            obj.insert("projectId".to_string(), Value::String(rekey.to_id.clone()));
+        }
+    }
+
+    if let Some(moved) = snapshot.archived_session_counts.remove(&rekey.from_id) {
+        let combined = snapshot
+            .archived_session_counts
+            .get(&rekey.to_id)
+            .copied()
+            .unwrap_or(0)
+            + moved;
+        if combined > 0 {
+            snapshot
+                .archived_session_counts
+                .insert(rekey.to_id.clone(), combined);
+        }
+    }
+
+    for item in &mut snapshot.inbox {
+        if let Some(obj) = item.as_object_mut()
+            && obj.get("projectId").and_then(Value::as_str) == Some(rekey.from_id.as_str())
+        {
+            obj.insert("projectId".to_string(), Value::String(rekey.to_id.clone()));
+        }
+    }
+    true
+}
+
+fn apply_project_archived(snapshot: &mut Snapshot, payload: &Value) -> bool {
+    let Ok(parsed) = serde_json::from_value::<ProjectArchivedPayload>(payload.clone()) else {
+        return false;
+    };
+    if snapshot.af.is_none() {
+        snapshot.projects.retain(|p| p.id != parsed.project_id);
+    }
+    true
+}
+
+fn apply_projects_reordered(snapshot: &mut Snapshot, payload: &Value) -> bool {
+    let Ok(parsed) = serde_json::from_value::<ProjectsReorderedPayload>(payload.clone()) else {
+        return false;
+    };
+    if snapshot.af.is_some() {
+        return true;
+    }
+    let positions: HashMap<&str, usize> = parsed
+        .project_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.as_str(), idx))
+        .collect();
+    for project in &mut snapshot.projects {
+        if let Some(&idx) = positions.get(project.id.as_str()) {
+            project.sort_order = idx as u64;
+        }
+    }
+    sort_projects(&mut snapshot.projects);
+    true
+}
+
+fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) -> bool {
+    let Ok(parsed) = serde_json::from_value::<SessionPayload>(payload.clone()) else {
+        return false;
+    };
+    let session = parsed.session;
+    let prev = snapshot.sessions.iter().find(|s| s.id == session.id).cloned();
+
+    if prev.is_none() && !created && session.archived_at.is_some() {
+        return true;
+    }
+
+    let was_archived = match prev.as_ref() {
+        Some(existing) => existing.archived_at.is_some(),
+        None => !created,
+    };
+    let is_archived = session.archived_at.is_some();
+    let delta: i64 = i64::from(is_archived) - i64::from(was_archived);
+
+    let archived_project_id = prev
+        .as_ref()
+        .and_then(|p| p.project_id.clone())
+        .or_else(|| {
+            parsed
+                .original_project_id
+                .as_ref()
+                .filter(|orig| snapshot.archived_session_counts.contains_key(*orig))
+                .cloned()
+        })
+        .or_else(|| session.project_id.clone());
+
+    let mut next_session = session.clone();
+    if parsed.original_project_id.is_some()
+        && let Some(existing) = prev.as_ref()
+        && existing.archived_at.is_some()
+        && session.archived_at.is_some()
+    {
+        next_session.project_id = existing.project_id.clone();
+    }
+
+    if session.role != "orchestrator" {
+        let count_project = if delta < 0 {
+            archived_project_id.as_deref()
+        } else {
+            session.project_id.as_deref()
+        };
+        shift_archived_count(&mut snapshot.archived_session_counts, count_project, delta);
+    }
+
+    upsert_by_id(&mut snapshot.sessions, next_session, |s| s.id.as_str());
+    true
+}
+
+fn shift_archived_count(
+    counts: &mut HashMap<String, u64>,
+    project_id: Option<&str>,
+    delta: i64,
+) {
+    let Some(project_id) = project_id else {
+        return;
+    };
+    if delta == 0 || project_id.is_empty() {
+        return;
+    }
+    let current = counts.get(project_id).copied().unwrap_or(0) as i64;
+    let next = (current + delta).max(0) as u64;
+    if next > 0 {
+        counts.insert(project_id.to_string(), next);
+    } else {
+        counts.remove(project_id);
+    }
+}
+
+fn apply_value_upsert(list: &mut Vec<Value>, payload: &Value, key: &str) -> bool {
+    let Some(item) = payload.get(key) else {
+        return false;
+    };
+    let Some(id) = item.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|v| v.get("id").and_then(Value::as_str) == Some(id))
+    {
+        *existing = item.clone();
+    } else {
+        list.push(item.clone());
+    }
+    true
+}
+
+fn apply_automation_deleted(snapshot: &mut Snapshot, payload: &Value) -> bool {
+    let Ok(parsed) = serde_json::from_value::<AutomationDeletedPayload>(payload.clone()) else {
+        return false;
+    };
+    snapshot
+        .automations
+        .retain(|a| a.get("id").and_then(Value::as_str) != Some(parsed.automation_id.as_str()));
+    true
+}
+
+fn apply_settings_updated(snapshot: &mut Snapshot, payload: &Value) -> bool {
+    let Ok(parsed) = serde_json::from_value::<SettingsPayload>(payload.clone()) else {
+        return false;
+    };
+    snapshot.settings = parsed.settings;
+    true
+}
+
+fn upsert_by_id<T>(list: &mut Vec<T>, item: T, id_of: impl Fn(&T) -> &str) {
+    let target_id = id_of(&item);
+    if let Some(existing) = list.iter_mut().find(|entry| id_of(entry) == target_id) {
+        *existing = item;
+    } else {
+        list.push(item);
+    }
+}

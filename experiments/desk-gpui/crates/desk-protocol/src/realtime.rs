@@ -1,0 +1,378 @@
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::{broadcast, watch};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::client::DeskClient;
+use crate::error::DeskError;
+use crate::state::{ConnectionState, DeskState, apply_domain_event};
+use crate::types::{ResyncReason, WsClientMessage, WsServerMessage};
+
+/// Tuning options for the `/ws` realtime loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RealtimeOptions {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub agent_events: Option<bool>,
+}
+
+impl Default for RealtimeOptions {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(10),
+            agent_events: None,
+        }
+    }
+}
+
+/// Discrete notification emitted when `/ws` state changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RealtimeNotice {
+    SnapshotLoaded { seq: u64 },
+    EventsApplied { last_seq: u64, count: usize },
+    Resynced { reason: ResyncReason, seq: u64 },
+    RunnerUpdated,
+    ConnectionChanged(ConnectionState),
+    ServerError { code: Option<String>, message: String },
+}
+
+/// Handle controlling a running `/ws` synchronization task.
+#[derive(Debug)]
+pub struct RealtimeHandle {
+    state_rx: watch::Receiver<DeskState>,
+    notice_tx: broadcast::Sender<RealtimeNotice>,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RealtimeHandle {
+    /// Returns a clone of the latest state receiver.
+    pub fn state(&self) -> watch::Receiver<DeskState> {
+        self.state_rx.clone()
+    }
+
+    /// Subscribes to discrete realtime lifecycle notifications.
+    pub fn subscribe_notices(&self) -> broadcast::Receiver<RealtimeNotice> {
+        self.notice_tx.subscribe()
+    }
+
+    /// Stops the background `/ws` loop cleanly.
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for RealtimeHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// WebSocket state synchronization client for `/api/snapshot` + `/ws`.
+#[derive(Debug, Clone)]
+pub struct RealtimeClient {
+    client: DeskClient,
+    options: RealtimeOptions,
+}
+
+impl RealtimeClient {
+    /// Creates a realtime client with default reconnect options.
+    pub fn new(client: DeskClient) -> Self {
+        Self::with_options(client, RealtimeOptions::default())
+    }
+
+    /// Creates a realtime client with custom reconnect and subscription options.
+    pub fn with_options(client: DeskClient, options: RealtimeOptions) -> Self {
+        Self { client, options }
+    }
+
+    /// Fetches the initial `GET /api/snapshot` and spawns the `/ws` sync loop.
+    pub async fn start(&self) -> Result<RealtimeHandle, DeskError> {
+        let initial = self.client.get_snapshot().await?;
+        let initial_seq = initial.seq;
+        let initial_state = DeskState {
+            snapshot: Some(initial),
+            last_seq: initial_seq,
+            connection: ConnectionState::Connecting,
+            resync_count: 0,
+            last_error: None,
+        };
+
+        let (state_tx, state_rx) = watch::channel(initial_state);
+        let (notice_tx, _) = broadcast::channel(128);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let _ = notice_tx.send(RealtimeNotice::SnapshotLoaded { seq: initial_seq });
+
+        let runner = RealtimeLoop {
+            client: self.client.clone(),
+            options: self.options,
+            state_tx,
+            notice_tx: notice_tx.clone(),
+            shutdown_rx,
+        };
+        let task = tokio::spawn(runner.run());
+
+        Ok(RealtimeHandle {
+            state_rx,
+            notice_tx,
+            shutdown_tx,
+            task: Some(task),
+        })
+    }
+}
+
+struct RealtimeLoop {
+    client: DeskClient,
+    options: RealtimeOptions,
+    state_tx: watch::Sender<DeskState>,
+    notice_tx: broadcast::Sender<RealtimeNotice>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl RealtimeLoop {
+    async fn run(mut self) {
+        let mut backoff = self.options.initial_backoff;
+
+        loop {
+            if *self.shutdown_rx.borrow() {
+                break;
+            }
+
+            self.set_connection(ConnectionState::Connecting);
+            let connected = self.run_single_connection().await;
+            if *self.shutdown_rx.borrow() {
+                break;
+            }
+
+            if connected {
+                backoff = self.options.initial_backoff;
+            }
+            self.set_connection(ConnectionState::Disconnected);
+
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = self.shutdown_rx.changed() => {
+                    if *self.shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            backoff = (backoff * 2).min(self.options.max_backoff);
+        }
+
+        self.set_connection(ConnectionState::Disconnected);
+    }
+
+    async fn run_single_connection(&mut self) -> bool {
+        let request = match self.client.build_ws_request("/ws") {
+            Ok(req) => req,
+            Err(err) => {
+                self.set_error(err.to_string());
+                return false;
+            }
+        };
+
+        let (ws_stream, _) = match connect_async(request).await {
+            Ok(conn) => conn,
+            Err(err) => {
+                self.set_error(err.to_string());
+                return false;
+            }
+        };
+
+        let (mut write, mut read) = ws_stream.split();
+        let mut subscribed = false;
+
+        loop {
+            let incoming = tokio::select! {
+                msg = read.next() => msg,
+                _ = self.shutdown_rx.changed() => {
+                    if *self.shutdown_rx.borrow() {
+                        let _ = write.send(Message::Close(None)).await;
+                        return true;
+                    }
+                    continue;
+                }
+            };
+
+            let Some(frame) = incoming else {
+                return subscribed;
+            };
+
+            let message = match frame {
+                Ok(msg) => msg,
+                Err(err) => {
+                    self.set_error(err.to_string());
+                    return subscribed;
+                }
+            };
+
+            match message {
+                Message::Text(text) => {
+                    let Ok(parsed) = serde_json::from_str::<WsServerMessage>(text.as_str()) else {
+                        continue;
+                    };
+                    if let Err(err) = self
+                        .handle_server_message(parsed, &mut write, &mut subscribed)
+                        .await
+                    {
+                        self.set_error(err.to_string());
+                        return subscribed;
+                    }
+                }
+                Message::Ping(payload) => {
+                    if write.send(Message::Pong(payload)).await.is_err() {
+                        return subscribed;
+                    }
+                }
+                Message::Close(_) => return subscribed,
+                _ => {}
+            }
+        }
+    }
+
+    async fn handle_server_message<S>(
+        &mut self,
+        msg: WsServerMessage,
+        write: &mut S,
+        subscribed: &mut bool,
+    ) -> Result<(), DeskError>
+    where
+        S: futures_util::Sink<Message> + Unpin,
+        S::Error: std::fmt::Display,
+    {
+        match msg {
+            WsServerMessage::Hello { .. } => {
+                self.set_connection(ConnectionState::Open);
+                let from_seq = self.state_tx.borrow().last_seq;
+                self.send_subscribe(write, from_seq).await?;
+                *subscribed = true;
+            }
+            WsServerMessage::Events { events } => {
+                let count = events.len();
+                let mut next_last_seq = self.state_tx.borrow().last_seq;
+                self.state_tx.send_modify(|state| {
+                    for raw in &events {
+                        state.last_seq = state.last_seq.max(raw.seq);
+                        if let Some(snapshot) = state.snapshot.as_mut() {
+                            apply_domain_event(snapshot, raw);
+                        }
+                    }
+                    next_last_seq = state.last_seq;
+                });
+                let _ = self.notice_tx.send(RealtimeNotice::EventsApplied {
+                    last_seq: next_last_seq,
+                    count,
+                });
+            }
+            WsServerMessage::Resync { reason, .. } => {
+                let snap = self.client.get_snapshot().await?;
+                let next_seq = snap.seq;
+                let mut effective_seq = next_seq;
+                self.state_tx.send_modify(|state| {
+                    state.resync_count += 1;
+                    effective_seq = if reason == ResyncReason::ServerRestarted {
+                        next_seq
+                    } else {
+                        state.last_seq.max(next_seq)
+                    };
+                    state.last_seq = effective_seq;
+                    state.snapshot = Some(snap);
+                    state.last_error = None;
+                });
+                self.send_subscribe(write, effective_seq).await?;
+                let _ = self.notice_tx.send(RealtimeNotice::Resynced {
+                    reason,
+                    seq: effective_seq,
+                });
+            }
+            WsServerMessage::Runner { runner, runners } => {
+                self.state_tx.send_modify(|state| {
+                    if let Some(snapshot) = state.snapshot.as_mut() {
+                        snapshot.runner = runner;
+                        if let Some(all_runners) = runners {
+                            snapshot.runners = all_runners;
+                        }
+                    }
+                });
+                let _ = self.notice_tx.send(RealtimeNotice::RunnerUpdated);
+            }
+            WsServerMessage::Inbox {
+                items,
+                af_inbox_version,
+            } => {
+                self.state_tx.send_modify(|state| {
+                    if let Some(snapshot) = state.snapshot.as_mut() {
+                        snapshot.inbox = items;
+                        if af_inbox_version.is_some() {
+                            snapshot.af_inbox_version = af_inbox_version;
+                        }
+                    }
+                });
+            }
+            WsServerMessage::Error { error } => {
+                self.set_error(error.message.clone());
+                let _ = self.notice_tx.send(RealtimeNotice::ServerError {
+                    code: error.code,
+                    message: error.message,
+                });
+            }
+            WsServerMessage::Update { .. }
+            | WsServerMessage::BotEvent { .. }
+            | WsServerMessage::Pong { .. }
+            | WsServerMessage::Unknown => {}
+        }
+        Ok(())
+    }
+
+    async fn send_subscribe<S>(&self, write: &mut S, from_seq: u64) -> Result<(), DeskError>
+    where
+        S: futures_util::Sink<Message> + Unpin,
+        S::Error: std::fmt::Display,
+    {
+        let subscribe = WsClientMessage::Subscribe {
+            from_seq,
+            session_ids: None,
+            agent_events: self.options.agent_events,
+        };
+        let payload = serde_json::to_string(&subscribe)?;
+        write
+            .send(Message::Text(payload.into()))
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))
+    }
+
+    fn set_connection(&self, next: ConnectionState) {
+        let mut changed = false;
+        self.state_tx.send_if_modified(|state| {
+            if state.connection == next {
+                return false;
+            }
+            state.connection = next;
+            if next == ConnectionState::Open {
+                state.last_error = None;
+            }
+            changed = true;
+            true
+        });
+        if changed {
+            let _ = self.notice_tx.send(RealtimeNotice::ConnectionChanged(next));
+        }
+    }
+
+    fn set_error(&self, message: String) {
+        self.state_tx.send_modify(|state| {
+            state.last_error = Some(message);
+        });
+    }
+}

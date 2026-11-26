@@ -1,0 +1,527 @@
+use std::sync::Arc;
+
+use desk_protocol::{
+    DiffChange, DiffLineKind as ProtoLineKind, DiffResult, DiffTurn, VirtualDiffRow, flatten_diff,
+};
+use gpui::{
+    App, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, ScrollStrategy, Styled, UniformListScrollHandle, Window, div, prelude::*, px,
+    rgb, uniform_list,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffScopeChoice {
+    Session,
+    Uncommitted,
+    Turn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFileEntry {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub change: DiffChange,
+    pub additions: u64,
+    pub deletions: u64,
+    pub binary: bool,
+    pub first_row_index: usize,
+}
+
+pub type DiffReloadHandler = Arc<dyn Fn(DiffScopeChoice, Option<String>) + Send + Sync>;
+
+pub struct DiffPane {
+    pub focus_handle: FocusHandle,
+    pub session_id: Option<String>,
+    pub scope: DiffScopeChoice,
+    pub selected_turn_id: Option<String>,
+    pub turns: Vec<DiffTurn>,
+    pub files: Vec<DiffFileEntry>,
+    pub rows: Vec<VirtualDiffRow>,
+    pub line_count: usize,
+    pub loading: bool,
+    pub error_message: Option<String>,
+    pub selected_file_index: usize,
+    files_scroll: UniformListScrollHandle,
+    lines_scroll: UniformListScrollHandle,
+    on_reload: DiffReloadHandler,
+}
+
+impl DiffPane {
+    pub fn new(
+        cx: &mut Context<Self>,
+        initial_scope: DiffScopeChoice,
+        on_reload: DiffReloadHandler,
+    ) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            session_id: None,
+            scope: initial_scope,
+            selected_turn_id: None,
+            turns: Vec::new(),
+            files: Vec::new(),
+            rows: Vec::new(),
+            line_count: 0,
+            loading: false,
+            error_message: None,
+            selected_file_index: 0,
+            files_scroll: UniformListScrollHandle::new(),
+            lines_scroll: UniformListScrollHandle::new(),
+            on_reload,
+        }
+    }
+
+    pub fn apply_result(&mut self, result: DiffResult) {
+        let rows = flatten_diff(&result);
+        let mut first_row_by_file = vec![0usize; result.files.len()];
+        let mut diff_lines = 0usize;
+        for (row_ix, row) in rows.iter().enumerate() {
+            match row {
+                VirtualDiffRow::FileHeader { file_index, .. } => {
+                    if let Some(slot) = first_row_by_file.get_mut(*file_index) {
+                        *slot = row_ix;
+                    }
+                }
+                VirtualDiffRow::Line { .. } => {
+                    diff_lines += 1;
+                }
+                _ => {}
+            }
+        }
+
+        self.files = result
+            .files
+            .into_iter()
+            .enumerate()
+            .map(|(ix, f)| DiffFileEntry {
+                path: f.path,
+                previous_path: f.previous_path,
+                change: f.change,
+                additions: f.additions,
+                deletions: f.deletions,
+                binary: f.binary,
+                first_row_index: first_row_by_file.get(ix).copied().unwrap_or(0),
+            })
+            .collect();
+        self.turns = result.turns;
+        self.rows = rows;
+        self.line_count = diff_lines;
+        self.selected_file_index = 0;
+        self.loading = false;
+        self.error_message = None;
+    }
+
+    pub fn select_file(&mut self, file_ix: usize, cx: &mut Context<Self>) {
+        self.selected_file_index = file_ix;
+        if let Some(file) = self.files.get(file_ix) {
+            self.lines_scroll
+                .scroll_to_item_strict(file.first_row_index, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
+    pub fn total_stats(&self) -> (u64, u64) {
+        self.files
+            .iter()
+            .fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions))
+    }
+
+    fn switch_scope(
+        &mut self,
+        scope: DiffScopeChoice,
+        turn_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.scope = scope;
+        self.selected_turn_id = turn_id.clone();
+        self.loading = true;
+        self.error_message = None;
+        (self.on_reload)(scope, turn_id);
+        cx.notify();
+    }
+}
+
+impl Focusable for DiffPane {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+fn change_badge(change: DiffChange) -> &'static str {
+    match change {
+        DiffChange::Add => "A",
+        DiffChange::Modify => "M",
+        DiffChange::Delete => "D",
+        DiffChange::Rename => "R",
+    }
+}
+
+impl Render for DiffPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_focused = self.focus_handle.is_focused(window);
+        let (total_add, total_del) = self.total_stats();
+        let file_count = self.files.len();
+        let row_count = self.rows.len();
+        let diff_line_count = self.line_count;
+        let selected_file = self.selected_file_index;
+
+        let scope_btn = |id: &'static str,
+                         label: &'static str,
+                         active: bool,
+                         target_scope: DiffScopeChoice,
+                         turn_id: Option<String>| {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if active { rgb(0x264f78) } else { rgb(0x21262d) })
+                .text_color(if active { rgb(0xffffff) } else { rgb(0xc9d1d9) })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_scope(target_scope, turn_id.clone(), cx);
+                }))
+                .child(label)
+        };
+
+        let mut header = div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .px_3()
+            .py_2()
+            .bg(rgb(0x161b22))
+            .border_b_1()
+            .border_color(rgb(0x2d333b))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf0f6fc))
+                                    .child(format!(
+                                        "Diff ({file_count} files, {diff_line_count} lines)"
+                                    )),
+                            )
+                            .child(div().text_color(rgb(0x57ab5a)).child(format!("+{total_add}")))
+                            .child(div().text_color(rgb(0xf47067)).child(format!("-{total_del}"))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(scope_btn(
+                                "scope-session",
+                                "Session",
+                                self.scope == DiffScopeChoice::Session,
+                                DiffScopeChoice::Session,
+                                None,
+                            ))
+                            .child(scope_btn(
+                                "scope-uncommitted",
+                                "Uncommitted",
+                                self.scope == DiffScopeChoice::Uncommitted,
+                                DiffScopeChoice::Uncommitted,
+                                None,
+                            )),
+                    ),
+            );
+
+        if !self.turns.is_empty() {
+            let mut turn_bar = div().flex().items_center().gap_1().overflow_hidden().text_xs();
+            for turn in &self.turns {
+                let tid = turn.id.clone();
+                let active = self.scope == DiffScopeChoice::Turn
+                    && self.selected_turn_id.as_deref() == Some(tid.as_str());
+                turn_bar = turn_bar.child(
+                    div()
+                        .id(("diff-turn", turn.index as usize))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if active { rgb(0x264f78) } else { rgb(0x21262d) })
+                        .text_color(if active { rgb(0xffffff) } else { rgb(0x8b949e) })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.switch_scope(DiffScopeChoice::Turn, Some(tid.clone()), cx);
+                        }))
+                        .child(turn.label.clone()),
+                );
+            }
+            header = header.child(turn_bar);
+        }
+
+        let mut root = div()
+            .id("diff-pane")
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window);
+                    cx.notify();
+                }),
+            )
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(0x101318))
+            .border_1()
+            .border_color(if is_focused {
+                rgb(0x539bf5)
+            } else {
+                rgb(0x2d333b)
+            })
+            .child(header);
+
+        if let Some(err) = &self.error_message {
+            root = root.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(0x3b181c))
+                    .text_xs()
+                    .text_color(rgb(0xffb8b1))
+                    .child(err.clone()),
+            );
+        }
+
+        if self.loading && row_count == 0 {
+            return root.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgb(0x8b949e))
+                    .child("Loading diff..."),
+            );
+        }
+
+        if file_count == 0 {
+            return root.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgb(0x768390))
+                    .child("No diff changes"),
+            );
+        }
+
+        root.child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .size_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h(px(140.0))
+                        .border_b_1()
+                        .border_color(rgb(0x2d333b))
+                        .bg(rgb(0x13171e))
+                        .child(
+                            uniform_list(
+                                "diff-files-list",
+                                file_count,
+                                cx.processor(move |this: &mut Self, range: std::ops::Range<usize>, _window, cx| {
+                                    let mut items = Vec::with_capacity(range.len());
+                                    for ix in range {
+                                        let Some(file) = this.files.get(ix) else {
+                                            continue;
+                                        };
+                                        let is_sel = ix == selected_file;
+                                        items.push(
+                                            div()
+                                                .id(("diff-file", ix))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .px_2p5()
+                                                .py_1()
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .bg(if is_sel {
+                                                    rgb(0x1f2d3d)
+                                                } else {
+                                                    rgb(0x13171e)
+                                                })
+                                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                                    pane.select_file(ix, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .text_color(rgb(0x8b949e))
+                                                                .child(change_badge(file.change)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(rgb(0xe6ebf2))
+                                                                .child(file.path.clone()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .text_color(rgb(0x57ab5a))
+                                                                .child(format!("+{}", file.additions)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(rgb(0xf47067))
+                                                                .child(format!("-{}", file.deletions)),
+                                                        ),
+                                                ),
+                                        );
+                                    }
+                                    items
+                                }),
+                            )
+                            .track_scroll(self.files_scroll.clone())
+                            .size_full(),
+                        ),
+                )
+                .child(
+                    div().flex_1().size_full().child(
+                        uniform_list(
+                            "diff-lines-list",
+                            row_count,
+                            cx.processor(move |this: &mut Self, range: std::ops::Range<usize>, _window, _cx| {
+                                let mut items = Vec::with_capacity(range.len());
+                                for ix in range {
+                                    let Some(row) = this.rows.get(ix) else {
+                                        continue;
+                                    };
+                                    items.push(render_virtual_row(ix, row));
+                                }
+                                items
+                            }),
+                        )
+                        .track_scroll(self.lines_scroll.clone())
+                        .size_full(),
+                    ),
+                ),
+        )
+    }
+}
+
+fn render_virtual_row(ix: usize, row: &VirtualDiffRow) -> gpui::Stateful<gpui::Div> {
+    match row {
+        VirtualDiffRow::FileHeader {
+            path,
+            previous_path,
+            change,
+            additions,
+            deletions,
+            ..
+        } => {
+            let title = match previous_path {
+                Some(prev) => format!("[{}] {prev} -> {path}", change_badge(*change)),
+                None => format!("[{}] {path}", change_badge(*change)),
+            };
+            div()
+                .id(("diff-row", ix))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .h(px(21.0))
+                .bg(rgb(0x1b222c))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(div().text_color(rgb(0xf0f6fc)).child(title))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1p5()
+                        .child(div().text_color(rgb(0x57ab5a)).child(format!("+{additions}")))
+                        .child(div().text_color(rgb(0xf47067)).child(format!("-{deletions}"))),
+                )
+        }
+        VirtualDiffRow::BinaryNotice { path, .. } => div()
+            .id(("diff-row", ix))
+            .flex()
+            .items_center()
+            .px_3()
+            .h(px(19.0))
+            .bg(rgb(0x1a1e26))
+            .text_xs()
+            .text_color(rgb(0x8b949e))
+            .child(format!("Binary file: {path}")),
+        VirtualDiffRow::HunkHeader { header, .. } => div()
+            .id(("diff-row", ix))
+            .flex()
+            .items_center()
+            .px_2()
+            .h(px(19.0))
+            .bg(rgb(0x172436))
+            .text_xs()
+            .font_family("Menlo")
+            .text_color(rgb(0x79c0ff))
+            .whitespace_nowrap()
+            .child(header.clone()),
+        VirtualDiffRow::Line {
+            kind,
+            old_line,
+            new_line,
+            content,
+            ..
+        } => {
+            let (bg, fg, prefix) = match kind {
+                ProtoLineKind::Addition => (rgb(0x14291d), rgb(0xaff5b4), "+"),
+                ProtoLineKind::Deletion => (rgb(0x2f181c), rgb(0xffd8d3), "-"),
+                ProtoLineKind::NoNewlineMeta => (rgb(0x1a1e26), rgb(0x8b949e), "\\"),
+                ProtoLineKind::Context => (rgb(0x101318), rgb(0xc9d1d9), " "),
+            };
+            let old_num = old_line
+                .map(|n| format!("{n:>5}"))
+                .unwrap_or_else(|| "     ".to_string());
+            let new_num = new_line
+                .map(|n| format!("{n:>5}"))
+                .unwrap_or_else(|| "     ".to_string());
+
+            div()
+                .id(("diff-row", ix))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .h(px(19.0))
+                .bg(bg)
+                .text_xs()
+                .font_family("Menlo")
+                .child(div().text_color(rgb(0x636e7b)).child(old_num))
+                .child(div().text_color(rgb(0x636e7b)).child(new_num))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(fg)
+                        .whitespace_nowrap()
+                        .child(format!("{prefix}{content}")),
+                )
+        }
+    }
+}
