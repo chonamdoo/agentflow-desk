@@ -52,6 +52,7 @@ import { writeJsonFile } from "./json-file";
 import { createMcpHandler } from "./mcp/endpoint";
 import type { McpExtensionMethodHandler } from "./mcp/registry";
 import { getRequestMobileSession } from "./network/ingress";
+import { resolveSshAttachPort } from "./network/ssh-attach";
 import { ensureHome } from "./paths";
 import { readPushConfig } from "./push/push-config";
 import { createPushSenders, PushDispatcher } from "./push/push-dispatcher";
@@ -563,19 +564,29 @@ async function startServerWithLock(
   );
 
   let baseOrigins = new Set<string>();
-  const { app, wss, httpServer, listener, network, tailscale, sessionCookie, tokenCookie } =
-    createServerHttpHost({
-      serverOpts: opts,
-      flags,
-      paths,
-      store,
-      log,
-      getPort: () => port,
-      getBaseOrigins: () => baseOrigins,
-      getHostId: af.hostId,
-      onCloseSessionWs: (sessionId) => hub.closeSession(sessionId),
-      onCloseAllMobileWs: () => hub.closeMobileSessions(),
-    });
+  const {
+    app,
+    wss,
+    httpServer,
+    listener,
+    network,
+    tailscale,
+    sshAttach,
+    sessionCookie,
+    tokenCookie,
+  } = createServerHttpHost({
+    serverOpts: opts,
+    flags,
+    paths,
+    store,
+    instanceId,
+    log,
+    getPort: () => port,
+    getBaseOrigins: () => baseOrigins,
+    getHostId: af.hostId,
+    onCloseSessionWs: (sessionId) => hub.closeSession(sessionId),
+    onCloseAllMobileWs: () => hub.closeMobileSessions(),
+  });
   const pushStore = new PushTokenStore(database.client);
   const pushSenders = createPushSenders(readPushConfig());
   const push = new PushDispatcher({
@@ -586,7 +597,9 @@ async function startServerWithLock(
       new Set(
         network.store
           .liveSessions()
-          .filter((session) => session.scope !== undefined)
+          .filter(
+            (session) => session.scope === "mobile:standard" || session.scope === "mobile:readonly",
+          )
           .map((session) => session.id),
       ),
     log,
@@ -708,7 +721,7 @@ async function startServerWithLock(
     afInboxCount: afInbox.httpCount,
     isInboxReady: af.isInboxReady,
     startedAt,
-    network: { network, tailscale, sessionCookie, tokenCookie, token: opts.token },
+    network: { network, tailscale, sshAttach, sessionCookie, tokenCookie, token: opts.token },
     channelPairingStore: opts.channelPairingStore,
     channelGateway: opts.channelGateway,
     deliverChannelPairingCode: opts.deliverChannelPairingCode,
@@ -787,11 +800,19 @@ async function startServerWithLock(
         await qaRunner.reconcileOnStartup();
       },
       afPrepareHost: () => af.prepareHost(),
-      tailscaleRecoverPendingCleanup: () => tailscale.recoverPendingCleanup(),
+      tailscaleRecoverPendingCleanup: async () => {
+        await tailscale.recoverPendingCleanup();
+        if (hostResolution.headlessHost) {
+          await tailscale.restoreDesiredServe();
+        }
+      },
       httpListen: async () => {
         port = await listener.listen(opts.port, network.desiredHost());
         baseOrigins = new Set([...loopbackOrigins(port), ...(opts.allowedOrigins ?? [])]);
         url = `http://127.0.0.1:${port}`;
+        if (hostResolution.headlessHost) {
+          await sshAttach.listen(resolveSshAttachPort(opts));
+        }
         const deskMcpToken = services.mcpTokens.mint({
           role: "agent",
           projectId: null,
@@ -899,6 +920,7 @@ async function startServerWithLock(
       await afStopped;
       hub.close();
       wss.close();
+      await sshAttach.close();
       await tailscale.close();
       await listener.close();
       if ("closeAllConnections" in httpServer) httpServer.closeAllConnections();
@@ -931,6 +953,10 @@ async function startServerWithLock(
     runners,
     network,
     tailscale,
+    sshAttach,
+    get sshAttachPort() {
+      return sshAttach.port;
+    },
     projectionDb,
     afInvoker,
     afGuard,

@@ -40,7 +40,7 @@ function noStore(c: Context): void {
 export function mobileRoutes(deps: MobileRoutesDeps) {
   const requireMobileSession = (c: Context) => {
     const session = getRequestMobileSession(c.req.raw);
-    if (!session) {
+    if (!session || (session.scope !== "mobile:standard" && session.scope !== "mobile:readonly")) {
       return c.json(
         {
           error: {
@@ -64,7 +64,9 @@ export function mobileRoutes(deps: MobileRoutesDeps) {
       if (session instanceof Response) return session;
       const devices = deps.network.store
         .liveSessions()
-        .filter((record) => record.scope !== undefined)
+        .filter(
+          (record) => record.scope === "mobile:standard" || record.scope === "mobile:readonly",
+        )
         .map((record) => ({
           id: record.id,
           label: record.label,

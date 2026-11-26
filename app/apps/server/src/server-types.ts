@@ -18,6 +18,7 @@ import type { ExtensionHost } from "./extensions/host";
 import type { HostResumeHelper } from "./host/host-mode";
 import type { NetworkAccess } from "./network/access";
 import type { InterfaceMap } from "./network/addresses";
+import type { SshAttachManager } from "./network/ssh-attach";
 import type { TailscaleServeAdapterOptions } from "./network/tailscale";
 import type { TailscaleMobileManager } from "./network/tailscale-mobile";
 import type { HomePaths } from "./paths";
@@ -152,6 +153,10 @@ export interface StartServerOptions {
     adapter?: TailscaleServeAdapterOptions;
     now?: () => number;
   };
+  sshAttach?: {
+    port?: number;
+    now?: () => number;
+  };
   afdeskFlags?: AfdeskFlagOverrides;
   afDiagnostics?: boolean;
   afLegacyGuard?: AfLegacyRouteGuard;
@@ -197,6 +202,8 @@ export interface RunningServer {
   /** Network access (§15.1): the switch, password, remote sessions and the listener binding. */
   network: NetworkAccess;
   tailscale: TailscaleMobileManager;
+  sshAttach: SshAttachManager;
+  sshAttachPort: number | null;
   projectionDb?: ProjectionDb | null;
   afInvoker?: AfInvokerLike;
   afGuard?: AfLegacyRouteGuard;

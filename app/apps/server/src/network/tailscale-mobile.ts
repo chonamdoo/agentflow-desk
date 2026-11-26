@@ -75,12 +75,18 @@ export interface PendingServeCleanup {
   readonly targetPort: number;
 }
 
+export interface TailscaleServeDesiredState {
+  readonly desired: boolean;
+  readonly servePort: number;
+}
+
 export interface TailscaleMobileManagerOptions {
   readonly httpServer: HttpServer;
   readonly store: RemoteAccessStore;
   readonly featureEnabled: boolean;
   readonly getHostId: () => Promise<string> | string;
   readonly pendingCleanupFile?: string;
+  readonly desiredStateFile?: string;
   readonly adapter?: TailscaleServeAdapter;
   readonly adapterOptions?: TailscaleServeAdapterOptions;
   readonly now?: () => number;
@@ -151,6 +157,39 @@ function loadPendingServeCleanup(
   return null;
 }
 
+function writeAtomicPrivateJson(
+  filePath: string,
+  payload: unknown,
+  label: string,
+  log: (message: string) => void,
+): void {
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+    const flags =
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+    const fd = openSync(tmpPath, flags, 0o600);
+    try {
+      writeFileSync(fd, `${JSON.stringify(payload)}\n`, "utf8");
+      try {
+        fchmodSync(fd, 0o600);
+      } catch (error) {
+        log(`${label} chmod skipped: ${String(error)}`);
+      }
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch (unlinkError) {
+      log(`${label} temp file not removed: ${String(unlinkError)}`);
+    }
+    log(`${label} write failed: ${String(error)}`);
+  }
+}
+
 function persistPendingServeCleanup(
   filePath: string | undefined,
   target: PendingServeCleanup | null,
@@ -165,32 +204,41 @@ function persistPendingServeCleanup(
     }
     return;
   }
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  writeAtomicPrivateJson(filePath, target, "tailscale pending cleanup", log);
+}
+
+function loadDesiredServeState(
+  filePath: string | undefined,
+  log: (message: string) => void,
+): TailscaleServeDesiredState | null {
+  if (!filePath) return null;
+  let raw: string;
   try {
-    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-    const flags =
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
-    const fd = openSync(tmpPath, flags, 0o600);
-    try {
-      writeFileSync(fd, `${JSON.stringify(target)}\n`, "utf8");
-      try {
-        fchmodSync(fd, 0o600);
-      } catch (error) {
-        // The file was already created with mode 0600 (openSync above); the chmod is a belt.
-        log(`tailscale pending cleanup chmod skipped: ${String(error)}`);
-      }
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmpPath, filePath);
+    raw = readFileSync(filePath, "utf8");
   } catch (error) {
-    try {
-      unlinkSync(tmpPath);
-    } catch (unlinkError) {
-      log(`tailscale pending cleanup temp file not removed: ${String(unlinkError)}`);
-    }
-    log(`tailscale pending cleanup write failed: ${String(error)}`);
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    log(`tailscale desired state read failed: ${String(error)}`);
+    return null;
   }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && typeof parsed.desired === "boolean") {
+      const servePort = isValidPort(parsed.servePort) ? parsed.servePort : DEFAULT_SERVE_PORT;
+      return { desired: parsed.desired, servePort };
+    }
+  } catch (error) {
+    log(`tailscale desired state parse failed: ${String(error)}`);
+  }
+  return null;
+}
+
+function persistDesiredServeState(
+  filePath: string | undefined,
+  state: TailscaleServeDesiredState,
+  log: (message: string) => void,
+): void {
+  if (!filePath) return;
+  writeAtomicPrivateJson(filePath, state, "tailscale desired state", log);
 }
 
 export class TailscaleMobileManager {
@@ -198,6 +246,7 @@ export class TailscaleMobileManager {
   private readonly featureEnabled: boolean;
   private readonly getHostId: () => Promise<string> | string;
   private readonly pendingCleanupFile: string | undefined;
+  private readonly desiredStateFile: string | undefined;
   private readonly adapter: TailscaleServeAdapter;
   private readonly now: () => number;
   private readonly onRecordSecurityEvent: (address: string, reason: string) => void;
@@ -222,6 +271,7 @@ export class TailscaleMobileManager {
   private transitionQueue: Promise<void> = Promise.resolve();
   private activeTransitions = 0;
   private activeDisablePromise: Promise<TailscaleStatus> | null = null;
+  private activeDisableClearsDesired = false;
   private pendingServeCleanup: PendingServeCleanup | null = null;
 
   constructor(opts: TailscaleMobileManagerOptions) {
@@ -229,6 +279,7 @@ export class TailscaleMobileManager {
     this.featureEnabled = opts.featureEnabled;
     this.getHostId = opts.getHostId;
     this.pendingCleanupFile = opts.pendingCleanupFile;
+    this.desiredStateFile = opts.desiredStateFile;
     this.adapter = opts.adapter ?? new TailscaleServeAdapter(opts.adapterOptions);
     this.now = opts.now ?? Date.now;
     this.onRecordSecurityEvent = opts.onRecordSecurityEvent ?? (() => {});
@@ -391,6 +442,7 @@ export class TailscaleMobileManager {
       this.baseUrl = baseUrl;
       this.state = this.mobileSessionCount() > 0 ? "paired_active" : "serve_ready";
       this.startHealthCheck();
+      persistDesiredServeState(this.desiredStateFile, { desired: true, servePort }, this.log);
       this.log(`tailscale mobile enabled: ${baseUrl} -> 127.0.0.1:${targetPort}`);
       return this.status();
     } catch (error) {
@@ -410,8 +462,9 @@ export class TailscaleMobileManager {
     }
   }
 
-  async disable(): Promise<TailscaleStatus> {
-    if (this.activeDisablePromise !== null) {
+  async disable(opts: { readonly clearDesired?: boolean } = {}): Promise<TailscaleStatus> {
+    const clearDesired = opts.clearDesired !== false;
+    if (this.activeDisablePromise !== null && (!clearDesired || this.activeDisableClearsDesired)) {
       return this.activeDisablePromise;
     }
     this.activeTransitions += 1;
@@ -419,14 +472,25 @@ export class TailscaleMobileManager {
     let run: Promise<TailscaleStatus>;
     run = prev
       .catch(() => {})
-      .then(() => this.performDisable())
+      .then(() => {
+        if (clearDesired) {
+          persistDesiredServeState(
+            this.desiredStateFile,
+            { desired: false, servePort: this.servePort },
+            this.log,
+          );
+        }
+        return this.performDisable();
+      })
       .finally(() => {
         if (this.activeDisablePromise === run) {
           this.activeDisablePromise = null;
+          this.activeDisableClearsDesired = false;
         }
         this.activeTransitions -= 1;
       });
     this.activeDisablePromise = run;
+    this.activeDisableClearsDesired = clearDesired;
     this.transitionQueue = run.then(
       () => undefined,
       () => undefined,
@@ -491,11 +555,26 @@ export class TailscaleMobileManager {
 
   async recoverPendingCleanup(): Promise<void> {
     if (this.pendingServeCleanup === null) return;
-    await this.disable().catch((err) => {
+    await this.disable({ clearDesired: false }).catch((err) => {
       this.log(
         `tailscale mobile startup cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     });
+  }
+
+  async restoreDesiredServe(): Promise<boolean> {
+    if (!this.featureEnabled) return false;
+    const desiredState = loadDesiredServeState(this.desiredStateFile, this.log);
+    if (!desiredState?.desired) return false;
+    try {
+      await this.enable(desiredState.servePort);
+      return true;
+    } catch (err) {
+      this.log(
+        `tailscale mobile desired serve auto-restore failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
   }
 
   async openPairing(opts: { scope?: MobileScope } = {}): Promise<TailscalePairResponse> {
@@ -672,7 +751,7 @@ export class TailscaleMobileManager {
   ): AuthenticatedMobileSession | undefined {
     if (!this.enabled || !token) return undefined;
     const session = this.store.verifySession(token);
-    if (!session?.scope) return undefined;
+    if (!session?.scope || session.scope === "desktop:attach") return undefined;
     const normalizedHost = normalizeHostHeader(requestHost, "https");
     if (!session.boundHost || normalizeHostHeader(session.boundHost, "https") !== normalizedHost) {
       return undefined;
@@ -754,7 +833,7 @@ export class TailscaleMobileManager {
   }
 
   async close(): Promise<void> {
-    await this.disable().catch((err) => {
+    await this.disable({ clearDesired: false }).catch((err) => {
       this.log(
         `tailscale mobile close cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -769,7 +848,9 @@ export class TailscaleMobileManager {
   }
 
   private mobileSessionCount(): number {
-    return this.store.liveSessions().filter((s: RemoteSessionRecord) => s.scope !== undefined)
+    return this.store
+      .liveSessions()
+      .filter((s: RemoteSessionRecord) => s.scope !== undefined && s.scope !== "desktop:attach")
       .length;
   }
 

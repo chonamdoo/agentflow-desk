@@ -479,9 +479,10 @@ export function createApi(ctx: ApiContext) {
           resolveVerifiedActor: (c) => {
             const mobile = getRequestMobileSession(c.req.raw);
             if (mobile) {
-              return mobile.scope === "mobile:readonly"
-                ? undefined
-                : { kind: "human", id: mobile.id ?? "mobile-human" };
+              if (mobile.scope === "mobile:standard" || mobile.scope === "desktop:attach") {
+                return { kind: "human", id: mobile.id ?? "mobile-human" };
+              }
+              return undefined;
             }
             if (isRemoteRequest(c)) return undefined;
             return { kind: "human", id: "local-human" };

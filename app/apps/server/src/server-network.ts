@@ -8,6 +8,7 @@ import { contentSecurityPolicy } from "./content-security";
 import type { EventStore } from "./events/store";
 import { NetworkAccess } from "./network/access";
 import { HttpListener } from "./network/listener";
+import { SSH_ATTACH_COOKIE_NAME, SshAttachManager } from "./network/ssh-attach";
 import { RemoteAccessStore } from "./network/store";
 import { TailscaleMobileManager } from "./network/tailscale-mobile";
 import type { HomePaths } from "./paths";
@@ -19,12 +20,14 @@ import { formatHostPort, matchesBearerBoundHost, securityMiddleware } from "./se
 import type { StartServerOptions } from "./server-types";
 import type { Exec } from "./services/exec";
 import { FILE_RESET_NOTICES, reportFileReset } from "./services/file-reset-notice";
+import { generateToken } from "./token";
 
 export function createServerHttpHost(opts: {
   serverOpts: StartServerOptions;
   flags: Readonly<AfdeskFlags>;
   paths: HomePaths;
   store: EventStore;
+  instanceId?: string;
   log: (message: string) => void;
   getPort: () => number;
   getBaseOrigins: () => Set<string>;
@@ -33,6 +36,7 @@ export function createServerHttpHost(opts: {
   onCloseAllMobileWs?: () => void;
 }) {
   const { serverOpts, flags, paths, store, log, getPort, getBaseOrigins } = opts;
+  const instanceId = opts.instanceId ?? generateToken(16);
   const app = new Hono();
   const wss = new WebSocketServer({ noServer: true });
   const httpServer = createAdaptorServer({ fetch: app.fetch, websocket: { server: wss } });
@@ -58,11 +62,23 @@ export function createServerHttpHost(opts: {
     featureEnabled: isAfdeskFeatureEnabled(flags, "tailscaleMobile"),
     getHostId: opts.getHostId ?? (() => ""),
     pendingCleanupFile: paths.tailscalePendingCleanup,
+    desiredStateFile: paths.tailscaleServeDesired,
     adapterOptions: serverOpts.tailscaleMobile?.adapter,
     now: serverOpts.tailscaleMobile?.now,
     onRecordSecurityEvent: (address, reason) => network.recordFailedSignIn(address, reason),
     onCloseSessionWs: opts.onCloseSessionWs,
     onCloseAllMobileWs: opts.onCloseAllMobileWs,
+    log,
+  });
+  const sshAttach = new SshAttachManager({
+    httpServer: httpServer as Server,
+    store: remoteStore,
+    featureEnabled: isAfdeskFeatureEnabled(flags, "headlessHost"),
+    instanceId,
+    now: serverOpts.sshAttach?.now,
+    onRecordSecurityEvent: (address, reason) => network.recordFailedSignIn(address, reason),
+    onCloseSessionWs: opts.onCloseSessionWs,
+    onCloseAllAttachWs: opts.onCloseAllMobileWs,
     log,
   });
   const sessionCookie = () => `codeden_session_${getPort()}`;
@@ -79,7 +95,7 @@ export function createServerHttpHost(opts: {
       cookieName: tokenCookie,
       allowedOrigins,
       publicPaths: new Set(["/api/health", "/mcp", "/.well-known/afdesk/environment"]),
-      loopbackOnlyPaths: new Set(["/mcp", ...BROWSER_LOOPBACK_ONLY_PATHS]),
+      loopbackOnlyPaths: new Set(["/mcp", "/runner", ...BROWSER_LOOPBACK_ONLY_PATHS]),
       remote: {
         enabled: () => network.enabled,
         ownHosts: () => network.ownHosts(),
@@ -92,7 +108,9 @@ export function createServerHttpHost(opts: {
         verifyBearerSession: (token, host) => {
           if (!token) return undefined;
           const session = network.store.verifySession(token);
-          if (!session?.scope || !session.boundHost) return undefined;
+          if (!session?.scope || session.scope === "desktop:attach" || !session.boundHost) {
+            return undefined;
+          }
           if (!matchesBearerBoundHost(session.boundHost, host)) {
             return undefined;
           }
@@ -113,9 +131,24 @@ export function createServerHttpHost(opts: {
         verifyBearerSession: (token, host) => tailscale.verifyBearerSession(token, host),
         consumeWsTicket: (ticket, host) => tailscale.consumeWsTicket(ticket, host),
       },
+      sshAttach: {
+        enabled: () => sshAttach.enabled,
+        cookieName: () => SSH_ATTACH_COOKIE_NAME,
+        verifyCookieSession: (token) => sshAttach.verifyCookieSession(token),
+      },
     }),
   );
-  return { app, wss, httpServer, listener, network, tailscale, sessionCookie, tokenCookie };
+  return {
+    app,
+    wss,
+    httpServer,
+    listener,
+    network,
+    tailscale,
+    sshAttach,
+    sessionCookie,
+    tokenCookie,
+  };
 }
 
 export async function startHomeRunner(opts: {

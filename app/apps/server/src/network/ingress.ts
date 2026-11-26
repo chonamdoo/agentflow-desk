@@ -1,11 +1,12 @@
-import type { MobileScope } from "@codeden/contracts";
+import type { IngressKind, MobileScope } from "@codeden/contracts";
 
-export type RequestIngress = "local" | "tailscale-remote";
+export type RequestIngress = IngressKind;
 
 export interface AuthenticatedMobileSession {
   readonly id: string;
   readonly scope: MobileScope;
   readonly boundHost?: string;
+  readonly boundOrigin?: string;
 }
 
 const socketIngress = new WeakMap<object, RequestIngress>();
