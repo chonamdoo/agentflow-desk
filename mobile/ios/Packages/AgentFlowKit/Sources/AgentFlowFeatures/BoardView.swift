@@ -2,7 +2,6 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
-/// 보드: waiting.kind filter chips over the cards `af` and the bot ledger report.
 public struct BoardView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let board: BoardStore
@@ -43,7 +42,7 @@ public struct BoardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 header(palette: palette)
-                Text("사람 승인 \(state.titleCount)")
+                Text("\(UserFacingCopy.needsConfirmationLabel) \(state.titleCount)")
                     .font(AgentFlowFont.display)
                     .foregroundStyle(palette.fg)
                     .accessibilityAddTraits(.isHeader)
@@ -52,14 +51,14 @@ public struct BoardView: View {
                 if connection.state.activeProfile == nil {
                     EmptyStateCard(
                         title: "연결된 Desk가 없습니다",
-                        detail: "같은 Tailnet의 Desk 데스크톱과 기기를 연결하면 보드가 채워집니다.",
+                        detail: "같은 Tailnet의 Desk 데스크톱과 기기를 연결하면 확인 항목이 표시됩니다.",
                         actionTitle: "기기 연결",
                         action: onPair
                     )
                 } else if let error = state.errorMessage {
-                    RefusalNoticeBanner(title: "보드를 불러오지 못했습니다", detail: error)
+                    RefusalNoticeBanner(title: "확인 목록을 불러오지 못했습니다", detail: error)
                 } else if state.hasLoaded && state.cards.isEmpty {
-                    EmptyStateCard(title: "처리할 항목이 없습니다", detail: "사람 승인이 필요한 run이 생기면 여기에 올라옵니다.")
+                    EmptyStateCard(title: "처리할 항목이 없습니다", detail: "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다.")
                 }
 
                 ForEach(state.visibleAttention) { card in
@@ -182,13 +181,13 @@ public struct BoardView: View {
                         let meta = card.metaLine(now: Date())
                         if !meta.isEmpty {
                             Text(meta)
-                                .font(AgentFlowFont.monoSmall)
+                                .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg3)
                                 .multilineTextAlignment(.leading)
                         }
                     }
                     Spacer(minLength: 0)
-                    KindTag(card.summary?.actionClass.rawValue ?? "af")
+                    KindTag(card.primaryCategoryLabelKo)
                 }
                 HStack(spacing: 6) {
                     CardStateBadge(state: card.cardState, rawLabel: card.rawState)
@@ -198,7 +197,9 @@ public struct BoardView: View {
                             resumeAt: card.waitingKind == .providerBackoff ? card.retryAt.map { BoardCard.clock($0) } : nil
                         )
                     }
-                    if let tag = card.kindTag { KindTag(tag) }
+                    if let label = card.localizedKindLabelKo, label != card.primaryCategoryLabelKo {
+                        KindTag(label)
+                    }
                 }
             }
             .padding(AgentFlowSpace.u3)

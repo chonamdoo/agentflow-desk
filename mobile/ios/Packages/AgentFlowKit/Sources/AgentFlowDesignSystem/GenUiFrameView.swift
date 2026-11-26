@@ -34,11 +34,11 @@ public struct GenUiFrameView: View {
 
     public var body: some View {
         switch GenUiGateEvaluator.evaluate(block) {
-        case .fallbackToPlainText(let reason, let plainText):
+        case .fallbackToPlainText(_, let plainText):
             BotProseCard(
                 agentName: block.agentName,
                 text: plainText,
-                fallbackNotice: "허용되지 않는 UI(\(reason))라 평문으로 바꿨습니다."
+                fallbackNotice: "허용되지 않는 구성이라 일반 텍스트로 표시합니다."
             )
         case .allowed(let kind):
             allowedFrame(kind: kind)
@@ -83,7 +83,7 @@ public struct GenUiFrameView: View {
         .toolbar {
             if kind == .form && !isLongForm && focusedField != nil {
                 ToolbarItem(placement: .keyboard) {
-                    Text("보내면 승인 카드로 올라갑니다")
+                    Text("보내면 확인 요청으로 올라갑니다")
                         .font(AgentFlowFont.xxs)
                         .lineLimit(1)
                         .fixedSize()
@@ -151,7 +151,7 @@ public struct GenUiFrameView: View {
                 VStack(spacing: 6) {
                     submitButton
                         .accessibilityIdentifier("form-submit")
-                    Text("보내면 승인 카드로 올라갑니다")
+                    Text("보내면 확인 요청으로 올라갑니다")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }

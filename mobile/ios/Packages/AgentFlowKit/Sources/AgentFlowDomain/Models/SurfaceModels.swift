@@ -476,7 +476,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public var metaLine: String {
-        "\(mode) · 구성원 \(memberCount) · 최대 hop \(maxHops)"
+        "구성원 \(memberCount)명 · \(UserFacingCopy.roomStateLabelKo(state))"
     }
 }
 
@@ -617,13 +617,15 @@ public struct RunEvidence: Sendable, Equatable {
         self.actions = actions
     }
 
-    /// The label "run.done VERIFIED" is only honest once the ledger has moved the run past
-    /// verification; a self-reported state is not completion.
     public var isRunDoneVerified: Bool {
         switch cardState {
         case .readyToMerge, .prOpen, .merged: return true
         default: return false
         }
+    }
+
+    public var verificationStatusLabelKo: String {
+        isRunDoneVerified ? UserFacingCopy.verifiedCompleteLabel : UserFacingCopy.awaitingVerificationLabel
     }
 
     public var totalAdditions: Int { diffFiles.reduce(0) { $0 + $1.additions } }

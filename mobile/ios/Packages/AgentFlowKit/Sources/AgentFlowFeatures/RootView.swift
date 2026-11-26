@@ -5,12 +5,9 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Four tabs (보드 · 브리핑 · 스레드 · 증거) over one navigation stack each. Settings, 알림함,
-/// 사용량 and 장애 접수 are reached from the board header and 설정, never from the tab bar.
 public struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Bindable private var router: AppRouter
-    /// The tab bar steps aside while the keyboard (and a form's 보내기 bar) is up.
     @State private var keyboardVisible = false
     private let stores: AppStores
 
@@ -22,44 +19,58 @@ public struct RootView: View {
     public var body: some View {
         Group {
             switch router.selectedTab {
-            case .board:
-                NavigationStack(path: $router.boardPath) {
+            case .home:
+                NavigationStack(path: $router.homePath) {
+                    BriefingView(
+                        board: stores.board,
+                        orchestrator: stores.orchestrator,
+                        connection: stores.connection,
+                        unreadCount: stores.notifications.state.unreadCount,
+                        estopActive: stores.halt.state.estop.active,
+                        onOpenCard: open,
+                        onOpenConfirmations: { router.selectedTab = .confirmations },
+                        onOpenNotifications: { router.push(.notifications) },
+                        onOpenHalt: { router.push(.halt) },
+                        onOpenSettings: { router.push(.settings) },
+                        onPair: { router.isPairingPresented = true }
+                    )
+                    .navigationDestination(for: AppRoute.self, destination: destination)
+                }
+            case .confirmations:
+                NavigationStack(path: $router.confirmationsPath) {
                     BoardView(
                         board: stores.board,
                         connection: stores.connection,
                         unreadCount: stores.notifications.state.unreadCount,
                         estopActive: stores.halt.state.estop.active,
                         onOpenCard: open,
-                        onOpenNotifications: { router.boardPath.append(.notifications) },
-                        onOpenHalt: { router.boardPath.append(.halt) },
-                        onOpenSettings: { router.boardPath.append(.settings) },
+                        onOpenNotifications: { router.push(.notifications) },
+                        onOpenHalt: { router.push(.halt) },
+                        onOpenSettings: { router.push(.settings) },
                         onPair: { router.isPairingPresented = true }
                     )
                     .navigationDestination(for: AppRoute.self, destination: destination)
                 }
-            case .briefing:
-                NavigationStack(path: $router.briefingPath) {
-                    BriefingView(board: stores.board, orchestrator: stores.orchestrator, connection: stores.connection)
-                        .navigationDestination(for: AppRoute.self, destination: destination)
+            case .projects:
+                NavigationStack(path: $router.projectsPath) {
+                    EvidenceListView(
+                        board: stores.board,
+                        projects: stores.projects,
+                        connection: stores.connection,
+                        onOpen: open,
+                        onPair: { router.isPairingPresented = true }
+                    )
+                    .navigationDestination(for: AppRoute.self, destination: destination)
                 }
-            case .threads:
-                NavigationStack(path: $router.threadsPath) {
+            case .bots:
+                NavigationStack(path: $router.botsPath) {
                     ThreadsView(
                         bots: stores.bots,
                         connection: stores.connection,
                         onOpenBot: { bot in
-                            router.threadsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                            stores.bots.send(.selectBot(bot.id))
+                            router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
                         },
-                        onPair: { router.isPairingPresented = true }
-                    )
-                    .navigationDestination(for: AppRoute.self, destination: destination)
-                }
-            case .evidence:
-                NavigationStack(path: $router.evidencePath) {
-                    EvidenceListView(
-                        board: stores.board,
-                        connection: stores.connection,
-                        onOpen: open,
                         onPair: { router.isPairingPresented = true }
                     )
                     .navigationDestination(for: AppRoute.self, destination: destination)
@@ -68,7 +79,10 @@ public struct RootView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !keyboardVisible {
-                AgentFlowTabBar(selection: router.selectedTab) { router.selectedTab = $0 }
+                AgentFlowTabBar(
+                    selection: router.selectedTab,
+                    confirmationsBadgeCount: stores.board.state.titleCount
+                ) { router.selectedTab = $0 }
             }
         }
         #if canImport(UIKit)
@@ -97,11 +111,9 @@ public struct RootView: View {
             if phase == .active { stores.refreshData() }
         }
         .onChange(of: stores.bots.state.acceptedSubmissions) { _, _ in
-            // A form went out; the approval card it raises should show up without waiting for the poll.
             stores.refreshData()
         }
         .onChange(of: stores.inbox.state.acceptedMessages) { _, _ in
-            // The server accepted a decision; ask for the next snapshot instead of assuming it.
             stores.refreshData()
         }
     }
@@ -125,17 +137,19 @@ public struct RootView: View {
                 EvidenceDetailView(
                     evidence: stores.evidence,
                     card: card,
-                    authenticate: { await stores.authenticate(reason: "\(card.title) Diff·증거를 엽니다") },
+                    authenticate: { await stores.authenticate(reason: "\(card.title) 변경 내용과 검증 결과를 엽니다") },
                     loadImage: { try await stores.loadEvidenceImage($0) }
                 )
             } else {
-                EmptyStateCard(title: "run을 찾을 수 없습니다", detail: "보드에서 사라진 run입니다.")
+                EmptyStateCard(title: "작업을 찾을 수 없습니다", detail: "목록에서 사라진 작업입니다.")
             }
         case .botThread(let botId, let botName, let runId):
             BotLiveRunView(
                 botId: botId,
                 botName: botName,
                 runId: runId ?? stores.bots.state.queuedRunIds[botId],
+                botSummary: stores.bots.state.bots.first { $0.id == botId },
+                deliverables: stores.bots.state.deliverables,
                 hasPendingApproval: stores.inbox.state.approvals.contains { $0.botId == botId },
                 promptError: stores.bots.state.promptErrors[botId],
                 acceptedSubmissions: stores.bots.state.acceptedSubmissions,
@@ -145,23 +159,23 @@ public struct RootView: View {
                 onSubmitForm: { blockId, values in stores.bots.send(.submitGenUi(botId: botId, blockId: blockId, values: values)) },
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
                 onOpenApprovals: {
-                    router.selectedTab = .board
+                    router.selectedTab = .confirmations
                 }
             )
         case .notifications:
             NotificationsView(store: stores.notifications) { _ in
-                router.selectedTab = .board
-                router.boardPath = []
+                router.selectedTab = .confirmations
+                router.confirmationsPath = []
             }
             .onAppear { stores.notifications.send(.load) }
         case .settings:
             SettingsView(
                 connection: stores.connection,
-                onOpenUsage: { router.boardPath.append(.usage) },
-                onOpenIncidents: { router.boardPath.append(.incidents) },
-                onOpenCapabilities: { router.boardPath.append(.capabilities) },
-                onOpenResultCodes: { router.boardPath.append(.resultCodes) },
-                onOpenDesignReference: { router.boardPath.append(.designReference($0)) },
+                onOpenUsage: { router.push(.usage) },
+                onOpenIncidents: { router.push(.incidents) },
+                onOpenCapabilities: { router.push(.capabilities) },
+                onOpenResultCodes: { router.push(.resultCodes) },
+                onOpenDesignReference: { router.push(.designReference($0)) },
                 onPair: { router.isPairingPresented = true }
             )
         case .designReference(let reference):

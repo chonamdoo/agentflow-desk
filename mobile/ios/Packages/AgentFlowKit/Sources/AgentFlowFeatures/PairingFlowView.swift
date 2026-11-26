@@ -128,10 +128,10 @@ public struct PairingFlowView: View {
             stepHeader("호스트 확인", counter: "1 / 4", palette: palette)
             KeyValueCard(rows: [
                 ("호스트", host),
-                ("네트워크", (PairingVerification.tailnetName(host: host).map { "\($0) · Tailnet" }) ?? pending.transport.rawValue),
+                ("네트워크", (PairingVerification.tailnetName(host: host).map { "\($0) · Tailnet" }) ?? pending.transport.displayLabel),
                 ("환경", payload.environmentId ?? "—"),
-                ("af 버전", Self.afVersionLabel(connection.state.hostEnvironment)),
-                ("범위", payload.scope.designLabel)
+                ("엔진 버전", Self.afVersionLabel(connection.state.hostEnvironment)),
+                ("권한", payload.scope.localizedLabelKo)
             ])
             InlineNotice(
                 tone: .failed,
@@ -179,28 +179,27 @@ public struct PairingFlowView: View {
             KeyValueCard(rows: [
                 ("호스트", pending.targetHost),
                 ("환경", pending.payload.environmentId ?? "—"),
-                ("범위", pending.payload.scope.designLabel)
+                ("권한", pending.payload.scope.localizedLabelKo)
             ])
             Button("다음") { connection.send(.qrSummaryConfirmed) }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
         }
     }
 
-    // 3 / 4
     @ViewBuilder
     private func scopeStep(palette: AgentFlowPalette) -> some View {
         let granted = connection.state.pendingConfirmation?.payload.scope ?? .readonly
         stepHeader("이 기기의 권한", counter: "3 / 4", note: "나중에 데스크톱에서만 바꿀 수 있습니다", palette: palette)
         Text("범위는 데스크톱이 QR에 담아 준 값으로 정해집니다. 바꾸려면 데스크톱에서 다시 시작하세요.")
             .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-        scopeCard(title: "승인·검토", label: "mobile:rw", detail: "대기함을 보고 승인·거절할 수 있습니다. 고위험 건은 Face ID가 따로 붙습니다.", selected: granted == .standard, palette: palette)
-        scopeCard(title: "보기만", label: "mobile:readonly", detail: "상태와 Diff를 볼 수 있고 아무것도 바꾸지 못합니다.", selected: granted == .readonly, palette: palette)
+        scopeCard(title: "승인·검토", label: "승인 가능", detail: "확인 목록을 보고 승인·거절할 수 있습니다. 고위험 건은 Face ID가 따로 붙습니다.", selected: granted == .standard, palette: palette)
+        scopeCard(title: "보기만", label: "읽기 전용", detail: "상태와 Diff를 볼 수 있고 아무것도 바꾸지 못합니다.", selected: granted == .readonly, palette: palette)
         SectionHeading(text: "어느 쪽을 골라도 막히는 것")
         KeyValueCard(rows: [
             ("인계 받기", "데스크톱 로컬 전용"),
-            ("시크릿 원문 보기", "차단"),
-            ("원시 백업 API", "403"),
-            ("자율 등급·guard 편집", "금지")
+            ("비밀 키 원문 보기", "차단"),
+            ("원시 백업 내보내기", "차단"),
+            ("승인 방식·안전 규칙 편집", "금지")
         ])
         Button("이 권한으로 연결") { connection.send(.scopeAccepted) }
             .buttonStyle(AchromaticPrimaryButtonStyle())
@@ -285,10 +284,10 @@ public struct PairingFlowView: View {
             tone: .done,
             icon: "checkmark.circle",
             title: "\(host)에 연결됐습니다",
-            detail: "권한 \(state.activeProfile?.scope.designLabel ?? "—") · Face ID \(state.biometricRegistered ? "등록됨" : "미등록")"
+            detail: "권한 \(state.activeProfile?.scope.localizedLabelKo ?? "—") · Face ID \(state.biometricRegistered ? "등록됨" : "미등록")"
         )
         DeviceListSection(connection: connection)
-        Button("대기함으로") {
+        Button("확인으로") {
             connection.send(.dismissPairingResult)
             onClose()
         }

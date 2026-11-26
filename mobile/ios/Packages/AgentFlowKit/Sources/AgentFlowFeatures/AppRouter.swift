@@ -22,11 +22,11 @@ public enum AppRoute: Hashable, Sendable {
 @MainActor
 @Observable
 public final class AppRouter {
-    public var selectedTab: AppTab = .board
-    public var boardPath: [AppRoute] = []
-    public var briefingPath: [AppRoute] = []
-    public var threadsPath: [AppRoute] = []
-    public var evidencePath: [AppRoute] = []
+    public var selectedTab: AppTab = .home
+    public var homePath: [AppRoute] = []
+    public var confirmationsPath: [AppRoute] = []
+    public var projectsPath: [AppRoute] = []
+    public var botsPath: [AppRoute] = []
     public var isPairingPresented: Bool = false
     public var pendingDeepLinkURI: String?
 
@@ -34,10 +34,10 @@ public final class AppRouter {
 
     public func push(_ route: AppRoute) {
         switch selectedTab {
-        case .board: boardPath.append(route)
-        case .briefing: briefingPath.append(route)
-        case .threads: threadsPath.append(route)
-        case .evidence: evidencePath.append(route)
+        case .home: homePath.append(route)
+        case .confirmations: confirmationsPath.append(route)
+        case .projects: projectsPath.append(route)
+        case .bots: botsPath.append(route)
         }
     }
 

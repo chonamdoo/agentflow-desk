@@ -1,0 +1,177 @@
+import Foundation
+
+public enum ApprovalMode: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case askEveryTime = "ask_every_time"
+    case autoReview = "auto_review"
+    case doNotAsk = "do_not_ask"
+
+    public init(autonomyLevel: Int) {
+        switch autonomyLevel {
+        case ...0:
+            self = .askEveryTime
+        case 1:
+            self = .autoReview
+        default:
+            self = .doNotAsk
+        }
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .askEveryTime: return "매번 묻기"
+        case .autoReview: return "자동 검토"
+        case .doNotAsk: return "묻지 않음"
+        }
+    }
+}
+
+public enum UserFacingCopy {
+    public static let homeTitle = "홈"
+    public static let confirmationsTitle = "확인"
+    public static let projectsTitle = "프로젝트"
+    public static let botsTitle = "봇"
+    public static let projectWorkPrSectionTitle = "작업 · PR"
+    public static let homeAssistantName = "AgentFlow 홈"
+    public static let verifiedCompleteLabel = "완료·검증됨"
+    public static let readyToMergeLabel = "머지 준비"
+    public static let awaitingVerificationLabel = "변경 검증 대기"
+    public static let openReportLabel = "보고서 열기"
+    public static let needsConfirmationLabel = "확인 필요"
+    public static let diagnosticsSectionTitle = "진단"
+
+    public static func botRoleLabelKo(_ rawRole: String) -> String {
+        switch rawRole.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "", "general":
+            return "일반 봇"
+        case "coding", "coding_coordinator", "engineer", "dev":
+            return "코딩 전문가"
+        case "research", "researcher":
+            return "리서치 전문가"
+        case "ops", "operations":
+            return "운영 전문가"
+        case "finance", "treasurer":
+            return "재무 전문가"
+        case "pm", "orchestrator", "coordinator":
+            return "작업 조율"
+        default:
+            return rawRole
+        }
+    }
+
+    public static func roomStateLabelKo(_ rawState: String) -> String {
+        switch rawState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "active", "running":
+            return "진행 중"
+        case "paused":
+            return "일시정지"
+        case "idle":
+            return "대기 중"
+        case "closed", "archived":
+            return "종료됨"
+        default:
+            return "활성"
+        }
+    }
+
+    public static func boardKindLabelKo(_ rawTag: String?) -> String? {
+        guard let rawTag, !rawTag.isEmpty else { return nil }
+        switch rawTag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "approval":
+            return "확인 요청"
+        case "pr_review":
+            return "PR 검토"
+        case "run_failed", "attach_failed":
+            return "실행 중단"
+        case "cleanup_failed":
+            return "정리 필요"
+        case "question":
+            return "질문"
+        case "conflict":
+            return "충돌"
+        case "spec_approval":
+            return "계획 확인"
+        case "info":
+            return "안내"
+        default:
+            return nil
+        }
+    }
+
+    public static func refusalMessageKo(code: String, fallback: String) -> String {
+        switch code {
+        case "desktop_owner_required":
+            return "이 요청은 데스크톱에서 직접 확인해야 합니다."
+        case "biometric_verification_required":
+            return "모바일에서 승인하려면 Face ID 확인이 필요합니다."
+        case "mobile_readonly", "mobile_scope_denied":
+            return "보기 전용으로 연결된 기기에서는 승인하거나 거절할 수 없습니다."
+        case "policy_epoch_stale":
+            return "안전 정책이 바뀌어 이전 요청은 처리할 수 없습니다. 최신 목록을 확인해 주세요."
+        case "approval_expired":
+            return "확인 유효 시간이 지나 처리할 수 없습니다."
+        case "busy":
+            return "다른 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요."
+        default:
+            let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "서버가 요청을 거절했습니다." : trimmed
+        }
+    }
+
+    public static func deliverableActionLabelKo(_ receipt: DeliverableReceipt) -> String {
+        let normalizedType = receipt.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isCodingDeliverable = normalizedType.contains("patch")
+            || normalizedType.contains("pr")
+            || normalizedType.contains("diff")
+            || normalizedType.contains("code")
+        if !isCodingDeliverable {
+            return openReportLabel
+        }
+        let missingGitSha = receipt.gitSha == nil
+            || receipt.unverifiedChecks.contains { $0.lowercased().contains("no_git_sha") }
+        if missingGitSha || receipt.sealedSha256 == nil {
+            return awaitingVerificationLabel
+        }
+        return verifiedCompleteLabel
+    }
+
+    public static var primaryLabelInventory: [String] {
+        var labels: [String] = [
+            homeTitle,
+            confirmationsTitle,
+            projectsTitle,
+            botsTitle,
+            projectWorkPrSectionTitle,
+            homeAssistantName,
+            verifiedCompleteLabel,
+            readyToMergeLabel,
+            awaitingVerificationLabel,
+            openReportLabel,
+            needsConfirmationLabel,
+            diagnosticsSectionTitle
+        ]
+        labels.append(contentsOf: AppTab.allCases.map(\.title))
+        labels.append(contentsOf: CardState.allCases.map(\.localizedLabelKo))
+        labels.append(contentsOf: BotCharacterState.allCases.map(\.localizedLabelKo))
+        labels.append(contentsOf: ActionClass.allCases.map(\.localizedLabelKo))
+        labels.append(contentsOf: WaitingKind.allCases.map(\.labelKo))
+        labels.append(contentsOf: WaitingKind.allCases.map(\.filterLabelKo))
+        labels.append(contentsOf: ApprovalMode.allCases.map(\.labelKo))
+        labels.append(contentsOf: AfExitCode.allCases.map(\.summaryKo))
+        labels.append(contentsOf: MobileScope.allCases.map(\.localizedLabelKo))
+        labels.append(contentsOf: [
+            "desktop_owner_required",
+            "biometric_verification_required",
+            "mobile_readonly",
+            "policy_epoch_stale",
+            "approval_expired",
+            "busy"
+        ].map { refusalMessageKo(code: $0, fallback: "") })
+        labels.append(contentsOf: [
+            "general", "coding", "research", "ops", "finance", "pm", "orchestrator"
+        ].map(botRoleLabelKo))
+        labels.append(contentsOf: [
+            "approval", "pr_review", "run_failed", "cleanup_failed", "question", "conflict", "spec_approval", "info"
+        ].compactMap(boardKindLabelKo))
+        return labels
+    }
+}

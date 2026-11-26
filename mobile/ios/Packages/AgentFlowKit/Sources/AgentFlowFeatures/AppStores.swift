@@ -10,6 +10,7 @@ import UserNotifications
 public typealias BoardStore = MviStore<BoardState, BoardIntent, BoardEffect>
 public typealias InboxStore = MviStore<InboxState, InboxIntent, InboxEffect>
 public typealias BotsStore = MviStore<BotsState, BotsIntent, BotsEffect>
+public typealias ProjectsStore = MviStore<ProjectsState, ProjectsIntent, ProjectsEffect>
 public typealias ConnectionStore = MviStore<ConnectionState, ConnectionIntent, ConnectionEffect>
 public typealias HaltStore = MviStore<GlobalHaltState, GlobalHaltIntent, GlobalHaltEffect>
 public typealias OrchestratorStore = MviStore<OrchestratorState, OrchestratorIntent, OrchestratorEffect>
@@ -18,13 +19,12 @@ public typealias UsageStore = MviStore<UsageState, UsageIntent, UsageEffect>
 public typealias IncidentsStore = MviStore<IncidentsState, IncidentsIntent, IncidentsEffect>
 public typealias EvidenceStore = MviStore<EvidenceState, EvidenceIntent, EvidenceEffect>
 
-/// Every screen store, wired to the live Desk repositories. Stores only mirror what the server
-/// answers: no outcome is decided on the device.
 @MainActor
 public final class AppStores {
     public let board: BoardStore
     public let inbox: InboxStore
     public let bots: BotsStore
+    public let projects: ProjectsStore
     public let connection: ConnectionStore
     public let halt: HaltStore
     public let orchestrator: OrchestratorStore
@@ -126,6 +126,17 @@ public final class AppStores {
                     } catch {
                         dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
                     }
+                }
+            }
+        }
+
+        self.projects = ProjectsStore(initialState: ProjectsState(), reducer: ProjectsReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchProjects:
+                    do { dispatch(.loaded(try await projectRepo.fetchProjects())) } catch { dispatch(.loadFailed(error.localizedDescription)) }
+                case .fetchIssues(let projectId):
+                    do { dispatch(.issuesLoaded(try await projectRepo.fetchIssues(projectId: projectId))) } catch { dispatch(.issuesLoaded([])) }
                 }
             }
         }
@@ -268,13 +279,13 @@ public final class AppStores {
         #endif
     }
 
-    /// One authoritative refresh of everything the tabs show.
     public func refreshAll() {
         if let token = PushTokenCenter.shared.currentToken { registerPush(token: token) }
         connection.send(.load)
         board.send(.load)
         inbox.send(.load)
         bots.send(.load)
+        projects.send(.load)
         notifications.send(.load)
         halt.send(.refresh)
     }
@@ -341,11 +352,11 @@ public final class AppStores {
 }
 
 extension AppStores {
-    /// Re-read what the tabs show; connection and device state are loaded once per launch.
     public func refreshData() {
         board.send(.load)
         inbox.send(.load)
         bots.send(.load)
+        projects.send(.load)
         notifications.send(.load)
         halt.send(.refresh)
     }

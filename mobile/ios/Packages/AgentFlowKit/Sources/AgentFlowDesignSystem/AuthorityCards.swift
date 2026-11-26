@@ -4,22 +4,37 @@ import SwiftUI
 public struct AuthoritySummaryCard: View {
     @Environment(\.colorScheme) private var colorScheme
     private let summary: AuthoritySummary
+    @State private var diagnosticsExpanded = false
 
     public init(summary: AuthoritySummary) {
         self.summary = summary
     }
 
+    private var diagnosticRows: [AuthorityFact] {
+        var rows = summary.diagnosticFacts
+        if !summary.runId.isEmpty, !rows.contains(where: { $0.label == "작업 ID" || $0.label == "runId" }) {
+            rows.append(AuthorityFact(id: "diag-runId", label: "작업 ID", value: summary.runId))
+        }
+        if !summary.sha256.isEmpty {
+            rows.append(AuthorityFact(id: "diag-sha256", label: "SHA-256", value: String(summary.sha256.prefix(16))))
+        }
+        if let gitSha = summary.gitSha, !gitSha.isEmpty {
+            rows.append(AuthorityFact(id: "diag-gitSha", label: "커밋 SHA", value: String(gitSha.prefix(12))))
+        }
+        return rows
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        let diagnostics = diagnosticRows
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.shield")
                     .foregroundStyle(palette.fg2)
                     .font(.system(size: 13, weight: .semibold))
                 Text(summary.title.isEmpty ? "AgentFlow 검증 요약" : summary.title)
-                    .font(AgentFlowFont.monoXxs)
-                    .tracking(1.0)
+                    .font(AgentFlowFont.xxs.weight(.bold))
                     .foregroundStyle(palette.fg2)
                 Spacer(minLength: 0)
             }
@@ -32,28 +47,44 @@ public struct AuthoritySummaryCard: View {
                             .foregroundStyle(palette.fg3)
                             .frame(minWidth: 78, alignment: .leading)
                         Text(fact.value)
-                            .font(AgentFlowFont.monoSmall)
+                            .font(AgentFlowFont.ui)
                             .foregroundStyle(palette.fg)
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                if !summary.sha256.isEmpty {
-                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
-                        Text("sha256")
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                            .foregroundStyle(palette.fg3)
-                            .frame(minWidth: 78, alignment: .leading)
-                        Text(String(summary.sha256.prefix(12)))
-                            .font(AgentFlowFont.monoSmall)
-                            .foregroundStyle(palette.fg)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
             }
 
-            if let exitCode = summary.exitCode {
-                ExitCodeBadge(exitCode: exitCode)
+            if !diagnostics.isEmpty || summary.exitCode != nil {
+                Divider().overlay(palette.line)
+                DisclosureGroup(isExpanded: $diagnosticsExpanded) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(diagnostics) { fact in
+                            HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
+                                Text(fact.label)
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg3)
+                                    .frame(minWidth: 78, alignment: .leading)
+                                Text(fact.value)
+                                    .font(AgentFlowFont.monoSmall)
+                                    .foregroundStyle(palette.fg2)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        if let exitCode = summary.exitCode {
+                            ExitCodeBadge(exitCode: exitCode)
+                                .padding(.top, 2)
+                        }
+                    }
+                    .padding(.top, 4)
+                } label: {
+                    Text(UserFacingCopy.diagnosticsSectionTitle)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                }
+                .tint(palette.fg3)
             }
         }
         .padding(AgentFlowSpace.u3)
@@ -81,8 +112,7 @@ public struct BotProseCard: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Text("봇이 쓴 글 (참고용, 판단 근거 아님) · \(agentName)")
-                    .font(AgentFlowFont.monoXxs)
-                    .tracking(0.8)
+                    .font(AgentFlowFont.xxxs)
                     .foregroundStyle(palette.fg4)
                 Spacer(minLength: 0)
             }

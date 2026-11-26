@@ -42,6 +42,10 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public var visualIdentity: BotVisualIdentity {
         BotVisualIdentity.derived(from: slug.isEmpty ? id : slug)
     }
+
+    public var approvalMode: ApprovalMode {
+        ApprovalMode(autonomyLevel: autonomyLevel)
+    }
 }
 
 public struct BotRunStep: Identifiable, Codable, Sendable, Equatable, Hashable {
@@ -90,6 +94,10 @@ public struct DeliverableReceipt: Identifiable, Codable, Sendable, Equatable, Ha
         self.unverifiedChecks = unverifiedChecks
         self.sealedAt = sealedAt
     }
+
+    public var primaryActionLabelKo: String {
+        UserFacingCopy.deliverableActionLabelKo(self)
+    }
 }
 
 public struct AuthoritySummary: Sendable, Equatable, Hashable {
@@ -98,6 +106,7 @@ public struct AuthoritySummary: Sendable, Equatable, Hashable {
     public let sha256: String
     public let gitSha: String?
     public let facts: [AuthorityFact]
+    public let diagnosticFacts: [AuthorityFact]
     public let exitCode: AfExitCode?
 
     public init(
@@ -106,6 +115,7 @@ public struct AuthoritySummary: Sendable, Equatable, Hashable {
         sha256: String,
         gitSha: String? = nil,
         facts: [AuthorityFact],
+        diagnosticFacts: [AuthorityFact] = [],
         exitCode: AfExitCode? = nil
     ) {
         self.title = title
@@ -113,6 +123,7 @@ public struct AuthoritySummary: Sendable, Equatable, Hashable {
         self.sha256 = sha256
         self.gitSha = gitSha
         self.facts = facts
+        self.diagnosticFacts = diagnosticFacts
         self.exitCode = exitCode
     }
 }

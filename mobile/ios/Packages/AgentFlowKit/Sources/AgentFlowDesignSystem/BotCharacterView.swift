@@ -89,7 +89,7 @@ public struct BotCharacterView: View {
             }
         }
         .frame(width: size, height: size)
-        .accessibilityLabel("Bot status \(state.rawValue)")
+        .accessibilityLabel("봇 상태 \(state.localizedLabelKo)")
     }
 
     private func buildHeadPath(silhouette: BotSilhouette, compact: Bool, scale s: CGFloat) -> Path {

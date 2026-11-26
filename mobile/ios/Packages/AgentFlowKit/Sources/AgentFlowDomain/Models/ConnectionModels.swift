@@ -22,9 +22,16 @@ public enum TransportKind: String, Codable, Sendable, Equatable, Hashable {
     }
 }
 
-public enum MobileScope: String, Codable, Sendable, Equatable, Hashable {
+public enum MobileScope: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
     case standard = "mobile:standard"
     case readonly = "mobile:readonly"
+
+    public var localizedLabelKo: String {
+        switch self {
+        case .standard: return "승인·검토"
+        case .readonly: return "보기만"
+        }
+    }
 }
 
 public struct RemoteHostProfile: Identifiable, Codable, Sendable, Equatable, Hashable {
