@@ -3000,6 +3000,43 @@ describe("bots HTTP routes & actor boundaries", () => {
         "repo_not_allowed",
       );
 
+      db.prepare(
+        `INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at, archived_at)
+         VALUES (?, 'local', ?, ?, ?, ?, ?, NULL)`,
+      ).run("repo-b", "Repo B", "repo-b", homeDir, nowIso, nowIso);
+      const multiRuleBot = botStore.createBot({
+        botId: "bot-global-deny",
+        slug: "bot-global-deny",
+        displayName: "Global Deny Bot",
+        kind: "specialist",
+        role: "coding_coordinator",
+        soulSha256: sha256Hex("soul-global-deny"),
+        autonomyLevel: 1,
+        execTier: 2,
+      }).bot;
+      db.prepare(
+        "INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, ?, ?)",
+      ).run(multiRuleBot.botId, "af.delegate", JSON.stringify({ deniedRepos: ["repo-http"] }));
+      db.prepare(
+        "INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, ?, ?)",
+      ).run(multiRuleBot.botId, "af_delegate", JSON.stringify({ allowed: false }));
+      const globalDenyRes = await routes.request(
+        `/${multiRuleBot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Blocked by unscoped global deny",
+            codingDelegation: { repoId: "repo-b", task: "Blocked by unscoped global deny" },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(globalDenyRes.status).toBe(409);
+      expect(((await globalDenyRes.json()) as { error: { code: string } }).error.code).toBe(
+        "repo_not_allowed",
+      );
+
       if (botPlatform.delegationManager) {
         const directSlashDryRun = await executeBotRunLive({
           db,

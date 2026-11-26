@@ -1401,23 +1401,26 @@ function resolveBotAllowedDelegationRepoIds(db: DatabaseSync, botId: string): st
         parsed.revoked === true ||
         parsed.effect === "deny" ||
         parsed.mode === "deny";
-      extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.deniedRepos);
-      extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.deniedRepoIds);
-      extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.blockedRepos);
+      const rowDeniedRepos = new Set<string>();
+      extractRepoIdsFromScopeField(rowDeniedRepos, parsed.deniedRepos);
+      extractRepoIdsFromScopeField(rowDeniedRepos, parsed.deniedRepoIds);
+      extractRepoIdsFromScopeField(rowDeniedRepos, parsed.blockedRepos);
       if (isDenyRule) {
-        let scopedDeny = false;
-        scopedDeny =
-          extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.allowedRepos) || scopedDeny;
-        scopedDeny =
-          extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.allowedRepoIds) || scopedDeny;
-        scopedDeny = extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.repos) || scopedDeny;
-        scopedDeny = extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.repoId) || scopedDeny;
-        scopedDeny =
-          extractRepoIdsFromScopeField(explicitDenyRepoIds, parsed.projectId) || scopedDeny;
-        if (!scopedDeny && explicitDenyRepoIds.size === 0) {
+        extractRepoIdsFromScopeField(rowDeniedRepos, parsed.allowedRepos);
+        extractRepoIdsFromScopeField(rowDeniedRepos, parsed.allowedRepoIds);
+        extractRepoIdsFromScopeField(rowDeniedRepos, parsed.repos);
+        extractRepoIdsFromScopeField(rowDeniedRepos, parsed.repoId);
+        extractRepoIdsFromScopeField(rowDeniedRepos, parsed.projectId);
+        for (const repoId of rowDeniedRepos) {
+          explicitDenyRepoIds.add(repoId);
+        }
+        if (rowDeniedRepos.size === 0) {
           denyAll = true;
         }
         continue;
+      }
+      for (const repoId of rowDeniedRepos) {
+        explicitDenyRepoIds.add(repoId);
       }
       const allowHit =
         extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.allowedRepos) ||
