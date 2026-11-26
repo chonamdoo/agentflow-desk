@@ -310,7 +310,7 @@ function checkCapabilities(
 ): { readonly code: "capability_unavailable"; readonly message: string } | null {
   const caps = info.capabilities;
   if (lane === "session_unscoped") {
-    if (caps.mcp !== true) {
+    if ((slot === "orchestrator" || slot === "pm") && caps.mcp !== true) {
       return {
         code: "capability_unavailable",
         message: `Provider '${info.id}' lacks required 'mcp' capability for slot '${slot}'`,

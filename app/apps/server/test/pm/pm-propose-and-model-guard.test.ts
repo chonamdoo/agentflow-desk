@@ -508,4 +508,215 @@ describe("0-C PM model/effort guard and 1-B propose_code locked read-only sessio
       sessionsBefore,
     );
   });
+
+  it("1-A + 1-B: propose_code resolves omitted provider via providers.proposer, project override, and fallbacks.code_propose", async () => {
+    const h = await setupHarness();
+    const pmId = await wakePmAsUser(h);
+    h.calls.length = 0;
+
+    const agyInfo: ProviderInfo = {
+      id: "agy",
+      displayName: "AGY",
+      models: [{ id: "gemini-3.8-flash-high", label: "Flash High", efforts: [], isDefault: true }],
+      capabilities: {
+        resume: true,
+        steer: false,
+        interrupt: true,
+        approvals: true,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: false,
+        mcp: true,
+        skills: false,
+        liveAutonomy: false,
+        readOnly: true,
+      },
+    };
+    const codexInfo: ProviderInfo = {
+      id: "codex",
+      displayName: "Codex",
+      models: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: ["high"], isDefault: true }],
+      capabilities: {
+        resume: true,
+        steer: false,
+        interrupt: true,
+        approvals: true,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: true,
+        mcp: true,
+        skills: false,
+        liveAutonomy: false,
+        readOnly: true,
+      },
+    };
+    const noReadOnlyInfo: ProviderInfo = {
+      id: "opencode",
+      displayName: "OpenCode",
+      models: [{ id: "oc-1", label: "OC-1", efforts: [], isDefault: true }],
+      capabilities: {
+        resume: true,
+        steer: false,
+        interrupt: true,
+        approvals: true,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: false,
+        mcp: true,
+        skills: false,
+        liveAutonomy: false,
+        readOnly: false,
+      },
+    };
+
+    const capturedStarts: Array<{
+      providerId: string;
+      model?: string;
+      effort?: string;
+      readOnly?: boolean;
+    }> = [];
+    const runner = h.server.services.runner as unknown as {
+      providers: () => ProviderInfo[];
+      request: (cmd: RunnerCommand, timeoutMs?: number) => Promise<unknown>;
+    };
+    const origProviders = runner.providers.bind(runner);
+    const origRequest = runner.request.bind(runner);
+    runner.providers = () => [...origProviders(), agyInfo, codexInfo, noReadOnlyInfo];
+    runner.request = async (cmd: RunnerCommand, timeoutMs?: number) => {
+      if (
+        cmd.name === "session.start" &&
+        (cmd.providerId === "agy" || cmd.providerId === "codex")
+      ) {
+        capturedStarts.push({
+          providerId: cmd.providerId,
+          model: cmd.options.model,
+          effort: cmd.options.effort,
+          readOnly: cmd.options.readOnly,
+        });
+        return { resumeToken: `${cmd.providerId}-tok` };
+      }
+      return origRequest(cmd, timeoutMs);
+    };
+
+    try {
+      h.server.services.settings.update({
+        providers: {
+          proposer: {
+            provider: "agy",
+            model: "gemini-3.8-flash-high",
+            effort: "high",
+          },
+        },
+      });
+      const globalRes = await h.callTool(
+        "pm",
+        "propose_code",
+        {
+          prompt: "Propose routing refactor",
+          purpose: "Global proposer route test",
+        },
+        pmId,
+      );
+      expect(globalRes.isError).toBe(false);
+      const globalBody = JSON.parse(globalRes.text) as { sessionId: string };
+      await h.server.services.sessions.launching.get(globalBody.sessionId);
+
+      expect(capturedStarts[0]).toEqual({
+        providerId: "agy",
+        model: "gemini-3.8-flash-high",
+        effort: undefined,
+        readOnly: true,
+      });
+
+      h.server.services.settings.update({
+        providers: {
+          projects: {
+            [h.projectId]: {
+              code_propose: {
+                provider: "codex",
+                model: "gpt-5.4",
+                effort: "high",
+              },
+            },
+          },
+        },
+      });
+      const projRes = await h.callTool(
+        "pm",
+        "propose_code",
+        {
+          prompt: "Propose project-level patch",
+          purpose: "Project code_propose override test",
+        },
+        pmId,
+      );
+      expect(projRes.isError).toBe(false);
+      const projBody = JSON.parse(projRes.text) as { sessionId: string };
+      await h.server.services.sessions.launching.get(projBody.sessionId);
+
+      expect(capturedStarts[1]).toEqual({
+        providerId: "codex",
+        model: "gpt-5.4",
+        effort: "high",
+        readOnly: true,
+      });
+
+      h.server.services.settings.update({
+        providers: {
+          disabled: ["codex"],
+          fallbacks: {
+            code_propose: [{ provider: "agy", model: "gemini-3.8-flash-high" }],
+          },
+        },
+      });
+      const fbRes = await h.callTool(
+        "pm",
+        "propose_code",
+        {
+          prompt: "Propose patch via fallback",
+          purpose: "Fallback code_propose test",
+        },
+        pmId,
+      );
+      expect(fbRes.isError).toBe(false);
+      const fbBody = JSON.parse(fbRes.text) as { sessionId: string };
+      await h.server.services.sessions.launching.get(fbBody.sessionId);
+
+      expect(capturedStarts[2]).toEqual({
+        providerId: "agy",
+        model: "gemini-3.8-flash-high",
+        effort: undefined,
+        readOnly: true,
+      });
+
+      const badCapRes = await h.callTool(
+        "pm",
+        "propose_code",
+        {
+          prompt: "Reject provider lacking readOnly",
+          purpose: "Read-only capability guard",
+          provider: "opencode",
+        },
+        pmId,
+      );
+      expect(badCapRes.isError).toBe(true);
+      expect(badCapRes.text).toContain("capability_unavailable");
+      expect(h.calls).toHaveLength(0);
+    } finally {
+      runner.providers = origProviders;
+      runner.request = origRequest;
+    }
+  });
 });
