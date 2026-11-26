@@ -7,7 +7,7 @@ use url::Url;
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,
@@ -173,6 +173,16 @@ pub struct BotCapability {
     pub capability: String,
 }
 
+/// Quiet hours window during which non-critical routine schedules skip triggers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineQuietHours {
+    pub start: String,
+    pub end: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+}
+
 /// Routine summary returned in [`BotDetail`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -184,6 +194,8 @@ pub struct BotRoutineSummary {
     pub state: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub watch_disabled: bool,
+    #[serde(default)]
+    pub paused: Option<bool>,
     #[serde(default)]
     pub last_tick_result: Option<String>,
     #[serde(default)]
@@ -198,6 +210,124 @@ pub struct BotRoutineSummary {
     pub time_of_day: Option<String>,
     #[serde(default)]
     pub days_of_week: Option<Vec<String>>,
+    #[serde(default)]
+    pub day_of_month: Option<u8>,
+    #[serde(default)]
+    pub interval_minutes: Option<u32>,
+    #[serde(default)]
+    pub interval_hours: Option<u32>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub next_run_at_ms: Option<i64>,
+    #[serde(default)]
+    pub missed_policy: Option<String>,
+    #[serde(default)]
+    pub max_catch_up: Option<u32>,
+    #[serde(default)]
+    pub overlap_policy: Option<String>,
+    #[serde(default)]
+    pub quiet_hours: Option<RoutineQuietHours>,
+    #[serde(default)]
+    pub critical: Option<bool>,
+    #[serde(default)]
+    pub skill_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+}
+
+/// Request payload for `POST /api/bots/:botId/routines`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBotRoutineRequest {
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_md: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_of_day: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days_of_week: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_of_month: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_hours: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missed_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_catch_up: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<RoutineQuietHours>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub critical: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+}
+
+/// Request payload for `PATCH /api/bots/:botId/routines/:routineId`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchBotRoutineRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_md: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_of_day: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days_of_week: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_of_month: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_hours: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missed_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_catch_up: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<Option<RoutineQuietHours>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub critical: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<Option<String>>,
+}
+
+#[derive(Deserialize)]
+struct BotRoutineEnvelope {
+    routine: Option<BotRoutineSummary>,
+}
+
+#[derive(Deserialize)]
+struct BotRoutineDeleteEnvelope {
+    #[serde(default)]
+    ok: bool,
 }
 
 /// Deliverable artifact summary returned in [`BotDetail`].
@@ -848,7 +978,88 @@ impl DeskClient {
         self.bots_send_json(Method::POST, url, Some(&body)).await
     }
 
-    fn bot_scoped_url(&self, bot_id: &str, suffix: Option<&str>) -> Result<Url, DeskError> {
+    /// Calls `POST /api/bots/:botId/routines` to create a bot schedule/routine.
+    pub async fn create_bot_routine(
+        &self,
+        bot_id: &str,
+        req: &CreateBotRoutineRequest,
+    ) -> Result<BotRoutineSummary, DeskError> {
+        if req.title.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "routine title must not be empty".to_string(),
+            ));
+        }
+        let url = self.bot_scoped_url(bot_id, Some("routines"))?;
+        let envelope: BotRoutineEnvelope = self.bots_send_json(Method::POST, url, Some(req)).await?;
+        envelope
+            .routine
+            .ok_or_else(|| DeskError::Protocol("routine record missing from response".to_string()))
+    }
+
+    /// Calls `PATCH /api/bots/:botId/routines/:routineId` to edit or pause/resume a routine.
+    pub async fn patch_bot_routine(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        patch: &PatchBotRoutineRequest,
+    ) -> Result<BotRoutineSummary, DeskError> {
+        let trimmed_routine = routine_id.trim();
+        if trimmed_routine.is_empty() || trimmed_routine == "." || trimmed_routine == ".." {
+            return Err(DeskError::InvalidConfig(
+                "routine_id must not be empty or relative".to_string(),
+            ));
+        }
+        let encoded_routine = percent_encode_path_segment(trimmed_routine);
+        let tail = format!("routines/{encoded_routine}");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let envelope: BotRoutineEnvelope =
+            self.bots_send_json(Method::PATCH, url, Some(patch)).await?;
+        envelope
+            .routine
+            .ok_or_else(|| DeskError::Protocol("routine record missing from response".to_string()))
+    }
+
+    /// Calls `DELETE /api/bots/:botId/routines/:routineId` to delete a bot routine.
+    pub async fn delete_bot_routine(&self, bot_id: &str, routine_id: &str) -> Result<bool, DeskError> {
+        let trimmed_routine = routine_id.trim();
+        if trimmed_routine.is_empty() || trimmed_routine == "." || trimmed_routine == ".." {
+            return Err(DeskError::InvalidConfig(
+                "routine_id must not be empty or relative".to_string(),
+            ));
+        }
+        let encoded_routine = percent_encode_path_segment(trimmed_routine);
+        let tail = format!("routines/{encoded_routine}");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let envelope: BotRoutineDeleteEnvelope = self
+            .bots_send_json(Method::DELETE, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope.ok)
+    }
+
+    /// Calls `POST /api/bots/:botId/routines/:routineId/run` with safe dry-run mode enabled.
+    pub async fn dry_run_bot_routine(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<Value, DeskError> {
+        let trimmed_routine = routine_id.trim();
+        if trimmed_routine.is_empty() || trimmed_routine == "." || trimmed_routine == ".." {
+            return Err(DeskError::InvalidConfig(
+                "routine_id must not be empty or relative".to_string(),
+            ));
+        }
+        let encoded_routine = percent_encode_path_segment(trimmed_routine);
+        let tail = format!("routines/{encoded_routine}/run");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let body = serde_json::json!({ "dryRun": true });
+        self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    pub(crate) fn bot_scoped_url(
+        &self,
+        bot_id: &str,
+        suffix: Option<&str>,
+    ) -> Result<Url, DeskError> {
         let trimmed = bot_id.trim();
         if trimmed.is_empty() {
             return Err(DeskError::InvalidConfig(
@@ -874,7 +1085,7 @@ impl DeskClient {
         Ok(url)
     }
 
-    async fn bots_send_json<B, T>(
+    pub(crate) async fn bots_send_json<B, T>(
         &self,
         method: Method,
         url: Url,
@@ -896,7 +1107,7 @@ impl DeskClient {
     }
 }
 
-fn percent_encode_path_segment(segment: &str) -> String {
+pub(crate) fn percent_encode_path_segment(segment: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(segment.len());
     for byte in segment.as_bytes() {

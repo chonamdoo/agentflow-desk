@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
-    BotResponseStreamCleaner, BotWorkloadScope, GenUiBlock, HostMode, QuietRunAction,
-    QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy, SessionLiveness,
-    clean_bot_response, is_broken_stream, project_bot_liveness, read_firing,
+    BotResponseStreamCleaner, BotRoutineSummary, BotWorkloadScope, GenUiBlock, HostMode,
+    QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy,
+    SessionLiveness, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    WorkflowRunStepsResponse, clean_bot_response, is_broken_stream, project_bot_liveness,
+    read_firing,
 };
 use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler,
@@ -191,6 +193,17 @@ pub struct BotsPaneCallbacks {
     pub on_open_confirm: Arc<dyn Fn() + Send + Sync>,
     pub on_open_new_session: Arc<dyn Fn() + Send + Sync>,
     pub on_submit_genui: Arc<dyn Fn(String, String, serde_json::Value) + Send + Sync>,
+    pub on_open_routine_modal: Arc<dyn Fn(String, Option<BotRoutineSummary>) + Send + Sync>,
+    pub on_toggle_routine_paused: Arc<dyn Fn(String, String, bool) + Send + Sync>,
+    pub on_delete_routine: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_dry_run_routine: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_open_workflow_modal: Arc<dyn Fn(String, Option<WorkflowDefinitionRecord>) + Send + Sync>,
+    pub on_dry_run_workflow: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_run_workflow: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_delete_workflow: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_inspect_workflow_run: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_cancel_workflow_run: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub on_complete_workflow_handoff: Arc<dyn Fn(String, String, String, bool) + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -953,6 +966,13 @@ pub struct BotsPane {
     messages_by_bot: HashMap<String, Vec<BotChatMessageView>>,
     walkthrough_by_bot: HashMap<String, BotWalkthroughView>,
     genui_blocks_by_bot: HashMap<String, Vec<GenUiBlock>>,
+    routines_by_bot: HashMap<String, Vec<BotRoutineSummary>>,
+    workflows_by_bot: HashMap<String, Vec<WorkflowDefinitionRecord>>,
+    workflow_runs_by_bot: HashMap<String, Vec<WorkflowRunRecord>>,
+    workflow_trace_by_run: HashMap<String, WorkflowRunStepsResponse>,
+    selected_workflow_run_id: Option<String>,
+    routine_dry_run_notice: Option<String>,
+    workflow_dry_run_notice: Option<WorkflowDryRunResponse>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
     dismissed_confirm_run_ids: Vec<String>,
@@ -1004,6 +1024,13 @@ impl BotsPane {
             messages_by_bot: HashMap::new(),
             walkthrough_by_bot: HashMap::new(),
             genui_blocks_by_bot: HashMap::new(),
+            routines_by_bot: HashMap::new(),
+            workflows_by_bot: HashMap::new(),
+            workflow_runs_by_bot: HashMap::new(),
+            workflow_trace_by_run: HashMap::new(),
+            selected_workflow_run_id: None,
+            routine_dry_run_notice: None,
+            workflow_dry_run_notice: None,
             selected_run_id: None,
             selected_node_id: None,
             dismissed_confirm_run_ids: Vec::new(),
@@ -1286,11 +1313,70 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn set_routines(
+        &mut self,
+        bot_id: &str,
+        routines: Vec<BotRoutineSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        self.routines_by_bot.insert(bot_id.to_string(), routines);
+        cx.notify();
+    }
+
+    pub fn set_workflows(
+        &mut self,
+        bot_id: &str,
+        workflows: Vec<WorkflowDefinitionRecord>,
+        workflow_runs: Vec<WorkflowRunRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        self.workflows_by_bot.insert(bot_id.to_string(), workflows);
+        self.workflow_runs_by_bot
+            .insert(bot_id.to_string(), workflow_runs);
+        cx.notify();
+    }
+
+    pub fn set_workflow_run_trace(
+        &mut self,
+        trace: WorkflowRunStepsResponse,
+        cx: &mut Context<Self>,
+    ) {
+        let run_id = trace.workflow_run.workflow_run_id.clone();
+        self.selected_workflow_run_id = Some(run_id.clone());
+        self.workflow_trace_by_run.insert(run_id, trace);
+        cx.notify();
+    }
+
+    pub fn set_routine_dry_run_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.routine_dry_run_notice = notice;
+        cx.notify();
+    }
+
+    pub fn set_workflow_dry_run_notice(
+        &mut self,
+        notice: Option<WorkflowDryRunResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        self.workflow_dry_run_notice = notice;
+        cx.notify();
+    }
+
+    pub fn workflows_for_bot(&self, bot_id: &str) -> Vec<WorkflowDefinitionRecord> {
+        self.workflows_by_bot
+            .get(bot_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn set_estop(&mut self, active: bool, cx: &mut Context<Self>) {
         self.estop_active = active;
         self.sync_liveness_watchers(cx);
         self.sync_auto_fill();
         cx.notify();
+    }
+
+    pub fn estop_active(&self) -> bool {
+        self.estop_active
     }
 
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
@@ -4043,6 +4129,8 @@ impl BotsPane {
             .p(px(14.0))
             .child(self.render_approval_mode_card(bot, palette))
             .child(render_inspector_summary_card(bot, runs, palette))
+            .child(self.render_schedules_card(bot, palette))
+            .child(self.render_workflows_card(bot, palette))
             .child(render_inspector_description_card(bot, pack_copy, palette))
             .child(self.render_inspector_walkthrough_card(walkthrough, palette, cx))
             .child(self.render_diagnostics_card(bot, runs, palette, cx));
@@ -4247,6 +4335,728 @@ impl BotsPane {
                     .child(format!("soulSha256: {soul_preview}"))
                     .child(format!("latestRun: {recent_run}")),
             );
+        }
+
+        card
+    }
+
+    fn render_schedules_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let routines = self.routines_by_bot.get(&bot.bot_id);
+        let routine_list = routines.map(Vec::as_slice).unwrap_or(&[]);
+        let boot_hold = self.host_mode != HostMode::Normal;
+        let blocked = boot_hold || self.estop_active;
+        let on_open_create = self.callbacks.on_open_routine_modal.clone();
+        let create_bot_id = bot.bot_id.clone();
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        let mut card = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child(format!("예약 스케줄 ({})", routine_list.len())),
+                    )
+                    .child(
+                        div()
+                            .id("bots-routine-create")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_open_create(create_bot_id.clone(), None))
+                            .child("+ 새 스케줄"),
+                    ),
+            );
+
+        if blocked {
+            let msg = if self.estop_active {
+                "전체 봇 멈춤 활성 — 예약 실행과 재개가 차단되었습니다."
+            } else {
+                "재개 대기(boot-hold) — 호스트 재개 전까지 예약 실행이 차단됩니다."
+            };
+            card = card.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(palette.tint_bg(palette.needs))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.needs))
+                    .text_size(px(10.0))
+                    .text_color(rgb(palette.needs))
+                    .child(msg),
+            );
+        }
+
+        if let Some(notice) = &self.routine_dry_run_notice {
+            card = card.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(palette.bg))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_size(px(10.0))
+                    .text_color(rgb(palette.done))
+                    .child(format!("사전 점검 결과: {notice}")),
+            );
+        }
+
+        if routine_list.is_empty() {
+            return card.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.fg4))
+                    .child("등록된 스케줄이 없습니다. 위 버튼으로 주기를 추가하세요."),
+            );
+        }
+
+        for (idx, rt) in routine_list.iter().enumerate() {
+            let is_paused = rt.paused.unwrap_or(rt.watch_disabled || rt.state == "paused");
+            let title = rt
+                .title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rt.routine_id)
+                .to_string();
+            let cron = rt.cron.as_deref().unwrap_or("수동/첫 대화");
+            let tz = rt.timezone.as_deref().unwrap_or("로컬");
+            let policy_summary = format!(
+                "{} · {} · {}{}",
+                cron,
+                tz,
+                rt.missed_policy.as_deref().unwrap_or("skip"),
+                if rt.quiet_hours.is_some() {
+                    " · 무음"
+                } else {
+                    ""
+                }
+            );
+            let on_edit = self.callbacks.on_open_routine_modal.clone();
+            let on_toggle = self.callbacks.on_toggle_routine_paused.clone();
+            let on_dry = self.callbacks.on_dry_run_routine.clone();
+            let on_del = self.callbacks.on_delete_routine.clone();
+            let rt_clone = rt.clone();
+            let bot_id_e = bot.bot_id.clone();
+            let bot_id_t = bot.bot_id.clone();
+            let bot_id_r = bot.bot_id.clone();
+            let bot_id_d = bot.bot_id.clone();
+            let rt_id_t = rt.routine_id.clone();
+            let rt_id_r = rt.routine_id.clone();
+            let rt_id_d = rt.routine_id.clone();
+
+            card = card.child(
+                div()
+                    .id(("bots-routine-card", idx))
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(palette.bg))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(status_pill(
+                                palette,
+                                if is_paused { "⏸" } else { "●" },
+                                if is_paused { "일시정지" } else { "활성" },
+                                if is_paused {
+                                    StatusTone::Idle
+                                } else {
+                                    StatusTone::Done
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                            .text_size(px(9.5))
+                            .text_color(rgb(palette.fg3))
+                            .truncate()
+                            .child(policy_summary),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("bots-routine-edit", idx))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        on_edit(bot_id_e.clone(), Some(rt_clone.clone()));
+                                    })
+                                    .child("편집"),
+                            )
+                            .child(
+                                div()
+                                    .id(("bots-routine-toggle", idx))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(10.0))
+                                    .text_color(if blocked && is_paused {
+                                        rgb(palette.fg4)
+                                    } else {
+                                        rgb(palette.fg2)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        if !(blocked && is_paused) {
+                                            on_toggle(bot_id_t.clone(), rt_id_t.clone(), !is_paused);
+                                        }
+                                    })
+                                    .child(if is_paused { "재개" } else { "일시정지" }),
+                            )
+                            .child(
+                                div()
+                                    .id(("bots-routine-dry", idx))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(10.0))
+                                    .text_color(if blocked {
+                                        rgb(palette.fg4)
+                                    } else {
+                                        rgb(palette.fg2)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        if !blocked {
+                                            on_dry(bot_id_r.clone(), rt_id_r.clone());
+                                        }
+                                    })
+                                    .child("사전 점검"),
+                            )
+                            .child(
+                                div()
+                                    .id(("bots-routine-del", idx))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(danger_bg)
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .text_size(px(10.0))
+                                    .text_color(danger_fg)
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| {
+                                        on_del(bot_id_d.clone(), rt_id_d.clone());
+                                    })
+                                    .child("삭제"),
+                            ),
+                    ),
+            );
+        }
+
+        card
+    }
+
+    fn render_workflows_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let defs = self
+            .workflows_by_bot
+            .get(&bot.bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let wf_runs = self
+            .workflow_runs_by_bot
+            .get(&bot.bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let boot_hold = self.host_mode != HostMode::Normal;
+        let blocked = boot_hold || self.estop_active;
+        let on_open_create = self.callbacks.on_open_workflow_modal.clone();
+        let create_bot_id = bot.bot_id.clone();
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        let mut card = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child(format!("다단계 워크플로우 ({})", defs.len())),
+                    )
+                    .child(
+                        div()
+                            .id("bots-workflow-create")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_open_create(create_bot_id.clone(), None))
+                            .child("+ 새 워크플로우"),
+                    ),
+            );
+
+        if let Some(dry) = &self.workflow_dry_run_notice {
+            let approval_count = dry.would_require_approval.len();
+            card = card.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(palette.bg))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(10.0))
+                    .text_color(rgb(palette.done))
+                    .child(format!(
+                        "사전 점검: 총 {}단계 (승인 경계 {}건)",
+                        dry.steps_planned.len(),
+                        approval_count
+                    )),
+            );
+        }
+
+        if defs.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.fg4))
+                    .child("저장된 다단계 워크플로우가 없습니다."),
+            );
+        } else {
+            for (idx, wf) in defs.iter().enumerate() {
+                let title = if wf.name.is_empty() {
+                    wf.workflow_id.clone()
+                } else {
+                    wf.name.clone()
+                };
+                let step_total = wf.definition.steps.len();
+                let on_edit = self.callbacks.on_open_workflow_modal.clone();
+                let on_dry = self.callbacks.on_dry_run_workflow.clone();
+                let on_run = self.callbacks.on_run_workflow.clone();
+                let on_del = self.callbacks.on_delete_workflow.clone();
+                let wf_clone = wf.clone();
+                let bot_e = bot.bot_id.clone();
+                let bot_d = bot.bot_id.clone();
+                let bot_r = bot.bot_id.clone();
+                let bot_x = bot.bot_id.clone();
+                let wf_id_d = wf.workflow_id.clone();
+                let wf_id_r = wf.workflow_id.clone();
+                let wf_id_x = wf.workflow_id.clone();
+
+                card = card.child(
+                    div()
+                        .id(("bots-workflow-card", idx))
+                        .p(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(palette.bg))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(format!("{step_total}단계")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id(("bots-wf-edit", idx))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(palette.fg2))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            on_edit(bot_e.clone(), Some(wf_clone.clone()));
+                                        })
+                                        .child("편집"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("bots-wf-dry", idx))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(10.0))
+                                        .text_color(if blocked {
+                                            rgb(palette.fg4)
+                                        } else {
+                                            rgb(palette.fg2)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            if !blocked {
+                                                on_dry(bot_d.clone(), wf_id_d.clone());
+                                            }
+                                        })
+                                        .child("사전 점검"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("bots-wf-run", idx))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(palette.s3))
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if blocked {
+                                            rgb(palette.fg4)
+                                        } else {
+                                            rgb(palette.fg)
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            if !blocked {
+                                                on_run(bot_r.clone(), wf_id_r.clone());
+                                            }
+                                        })
+                                        .child("실행"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("bots-wf-del", idx))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(danger_bg)
+                                        .border_1()
+                                        .border_color(danger_border)
+                                        .text_size(px(10.0))
+                                        .text_color(danger_fg)
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            on_del(bot_x.clone(), wf_id_x.clone());
+                                        })
+                                        .child("삭제"),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        if !wf_runs.is_empty() {
+            card = card.child(
+                div()
+                    .pt(px(4.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child("최근 워크플로우 실행"),
+            );
+            for (ridx, run) in wf_runs.iter().take(4).enumerate() {
+                let on_inspect = self.callbacks.on_inspect_workflow_run.clone();
+                let on_cancel = self.callbacks.on_cancel_workflow_run.clone();
+                let run_id_i = run.workflow_run_id.clone();
+                let run_id_c = run.workflow_run_id.clone();
+                let bot_c = bot.bot_id.clone();
+                let active_run = !matches!(
+                    run.status.as_str(),
+                    "completed" | "failed" | "cancelled"
+                );
+                card = card.child(
+                    div()
+                        .id(("bots-wf-run-row", ridx))
+                        .px(px(7.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(palette.bg))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
+                                .text_size(px(9.5))
+                                .text_color(rgb(palette.fg2))
+                                .truncate()
+                                .child(format!(
+                                    "{} · {} ({}/{})",
+                                    short_run_id(&run.workflow_run_id),
+                                    run.status,
+                                    run.completed_steps,
+                                    run.step_count
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id(("bots-wf-run-inspect", ridx))
+                                        .px(px(5.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(palette.s2))
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(palette.fg2))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| on_inspect(run_id_i.clone()))
+                                        .child("단계"),
+                                )
+                                .when(active_run, |d| {
+                                    d.child(
+                                        div()
+                                            .id(("bots-wf-run-cancel", ridx))
+                                            .px(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(danger_bg)
+                                            .text_size(px(9.5))
+                                            .text_color(danger_fg)
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, _| {
+                                                on_cancel(bot_c.clone(), run_id_c.clone());
+                                            })
+                                            .child("중단"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+        }
+
+        if let Some(trace_id) = &self.selected_workflow_run_id
+            && let Some(trace) = self.workflow_trace_by_run.get(trace_id)
+        {
+            let mut trace_box = div()
+                .p(px(7.0))
+                .rounded(px(7.0))
+                .bg(rgb(palette.bg))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(format!(
+                            "실행 추적 {} ({})",
+                            short_run_id(&trace.workflow_run.workflow_run_id),
+                            trace.workflow_run.status
+                        )),
+                );
+            for step in &trace.steps {
+                trace_box = trace_box.child(
+                    div()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(9.5))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!(
+                            "{}. {} [{}] -> {}",
+                            step.step_index + 1,
+                            step.step_name,
+                            step.step_kind,
+                            step.status
+                        )),
+                );
+            }
+            for (hidx, handoff) in trace
+                .handoffs
+                .iter()
+                .filter(|h| h.state == "dispatched" || h.state == "pending")
+                .enumerate()
+            {
+                let on_approve = self.callbacks.on_complete_workflow_handoff.clone();
+                let on_reject = self.callbacks.on_complete_workflow_handoff.clone();
+                let bot_a = bot.bot_id.clone();
+                let bot_j = bot.bot_id.clone();
+                let run_a = trace.workflow_run.workflow_run_id.clone();
+                let run_j = trace.workflow_run.workflow_run_id.clone();
+                let hid_a = handoff.handoff_id.clone();
+                let hid_j = handoff.handoff_id.clone();
+                trace_box = trace_box.child(
+                    div()
+                        .pt(px(3.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.needs))
+                                .child(format!("확인 대기 ({})", handoff.kind)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id(("bots-wf-handoff-approve", hidx))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(palette.action_bg))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.action_fg))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            if !blocked {
+                                                on_approve(
+                                                    bot_a.clone(),
+                                                    run_a.clone(),
+                                                    hid_a.clone(),
+                                                    true,
+                                                );
+                                            }
+                                        })
+                                        .child("승인"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("bots-wf-handoff-reject", hidx))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(danger_bg)
+                                        .text_size(px(10.0))
+                                        .text_color(danger_fg)
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            if !blocked {
+                                                on_reject(
+                                                    bot_j.clone(),
+                                                    run_j.clone(),
+                                                    hid_j.clone(),
+                                                    false,
+                                                );
+                                            }
+                                        })
+                                        .child("거절"),
+                                ),
+                        ),
+                );
+            }
+            card = card.child(trace_box);
         }
 
         card

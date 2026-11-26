@@ -5,6 +5,7 @@ import {
   type ActivitySummary,
   CODEDEN_VERSION,
   type HealthResponse,
+  type HostMode,
   type ProviderSecretKey,
   type Session,
   SessionSnapshotQuery,
@@ -36,6 +37,7 @@ import { ChannelPairingStore, type PairingCodeDeliverySink } from "../channels/p
 import type { SignedWebhookIngress } from "../channels/webhook-ingress";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
+import { isBootHoldBlockedStartPath } from "../host/host-mode";
 import { getRequestMobileSession } from "../network/ingress";
 import type { PushDispatcher } from "../push/push-dispatcher";
 import type { PushTokenStore } from "../push/push-store";
@@ -142,6 +144,7 @@ export interface ApiContext {
   qaService?: QaService;
   qaArtifactStore?: QaArtifactStore;
   qaDispatchEnabled?: boolean | (() => boolean);
+  hostMode?: HostMode | (() => HostMode);
   runner?: RunnerPort;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
@@ -290,10 +293,30 @@ export function createApi(ctx: ApiContext) {
     log: ctx.log,
   };
 
+  const currentHostMode = (): HostMode =>
+    typeof ctx.hostMode === "function" ? ctx.hostMode() : (ctx.hostMode ?? "normal");
+
   return (
     new Hono()
       .onError((error, c) => errorResponse(error, c, ctx.log))
       .use("*", apiBodyLimitMiddleware())
+      .use("*", async (c, next) => {
+        if (
+          currentHostMode() === "boot-hold" &&
+          isBootHoldBlockedStartPath(c.req.method, c.req.path)
+        ) {
+          return c.json(
+            {
+              error: {
+                code: "host_boot_hold",
+                message: "Host is in boot-hold mode; resume the host before starting new work.",
+              },
+            },
+            409,
+          );
+        }
+        await next();
+      })
       .get("/health", (c) => {
         const body: HealthResponse = {
           ok: true,
@@ -452,6 +475,7 @@ export function createApi(ctx: ApiContext) {
             getProjectionDb,
           }),
           getDoctorScope: ctx.getDoctorScope,
+          hostMode: currentHostMode,
           resolveActor: resolveBotRouteActor,
         }),
       )
@@ -462,6 +486,7 @@ export function createApi(ctx: ApiContext) {
           homeDir: s.paths.home,
           botPlatform: ctx.botPlatform,
           broadcaster: botBroadcaster,
+          hostMode: currentHostMode,
           resolveActor: resolveBotRouteActor,
         }),
       )
@@ -653,6 +678,10 @@ function buildSnapshot(
             s.paths.home,
           )
         : undefined,
+    hostMode: typeof ctx.hostMode === "function" ? ctx.hostMode() : (ctx.hostMode ?? "normal"),
+    features: {
+      automations: isAfdeskFeatureEnabled(s.flags, "automations"),
+    },
     ...ctx.runnerStatus(),
   };
 }

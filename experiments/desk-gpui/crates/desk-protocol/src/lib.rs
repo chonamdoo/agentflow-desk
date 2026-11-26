@@ -13,6 +13,7 @@
 pub mod af_ops;
 pub mod approval_outcomes;
 pub mod auth;
+pub mod automations;
 mod digest;
 pub mod bindings;
 pub mod bot_guard;
@@ -38,6 +39,7 @@ pub mod tool_search;
 pub mod transcript;
 pub mod transcript_repair;
 pub mod types;
+pub mod workflows;
 
 pub use af_ops::{AbortTarget, AfAbortOutcome, AfOperationResult, parse_af_abort_outcome};
 pub use approval_outcomes::{
@@ -53,13 +55,15 @@ pub use bot_guard::{
     clean_bot_response, detect_artifact_leakage, extract_structured_memory_records,
     format_memory_notes_reference_block, scrub_legacy_brand,
 };
+pub use automations::AutomationItemRecord;
 pub use bots::{
     BotApprovalAction, BotApprovalCard, BotApprovalDescriptor, BotApprovalExecuteRequest,
     BotCapability, BotChatMessage, BotChatSendRequest, BotChatSendResponse, BotChatWorkRef,
     BotDeliverableSummary, BotDetail, BotEphemeralSession, BotGuard, BotMemoryNote,
     BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunRequest,
     BotRunSummary, BotSummary, BotUsageSummary, BotVaultCredentialRef, BotsStatus,
-    CreateBotRequest, WalkthroughEdge, WalkthroughGraph, WalkthroughNode, WalkthroughResponse,
+    CreateBotRequest, CreateBotRoutineRequest, PatchBotRoutineRequest, RoutineQuietHours,
+    WalkthroughEdge, WalkthroughGraph, WalkthroughNode, WalkthroughResponse,
 };
 pub use client::DeskClient;
 pub use config::{AuthCredential, DeskConfig, SessionGate};
@@ -148,6 +152,12 @@ pub use types::{
     AfRunWaiting, AfState, DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn,
     GitHubRepo, HealthResponse, HostMode, HostResumeResponse, HostStatusResponse, IngressKind,
     Project, ProviderInfo, RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord,
-    RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot, WsClientMessage,
-    WsServerMessage,
+    RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot,
+    SnapshotFeatures, WsClientMessage, WsServerMessage,
+};
+pub use workflows::{
+    CreateBotWorkflowRequest, PatchBotWorkflowRequest, WorkflowDefinitionBody,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowHandoffRecord, WorkflowPlannedStep,
+    WorkflowRunRecord, WorkflowRunStepsResponse, WorkflowStepExecutionRecord, WorkflowStepKind,
+    WorkflowTriggerSpec,
 };

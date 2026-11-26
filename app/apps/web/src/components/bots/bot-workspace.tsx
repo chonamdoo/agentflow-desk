@@ -26,6 +26,7 @@ import {
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { type CodeDenClient, serverOrigin } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { useSnapshotData } from "@/lib/queries";
 import {
   orderSuggestions,
   type Suggestion,
@@ -58,12 +59,14 @@ import {
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
 import { BotRoutingPanel } from "./bot-routing-panel";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
+import type { RoutineScheduleMode, WorkflowDefinitionRecordWeb } from "./bot-templates-api";
 import { fetchWorkBoardSnapshot } from "./bot-templates-api";
 import type { BotChatMessageRow, BotGenUiBlockRow, BotRunSummaryRow } from "./bots-api";
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
 import { ReviewAlphaCard } from "./review-alpha-card";
 import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
+import { WorkflowBuilder } from "./workflow-builder";
 
 export type BotInspectorTab = "overview" | "permissions" | "history";
 
@@ -134,9 +137,24 @@ export interface BotRosterItem {
     precheckStatus: "ok" | "quiet" | "failed" | "paused";
     lastTickResult: string;
     promptMd?: string;
-    scheduleMode?: "daily" | "weekly" | "interval" | "off" | "first_chat";
+    scheduleMode?: RoutineScheduleMode;
+    timezone?: string;
     timeOfDay?: string;
     daysOfWeek?: readonly string[];
+    dayOfMonth?: number;
+    intervalMinutes?: number;
+    intervalHours?: number;
+    missedPolicy?: "skip" | "run_once_on_wake" | "catch_up";
+    maxCatchUp?: number;
+    overlapPolicy?: "skip" | "queue" | "run_anyway";
+    quietHours?: {
+      readonly start: string;
+      readonly end: string;
+      readonly timezone?: string;
+    } | null;
+    critical?: boolean;
+    workflowId?: string | null;
+    nextRunAtMs?: number | null;
     cron?: string | null;
   }>;
   deliverables: Array<{
@@ -514,6 +532,12 @@ export function BotWorkspace({
   } | null>(null);
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
+  const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
+  const [workflowOptions, setWorkflowOptions] = useState<readonly WorkflowDefinitionRecordWeb[]>(
+    [],
+  );
+  const hostMode = useSnapshotData((s) => s.hostMode ?? "normal", "normal");
+  const bootHold = hostMode === "boot-hold";
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
   const [runPromptByBotId, setRunPromptByBotId] = useState<Record<string, string>>({});
   const [runPromptCaret, setRunPromptCaret] = useState(0);
@@ -2235,10 +2259,43 @@ export function BotWorkspace({
                       botId={activeBot.botId}
                       routines={activeBot.routines}
                       estopActive={estopActive}
+                      bootHold={bootHold}
+                      workflowOptions={workflowOptions.map((w) => ({
+                        workflowId: w.workflowId,
+                        name: w.name,
+                      }))}
                       onToggleRoutine={(routineId, paused) =>
                         onToggleRoutine?.(activeBot.botId, routineId, paused)
                       }
                       onRoutineSaved={onRefreshWorkspace}
+                    />
+                  </div>
+                </details>
+
+                <details
+                  open={workflowsDisclosureOpen}
+                  onToggle={(event) => setWorkflowsDisclosureOpen(event.currentTarget.open)}
+                  data-testid="inspector-disclosure-workflows"
+                  className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+                >
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
+                    <span>워크플로우</span>
+                    <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                      {workflowOptions.length}
+                    </span>
+                  </summary>
+                  <div data-testid="inspector-panel-workflows" className="mt-2.5">
+                    <WorkflowBuilder
+                      botId={activeBot.botId}
+                      estopActive={estopActive}
+                      bootHold={bootHold}
+                      availableSkills={availableBotSkills
+                        .filter((sk) => sk.kind === "skill")
+                        .map((sk) => ({
+                          skillId: sk.name,
+                          name: sk.name,
+                        }))}
+                      onDefinitionsChanged={setWorkflowOptions}
                     />
                   </div>
                 </details>

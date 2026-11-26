@@ -1,0 +1,1434 @@
+use std::ops::Range;
+use std::sync::Arc;
+
+use desk_protocol::{
+    CreateBotWorkflowRequest, HostMode, PatchBotWorkflowRequest, WorkflowDefinitionRecord,
+    WorkflowStepKind, WorkflowTriggerSpec,
+};
+use gpui::{
+    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+};
+use serde_json::Value;
+
+use crate::composer::{ComposerBuffer, CursorBlink};
+use crate::theme::{
+    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
+    top_highlight_hairline,
+};
+
+actions!(desk_workflow_modal, [WorkflowModalPaste]);
+
+pub const WORKFLOW_SKILL_CANDIDATES: [&str; 4] = [
+    "skill-audit",
+    "skill-summary",
+    "skill-triage",
+    "skill-release-notes",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkflowTriggerChoice {
+    #[default]
+    Manual,
+    Schedule,
+    Watch,
+    Event,
+}
+
+impl WorkflowTriggerChoice {
+    pub const ALL: [Self; 4] = [Self::Manual, Self::Schedule, Self::Watch, Self::Event];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Manual => "수동 실행",
+            Self::Schedule => "주기 스케줄",
+            Self::Watch => "감시(Watch)",
+            Self::Event => "이벤트",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkflowField {
+    #[default]
+    Name,
+    Description,
+    Cron,
+    StepNote,
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkflowSavePayload {
+    Create {
+        bot_id: String,
+        request: CreateBotWorkflowRequest,
+    },
+    Patch {
+        bot_id: String,
+        workflow_id: String,
+        patch: PatchBotWorkflowRequest,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowModalState {
+    pub bot_id: String,
+    pub editing_workflow_id: Option<String>,
+    pub name_composer: ComposerBuffer,
+    pub desc_composer: ComposerBuffer,
+    pub cron_composer: ComposerBuffer,
+    pub step_note_composer: ComposerBuffer,
+    pub active_field: WorkflowField,
+    pub trigger_choice: WorkflowTriggerChoice,
+    pub enabled: bool,
+    pub skill_ids: Vec<String>,
+    pub steps: Vec<Value>,
+    pub selected_step_idx: usize,
+    pub host_mode: HostMode,
+    pub estop_active: bool,
+    pub submitting: bool,
+    pub error_message: Option<String>,
+}
+
+impl Default for WorkflowModalState {
+    fn default() -> Self {
+        let mut cron_composer = ComposerBuffer::new();
+        cron_composer.replace_text_in_range(None, "0 9 * * 1-5");
+        let steps = vec![
+            WorkflowStepKind::Check.default_step_json(0),
+            WorkflowStepKind::AskOwner.default_step_json(1),
+        ];
+        Self {
+            bot_id: String::new(),
+            editing_workflow_id: None,
+            name_composer: ComposerBuffer::new(),
+            desc_composer: ComposerBuffer::new(),
+            cron_composer,
+            step_note_composer: ComposerBuffer::new(),
+            active_field: WorkflowField::Name,
+            trigger_choice: WorkflowTriggerChoice::Manual,
+            enabled: true,
+            skill_ids: Vec::new(),
+            steps,
+            selected_step_idx: 0,
+            host_mode: HostMode::Normal,
+            estop_active: false,
+            submitting: false,
+            error_message: None,
+        }
+    }
+}
+
+impl WorkflowModalState {
+    pub fn reset_for_bot(
+        &mut self,
+        bot_id: String,
+        existing: Option<&WorkflowDefinitionRecord>,
+        host_mode: HostMode,
+        estop_active: bool,
+    ) {
+        self.bot_id = bot_id;
+        self.host_mode = host_mode;
+        self.estop_active = estop_active;
+        self.submitting = false;
+        self.error_message = None;
+        self.active_field = WorkflowField::Name;
+        self.name_composer.clear();
+        self.desc_composer.clear();
+        self.cron_composer.clear();
+        self.step_note_composer.clear();
+
+        if let Some(record) = existing {
+            self.editing_workflow_id = Some(record.workflow_id.clone());
+            self.name_composer
+                .replace_text_in_range(None, &record.name);
+            if !record.description.is_empty() {
+                self.desc_composer
+                    .replace_text_in_range(None, &record.description);
+            }
+            self.enabled = record.enabled && !estop_active;
+            self.skill_ids = record.skill_ids.clone();
+            self.steps = if record.definition.steps.is_empty() {
+                vec![WorkflowStepKind::Check.default_step_json(0)]
+            } else {
+                record.definition.steps.clone()
+            };
+            match &record.trigger {
+                WorkflowTriggerSpec::Manual => {
+                    self.trigger_choice = WorkflowTriggerChoice::Manual;
+                    self.cron_composer
+                        .replace_text_in_range(None, "0 9 * * 1-5");
+                }
+                WorkflowTriggerSpec::Schedule { cron, .. } => {
+                    self.trigger_choice = WorkflowTriggerChoice::Schedule;
+                    self.cron_composer.replace_text_in_range(None, cron);
+                }
+                WorkflowTriggerSpec::Watch { .. } => {
+                    self.trigger_choice = WorkflowTriggerChoice::Watch;
+                    self.cron_composer
+                        .replace_text_in_range(None, "0 9 * * 1-5");
+                }
+                WorkflowTriggerSpec::Event { .. } => {
+                    self.trigger_choice = WorkflowTriggerChoice::Event;
+                    self.cron_composer
+                        .replace_text_in_range(None, "0 9 * * 1-5");
+                }
+            }
+        } else {
+            self.editing_workflow_id = None;
+            self.trigger_choice = WorkflowTriggerChoice::Manual;
+            self.cron_composer
+                .replace_text_in_range(None, "0 9 * * 1-5");
+            self.enabled = host_mode == HostMode::Normal && !estop_active;
+            self.skill_ids.clear();
+            self.steps = vec![
+                WorkflowStepKind::Check.default_step_json(0),
+                WorkflowStepKind::AskOwner.default_step_json(1),
+            ];
+        }
+        self.selected_step_idx = 0;
+        self.sync_step_note_from_selected();
+    }
+
+    pub fn sync_step_note_from_selected(&mut self) {
+        self.step_note_composer.clear();
+        if let Some(step) = self.steps.get(self.selected_step_idx) {
+            let text = step_primary_text(step);
+            if !text.is_empty() {
+                self.step_note_composer.replace_text_in_range(None, text);
+            }
+        }
+    }
+
+    pub fn apply_step_note_to_selected(&mut self) {
+        let note = self.step_note_composer.text().trim().to_string();
+        if note.is_empty() {
+            return;
+        }
+        if let Some(step) = self.steps.get_mut(self.selected_step_idx)
+            && let Some(obj) = step.as_object_mut()
+        {
+            match obj.get("kind").and_then(Value::as_str) {
+                Some("ai" | "review") => {
+                    obj.insert("goalPrompt".to_string(), Value::String(note));
+                }
+                Some("ask_owner") => {
+                    obj.insert("question".to_string(), Value::String(note));
+                }
+                Some("delegate_af") => {
+                    obj.insert("taskSummary".to_string(), Value::String(note));
+                }
+                Some("file") => {
+                    obj.insert("relPath".to_string(), Value::String(note));
+                }
+                _ => {
+                    obj.insert("stepName".to_string(), Value::String(note));
+                }
+            }
+        }
+    }
+
+    pub fn add_step(&mut self, kind: WorkflowStepKind) {
+        let next = kind.default_step_json(self.steps.len());
+        self.steps.push(next);
+        self.selected_step_idx = self.steps.len() - 1;
+        self.sync_step_note_from_selected();
+    }
+
+    pub fn move_step(&mut self, idx: usize, delta: isize) {
+        let target = idx as isize + delta;
+        if idx >= self.steps.len() || target < 0 || target as usize >= self.steps.len() {
+            return;
+        }
+        let target_idx = target as usize;
+        self.steps.swap(idx, target_idx);
+        self.selected_step_idx = target_idx;
+        self.sync_step_note_from_selected();
+    }
+
+    pub fn remove_step(&mut self, idx: usize) {
+        if self.steps.len() <= 1 || idx >= self.steps.len() {
+            return;
+        }
+        self.steps.remove(idx);
+        self.selected_step_idx = self.selected_step_idx.min(self.steps.len() - 1);
+        self.sync_step_note_from_selected();
+    }
+
+    pub fn toggle_skill(&mut self, skill_id: &str) {
+        if let Some(pos) = self.skill_ids.iter().position(|s| s == skill_id) {
+            self.skill_ids.remove(pos);
+        } else {
+            self.skill_ids.push(skill_id.to_string());
+        }
+    }
+
+    pub fn active_composer(&self) -> &ComposerBuffer {
+        match self.active_field {
+            WorkflowField::Name => &self.name_composer,
+            WorkflowField::Description => &self.desc_composer,
+            WorkflowField::Cron => &self.cron_composer,
+            WorkflowField::StepNote => &self.step_note_composer,
+        }
+    }
+
+    pub fn active_composer_mut(&mut self) -> &mut ComposerBuffer {
+        match self.active_field {
+            WorkflowField::Name => &mut self.name_composer,
+            WorkflowField::Description => &mut self.desc_composer,
+            WorkflowField::Cron => &mut self.cron_composer,
+            WorkflowField::StepNote => &mut self.step_note_composer,
+        }
+    }
+
+    pub fn build_payload(&mut self) -> Result<WorkflowSavePayload, String> {
+        self.name_composer.unmark_text();
+        self.desc_composer.unmark_text();
+        self.cron_composer.unmark_text();
+        self.step_note_composer.unmark_text();
+        self.apply_step_note_to_selected();
+
+        if self.bot_id.trim().is_empty() {
+            return Err("선택된 봇이 없습니다.".to_string());
+        }
+        let name = self.name_composer.text().trim().to_string();
+        if name.is_empty() {
+            return Err("워크플로우 이름을 입력해 주세요.".to_string());
+        }
+        if self.steps.is_empty() {
+            return Err("최소 1개 이상의 단계가 필요합니다.".to_string());
+        }
+        let trigger = match self.trigger_choice {
+            WorkflowTriggerChoice::Manual => WorkflowTriggerSpec::Manual,
+            WorkflowTriggerChoice::Schedule => {
+                let cron = self.cron_composer.text().trim().to_string();
+                if cron.split_whitespace().count() != 5 {
+                    return Err("주기 Cron 식은 5개 필드로 입력해 주세요.".to_string());
+                }
+                WorkflowTriggerSpec::Schedule {
+                    cron,
+                    timezone: Some("Asia/Seoul".to_string()),
+                }
+            }
+            WorkflowTriggerChoice::Watch => WorkflowTriggerSpec::Watch {
+                watch_id: "watch_default".to_string(),
+            },
+            WorkflowTriggerChoice::Event => WorkflowTriggerSpec::Event {
+                event: "manual.event".to_string(),
+            },
+        };
+        let description = self.desc_composer.text().trim().to_string();
+        let effective_enabled =
+            self.enabled && self.host_mode == HostMode::Normal && !self.estop_active;
+
+        if let Some(workflow_id) = &self.editing_workflow_id {
+            Ok(WorkflowSavePayload::Patch {
+                bot_id: self.bot_id.clone(),
+                workflow_id: workflow_id.clone(),
+                patch: PatchBotWorkflowRequest {
+                    name: Some(name),
+                    description: Some(description),
+                    enabled: Some(effective_enabled),
+                    trigger: Some(trigger),
+                    skill_ids: Some(self.skill_ids.clone()),
+                    steps: Some(self.steps.clone()),
+                },
+            })
+        } else {
+            Ok(WorkflowSavePayload::Create {
+                bot_id: self.bot_id.clone(),
+                request: CreateBotWorkflowRequest {
+                    workflow_id: None,
+                    name,
+                    description: (!description.is_empty()).then_some(description),
+                    enabled: Some(effective_enabled),
+                    trigger,
+                    skill_ids: self.skill_ids.clone(),
+                    steps: self.steps.clone(),
+                },
+            })
+        }
+    }
+}
+
+fn step_primary_text(step: &Value) -> &str {
+    step.get("goalPrompt")
+        .or_else(|| step.get("question"))
+        .or_else(|| step.get("taskSummary"))
+        .or_else(|| step.get("relPath"))
+        .or_else(|| step.get("stepName"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn step_approval_badge(kind: &str) -> Option<&'static str> {
+    match kind {
+        "ask_owner" | "review" => Some("승인/거절"),
+        "delegate_af" => Some("run.done 완료 검증"),
+        _ => None,
+    }
+}
+
+pub type SubmitWorkflowHandler = Arc<dyn Fn(WorkflowSavePayload) + Send + Sync>;
+pub type CloseWorkflowHandler = Arc<dyn Fn() + Send + Sync>;
+
+pub struct WorkflowModal {
+    pub focus_handle: FocusHandle,
+    pub theme_mode: ThemeMode,
+    pub state: WorkflowModalState,
+    cursor_blink: CursorBlink,
+    name_bounds: Option<Bounds<Pixels>>,
+    desc_bounds: Option<Bounds<Pixels>>,
+    cron_bounds: Option<Bounds<Pixels>>,
+    note_bounds: Option<Bounds<Pixels>>,
+    name_caret_x: Option<Pixels>,
+    desc_caret_x: Option<Pixels>,
+    cron_caret_x: Option<Pixels>,
+    note_caret_x: Option<Pixels>,
+    on_submit: SubmitWorkflowHandler,
+    on_close: CloseWorkflowHandler,
+}
+
+impl WorkflowModal {
+    pub fn new(
+        cx: &mut Context<Self>,
+        on_submit: SubmitWorkflowHandler,
+        on_close: CloseWorkflowHandler,
+    ) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            theme_mode: ThemeMode::Dark,
+            state: WorkflowModalState::default(),
+            cursor_blink: CursorBlink::default(),
+            name_bounds: None,
+            desc_bounds: None,
+            cron_bounds: None,
+            note_bounds: None,
+            name_caret_x: None,
+            desc_caret_x: None,
+            cron_caret_x: None,
+            note_caret_x: None,
+            on_submit,
+            on_close,
+        }
+    }
+
+    fn switch_field(&mut self, target: WorkflowField, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.active_field == WorkflowField::StepNote {
+            self.state.apply_step_note_to_selected();
+        }
+        self.state.active_field = target;
+        self.focus_handle.focus(window);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
+        match self.state.build_payload() {
+            Ok(payload) => {
+                self.state.submitting = true;
+                self.state.error_message = None;
+                cx.notify();
+                (self.on_submit)(payload);
+            }
+            Err(err) => {
+                self.state.error_message = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.active_composer().is_composing() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => (self.on_close)(),
+            "tab" => {
+                if self.state.active_field == WorkflowField::StepNote {
+                    self.state.apply_step_note_to_selected();
+                }
+                self.state.active_field = match self.state.active_field {
+                    WorkflowField::Name => WorkflowField::Description,
+                    WorkflowField::Description => {
+                        if self.state.trigger_choice == WorkflowTriggerChoice::Schedule {
+                            WorkflowField::Cron
+                        } else {
+                            WorkflowField::StepNote
+                        }
+                    }
+                    WorkflowField::Cron => WorkflowField::StepNote,
+                    WorkflowField::StepNote => WorkflowField::Name,
+                };
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+            }
+            "enter" => self.submit(cx),
+            "backspace" => {
+                self.state.active_composer_mut().backspace();
+                if self.state.active_field == WorkflowField::StepNote {
+                    self.state.apply_step_note_to_selected();
+                }
+                self.state.error_message = None;
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+            }
+            "left" => {
+                self.state.active_composer_mut().move_left();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+            }
+            "right" => {
+                self.state.active_composer_mut().move_right();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        _event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn on_paste(&mut self, _: &WorkflowModalPaste, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let clean = text.replace(['\r', '\n'], " ");
+            self.state
+                .active_composer_mut()
+                .replace_text_in_range(None, &clean);
+            if self.state.active_field == WorkflowField::StepNote {
+                self.state.apply_step_note_to_selected();
+            }
+            self.state.error_message = None;
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            cx.notify();
+        }
+    }
+}
+
+impl Focusable for WorkflowModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for WorkflowModal {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.state
+            .active_composer_mut()
+            .text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.state.active_composer().selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.state.active_composer().marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.active_composer_mut().unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .active_composer_mut()
+            .replace_text_in_range(range_utf16, text);
+        if self.state.active_field == WorkflowField::StepNote {
+            self.state.apply_step_note_to_selected();
+        }
+        self.state.error_message = None;
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .active_composer_mut()
+            .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+        if self.state.active_field == WorkflowField::StepNote {
+            self.state.apply_step_note_to_selected();
+        }
+        self.state.error_message = None;
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let (bounds, caret_x) = match self.state.active_field {
+            WorkflowField::Name => (self.name_bounds, self.name_caret_x),
+            WorkflowField::Description => (self.desc_bounds, self.desc_caret_x),
+            WorkflowField::Cron => (self.cron_bounds, self.cron_caret_x),
+            WorkflowField::StepNote => (self.note_bounds, self.note_caret_x),
+        };
+        let base = bounds.unwrap_or(element_bounds);
+        let x = caret_x.unwrap_or_else(|| base.left() + px(12.0));
+        Some(Bounds::new(
+            gpui::point(x, base.top() + px(10.0)),
+            size(px(12.0), px(20.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct WorkflowFieldInputHook {
+    modal: Entity<WorkflowModal>,
+    field: WorkflowField,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_active: bool,
+    modal_focused: bool,
+}
+
+impl IntoElement for WorkflowFieldInputHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for WorkflowFieldInputHook {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(38.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let single_line = self.text.replace('\n', " ");
+        let display: SharedString = if single_line.is_empty() {
+            self.placeholder.into()
+        } else {
+            single_line.clone().into()
+        };
+        let color = if single_line.is_empty() {
+            rgb(self.palette.fg4).into()
+        } else {
+            rgb(self.palette.fg).into()
+        };
+        let font = gpui::font(".SystemUIFont");
+        let runs = if !self.text.is_empty()
+            && let Some(marked) = &self.marked
+        {
+            let m_start = marked.start.min(display.len());
+            let m_end = marked.end.min(display.len());
+            let mut r = Vec::new();
+            if m_start > 0 {
+                r.push(TextRun {
+                    len: m_start,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if m_end > m_start {
+                r.push(TextRun {
+                    len: m_end - m_start,
+                    font: font.clone(),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
+                    underline: Some(UnderlineStyle {
+                        color: Some(rgb(self.palette.term_cursor).into()),
+                        thickness: px(2.0),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if display.len() > m_end {
+                r.push(TextRun {
+                    len: display.len() - m_end,
+                    font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            r
+        } else {
+            vec![TextRun {
+                len: display.len(),
+                font,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(13.0), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_utf8);
+        let field = self.field;
+        self.modal.update(cx, |m, _| match field {
+            WorkflowField::Name => {
+                m.name_bounds = Some(bounds);
+                m.name_caret_x = Some(caret_x);
+            }
+            WorkflowField::Description => {
+                m.desc_bounds = Some(bounds);
+                m.desc_caret_x = Some(caret_x);
+            }
+            WorkflowField::Cron => {
+                m.cron_bounds = Some(bounds);
+                m.cron_caret_x = Some(caret_x);
+            }
+            WorkflowField::StepNote => {
+                m.note_bounds = Some(bounds);
+                m.note_caret_x = Some(caret_x);
+            }
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.is_active {
+            let focus_handle = self.modal.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.modal.clone()),
+                cx,
+            );
+        }
+        if let Some(line) = prepaint.take() {
+            let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(9.0));
+            let _ = line.paint(origin, px(20.0), window, cx);
+            if self.is_active && self.modal_focused {
+                let cursor_utf8 = if self.text.is_empty() {
+                    0
+                } else {
+                    self.selected.end.min(self.text.len())
+                };
+                let cx_pos = origin.x + line.x_for_index(cursor_utf8);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                    rgb(self.palette.term_cursor),
+                ));
+            }
+        }
+    }
+}
+
+impl Render for WorkflowModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let is_focused = self.focus_handle.is_focused(window);
+        let caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            is_focused && !self.state.submitting && window.is_window_active(),
+            cx,
+        );
+        let (action_bg, action_fg) = primary_action_style(palette, !self.state.submitting);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        let is_editing = self.state.editing_workflow_id.is_some();
+        let on_close_header = self.on_close.clone();
+        let on_close_footer = self.on_close.clone();
+
+        let mut triggers_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+        for (idx, choice) in WorkflowTriggerChoice::ALL.iter().copied().enumerate() {
+            let active = self.state.trigger_choice == choice;
+            triggers_row = triggers_row.child(
+                div()
+                    .id(("wf-trigger-choice", idx))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_lg()
+                    .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_xs()
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.trigger_choice = choice;
+                        cx.notify();
+                    }))
+                    .child(choice.label_ko()),
+            );
+        }
+
+        let mut skills_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+        for (idx, skill_id) in WORKFLOW_SKILL_CANDIDATES.iter().copied().enumerate() {
+            let selected = self.state.skill_ids.iter().any(|s| s == skill_id);
+            skills_row = skills_row.child(
+                div()
+                    .id(("wf-skill-chip", idx))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(if selected { rgb(palette.s3) } else { rgb(palette.sunk) })
+                    .border_1()
+                    .border_color(if selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_xs()
+                    .text_color(if selected {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.toggle_skill(skill_id);
+                        cx.notify();
+                    }))
+                    .child(skill_id),
+            );
+        }
+
+        let step_count = self.state.steps.len();
+        let mut steps_list = div().flex().flex_col().gap_1p5();
+        for (idx, step) in self.state.steps.iter().enumerate() {
+            let kind = step
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let step_name = step
+                .get("stepName")
+                .and_then(Value::as_str)
+                .unwrap_or("step")
+                .to_string();
+            let summary = step_primary_text(step).to_string();
+            let selected = idx == self.state.selected_step_idx;
+            let approval_badge = step_approval_badge(&kind);
+
+            steps_list = steps_list.child(
+                div()
+                    .id(("wf-step-row", idx))
+                    .p_2()
+                    .rounded_lg()
+                    .bg(if selected { rgb(palette.s2) } else { rgb(palette.sunk) })
+                    .border_1()
+                    .border_color(if selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.apply_step_note_to_selected();
+                        this.state.selected_step_idx = idx;
+                        this.state.sync_step_note_from_selected();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(format!("{}. {step_name} [{kind}]", idx + 1)),
+                                    )
+                                    .when_some(approval_badge, |d, badge| {
+                                        d.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .bg(palette.tint_bg(palette.needs))
+                                                .border_1()
+                                                .border_color(palette.tint_border(palette.needs))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.needs))
+                                                .child(badge),
+                                        )
+                                    }),
+                            )
+                            .when(!summary.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(palette.fg3))
+                                        .truncate()
+                                        .child(summary),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(idx > 0, |d| {
+                                d.child(
+                                    div()
+                                        .id(("wf-step-up", idx))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(rgb(palette.s3))
+                                        .text_xs()
+                                        .text_color(rgb(palette.fg2))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.move_step(idx, -1);
+                                            cx.notify();
+                                        }))
+                                        .child("↑"),
+                                )
+                            })
+                            .when(idx + 1 < step_count, |d| {
+                                d.child(
+                                    div()
+                                        .id(("wf-step-down", idx))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(rgb(palette.s3))
+                                        .text_xs()
+                                        .text_color(rgb(palette.fg2))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.move_step(idx, 1);
+                                            cx.notify();
+                                        }))
+                                        .child("↓"),
+                                )
+                            })
+                            .when(step_count > 1, |d| {
+                                d.child(
+                                    div()
+                                        .id(("wf-step-del", idx))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(danger_bg)
+                                        .text_xs()
+                                        .text_color(danger_fg)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.remove_step(idx);
+                                            cx.notify();
+                                        }))
+                                        .child("삭제"),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        let mut add_step_palette = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1();
+        for (idx, kind) in WorkflowStepKind::ALL.iter().copied().enumerate() {
+            add_step_palette = add_step_palette.child(
+                div()
+                    .id(("wf-add-kind", idx))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(10.5))
+                    .text_color(if kind.requires_approval() {
+                        rgb(palette.needs)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.add_step(kind);
+                        cx.notify();
+                    }))
+                    .child(format!("+ {}", kind.label_ko())),
+            );
+        }
+
+        let name_active = self.state.active_field == WorkflowField::Name;
+        let desc_active = self.state.active_field == WorkflowField::Description;
+        let cron_active = self.state.active_field == WorkflowField::Cron;
+        let note_active = self.state.active_field == WorkflowField::StepNote;
+
+        let mut card = div()
+            .id("workflow-modal")
+            .relative()
+            .overflow_hidden()
+            .key_context("WorkflowModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .w(px(720.0))
+            .rounded(px(radius::XXL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(top_highlight_hairline(palette, true))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(if is_editing {
+                                "다단계 워크플로우 편집"
+                            } else {
+                                "새 다단계 워크플로우 만들기"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("workflow-modal-close")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_xs()
+                            .text_color(rgb(palette.fg3))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| on_close_header())
+                            .child("✕"),
+                    ),
+            );
+
+        if self.state.host_mode != HostMode::Normal || self.state.estop_active {
+            let reason = if self.state.estop_active {
+                "전체 봇 멈춤이 켜져 있어 정의만 저장되며 자동/즉시 실행은 차단됩니다."
+            } else {
+                "재개 대기(boot-hold) 상태입니다. 정의 저장 후 재개 뒤 실행할 수 있습니다."
+            };
+            card = card.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(palette.tint_bg(palette.needs))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.needs))
+                    .text_xs()
+                    .text_color(rgb(palette.needs))
+                    .child(reason),
+            );
+        }
+
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .id("wf-name-field")
+                            .rounded_xl()
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(if name_active && is_focused {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch_field(WorkflowField::Name, window, cx);
+                                }),
+                            )
+                            .child(WorkflowFieldInputHook {
+                                modal: cx.entity().clone(),
+                                field: WorkflowField::Name,
+                                palette,
+                                placeholder: "워크플로우 이름 (예: PR 점검 및 승인 흐름)",
+                                text: self.state.name_composer.text().to_string(),
+                                selected: self.state.name_composer.selected_range(),
+                                marked: self.state.name_composer.marked_range(),
+                                is_active: name_active,
+                                modal_focused: caret_visible,
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .id("wf-desc-field")
+                            .rounded_xl()
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(if desc_active && is_focused {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch_field(WorkflowField::Description, window, cx);
+                                }),
+                            )
+                            .child(WorkflowFieldInputHook {
+                                modal: cx.entity().clone(),
+                                field: WorkflowField::Description,
+                                palette,
+                                placeholder: "설명 (선택)",
+                                text: self.state.desc_composer.text().to_string(),
+                                selected: self.state.desc_composer.selected_range(),
+                                marked: self.state.desc_composer.marked_range(),
+                                is_active: desc_active,
+                                modal_focused: caret_visible,
+                            }),
+                    ),
+            )
+            .child(triggers_row)
+            .when(
+                self.state.trigger_choice == WorkflowTriggerChoice::Schedule,
+                |d| {
+                    d.child(
+                        div()
+                            .id("wf-cron-field")
+                            .rounded_xl()
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(if cron_active && is_focused {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch_field(WorkflowField::Cron, window, cx);
+                                }),
+                            )
+                            .child(WorkflowFieldInputHook {
+                                modal: cx.entity().clone(),
+                                field: WorkflowField::Cron,
+                                palette,
+                                placeholder: "Cron 식 (예: 0 9 * * 1-5)",
+                                text: self.state.cron_composer.text().to_string(),
+                                selected: self.state.cron_composer.selected_range(),
+                                marked: self.state.cron_composer.marked_range(),
+                                is_active: cron_active,
+                                modal_focused: caret_visible,
+                            }),
+                    )
+                },
+            )
+            .child(skills_row)
+            .child(steps_list)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child(format!(
+                                "선택된 단계 #{} 지시/질문 편집",
+                                self.state.selected_step_idx + 1
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("wf-step-note-field")
+                            .rounded_xl()
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(if note_active && is_focused {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line2)
+                            })
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch_field(WorkflowField::StepNote, window, cx);
+                                }),
+                            )
+                            .child(WorkflowFieldInputHook {
+                                modal: cx.entity().clone(),
+                                field: WorkflowField::StepNote,
+                                palette,
+                                placeholder: "선택된 단계의 지시문, 질문 또는 경로",
+                                text: self.state.step_note_composer.text().to_string(),
+                                selected: self.state.step_note_composer.selected_range(),
+                                marked: self.state.step_note_composer.marked_range(),
+                                is_active: note_active,
+                                modal_focused: caret_visible,
+                            }),
+                    ),
+            )
+            .child(add_step_palette);
+
+        if let Some(err) = &self.state.error_message {
+            card = card.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_xs()
+                    .text_color(danger_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.fg4))
+                        .child("Tab 칸 이동 · Enter 저장 · Esc 닫기"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("workflow-modal-cancel")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_lg()
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_xs()
+                                .text_color(rgb(palette.fg2))
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| on_close_footer())
+                                .child("취소"),
+                        )
+                        .child(
+                            div()
+                                .id("workflow-modal-submit")
+                                .px_3p5()
+                                .py_1p5()
+                                .rounded_lg()
+                                .bg(action_bg)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(action_fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit(cx);
+                                }))
+                                .child(if self.state.submitting {
+                                    "저장 중…"
+                                } else if is_editing {
+                                    "워크플로우 수정"
+                                } else {
+                                    "워크플로우 저장"
+                                }),
+                        ),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_modal_adds_reorders_removes_steps_and_preserves_approval_boundaries() {
+        let mut state = WorkflowModalState::default();
+        state.reset_for_bot("bot-1".to_string(), None, HostMode::Normal, false);
+        state.name_composer.replace_text_in_range(None, "출시 검증 흐름");
+        assert_eq!(state.steps.len(), 2);
+
+        state.add_step(WorkflowStepKind::DelegateAf);
+        assert_eq!(state.steps.len(), 3);
+        assert_eq!(state.steps[2]["kind"], "delegate_af");
+        assert_eq!(
+            step_approval_badge("delegate_af"),
+            Some("run.done 완료 검증")
+        );
+
+        state.move_step(2, -1);
+        assert_eq!(state.steps[1]["kind"], "delegate_af");
+
+        state.remove_step(0);
+        assert_eq!(state.steps.len(), 2);
+        let payload = state.build_payload().expect("valid workflow payload");
+        match payload {
+            WorkflowSavePayload::Create { request, .. } => {
+                assert_eq!(request.name, "출시 검증 흐름");
+                assert_eq!(request.steps.len(), 2);
+                assert_eq!(request.enabled, Some(true));
+            }
+            WorkflowSavePayload::Patch { .. } => panic!("expected create"),
+        }
+    }
+
+    #[test]
+    fn boot_hold_disables_workflow_enabled_flag_on_save() {
+        let mut state = WorkflowModalState::default();
+        state.reset_for_bot("bot-1".to_string(), None, HostMode::BootHold, false);
+        state.name_composer.replace_text_in_range(None, "보류 흐름");
+        state.enabled = true;
+        let payload = state.build_payload().expect("valid workflow payload");
+        match payload {
+            WorkflowSavePayload::Create { request, .. } => {
+                assert_eq!(request.enabled, Some(false));
+            }
+            WorkflowSavePayload::Patch { .. } => panic!("expected create"),
+        }
+    }
+}

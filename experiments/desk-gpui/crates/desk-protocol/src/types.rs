@@ -12,6 +12,13 @@ fn default_autonomy_mode() -> String {
     "assisted".to_string()
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotFeatures {
+    #[serde(default)]
+    pub automations: Option<bool>,
+}
+
 /// Top-level `GET /api/snapshot` payload mirroring `@codeden/contracts` `Snapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +53,8 @@ pub struct Snapshot {
     pub af: Option<AfState>,
     #[serde(default)]
     pub host_mode: Option<HostMode>,
+    #[serde(default)]
+    pub features: Option<SnapshotFeatures>,
 }
 
 /// Operating mode of a headless cloud Desk host (`§7.4`).

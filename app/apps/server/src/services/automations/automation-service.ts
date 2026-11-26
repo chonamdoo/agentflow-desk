@@ -4,6 +4,7 @@ import type {
   AutomationListItem,
   AutomationListResponse,
   AutomationState,
+  HostMode,
   Project,
   RawEventEnvelope,
   RunAutomationRequest,
@@ -13,6 +14,7 @@ import type {
 import { DEFAULT_AFDESK_FLAGS } from "../../afdesk-flags";
 import type { Db } from "../../db/client";
 import type { EventStore } from "../../events/store";
+import { isHostModeAutoTriggerBlocked } from "../../host/host-mode";
 import type { SettingsStore } from "../../settings-store";
 import { conflict, errorMessage, featureDisabledError, notFound } from "../errors";
 import type { InboxService } from "../inbox-service";
@@ -60,6 +62,9 @@ export interface AutomationServiceDeps {
   /** Downloads for imports from a link (tests script it); public addresses only otherwise. */
   fetch?: typeof fetch;
   enabled?: boolean;
+  isEstopped?: () => boolean;
+  hostMode?: () => HostMode;
+  checkPowerWake?: () => boolean;
   log?: (message: string) => void;
 }
 
@@ -145,6 +150,7 @@ export class AutomationService implements AutomationPort {
         this.fire(this.fireRequest(pair.automation, pair.project, triggeredBy)),
       skipped: (pair) => this.recordPmSkip(pair),
       now: this.now,
+      canRun: () => this.canAutoTrigger(),
       ...deps.scheduler,
       log: deps.log,
     });
@@ -152,6 +158,14 @@ export class AutomationService implements AutomationPort {
 
   private get featureEnabled(): boolean {
     return this.deps.enabled ?? DEFAULT_AFDESK_FLAGS.automations;
+  }
+
+  private canAutoTrigger(): boolean {
+    if (!this.featureEnabled) return false;
+    if (this.deps.isEstopped?.()) return false;
+    if (isHostModeAutoTriggerBlocked(this.deps.hostMode?.())) return false;
+    if (this.deps.checkPowerWake && !this.deps.checkPowerWake()) return false;
+    return true;
   }
 
   start(): void {
@@ -173,8 +187,6 @@ export class AutomationService implements AutomationPort {
     this.scheduler.stop();
     this.sources.stop();
   }
-
-  // ---------------------------------------------------------------- state
 
   /** Global switch, project switch, the automation (or its per-project override), fit. */
   isEnabled(automation: Automation, project: Project): boolean {
@@ -275,8 +287,6 @@ export class AutomationService implements AutomationPort {
     this.scheduler.refresh();
   }
 
-  // ---------------------------------------------------------------- AutomationPort
-
   listScheduledRuns(projectId: string | null, limit = 10): ScheduledRun[] {
     return this.scheduler.upcoming(projectId, limit);
   }
@@ -342,13 +352,24 @@ export class AutomationService implements AutomationPort {
     opts: { byPerson?: boolean } = {},
   ): Promise<RunAutomationResponse> {
     if (!this.featureEnabled) throw featureDisabledError("automations", "Automations are disabled");
+    const mode = this.deps.hostMode?.();
+    if (mode === "boot-hold") {
+      throw conflict(
+        "Host is in boot-hold mode; resume before starting automations",
+        "host_boot_hold",
+      );
+    }
+    if (isHostModeAutoTriggerBlocked(mode)) {
+      throw conflict(`Automations blocked while host is in ${mode} mode`, "host_mode_blocked");
+    }
+    if (this.deps.isEstopped?.()) {
+      throw conflict("Automations blocked while global pause is active", "E_ESTOP");
+    }
     const { automation, project } = this.inProject(automationId, req.projectId);
     const fire = this.fireRequest(automation, project, "manual", req.context);
     const autonomy = this.runAutonomy(automation, project, opts.byPerson);
     return this.fire({ ...fire, conflict: req.conflict, autonomy });
   }
-
-  // ---------------------------------------------------------------- internals
 
   private inProject(automationId: string, projectId: string) {
     const automation = this.definitions.get(automationId);
@@ -459,6 +480,7 @@ export class AutomationService implements AutomationPort {
 
   /** Fire event-triggered automations for matching events. */
   private dispatch(events: RawEventEnvelope[]): void {
+    if (!this.canAutoTrigger()) return;
     const session = (id: string) => this.deps.repo.find(id)?.session;
     const triggers = triggerEvents(events, session);
     if (triggers.length === 0) return;

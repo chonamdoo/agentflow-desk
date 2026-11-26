@@ -6,6 +6,7 @@ import type {
   WorkflowHandoffRecord,
   WorkflowRunRecord,
   WorkflowRunStatus,
+  WorkflowStepExecutionRecord,
   WorkflowStepKind,
 } from "@codeden/contracts/bots";
 import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
@@ -364,5 +365,79 @@ export class WorkflowStore {
       status: row.status,
       llmCalls: row.llm_calls,
     }));
+  }
+
+  listStepExecutionsDetailed(workflowRunId: string): WorkflowStepExecutionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT step_index, attempt, kind, status, llm_calls, output_json, started_at, ended_at
+         FROM workflow_step_executions
+         WHERE workflow_run_id = ?
+         ORDER BY step_index ASC, attempt ASC`,
+      )
+      .all(workflowRunId) as unknown as Array<{
+      step_index: number;
+      attempt: number;
+      kind: WorkflowStepKind;
+      status: WorkflowStepExecutionRecord["status"];
+      llm_calls: number;
+      output_json: string;
+      started_at: number;
+      ended_at: number;
+    }>;
+    return rows.map((row) => ({
+      stepIndex: row.step_index,
+      attempt: row.attempt,
+      kind: row.kind,
+      status: row.status,
+      llmCalls: row.llm_calls,
+      outputJson: row.output_json,
+      startedAt: Number(row.started_at),
+      endedAt: Number(row.ended_at),
+    }));
+  }
+
+  listHandoffsForRun(workflowRunId: string): WorkflowHandoffRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT handoff_id, workflow_run_id, step_index, generation, kind,
+                token_sha256, goal_json, deadline_at, state, escalation_card_id,
+                result_json, created_at, updated_at
+           FROM workflow_handoffs
+          WHERE workflow_run_id = ?
+          ORDER BY step_index ASC, generation ASC`,
+      )
+      .all(workflowRunId) as unknown as RawHandoffRow[];
+    return rows.map(mapHandoffRow);
+  }
+
+  cancelRun(workflowRunId: string, nowMs: number): WorkflowRunRecord | null {
+    return runInImmediateSavepoint(this.db, "wf_cancel", () => {
+      const existing = this.getRun(workflowRunId);
+      if (!existing) return null;
+      if (
+        existing.status === "SUCCEEDED" ||
+        existing.status === "FAILED" ||
+        existing.status === "CANCELLED"
+      ) {
+        return existing;
+      }
+      this.db
+        .prepare(
+          `UPDATE workflow_handoffs
+              SET state = 'superseded', updated_at = ?
+            WHERE workflow_run_id = ? AND state IN ('queued', 'dispatched')`,
+        )
+        .run(nowMs, workflowRunId);
+      this.db
+        .prepare(
+          `UPDATE workflow_runs
+              SET status = 'CANCELLED', updated_at = ?
+            WHERE workflow_run_id = ?
+              AND status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')`,
+        )
+        .run(nowMs, workflowRunId);
+      return this.getRun(workflowRunId);
+    });
   }
 }

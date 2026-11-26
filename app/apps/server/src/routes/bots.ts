@@ -2,7 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { BotOneShotTimeoutMs, RoutineSafeDryRunResultSchema } from "@codeden/contracts";
+import {
+  BotOneShotTimeoutMs,
+  type HostMode,
+  RoutineSafeDryRunResultSchema,
+} from "@codeden/contracts";
 import {
   ActionClassSchema,
   ActionTicketSchema,
@@ -10,6 +14,7 @@ import {
   BotKindSchema,
   BotSlugSchema,
   CommitInstallRequestSchema,
+  CreateBotRoutineRequestSchema,
   ExecTierSchema,
   GuardKeySchema,
   GuardModeSchema,
@@ -17,6 +22,7 @@ import {
   ImportFormatSchema,
   P45_SKILL_LIMITS,
   P45DeliverableTypeSchema,
+  PatchBotRoutineRequestSchema,
   ProviderBindingSchema,
   Sha256HexSchema,
   VaultRefSchema,
@@ -150,11 +156,12 @@ import {
   BotWorktreeManagerError,
 } from "../bots/worktrees/bot-worktree-manager";
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
+import { isHostModeAutoTriggerBlocked } from "../host/host-mode";
 import type { McpTokenStore } from "../mcp/tokens";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import type { PinnedHttpTransport } from "../security/pinned-https-stream";
 import type { SsrfPolicyOptions } from "../security/ssrf-policy";
-import { cronError, nextOccurrence } from "../services/automations/cron";
+import { cronError, machineTimezone, nextOccurrence } from "../services/automations/cron";
 import type { RunnerPort, RunnerRouter } from "../services/runner-port";
 import type { SecretStore } from "../services/secrets";
 import type { SettingsStore } from "../settings-store";
@@ -200,6 +207,8 @@ export interface BotsRoutesDeps {
   readonly projectCatalog?: ProjectCatalogPort;
   readonly actionExecutor?: BotActionExecutor;
   readonly homeDir?: string;
+  readonly hostMode?: () => HostMode;
+  readonly headlessHost?: boolean;
   readonly getDoctorScope?: () =>
     | {
         readonly grade?: string;
@@ -647,6 +656,9 @@ function buildCronFromScheduleInput(
     readonly scheduleMode?: string;
     readonly timeOfDay?: string;
     readonly daysOfWeek?: readonly string[];
+    readonly dayOfMonth?: number;
+    readonly intervalMinutes?: number;
+    readonly intervalHours?: number;
   },
 ): string | null {
   const explicitCron = patch.cronExpr ?? patch.cron;
@@ -663,6 +675,20 @@ function buildCronFromScheduleInput(
     return null;
   }
   if (mode === "interval") {
+    const mins =
+      patch.intervalMinutes ??
+      (typeof prevMeta.intervalMinutes === "number" ? prevMeta.intervalMinutes : undefined);
+    if (typeof mins === "number" && Number.isFinite(mins) && mins >= 1) {
+      const clamped = Math.min(59, Math.max(1, Math.trunc(mins)));
+      return `*/${clamped} * * * *`;
+    }
+    const hrs =
+      patch.intervalHours ??
+      (typeof prevMeta.intervalHours === "number" ? prevMeta.intervalHours : undefined);
+    if (typeof hrs === "number" && Number.isFinite(hrs) && hrs >= 1) {
+      const clamped = Math.min(23, Math.max(1, Math.trunc(hrs)));
+      return `0 */${clamped} * * *`;
+    }
     return typeof prevMeta.cron === "string" && prevMeta.cron.trim()
       ? prevMeta.cron.trim()
       : "0 * * * *";
@@ -676,6 +702,12 @@ function buildCronFromScheduleInput(
     : 0;
   if (mode === "daily") {
     return `${minute} ${hour} * * *`;
+  }
+  if (mode === "monthly") {
+    const dom =
+      patch.dayOfMonth ?? (typeof prevMeta.dayOfMonth === "number" ? prevMeta.dayOfMonth : 1);
+    const clampedDom = Math.min(31, Math.max(1, Math.trunc(dom)));
+    return `${minute} ${hour} ${clampedDom} * *`;
   }
   if (mode === "weekly") {
     const rawDays =
@@ -1508,31 +1540,7 @@ const ExecutePendingApprovalBodySchema = z
   })
   .default({});
 
-const PatchRoutineBodySchema = z
-  .object({
-    paused: z.boolean().optional(),
-    title: z.string().trim().min(1).max(160).optional(),
-    promptMd: z.string().trim().min(1).max(16384).optional(),
-    cron: z.string().trim().min(1).max(120).optional(),
-    cronExpr: z.string().trim().min(1).max(120).optional(),
-    timezone: z.string().trim().min(1).max(64).optional(),
-    scheduleMode: z.enum(["daily", "weekly", "interval", "off", "first_chat"]).optional(),
-    timeOfDay: z.string().trim().max(16).optional(),
-    daysOfWeek: z.array(z.string().trim().min(1).max(16)).max(7).optional(),
-  })
-  .refine(
-    (data) =>
-      data.paused !== undefined ||
-      data.title !== undefined ||
-      data.promptMd !== undefined ||
-      data.cron !== undefined ||
-      data.cronExpr !== undefined ||
-      data.timezone !== undefined ||
-      data.scheduleMode !== undefined ||
-      data.timeOfDay !== undefined ||
-      data.daysOfWeek !== undefined,
-    { message: "At least one routine field is required" },
-  );
+const PatchRoutineBodySchema = PatchBotRoutineRequestSchema;
 
 interface ResolvedPinnedSkillRun {
   readonly catalog: BotSkillCatalogRecord;
@@ -1601,6 +1609,8 @@ function resolvePinnedBotSkillForRun(opts: {
   readonly botId: string;
   readonly skillQuery: string;
   readonly homeDir?: string;
+  readonly hostMode?: () => HostMode;
+  readonly headlessHost?: boolean;
   readonly skillTreeFs?: ReturnType<typeof createFsSkillTreeReader>;
 }):
   | { readonly ok: true; readonly skill: ResolvedPinnedSkillRun }
@@ -1918,7 +1928,11 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
   };
   const runSchedulePollTick = async (): Promise<void> => {
     if (schedulePolling || !deps.db || !deps.botPlatform) return;
-    if (isEstopActive(deps.db) || !hasEnabledCronSchedules(deps.db)) {
+    if (
+      isHostModeAutoTriggerBlocked(deps.hostMode?.()) ||
+      isEstopActive(deps.db) ||
+      !hasEnabledCronSchedules(deps.db)
+    ) {
       stopSchedulePoller();
       return;
     }
@@ -1930,6 +1944,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         triggerPipeline: deps.botPlatform.triggerPipeline,
         nowMs: Date.now(),
         isEstopped: () => (deps.db ? isEstopActive(deps.db) : true),
+        hostMode: deps.hostMode,
+        headlessHost: deps.headlessHost,
       });
     } finally {
       schedulePolling = false;
@@ -1937,7 +1953,11 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
   };
   const ensureSchedulePoller = (): void => {
     if (deps.runDriver || !deps.db || !deps.botPlatform) return;
-    if (isEstopActive(deps.db) || !hasEnabledCronSchedules(deps.db)) {
+    if (
+      isHostModeAutoTriggerBlocked(deps.hostMode?.()) ||
+      isEstopActive(deps.db) ||
+      !hasEnabledCronSchedules(deps.db)
+    ) {
       stopSchedulePoller();
       return;
     }
@@ -3923,8 +3943,226 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       }
       return c.json({ run: result.run }, 201);
     })
-    .patch("/:botId/routines/:routineId", async (c) => {
+    .post("/:botId/routines", async (c) => {
       const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const hostMode = deps.hostMode?.();
+      if (hostMode === "boot-hold") {
+        return c.json(
+          {
+            error: {
+              code: "host_boot_hold",
+              message: "Host is in boot-hold mode; resume before creating active schedules.",
+            },
+          },
+          409,
+        );
+      }
+      if (isHostModeAutoTriggerBlocked(hostMode)) {
+        return c.json(
+          { error: { code: "host_mode_blocked", message: `Blocked while host is in ${hostMode}` } },
+          409,
+        );
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = CreateBotRoutineRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_routine_create",
+              message: parsed.error.issues[0]?.message ?? "Invalid routine create payload",
+            },
+          },
+          400,
+        );
+      }
+      const db = deps.db;
+      const botId = c.req.param("botId");
+      const nowMs = Date.now();
+      const botStore = new BotStore(db, { skipSchemaInit: true, now: () => nowMs });
+      const bot = botStore.getBot(botId);
+      if (!bot) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+      if (bot.state === "archived") {
+        return c.json(
+          { error: { code: "bot_archived", message: "Archived bots cannot add routines" } },
+          409,
+        );
+      }
+      const paused = parsed.data.paused ?? true;
+      if (!paused && (isBotEstopFlagActive(db) || isEstopActive(db))) {
+        return c.json(
+          {
+            error: {
+              code: "E_ESTOP",
+              message: "Cannot create unpaused routine while E-Stop is active",
+            },
+          },
+          409,
+        );
+      }
+      const resolvedTimezone = parsed.data.timezone?.trim() || machineTimezone();
+      const scheduleMode =
+        parsed.data.scheduleMode ?? (parsed.data.cronExpr || parsed.data.cron ? "custom" : "daily");
+      const computedCron = buildCronFromScheduleInput({}, { ...parsed.data, scheduleMode });
+      if (computedCron) {
+        const invalidCron = cronError(computedCron, resolvedTimezone);
+        if (invalidCron) {
+          return c.json({ error: { code: "invalid_routine_create", message: invalidCron } }, 400);
+        }
+      } else if (scheduleMode !== "off" && scheduleMode !== "first_chat") {
+        return c.json(
+          {
+            error: {
+              code: "invalid_routine_create",
+              message: "Cron expression or schedule preset is required",
+            },
+          },
+          400,
+        );
+      }
+      const nextRunAtMs = computedCron
+        ? (nextOccurrence(computedCron, resolvedTimezone, new Date(nowMs))?.getTime() ?? null)
+        : null;
+      const rawId = parsed.data.routineId?.trim() || `rt_${randomUUID().slice(0, 12)}`;
+      const scopedRoutineId = rawId.startsWith(`${botId}:`) ? rawId : `${botId}:${rawId}`;
+      const existingRoutine = resolveBotRoutineId(db, botId, scopedRoutineId);
+      if (existingRoutine) {
+        return c.json(
+          { error: { code: "routine_exists", message: `Routine '${scopedRoutineId}' exists` } },
+          409,
+        );
+      }
+      const promptMd = parsed.data.promptMd?.trim() || parsed.data.title;
+      const routineMeta: Record<string, unknown> = {
+        title: parsed.data.title,
+        promptMd,
+        triggerKind: computedCron
+          ? "cron"
+          : scheduleMode === "first_chat"
+            ? "first_chat"
+            : "manual",
+        cron: computedCron,
+        cronExpr: computedCron,
+        timezone: resolvedTimezone,
+        nextRunAtMs,
+        scheduleMode,
+        ...(parsed.data.timeOfDay !== undefined ? { timeOfDay: parsed.data.timeOfDay } : {}),
+        ...(parsed.data.daysOfWeek !== undefined ? { daysOfWeek: parsed.data.daysOfWeek } : {}),
+        ...(parsed.data.dayOfMonth !== undefined ? { dayOfMonth: parsed.data.dayOfMonth } : {}),
+        ...(parsed.data.intervalMinutes !== undefined
+          ? { intervalMinutes: parsed.data.intervalMinutes }
+          : {}),
+        ...(parsed.data.intervalHours !== undefined
+          ? { intervalHours: parsed.data.intervalHours }
+          : {}),
+        missedPolicy: parsed.data.missedPolicy ?? "run_once_on_wake",
+        maxCatchUp: parsed.data.maxCatchUp ?? 1,
+        overlapPolicy: parsed.data.overlapPolicy ?? "skip",
+        ...(parsed.data.quietHours !== undefined ? { quietHours: parsed.data.quietHours } : {}),
+        critical: parsed.data.critical ?? false,
+        ...(parsed.data.skillIds !== undefined ? { skillIds: parsed.data.skillIds } : {}),
+        ...(parsed.data.workflowId !== undefined ? { workflowId: parsed.data.workflowId } : {}),
+      };
+      const watermarkJson = JSON.stringify({ routineMeta });
+      const watchDisabled = paused ? 1 : 0;
+      const pipelineState = paused ? "paused" : "enabled";
+
+      runInSavepointTx(db, () => {
+        if (hasTable(db, "bot_watch_cursors")) {
+          db.prepare(
+            `INSERT INTO bot_watch_cursors (
+               watch_id, bot_id, routine_id, baseline_recorded, change_seq,
+               last_digest_sha256, watermark_json, consecutive_errors,
+               needs_you_card_id, watch_disabled, updated_at
+             ) VALUES (?, ?, ?, 0, 0, NULL, ?, 0, NULL, ?, ?)`,
+          ).run(
+            `rt_${botId}_${rawId}`.slice(0, 128),
+            botId,
+            scopedRoutineId,
+            watermarkJson,
+            watchDisabled,
+            nowMs,
+          );
+        }
+        if (hasTable(db, "trigger_routine_state")) {
+          const hasBotIdCol = hasTableColumn(db, "trigger_routine_state", "bot_id");
+          if (hasBotIdCol) {
+            db.prepare(
+              `INSERT OR REPLACE INTO trigger_routine_state (
+                 routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state
+               ) VALUES (?, ?, NULL, 0, ?)`,
+            ).run(scopedRoutineId, botId, pipelineState);
+          } else {
+            db.prepare(
+              `INSERT OR REPLACE INTO trigger_routine_state (
+                 routine_id, last_precheck_sha256, consecutive_precheck_failures, state
+               ) VALUES (?, NULL, 0, ?)`,
+            ).run(scopedRoutineId, pipelineState);
+          }
+        }
+      });
+
+      deps.onRoutineScheduleUpdated?.({
+        botId,
+        routineId: scopedRoutineId,
+        cron: computedCron,
+        timezone: resolvedTimezone,
+        nextRunAtMs,
+        paused,
+      });
+      if (deps.botPlatform?.triggerPipeline) {
+        deps.botPlatform.triggerPipeline.registerRoutine({
+          botId,
+          routineId: scopedRoutineId,
+          instruction: promptMd,
+          authorityCeiling: Math.min(3, Math.max(0, Number(bot.autonomyLevel) || 0)),
+          state: pipelineState,
+          precheckRef: parsed.data.title,
+        });
+      }
+      ensureSchedulePoller();
+      deps.broadcaster?.emitBotUpdated({
+        botId: bot.botId,
+        slug: bot.slug,
+        displayName: bot.displayName,
+        state: bot.state,
+        policyEpoch: bot.policyEpoch,
+        action: "updated",
+      });
+      return c.json(
+        {
+          routine: {
+            routineId: scopedRoutineId,
+            title: parsed.data.title,
+            promptMd,
+            triggerKind: routineMeta.triggerKind,
+            state: pipelineState,
+            paused,
+            watchDisabled: paused,
+            cron: computedCron,
+            timezone: resolvedTimezone,
+            scheduleMode,
+            nextRunAtMs,
+            missedPolicy: routineMeta.missedPolicy,
+            maxCatchUp: routineMeta.maxCatchUp,
+            overlapPolicy: routineMeta.overlapPolicy,
+            quietHours: parsed.data.quietHours ?? null,
+            critical: Boolean(routineMeta.critical),
+            skillIds: parsed.data.skillIds ?? [],
+            workflowId: parsed.data.workflowId ?? null,
+          },
+        },
+        201,
+      );
+    })
+    .patch("/:botId/routines/:routineId", async (c) => {
+      const actor = requireMutatingActor(c);
       if (actor instanceof Response) return actor;
       if (!deps.db) {
         return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
@@ -3966,7 +4204,29 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         parsed.data.timezone !== undefined ||
         parsed.data.scheduleMode !== undefined ||
         parsed.data.timeOfDay !== undefined ||
-        parsed.data.daysOfWeek !== undefined;
+        parsed.data.daysOfWeek !== undefined ||
+        parsed.data.dayOfMonth !== undefined ||
+        parsed.data.intervalMinutes !== undefined ||
+        parsed.data.intervalHours !== undefined ||
+        parsed.data.missedPolicy !== undefined ||
+        parsed.data.maxCatchUp !== undefined ||
+        parsed.data.overlapPolicy !== undefined ||
+        parsed.data.quietHours !== undefined ||
+        parsed.data.critical !== undefined ||
+        parsed.data.skillIds !== undefined ||
+        parsed.data.workflowId !== undefined;
+
+      if (hasMetaUpdate && actor.kind !== "desktop_owner") {
+        return c.json(
+          {
+            error: {
+              code: "desktop_owner_required",
+              message: "Editing routine schedule or prompt is restricted to desktop owner",
+            },
+          },
+          403,
+        );
+      }
 
       if (
         hasTable(db, "trigger_routine_state") &&
@@ -3979,7 +4239,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
 
       let computedCron: string | null = null;
       let nextRunAtMs: number | null = null;
-      let resolvedTimezone = parsed.data.timezone ?? "Asia/Seoul";
+      let resolvedTimezone = parsed.data.timezone ?? machineTimezone();
       let updatedMeta: Record<string, unknown> = {};
       if (hasMetaUpdate && hasTable(db, "bot_watch_cursors")) {
         const cursorRow = db
@@ -4027,6 +4287,24 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             : {}),
           ...(parsed.data.timeOfDay !== undefined ? { timeOfDay: parsed.data.timeOfDay } : {}),
           ...(parsed.data.daysOfWeek !== undefined ? { daysOfWeek: parsed.data.daysOfWeek } : {}),
+          ...(parsed.data.dayOfMonth !== undefined ? { dayOfMonth: parsed.data.dayOfMonth } : {}),
+          ...(parsed.data.intervalMinutes !== undefined
+            ? { intervalMinutes: parsed.data.intervalMinutes }
+            : {}),
+          ...(parsed.data.intervalHours !== undefined
+            ? { intervalHours: parsed.data.intervalHours }
+            : {}),
+          ...(parsed.data.missedPolicy !== undefined
+            ? { missedPolicy: parsed.data.missedPolicy }
+            : {}),
+          ...(parsed.data.maxCatchUp !== undefined ? { maxCatchUp: parsed.data.maxCatchUp } : {}),
+          ...(parsed.data.overlapPolicy !== undefined
+            ? { overlapPolicy: parsed.data.overlapPolicy }
+            : {}),
+          ...(parsed.data.quietHours !== undefined ? { quietHours: parsed.data.quietHours } : {}),
+          ...(parsed.data.critical !== undefined ? { critical: parsed.data.critical } : {}),
+          ...(parsed.data.skillIds !== undefined ? { skillIds: parsed.data.skillIds } : {}),
+          ...(parsed.data.workflowId !== undefined ? { workflowId: parsed.data.workflowId } : {}),
         };
         const nextWatermarkJson = JSON.stringify({
           ...existingWatermark,
@@ -4125,7 +4403,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           const tzAfter =
             typeof metaAfter.timezone === "string" && metaAfter.timezone.trim()
               ? metaAfter.timezone.trim()
-              : "Asia/Seoul";
+              : machineTimezone();
           const nextAfter =
             typeof metaAfter.nextRunAtMs === "number"
               ? metaAfter.nextRunAtMs
@@ -4164,6 +4442,70 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         paused,
         ...(hasMetaUpdate ? { cron: computedCron, nextRunAtMs } : {}),
       });
+    })
+    .delete("/:botId/routines/:routineId", (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const db = deps.db;
+      const botId = c.req.param("botId");
+      const rawRoutineId = c.req.param("routineId");
+      const botStore = new BotStore(db, { skipSchemaInit: true });
+      const bot = botStore.getBot(botId);
+      if (!bot) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+      const resolvedRoutineId = resolveBotRoutineId(db, botId, rawRoutineId);
+      if (!resolvedRoutineId) {
+        return c.json(
+          {
+            error: {
+              code: "routine_not_found",
+              message: `Routine '${rawRoutineId}' not found for bot '${botId}'`,
+            },
+          },
+          404,
+        );
+      }
+      deps.botPlatform?.subscriptions.abortRoutine(resolvedRoutineId, "routine_deleted");
+      deps.botPlatform?.triggerPipeline.setRoutineState(resolvedRoutineId, "paused");
+      runInSavepointTx(db, () => {
+        if (hasTable(db, "bot_watch_cursors")) {
+          db.prepare("DELETE FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ?").run(
+            botId,
+            resolvedRoutineId,
+          );
+        }
+        if (hasTable(db, "trigger_routine_state")) {
+          if (hasTableColumn(db, "trigger_routine_state", "bot_id")) {
+            db.prepare(
+              "DELETE FROM trigger_routine_state WHERE routine_id = ? AND (bot_id = ? OR bot_id IS NULL)",
+            ).run(resolvedRoutineId, botId);
+          } else {
+            db.prepare("DELETE FROM trigger_routine_state WHERE routine_id = ?").run(
+              resolvedRoutineId,
+            );
+          }
+        }
+        if (hasTable(db, "bot_routines")) {
+          db.prepare("DELETE FROM bot_routines WHERE bot_id = ? AND routine_id = ?").run(
+            botId,
+            resolvedRoutineId,
+          );
+        }
+      });
+      ensureSchedulePoller();
+      deps.broadcaster?.emitBotUpdated({
+        botId: bot.botId,
+        slug: bot.slug,
+        displayName: bot.displayName,
+        state: bot.state,
+        policyEpoch: bot.policyEpoch,
+        action: "updated",
+      });
+      return c.json({ ok: true as const, routineId: resolvedRoutineId });
     })
     .post("/:botId/onboarding/first-chat/accept", async (c) => {
       const actor = requireDesktopOwner(c);
@@ -4695,12 +5037,30 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           ...(typeof meta?.title === "string" ? { title: meta.title } : {}),
           ...(typeof meta?.promptMd === "string" ? { promptMd: meta.promptMd } : {}),
           ...(typeof meta?.cron === "string" || meta?.cron === null ? { cron: meta.cron } : {}),
+          ...(typeof meta?.timezone === "string" ? { timezone: meta.timezone } : {}),
           ...(typeof meta?.scheduleMode === "string" ? { scheduleMode: meta.scheduleMode } : {}),
           ...(typeof meta?.timeOfDay === "string" ? { timeOfDay: meta.timeOfDay } : {}),
           ...(Array.isArray(meta?.daysOfWeek)
             ? {
                 daysOfWeek: meta.daysOfWeek.filter((d): d is string => typeof d === "string"),
               }
+            : {}),
+          ...(typeof meta?.dayOfMonth === "number" ? { dayOfMonth: meta.dayOfMonth } : {}),
+          ...(typeof meta?.intervalMinutes === "number"
+            ? { intervalMinutes: meta.intervalMinutes }
+            : {}),
+          ...(typeof meta?.intervalHours === "number" ? { intervalHours: meta.intervalHours } : {}),
+          ...(typeof meta?.missedPolicy === "string" ? { missedPolicy: meta.missedPolicy } : {}),
+          ...(typeof meta?.maxCatchUp === "number" ? { maxCatchUp: meta.maxCatchUp } : {}),
+          ...(typeof meta?.overlapPolicy === "string" ? { overlapPolicy: meta.overlapPolicy } : {}),
+          ...(meta?.quietHours !== undefined ? { quietHours: meta.quietHours } : {}),
+          ...(typeof meta?.critical === "boolean" ? { critical: meta.critical } : {}),
+          ...(Array.isArray(meta?.skillIds) ? { skillIds: meta.skillIds } : {}),
+          ...(typeof meta?.workflowId === "string" || meta?.workflowId === null
+            ? { workflowId: meta.workflowId }
+            : {}),
+          ...(typeof meta?.nextRunAtMs === "number" || meta?.nextRunAtMs === null
+            ? { nextRunAtMs: meta.nextRunAtMs }
             : {}),
         };
       });

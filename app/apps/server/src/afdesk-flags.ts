@@ -26,6 +26,7 @@ export interface FeatureDisabledBody {
 
 export const AFDESK_TAILSCALE_MOBILE_ENV = "AFDESK_TAILSCALE_MOBILE";
 export const AFDESK_HEADLESS_HOST_ENV = "AFDESK_HEADLESS_HOST";
+export const AFDESK_AUTOMATIONS_ENV = "AFDESK_AUTOMATIONS";
 
 export const DEFAULT_AFDESK_FLAGS: Readonly<AfdeskFlags> = Object.freeze({
   factory: false,
@@ -53,9 +54,11 @@ function parseEnvBooleanFlag(raw: string | undefined): boolean | undefined {
 export function readAfdeskEnvFlags(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): AfdeskFlagOverrides {
+  const automations = parseEnvBooleanFlag(env[AFDESK_AUTOMATIONS_ENV]);
   const tailscaleMobile = parseEnvBooleanFlag(env[AFDESK_TAILSCALE_MOBILE_ENV]);
   const headlessHost = parseEnvBooleanFlag(env[AFDESK_HEADLESS_HOST_ENV]);
   return {
+    ...(automations === undefined ? {} : { automations }),
     ...(tailscaleMobile === undefined ? {} : { tailscaleMobile }),
     ...(headlessHost === undefined ? {} : { headlessHost }),
   };
@@ -84,12 +87,17 @@ export function resolveAfdeskFlags(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Readonly<AfdeskFlags> {
   const envFlags = readAfdeskEnvFlags(env);
-  if (!overrides && envFlags.tailscaleMobile === undefined && envFlags.headlessHost === undefined) {
+  if (
+    !overrides &&
+    envFlags.automations === undefined &&
+    envFlags.tailscaleMobile === undefined &&
+    envFlags.headlessHost === undefined
+  ) {
     return DEFAULT_AFDESK_FLAGS;
   }
   return Object.freeze({
     factory: overrides?.factory ?? DEFAULT_AFDESK_FLAGS.factory,
-    automations: overrides?.automations ?? DEFAULT_AFDESK_FLAGS.automations,
+    automations: overrides?.automations ?? envFlags.automations ?? DEFAULT_AFDESK_FLAGS.automations,
     lessonsAutoInject: overrides?.lessonsAutoInject ?? DEFAULT_AFDESK_FLAGS.lessonsAutoInject,
     remoteAccess: overrides?.remoteAccess ?? DEFAULT_AFDESK_FLAGS.remoteAccess,
     tailscaleMobile:

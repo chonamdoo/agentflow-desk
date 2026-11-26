@@ -561,3 +561,118 @@ export const ActionTicketSchema = z
   })
   .strict();
 export type ActionTicket = z.infer<typeof ActionTicketSchema>;
+
+export const RoutineMissedPolicySchema = z.enum(["skip", "run_once_on_wake", "catch_up"]);
+export type RoutineMissedPolicy = z.infer<typeof RoutineMissedPolicySchema>;
+
+export const RoutineOverlapPolicySchema = z.enum(["skip", "queue", "run_anyway"]);
+export type RoutineOverlapPolicy = z.infer<typeof RoutineOverlapPolicySchema>;
+
+export const RoutineScheduleModeSchema = z.enum([
+  "daily",
+  "weekly",
+  "interval",
+  "monthly",
+  "custom",
+  "off",
+  "first_chat",
+]);
+export type RoutineScheduleMode = z.infer<typeof RoutineScheduleModeSchema>;
+
+export const RoutineQuietHoursSchema = z
+  .object({
+    start: z.string().regex(/^\d{2}:\d{2}$/),
+    end: z.string().regex(/^\d{2}:\d{2}$/),
+    timezone: z.string().trim().min(1).max(64).optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.timezone !== undefined && !isValidIanaTimeZone(val.timezone)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["timezone"],
+        message: `invalid IANA timezone '${val.timezone}'`,
+      });
+    }
+  });
+export type RoutineQuietHours = z.infer<typeof RoutineQuietHoursSchema>;
+
+const RoutineBaseFields = {
+  title: z.string().trim().min(1).max(160),
+  promptMd: z.string().trim().min(1).max(16_384),
+  cron: z.string().trim().min(1).max(120),
+  cronExpr: z.string().trim().min(1).max(120),
+  timezone: z.string().trim().min(1).max(64).refine(isValidIanaTimeZone, "invalid IANA timezone"),
+  scheduleMode: RoutineScheduleModeSchema,
+  timeOfDay: z.string().trim().max(16),
+  daysOfWeek: z.array(z.string().trim().min(1).max(16)).max(7),
+  dayOfMonth: z.number().int().min(1).max(31),
+  intervalMinutes: z.number().int().min(1).max(1_440),
+  intervalHours: z.number().int().min(1).max(24),
+  missedPolicy: RoutineMissedPolicySchema,
+  maxCatchUp: z.number().int().min(1).max(10),
+  overlapPolicy: RoutineOverlapPolicySchema,
+  quietHours: RoutineQuietHoursSchema.nullable(),
+  critical: z.boolean(),
+  skillIds: z.array(z.string().trim().min(1).max(128)).max(24),
+  workflowId: z.string().trim().min(1).max(128).nullable(),
+};
+
+export const CreateBotRoutineRequestSchema = z
+  .object({
+    routineId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(96)
+      .regex(/^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,95}$/)
+      .optional(),
+    title: RoutineBaseFields.title,
+    promptMd: RoutineBaseFields.promptMd.optional(),
+    cron: RoutineBaseFields.cron.optional(),
+    cronExpr: RoutineBaseFields.cronExpr.optional(),
+    timezone: RoutineBaseFields.timezone.optional(),
+    scheduleMode: RoutineBaseFields.scheduleMode.optional(),
+    timeOfDay: RoutineBaseFields.timeOfDay.optional(),
+    daysOfWeek: RoutineBaseFields.daysOfWeek.optional(),
+    dayOfMonth: RoutineBaseFields.dayOfMonth.optional(),
+    intervalMinutes: RoutineBaseFields.intervalMinutes.optional(),
+    intervalHours: RoutineBaseFields.intervalHours.optional(),
+    missedPolicy: RoutineBaseFields.missedPolicy.optional(),
+    maxCatchUp: RoutineBaseFields.maxCatchUp.optional(),
+    overlapPolicy: RoutineBaseFields.overlapPolicy.optional(),
+    quietHours: RoutineBaseFields.quietHours.optional(),
+    critical: RoutineBaseFields.critical.optional(),
+    skillIds: RoutineBaseFields.skillIds.optional(),
+    workflowId: RoutineBaseFields.workflowId.optional(),
+    paused: z.boolean().optional(),
+  })
+  .strict();
+export type CreateBotRoutineRequest = z.infer<typeof CreateBotRoutineRequestSchema>;
+
+export const PatchBotRoutineRequestSchema = z
+  .object({
+    paused: z.boolean().optional(),
+    title: RoutineBaseFields.title.optional(),
+    promptMd: RoutineBaseFields.promptMd.optional(),
+    cron: RoutineBaseFields.cron.optional(),
+    cronExpr: RoutineBaseFields.cronExpr.optional(),
+    timezone: RoutineBaseFields.timezone.optional(),
+    scheduleMode: RoutineBaseFields.scheduleMode.optional(),
+    timeOfDay: RoutineBaseFields.timeOfDay.optional(),
+    daysOfWeek: RoutineBaseFields.daysOfWeek.optional(),
+    dayOfMonth: RoutineBaseFields.dayOfMonth.optional(),
+    intervalMinutes: RoutineBaseFields.intervalMinutes.optional(),
+    intervalHours: RoutineBaseFields.intervalHours.optional(),
+    missedPolicy: RoutineBaseFields.missedPolicy.optional(),
+    maxCatchUp: RoutineBaseFields.maxCatchUp.optional(),
+    overlapPolicy: RoutineBaseFields.overlapPolicy.optional(),
+    quietHours: RoutineBaseFields.quietHours.optional(),
+    critical: RoutineBaseFields.critical.optional(),
+    skillIds: RoutineBaseFields.skillIds.optional(),
+    workflowId: RoutineBaseFields.workflowId.optional(),
+  })
+  .refine((data) => Object.values(data).some((value) => value !== undefined), {
+    message: "At least one routine field is required",
+  });
+export type PatchBotRoutineRequest = z.infer<typeof PatchBotRoutineRequestSchema>;

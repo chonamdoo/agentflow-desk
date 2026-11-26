@@ -98,9 +98,33 @@ export interface BotDetailPayload {
     readonly title?: string | null;
     readonly promptMd?: string | null;
     readonly cron?: string | null;
-    readonly scheduleMode?: "daily" | "weekly" | "interval" | "off" | "first_chat" | null;
+    readonly scheduleMode?:
+      | "daily"
+      | "weekly"
+      | "interval"
+      | "monthly"
+      | "custom"
+      | "off"
+      | "first_chat"
+      | null;
+    readonly timezone?: string | null;
     readonly timeOfDay?: string | null;
     readonly daysOfWeek?: readonly string[] | null;
+    readonly dayOfMonth?: number | null;
+    readonly intervalMinutes?: number | null;
+    readonly intervalHours?: number | null;
+    readonly missedPolicy?: "skip" | "run_once_on_wake" | "catch_up" | null;
+    readonly maxCatchUp?: number | null;
+    readonly overlapPolicy?: "skip" | "queue" | "run_anyway" | null;
+    readonly quietHours?: {
+      readonly start: string;
+      readonly end: string;
+      readonly timezone?: string;
+    } | null;
+    readonly critical?: boolean;
+    readonly skillIds?: readonly string[] | null;
+    readonly workflowId?: string | null;
+    readonly nextRunAtMs?: number | null;
   }>;
   readonly deliverables?: ReadonlyArray<{
     readonly deliverableId: string;
@@ -337,8 +361,20 @@ export function mergeBotDetailIntoRosterItem(
       lastTickResult: r.lastTickResult ?? r.state,
       ...(r.promptMd ? { promptMd: r.promptMd } : {}),
       ...(r.scheduleMode ? { scheduleMode: r.scheduleMode } : {}),
+      ...(r.timezone ? { timezone: r.timezone } : {}),
       ...(r.timeOfDay ? { timeOfDay: r.timeOfDay } : {}),
       ...(Array.isArray(r.daysOfWeek) ? { daysOfWeek: r.daysOfWeek } : {}),
+      ...(typeof r.dayOfMonth === "number" ? { dayOfMonth: r.dayOfMonth } : {}),
+      ...(typeof r.intervalMinutes === "number" ? { intervalMinutes: r.intervalMinutes } : {}),
+      ...(typeof r.intervalHours === "number" ? { intervalHours: r.intervalHours } : {}),
+      ...(r.missedPolicy ? { missedPolicy: r.missedPolicy } : {}),
+      ...(typeof r.maxCatchUp === "number" ? { maxCatchUp: r.maxCatchUp } : {}),
+      ...(r.overlapPolicy ? { overlapPolicy: r.overlapPolicy } : {}),
+      ...(r.quietHours !== undefined ? { quietHours: r.quietHours } : {}),
+      ...(typeof r.critical === "boolean" ? { critical: r.critical } : {}),
+      ...(Array.isArray(r.skillIds) ? { skillIds: r.skillIds } : {}),
+      ...(r.workflowId !== undefined ? { workflowId: r.workflowId } : {}),
+      ...(r.nextRunAtMs !== undefined ? { nextRunAtMs: r.nextRunAtMs } : {}),
       ...(r.cron !== undefined ? { cron: r.cron } : {}),
     })),
     deliverables: (detail.deliverables ?? []).map((d) => ({

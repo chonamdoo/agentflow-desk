@@ -17,6 +17,7 @@ import { useClient } from "@/lib/api";
 import { automationKeys, stateIn, switchValue } from "@/lib/automations";
 import { formatAt } from "@/lib/cron";
 import { until } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { ToggleSwitch } from "./form-bits";
@@ -32,10 +33,14 @@ export function ScheduleCard({
   projectId: string;
   actions: ReturnType<typeof useAutomationActions>;
 }) {
+  const { lang: language } = useI18n();
+  const isKo = language === "ko";
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const globalOn = useSnapshotData((s) => s.settings.automations.enabled, false);
+  const hostMode = useSnapshotData((s) => s.hostMode ?? "normal", "normal");
+  const bootHold = hostMode === "boot-hold";
   const a = item.automation;
   const state = stateIn(item, projectId);
   const on = switchValue(item, projectId);
@@ -146,9 +151,9 @@ export function ScheduleCard({
           variant="action"
           className="btn action sm"
           onClick={() => actions.run.mutate({ id: a.id, name: a.name })}
-          disabled={actions.run.isPending || a.action.type === "triage"}
+          disabled={actions.run.isPending || a.action.type === "triage" || bootHold}
         >
-          <Play /> Run now
+          <Play /> {isKo ? "지금 실행" : "Run now"}
         </Button>
         {scheduled &&
           state?.enabled &&
@@ -160,7 +165,7 @@ export function ScheduleCard({
               onClick={() => actions.unskipNext.mutate(a.id)}
               disabled={actions.unskipNext.isPending}
             >
-              <Undo2 /> Undo skip
+              <Undo2 /> {isKo ? "건너뜀 취소" : "Undo skip"}
             </Button>
           ) : (
             <Button
@@ -170,7 +175,7 @@ export function ScheduleCard({
               onClick={() => actions.skipNext.mutate(a.id)}
               disabled={!state.nextRunAt || actions.skipNext.isPending}
             >
-              <SkipForward /> Skip next
+              <SkipForward /> {isKo ? "다음 1회 건너뛰기" : "Skip next"}
             </Button>
           ))}
         {a.target.type === "all_projects" && state?.enabledOverride != null && (
