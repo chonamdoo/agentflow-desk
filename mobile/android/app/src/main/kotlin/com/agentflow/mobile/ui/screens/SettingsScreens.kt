@@ -162,7 +162,13 @@ fun SettingsScreen(
                     trailing = { StatusPill(if (reachable) "연결됨" else "응답 없음", if (reachable) StatusTone.DONE else StatusTone.NEEDS) },
                 )
             }
-            item { SettingsRow(title = "권한 범위", subtitle = host.scope, subtitleMono = true, onClick = onOpenScope) }
+            item {
+                SettingsRow(
+                    title = "권한 범위",
+                    subtitle = PrimaryUiLabels.mobileScopeLabelKo(host.scope),
+                    onClick = onOpenScope,
+                )
+            }
             item {
                 SettingsRow(
                     title = "연결 해제",

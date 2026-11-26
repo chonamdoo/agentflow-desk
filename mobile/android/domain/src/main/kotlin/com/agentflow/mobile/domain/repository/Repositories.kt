@@ -3,6 +3,8 @@ package com.agentflow.mobile.domain.repository
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.model.ApprovalDecision
 import com.agentflow.mobile.core.model.ApprovalOutcome
+import com.agentflow.mobile.core.model.BotChatSendResult
+import com.agentflow.mobile.core.model.BotChatThread
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.DeviceOverview
@@ -53,6 +55,11 @@ interface ApprovalRepository {
 
 interface BotStreamRepository {
     fun observeBotStream(botId: String, runId: String? = null): Flow<AgUiStreamSignal>
+}
+
+interface BotChatRepository {
+    suspend fun loadMessages(botId: String, conversationId: String? = null): Result<BotChatThread>
+    suspend fun sendMessage(botId: String, prompt: String, conversationId: String? = null): Result<BotChatSendResult>
 }
 
 /** What the host wants signed: a single-use challenge (60 s) bound to this device and a subject (ticket or E-Stop epoch). */

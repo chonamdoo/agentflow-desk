@@ -1,9 +1,14 @@
 package com.agentflow.mobile.domain.mvi
 
+import androidx.compose.runtime.Immutable
 import com.agentflow.mobile.core.agui.AgUiStreamState
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -98,7 +103,11 @@ sealed interface InboxUiEffect {
         val scope: ApprovalScopeChoice,
         val rejectionReason: String?,
     ) : InboxUiEffect
-    data class ShowMessage(val message: String, val isRefusal: Boolean) : InboxUiEffect
+    data class ShowMessage(
+        val message: String,
+        val isRefusal: Boolean,
+        val isError: Boolean = isRefusal,
+    ) : InboxUiEffect
 }
 
 object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
@@ -139,7 +148,7 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
             }
             is InboxUiIntent.DecisionFailed -> Reduction(
                 state.copy(pendingApprovalIds = state.pendingApprovalIds - intent.approvalId),
-                listOf(InboxUiEffect.ShowMessage(intent.message, isRefusal = false)),
+                listOf(InboxUiEffect.ShowMessage(intent.message, isRefusal = false, isError = true)),
             )
             is InboxUiIntent.DecisionCompleted -> {
                 val nextAwaiting = if (intent.outcome.accepted) {
@@ -157,6 +166,7 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                         InboxUiEffect.ShowMessage(
                             message = if (intent.outcome.accepted) "접수했습니다" else intent.outcome.detail,
                             isRefusal = intent.outcome.exitCode.isRefusal,
+                            isError = !intent.outcome.accepted,
                         ),
                     ),
                 )
@@ -164,17 +174,49 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
         }
 }
 
+@Immutable
+data class BotChatComposerState(
+    val input: String = "",
+    val isSending: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+object BotChatComposerReducer {
+    fun edit(state: BotChatComposerState, text: String): BotChatComposerState =
+        state.copy(input = text, errorMessage = null)
+
+    fun sending(state: BotChatComposerState): BotChatComposerState =
+        state.copy(isSending = true, errorMessage = null)
+
+    fun sent(): BotChatComposerState = BotChatComposerState()
+
+    fun failed(state: BotChatComposerState, message: String): BotChatComposerState =
+        state.copy(isSending = false, errorMessage = message)
+}
+
+@Immutable
 data class BotLiveUiState(
     val bot: BotSummary? = null,
     val streamState: AgUiStreamState = AgUiStreamState(),
-    val genUiBlocks: List<GenUiGateResult> = emptyList(),
+    val genUiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val isLiveAttached: Boolean = false,
+    val conversationId: String? = null,
+    val chatMessages: ImmutableList<BotChatMessage> = persistentListOf(),
+    val isLoadingHistory: Boolean = false,
+    val historyError: String? = null,
 )
 
 sealed interface BotLiveUiIntent {
     data class BotLoaded(val bot: BotSummary) : BotLiveUiIntent
     data class StreamUpdated(val stream: AgUiStreamState) : BotLiveUiIntent
     data class GenUiEvaluated(val results: List<GenUiGateResult>) : BotLiveUiIntent
+    data object HistoryLoading : BotLiveUiIntent
+    data class HistoryLoaded(val conversationId: String?, val messages: List<BotChatMessage>) : BotLiveUiIntent
+    data class HistoryFailed(val message: String) : BotLiveUiIntent
+    data class ChatMessagesAppended(
+        val conversationId: String?,
+        val appended: List<BotChatMessage>,
+    ) : BotLiveUiIntent
 }
 
 sealed interface BotLiveUiEffect {
@@ -188,8 +230,41 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
             is BotLiveUiIntent.StreamUpdated -> Reduction(
                 state.copy(streamState = intent.stream, isLiveAttached = true),
             )
-            is BotLiveUiIntent.GenUiEvaluated -> Reduction(state.copy(genUiBlocks = intent.results))
+            is BotLiveUiIntent.GenUiEvaluated -> Reduction(
+                state.copy(genUiBlocks = intent.results.toImmutableList()),
+            )
+            BotLiveUiIntent.HistoryLoading -> Reduction(state.copy(isLoadingHistory = true, historyError = null))
+            is BotLiveUiIntent.HistoryLoaded -> Reduction(
+                state.copy(
+                    conversationId = intent.conversationId ?: state.conversationId,
+                    chatMessages = mergeChatMessages(state.chatMessages, intent.messages),
+                    isLoadingHistory = false,
+                    historyError = null,
+                ),
+            )
+            is BotLiveUiIntent.HistoryFailed -> Reduction(
+                state.copy(isLoadingHistory = false, historyError = intent.message),
+            )
+            is BotLiveUiIntent.ChatMessagesAppended -> Reduction(
+                state.copy(
+                    conversationId = intent.conversationId ?: state.conversationId,
+                    chatMessages = mergeChatMessages(state.chatMessages, intent.appended),
+                    historyError = null,
+                ),
+            )
         }
+
+    private fun mergeChatMessages(
+        existing: List<BotChatMessage>,
+        incoming: List<BotChatMessage>,
+    ): ImmutableList<BotChatMessage> {
+        val byId = LinkedHashMap<String, BotChatMessage>()
+        existing.forEach { byId[it.messageId] = it }
+        incoming.forEach { byId[it.messageId] = it }
+        return byId.values
+            .sortedWith(compareBy<BotChatMessage> { it.seq }.thenBy { it.createdAtEpochMs })
+            .toImmutableList()
+    }
 }
 
 data class PendingPairingConfirmation(
@@ -244,10 +319,21 @@ data class ConnectionUiState(
     val pairingStep: PairingStep = PairingStep.ENTRY,
     val pairingFailure: PairingFailure? = null,
     val lastProbe: HostProbeResult? = null,
+    val lastProbeHostUrl: String? = null,
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
-)
+) {
+    fun isHostReachable(baseUrl: String?): Boolean =
+        baseUrl != null && lastProbeHostUrl == baseUrl && lastProbe?.reachable == true
+
+    fun probedServerVersion(baseUrl: String?): String? =
+        if (baseUrl != null && lastProbeHostUrl == baseUrl) {
+            lastProbe?.serverVersion?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+}
 
 sealed interface ConnectionUiIntent {
     data class ProfilesUpdated(
@@ -271,13 +357,13 @@ sealed interface ConnectionUiIntent {
     data object FinishPairing : ConnectionUiIntent
     data object RestartPairing : ConnectionUiIntent
     data object BeginWork : ConnectionUiIntent
-    data class ProbeCompleted(val result: HostProbeResult) : ConnectionUiIntent
+    data class ProbeCompleted(val result: HostProbeResult, val hostUrl: String? = null) : ConnectionUiIntent
     data class OperationSucceeded(val message: String) : ConnectionUiIntent
     data class OperationFailed(val message: String) : ConnectionUiIntent
 }
 
 sealed interface ConnectionUiEffect {
-    data class Notify(val message: String) : ConnectionUiEffect
+    data class Notify(val message: String, val isError: Boolean = false) : ConnectionUiEffect
     data class ExecutePairing(val payload: PairingPayload) : ConnectionUiEffect
 }
 
@@ -306,7 +392,7 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                             errorMessage = parsed.reason,
                             statusMessage = null,
                         ),
-                        listOf(ConnectionUiEffect.Notify(parsed.reason)),
+                        listOf(ConnectionUiEffect.Notify(parsed.reason, isError = true)),
                     )
                     is PairingParseResult.Success -> {
                         val payload = parsed.payload
@@ -402,6 +488,7 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                 state.copy(
                     isBusy = false,
                     lastProbe = intent.result,
+                    lastProbeHostUrl = intent.hostUrl ?: state.activeProfile?.baseUrl,
                     statusMessage = if (intent.result.reachable) "호스트가 응답했습니다 (${intent.result.latencyMs}ms)" else null,
                     errorMessage = if (intent.result.reachable) null else intent.result.errorMessage,
                 ),
@@ -414,7 +501,7 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                     errorMessage = null,
                     pairingInput = "",
                 ),
-                listOf(ConnectionUiEffect.Notify(intent.message)),
+                listOf(ConnectionUiEffect.Notify(intent.message, isError = false)),
             )
             is ConnectionUiIntent.OperationFailed -> Reduction(
                 state.copy(
@@ -422,7 +509,7 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                     pendingPairingConfirmation = null,
                     errorMessage = intent.message,
                 ),
-                listOf(ConnectionUiEffect.Notify(intent.message)),
+                listOf(ConnectionUiEffect.Notify(intent.message, isError = true)),
             )
         }
 }

@@ -5,6 +5,7 @@ import com.agentflow.mobile.data.repository.ApprovalRepositoryImpl
 import com.agentflow.mobile.data.repository.EvidenceRepositoryImpl
 import com.agentflow.mobile.data.repository.IncidentRepositoryImpl
 import com.agentflow.mobile.data.repository.BiometricKeyRepositoryImpl
+import com.agentflow.mobile.data.repository.BotChatRepositoryImpl
 import com.agentflow.mobile.data.repository.DeviceRepositoryImpl
 import com.agentflow.mobile.data.repository.EvidenceImageRepositoryImpl
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
@@ -28,6 +29,7 @@ import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.UsageRepository
+import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
@@ -65,6 +67,12 @@ abstract class DataModule {
     abstract fun bindBotStreamRepository(
         impl: BotStreamRepositoryImpl,
     ): BotStreamRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindBotChatRepository(
+        impl: BotChatRepositoryImpl,
+    ): BotChatRepository
 
     @Binds
     @Singleton

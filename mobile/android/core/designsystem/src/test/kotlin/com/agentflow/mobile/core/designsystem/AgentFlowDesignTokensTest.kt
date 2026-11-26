@@ -1,9 +1,14 @@
 package com.agentflow.mobile.core.designsystem
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.SnackbarTone
+import com.agentflow.mobile.core.designsystem.components.inferSnackbarTone
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
 import kotlin.math.pow
@@ -110,6 +115,22 @@ class AgentFlowDesignTokensTest {
         assertEquals(11, CardState.entries.size)
         assertEquals(11, CardState.entries.map { it.glyph }.toSet().size)
         assertEquals(11, CardState.entries.map { it.labelKo }.toSet().size)
+    }
+
+    @Test
+    fun enforcesMotionGeometryAndErrorSnackbarToneInference() {
+        assertEquals(12.dp, AgentFlowRadius.lg)
+        assertEquals(28.dp, AgentFlowRadius.sheetTop)
+        assertEquals(0.75f, AgentFlowMotion.SPRING_DAMPING_RATIO)
+        assertEquals(420f, AgentFlowMotion.SPRING_STIFFNESS)
+        assertEquals(0.985f, AgentFlowMotion.PRESS_SCALE)
+
+        assertEquals(SnackbarTone.ERROR, inferSnackbarTone("잘못된 URL 형식입니다"))
+        assertEquals(SnackbarTone.ERROR, inferSnackbarTone("호스트 저장 실패"))
+        assertEquals(SnackbarTone.ERROR, inferSnackbarTone("메시지를 보내지 못했습니다"))
+        assertEquals(SnackbarTone.ERROR, inferSnackbarTone("거부 — 보기만 권한으로는 보낼 수 없습니다"))
+        assertEquals(SnackbarTone.SUCCESS, inferSnackbarTone("접수했습니다"))
+        assertEquals(SnackbarTone.SUCCESS, inferSnackbarTone("연결 저장됨"))
     }
 
     private fun blendOver(fg: Color, bg: Color, alpha: Float): Color = Color(
