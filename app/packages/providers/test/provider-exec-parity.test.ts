@@ -31,6 +31,7 @@ import { isSecretPath } from "../src/policy/paths";
 import { isProviderLoginFile } from "../src/policy/provider-logins";
 import { resolveAfProvider } from "../src/util/af-provider";
 import { agentEnv } from "../src/util/agent-env";
+import { checkEgressIp, EgressIpError } from "../src/util/egress-ip";
 import {
   type EnvelopeKind,
   EnvelopeValidateError,
@@ -140,6 +141,15 @@ interface ParityFixture {
     expectedRust: Record<string, string>;
     expectedTsNonVitest: Record<string, string>;
     expectedTsVitest: Record<string, string>;
+  }>;
+  egressIpCases: Array<{
+    name: string;
+    ip: string;
+    allowLoopback: boolean;
+    expectOk: boolean;
+    expectedAddress: string | null;
+    expectedFamily: 4 | 6 | null;
+    errorCode: string | null;
   }>;
 }
 
@@ -507,6 +517,29 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
         delete process.env.VITEST;
       } else {
         process.env.VITEST = prevVitest;
+      }
+    }
+  });
+
+  it("matches all egressIpCases in checkEgressIp", () => {
+    expect(FIXTURE.egressIpCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.egressIpCases) {
+      if (tc.expectOk) {
+        expect(checkEgressIp(tc.ip, tc.allowLoopback), tc.name).toEqual({
+          ok: true,
+          allowed: true,
+          address: tc.expectedAddress,
+          family: tc.expectedFamily,
+        });
+      } else {
+        let caught: unknown;
+        try {
+          checkEgressIp(tc.ip, tc.allowLoopback);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(EgressIpError);
+        expect((caught as EgressIpError).code, tc.name).toBe(tc.errorCode);
       }
     }
   });

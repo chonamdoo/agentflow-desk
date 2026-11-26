@@ -2,6 +2,7 @@ export * from "./agent-env";
 export * from "./attachment-encoding";
 export * from "./detect-exe";
 export * from "./disk-workspace";
+export * from "./egress-ip";
 export * from "./envelope-validate";
 export * from "./exec";
 export * from "./execution-envelope";

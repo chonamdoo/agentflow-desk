@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+use crate::egress_ip;
 use crate::env;
 use crate::envelope;
 use crate::error::{ExecError, ExecResult};
@@ -24,7 +25,7 @@ use crate::skill_manifest;
 
 const DEFAULT_RUNTIME_TIMEOUT: Duration = Duration::from_secs(15);
 
-const HOTPATH_KEYS: [&str; 11] = [
+const HOTPATH_KEYS: [&str; 12] = [
     "sha256",
     "sanitize_env",
     "frame_rpc",
@@ -36,9 +37,10 @@ const HOTPATH_KEYS: [&str; 11] = [
     "shim_report",
     "validate_envelope",
     "subscription_step",
+    "check_egress_ip",
 ];
 
-const MANDATORY_PARITY_HOTPATHS: [&str; 10] = [
+const MANDATORY_PARITY_HOTPATHS: [&str; 11] = [
     "sanitize_env",
     "frame_rpc",
     "check_scope",
@@ -49,6 +51,7 @@ const MANDATORY_PARITY_HOTPATHS: [&str; 10] = [
     "shim_report",
     "validate_envelope",
     "subscription_step",
+    "check_egress_ip",
 ];
 
 const JS_BENCH_MJS: &str = concat!(
@@ -78,7 +81,8 @@ const JS_BENCH_MJS: &str = concat!(
     r#"let reportAcc=0;const t8=performance.now();for(let i=0;i<iterations;i++)reportAcc+=JSON.stringify(twins.computeShimReport(JSON.parse(shimReportSample))).length;const reportMs=performance.now()-t8;"#,
     r#"let envlAcc=0;const t9=performance.now();for(let i=0;i<iterations;i++)envlAcc+=JSON.stringify(twins.validateEnvelope("subscription",JSON.parse(envelopeSample))).length;const envlMs=performance.now()-t9;"#,
     r#"let fsmAcc=0;const t10=performance.now();for(let i=0;i<iterations;i++)fsmAcc+=JSON.stringify(twins.subscriptionStep(JSON.parse(stepSample))).length;const fsmMs=performance.now()-t10;"#,
-    r#"process.stdout.write(JSON.stringify({module_load_ms:moduleLoadMs,sha256_ms:shaMs,sanitize_env_ms:envMs,frame_rpc_ms:rpcMs,check_scope_ms:scopeMs,resolve_harness_ms:harnessMs,verify_lock_ms:lockMs,verify_skill_manifest_ms:skillMs,redact_mcp_target_ms:redactMs,shim_report_ms:reportMs,validate_envelope_ms:envlMs,subscription_step_ms:fsmMs,total_ms:shaMs+envMs+rpcMs+scopeMs+harnessMs+lockMs+skillMs+redactMs+reportMs+envlMs+fsmMs,sink_len:sink.length+envCount+rpcBytes+scopeAcc+harnessAcc+lockAcc+skillAcc+redactAcc+reportAcc+envlAcc+fsmAcc}));"#
+    r#"const egressSamples=["93.184.216.34","2606:4700:4700::1111","::ffff:127.0.0.1","100.64.0.1"];let egressAcc=0;const t11=performance.now();for(let i=0;i<iterations;i++){const s=egressSamples[i&3];try{egressAcc+=JSON.stringify(twins.checkEgressIp(s,false)).length;}catch(e){egressAcc+=String(e.code||"").length;}}const egressMs=performance.now()-t11;"#,
+    r#"process.stdout.write(JSON.stringify({module_load_ms:moduleLoadMs,sha256_ms:shaMs,sanitize_env_ms:envMs,frame_rpc_ms:rpcMs,check_scope_ms:scopeMs,resolve_harness_ms:harnessMs,verify_lock_ms:lockMs,verify_skill_manifest_ms:skillMs,redact_mcp_target_ms:redactMs,shim_report_ms:reportMs,validate_envelope_ms:envlMs,subscription_step_ms:fsmMs,check_egress_ip_ms:egressMs,total_ms:shaMs+envMs+rpcMs+scopeMs+harnessMs+lockMs+skillMs+redactMs+reportMs+envlMs+fsmMs+egressMs,sink_len:sink.length+envCount+rpcBytes+scopeAcc+harnessAcc+lockAcc+skillAcc+redactAcc+reportAcc+envlAcc+fsmAcc+egressAcc}));"#
 );
 
 #[derive(Debug, Clone)]
@@ -319,50 +323,53 @@ fn run_command_with_timeout(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    std::thread::scope(|scope| {
-        let out_handle = scope.spawn(move || stdout.map(read_all_pipe).unwrap_or_default());
-        let err_handle = scope.spawn(move || stderr.map(read_all_pipe).unwrap_or_default());
+    let out_handle = std::thread::spawn(move || stdout.map(read_all_pipe).unwrap_or_default());
+    let err_handle = std::thread::spawn(move || stderr.map(read_all_pipe).unwrap_or_default());
 
-        let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(_) => {
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
+                std::thread::sleep(Duration::from_millis(2));
             }
-        };
-
-        let out_bytes = out_handle.join().unwrap_or_default();
-        let err_bytes = err_handle.join().unwrap_or_default();
-
-        match status {
-            Some(status) => CommandOutcome::Completed {
-                status,
-                stdout: out_bytes,
-                stderr: err_bytes,
-            },
-            None => CommandOutcome::TimedOut,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
         }
-    })
+    };
+
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+
+    match status {
+        Some(status) => CommandOutcome::Completed {
+            status,
+            stdout: out_bytes,
+            stderr: err_bytes,
+        },
+        None => CommandOutcome::TimedOut,
+    }
 }
 
-fn median_f64(mut samples: Vec<f64>) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
+fn median3_f64(mut a: f64, mut b: f64, mut c: f64) -> f64 {
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
     }
-    samples.sort_by(|a, b| a.total_cmp(b));
-    samples[samples.len() / 2]
+    if b > c {
+        std::mem::swap(&mut b, &mut c);
+    }
+    if a > b {
+        b = a;
+    }
+    b
 }
 
 fn measure_program_startup_ms(
@@ -371,17 +378,17 @@ fn measure_program_startup_ms(
     sanitized_env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Option<f64> {
-    let mut samples = Vec::with_capacity(3);
-    for _ in 0..3 {
+    let mut samples = [0.0f64; 3];
+    for slot in &mut samples {
         let start = Instant::now();
         match run_command_with_timeout(program, args, sanitized_env, timeout) {
             CommandOutcome::Completed { status, .. } if status.success() => {
-                samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                *slot = start.elapsed().as_secs_f64() * 1000.0;
             }
             _ => return None,
         }
     }
-    Some(median_f64(samples))
+    Some(median3_f64(samples[0], samples[1], samples[2]))
 }
 
 fn measure_rust_cli(
@@ -566,6 +573,27 @@ fn bench_subscription_step(iterations: usize) -> ExecResult<Timing> {
         r#"{"state":"open","event":"abort"}"#,
         envelope::subscription_step_write_json,
     )
+}
+
+fn bench_check_egress_ip(iterations: usize) -> Timing {
+    let samples = [
+        "93.184.216.34",
+        "2606:4700:4700::1111",
+        "::ffff:127.0.0.1",
+        "100.64.0.1",
+    ];
+    let mut out = String::with_capacity(96);
+    let mut acc = 0usize;
+    let start = Instant::now();
+    for i in 0..iterations {
+        out.clear();
+        match egress_ip::check_egress_ip_write_json(black_box(samples[i & 3]), false, &mut out) {
+            Ok(()) => acc += out.len(),
+            Err(err) => acc += err.code.len(),
+        }
+    }
+    black_box(acc);
+    Timing::from_elapsed(start.elapsed().as_secs_f64(), iterations)
 }
 
 fn unavailable_runtime(status: &str, detail: Option<String>, timed_out: bool) -> JsonValue {
@@ -796,7 +824,9 @@ fn push_metric_regression(
 ) {
     match js_ms {
         Some(js) if rust_ms >= js => out.push(format!(
-            "{runtime}.{metric}: rust {rust_ms:.4}ms >= {runtime} {js:.4}ms"
+            "{runtime}.{metric}: rust {}ms >= {runtime} {}ms",
+            json::format_fixed_4(rust_ms),
+            json::format_fixed_4(js)
         )),
         None => out.push(format!("{runtime}.{metric}: missing")),
         _ => {}
@@ -899,6 +929,7 @@ fn run_rust_stage(key: &str, iterations: usize, bench_dir: &TempBenchDir) -> Exe
         "shim_report" => bench_shim_report(iterations),
         "validate_envelope" => bench_validate_envelope(iterations),
         "subscription_step" => bench_subscription_step(iterations),
+        "check_egress_ip" => Ok(bench_check_egress_ip(iterations)),
         _ => Err(ExecError::invalid_args(key)),
     }
 }
@@ -913,13 +944,19 @@ pub fn run_bench_with_options(options: &BenchOptions) -> ExecResult<JsonValue> {
 
     let mut rust_timings = BTreeMap::new();
     for key in HOTPATH_KEYS {
-        let mut s = [
-            run_rust_stage(key, options.iterations, &bench_dir)?,
-            run_rust_stage(key, options.iterations, &bench_dir)?,
-            run_rust_stage(key, options.iterations, &bench_dir)?,
-        ];
-        s.sort_by(|a, b| a.total_ms.total_cmp(&b.total_ms));
-        rust_timings.insert(key, s[1]);
+        let mut a = run_rust_stage(key, options.iterations, &bench_dir)?;
+        let mut b = run_rust_stage(key, options.iterations, &bench_dir)?;
+        let mut c = run_rust_stage(key, options.iterations, &bench_dir)?;
+        if a.total_ms > b.total_ms {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if b.total_ms > c.total_ms {
+            std::mem::swap(&mut b, &mut c);
+        }
+        if a.total_ms > b.total_ms {
+            b = a;
+        }
+        rust_timings.insert(key, b);
     }
 
     let rust_total_ms: f64 = rust_timings.values().map(|t| t.total_ms).sum();
@@ -1040,6 +1077,7 @@ mod tests {
         assert!(bench_shim_report(5).expect("report").total_ms >= 0.0);
         assert!(bench_validate_envelope(5).expect("envelope").total_ms >= 0.0);
         assert!(bench_subscription_step(5).expect("step").total_ms >= 0.0);
+        assert!(bench_check_egress_ip(5).total_ms >= 0.0);
     }
 
     #[test]

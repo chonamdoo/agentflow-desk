@@ -219,6 +219,12 @@ export function validateSubscriptionEnvelope(input: unknown): NormalizedSubscrip
     );
   }
   const trust: SubscriptionEnvelopeTrust = root.trust;
+  if (source === "email" && trust === "trusted") {
+    throw new EnvelopeValidateError(
+      "invalid_envelope",
+      "email subscription trust must be 'untrusted'",
+    );
+  }
 
   let inputTaint: 0 | 1 = 0;
   if (root.taint !== undefined) {
@@ -253,7 +259,14 @@ export function validateSubscriptionEnvelope(input: unknown): NormalizedSubscrip
     inputCeiling = rawCeiling === 0 ? 0 : rawCeiling;
   }
 
-  const taint: 0 | 1 = inputTaint === 1 || trust === "untrusted" || source === "watch" ? 1 : 0;
+  const taint: 0 | 1 =
+    inputTaint === 1 ||
+    trust === "untrusted" ||
+    source === "watch" ||
+    source === "email" ||
+    source === "webhook"
+      ? 1
+      : 0;
   const authorityCeiling = (taint === 1 ? Math.min(inputCeiling, 1) : inputCeiling) as
     | 0
     | 1

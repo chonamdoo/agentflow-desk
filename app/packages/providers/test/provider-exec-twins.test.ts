@@ -17,7 +17,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ProviderSessionError } from "../src/adapter";
 import {
   assertScopeSupported,
+  checkEgressIp,
   computeShimReport,
+  EgressIpError,
   EnvelopeValidateError,
   fromSubscriptionStepWire,
   MAX_MCP_REDACT_INPUT_BYTES,
@@ -270,6 +272,36 @@ describe("Phase-5 TS twins and Rust af-provider-exec CLI integration", () => {
     expect(() => stepSubscription({ state: "closed", event: "handler_settled" })).toThrow(
       SubscriptionFsmError,
     );
+
+    const rustEmailEscalation = runRustCli(
+      ["validate-envelope", "--kind", "subscription", "--stdin"],
+      JSON.stringify({ source: "email", trust: "trusted", taint: 0, authority_ceiling: 1 }),
+    );
+    expect(rustEmailEscalation.status).toBe(2);
+    expect(JSON.parse(rustEmailEscalation.stderr)).toMatchObject({
+      ok: false,
+      code: "invalid_envelope",
+    });
+    expect(() =>
+      validateEnvelope("subscription", {
+        source: "email",
+        trust: "trusted",
+        taint: 0,
+        authorityCeiling: 1,
+      }),
+    ).toThrow(EnvelopeValidateError);
+
+    const rustEgressOk = runRustCli(["check-egress-ip", "--ip", "93.184.216.34"]);
+    expect(rustEgressOk.status).toBe(0);
+    expect(JSON.parse(rustEgressOk.stdout)).toEqual(checkEgressIp("93.184.216.34"));
+
+    const rustEgressBlocked = runRustCli(["check-egress-ip", "--ip", "::ffff:169.254.169.254"]);
+    expect(rustEgressBlocked.status).toBe(2);
+    expect(JSON.parse(rustEgressBlocked.stderr)).toMatchObject({
+      ok: false,
+      code: "private_ipv6",
+    });
+    expect(() => checkEgressIp("::ffff:169.254.169.254")).toThrow(EgressIpError);
   });
 
   it("resolves packaged dist/bin/af-provider-exec across all packaged layouts without source fallback", async () => {
@@ -586,6 +618,7 @@ describe("Phase-5 TS twins and Rust af-provider-exec CLI integration", () => {
       "shim_report",
       "validate_envelope",
       "subscription_step",
+      "check_egress_ip",
     ]) {
       expect(report.rust[key]).toBeDefined();
     }
@@ -610,6 +643,7 @@ describe("Phase-5 TS twins and Rust af-provider-exec CLI integration", () => {
       "shim_report",
       "validate_envelope",
       "subscription_step",
+      "check_egress_ip",
     ]) {
       expect(report.comparisons.node.per_path_speedup[key], `node.${key}`).toBeGreaterThan(1);
       expect(report.comparisons.bun.per_path_speedup[key], `bun.${key}`).toBeGreaterThan(1);

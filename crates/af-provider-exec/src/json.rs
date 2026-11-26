@@ -107,8 +107,9 @@ impl<'a> JsonRef<'a> {
                         heap.extend(0..len);
                         &mut heap
                     };
-                    indices
-                        .sort_by(|&a, &b| entries[a].0.cmp(&entries[b].0).then_with(|| a.cmp(&b)));
+                    indices.sort_unstable_by(|&a, &b| {
+                        entries[a].0.cmp(&entries[b].0).then_with(|| a.cmp(&b))
+                    });
                     let mut wrote = false;
                     for pos in 0..len {
                         let idx = indices[pos];
@@ -193,7 +194,7 @@ impl JsonValue {
         if !value.is_finite() {
             return Self::Null;
         }
-        Self::Number(format!("{value:.4}"))
+        Self::Number(format_fixed_4(value))
     }
 
     pub fn string(value: impl Into<String>) -> Self {
@@ -333,6 +334,39 @@ fn parse_json_integer_parts(raw: &str) -> Option<(bool, u128)> {
     let scale = 10u128.checked_pow(exp10 as u32)?;
     val = val.checked_mul(scale)?;
     Some((neg, val))
+}
+
+pub fn format_fixed_4(value: f64) -> String {
+    let neg = value.is_sign_negative() && value != 0.0;
+    let scaled = (value.abs() * 10_000.0).round() as u128;
+    let int_part = scaled / 10_000;
+    let frac_part = scaled % 10_000;
+    let mut out = String::with_capacity(24);
+    if neg && scaled > 0 {
+        out.push('-');
+    }
+    let mut digits = [0u8; 40];
+    let mut len = 0usize;
+    let mut n = int_part;
+    if n == 0 {
+        digits[0] = b'0';
+        len = 1;
+    } else {
+        while n > 0 {
+            digits[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+    }
+    for i in (0..len).rev() {
+        out.push(digits[i] as char);
+    }
+    out.push('.');
+    out.push((b'0' + ((frac_part / 1000) % 10) as u8) as char);
+    out.push((b'0' + ((frac_part / 100) % 10) as u8) as char);
+    out.push((b'0' + ((frac_part / 10) % 10) as u8) as char);
+    out.push((b'0' + (frac_part % 10) as u8) as char);
+    out
 }
 
 pub fn write_escaped_string(text: &str, out: &mut String) {

@@ -46,6 +46,20 @@ export {
 export { brokenInstallMessage } from "./util/detect-exe";
 export { type DiskStat, DiskWorkspace, tempPathFor } from "./util/disk-workspace";
 export {
+  checkEgressIp,
+  EgressIpError,
+  type EgressIpErrorCode,
+  type EgressIpResult,
+  ipv4IntToString,
+  isBlockedIpv4Int,
+  isBlockedIpv6Bytes,
+  isLoopbackIpv4Int,
+  isLoopbackIpv6Bytes,
+  MAX_EGRESS_IP_BYTES,
+  parseIpv4Aton,
+  parseIpv6Bytes,
+} from "./util/egress-ip";
+export {
   type EnvelopeKind,
   EnvelopeValidateError,
   type EnvelopeValidateErrorCode,
