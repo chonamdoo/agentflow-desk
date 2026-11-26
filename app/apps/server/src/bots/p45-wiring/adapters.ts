@@ -54,6 +54,8 @@ import {
 } from "../../extensions";
 import { isExtensionNegotiatedValue } from "../../extensions/capability-gate";
 import type { McpExtensionMethodHandler } from "../../mcp/registry";
+import type { PinnedHttpTransport } from "../../security/pinned-https-stream";
+import type { SsrfPolicyOptions } from "../../security/ssrf-policy";
 import { evaluateTestTamperGate } from "../../security/test-tamper-gate";
 import {
   type SealedVaultEnvelope,
@@ -65,6 +67,7 @@ import {
   resolveExecutionRoute,
 } from "../../services/routing/resolve-route";
 import type { RunnerRouter } from "../../services/runner-port";
+import type { SecretStore } from "../../services/secrets";
 import {
   AfDelegationManager,
   type AfFreshStatusRead,
@@ -82,6 +85,12 @@ import type {
   VaultPort,
 } from "../computer/opaque-fill";
 import { TakeoverController } from "../computer/takeover-fsm";
+import {
+  type MediaJobPollerPort,
+  MediaRecovery,
+  type MediaRecoveryReport,
+} from "../content/media-recovery";
+import { MediaSlotLedger } from "../content/media-slot-ledger";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import { BotStore } from "../core/bot-store";
 import {
@@ -90,6 +99,8 @@ import {
   OutboundMcpClient,
 } from "../mcp-client";
 import { McpTasksRuntime, type ReconcileRestoreMcpTasksResult } from "../mcp-tasks";
+import type { MediaAdapterRegistry } from "../media/media-adapter";
+import { createDefaultMediaAdapterRegistry, createMediaJobPoller } from "../media/media-job-poller";
 import { ActionTicketStore } from "../omnichannel/omnichannel-tickets";
 import { decide as evaluateBotPolicy } from "../policy/policy-engine";
 import {
@@ -2658,6 +2669,9 @@ export interface BotPlatformWiring {
   readonly fileBridge: McpFileBridge;
   readonly triggerPipeline: TriggerPipeline;
   readonly subscriptions: SubscriptionManager;
+  readonly mediaSlotLedger: MediaSlotLedger;
+  readonly mediaRegistry: MediaAdapterRegistry;
+  readonly mediaJobPoller?: MediaJobPollerPort;
   readonly nativeSkillServerIds: ReadonlySet<string>;
   readonly mcpExtensionDispatcher: McpExtensionMethodHandler;
   readonly promoteAndActivateStagedSkill: (input: {
@@ -2709,6 +2723,10 @@ export function createBotPlatformWiring(opts: {
   readonly homeDir: string;
   readonly runners: RunnerRouter;
   readonly settings?: () => Settings;
+  readonly secrets?: SecretStore;
+  readonly mediaRegistry?: MediaAdapterRegistry;
+  readonly mediaSsrfOptions?: SsrfPolicyOptions;
+  readonly mediaTransport?: PinnedHttpTransport;
   readonly resolveRouteContext?: (repoId: string) => ResolveRouteContext | undefined;
   readonly afInvoker?: AfCommandBridge;
   readonly resolveRepoPath?: (repoId: string) => string;
@@ -3949,6 +3967,20 @@ export function createBotPlatformWiring(opts: {
     return undefined;
   };
 
+  const mediaSlotLedger = new MediaSlotLedger({ db: opts.db });
+  const mediaRegistry = opts.mediaRegistry ?? createDefaultMediaAdapterRegistry();
+  const mediaJobPoller = opts.secrets
+    ? createMediaJobPoller({
+        db: opts.db,
+        secrets: opts.secrets,
+        vault: ports.vault,
+        settings: () => opts.settings?.() ?? {},
+        registry: mediaRegistry,
+        ssrfOptions: opts.mediaSsrfOptions,
+        transport: opts.mediaTransport,
+      })
+    : undefined;
+
   return {
     ports,
     jail,
@@ -3973,6 +4005,9 @@ export function createBotPlatformWiring(opts: {
     fileBridge,
     triggerPipeline,
     subscriptions,
+    mediaSlotLedger,
+    mediaRegistry,
+    ...(mediaJobPoller ? { mediaJobPoller } : {}),
     nativeSkillServerIds: mcpNativeSkillServerIds,
     mcpExtensionDispatcher,
     promoteAndActivateStagedSkill,
@@ -4024,6 +4059,7 @@ export function recoverBotPlatformOnBoot(opts: {
   readonly pathExists?: (p: string) => boolean;
   readonly extensionHost?: ExtensionHost;
   readonly mcpTasksRuntime?: McpTasksRuntime;
+  readonly mediaSlotLedger?: MediaSlotLedger;
   readonly nativeSkillServerIds?: ReadonlySet<string>;
   readonly nowMs?: number;
 }): {
@@ -4036,6 +4072,7 @@ export function recoverBotPlatformOnBoot(opts: {
   readonly worktreeReconcile: Promise<BootReconcileReport> | null;
   readonly unshipReconcile: UnshipReconcileResult | null;
   readonly mcpTaskRestoreReconcile: ReconcileRestoreMcpTasksResult | null;
+  readonly mediaRestoreReconcile: MediaRecoveryReport | null;
 } {
   const now = opts.nowMs ?? Date.now();
   const estopRow = opts.db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
@@ -4178,13 +4215,14 @@ export function recoverBotPlatformOnBoot(opts: {
   }
 
   let mcpTaskRestoreReconcile: ReconcileRestoreMcpTasksResult | null = null;
+  let mediaRestoreReconcile: MediaRecoveryReport | null = null;
   const mcpTasksRuntime = opts.mcpTasksRuntime;
-  if (
-    mcpTasksRuntime &&
-    hasSqliteTable(opts.db, "desk_flags") &&
-    hasSqliteTable(opts.db, "bot_mcp_tasks")
-  ) {
-    mcpTaskRestoreReconcile = runInSavepointTx(opts.db, () => {
+  const canRestoreMcp = Boolean(mcpTasksRuntime && hasSqliteTable(opts.db, "bot_mcp_tasks"));
+  const canRestoreMedia = Boolean(
+    opts.mediaSlotLedger && hasSqliteTable(opts.db, "bot_external_effects"),
+  );
+  if ((canRestoreMcp || canRestoreMedia) && hasSqliteTable(opts.db, "desk_flags")) {
+    const restoreResult = runInSavepointTx(opts.db, () => {
       const restoreRow = opts.db
         .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_sanitized'")
         .get() as { readonly value?: string } | undefined;
@@ -4237,8 +4275,15 @@ export function recoverBotPlatformOnBoot(opts: {
             .run(generation);
         }
       }
-      return mcpTasksRuntime.reconcileOnRestore();
+      const mcpRes = canRestoreMcp && mcpTasksRuntime ? mcpTasksRuntime.reconcileOnRestore() : null;
+      const mediaRes =
+        canRestoreMedia && opts.mediaSlotLedger
+          ? new MediaRecovery(opts.mediaSlotLedger).reconcileAfterRestore({ nowMs: now })
+          : null;
+      return { mcpRes, mediaRes };
     });
+    mcpTaskRestoreReconcile = restoreResult?.mcpRes ?? null;
+    mediaRestoreReconcile = restoreResult?.mediaRes ?? null;
   }
 
   return {
@@ -4251,5 +4296,6 @@ export function recoverBotPlatformOnBoot(opts: {
     worktreeReconcile,
     unshipReconcile,
     mcpTaskRestoreReconcile,
+    mediaRestoreReconcile,
   };
 }

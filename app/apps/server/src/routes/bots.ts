@@ -16,8 +16,10 @@ import {
   ImportFormatSchema,
   P45_SKILL_LIMITS,
   P45DeliverableTypeSchema,
+  ProviderBindingSchema,
   Sha256HexSchema,
   VaultRefSchema,
+  validateProviderEndpoint,
 } from "@codeden/contracts/bots";
 import { scopeTierForProvider } from "@codeden/providers";
 import { type Context, Hono } from "hono";
@@ -59,8 +61,10 @@ import { type BotPlatformWiring, engageBotPlatformEstop } from "../bots/p45-wiri
 import { type P45RunDriver, pollDueScheduledBotRoutines } from "../bots/p45-wiring/run-driver";
 import { MemoryArtifactVault } from "../bots/receipts/receipt-validators";
 import {
+  type BotMediaExecutionOptions,
   BotModelExecutionError,
   type BotModelExecutor,
+  createCompositeBotModelExecutor,
   createRunnerBotModelExecutor,
   executeBotRunLive,
   listBotRuns,
@@ -78,6 +82,7 @@ import {
   mapRoleToRunDomain,
   storeDeliverableArtifact,
 } from "../bots/runtime/bot-run-shared";
+import { createHttpTextBotModelExecutor } from "../bots/runtime/http-text-executor";
 import { recordReworkInstruction } from "../bots/runtime/rework-instruction";
 import {
   BotRunRuntime,
@@ -113,8 +118,11 @@ import {
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
 import type { McpTokenStore } from "../mcp/tokens";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
+import type { PinnedHttpTransport } from "../security/pinned-https-stream";
+import type { SsrfPolicyOptions } from "../security/ssrf-policy";
 import { cronError, nextOccurrence } from "../services/automations/cron";
 import type { RunnerPort, RunnerRouter } from "../services/runner-port";
+import type { SecretStore } from "../services/secrets";
 import type { SettingsStore } from "../settings-store";
 import { createBotsTemplatesRoutes } from "./bots-templates";
 
@@ -145,6 +153,10 @@ export interface BotsRoutesDeps {
   readonly runner?: RunnerPort;
   readonly runners?: RunnerRouter;
   readonly mcpTokens?: Pick<McpTokenStore, "mint" | "revoke">;
+  readonly secrets?: SecretStore;
+  readonly ssrfOptions?: SsrfPolicyOptions;
+  readonly transport?: PinnedHttpTransport;
+  readonly mediaOptions?: Partial<BotMediaExecutionOptions>;
   readonly resolveHostRunner?: (hostId: string) => RunnerPort | null | undefined;
   readonly onRoutineScheduleUpdated?: (entry: RoutineScheduleEntry) => void;
   readonly settings?: Pick<SettingsStore, "get">;
@@ -196,7 +208,26 @@ const RESERVED_BOT_SUBPATHS = new Set<string>([
   "rooms",
   "media-slots",
   "backups",
+  "provider-bindings",
 ]);
+
+const PutBotRouteStepsBodySchema = z
+  .object({
+    routineKey: z.string().trim().max(128).optional(),
+    steps: z.array(
+      z
+        .object({
+          seq: z.number().int().min(1),
+          stepKey: z.string().trim().min(1).max(128),
+          slot: z.enum(["bot_turn", "bot_draft", "bot_polish", "bot_media"]),
+          bindingId: z.string().trim().min(1).max(128),
+          requiredCaps: z.array(z.string().trim().min(1).max(128)).optional(),
+          paramsJson: z.string().max(16384).optional(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
@@ -1420,6 +1451,40 @@ function resolvePinnedBotSkillForRun(opts: {
 
 export function createBotsRoutes(deps: BotsRoutesDeps) {
   const biometricChallenges = new BiometricChallenges();
+  const buildCompositeModelExecutor = (
+    db: DatabaseSync,
+    runner: RunnerPort | undefined,
+  ): BotModelExecutor | undefined => {
+    const runnerExecutor = createRunnerBotModelExecutor(runner, {
+      ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+      ...(deps.mcpTokens ? { mcpTokens: deps.mcpTokens } : {}),
+    });
+    const httpTextExecutor = deps.secrets
+      ? createHttpTextBotModelExecutor({
+          secrets: deps.secrets,
+          settings: () => deps.settings?.get() ?? {},
+          getBinding: (bindingId) =>
+            new BotStore(db, { skipSchemaInit: true }).getProviderBinding(bindingId),
+          ...(deps.ssrfOptions ? { ssrfOptions: deps.ssrfOptions } : {}),
+          ...(deps.transport ? { transport: deps.transport } : {}),
+        })
+      : undefined;
+    return createCompositeBotModelExecutor({ runnerExecutor, httpTextExecutor });
+  };
+  const buildMediaExecutionOptions = (): BotMediaExecutionOptions | undefined => {
+    if (!deps.secrets && !deps.botPlatform && !deps.mediaOptions) {
+      return undefined;
+    }
+    return {
+      ...(deps.secrets ? { secrets: deps.secrets } : {}),
+      ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+      ...(deps.botPlatform?.mediaRegistry ? { registry: deps.botPlatform.mediaRegistry } : {}),
+      ...(deps.botPlatform?.mediaSlotLedger ? { ledger: deps.botPlatform.mediaSlotLedger } : {}),
+      ...(deps.ssrfOptions ? { ssrfOptions: deps.ssrfOptions } : {}),
+      ...(deps.transport ? { transport: deps.transport } : {}),
+      ...(deps.mediaOptions ?? {}),
+    };
+  };
   /**
    * The owner answered a run that was waiting on them (a submitted form, a denied approval with a
    * reason): give it its next turn in the background, so the dispatch response is not held for a
@@ -1432,10 +1497,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
     if (!modelExecutor) {
       const host = resolveBotExecRunner(db, botId, deps);
       if (!host.ok) return;
-      modelExecutor = createRunnerBotModelExecutor(host.runner, {
-        ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
-        ...(deps.mcpTokens ? { mcpTokens: deps.mcpTokens } : {}),
-      });
+      modelExecutor = buildCompositeModelExecutor(db, host.runner);
     }
     if (!modelExecutor) return;
     const instructionsMd = resolveSavedBotInstructionsMd(db, botId);
@@ -1969,6 +2031,133 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       if (actor instanceof Response) return actor;
       const packs = BUILTIN_SCENARIO_PACKS.map((pack) => ({ ...pack }));
       return c.json({ packs });
+    })
+    .get("/provider-bindings", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const botStore = new BotStore(deps.db, { skipSchemaInit: true });
+      return c.json({ bindings: botStore.listProviderBindings() });
+    })
+    .put("/provider-bindings/:bindingId", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const paramBindingId = c.req.param("bindingId").trim();
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        return c.json(
+          { error: { code: "invalid_provider_binding", message: "Expected a JSON object" } },
+          400,
+        );
+      }
+      const rawRecord = rawBody as Record<string, unknown>;
+      if (
+        rawRecord.bindingId !== undefined &&
+        String(rawRecord.bindingId).trim() !== paramBindingId
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "binding_id_mismatch",
+              message: "Body bindingId must match URL bindingId parameter",
+            },
+          },
+          400,
+        );
+      }
+      const parsed = ProviderBindingSchema.safeParse({
+        ...rawRecord,
+        bindingId: paramBindingId,
+      });
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_provider_binding",
+              message: parsed.error.issues[0]?.message ?? "Invalid provider binding payload",
+            },
+          },
+          400,
+        );
+      }
+      const allowedHosts = deps.settings?.get().providers?.httpEndpointHosts ?? [];
+      const endpointErr = validateProviderEndpoint(
+        parsed.data.harness,
+        parsed.data.endpoint,
+        allowedHosts,
+      );
+      if (endpointErr !== null) {
+        return c.json({ error: { code: "invalid_provider_endpoint", message: endpointErr } }, 400);
+      }
+      const botStore = new BotStore(deps.db, {
+        skipSchemaInit: true,
+        allowedEndpointHosts: allowedHosts,
+      });
+      try {
+        const binding = botStore.upsertProviderBinding(parsed.data);
+        return c.json({ binding });
+      } catch (err) {
+        if (err instanceof BotStoreError) {
+          return c.json({ error: { code: err.code, message: err.message } }, 400);
+        }
+        throw err;
+      }
+    })
+    .get("/:botId/route-steps", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const botId = c.req.param("botId");
+      const botStore = new BotStore(deps.db, { skipSchemaInit: true });
+      if (!botStore.getBot(botId)) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+      const routineKey = c.req.query("routineKey") ?? "";
+      return c.json({ steps: botStore.listBotRouteSteps(botId, routineKey) });
+    })
+    .put("/:botId/route-steps", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const botId = c.req.param("botId");
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = PutBotRouteStepsBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_route_steps",
+              message: parsed.error.issues[0]?.message ?? "Invalid route steps payload",
+            },
+          },
+          400,
+        );
+      }
+      const botStore = new BotStore(deps.db, { skipSchemaInit: true });
+      try {
+        const steps = botStore.setBotRouteSteps(
+          botId,
+          parsed.data.steps,
+          parsed.data.routineKey ?? "",
+        );
+        return c.json({ steps });
+      } catch (err) {
+        if (err instanceof BotStoreError) {
+          const status =
+            err.code === "bot_not_found" || err.code === "binding_not_found" ? 404 : 400;
+          return c.json({ error: { code: err.code, message: err.message } }, status);
+        }
+        throw err;
+      }
     })
     .get("/approvals", (c) => {
       const actor = requireReadActor(c);
@@ -2906,7 +3095,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           hostResolution.status,
         );
       }
-      if (isDryRun && !hostResolution.runner) {
+      const modelExecutor = buildCompositeModelExecutor(deps.db, hostResolution.runner);
+      if (isDryRun && !modelExecutor) {
         return c.json(
           {
             error: {
@@ -2925,10 +3115,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         baseInstructionsMd && skillInstructionsBlock
           ? `${baseInstructionsMd}\n\n${skillInstructionsBlock}`
           : (skillInstructionsBlock ?? baseInstructionsMd);
-      const modelExecutor = createRunnerBotModelExecutor(hostResolution.runner, {
-        ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
-        ...(deps.mcpTokens ? { mcpTokens: deps.mcpTokens } : {}),
-      });
       const effectivePrompt = isDryRun
         ? `[READ-ONLY DRY-RUN] Never perform external writes; propose writes if required.\n\n${workingPrompt}`
         : workingPrompt;
@@ -2939,6 +3125,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             ? undefined
             : resolvedSkill.catalog.allowedTools
           : undefined;
+      const mediaOptions = buildMediaExecutionOptions();
       const result = await executeBotRunLive({
         db: deps.db,
         botId,
@@ -2948,6 +3135,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         vault: deps.botPlatform?.ports.vault,
         broadcaster: deps.broadcaster,
         modelExecutor,
+        ...(mediaOptions ? { media: mediaOptions } : {}),
         ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
         ...(instructionsMd !== undefined ? { instructionsMd } : {}),
         ...(allowedMcpTools !== undefined ? { allowedMcpTools } : {}),
@@ -3449,21 +3637,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             hostResolution.status,
           );
         }
-        if (!hostResolution.runner) {
-          return c.json(
-            {
-              error: {
-                code: "runner_unavailable",
-                message: "No connected runner is available for safe dry-run",
-              },
-            },
-            503,
-          );
-        }
-        const executor = createRunnerBotModelExecutor(hostResolution.runner, {
-          ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
-          ...(deps.mcpTokens ? { mcpTokens: deps.mcpTokens } : {}),
-        });
+        const executor = buildCompositeModelExecutor(db, hostResolution.runner);
         if (!executor) {
           return c.json(
             {
@@ -3482,10 +3656,13 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             bot,
             binding: binding
               ? {
+                  bindingId: binding.bindingId,
                   harness: binding.harness,
                   model: binding.model,
                   authMode: binding.authMode,
                   endpoint: binding.endpoint ?? null,
+                  vaultRef: binding.vaultRef,
+                  adapter: binding.adapter ?? null,
                 }
               : null,
             prompt: `[READ-ONLY DRY-RUN] Never perform external writes; propose writes if required.\n\n${promptText}`,
@@ -5116,6 +5293,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       let reworkInstructionRecorded = false;
       let genUiDeliveredRunId: string | null = null;
       let reworkRunId: string | null = null;
+      let signoffCompletedRunId: string | null = null;
       const approvalBefore = botPlatform.ticketStore.getApproval(ticket.approvalId);
 
       const executeTicketDispatch = () => {
@@ -5151,7 +5329,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             if (hasTable(db, "bot_approvals")) {
               const approvalRow = db
                 .prepare(
-                  `SELECT approval_id, bot_id, run_id, action_class, payload_sha256, policy_epoch, reversible, tainted
+                  `SELECT approval_id, bot_id, run_id, action_id, action_class, payload_sha256, policy_epoch, reversible, tainted
                      FROM bot_approvals
                     WHERE approval_id = ?`,
                 )
@@ -5160,6 +5338,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                     readonly approval_id: string;
                     readonly bot_id: string;
                     readonly run_id: string;
+                    readonly action_id: string;
                     readonly action_class: string;
                     readonly payload_sha256: string;
                     readonly policy_epoch: number;
@@ -5218,6 +5397,79 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                   );
                 }
                 domainEffect = "approval_approved";
+                if (
+                  approvalRow.action_class === "deliverable_signoff" &&
+                  hasTable(db, "bot_deliverables") &&
+                  hasTable(db, "bot_runs")
+                ) {
+                  const targetDeliverable = db
+                    .prepare(
+                      `SELECT deliverable_id
+                         FROM bot_deliverables
+                        WHERE run_id = ?
+                          AND bot_id = ?
+                          AND receipt_state = 'VALIDATED'
+                          AND signoff_required = 1
+                          AND (deliverable_id = ? OR artifact_sha256 = ?)
+                        ORDER BY CASE WHEN deliverable_id = ? THEN 0 ELSE 1 END, deliverable_id ASC
+                        LIMIT 1`,
+                    )
+                    .get(
+                      approvalRow.run_id,
+                      botId,
+                      approvalRow.action_id,
+                      approvalRow.payload_sha256,
+                      approvalRow.action_id,
+                    ) as { readonly deliverable_id: string } | undefined;
+                  if (targetDeliverable) {
+                    try {
+                      const signoffRuntime = createBotRunRuntime(
+                        db,
+                        botPlatform.ports.vault,
+                        () => nowMs,
+                      );
+                      signoffRuntime.signOffDeliverable(
+                        targetDeliverable.deliverable_id,
+                        approvalId,
+                      );
+                      const sealed = signoffRuntime.sealDeliverable(
+                        targetDeliverable.deliverable_id,
+                      );
+                      const runRecord = signoffRuntime.getRun(approvalRow.run_id);
+                      if (runRecord?.state === "AWAITING_SIGNOFF") {
+                        const allRequiredSealed = signoffRuntime
+                          .listDeliverables(runRecord.runId)
+                          .filter((item) => item.required)
+                          .every((item) => item.receiptState === "SEALED");
+                        if (allRequiredSealed) {
+                          signoffRuntime.transitionRun(runRecord.runId, "DONE", {
+                            reasonCode: "deliverable_signed_off",
+                            metadata: {
+                              deliverableId: sealed.deliverableId,
+                              approvalId,
+                              sealedSha256: sealed.sealedSha256,
+                            },
+                          });
+                          signoffRuntime.appendEvent(runRecord.runId, "run.outcome", {
+                            state: "DONE",
+                            deliverableId: sealed.deliverableId,
+                            sealedSha256: sealed.sealedSha256,
+                            summary: `Deliverable ${sealed.deliverableId} signed off and sealed`,
+                          });
+                          signoffCompletedRunId = runRecord.runId;
+                        }
+                      }
+                    } catch (err) {
+                      const message =
+                        err instanceof Error ? err.message : "Deliverable signoff failed";
+                      throw new TicketDispatchRollbackError(
+                        409,
+                        "deliverable_signoff_failed",
+                        message,
+                      );
+                    }
+                  }
+                }
                 const genUi = consumeGenUiSubmission(db, { approvalId, nowMs });
                 if (genUi.delivered) genUiDeliveredRunId = genUi.runId;
                 else if (genUi.reason !== "not_a_genui_approval") {
@@ -5418,7 +5670,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           policyEpoch: targetEpoch,
         });
         if (
-          consumed.action === "signoff" &&
+          (consumed.action === "signoff" || signoffCompletedRunId !== null) &&
           domainEffect === "approval_approved" &&
           deps.db &&
           hasTable(deps.db, "bot_deliverables")
@@ -5460,6 +5712,15 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 sealedAt: new Date(Number(sealedRow.sealed_at)).toISOString(),
               });
             }
+          }
+          if (signoffCompletedRunId !== null) {
+            deps.broadcaster?.emitBotStatusChanged({
+              botId: targetBotId,
+              runId: signoffCompletedRunId,
+              previousState: "AWAITING_SIGNOFF",
+              state: "DONE",
+              reason: "deliverable_signed_off",
+            });
           }
         }
       }

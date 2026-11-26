@@ -5,6 +5,7 @@ import {
   type ActivitySummary,
   CODEDEN_VERSION,
   type HealthResponse,
+  type ProviderSecretKey,
   type Session,
   SessionSnapshotQuery,
   type SettingsPatch,
@@ -26,6 +27,8 @@ import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-g
 import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
 import type { AfCall, AfInvokeFn, AfInvokerLike } from "../af/routes-table";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
+import { BotStore } from "../bots/core/bot-store";
+import { parseProviderVaultRef } from "../bots/media/provider-secret";
 import type { BotPlatformWiring } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
 import type { ChannelGateway } from "../channels/gateway";
@@ -410,6 +413,7 @@ export function createApi(ctx: ApiContext) {
           broadcaster: botBroadcaster,
           runner: ctx.runner ?? s.runner,
           mcpTokens: s.mcpTokens,
+          secrets: s.secrets,
           settings: s.settings,
           projectionDb: getProjectionDb,
           getDoctorScope: ctx.getDoctorScope,
@@ -464,7 +468,23 @@ export function createApi(ctx: ApiContext) {
       .route("/updates", updateRoutes(s))
       .route("/artifacts", artifactRoutes(s))
       .route("/remote-image", remoteImageRoutes())
-      .route("/secrets", secretRoutes(s))
+      .route(
+        "/secrets",
+        secretRoutes(s, {
+          listProviderSecretKeys:
+            (ctx.botDb ?? s.botDb)
+              ? () => {
+                  const targetDb = ctx.botDb ?? s.botDb;
+                  if (!targetDb?.isOpen) return [];
+                  const botStore = new BotStore(targetDb, { skipSchemaInit: true });
+                  return botStore
+                    .listProviderVaultRefs()
+                    .map((ref) => parseProviderVaultRef(ref))
+                    .filter((key): key is ProviderSecretKey => key !== null);
+                }
+              : undefined,
+        }),
+      )
       .route("/network", networkRoutes({ ...ctx.network, flags: s.flags }))
       .route("/auth", authRoutes({ ...ctx.network, flags: s.flags }))
       .route(

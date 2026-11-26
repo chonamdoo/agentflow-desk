@@ -4,11 +4,13 @@ import { z } from "zod";
 import { BotStore } from "../../../bots/core/bot-store";
 import { createDiskArtifactVault } from "../../../bots/p45-wiring/adapters";
 import {
+  createCompositeBotModelExecutor,
   createRunnerBotModelExecutor,
   executeBotRunLive,
   listLoadedBots,
   resolveTargetBot,
 } from "../../../bots/runtime/bot-dispatch";
+import { createHttpTextBotModelExecutor } from "../../../bots/runtime/http-text-executor";
 import { defineTool, ToolError } from "../../define";
 
 export const listBots = defineTool({
@@ -86,10 +88,27 @@ export const dispatchBot = defineTool({
       }
     }
     const vault = createDiskArtifactVault(services.paths.home);
-    const modelExecutor = createRunnerBotModelExecutor(services.runner, {
+    const runnerExecutor = createRunnerBotModelExecutor(services.runner, {
       ...(services.settings ? { settings: () => services.settings.get() } : {}),
       mcpTokens: services.mcpTokens,
     });
+    const httpTextExecutor = services.secrets
+      ? createHttpTextBotModelExecutor({
+          secrets: services.secrets,
+          settings: () => services.settings?.get() ?? {},
+          getBinding: (id) => botStore.getProviderBinding(id),
+        })
+      : undefined;
+    const modelExecutor = createCompositeBotModelExecutor({
+      runnerExecutor,
+      httpTextExecutor,
+    });
+    const mediaOptions = services.secrets
+      ? {
+          secrets: services.secrets,
+          settings: () => services.settings?.get() ?? {},
+        }
+      : undefined;
     const actorId = sessionId ? `orchestrator:${sessionId}` : "orchestrator";
     const botSummary = {
       botId: resolved.bot.botId,
@@ -119,6 +138,7 @@ export const dispatchBot = defineTool({
           broadcaster: services.botBroadcaster,
           modelExecutor,
           bindingIdOverride: variantBindingId,
+          ...(mediaOptions ? { media: mediaOptions } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         });
         if (!result.ok) {
@@ -145,6 +165,7 @@ export const dispatchBot = defineTool({
       vault,
       broadcaster: services.botBroadcaster,
       modelExecutor,
+      ...(mediaOptions ? { media: mediaOptions } : {}),
       ...(bindingId !== undefined ? { bindingIdOverride: bindingId } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     });
