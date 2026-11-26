@@ -74,3 +74,10 @@ bash deploy/vm/test-static.sh
 
 1. **Ubuntu 24.04 `umask 0002`:** Ubuntu defaults to `USERGROUPS_ENAB yes` (`umask 0002`), causing `af project add` to create `.git/agent-flow` as `0775`, which `af start` rejects. `provision.sh` sets `UMASK 022` + `USERGROUPS_ENAB no` in `/etc/login.defs`, `/etc/profile.d/99-afdesk-umask.sh`, and `UMask=0022` in every systemd unit.
 2. **Lima `vmType: vz` empty `lsblk SERIAL`:** Lima 2.2.0 `vmType: vz` leaves `lsblk SERIAL` empty on virtio-blk disks. §7.4 strictly requires empty serial -> `quarantine` and is never weakened. `lima.yaml` therefore uses `vmType: qemu` (requires `qemu-system-aarch64` on macOS: `brew install qemu`) so `lsblk SERIAL` matches EC2 NVMe EBS behavior.
+
+## Disaster Recovery Backups & Restore Drill (BK-1)
+
+- Encrypted `/data` EBS snapshot lifecycle policy: `aws/dlm-snapshot-policy.json` (daily 7 + weekly 4) and `aws/dlm-iam-policy.json` (zero AWS credentials on the VM).
+- Check RPO (`<= 24h`) from operator workstation: `deploy/vm/backup-status.sh --region ap-northeast-2`.
+- Restore or roll back `/data` volume and run EV-3 drill: `deploy/vm/restore-volume.sh` and `RESTORE-DRILL.md`.
+- Offline BK-1 contract test suite: `bash deploy/vm/test-bk1.sh`.
