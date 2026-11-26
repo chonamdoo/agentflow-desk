@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bench;
+pub mod egress_ip;
 pub mod env;
 pub mod envelope;
 pub mod error;

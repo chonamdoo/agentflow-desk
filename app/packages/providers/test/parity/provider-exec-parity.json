@@ -1153,6 +1153,139 @@
       "errorCode": null
     },
     {
+      "name": "subscription_webhook_trusted_claim_still_forces_taint_1_and_ceiling_1",
+      "kind": "subscription",
+      "input": {
+        "source": "webhook",
+        "trust": "trusted",
+        "taint": 0,
+        "authority_ceiling": 3
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "webhook",
+        "trust": "trusted",
+        "taint": 1,
+        "authority_ceiling": 1
+      },
+      "errorCode": null
+    },
+    {
+      "name": "subscription_email_untrusted_forces_taint_1_and_clamps_ceiling_to_1",
+      "kind": "subscription",
+      "input": {
+        "source": "email",
+        "trust": "untrusted",
+        "taint": 0,
+        "authority_ceiling": 3
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "email",
+        "trust": "untrusted",
+        "taint": 1,
+        "authority_ceiling": 1
+      },
+      "errorCode": null
+    },
+    {
+      "name": "subscription_email_untrusted_preserves_ceiling_0",
+      "kind": "subscription",
+      "input": {
+        "source": "email",
+        "trust": "untrusted",
+        "taint": 0,
+        "authority_ceiling": 0
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "email",
+        "trust": "untrusted",
+        "taint": 1,
+        "authority_ceiling": 0
+      },
+      "errorCode": null
+    },
+    {
+      "name": "subscription_email_rejects_trusted_privilege_escalation",
+      "kind": "subscription",
+      "input": {
+        "source": "email",
+        "trust": "trusted",
+        "taint": 0,
+        "authority_ceiling": 1
+      },
+      "expectOk": false,
+      "expected": null,
+      "errorCode": "invalid_envelope"
+    },
+    {
+      "name": "subscription_channel_untrusted_forces_taint_1_and_clamps_ceiling_to_1",
+      "kind": "subscription",
+      "input": {
+        "source": "channel",
+        "trust": "untrusted",
+        "taint": 0,
+        "authority_ceiling": 3
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "channel",
+        "trust": "untrusted",
+        "taint": 1,
+        "authority_ceiling": 1
+      },
+      "errorCode": null
+    },
+    {
+      "name": "subscription_channel_trusted_tainted_clamps_ceiling_to_1",
+      "kind": "subscription",
+      "input": {
+        "source": "channel",
+        "trust": "trusted",
+        "taint": 1,
+        "authority_ceiling": 3
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "channel",
+        "trust": "trusted",
+        "taint": 1,
+        "authority_ceiling": 1
+      },
+      "errorCode": null
+    },
+    {
+      "name": "subscription_channel_trusted_clean_preserves_ceiling_2",
+      "kind": "subscription",
+      "input": {
+        "source": "channel",
+        "trust": "trusted",
+        "taint": 0,
+        "authority_ceiling": 2
+      },
+      "expectOk": true,
+      "expected": {
+        "ok": true,
+        "kind": "subscription",
+        "source": "channel",
+        "trust": "trusted",
+        "taint": 0,
+        "authority_ceiling": 2
+      },
+      "errorCode": null
+    },
+    {
       "name": "subscription_sticky_taint_cannot_be_cleared",
       "kind": "subscription",
       "input": {
@@ -1640,6 +1773,233 @@
         "PATH": "/usr/bin:/bin",
         "FAKE_NPM_REGISTRY": "http://127.0.0.1:4873"
       }
+    }
+  ],
+  "egressIpCases": [
+    {
+      "name": "allows_public_ipv4",
+      "ip": "93.184.216.34",
+      "allowLoopback": false,
+      "expectOk": true,
+      "expectedAddress": "93.184.216.34",
+      "expectedFamily": 4,
+      "errorCode": null
+    },
+    {
+      "name": "allows_public_ipv6_bracketed",
+      "ip": "[2606:4700:4700::1111]",
+      "allowLoopback": false,
+      "expectOk": true,
+      "expectedAddress": "2606:4700:4700::1111",
+      "expectedFamily": 6,
+      "errorCode": null
+    },
+    {
+      "name": "allows_public_ipv4_mapped_ipv6",
+      "ip": "::ffff:93.184.216.34",
+      "allowLoopback": false,
+      "expectOk": true,
+      "expectedAddress": "::ffff:93.184.216.34",
+      "expectedFamily": 6,
+      "errorCode": null
+    },
+    {
+      "name": "blocks_loopback_ipv4",
+      "ip": "127.0.0.1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv4"
+    },
+    {
+      "name": "blocks_octal_loopback_ipv4",
+      "ip": "0177.0.0.1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv4"
+    },
+    {
+      "name": "blocks_hex_integer_loopback_ipv4",
+      "ip": "0x7f000001",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv4"
+    },
+    {
+      "name": "blocks_decimal_integer_loopback_ipv4",
+      "ip": "2130706433",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv4"
+    },
+    {
+      "name": "blocks_rfc1918_10_ipv4",
+      "ip": "10.0.0.1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv4"
+    },
+    {
+      "name": "blocks_cgnat_100_64_ipv4",
+      "ip": "100.64.0.1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv4"
+    },
+    {
+      "name": "blocks_link_local_metadata_ipv4",
+      "ip": "169.254.169.254",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv4"
+    },
+    {
+      "name": "blocks_rfc1918_172_16_ipv4",
+      "ip": "172.16.0.1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv4"
+    },
+    {
+      "name": "blocks_rfc1918_192_168_ipv4",
+      "ip": "192.168.1.1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv4"
+    },
+    {
+      "name": "blocks_ipv6_loopback",
+      "ip": "::1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv6"
+    },
+    {
+      "name": "blocks_ipv4_mapped_ipv6_loopback",
+      "ip": "::ffff:127.0.0.1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv6"
+    },
+    {
+      "name": "blocks_ipv4_mapped_ipv6_metadata",
+      "ip": "::ffff:169.254.169.254",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv6"
+    },
+    {
+      "name": "blocks_ipv4_mapped_ipv6_cgnat",
+      "ip": "::ffff:100.64.0.1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv6"
+    },
+    {
+      "name": "blocks_nat64_ipv6",
+      "ip": "64:ff9b::127.0.0.1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv6"
+    },
+    {
+      "name": "blocks_ula_ipv6",
+      "ip": "fd12:3456:789a::1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv6"
+    },
+    {
+      "name": "blocks_link_local_ipv6",
+      "ip": "fe80::1",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv6"
+    },
+    {
+      "name": "blocks_scoped_ipv6_zone_id",
+      "ip": "fe80::1%en0",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "scoped_ipv6"
+    },
+    {
+      "name": "allows_loopback_ipv4_when_opted_in",
+      "ip": "127.0.0.1",
+      "allowLoopback": true,
+      "expectOk": true,
+      "expectedAddress": "127.0.0.1",
+      "expectedFamily": 4,
+      "errorCode": null
+    },
+    {
+      "name": "allows_loopback_ipv6_when_opted_in",
+      "ip": "::1",
+      "allowLoopback": true,
+      "expectOk": true,
+      "expectedAddress": "::1",
+      "expectedFamily": 6,
+      "errorCode": null
+    },
+    {
+      "name": "allows_ipv4_mapped_loopback_when_opted_in",
+      "ip": "::ffff:127.0.0.1",
+      "allowLoopback": true,
+      "expectOk": true,
+      "expectedAddress": "::ffff:127.0.0.1",
+      "expectedFamily": 6,
+      "errorCode": null
+    },
+    {
+      "name": "rejects_private_ipv4_even_with_allow_loopback",
+      "ip": "10.0.0.1",
+      "allowLoopback": true,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "private_ipv4"
+    },
+    {
+      "name": "rejects_hostname_as_invalid_ip",
+      "ip": "example.com",
+      "allowLoopback": false,
+      "expectOk": false,
+      "expectedAddress": null,
+      "expectedFamily": null,
+      "errorCode": "invalid_ip"
     }
   ]
 }

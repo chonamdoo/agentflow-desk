@@ -28,6 +28,12 @@ import {
   ChannelGateway,
 } from "../channels/gateway";
 import {
+  getInboundEmailTriggerSummary,
+  InboundEmailPayloadSchema,
+  InboundEmailTriggerError,
+  normalizeInboundEmailTrigger,
+} from "../channels/inbound-email-trigger";
+import {
   ChannelGatewayError,
   type ChannelPairingStore,
   ChannelProviderSchema,
@@ -36,6 +42,7 @@ import {
   toPublicPairedRecord,
 } from "../channels/pairing-store";
 import {
+  getDefaultWebhookIngressPublicStatus,
   type SignedWebhookIngress,
   WebhookIngressError,
   WebhookProviderSchema,
@@ -50,6 +57,7 @@ export interface ChannelRoutesDeps {
   readonly pairingStore: ChannelPairingStore;
   readonly gateway?: ChannelGateway;
   readonly connectorRegistry?: MessengerConnectorRegistry;
+  readonly webhookIngress?: SignedWebhookIngress;
   readonly db?: DatabaseSync;
   readonly ticketSigningKey?: Buffer | string;
   readonly flags: Readonly<AfdeskFlags>;
@@ -356,10 +364,27 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       if (error instanceof MessengerAdapterError) {
         return c.json({ error: { code: error.code, message: error.message } }, error.status);
       }
+      if (error instanceof InboundEmailTriggerError) {
+        return c.json({ error: { code: error.code, message: error.message } }, error.status);
+      }
       if (error instanceof ServiceError) {
         return c.json({ error: { code: error.code, message: error.message } }, error.status as 400);
       }
       throw error;
+    })
+    .get("/ingress", (c) => {
+      assertLocalHumanSession(c, "Viewing channel ingress metadata requires a local human session");
+      return c.json({
+        webhookIngress: deps.webhookIngress
+          ? deps.webhookIngress.getPublicStatus()
+          : getDefaultWebhookIngressPublicStatus(),
+        inboundEmail: getInboundEmailTriggerSummary(),
+      });
+    })
+    .post("/inbound/email/preview", jsonBody(InboundEmailPayloadSchema), (c) => {
+      assertLocalHumanSession(c, "Inbound email trigger preview requires a local human session");
+      const normalized = normalizeInboundEmailTrigger(c.req.valid("json"));
+      return c.json({ trigger: normalized });
     })
     .get("/connectors", (c) => {
       assertLocalHumanSession(c, "Listing messenger connectors requires a local human session");
@@ -647,7 +672,18 @@ export function webhookIngressRoutes(ingress?: SignedWebhookIngress) {
       if (error instanceof WebhookIngressError) {
         return c.json({ error: { code: error.code, message: error.message } }, error.status);
       }
+      if (error instanceof ServiceError) {
+        return c.json({ error: { code: error.code, message: error.message } }, error.status as 400);
+      }
       throw error;
+    })
+    .get("/status", (c) => {
+      assertLocalHumanSession(c, "Viewing webhook ingress status requires a local human session");
+      return c.json({
+        webhookIngress: ingress
+          ? ingress.getPublicStatus()
+          : getDefaultWebhookIngressPublicStatus(),
+      });
     })
     .post("/:provider", async (c) => {
       const parsedProvider = WebhookProviderSchema.safeParse(c.req.param("provider"));

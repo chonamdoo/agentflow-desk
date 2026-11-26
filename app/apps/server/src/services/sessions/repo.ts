@@ -36,7 +36,7 @@ import {
 } from "drizzle-orm";
 import type { Db } from "../../db/client";
 import { rowToItemRecord, rowToSession, rowToTurn } from "../../db/rows";
-import { automationRuns, checkpoints, items, sessions, turns } from "../../db/schema";
+import { automationRuns, checkpoints, items, sessions, threads, turns } from "../../db/schema";
 import { turnsOldestFirst } from "../../db/turn-order";
 import { readProjectRekeyMap, resolveRekeyId } from "../../events/project-rekey";
 import type { EventStore } from "../../events/store";
@@ -517,6 +517,28 @@ export class SessionRepo {
       .select({ n: sql<number>`count(*)` })
       .from(turns)
       .where(eq(turns.sessionId, sessionId))
+      .get();
+    return row?.n ?? 0;
+  }
+
+  rootTurnCount(sessionId: string): number {
+    const rootThreadId = this.find(sessionId)?.session.rootThreadId ?? null;
+    if (rootThreadId) {
+      const row = this.db
+        .select({ n: sql<number>`count(*)` })
+        .from(turns)
+        .where(and(eq(turns.sessionId, sessionId), eq(turns.threadId, rootThreadId)))
+        .get();
+      return row?.n ?? 0;
+    }
+    const row = this.db
+      .select({ n: sql<number>`count(*)` })
+      .from(turns)
+      .leftJoin(
+        threads,
+        and(eq(threads.sessionId, turns.sessionId), eq(threads.id, turns.threadId)),
+      )
+      .where(and(eq(turns.sessionId, sessionId), isNull(threads.parentThreadId)))
       .get();
     return row?.n ?? 0;
   }

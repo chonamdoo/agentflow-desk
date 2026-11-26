@@ -109,6 +109,18 @@ function isEstopActive(db: DatabaseSync): boolean {
   }
 }
 
+function recordInstallOriginFlag(
+  db: DatabaseSync,
+  intentId: string,
+  origin: "builtin_catalog" | "external_link",
+): void {
+  if (!hasTable(db, "desk_flags")) return;
+  db.prepare(
+    `INSERT INTO desk_flags(key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).run(`install_origin:${intentId}`, origin, Date.now());
+}
+
 function readPolicyEpoch(db?: DatabaseSync): number {
   if (!db || !hasTable(db, "desk_flags")) return 1;
   const row = db
@@ -304,6 +316,9 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
       if (!outcome.ok) {
         return c.json(outcome.result, 400);
       }
+      if (outcome.installPreview?.intentId) {
+        recordInstallOriginFlag(deps.db, outcome.installPreview.intentId, "external_link");
+      }
       return c.json({
         ...outcome.result,
         installPreview: outcome.installPreview,
@@ -362,6 +377,7 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
         files,
         policyEpoch,
       });
+      recordInstallOriginFlag(deps.db, preview.intentId, "builtin_catalog");
       const connectedSlots = readConnectedSlots(deps.db, targetBotId);
       const grantedCapabilities = readGrantedCapabilities(deps.db, targetBotId);
       return c.json({

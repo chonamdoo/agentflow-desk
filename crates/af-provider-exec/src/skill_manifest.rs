@@ -229,7 +229,7 @@ pub fn verify_skill_manifest_str(root: &Path, raw_json: &str) -> ExecResult<Json
         verified_rows.push((uri.to_string(), actual_hex, expected_size));
     }
 
-    verified_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    verified_rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let verified_json = verified_rows
         .into_iter()

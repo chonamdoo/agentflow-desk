@@ -394,4 +394,73 @@ export const enPages = {
   "bots.routing.err.dbUnavailable": "Bot storage is temporarily unavailable.",
   "bots.routing.err.network": "Could not reach the AgentFlow server.",
   "bots.routing.err.saveStepsFailed": "Failed to save route steps.",
+  "bots.gallery.title": "Recommended bot packs ({count})",
+  "bots.gallery.subtitle": "Added in safe mode with scheduled routines paused at start.",
+  "bots.gallery.templatesBtn": "{count} template gallery",
+  "bots.gallery.loading": "Loading…",
+  "bots.gallery.safeModeBadge": "Safe mode install",
+  "bots.gallery.addBtn": "Add",
+  "bots.gallery.preparing": "Preparing…",
+  "bots.gallery.loadError": "Could not load the template list.",
+  "bots.gallery.installTitle": "Install {name}",
+  "bots.gallery.installSafeModeNote":
+    "Added in safe mode. Runs always ask before acting, and scheduled routines start paused.",
+  "bots.gallery.packDescriptionLabel": "About this bot",
+  "bots.workspace.descriptionLabel": "Description",
+  "bots.workspace.startersHeading": "Starter prompts (click to fill)",
+  "bots.pack.research_watch.title": "Research & Watch Bot",
+  "bots.pack.research_watch.summary":
+    "Monitors allowlisted feeds and documents with zero-LLM quiet ticks and produces citation-grounded research reports.",
+  "bots.pack.research_watch.starter1":
+    "Summarize recent changes from my watched feeds with citations.",
+  "bots.pack.research_watch.starter2":
+    "Draft a research brief comparing the latest updates and list any unverified items.",
+  "bots.pack.content_studio.title": "Content Studio Bot",
+  "bots.pack.content_studio.summary":
+    "Drafts multi-slide carousels, PDF decks, and social drafts under deterministic platform rules with mandatory owner signoff.",
+  "bots.pack.content_studio.starter1":
+    "Draft a 5-slide carousel outline and caption for our next update.",
+  "bots.pack.content_studio.starter2":
+    "Prepare a PDF presentation deck draft for owner review before publishing.",
+  "bots.pack.inbox_triage.title": "Inbox & Calendar Read-and-Draft Bot",
+  "bots.pack.inbox_triage.summary":
+    "Reads verified threads and prepares owner-reviewed email drafts strictly within read_and_draft fence with zero send capability.",
+  "bots.pack.inbox_triage.starter1": "Triage unread threads by urgency and list who needs a reply.",
+  "bots.pack.inbox_triage.starter2":
+    "Draft concise email replies for today's priority threads without sending anything.",
+  "bots.pack.ops_incident.title": "Ops & Incident Triage Bot",
+  "bots.pack.ops_incident.summary":
+    "Correlates telemetry alerts and runbooks into grounded incident reports and hands off code fixes to af via coding_coordinator.",
+  "bots.pack.ops_incident.starter1":
+    "Correlate recent alerts into an incident timeline with verified evidence.",
+  "bots.pack.ops_incident.starter2":
+    "Draft an incident report and prepare a code fix brief to hand off to af.",
+  "bots.pack.data_analyst.title": "Data Analyst Bot",
+  "bots.pack.data_analyst.summary":
+    "Analyzes tabular datasets inside bounded SQLite sandboxes and delivers reconciled CSV sheets plus interactive sandboxed Bot Pages.",
+  "bots.pack.data_analyst.starter1":
+    "Inspect this CSV dataset in SQLite and reconcile the daily totals.",
+  "bots.pack.data_analyst.starter2":
+    "Summarize key metrics from the latest export and draft a Bot Page view.",
+  "bots.pack.coding_coordinator.title": "Coding Coordinator Bot",
+  "bots.pack.coding_coordinator.summary":
+    "Inspects repositories read-only, delegates coding work to af without direct Desk git edits, and marks work done only on verified run.done receipts.",
+  "bots.pack.coding_coordinator.starter1":
+    "Inspect the repository read-only and draft a task brief for af delegation.",
+  "bots.pack.coding_coordinator.starter2":
+    "Review open PR checks and summarize verified run.done status across projects.",
+  "bots.pack.tinkerbot.title": "TinkerBot (Inert Tool Spec Builder)",
+  "bots.pack.tinkerbot.summary":
+    "Synthesizes declarative ProposedHttpToolSpecV1 patches sealed as inert skill_patch deliverables requiring explicit owner signoff.",
+  "bots.pack.tinkerbot.starter1":
+    "Draft a read-only HTTPS tool spec for an API endpoint we want to query.",
+  "bots.pack.tinkerbot.starter2":
+    "Review a proposed HTTP tool schema and list required input and output fields.",
+  "bots.pack.eggbot.title": "Dr. Eggbot (0-LLM Routine Doctor)",
+  "bots.pack.eggbot.summary":
+    "Deterministic zero-LLM diagnostic analyzer over usage and trigger metrics proposing precheck, tabular sandbox, and cadence optimizations.",
+  "bots.pack.eggbot.starter1":
+    "Audit routine tick history with 0 LLM calls and flag noisy polling schedules.",
+  "bots.pack.eggbot.starter2":
+    "Check recent CSV and token usage patterns for savings opportunities.",
 } as const;

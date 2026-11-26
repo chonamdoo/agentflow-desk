@@ -25,6 +25,15 @@ import { scopeTierForProvider } from "@codeden/providers";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import type { ProjectionDb } from "../af/projection-db";
+import {
+  AF_SCOPED_WORKER_PROVIDERS,
+  DEFAULT_AF_DELEGATION_COMPOSITION,
+} from "../bots/af-delegation/af-delegation";
+import {
+  type AfDelegationHostCapabilities,
+  type HostContainmentMechanism,
+  probeDelegationHostCapabilities,
+} from "../bots/af-delegation/delegation-capabilities";
 import { isNonExternalAgentProvider } from "../bots/board/work-board-service";
 import { SqliteEstopStore } from "../bots/box/harness-gate";
 import { TakeoverTransitionError } from "../bots/computer/takeover-fsm";
@@ -53,6 +62,7 @@ import {
 } from "../bots/core/bot-validation";
 import { consumeGenUiSubmission } from "../bots/genui/genui-store";
 import { validateSelectableExecHost } from "../bots/hosts/exec-hosts";
+import type { LinkFetchFn } from "../bots/import/from-link";
 import {
   type ActionRiskClass,
   ActionTicketActionSchema,
@@ -83,6 +93,7 @@ import {
   storeDeliverableArtifact,
 } from "../bots/runtime/bot-run-shared";
 import { createHttpTextBotModelExecutor } from "../bots/runtime/http-text-executor";
+import { applyUiLocaleInstructions } from "../bots/runtime/locale-instructions";
 import { recordReworkInstruction } from "../bots/runtime/rework-instruction";
 import {
   BotRunRuntime,
@@ -91,9 +102,16 @@ import {
   runInSavepointTx,
 } from "../bots/runtime/run-fsm";
 import { resumeRunWithOwnerInput } from "../bots/runtime/run-resume";
-import { BUILTIN_SCENARIO_PACKS } from "../bots/scenarios/builtin-packs";
+import { BUILTIN_SCENARIO_PACK_IDS, BUILTIN_SCENARIO_PACKS } from "../bots/scenarios/builtin-packs";
 import {
+  autoPinBuiltinPackSkills,
+  BuiltinSkillAutoPinError,
+  readVerifiedBuiltinSkillMd,
+} from "../bots/scenarios/builtin-skill-autopin";
+import {
+  BUILTIN_SKILL_GIT_COMMIT,
   CONNECTOR_REQUIRED_CAPABILITIES,
+  getBuiltinTemplate,
   getFirstChatOnboardingProposal,
 } from "../bots/scenarios/builtin-template-catalog";
 import { ProgressiveSkillLoader } from "../bots/scenarios/progressive-skill-loader";
@@ -155,6 +173,8 @@ export interface BotsRoutesDeps {
   readonly mcpTokens?: Pick<McpTokenStore, "mint" | "revoke">;
   readonly secrets?: SecretStore;
   readonly ssrfOptions?: SsrfPolicyOptions;
+  readonly linkFetchFn?: LinkFetchFn;
+  readonly linkSsrfOptions?: SsrfPolicyOptions;
   readonly transport?: PinnedHttpTransport;
   readonly mediaOptions?: Partial<BotMediaExecutionOptions>;
   readonly resolveHostRunner?: (hostId: string) => RunnerPort | null | undefined;
@@ -163,8 +183,14 @@ export interface BotsRoutesDeps {
   readonly projectionDb?: ProjectionDb | null | (() => ProjectionDb | null | undefined);
   readonly homeDir?: string;
   readonly getDoctorScope?: () =>
-    | { readonly grade?: string; readonly containment?: string }
+    | {
+        readonly grade?: string;
+        readonly containment?: string;
+        readonly landlockAbi?: number | null;
+        readonly landlock_abi?: number | null;
+      }
     | undefined;
+  readonly probeDelegationCapabilities?: () => AfDelegationHostCapabilities;
   readonly dryRunPrecheck?: (input: {
     readonly botId: string;
     readonly routineId: string;
@@ -200,6 +226,7 @@ const RESERVED_BOT_SUBPATHS = new Set<string>([
   "approvals",
   "estop",
   "tickets",
+  "delegation",
   "delegations",
   "workspace",
   "library",
@@ -1242,12 +1269,185 @@ const WorkspaceScanBodySchema = z.object({
   maxDepth: z.number().int().min(1).max(32).optional(),
 });
 
+const RunBotCodingDelegationSchema = z
+  .object({
+    repoId: z.string().trim().min(1).max(128),
+    task: z
+      .string()
+      .min(1)
+      .max(10_000)
+      .refine((s) => s.trim().length > 0, { message: "Delegation task cannot be blank" })
+      .optional(),
+    acceptance: z.string().max(10_000).optional(),
+    composition: z.string().trim().min(1).max(128).optional(),
+    workerProvider: z.enum(["claude", "codex"]).optional(),
+    workerModel: z.string().trim().min(1).max(160).optional(),
+    workerEffort: z.string().trim().min(1).max(64).optional(),
+    managed: z.boolean().optional(),
+    ownerApprovalId: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+
+const IMPORT_ORIGIN_TEMPLATE_RE = /^import:[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function isValidOriginTemplateId(originTemplateId: string): boolean {
+  return (
+    (BUILTIN_SCENARIO_PACK_IDS as readonly string[]).includes(originTemplateId) ||
+    getBuiltinTemplate(originTemplateId) !== null ||
+    IMPORT_ORIGIN_TEMPLATE_RE.test(originTemplateId)
+  );
+}
+
+function matchesCanonicalBuiltinPack(pack: {
+  readonly packId: string;
+  readonly title: string;
+  readonly instructionsMd: string;
+  readonly skills: ReadonlyArray<{
+    readonly skillId: string;
+    readonly gitCommit: string;
+    readonly treeSha256?: string | null;
+  }>;
+}): boolean {
+  const canonical =
+    BUILTIN_SCENARIO_PACKS.find((candidate) => candidate.packId === pack.packId) ??
+    getBuiltinTemplate(pack.packId)?.pack;
+  if (!canonical) return false;
+  if (canonical.title !== pack.title || canonical.instructionsMd !== pack.instructionsMd) {
+    return false;
+  }
+  if (canonical.skills.length !== pack.skills.length) return false;
+  for (let i = 0; i < canonical.skills.length; i += 1) {
+    const expected = canonical.skills[i];
+    const actual = pack.skills[i];
+    if (
+      !expected ||
+      !actual ||
+      expected.skillId !== actual.skillId ||
+      expected.gitCommit !== actual.gitCommit ||
+      expected.treeSha256 !== actual.treeSha256
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const DELEGATION_REPO_CAPABILITY_KEYS = new Set<string>([
+  "af_delegate",
+  "af.delegate",
+  "code.delegate",
+  "*",
+]);
+
+function extractRepoIdsFromScopeField(target: Set<string>, value: unknown): boolean {
+  let found = false;
+  if (Array.isArray(value)) {
+    found = true;
+    for (const item of value) {
+      if (typeof item === "string" && item.trim().length > 0) {
+        target.add(item.trim());
+      }
+    }
+  } else if (typeof value === "string" && value.trim().length > 0) {
+    found = true;
+    target.add(value.trim());
+  }
+  return found;
+}
+
+function resolveBotAllowedDelegationRepoIds(db: DatabaseSync, botId: string): string[] {
+  const activeProjectIds = new Set<string>();
+  if (hasTable(db, "projects")) {
+    const projectRows = db
+      .prepare("SELECT id FROM projects WHERE archived_at IS NULL")
+      .all() as Array<{ readonly id: string }>;
+    for (const row of projectRows) {
+      activeProjectIds.add(row.id);
+    }
+  }
+  if (activeProjectIds.size === 0) {
+    return [];
+  }
+
+  const explicitAllowRepoIds = new Set<string>();
+  const explicitDenyRepoIds = new Set<string>();
+  let hasExplicitAllowPolicy = false;
+  let denyAll = false;
+  if (hasTable(db, "bot_capabilities")) {
+    const capRows = db
+      .prepare("SELECT capability, scope_json FROM bot_capabilities WHERE bot_id = ?")
+      .all(botId) as Array<{
+      readonly capability: string;
+      readonly scope_json: string;
+    }>;
+    for (const row of capRows) {
+      if (!DELEGATION_REPO_CAPABILITY_KEYS.has(row.capability)) continue;
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        const raw = JSON.parse(row.scope_json) as unknown;
+        parsed =
+          raw && typeof raw === "object" && !Array.isArray(raw)
+            ? (raw as Record<string, unknown>)
+            : null;
+      } catch {
+        denyAll = true;
+        continue;
+      }
+      if (!parsed) continue;
+      const isDenyRule =
+        parsed.allowed === false ||
+        parsed.granted === false ||
+        parsed.enabled === false ||
+        parsed.revoked === true ||
+        parsed.effect === "deny" ||
+        parsed.mode === "deny";
+      const rowDeniedRepos = new Set<string>();
+      extractRepoIdsFromScopeField(rowDeniedRepos, parsed.deniedRepos);
+      extractRepoIdsFromScopeField(rowDeniedRepos, parsed.deniedRepoIds);
+      extractRepoIdsFromScopeField(rowDeniedRepos, parsed.blockedRepos);
+      if (isDenyRule) {
+        extractRepoIdsFromScopeField(rowDeniedRepos, parsed.allowedRepos);
+        extractRepoIdsFromScopeField(rowDeniedRepos, parsed.allowedRepoIds);
+        extractRepoIdsFromScopeField(rowDeniedRepos, parsed.repos);
+        extractRepoIdsFromScopeField(rowDeniedRepos, parsed.repoId);
+        extractRepoIdsFromScopeField(rowDeniedRepos, parsed.projectId);
+        for (const repoId of rowDeniedRepos) {
+          explicitDenyRepoIds.add(repoId);
+        }
+        if (rowDeniedRepos.size === 0) {
+          denyAll = true;
+        }
+        continue;
+      }
+      for (const repoId of rowDeniedRepos) {
+        explicitDenyRepoIds.add(repoId);
+      }
+      const allowHit =
+        extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.allowedRepos) ||
+        extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.allowedRepoIds) ||
+        extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.repos) ||
+        extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.repoId) ||
+        extractRepoIdsFromScopeField(explicitAllowRepoIds, parsed.projectId);
+      if (allowHit) {
+        hasExplicitAllowPolicy = true;
+      }
+    }
+  }
+
+  if (denyAll) {
+    return [];
+  }
+  const candidates = hasExplicitAllowPolicy ? explicitAllowRepoIds : activeProjectIds;
+  return [...candidates].filter((id) => activeProjectIds.has(id) && !explicitDenyRepoIds.has(id));
+}
+
 const RunBotBodySchema = z.object({
   prompt: z.string().trim().min(1).max(10_000),
   projectId: z.string().trim().min(1).max(128).optional(),
   skillName: z.string().trim().min(1).max(128).optional(),
   dryRun: z.boolean().optional(),
   timeoutMs: BotOneShotTimeoutMs.optional(),
+  codingDelegation: RunBotCodingDelegationSchema.optional(),
 });
 
 const PatchRoutineBodySchema = z
@@ -1408,6 +1608,17 @@ function resolvePinnedBotSkillForRun(opts: {
       } catch {
         skillMdBytes = null;
       }
+    }
+  }
+
+  if (!skillMdBytes) {
+    const builtinRead = readVerifiedBuiltinSkillMd({
+      skillId: catalog.skillId,
+      expectedTreeSha256: catalog.treeSha256,
+      expectedSkillMdSha256: skillMdEntry.sha256,
+    });
+    if (builtinRead.ok) {
+      skillMdBytes = builtinRead.bytes;
     }
   }
 
@@ -1720,9 +1931,46 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             execTier: packRec.pack.execTier,
             bindingId: null,
           });
+          const nowMs = Date.now();
+          const installOriginKey = `install_origin:${req.idempotencyKey}`;
+          const installOriginRow = hasTable(db, "desk_flags")
+            ? (db.prepare("SELECT value FROM desk_flags WHERE key = ?").get(installOriginKey) as
+                | { readonly value?: string }
+                | undefined)
+            : undefined;
+          if (installOriginRow && hasTable(db, "desk_flags")) {
+            db.prepare("DELETE FROM desk_flags WHERE key = ?").run(installOriginKey);
+          }
+          const intentFormatRow = hasTable(db, "p45_install_intents")
+            ? (db
+                .prepare("SELECT format FROM p45_install_intents WHERE intent_id = ?")
+                .get(req.idempotencyKey) as { readonly format?: string } | undefined)
+            : undefined;
+          const isCanonicalBuiltinPack = matchesCanonicalBuiltinPack(packRec.pack);
+          const claimsBuiltinCommit = packRec.pack.skills.some(
+            (skill) => skill.gitCommit === BUILTIN_SKILL_GIT_COMMIT,
+          );
+          const isVerifiedBuiltinOrigin =
+            installOriginRow?.value === "builtin_catalog" ||
+            (installOriginRow?.value !== "external_link" &&
+              intentFormatRow?.format === "native_recipe_v2" &&
+              isCanonicalBuiltinPack);
+          const shouldAutoPinBuiltin =
+            isVerifiedBuiltinOrigin ||
+            (installOriginRow?.value !== "external_link" &&
+              intentFormatRow?.format === "native_recipe_v2" &&
+              claimsBuiltinCommit);
+          if (shouldAutoPinBuiltin) {
+            autoPinBuiltinPackSkills({
+              db,
+              botId: created.bot.botId,
+              skills: packRec.pack.skills,
+              nowMs,
+            });
+          }
           if (hasTableColumn(db, "bots", "origin_template_id")) {
             db.prepare("UPDATE bots SET origin_template_id = ? WHERE bot_id = ?").run(
-              packRec.pack.packId,
+              isVerifiedBuiltinOrigin ? packRec.pack.packId : null,
               created.bot.botId,
             );
           }
@@ -1731,7 +1979,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             `bot_soul:${created.bot.botId}`,
             packRec.pack.instructionsMd || packRec.pack.summary,
           );
-          const nowMs = Date.now();
           const routineStateHasBotId = hasTableColumn(db, "trigger_routine_state", "bot_id");
           for (const routine of packRec.pack.routines) {
             const scopedRoutineId = `${created.bot.botId}:${routine.routineId}`;
@@ -1832,6 +2079,35 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         afBridgeReady: Boolean(deps.botPlatform?.afBridge),
       });
     })
+    .get("/delegation/capabilities", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      const doctor = deps.getDoctorScope?.();
+      const doctorContainment: HostContainmentMechanism | null =
+        doctor?.containment === "landlock" ||
+        doctor?.containment === "seatbelt" ||
+        doctor?.containment === "none"
+          ? doctor.containment
+          : null;
+      const doctorLandlockAbi =
+        typeof doctor?.landlockAbi === "number"
+          ? doctor.landlockAbi
+          : typeof doctor?.landlock_abi === "number"
+            ? doctor.landlock_abi
+            : null;
+      const capabilities = deps.probeDelegationCapabilities
+        ? deps.probeDelegationCapabilities()
+        : probeDelegationHostCapabilities({
+            doctorContainment,
+            ...(doctorLandlockAbi !== null ? { readLandlockAbi: () => doctorLandlockAbi } : {}),
+          });
+      return c.json({
+        managed: capabilities.managed,
+        reviewer: capabilities.reviewer,
+        allowedCodingProviders: [...AF_SCOPED_WORKER_PROVIDERS],
+        defaultComposition: DEFAULT_AF_DELEGATION_COMPOSITION,
+      });
+    })
     .route(
       "/",
       createBotsTemplatesRoutes({
@@ -1842,6 +2118,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         resolveActor: deps.resolveActor,
         buildImporter: (database, targetBotId) =>
           buildImporter(database, null, targetBotId ?? null),
+        ...(deps.linkFetchFn ? { linkFetchFn: deps.linkFetchFn } : {}),
+        ...(deps.linkSsrfOptions ? { linkSsrfOptions: deps.linkSsrfOptions } : {}),
       }),
     )
     .get("/", (c) => {
@@ -1896,6 +2174,17 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         );
       }
       const effectiveOriginTemplateId = parsed.data.originTemplateId?.trim() || null;
+      if (effectiveOriginTemplateId && !isValidOriginTemplateId(effectiveOriginTemplateId)) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_origin_template_id",
+              message: `Unknown originTemplateId '${effectiveOriginTemplateId}'`,
+            },
+          },
+          400,
+        );
+      }
       const enforcedAutonomyLevel = effectiveOriginTemplateId ? 0 : parsed.data.autonomyLevel;
       const enforcedBindingId = effectiveOriginTemplateId ? null : (parsed.data.bindingId ?? null);
       const enforcedCapabilities = effectiveOriginTemplateId ? [] : parsed.data.capabilities;
@@ -3044,6 +3333,17 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       let workingPrompt = parsed.data.prompt.trim();
       let isDryRun = parsed.data.dryRun === true;
       const dryRunMatch = /^\/dry-run(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
+      if ((isDryRun || dryRunMatch) && parsed.data.codingDelegation) {
+        return c.json(
+          {
+            error: {
+              code: "dry_run_delegation_forbidden",
+              message: "Read-only dry-run cannot execute coding delegation",
+            },
+          },
+          400,
+        );
+      }
       if (dryRunMatch) {
         isDryRun = true;
         workingPrompt = (dryRunMatch[1] ?? "").trim();
@@ -3145,10 +3445,14 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const skillInstructionsBlock = resolvedSkill
         ? `## Pinned Skill: ${resolvedSkill.catalog.name} (${resolvedSkill.catalog.skillId})\n${resolvedSkill.instructionsMd}`
         : undefined;
-      const instructionsMd =
+      const combinedInstructionsMd =
         baseInstructionsMd && skillInstructionsBlock
           ? `${baseInstructionsMd}\n\n${skillInstructionsBlock}`
           : (skillInstructionsBlock ?? baseInstructionsMd);
+      const { instructionsMd } = applyUiLocaleInstructions(
+        combinedInstructionsMd,
+        deps.settings?.get().appearance?.language,
+      );
       const effectivePrompt = isDryRun
         ? `[READ-ONLY DRY-RUN] Never perform external writes; propose writes if required.\n\n${workingPrompt}`
         : workingPrompt;
@@ -3160,6 +3464,44 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             : resolvedSkill.catalog.allowedTools
           : undefined;
       const mediaOptions = buildMediaExecutionOptions();
+      const delegationPayload = parsed.data.codingDelegation;
+      if (delegationPayload && !deps.botPlatform?.delegationManager) {
+        return c.json(
+          { error: { code: "af_bridge_unavailable", message: "AF delegation bridge unavailable" } },
+          503,
+        );
+      }
+      const allowedDelegationRepoIds = delegationPayload
+        ? resolveBotAllowedDelegationRepoIds(deps.db, botId)
+        : [];
+      const codingDelegationArg =
+        delegationPayload && deps.botPlatform?.delegationManager
+          ? {
+              manager: deps.botPlatform.delegationManager,
+              repoId: delegationPayload.repoId,
+              allowedRepoIds: allowedDelegationRepoIds,
+              task: delegationPayload.task ?? workingPrompt,
+              acceptance: delegationPayload.acceptance ?? "",
+              ...(delegationPayload.composition !== undefined
+                ? { composition: delegationPayload.composition }
+                : {}),
+              ...(delegationPayload.workerProvider !== undefined
+                ? { workerProvider: delegationPayload.workerProvider }
+                : {}),
+              ...(delegationPayload.workerModel !== undefined
+                ? { workerModel: delegationPayload.workerModel }
+                : {}),
+              ...(delegationPayload.workerEffort !== undefined
+                ? { workerEffort: delegationPayload.workerEffort }
+                : {}),
+              ...(delegationPayload.managed !== undefined
+                ? { managed: delegationPayload.managed }
+                : {}),
+              ...(delegationPayload.ownerApprovalId !== undefined
+                ? { ownerApprovalId: delegationPayload.ownerApprovalId }
+                : {}),
+            }
+          : undefined;
       const result = await executeBotRunLive({
         db: deps.db,
         botId,
@@ -3171,12 +3513,40 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         modelExecutor,
         ...(isDryRun ? { dryRun: true } : {}),
         ...(mediaOptions ? { media: mediaOptions } : {}),
+        ...(codingDelegationArg ? { codingDelegation: codingDelegationArg } : {}),
         ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
         ...(instructionsMd !== undefined ? { instructionsMd } : {}),
         ...(allowedMcpTools !== undefined ? { allowedMcpTools } : {}),
       });
       if (!result.ok) {
         return c.json({ error: { code: result.code, message: result.message } }, result.status);
+      }
+      if (delegationPayload && result.run.state === "WAITING_APPROVAL") {
+        writeBotDeskFlagValue(
+          deps.db,
+          `coding_delegation_req:${result.run.runId}`,
+          JSON.stringify({
+            prompt: effectivePrompt,
+            repoId: delegationPayload.repoId,
+            task: delegationPayload.task ?? workingPrompt,
+            acceptance: delegationPayload.acceptance ?? "",
+            ...(delegationPayload.composition !== undefined
+              ? { composition: delegationPayload.composition }
+              : {}),
+            ...(delegationPayload.workerProvider !== undefined
+              ? { workerProvider: delegationPayload.workerProvider }
+              : {}),
+            ...(delegationPayload.workerModel !== undefined
+              ? { workerModel: delegationPayload.workerModel }
+              : {}),
+            ...(delegationPayload.workerEffort !== undefined
+              ? { workerEffort: delegationPayload.workerEffort }
+              : {}),
+            ...(delegationPayload.managed !== undefined
+              ? { managed: delegationPayload.managed }
+              : {}),
+          }),
+        );
       }
       if (resolvedSkill && hasTable(deps.db, "bot_run_skill_activations")) {
         const catalogStore = new SkillCatalogStore(deps.db, { skipSchemaInit: true });
@@ -4624,7 +4994,15 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         );
       }
       const importer = buildImporter(deps.db, null);
-      const result = importer.commitInstall(parsed.data);
+      let result: ReturnType<ScenarioImporter["commitInstall"]>;
+      try {
+        result = importer.commitInstall(parsed.data);
+      } catch (err) {
+        if (err instanceof BuiltinSkillAutoPinError) {
+          return c.json({ error: { code: err.code, message: err.message } }, 409);
+        }
+        throw err;
+      }
       if (result.status === "rejected") {
         const status = result.code === "E_INTENT_NOT_FOUND" ? 404 : 409;
         return c.json(
@@ -5360,6 +5738,12 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             resolvedRunId: null as string | null,
             resolvedPolicyEpoch: null as number | null,
             mediaApprovedRun: null as { readonly botId: string; readonly runId: string } | null,
+            delegationApprovedRun: null as {
+              readonly botId: string;
+              readonly runId: string;
+              readonly stepId: string;
+              readonly approvalId: string;
+            } | null,
           };
         }
         const approvalId = consumed.approvalId ?? ticket.approvalId;
@@ -5370,6 +5754,12 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         let resolvedRunId: string | null = null;
         let resolvedPolicyEpoch: number | null = null;
         let mediaApprovedRun: { readonly botId: string; readonly runId: string } | null = null;
+        let delegationApprovedRun: {
+          readonly botId: string;
+          readonly runId: string;
+          readonly stepId: string;
+          readonly approvalId: string;
+        } | null = null;
         if (deps.db) {
           const db = deps.db;
           const isEstopTicket =
@@ -5538,6 +5928,19 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                     };
                   }
                 }
+                if (approvalRow.action_class === "af_delegate" && hasTable(db, "bot_runs")) {
+                  const waitingRunRow = db
+                    .prepare("SELECT state FROM bot_runs WHERE run_id = ? LIMIT 1")
+                    .get(approvalRow.run_id) as { readonly state?: string } | undefined;
+                  if (waitingRunRow?.state === "WAITING_APPROVAL") {
+                    delegationApprovedRun = {
+                      botId: approvalRow.bot_id,
+                      runId: approvalRow.run_id,
+                      stepId: approvalRow.action_id,
+                      approvalId,
+                    };
+                  }
+                }
               } else {
                 domainEffect = "approval_unchanged";
               }
@@ -5659,7 +6062,14 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             domainEffect = "routine_paused";
           }
         }
-        return { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch, mediaApprovedRun };
+        return {
+          consumed,
+          domainEffect,
+          resolvedRunId,
+          resolvedPolicyEpoch,
+          mediaApprovedRun,
+          delegationApprovedRun,
+        };
       };
 
       let dispatchOutcome: ReturnType<typeof executeTicketDispatch>;
@@ -5673,8 +6083,14 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         }
         throw err;
       }
-      const { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch, mediaApprovedRun } =
-        dispatchOutcome;
+      const {
+        consumed,
+        domainEffect,
+        resolvedRunId,
+        resolvedPolicyEpoch,
+        mediaApprovedRun,
+        delegationApprovedRun,
+      } = dispatchOutcome;
       if (domainEffect === "estop_engaged") {
         await (deps.runDriver
           ? deps.runDriver.handleEstop()
@@ -5810,6 +6226,123 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           });
         } catch (err) {
           console.error("media-approval resume failed", err instanceof Error ? err.name : "error");
+        }
+      }
+      if (delegationApprovedRun !== null) {
+        if (!deps.botPlatform?.delegationManager) {
+          return c.json(
+            {
+              error: {
+                code: "af_bridge_unavailable",
+                message: "AF delegation bridge unavailable",
+              },
+            },
+            503,
+          );
+        }
+        if (!deps.db || !hasTable(deps.db, "desk_flags")) {
+          return c.json(
+            {
+              error: {
+                code: "delegation_payload_missing",
+                message: "Coding delegation payload storage unavailable for approved run",
+              },
+            },
+            409,
+          );
+        }
+        const flagKey = `coding_delegation_req:${delegationApprovedRun.runId}`;
+        const savedRow = deps.db
+          .prepare("SELECT value FROM desk_flags WHERE key = ?")
+          .get(flagKey) as { readonly value?: string } | undefined;
+        if (!savedRow?.value) {
+          return c.json(
+            {
+              error: {
+                code: "delegation_payload_missing",
+                message: "Coding delegation payload not found for approved run",
+              },
+            },
+            409,
+          );
+        }
+        try {
+          const saved = JSON.parse(savedRow.value) as {
+            readonly prompt?: string;
+            readonly repoId: string;
+            readonly task: string;
+            readonly acceptance?: string;
+            readonly composition?: string;
+            readonly workerProvider?: "claude" | "codex";
+            readonly workerModel?: string;
+            readonly workerEffort?: string;
+            readonly managed?: boolean;
+          };
+          const liveAllowedRepoIds = resolveBotAllowedDelegationRepoIds(
+            deps.db,
+            delegationApprovedRun.botId,
+          );
+          const resumeResult = await executeBotRunLive({
+            db: deps.db,
+            botId: delegationApprovedRun.botId,
+            prompt: saved.prompt ?? saved.task,
+            actorId: actor.id,
+            vault: deps.botPlatform.ports.vault,
+            broadcaster: deps.broadcaster,
+            codingDelegation: {
+              manager: deps.botPlatform.delegationManager,
+              repoId: saved.repoId,
+              allowedRepoIds: liveAllowedRepoIds,
+              task: saved.task,
+              acceptance: saved.acceptance ?? "",
+              runId: delegationApprovedRun.runId,
+              stepId: delegationApprovedRun.stepId,
+              ownerApprovalId: delegationApprovedRun.approvalId,
+              ...(saved.composition !== undefined ? { composition: saved.composition } : {}),
+              ...(saved.workerProvider !== undefined
+                ? { workerProvider: saved.workerProvider }
+                : {}),
+              ...(saved.workerModel !== undefined ? { workerModel: saved.workerModel } : {}),
+              ...(saved.workerEffort !== undefined ? { workerEffort: saved.workerEffort } : {}),
+              ...(saved.managed !== undefined ? { managed: saved.managed } : {}),
+            },
+          });
+          if (!resumeResult.ok) {
+            return c.json(
+              { error: { code: resumeResult.code, message: resumeResult.message } },
+              resumeResult.status,
+            );
+          }
+          if (
+            resumeResult.run.state !== "WAITING_DELEGATION" &&
+            resumeResult.run.state !== "DONE"
+          ) {
+            return c.json(
+              {
+                error: {
+                  code: "coding_delegation_not_submitted",
+                  message: `Coding delegation did not enter WAITING_DELEGATION (state=${resumeResult.run.state})`,
+                },
+              },
+              409,
+            );
+          }
+          deps.db.prepare("DELETE FROM desk_flags WHERE key = ?").run(flagKey);
+        } catch (err) {
+          console.error(
+            "coding-delegation-approval resume failed",
+            err instanceof Error ? err.name : "error",
+          );
+          return c.json(
+            {
+              error: {
+                code: "coding_delegation_resume_failed",
+                message:
+                  err instanceof Error ? err.message : "Coding delegation approval resume failed",
+              },
+            },
+            502,
+          );
         }
       }
       const answeredRunId = genUiDeliveredRunId ?? (reworkInstructionRecorded ? reworkRunId : null);

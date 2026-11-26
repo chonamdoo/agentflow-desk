@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use af_provider_exec::bench::{self, BenchOptions};
+use af_provider_exec::egress_ip;
 use af_provider_exec::env;
 use af_provider_exec::envelope;
 use af_provider_exec::error::{ExecError, ExecResult};
@@ -54,6 +55,7 @@ fn dispatch(args: &[String]) -> ExecResult<Option<String>> {
         "shim-report" => run_shim_report(rest).map(Some),
         "validate-envelope" => run_validate_envelope(rest).map(Some),
         "subscription-step" => run_subscription_step(rest).map(Some),
+        "check-egress-ip" => run_check_egress_ip(rest).map(Some),
         "bench" => run_bench(rest).map(Some),
         "--help" | "-h" | "help" => Ok(Some(usage_summary().to_string())),
         "--version" | "-V" => Ok(Some(env!("CARGO_PKG_VERSION").to_string())),
@@ -65,7 +67,7 @@ fn dispatch(args: &[String]) -> ExecResult<Option<String>> {
 }
 
 fn usage_summary() -> &'static str {
-    "usage: af-provider-exec <sha256|verify-lock|check-scope|sanitize-env|resolve-harness|frame-rpc|verify-skill-manifest|redact-mcp-target|shim-report|validate-envelope|subscription-step|bench> [options]"
+    "usage: af-provider-exec <sha256|verify-lock|check-scope|sanitize-env|resolve-harness|frame-rpc|verify-skill-manifest|redact-mcp-target|shim-report|validate-envelope|subscription-step|check-egress-ip|bench> [options]"
 }
 
 fn unexpected_arg(flag: &str, cmd: &str) -> ExecError {
@@ -504,5 +506,29 @@ fn run_subscription_step(args: &[String]) -> ExecResult<String> {
     .map_err(|err| ExecError::new("invalid_envelope", err.message, 2))?;
     let mut out = String::with_capacity(128);
     envelope::subscription_step_write_json(&raw, &mut out)?;
+    Ok(out)
+}
+
+fn run_check_egress_ip(args: &[String]) -> ExecResult<String> {
+    let mut ip: Option<String> = None;
+    let mut allow_loopback = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--ip" => {
+                ip = Some(next_flag_value(args, &mut index, "--ip")?);
+            }
+            "--allow-loopback" => {
+                allow_loopback = true;
+            }
+            flag => return Err(unexpected_arg(flag, "check-egress-ip")),
+        }
+        index += 1;
+    }
+
+    let addr = ip.ok_or_else(|| ExecError::invalid_args("check-egress-ip requires --ip <addr>"))?;
+    let mut out = String::with_capacity(96);
+    egress_ip::check_egress_ip_write_json(&addr, allow_loopback, &mut out)?;
     Ok(out)
 }

@@ -12,6 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+use af_provider_exec::egress_ip;
 use af_provider_exec::env;
 use af_provider_exec::envelope;
 use af_provider_exec::harness;
@@ -1008,6 +1009,38 @@ fn parity_fixture_self_test_matches_env_lock_secret_scope_and_harness() {
         assert_eq!(actual, expected, "envFakeBoundaryCase '{name}' mismatch");
     }
 
+    for case in as_array(&root, "egressIpCases") {
+        let obj = case.as_object().expect("egressIpCase");
+        let name = obj.get("name").and_then(JsonValue::as_str).expect("name");
+        let ip = obj.get("ip").and_then(JsonValue::as_str).expect("ip");
+        let allow_loopback = matches!(obj.get("allowLoopback"), Some(JsonValue::Bool(true)));
+        let expect_ok = matches!(obj.get("expectOk"), Some(JsonValue::Bool(true)));
+        let res = egress_ip::check_egress_ip(ip, allow_loopback);
+        if expect_ok {
+            let verdict = res.unwrap_or_else(|e| panic!("egressIpCase '{name}' failed: {e:?}"));
+            let expected_addr = obj
+                .get("expectedAddress")
+                .and_then(JsonValue::as_str)
+                .expect("expectedAddress");
+            let expected_family = obj
+                .get("expectedFamily")
+                .and_then(JsonValue::as_u64)
+                .expect("expectedFamily") as u8;
+            assert_eq!(verdict.address, expected_addr, "egressIpCase '{name}' addr");
+            assert_eq!(
+                verdict.family, expected_family,
+                "egressIpCase '{name}' family"
+            );
+        } else {
+            let expected_err = obj
+                .get("errorCode")
+                .and_then(JsonValue::as_str)
+                .expect("errorCode");
+            let err = res.expect_err(&format!("egressIpCase '{name}' should fail"));
+            assert_eq!(err.code, expected_err, "egressIpCase '{name}'");
+        }
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1130,6 +1163,31 @@ fn cli_p5_subcommands_end_to_end() {
         .output()
         .expect("run bench with --allow-missing-runtime");
     assert!(opt_out_rt.status.success());
+
+    let egress_ok = Command::new(bin_path())
+        .args(["check-egress-ip", "--ip", "93.184.216.34"])
+        .output()
+        .expect("run check-egress-ip public");
+    assert!(egress_ok.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&egress_ok.stdout).trim(),
+        r#"{"address":"93.184.216.34","allowed":true,"family":4,"ok":true}"#
+    );
+
+    let egress_blocked = Command::new(bin_path())
+        .args(["check-egress-ip", "--ip", "::ffff:127.0.0.1"])
+        .output()
+        .expect("run check-egress-ip mapped loopback");
+    assert_eq!(egress_blocked.status.code(), Some(2));
+    let egress_err =
+        json::parse(String::from_utf8_lossy(&egress_blocked.stderr).trim()).expect("egress err");
+    assert_eq!(
+        egress_err
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("private_ipv6")
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

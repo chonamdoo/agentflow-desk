@@ -4,12 +4,18 @@ import { FileText, ListOrdered, Pencil, SendHorizontal, Square, Trash2 } from "l
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
+import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { attachmentGallery } from "@/lib/attachments";
+import { ageShort } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
+import { cn } from "@/lib/utils";
+
+const LONG_WAIT_MS = 10 * 60_000;
 
 function attachmentName(attachment: Attachment): string {
   if (attachment.type === "file") return attachment.name ?? attachment.path;
@@ -204,12 +210,89 @@ function QueuedRow({
   );
 }
 
-/**
- * Messages waiting for the running turn to end, just above the composer: each with its
- * position, sender, text and thumbnails, and edit, delete and send-now actions. Send-now
- * steers the running turn, so it shows only while a turn runs on a provider that can steer.
- * A delivered message leaves the tray and shows in the transcript.
- */
+function QueuedMessagesTray({
+  session,
+  running,
+  messages,
+  canSteer,
+  stopPending,
+  onStop,
+}: {
+  session: Session;
+  running: boolean;
+  messages: readonly QueuedMessage[];
+  canSteer: boolean;
+  stopPending: boolean;
+  onStop: () => void;
+}) {
+  const { lang } = useI18n();
+  const now = useNow();
+  const next = messages[0]?.createdAt;
+  const waited = next ? now - Date.parse(next) : 0;
+  const preview = messages
+    .slice(0, 2)
+    .map((m) => m.input.text.trim())
+    .filter(Boolean)
+    .join(" · ");
+  const waitText = next
+    ? lang === "ko"
+      ? `다음 대기 ${ageShort(next, now)}`
+      : `next waiting ${ageShort(next, now)}`
+    : "";
+  const waitTitle = next
+    ? lang === "ko"
+      ? `다음 메시지가 대기열에 들어간 시각: ${new Date(next).toLocaleString()}`
+      : `The next message was queued ${new Date(next).toLocaleString()}`
+    : "";
+  return (
+    <section
+      aria-label={lang === "ko" ? "대기 중인 메시지" : "Queued messages"}
+      data-testid="queued-messages"
+      className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6"
+    >
+      <div className="overflow-hidden rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] animate-rise">
+        <div className="flex items-center gap-2 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))]/55 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
+          <ListOrdered className="size-3 shrink-0" />
+          <span className="shrink-0 font-medium text-[var(--fg,var(--foreground))]">
+            {messages.length} queued
+          </span>
+          <span className="min-w-0 flex-1 truncate">
+            {preview ? `· ${preview}` : "· sent one at a time when the current turn ends"}
+          </span>
+          {next && waited >= 60_000 && (
+            <span
+              className={cn(
+                "shrink-0 tabular-nums",
+                waited >= LONG_WAIT_MS && "font-medium text-status-waiting",
+              )}
+              title={waitTitle}
+            >
+              {waitText}
+            </span>
+          )}
+          {running && (
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={stopPending}
+              onClick={onStop}
+              className="h-5 shrink-0 gap-1 px-2 text-3xs text-[var(--failed,var(--destructive))] hover:bg-[color-mix(in_oklch,var(--failed,var(--destructive))_12%,transparent)] hover:text-[var(--failed,var(--destructive))]"
+              title={lang === "ko" ? "현재 턴 중지" : "Stop current turn"}
+            >
+              <Square className="size-2 fill-current" /> Stop
+            </Button>
+          )}
+        </div>
+        <ul className="max-h-64 divide-y divide-[var(--line,var(--border))] overflow-y-auto scroll-thin">
+          {messages.map((m, i) => (
+            <QueuedRow key={m.id} session={session} message={m} index={i} canSteer={canSteer} />
+          ))}
+        </ul>
+      </div>
+    </section>
+  );
+}
+
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
   const client = useClient();
   const { data: messages = [] } = useQueuedMessages(session.id);
@@ -223,45 +306,14 @@ export function QueuedMessages({ session, running }: { session: Session; running
   });
   const canSteer = running && providerCanSteer;
   if (messages.length === 0) return null;
-  const preview = messages
-    .slice(0, 2)
-    .map((m) => m.input.text.trim())
-    .filter(Boolean)
-    .join(" · ");
   return (
-    <section
-      aria-label="Queued messages"
-      data-testid="queued-messages"
-      className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6"
-    >
-      <div className="overflow-hidden rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] animate-rise">
-        <div className="flex items-center gap-2 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))]/55 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
-          <ListOrdered className="size-3 shrink-0" />
-          <span className="shrink-0 font-medium text-[var(--fg,var(--foreground))]">
-            {messages.length} queued
-          </span>
-          <span className="min-w-0 flex-1 truncate">
-            {preview ? `· ${preview}` : "· sent one at a time when the current turn ends"}
-          </span>
-          {running && (
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={stop.isPending}
-              onClick={() => stop.mutate()}
-              className="h-5 shrink-0 gap-1 px-2 text-3xs text-[var(--failed,var(--destructive))] hover:bg-[color-mix(in_oklch,var(--failed,var(--destructive))_12%,transparent)] hover:text-[var(--failed,var(--destructive))]"
-              title="Stop current turn"
-            >
-              <Square className="size-2 fill-current" /> Stop
-            </Button>
-          )}
-        </div>
-        <ul className="max-h-64 divide-y divide-[var(--line,var(--border))] overflow-y-auto scroll-thin">
-          {messages.map((m, i) => (
-            <QueuedRow key={m.id} session={session} message={m} index={i} canSteer={canSteer} />
-          ))}
-        </ul>
-      </div>
-    </section>
+    <QueuedMessagesTray
+      session={session}
+      running={running}
+      messages={messages}
+      canSteer={canSteer}
+      stopPending={stop.isPending}
+      onStop={() => stop.mutate()}
+    />
   );
 }

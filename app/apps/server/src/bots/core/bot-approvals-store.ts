@@ -229,6 +229,7 @@ export function consumeApprovalRecord(
     readonly approvalId: string;
     readonly botId: string;
     readonly runId: string;
+    readonly actionId?: string;
     readonly actionClass: ApprovalActionClass | string;
     readonly payloadSha256: string;
     readonly policyEpoch: number;
@@ -239,6 +240,7 @@ export function consumeApprovalRecord(
   const payloadSha256 = Sha256HexSchema.parse(input.payloadSha256);
   const runId = input.runId.trim();
   const actionClass = input.actionClass.trim();
+  const actionId = input.actionId?.trim();
   if (!runId || !actionClass) {
     return { consumed: false, reason: "not_consumable" };
   }
@@ -262,16 +264,18 @@ export function consumeApprovalRecord(
       return { consumed: false, reason: "epoch_mismatch" };
     }
 
+    const actionIdClause = actionId ? "AND (action_id = '' OR action_id = ?)" : "";
     if (faults?.disableApprovalSingleUseCheck) {
+      const faultParams = actionId
+        ? [input.approvalId, input.botId, runId, actionClass, payloadSha256, actionId, input.nowMs]
+        : [input.approvalId, input.botId, runId, actionClass, payloadSha256, input.nowMs];
       const row = db
         .prepare(
           `SELECT * FROM bot_approvals
-            WHERE approval_id = ? AND bot_id = ? AND run_id = ? AND action_class = ? AND payload_sha256 = ? AND expires_at > ?
+            WHERE approval_id = ? AND bot_id = ? AND run_id = ? AND action_class = ? AND payload_sha256 = ? ${actionIdClause} AND expires_at > ?
               AND status IN ('approved', 'consumed')`,
         )
-        .get(input.approvalId, input.botId, runId, actionClass, payloadSha256, input.nowMs) as
-        | SqlRow
-        | undefined;
+        .get(...faultParams) as SqlRow | undefined;
       if (!row) return { consumed: false, reason: "not_consumable" };
       db.prepare(
         "UPDATE bot_approvals SET status = 'consumed', consumed_at = ? WHERE approval_id = ?",
@@ -292,20 +296,20 @@ export function consumeApprovalRecord(
         AND status = 'approved'
         AND consumed_at IS NULL
         AND payload_sha256 = ?
+        ${actionIdClause}
         ${epochClause}
         AND expires_at > ?`;
-    const params = faults?.disableApprovalCasEpochCheck
-      ? [input.nowMs, input.approvalId, input.botId, runId, actionClass, payloadSha256, input.nowMs]
-      : [
-          input.nowMs,
-          input.approvalId,
-          input.botId,
-          runId,
-          actionClass,
-          payloadSha256,
-          input.policyEpoch,
-          input.nowMs,
-        ];
+    const params: Array<string | number> = [
+      input.nowMs,
+      input.approvalId,
+      input.botId,
+      runId,
+      actionClass,
+      payloadSha256,
+    ];
+    if (actionId) params.push(actionId);
+    if (!faults?.disableApprovalCasEpochCheck) params.push(input.policyEpoch);
+    params.push(input.nowMs);
     const upd = db.prepare(sql).run(...params);
     if (Number(upd.changes) !== 1) {
       return { consumed: false, reason: "not_consumable" };

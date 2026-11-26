@@ -177,6 +177,11 @@ fn validate_subscription_ref<'a>(
             )));
         }
     };
+    if source == "email" && trust == "trusted" {
+        return Err(invalid_envelope(
+            "email subscription trust must be 'untrusted'",
+        ));
+    }
 
     let input_taint = match json::obj_get(root, "taint") {
         None => 0u64,
@@ -211,7 +216,10 @@ fn validate_subscription_ref<'a>(
         }
     };
 
-    let effective_taint = if input_taint == 1 || trust == "untrusted" || source == "watch" {
+    let effective_taint = if input_taint == 1
+        || trust == "untrusted"
+        || matches!(source, "watch" | "email" | "webhook")
+    {
         1u64
     } else {
         0u64
@@ -402,6 +410,73 @@ mod tests {
                 .and_then(|m| m.get("authority_ceiling"))
                 .and_then(JsonValue::as_u64),
             Some(2)
+        );
+
+        let email = validate_envelope_str(
+            "subscription",
+            r#"{"source":"email","trust":"untrusted","taint":0,"authority_ceiling":3}"#,
+        )
+        .expect("email untrusted ok");
+        assert_eq!(
+            email
+                .as_object()
+                .and_then(|m| m.get("taint"))
+                .and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            email
+                .as_object()
+                .and_then(|m| m.get("authority_ceiling"))
+                .and_then(JsonValue::as_u64),
+            Some(1)
+        );
+
+        let email_escalated = validate_envelope_str(
+            "subscription",
+            r#"{"source":"email","trust":"trusted","taint":0,"authority_ceiling":1}"#,
+        )
+        .expect_err("email cannot claim trusted");
+        assert_eq!(email_escalated.code, "invalid_envelope");
+
+        let channel_untrusted = validate_envelope_str(
+            "subscription",
+            r#"{"source":"channel","trust":"untrusted","taint":0,"authority_ceiling":3}"#,
+        )
+        .expect("channel untrusted ok");
+        assert_eq!(
+            channel_untrusted
+                .as_object()
+                .and_then(|m| m.get("taint"))
+                .and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            channel_untrusted
+                .as_object()
+                .and_then(|m| m.get("authority_ceiling"))
+                .and_then(JsonValue::as_u64),
+            Some(1)
+        );
+
+        let webhook_trusted_claim = validate_envelope_str(
+            "subscription",
+            r#"{"source":"webhook","trust":"trusted","taint":0,"authority_ceiling":3}"#,
+        )
+        .expect("webhook forced tainted");
+        assert_eq!(
+            webhook_trusted_claim
+                .as_object()
+                .and_then(|m| m.get("taint"))
+                .and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            webhook_trusted_claim
+                .as_object()
+                .and_then(|m| m.get("authority_ceiling"))
+                .and_then(JsonValue::as_u64),
+            Some(1)
         );
     }
 

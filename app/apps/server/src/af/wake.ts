@@ -32,6 +32,7 @@ function isSteerDeclinedError(error: unknown): boolean {
 
 export interface SendRoleInputResult extends SendMessageResponse {
   readonly queuedMessageId?: string;
+  readonly deduplicated?: boolean;
 }
 
 export interface WakeRoleResult {
@@ -149,7 +150,9 @@ export async function wakeRole(
     deps.recorder.clearDirectSend(input);
   }
   if (res.status === "queued") {
-    deps.recorder.enqueueTurn(session.id, ctx, res.queuedMessageId);
+    if (!res.deduplicated) {
+      deps.recorder.enqueueTurn(session.id, ctx, res.queuedMessageId);
+    }
   } else if (!deps.recorder.wasDirectSendConsumed(input)) {
     deps.recorder.recordTurn(session.id, ctx);
   }

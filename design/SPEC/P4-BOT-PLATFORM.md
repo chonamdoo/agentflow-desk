@@ -93,7 +93,7 @@
   - `startStep`: `kind = 'precheck'`는 `PRECHECK`, `kind = 'validate'`는 `VERIFYING`, 실행 스텝(`llm_turn`, `tool`, `af_delegate`, `wait`)은 `RUNNING`일 때만 허용하며 대기·종결 상태에서는 거부한다.
   - `signOffDeliverable` 및 `NEEDS_YOU` 복귀: 단일 SQLite 트랜잭션 안에서 `BotApprovalsStore`의 `(botId, botRunId, actionClass, payloadSha256, policyEpoch)` 조건부 CAS 소비(변경 행 1)가 성공한 경우에만 전이를 커밋한다.
   - `DONE` 전이: 모든 `required = 1` 산출물이 `receipt_state = 'SEALED'`이고 `deliverable.sealed`가 기록되었을 때만 허용한다.
-  - 크래시 복구: `executing` 상태의 `side_effect = 1` 스텝은 `uncertain`으로 표시하고 `bot_runs.state`를 `NEEDS_YOU`로 전이한다(자동 재실행 금지).
+  - 크래시 복구: `executing` 상태의 `side_effect = 1` 스텝은 `uncertain`으로 표시하고 `bot_runs.state`를 `NEEDS_YOU`로 전이한다(자동 재실행 금지). 단, `kind = 'af_delegate'` 스텝이면서 `af_delegations`에 `(run_id, step_id)`의 비-null `af_run_id`가 기록된 위임은 `uncertain`/`NEEDS_YOU`로 전환하지 않고 `WAITING_DELEGATION` 상태를 유지해 다음 폴링에서 새 `af status` 읽기로 재확인한다(`af abort` 절대 호출 금지). `af_run_id IS NULL`인 `PENDING` 위임 스텝은 기존대로 `uncertain`/`NEEDS_YOU`로 격리한다.
 
 ### 2.2 Outer-Loop `af` 코딩 위임 (`M-01`, `M-02`, `M-04`, `M-07`, `M-08`, `F-07`, `F-12`)
 - **승인 결속과 멱등 제출 (`M-04`, `M-08`):** 승인 `payloadSha256`은 UTF-8 문자열 3-튜플 `JSON.stringify([repoId, rawTask, rawAcceptance])`의 무손실 SHA-256으로 계산하고, 정규화 해시는 반복 실패 감지 전용으로 분리한다. `stepId`는 모든 봇과 봇 run에 걸쳐 **전역 고유**(UUID/ULID 등 `^[A-Za-z0-9_-]{1,64}$`, `<= 64`자)다. `submitRun` 전에 `@codeden/contracts/bots`의 `AF_DELEGATION_REQUEST_ID_NAMESPACE`와 UTF-8 `botRunId + ":" + stepId`로 생성한 결정적 RFC 9562 UUIDv5 `requestId`를 `<home>/desk.db`에 영속하고 직후 `desk_flags.estop`을 재확인한 뒤 `apps/server/src/af/invoke.ts`를 통해 기존 `af start --project <repoId> --request-id <uuid> --origin bot:<stepId>` 경로(§1, §3.4, §15.2, §16.7, §25.2 적용; 전역 고유 `stepId` 기반 `origin`으로 `conflict_state` 방지)로 제출한다.

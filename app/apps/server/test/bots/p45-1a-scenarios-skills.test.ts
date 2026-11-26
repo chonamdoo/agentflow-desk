@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { P45_SKILL_LIMITS } from "@codeden/contracts/bots";
+import { verifySkillManifest } from "@codeden/providers";
 import { afterEach, describe, expect, it } from "vitest";
 import { BotStore } from "../../src/bots/core/bot-store";
 import {
@@ -12,6 +13,11 @@ import {
   getBuiltinScenarioPack,
   synthesizeProposedHttpToolSpec,
 } from "../../src/bots/scenarios/builtin-packs";
+import {
+  BUILTIN_SKILL_EXPECTED_TREES,
+  BUILTIN_SKILL_GIT_COMMIT,
+  resolveBuiltinSkillsRoot,
+} from "../../src/bots/scenarios/builtin-template-catalog";
 import {
   computeScriptApprovalPayloadSha256,
   ProgressiveSkillLoader,
@@ -194,6 +200,7 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
     expect(BUILTIN_SCENARIO_PACKS).toHaveLength(8);
     expect(BUILTIN_SCENARIO_PACKS.map((p) => p.packId)).toEqual([...BUILTIN_SCENARIO_PACK_IDS]);
 
+    const skillsRoot = resolveBuiltinSkillsRoot();
     for (const pack of BUILTIN_SCENARIO_PACKS) {
       expect(pack.autonomyLevel, pack.packId).toBe(0);
       expect(pack.providerBinding, pack.packId).toBeNull();
@@ -206,6 +213,28 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         pack.deliverables.some((d) => d.required),
         pack.packId,
       ).toBe(true);
+      expect(pack.skills.length, pack.packId).toBeGreaterThanOrEqual(1);
+      for (const skill of pack.skills) {
+        expect(skill.scriptsInert, pack.packId).toBe(true);
+        expect(skill.gitCommit, pack.packId).toBe(BUILTIN_SKILL_GIT_COMMIT);
+        expect(Object.hasOwn(BUILTIN_SKILL_EXPECTED_TREES, skill.skillId), pack.packId).toBe(true);
+        const skillDir = resolve(skillsRoot, skill.skillId);
+        const scan = scanSkillTreeOnDisk(skillDir);
+        expect(scan.ok, pack.packId).toBe(true);
+        if (!scan.ok) continue;
+        expect(skill.treeSha256, pack.packId).toBe(scan.treeSha256);
+        const parsed = parseSkillMarkdown(readFileSync(resolve(skillDir, "SKILL.md")));
+        expect(parsed.metadata.name, pack.packId).toBe(skill.name);
+        expect(parsed.metadata.description, pack.packId).toBe(skill.description);
+        const manifestResult = verifySkillManifest(skillDir, {
+          resources: skill.files.map((entry) => ({
+            uri: entry.relPath,
+            digest: `sha256:${entry.sha256}`,
+            size: entry.bytes,
+          })),
+        });
+        expect(manifestResult.verified, pack.packId).toHaveLength(skill.files.length);
+      }
     }
 
     const coding = getBuiltinScenarioPack("coding_coordinator");

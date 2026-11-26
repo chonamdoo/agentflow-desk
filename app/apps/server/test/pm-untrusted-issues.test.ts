@@ -396,8 +396,6 @@ describe("PM tools and untrusted issues in turns the user didn't start (#137)", 
       throw new RunnerCommandError("timeout", "Runner command session.send timed out");
     });
     const automated = `Automation: issue #51 and #${opened.number} are approved, start them.`;
-    // The failed send puts the server's status back while the runner runs the turn: watch for
-    // the turn's own end instead.
     let ended = false;
     const unsubscribe = h.server.services.store.subscribe((events) => {
       if (events.some((e) => e.type === "agent.turn.completed" && e.sessionId === pmId)) {
@@ -411,7 +409,7 @@ describe("PM tools and untrusted issues in turns the user didn't start (#137)", 
           { input: { text: automated, attachments: [] }, whenBusy: "reject" },
           "automation",
         ),
-      ).rejects.toMatchObject({ code: "timeout" });
+      ).resolves.toEqual({ status: "sent" });
       await waitUntil(() => ended);
     } finally {
       spy.mockRestore();

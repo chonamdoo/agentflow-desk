@@ -20,16 +20,26 @@ impl ExecError {
     }
 
     pub fn new(code: &'static str, message: impl Into<String>, exit_code: i32) -> Self {
+        Self::new_owned(code, message.into(), exit_code)
+    }
+
+    #[inline(never)]
+    fn new_owned(code: &'static str, message: String, exit_code: i32) -> Self {
         Self {
             code,
-            message: message.into(),
+            message,
             exit_code,
             details: BTreeMap::new(),
         }
     }
 
-    pub fn with_detail(mut self, key: impl Into<String>, value: JsonValue) -> Self {
-        self.details.insert(key.into(), value);
+    pub fn with_detail(self, key: impl Into<String>, value: JsonValue) -> Self {
+        self.insert_detail(key.into(), value)
+    }
+
+    #[inline(never)]
+    fn insert_detail(mut self, key: String, value: JsonValue) -> Self {
+        self.details.insert(key, value);
         self
     }
 

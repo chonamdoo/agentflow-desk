@@ -22,7 +22,13 @@ import type { SsrfPolicyOptions } from "../../security/ssrf-policy";
 import { type RunnerPort, type RunnerRouter, runnerErrorCode } from "../../services/runner-port";
 import type { SecretStore } from "../../services/secrets";
 import { runnerOneShot } from "../../services/utility";
-import type { AfDelegationManager, DelegationVerifyOutcome } from "../af-delegation/af-delegation";
+import {
+  type AfDelegationManager,
+  type AfScopedWorkerProvider,
+  AfSubmitError,
+  type DelegationStartOutcome,
+  type DelegationVerifyOutcome,
+} from "../af-delegation/af-delegation";
 import { MediaSlotLedger } from "../content/media-slot-ledger";
 import { consumeApprovalRecord, createApprovalRequestRecord } from "../core/bot-approvals-store";
 import type { BotRouteStepSlot } from "../core/bot-store";
@@ -218,6 +224,11 @@ export interface BotCodingDelegationOptions {
   readonly requireOwnerApproval?: boolean;
   readonly ownerApprovalId?: string;
   readonly resumeApprovalId?: string;
+  readonly composition?: string;
+  readonly workerProvider?: AfScopedWorkerProvider;
+  readonly workerModel?: string;
+  readonly workerEffort?: string;
+  readonly managed?: boolean;
 }
 
 export interface ExecuteBotRunLiveOptions extends ExecuteBotRunOptions {
@@ -1718,13 +1729,76 @@ export async function executeBotCodingDelegation(opts: {
   const prompt = (opts.prompt ?? opts.delegation.task).trim();
 
   const existingRun = runtime.getRun(runId);
-  const existingStep = existingRun
-    ? runtime.listSteps(runId).find((s) => s.kind === "af_delegate")
-    : undefined;
+  if (existingRun && existingRun.botId !== bot.botId) {
+    return {
+      ok: false,
+      status: 409,
+      code: "run_not_owned",
+      message: `Run '${runId}' does not belong to bot '${bot.botId}'`,
+    };
+  }
+  if (existingRun && TERMINAL_BOT_RUN_STATES.has(existingRun.state)) {
+    return {
+      ok: false,
+      status: 409,
+      code: "run_already_terminal",
+      message: `Run '${runId}' is already in terminal state '${existingRun.state}'`,
+    };
+  }
+  const explicitStepId = opts.delegation.stepId?.trim() || undefined;
+  const explicitStep = explicitStepId ? runtime.getStep(explicitStepId) : null;
+  if (explicitStep) {
+    if (explicitStep.runId !== runId) {
+      return {
+        ok: false,
+        status: 409,
+        code: "step_not_owned",
+        message: `Step '${explicitStep.stepId}' does not belong to run '${runId}'`,
+      };
+    }
+    if (explicitStep.kind !== "af_delegate") {
+      return {
+        ok: false,
+        status: 409,
+        code: "invalid_step_kind",
+        message: `Step '${explicitStep.stepId}' is not an af_delegate step`,
+      };
+    }
+    if (
+      explicitStep.state === "succeeded" ||
+      explicitStep.state === "failed" ||
+      explicitStep.state === "uncertain" ||
+      explicitStep.state === "skipped" ||
+      explicitStep.state === "blocked_wall"
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        code: "step_not_runnable",
+        message: `Step '${explicitStep.stepId}' is already '${explicitStep.state}'`,
+      };
+    }
+  }
+  const existingStep =
+    explicitStep ??
+    (existingRun ? runtime.listSteps(runId).find((s) => s.kind === "af_delegate") : undefined);
+  if (
+    existingStep &&
+    (existingStep.state === "succeeded" ||
+      existingStep.state === "failed" ||
+      existingStep.state === "uncertain" ||
+      existingStep.state === "skipped" ||
+      existingStep.state === "blocked_wall")
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: "step_not_runnable",
+      message: `Step '${existingStep.stepId}' is already '${existingStep.state}'`,
+    };
+  }
   const stepId =
-    opts.delegation.stepId?.trim() ||
-    existingStep?.stepId ||
-    `step_${randomUUID().replaceAll("-", "")}`;
+    explicitStepId || existingStep?.stepId || `step_${randomUUID().replaceAll("-", "")}`;
 
   const { taint: resolvedTaint, provenance } = resolveCodingDelegationProvenanceAndTaint({
     db: opts.db,
@@ -1758,10 +1832,20 @@ export async function executeBotCodingDelegation(opts: {
         sideEffect: true,
         inputSha256: sha256Hex(prompt),
       });
-      runtime.startStep(stepId);
-      runtime.transitionRun(runId, "WAITING_DELEGATION", {
-        reasonCode: "af_delegation_requested",
+    } else if (existingRun.state === "WAITING_APPROVAL") {
+      runtime.transitionRun(runId, "RUNNING", {
+        reasonCode: "coding_delegation_approval_resumed",
       });
+      if (!existingStep) {
+        runtime.planStep({
+          stepId,
+          runId,
+          kind: "af_delegate",
+          actionClass: "af_delegate",
+          sideEffect: true,
+          inputSha256: sha256Hex(prompt),
+        });
+      }
     } else if (existingRun.state === "NEEDS_YOU") {
       runtime.transitionRun(runId, "RUNNING", {
         approvalId: opts.delegation.resumeApprovalId,
@@ -1776,11 +1860,7 @@ export async function executeBotCodingDelegation(opts: {
           sideEffect: true,
           inputSha256: sha256Hex(prompt),
         });
-        runtime.startStep(stepId);
       }
-      runtime.transitionRun(runId, "WAITING_DELEGATION", {
-        reasonCode: "af_delegation_requested",
-      });
     } else if (existingRun.state === "QUEUED") {
       runtime.transitionRun(runId, "RUNNING", { reasonCode: "coding_delegation_resumed" });
       if (!existingStep) {
@@ -1792,11 +1872,7 @@ export async function executeBotCodingDelegation(opts: {
           sideEffect: true,
           inputSha256: sha256Hex(prompt),
         });
-        runtime.startStep(stepId);
       }
-      runtime.transitionRun(runId, "WAITING_DELEGATION", {
-        reasonCode: "af_delegation_requested",
-      });
     } else if (existingRun.state === "RUNNING") {
       if (!existingStep) {
         runtime.planStep({
@@ -1807,31 +1883,93 @@ export async function executeBotCodingDelegation(opts: {
           sideEffect: true,
           inputSha256: sha256Hex(prompt),
         });
-        runtime.startStep(stepId);
       }
-      runtime.transitionRun(runId, "WAITING_DELEGATION", {
-        reasonCode: "af_delegation_requested",
-      });
     }
   });
 
-  const started = await opts.delegation.manager.delegate({
-    botId: bot.botId,
-    runId,
-    stepId,
-    repoId: opts.delegation.repoId,
-    allowedRepoIds: opts.delegation.allowedRepoIds,
-    task: opts.delegation.task,
-    acceptance: opts.delegation.acceptance,
-    taint: resolvedTaint,
-    autonomyLevel: bot.autonomyLevel,
-    provenance,
-    ...(opts.delegation.requireOwnerApproval ? { requireOwnerApproval: true } : {}),
-    ownerApprovalId: opts.delegation.ownerApprovalId,
-  });
+  let started: DelegationStartOutcome;
+  try {
+    started = await opts.delegation.manager.delegate({
+      botId: bot.botId,
+      runId,
+      stepId,
+      repoId: opts.delegation.repoId,
+      allowedRepoIds: opts.delegation.allowedRepoIds,
+      task: opts.delegation.task,
+      acceptance: opts.delegation.acceptance,
+      taint: resolvedTaint,
+      autonomyLevel: bot.autonomyLevel,
+      provenance,
+      ...(opts.delegation.requireOwnerApproval ? { requireOwnerApproval: true } : {}),
+      ownerApprovalId: opts.delegation.ownerApprovalId,
+      ...(opts.delegation.composition !== undefined
+        ? { composition: opts.delegation.composition }
+        : {}),
+      ...(opts.delegation.workerProvider !== undefined
+        ? { workerProvider: opts.delegation.workerProvider }
+        : {}),
+      ...(opts.delegation.workerModel !== undefined
+        ? { workerModel: opts.delegation.workerModel }
+        : {}),
+      ...(opts.delegation.workerEffort !== undefined
+        ? { workerEffort: opts.delegation.workerEffort }
+        : {}),
+      ...(opts.delegation.managed !== undefined ? { managed: opts.delegation.managed } : {}),
+    });
+  } catch (err) {
+    const reasonCode = err instanceof AfSubmitError ? err.reasonCode : "af_start_uncertain";
+    const message = err instanceof Error ? err.message : String(err);
+    const uncertainOutcome = runInSavepointTx(opts.db, () => {
+      const current = runtime.requireRun(runId);
+      const previousState = current.state;
+      const step = runtime.getStep(stepId);
+      if (
+        step &&
+        (step.state === "executing" || step.state === "planned" || step.state === "gated")
+      ) {
+        runtime.markStepUncertain(stepId, reasonCode);
+      }
+      const paused =
+        current.state === "NEEDS_YOU"
+          ? current
+          : runtime.transitionRun(runId, "NEEDS_YOU", {
+              reasonCode,
+              metadata: { stepId, message },
+            });
+      runtime.appendEvent(runId, "run.outcome", {
+        state: paused.state,
+        reasonCode,
+        stepId,
+        error: message,
+      });
+      return { paused, previousState };
+    });
+    opts.broadcaster?.emitBotStatusChanged({
+      botId: bot.botId,
+      runId: uncertainOutcome.paused.runId,
+      previousState: uncertainOutcome.previousState,
+      state: uncertainOutcome.paused.state,
+      reason: reasonCode,
+    });
+    return {
+      ok: false,
+      status: 502,
+      code: reasonCode,
+      message,
+    };
+  }
 
   if (started.outcome === "ask") {
+    const pauseTargetState =
+      started.reason === "tainted_chain" || started.reason === "repeat_failed_task"
+        ? "NEEDS_YOU"
+        : "WAITING_APPROVAL";
     const needsRun = runInSavepointTx(opts.db, () => {
+      const current = runtime.requireRun(runId);
+      const previousState = current.state;
+      if (pauseTargetState === "WAITING_APPROVAL" && current.state === "WAITING_DELEGATION") {
+        runtime.transitionRun(runId, "RUNNING", { reasonCode: "af_delegation_approval_pending" });
+      }
       let approvalRecord: { readonly approvalId: string; readonly expiresAt: number } | null = null;
       if (hasSqliteTable(opts.db, "bot_approvals")) {
         const createdApproval = createApprovalRequestRecord(
@@ -1853,7 +1991,7 @@ export async function executeBotCodingDelegation(opts: {
           expiresAt: createdApproval.expiresAt,
         };
       }
-      const paused = runtime.transitionRun(runId, "NEEDS_YOU", {
+      const paused = runtime.transitionRun(runId, pauseTargetState, {
         reasonCode: started.reason,
         metadata: {
           repoId: started.repoId,
@@ -1869,7 +2007,7 @@ export async function executeBotCodingDelegation(opts: {
         stepId,
         ...(approvalRecord ? { approvalId: approvalRecord.approvalId } : {}),
       });
-      return { paused, approvalRecord };
+      return { paused, approvalRecord, previousState };
     });
     if (needsRun.approvalRecord) {
       opts.broadcaster?.emitApprovalCreated({
@@ -1887,7 +2025,7 @@ export async function executeBotCodingDelegation(opts: {
     opts.broadcaster?.emitBotStatusChanged({
       botId: bot.botId,
       runId,
-      previousState: "WAITING_DELEGATION",
+      previousState: needsRun.previousState,
       state: needsRun.paused.state,
       reason: started.reason,
     });
@@ -1906,22 +2044,79 @@ export async function executeBotCodingDelegation(opts: {
     };
   }
 
+  if (started.outcome === "failed") {
+    const failedOutcome = runInSavepointTx(opts.db, () => {
+      const current = runtime.requireRun(runId);
+      const previousState = current.state;
+      const step = runtime.getStep(stepId);
+      if (
+        step &&
+        (step.state === "executing" || step.state === "planned" || step.state === "gated")
+      ) {
+        runtime.failStep(stepId, "af_delegate", started.reasonCode);
+      }
+      const r = runtime.transitionRun(runId, "FAILED", {
+        reasonCode: started.reasonCode,
+        metadata: {
+          delegationId: started.delegation.delegationId,
+          message: started.message,
+        },
+      });
+      runtime.appendEvent(runId, "run.outcome", {
+        state: r.state,
+        errorCode: started.reasonCode,
+        delegationId: started.delegation.delegationId,
+        message: started.message,
+      });
+      return { run: r, previousState };
+    });
+    opts.broadcaster?.emitBotStatusChanged({
+      botId: bot.botId,
+      runId: failedOutcome.run.runId,
+      previousState: failedOutcome.previousState,
+      state: failedOutcome.run.state,
+      reason: started.reasonCode,
+    });
+    return {
+      ok: false,
+      status: 502,
+      code: started.reasonCode,
+      message: started.message,
+    };
+  }
+
   if (started.outcome === "denied") {
+    if (started.reason === "idempotency_conflict") {
+      return {
+        ok: false,
+        status: 409,
+        code: started.reason,
+        message: `Coding delegation denied: ${started.reason}`,
+      };
+    }
     const targetState = started.reason === "estop_active" ? "ESTOPPED" : "FAILED";
-    const deniedRun = runInSavepointTx(opts.db, () => {
-      runtime.failStep(stepId, "af_delegate", started.reason);
+    const deniedOutcome = runInSavepointTx(opts.db, () => {
+      const current = runtime.requireRun(runId);
+      const previousState = current.state;
+      const step = runtime.getStep(stepId);
+      if (
+        step &&
+        (step.state === "executing" || step.state === "planned" || step.state === "gated")
+      ) {
+        runtime.failStep(stepId, "af_delegate", started.reason);
+      }
       const r = runtime.transitionRun(runId, targetState, { reasonCode: started.reason });
       runtime.appendEvent(runId, "run.outcome", {
         state: r.state,
         errorCode: started.reason,
       });
-      return r;
+      return { run: r, previousState };
     });
     opts.broadcaster?.emitBotStatusChanged({
       botId: bot.botId,
-      runId: deniedRun.runId,
-      previousState: "WAITING_DELEGATION",
-      state: deniedRun.state,
+      runId: deniedOutcome.run.runId,
+      previousState: deniedOutcome.previousState,
+      state: deniedOutcome.run.state,
       reason: started.reason,
     });
     return {
@@ -1931,6 +2126,27 @@ export async function executeBotCodingDelegation(opts: {
       message: `Coding delegation denied: ${started.reason}`,
     };
   }
+
+  runInSavepointTx(opts.db, () => {
+    const current = runtime.requireRun(runId);
+    const step = runtime.getStep(stepId);
+    if (
+      current.state === "RUNNING" &&
+      step &&
+      (step.state === "planned" || step.state === "gated")
+    ) {
+      runtime.startStep(stepId);
+    }
+    if (current.state !== "WAITING_DELEGATION") {
+      runtime.transitionRun(runId, "WAITING_DELEGATION", {
+        reasonCode: "af_delegation_requested",
+        metadata: {
+          delegationId: started.delegation.delegationId,
+          afRunId: started.delegation.afRunId,
+        },
+      });
+    }
+  });
 
   const verified = await opts.delegation.manager.verifyCompletion(started.delegation.delegationId);
   const finalized = finalizeCodingDelegationOutcome({
@@ -2018,6 +2234,14 @@ export async function executeBotRunLive(
   opts: ExecuteBotRunLiveOptions,
 ): Promise<ExecuteBotRunLiveResult> {
   if (opts.codingDelegation) {
+    if (opts.dryRun === true || /^\/dry-run(?:\s|$)/i.test(opts.prompt.trim())) {
+      return {
+        ok: false,
+        status: 400,
+        code: "dry_run_delegation_forbidden",
+        message: "Read-only dry-run cannot execute coding delegation",
+      };
+    }
     return executeBotCodingDelegation({
       db: opts.db,
       botId: opts.botId,

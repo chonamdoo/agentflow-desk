@@ -17,7 +17,6 @@ import {
   restoreEncryptedBackup,
 } from "../../src/bots/backup/encrypted-backup";
 import {
-  approveRequestRecord,
   createApprovalRequestRecord,
   mapApprovalRow,
 } from "../../src/bots/core/bot-approvals-store";
@@ -38,7 +37,7 @@ import {
   executeBotRunLive,
   resolveBotAllowedMcpTools,
 } from "../../src/bots/runtime/bot-live-run";
-import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../../src/bots/runtime/run-fsm";
+import { BotRunRuntime } from "../../src/bots/runtime/run-fsm";
 import { SubscriptionManager } from "../../src/bots/subscriptions";
 import { OccurrenceOutbox } from "../../src/bots/watches/occurrence-outbox";
 import { WatchEvaluator } from "../../src/bots/watches/watch-evaluator";
@@ -420,6 +419,8 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
       delegationManager.registerOwnerApproval({
         approvalId: "apr-code-1",
         botId: bot.botId,
+        runId: "run-code-1",
+        stepId: "step-code-1",
         repoId: "repo-desk",
         taskSha256: taskSha,
       });
@@ -436,6 +437,8 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
           allowedRepoIds: ["repo-desk"],
           task: "Fix null deref",
           acceptance: "Unit test passes",
+          runId: "run-code-1",
+          stepId: "step-code-1",
           taint: 1,
           ownerApprovalId: "apr-code-1",
         },
@@ -922,41 +925,13 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
       });
       expect(pausedRes.ok).toBe(true);
       if (pausedRes.ok) {
-        expect(pausedRes.run.state).toBe("NEEDS_YOU");
+        expect(pausedRes.run.state).toBe("WAITING_APPROVAL");
       }
       expect(afRequests).toHaveLength(0);
 
       const stepRow = db
         .prepare("SELECT step_id FROM bot_run_steps WHERE run_id = ? AND kind = 'af_delegate'")
         .get(occ.runId) as { step_id: string };
-      const pausedRunRow = db
-        .prepare("SELECT last_event_seq, last_event_sha256 FROM bot_runs WHERE run_id = ?")
-        .get(occ.runId) as { last_event_seq: number; last_event_sha256: string };
-      createApprovalRequestRecord(
-        db,
-        {
-          approvalId: "apr-b11-resume",
-          botId: bot.botId,
-          runId: occ.runId,
-          actionId: "resume",
-          actionClass: "resume_run",
-          reversible: true,
-          tainted: false,
-          payloadSha256: computeNeedsYouResumePayloadSha256({
-            runId: occ.runId,
-            to: "RUNNING",
-            lastEventSeq: pausedRunRow.last_event_seq,
-            lastEventSha256: pausedRunRow.last_event_sha256,
-          }),
-          ttlSec: 300,
-        },
-        nowMs,
-      );
-      approveRequestRecord(db, "apr-b11-resume", {
-        approvedBy: "owner-1",
-        channel: "desktop",
-        nowMs,
-      });
       const taskSha = computeApprovalPayloadSha256({
         repoId: "repo-b11",
         task: "Fix flaky unit test",
@@ -965,6 +940,8 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
       delegationManager.registerOwnerApproval({
         approvalId: "apr-b11-owner",
         botId: bot.botId,
+        runId: occ.runId,
+        stepId: stepRow.step_id,
         repoId: "repo-b11",
         taskSha256: taskSha,
       });
@@ -985,7 +962,6 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
           stepId: stepRow.step_id,
           occurrenceId: occ.occurrenceId,
           ownerApprovalId: "apr-b11-owner",
-          resumeApprovalId: "apr-b11-resume",
         },
       });
       expect(waitingRes.ok).toBe(true);

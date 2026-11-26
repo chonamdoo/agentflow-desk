@@ -314,8 +314,17 @@ async function startServerWithLock(
     onExtensionLog: (record) => log(`ext: ${JSON.stringify(record)}`),
     resolveRepoPath: (repoId) => {
       const matched = services.projects
+        .list({ includeArchived: false })
+        .find((project) => project.id === repoId);
+      if (!matched?.path) {
+        throw new Error(`Unknown active registered project for repoId "${repoId}"`);
+      }
+      return matched.path;
+    },
+    resolveExistingRepoPath: (repoId) => {
+      const matched = services.projects
         .list({ includeArchived: true })
-        .find((project) => project.id === repoId || project.name === repoId);
+        .find((project) => project.id === repoId);
       if (!matched?.path) {
         throw new Error(`Unknown registered project for repoId "${repoId}"`);
       }
@@ -419,6 +428,7 @@ async function startServerWithLock(
   }
   botRunDriver.reconcileUncertainMediaRuns();
   botPlatform.setTriggerRunQueuedHandler(() => {
+    if (!botRunDriver.isRunning()) return;
     void botRunDriver.drainOnce();
   });
   const afStarted = af.start();

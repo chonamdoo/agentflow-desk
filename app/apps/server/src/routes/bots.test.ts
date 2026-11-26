@@ -9,10 +9,13 @@ import {
 } from "@codeden/contracts";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createContainmentReader } from "../af/containment";
+import type { ProjectionDb } from "../af/projection-db";
 import {
   computeAfRunArtifactSha256,
   computeAfRunCompositeSha256,
 } from "../bots/af-delegation/af-delegation";
+import { resolveDelegationHostCapabilities } from "../bots/af-delegation/delegation-capabilities";
 import { DESK_SERVER_LOCK_FILENAME } from "../bots/backup/backup-constants-and-schemas";
 import { restoreEncryptedBackup } from "../bots/backup/encrypted-backup";
 import { createApprovalRequestRecord } from "../bots/core/bot-approvals-store";
@@ -20,7 +23,7 @@ import { BotStore } from "../bots/core/bot-store";
 import { ensureMemorySqliteSchema } from "../bots/memory/memory-sqlite-store";
 import { createBotPlatformWiring } from "../bots/p45-wiring/adapters";
 import { pollDueScheduledBotRoutines } from "../bots/p45-wiring/run-driver";
-import { createRunnerBotModelExecutor } from "../bots/runtime/bot-live-run";
+import { createRunnerBotModelExecutor, executeBotRunLive } from "../bots/runtime/bot-live-run";
 import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../bots/runtime/run-fsm";
 import { BUILTIN_SCENARIO_PACK_IDS, getBuiltinScenarioPack } from "../bots/scenarios/builtin-packs";
 import { SkillCatalogStore } from "../bots/scenarios/skill-catalog-store";
@@ -132,6 +135,7 @@ describe("bots HTTP routes & actor boundaries", () => {
 
       const roGetPaths = [
         "/status",
+        "/delegation/capabilities",
         "/",
         "/packs",
         "/approvals",
@@ -2631,6 +2635,564 @@ describe("bots HTTP routes & actor boundaries", () => {
       expect(capturedCommands[1]?.mcpToken).toBeUndefined();
     } finally {
       h.close();
+    }
+  });
+
+  it("GET /delegation/capabilities exposes separated managed vs reviewer availability and ADR-0002 C-2 providers", async () => {
+    const opened = openDatabase(":memory:");
+    try {
+      const macRoutes = createBotsRoutes({
+        db: opened.client,
+        resolveActor: resolveBotRouteActor,
+        probeDelegationCapabilities: () =>
+          resolveDelegationHostCapabilities({
+            platform: "darwin",
+            seatbeltAvailable: true,
+          }),
+      });
+
+      const unauth = await macRoutes.request("/delegation/capabilities", undefined, REMOTE_ENV);
+      expect(unauth.status).toBe(401);
+
+      const macRes = await macRoutes.request("/delegation/capabilities", undefined, LOOPBACK_ENV);
+      expect(macRes.status).toBe(200);
+      const macBody = (await macRes.json()) as {
+        managed: { supported: boolean; requiredMechanism: string; reasonCode: string };
+        reviewer: { supported: boolean; mechanism: string; reasonCode: string };
+        allowedCodingProviders: string[];
+        defaultComposition: string;
+      };
+      expect(macBody.managed).toMatchObject({
+        supported: false,
+        requiredMechanism: "landlock",
+        reasonCode: "unsupported_platform",
+      });
+      expect(macBody.reviewer).toMatchObject({
+        supported: true,
+        mechanism: "seatbelt",
+        reasonCode: "supported",
+      });
+      expect(macBody.allowedCodingProviders).toEqual(["claude", "codex"]);
+      expect(macBody.defaultComposition).toBe("core-stage1@1");
+
+      const linuxRoutes = createBotsRoutes({
+        db: opened.client,
+        resolveActor: resolveBotRouteActor,
+        probeDelegationCapabilities: () =>
+          resolveDelegationHostCapabilities({
+            platform: "linux",
+            landlockAbi: 6,
+            doctorContainment: "landlock",
+          }),
+      });
+      const roReq = new Request("http://127.0.0.1/delegation/capabilities", { method: "GET" });
+      setRequestMobileSession(roReq, { id: "mob-ro-cap", scope: "mobile:readonly" });
+      const linuxRes = await linuxRoutes.request(roReq, undefined, REMOTE_ENV);
+      expect(linuxRes.status).toBe(200);
+      const linuxBody = (await linuxRes.json()) as typeof macBody;
+      expect(linuxBody.managed).toMatchObject({
+        supported: true,
+        requiredMechanism: "landlock",
+        reasonCode: "supported",
+      });
+      expect(linuxBody.reviewer).toMatchObject({
+        supported: true,
+        mechanism: "landlock",
+        reasonCode: "supported",
+      });
+      expect(linuxBody.allowedCodingProviders).toEqual(["claude", "codex"]);
+
+      const reservedRes = await macRoutes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            botId: "delegation",
+            slug: "delegation-bot",
+            displayName: "Reserved Check",
+            role: "coding",
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(reservedRes.status).toBe(400);
+
+      const doctorDir = makeTempDir("afdesk-doctor-abi-");
+      const containmentReader = createContainmentReader(
+        async () => ({
+          code: 0,
+          stdout: JSON.stringify({
+            doctor: {
+              scope: {
+                grade: "A",
+                containment: "landlock",
+                landlock_abi: 6,
+                root: doctorDir,
+              },
+            },
+          }),
+          stderr: "",
+          timedOut: false,
+        }),
+        { fallbackCwd: doctorDir },
+      );
+      await containmentReader.refresh({
+        isInitialized: () => true,
+        getProjects: () => [{ path: doctorDir }],
+      } as unknown as ProjectionDb);
+      expect(containmentReader.diagnostics()).toMatchObject({
+        grade: "A",
+        containment: "landlock",
+        landlockAbi: 6,
+      });
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("executes HTTP coding delegation start -> WAITING_APPROVAL -> single ticket approve -> single af start", async () => {
+    const homeDir = makeTempDir("afdesk-http-delegation-");
+    const opened = openDatabase(":memory:");
+    const db = opened.client;
+    const afCalls: Array<{ kind: string; argv: string[] }> = [];
+    try {
+      const botPlatform = createBotPlatformWiring({
+        db,
+        homeDir,
+        afInvoker: async (call) => {
+          afCalls.push({ kind: call.kind, argv: [...call.argv] });
+          if (call.argv[0] === "start") {
+            return { code: 0, stdout: `${JSON.stringify({ run: "af-http-1" })}\n`, stderr: "" };
+          }
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              project: { id: "repo-http" },
+              runs: [{ run: "af-http-1", desired: "running" }],
+            }),
+            stderr: "",
+          };
+        },
+        resolveRepoPath: () => homeDir,
+        runners: singleRunner(runnerPort(() => undefined)),
+      });
+      const routes = createBotsRoutes({
+        db,
+        botPlatform,
+        resolveActor: resolveBotRouteActor,
+      });
+      const botStore = new BotStore(db, { skipSchemaInit: true });
+      const created = botStore.createBot({
+        botId: "bot-http-del",
+        slug: "bot-http-del",
+        displayName: "HTTP Coding Bot",
+        kind: "specialist",
+        role: "coding_coordinator",
+        soulSha256: sha256Hex("soul-http-del"),
+        autonomyLevel: 1,
+        execTier: 2,
+      });
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at, archived_at)
+         VALUES (?, 'local', ?, ?, ?, ?, ?, NULL)`,
+      ).run("repo-http", "Repo HTTP Alias", "repo-http", homeDir, nowIso, nowIso);
+      db.prepare(
+        `INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at, archived_at)
+         VALUES (?, 'local', ?, ?, ?, ?, ?, ?)`,
+      ).run("repo-archived", "Archived Repo", "repo-archived", homeDir, nowIso, nowIso, nowIso);
+
+      const dryRunRes = await routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Fix router bug",
+            dryRun: true,
+            codingDelegation: {
+              repoId: "repo-http",
+              task: "Fix router bug",
+              acceptance: "vitest passes",
+              workerProvider: "codex",
+            },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dryRunRes.status).toBe(400);
+      expect(((await dryRunRes.json()) as { error: { code: string } }).error.code).toBe(
+        "dry_run_delegation_forbidden",
+      );
+
+      const slashDryRunRes = await routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "/dry-run Fix router bug",
+            codingDelegation: {
+              repoId: "repo-http",
+              task: "Fix router bug",
+            },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(slashDryRunRes.status).toBe(400);
+      expect(((await slashDryRunRes.json()) as { error: { code: string } }).error.code).toBe(
+        "dry_run_delegation_forbidden",
+      );
+
+      for (const forbiddenBody of [
+        { repoId: "repo-http", allowedRepoIds: ["repo-http"], task: "x" },
+        { repoId: "repo-http", runId: "forged-run", task: "x" },
+        { repoId: "repo-http", stepId: "forged-step", task: "x" },
+      ]) {
+        const strictRes = await routes.request(
+          `/${created.bot.botId}/runs`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ prompt: "x", codingDelegation: forbiddenBody }),
+          },
+          LOOPBACK_ENV,
+        );
+        expect(strictRes.status).toBe(400);
+      }
+
+      const archivedRepoRes = await routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Touch archived",
+            codingDelegation: { repoId: "repo-archived", task: "Touch archived" },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(archivedRepoRes.status).toBe(409);
+      expect(((await archivedRepoRes.json()) as { error: { code: string } }).error.code).toBe(
+        "repo_not_allowed",
+      );
+
+      const rawTask = "  Fix router bug\n";
+      const rawAcceptance = " vitest passes  ";
+      const runRes = await routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Fix router bug",
+            codingDelegation: {
+              repoId: "repo-http",
+              task: rawTask,
+              acceptance: rawAcceptance,
+              workerProvider: "codex",
+            },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(runRes.status).toBe(201);
+      const runJson = (await runRes.json()) as { run: { runId: string; state: string } };
+      expect(runJson.run.state).toBe("WAITING_APPROVAL");
+      expect(afCalls.filter((c) => c.argv[0] === "start")).toHaveLength(0);
+
+      const approvalRow = db
+        .prepare(
+          "SELECT approval_id, payload_sha256, policy_epoch FROM bot_approvals WHERE run_id = ?",
+        )
+        .get(runJson.run.runId) as {
+        approval_id: string;
+        payload_sha256: string;
+        policy_epoch: number;
+      };
+      expect(approvalRow).toBeDefined();
+      const expectedRawSha = createHash("sha256")
+        .update(JSON.stringify(["repo-http", rawTask, rawAcceptance]), "utf8")
+        .digest("hex");
+      expect(approvalRow.payload_sha256).toBe(expectedRawSha);
+
+      const issueRes = await routes.request(
+        "/tickets/issue",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: approvalRow.approval_id,
+            action: "approve",
+            payloadSha256: approvalRow.payload_sha256,
+            policyEpoch: approvalRow.policy_epoch,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(issueRes.status).toBe(201);
+      const { ticket } = (await issueRes.json()) as { ticket: Record<string, unknown> };
+
+      const dispatchRes = await routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ticket", ticket }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dispatchRes.status).toBe(200);
+      expect(afCalls.filter((c) => c.argv[0] === "start")).toHaveLength(1);
+
+      const runAfter = db
+        .prepare("SELECT state FROM bot_runs WHERE run_id = ?")
+        .get(runJson.run.runId) as { state: string };
+      expect(runAfter.state).toBe("WAITING_DELEGATION");
+      const deletedFlag = db
+        .prepare("SELECT value FROM desk_flags WHERE key = ?")
+        .get(`coding_delegation_req:${runJson.run.runId}`);
+      expect(deletedFlag).toBeUndefined();
+
+      const badOriginRes = await routes.request(
+        "/",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            slug: "bad-origin-bot",
+            displayName: "Bad Origin",
+            role: "custom",
+            originTemplateId: "spoofed_non_builtin_template",
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(badOriginRes.status).toBe(400);
+      expect(((await badOriginRes.json()) as { error: { code: string } }).error.code).toBe(
+        "invalid_origin_template_id",
+      );
+
+      db.prepare(
+        "INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, ?, ?)",
+      ).run(
+        created.bot.botId,
+        "af_delegate",
+        JSON.stringify({ allowed: false, repos: ["repo-http"] }),
+      );
+      const deniedByPolicyRes = await routes.request(
+        `/${created.bot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Blocked by deny policy",
+            codingDelegation: { repoId: "repo-http", task: "Blocked by deny policy" },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(deniedByPolicyRes.status).toBe(409);
+      expect(((await deniedByPolicyRes.json()) as { error: { code: string } }).error.code).toBe(
+        "repo_not_allowed",
+      );
+
+      db.prepare(
+        `INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at, archived_at)
+         VALUES (?, 'local', ?, ?, ?, ?, ?, NULL)`,
+      ).run("repo-b", "Repo B", "repo-b", homeDir, nowIso, nowIso);
+      const multiRuleBot = botStore.createBot({
+        botId: "bot-global-deny",
+        slug: "bot-global-deny",
+        displayName: "Global Deny Bot",
+        kind: "specialist",
+        role: "coding_coordinator",
+        soulSha256: sha256Hex("soul-global-deny"),
+        autonomyLevel: 1,
+        execTier: 2,
+      }).bot;
+      db.prepare(
+        "INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, ?, ?)",
+      ).run(multiRuleBot.botId, "af.delegate", JSON.stringify({ deniedRepos: ["repo-http"] }));
+      db.prepare(
+        "INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, ?, ?)",
+      ).run(multiRuleBot.botId, "af_delegate", JSON.stringify({ allowed: false }));
+      const globalDenyRes = await routes.request(
+        `/${multiRuleBot.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Blocked by unscoped global deny",
+            codingDelegation: { repoId: "repo-b", task: "Blocked by unscoped global deny" },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(globalDenyRes.status).toBe(409);
+      expect(((await globalDenyRes.json()) as { error: { code: string } }).error.code).toBe(
+        "repo_not_allowed",
+      );
+
+      if (botPlatform.delegationManager) {
+        const directSlashDryRun = await executeBotRunLive({
+          db,
+          botId: created.bot.botId,
+          prompt: "/dry-run Direct slash dry run",
+          actorId: "owner-1",
+          codingDelegation: {
+            manager: botPlatform.delegationManager,
+            repoId: "repo-http",
+            allowedRepoIds: ["repo-http"],
+            task: "Direct slash dry run",
+            acceptance: "",
+          },
+        });
+        expect(directSlashDryRun).toMatchObject({
+          ok: false,
+          status: 400,
+          code: "dry_run_delegation_forbidden",
+        });
+      }
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("keeps coding delegation payload and returns error when ticket dispatch resume fails, and rejects cross-bot runId", async () => {
+    const homeDir = makeTempDir("afdesk-http-del-fail-");
+    const opened = openDatabase(":memory:");
+    const db = opened.client;
+    try {
+      const botPlatform = createBotPlatformWiring({
+        db,
+        homeDir,
+        afInvoker: async (call) => {
+          if (call.argv[0] === "start") {
+            return { code: 2, stdout: "", stderr: "af: dirty_leader: uncommitted changes" };
+          }
+          return { code: 0, stdout: "{}", stderr: "" };
+        },
+        resolveRepoPath: () => homeDir,
+        runners: singleRunner(runnerPort(() => undefined)),
+      });
+      const routes = createBotsRoutes({
+        db,
+        botPlatform,
+        resolveActor: resolveBotRouteActor,
+      });
+      const botStore = new BotStore(db, { skipSchemaInit: true });
+      const botA = botStore.createBot({
+        botId: "bot-del-a",
+        slug: "bot-del-a",
+        displayName: "Del Bot A",
+        kind: "specialist",
+        role: "coding_coordinator",
+        soulSha256: sha256Hex("soul-del-a"),
+        autonomyLevel: 1,
+        execTier: 2,
+      }).bot;
+      const botB = botStore.createBot({
+        botId: "bot-del-b",
+        slug: "bot-del-b",
+        displayName: "Del Bot B",
+        kind: "specialist",
+        role: "coding_coordinator",
+        soulSha256: sha256Hex("soul-del-b"),
+        autonomyLevel: 1,
+        execTier: 2,
+      }).bot;
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at, archived_at)
+         VALUES (?, 'local', ?, ?, ?, ?, ?, NULL)`,
+      ).run("repo-fail", "Repo Fail", "repo-fail", homeDir, nowIso, nowIso);
+
+      const runRes = await routes.request(
+        `/${botA.botId}/runs`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            prompt: "Trigger dirty leader",
+            codingDelegation: { repoId: "repo-fail", task: "Trigger dirty leader" },
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(runRes.status).toBe(201);
+      const { run } = (await runRes.json()) as { run: { runId: string } };
+
+      if (!botPlatform.delegationManager) {
+        throw new Error("Expected botPlatform.delegationManager");
+      }
+      const crossBotRes = await executeBotRunLive({
+        db,
+        botId: botB.botId,
+        prompt: "Hijack botA run",
+        actorId: "owner-1",
+        codingDelegation: {
+          manager: botPlatform.delegationManager,
+          repoId: "repo-fail",
+          allowedRepoIds: ["repo-fail"],
+          task: "Hijack botA run",
+          acceptance: "",
+          runId: run.runId,
+        },
+      });
+      expect(crossBotRes).toMatchObject({ ok: false, status: 409, code: "run_not_owned" });
+
+      const approvalRow = db
+        .prepare(
+          "SELECT approval_id, payload_sha256, policy_epoch FROM bot_approvals WHERE run_id = ?",
+        )
+        .get(run.runId) as {
+        approval_id: string;
+        payload_sha256: string;
+        policy_epoch: number;
+      };
+      const issueRes = await routes.request(
+        "/tickets/issue",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: approvalRow.approval_id,
+            action: "approve",
+            payloadSha256: approvalRow.payload_sha256,
+            policyEpoch: approvalRow.policy_epoch,
+          }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(issueRes.status).toBe(201);
+      const { ticket } = (await issueRes.json()) as { ticket: Record<string, unknown> };
+
+      const dispatchRes = await routes.request(
+        "/tickets/dispatch",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "ticket", ticket }),
+        },
+        LOOPBACK_ENV,
+      );
+      expect(dispatchRes.status).toBe(502);
+      const dispatchJson = (await dispatchRes.json()) as {
+        dispatched?: boolean;
+        error: { code: string };
+      };
+      expect(dispatchJson.dispatched).toBeUndefined();
+      expect(dispatchJson.error.code).toBe("af_start_dirty_leader");
+      const retainedFlag = db
+        .prepare("SELECT value FROM desk_flags WHERE key = ?")
+        .get(`coding_delegation_req:${run.runId}`) as { value?: string } | undefined;
+      expect(retainedFlag?.value).toBeTruthy();
+    } finally {
+      opened.close();
     }
   });
 });

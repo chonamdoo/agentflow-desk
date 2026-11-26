@@ -1,9 +1,13 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import type { ClientRequest, IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
 import { z } from "zod";
 import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import {
   assertDestinationAllowed,
   assertLexicalDestinationAllowed,
+  createSafeEgressGuard,
   type DnsResolveAll,
 } from "../security/ssrf-policy";
 import type { ChannelActionTicket } from "./action-tickets";
@@ -262,21 +266,175 @@ export function assertHttpsApiBaseUrl(rawUrl: string, label: string): string {
 export interface DefaultMessengerTransportOptions {
   readonly resolveAll?: DnsResolveAll;
   readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
+  readonly httpsRequestImpl?: typeof httpsRequest;
   readonly fetchImpl?: typeof fetch;
 }
 
 const DEFAULT_MESSENGER_TIMEOUT_MS = 15_000;
+const DEFAULT_MESSENGER_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+function executePinnedHttpsRequest(input: {
+  readonly url: URL;
+  readonly method: "GET" | "POST";
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body?: string;
+  readonly lookup: ReturnType<typeof createSafeEgressGuard>["lookup"];
+  readonly timeoutMs: number;
+  readonly maxResponseBytes: number;
+  readonly requestImpl: typeof httpsRequest;
+}): Promise<MessengerHttpResponse> {
+  return new Promise<MessengerHttpResponse>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let clientReq: ClientRequest | null = null;
+    const deadlineTimer = setTimeout(() => {
+      if (settled) return;
+      const err = new MessengerAdapterError(
+        502,
+        "upstream_timeout",
+        "Messenger API request timed out",
+      );
+      clientReq?.destroy(err);
+      finishReject(err);
+    }, input.timeoutMs);
+    deadlineTimer.unref?.();
+
+    const finishResolve = (value: MessengerHttpResponse) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      resolvePromise(value);
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      rejectPromise(err);
+    };
+
+    const bareHostname =
+      input.url.hostname.startsWith("[") && input.url.hostname.endsWith("]")
+        ? input.url.hostname.slice(1, -1)
+        : input.url.hostname;
+
+    const req = input.requestImpl(
+      input.url,
+      {
+        method: input.method,
+        headers: { ...input.headers },
+        lookup: input.lookup,
+        agent: false,
+        timeout: input.timeoutMs,
+        ...(isIP(bareHostname) === 0 ? { servername: bareHostname } : {}),
+      },
+      (res: IncomingMessage) => {
+        const status = res.statusCode ?? 502;
+        if (status >= 300 && status < 400) {
+          const redirectErr = new MessengerAdapterError(
+            502,
+            "redirect_blocked",
+            "Messenger API redirects are strictly rejected",
+          );
+          res.destroy(redirectErr);
+          req.destroy(redirectErr);
+          finishReject(redirectErr);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        res.on("data", (rawChunk: Buffer | string) => {
+          const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+          totalBytes += chunk.length;
+          if (totalBytes > input.maxResponseBytes) {
+            const overflowErr = new MessengerAdapterError(
+              502,
+              "response_too_large",
+              `Messenger API response exceeded ${input.maxResponseBytes} bytes`,
+            );
+            res.destroy(overflowErr);
+            req.destroy(overflowErr);
+            finishReject(overflowErr);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", finishReject);
+        res.on("end", () => {
+          finishResolve({
+            status,
+            ok: status >= 200 && status < 300,
+            bodyText: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    clientReq = req;
+    req.on("error", finishReject);
+    req.on("timeout", () => {
+      const timeoutErr = new MessengerAdapterError(
+        502,
+        "upstream_timeout",
+        "Messenger API request timed out",
+      );
+      req.destroy(timeoutErr);
+      finishReject(timeoutErr);
+    });
+    if (input.body !== undefined) {
+      req.write(input.body);
+    }
+    req.end();
+  });
+}
+
+async function raceWithDeadline<T>(promise: Promise<T>, remainingMs: number): Promise<T> {
+  if (remainingMs <= 0) {
+    promise.catch(() => undefined);
+    throw new MessengerAdapterError(502, "upstream_timeout", "Messenger API request timed out");
+  }
+  return await new Promise<T>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(
+        new MessengerAdapterError(502, "upstream_timeout", "Messenger API request timed out"),
+      );
+    }, remainingMs);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolvePromise(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        rejectPromise(err);
+      },
+    );
+  });
+}
 
 export function createDefaultMessengerTransport(
   opts: DefaultMessengerTransportOptions = {},
 ): MessengerHttpTransport {
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_MESSENGER_TIMEOUT_MS;
-  const fetchImpl = opts.fetchImpl ?? fetch;
+  const timeoutMs = Math.max(100, opts.timeoutMs ?? DEFAULT_MESSENGER_TIMEOUT_MS);
+  const maxResponseBytes = Math.max(
+    1024,
+    opts.maxResponseBytes ?? DEFAULT_MESSENGER_MAX_RESPONSE_BYTES,
+  );
+  const requestImpl = opts.httpsRequestImpl ?? httpsRequest;
   return async (request: MessengerHttpRequest): Promise<MessengerHttpResponse> => {
+    const deadlineAt = Date.now() + timeoutMs;
     assertHttpsApiBaseUrl(request.url, "Messenger API URL");
-    const validated = await assertDestinationAllowed(
-      request.url,
-      opts.resolveAll ? { resolveAll: opts.resolveAll } : {},
+    const ssrfOpts = opts.resolveAll ? { resolveAll: opts.resolveAll } : {};
+    const validated = await raceWithDeadline(
+      assertDestinationAllowed(request.url, ssrfOpts),
+      deadlineAt - Date.now(),
     );
     if (validated.url.protocol !== "https:") {
       throw new MessengerAdapterError(
@@ -285,19 +443,36 @@ export function createDefaultMessengerTransport(
         "Messenger API URL must use https:",
       );
     }
-    const response = await fetchImpl(request.url, {
+    const guard = createSafeEgressGuard([validated], ssrfOpts);
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      throw new MessengerAdapterError(502, "upstream_timeout", "Messenger API request timed out");
+    }
+    if (opts.fetchImpl) {
+      const response = await opts.fetchImpl(request.url, {
+        method: request.method,
+        headers: request.headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(remainingMs),
+        ...(request.body !== undefined ? { body: request.body } : {}),
+      });
+      const bodyText = await response.text();
+      return {
+        status: response.status,
+        ok: response.ok,
+        bodyText,
+      };
+    }
+    return executePinnedHttpsRequest({
+      url: validated.url,
       method: request.method,
       headers: request.headers,
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-      ...(request.body !== undefined ? { body: request.body } : {}),
+      body: request.body,
+      lookup: guard.lookup,
+      timeoutMs: remainingMs,
+      maxResponseBytes,
+      requestImpl,
     });
-    const bodyText = await response.text();
-    return {
-      status: response.status,
-      ok: response.ok,
-      bodyText,
-    };
   };
 }
 

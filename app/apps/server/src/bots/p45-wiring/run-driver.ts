@@ -1664,17 +1664,99 @@ export class P45RunDriver {
     return polled;
   }
 
+  private reconcileUnsubmittedCodingDelegation(row: {
+    readonly run_id: string;
+    readonly bot_id: string;
+    readonly delegation_id: string;
+    readonly step_id: string;
+    readonly delegation_status: string;
+  }): boolean {
+    const nowFn = () => this.clock.nowMs();
+    const runtime = new BotRunRuntime(this.db, {
+      vault: this.vault ?? { get: () => null },
+      now: nowFn,
+      skipSchemaInit: true,
+      approvalConsumer: {
+        consume: (req) => {
+          const res = consumeApprovalRecord(this.db, {
+            approvalId: req.approvalId,
+            botId: req.botId,
+            runId: req.runId,
+            actionClass: req.actionClass,
+            payloadSha256: req.payloadSha256,
+            policyEpoch: req.policyEpoch,
+            nowMs: req.nowMs,
+          });
+          return res.consumed ? { consumed: true } : { consumed: false, reason: res.reason };
+        },
+      },
+    });
+    const outcome = runInSavepointTx(this.db, () => {
+      const current = runtime.getRun(row.run_id);
+      if (!current || TERMINAL_BOT_RUN_STATES.has(current.state)) {
+        return null;
+      }
+      if (row.delegation_status === "PENDING") {
+        this.delegationManager?.markPendingUncertain(row.delegation_id);
+      }
+      const targetState =
+        row.delegation_status === "FAILED"
+          ? "FAILED"
+          : row.delegation_status === "CANCELLED"
+            ? "ESTOPPED"
+            : "NEEDS_YOU";
+      const reasonCode =
+        row.delegation_status === "FAILED"
+          ? "delegation_submit_failed"
+          : row.delegation_status === "CANCELLED"
+            ? "delegation_cancelled"
+            : "delegation_submit_uncertain";
+      const step = runtime.getStep(row.step_id);
+      if (
+        step &&
+        (step.state === "executing" || step.state === "planned" || step.state === "gated")
+      ) {
+        if (targetState === "NEEDS_YOU") {
+          runtime.markStepUncertain(row.step_id, reasonCode);
+        } else {
+          runtime.failStep(row.step_id, "af_delegate", reasonCode);
+        }
+      }
+      const updated = runtime.transitionRun(row.run_id, targetState, {
+        reasonCode,
+        metadata: { delegationId: row.delegation_id, stepId: row.step_id },
+      });
+      runtime.appendEvent(row.run_id, "run.outcome", {
+        state: updated.state,
+        reasonCode,
+        delegationId: row.delegation_id,
+        stepId: row.step_id,
+      });
+      return { previousState: current.state, nextState: updated.state, reasonCode };
+    });
+    if (!outcome) return false;
+    this.broadcaster?.emitBotStatusChanged({
+      botId: row.bot_id,
+      runId: row.run_id,
+      previousState: outcome.previousState,
+      state: outcome.nextState,
+      reason: outcome.reasonCode,
+    });
+    return true;
+  }
+
   private async pollActiveCodingDelegations(limit: number): Promise<number> {
     if (!this.delegationManager || !hasDriverTable(this.db, "af_delegations")) return 0;
     const rows = this.db
       .prepare(
-        `SELECT r.run_id, r.bot_id, d.delegation_id, d.step_id
+        `SELECT r.run_id, r.bot_id, d.delegation_id, d.step_id, d.af_run_id, d.status AS delegation_status
          FROM bot_runs r
          JOIN af_delegations d ON d.run_id = r.run_id
          WHERE r.state = 'WAITING_DELEGATION'
            AND (
              (d.status IN ('PENDING', 'RUNNING') AND d.af_run_id IS NOT NULL)
-             OR d.status IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')
+             OR (d.status = 'PENDING' AND d.af_run_id IS NULL)
+             OR d.status IN ('DONE_VERIFIED', 'FAILED', 'NEEDS_YOU', 'CANCELLED')
            )
          ORDER BY r.updated_at ASC
          LIMIT ?`,
@@ -1684,11 +1766,19 @@ export class P45RunDriver {
       readonly bot_id: string;
       readonly delegation_id: string;
       readonly step_id: string;
+      readonly af_run_id: string | null;
+      readonly delegation_status: string;
     }>;
     let resolved = 0;
     for (const row of rows) {
       if (this.estop.isEstopped()) break;
       try {
+        if (row.af_run_id === null || row.af_run_id.trim().length === 0) {
+          if (this.reconcileUnsubmittedCodingDelegation(row)) {
+            resolved += 1;
+          }
+          continue;
+        }
         const verified = await this.delegationManager.verifyCompletion(row.delegation_id);
         if (verified.status === "RUNNING") continue;
         const bot = this.botStore.getBot(row.bot_id);

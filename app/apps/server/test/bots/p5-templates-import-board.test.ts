@@ -1,10 +1,18 @@
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { RunnerCommandOf } from "@codeden/contracts";
-import { SCOPE_TIER_BY_PROVIDER } from "@codeden/providers";
+import { SCOPE_TIER_BY_PROVIDER, verifySkillManifest } from "@codeden/providers";
 import { afterEach, describe, expect, it } from "vitest";
 import { ProjectionDb } from "../../src/af/projection-db";
 import { buildWorkBoardSnapshot } from "../../src/bots/board/work-board-service";
@@ -21,8 +29,14 @@ import { BotRunRuntime } from "../../src/bots/runtime/run-fsm";
 import { BUILTIN_SCENARIO_PACKS } from "../../src/bots/scenarios/builtin-packs";
 import {
   BUILTIN_ROLE_PACKS,
+  BUILTIN_SKILL_EXPECTED_TREES,
+  BUILTIN_SKILL_GIT_COMMIT,
+  BUILTIN_SKILL_PINS,
   BUILTIN_TEMPLATE_CATALOG,
   BUILTIN_TEMPLATE_CATEGORIES,
+  type BuiltinSkillId,
+  loadPinnedBuiltinSkill,
+  resolveBuiltinSkillsRoot,
 } from "../../src/bots/scenarios/builtin-template-catalog";
 import {
   approveOwnerInstallApproval,
@@ -30,6 +44,8 @@ import {
   ScenarioImporter,
 } from "../../src/bots/scenarios/scenario-importer";
 import { ScenarioStore } from "../../src/bots/scenarios/scenario-store";
+import { parseSkillMarkdown } from "../../src/bots/scenarios/skill-frontmatter";
+import { scanSkillTreeOnDisk } from "../../src/bots/scenarios/skill-tree-verify";
 import { createBotsRoutes, type RoutineScheduleEntry } from "../../src/routes/bots";
 import { createBotsTemplatesRoutes } from "../../src/routes/bots-templates";
 import { ServiceError } from "../../src/services/errors";
@@ -138,28 +154,91 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
     }
   });
 
-  it("D-T1..D-T5: exposes 17 Korean templates + empty support_triage while preserving 8 legacy packs and 6 role packs", async () => {
-    expect(BUILTIN_TEMPLATE_CATALOG).toHaveLength(17);
+  it("D-T1..D-T5: exposes 25 Korean templates across all 6 categories with verified inert skills while preserving 8 packs and 6 role packs", async () => {
+    expect(BUILTIN_TEMPLATE_CATALOG).toHaveLength(25);
     expect(BUILTIN_SCENARIO_PACKS).toHaveLength(8);
     expect(BUILTIN_ROLE_PACKS).toHaveLength(6);
+
+    expect(BUILTIN_SKILL_EXPECTED_TREES["status-brief"].treeSha256).toBe(
+      "b099f1570be47c7fc867da9d73f5598cff67d5d578a6f5178b2bf5620d291ed7",
+    );
+    expect(BUILTIN_SKILL_EXPECTED_TREES["pr-review-checklist"].treeSha256).toBe(
+      "717ab3506b4b99b4f8a4e8904a14215cbfdd28fe9ff33442faa3ac8a3943566a",
+    );
+
+    const skillsRoot = resolveBuiltinSkillsRoot();
+    for (const skillId of Object.keys(BUILTIN_SKILL_EXPECTED_TREES) as BuiltinSkillId[]) {
+      const reloaded = loadPinnedBuiltinSkill(skillId, skillsRoot);
+      expect(reloaded).toEqual(BUILTIN_SKILL_PINS[skillId]);
+      const skillDir = resolve(skillsRoot, skillId);
+      const scan = scanSkillTreeOnDisk(skillDir);
+      expect(scan.ok, skillId).toBe(true);
+      if (!scan.ok) continue;
+      expect(scan.treeSha256, skillId).toBe(BUILTIN_SKILL_EXPECTED_TREES[skillId].treeSha256);
+      const manifestCheck = verifySkillManifest(skillDir, {
+        resources: reloaded.files.map((entry) => ({
+          uri: entry.relPath,
+          digest: `sha256:${entry.sha256}`,
+          size: entry.bytes,
+        })),
+      });
+      expect(manifestCheck.verified, skillId).toHaveLength(reloaded.files.length);
+      const parsed = parseSkillMarkdown(readFileSync(resolve(skillDir, "SKILL.md")));
+      expect(parsed.metadata.name, skillId).toBe(skillId);
+      expect(parsed.instructionsMd.length, skillId).toBeGreaterThan(80);
+    }
 
     const byCategory = new Map<string, number>();
     for (const entry of BUILTIN_TEMPLATE_CATALOG) {
       const cat = entry.listing.galleryCategory;
       byCategory.set(cat, (byCategory.get(cat) ?? 0) + 1);
-      expect(entry.pack.autonomyLevel).toBe(0);
-      expect(entry.pack.skills.every((s) => s.gitCommit === TEST_SKILLS_PIN.commit)).toBe(true);
+      expect(entry.pack.autonomyLevel, entry.listing.templateId).toBe(0);
+      expect(entry.pack.providerBinding, entry.listing.templateId).toBeNull();
+      expect(entry.pack.enabledCapabilities, entry.listing.templateId).toEqual([]);
+      expect(entry.pack.skills.length, entry.listing.templateId).toBeGreaterThanOrEqual(1);
+      for (const skill of entry.pack.skills) {
+        expect(skill.gitCommit, entry.listing.templateId).toBe(BUILTIN_SKILL_GIT_COMMIT);
+        expect(skill.gitCommit, entry.listing.templateId).toBe(TEST_SKILLS_PIN.commit);
+        expect(skill.scriptsInert, entry.listing.templateId).toBe(true);
+        const scan = scanSkillTreeOnDisk(resolve(skillsRoot, skill.skillId));
+        expect(scan.ok, entry.listing.templateId).toBe(true);
+        if (scan.ok) {
+          expect(skill.treeSha256, entry.listing.templateId).toBe(scan.treeSha256);
+        }
+      }
       for (const rt of entry.pack.routines) {
-        expect(rt.paused).toBe(true);
+        expect(rt.paused, entry.listing.templateId).toBe(true);
       }
     }
     expect(byCategory.get("coding")).toBe(6);
-    expect(byCategory.get("releases_ci")).toBe(3);
-    expect(byCategory.get("support_triage") ?? 0).toBe(0);
-    expect(byCategory.get("planning_docs")).toBe(2);
+    expect(byCategory.get("releases_ci")).toBe(4);
+    expect(byCategory.get("support_triage")).toBe(4);
+    expect(byCategory.get("planning_docs")).toBe(4);
     expect(byCategory.get("ops")).toBe(2);
-    expect(byCategory.get("personal_assistant")).toBe(4);
-    expect(BUILTIN_TEMPLATE_CATEGORIES.some((c) => c.id === "support_triage")).toBe(true);
+    expect(byCategory.get("personal_assistant")).toBe(5);
+    for (const category of BUILTIN_TEMPLATE_CATEGORIES) {
+      if (category.id === "all") continue;
+      expect(byCategory.get(category.id) ?? 0, category.id).toBeGreaterThanOrEqual(2);
+    }
+
+    for (const pack of [...BUILTIN_SCENARIO_PACKS, ...BUILTIN_ROLE_PACKS]) {
+      expect(pack.autonomyLevel, pack.packId).toBe(0);
+      expect(pack.providerBinding, pack.packId).toBeNull();
+      expect(pack.enabledCapabilities, pack.packId).toEqual([]);
+      expect(pack.skills.length, pack.packId).toBeGreaterThanOrEqual(1);
+      for (const skill of pack.skills) {
+        expect(skill.scriptsInert, pack.packId).toBe(true);
+        expect(skill.gitCommit, pack.packId).toBe(BUILTIN_SKILL_GIT_COMMIT);
+        const scan = scanSkillTreeOnDisk(resolve(skillsRoot, skill.skillId));
+        expect(scan.ok, pack.packId).toBe(true);
+        if (scan.ok) {
+          expect(skill.treeSha256, pack.packId).toBe(scan.treeSha256);
+        }
+      }
+      for (const rt of pack.routines) {
+        expect(rt.paused, pack.packId).toBe(true);
+      }
+    }
 
     const db = createTestBotDb();
     const routes = buildRoutes(db);
@@ -179,7 +258,7 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
         needsSetup?: boolean;
       }>;
     };
-    expect(tplBody.templates).toHaveLength(17);
+    expect(tplBody.templates).toHaveLength(25);
 
     const roleRes = await routes.request("/role-packs", {}, LOOPBACK);
     expect(roleRes.status).toBe(200);
