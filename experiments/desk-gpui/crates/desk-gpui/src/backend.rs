@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use desk_protocol::{
-    ApprovalDecider, ApprovalDecision, DeskClient, DeskConfig, DeskState, DiffResult, DiffScope,
-    DiscoveredDesk, Item, PtyBinding, PtyBindingStore, PtyClient, PtyEvent, RealtimeClient,
-    RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome,
-    StartSessionRequest, WhenBusy, discover_local_desk,
+    ApprovalDecider, ApprovalDecision, BotPatchRequest, BotRunSummary, BotSummary, DeskClient,
+    DeskConfig, DeskState, DiffResult, DiffScope, DiscoveredDesk, Item, PtyBinding,
+    PtyBindingStore, PtyClient, PtyEvent, RealtimeClient, RealtimeHandle, RealtimeNotice,
+    RuntimeResponse, SessionSnapshot, StartSessionOutcome, StartSessionRequest, WalkthroughGraph,
+    WhenBusy,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -16,6 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use crate::cli::Args;
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::NewSessionSubmit;
+use crate::server_host::{ManagedDeskServer, ServerLaunchOptions, ensure_local_desk_running};
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
 
 pub enum BackendMsg {
@@ -66,6 +68,19 @@ pub enum BackendMsg {
         generation: u64,
         result: Result<DiffResult, String>,
     },
+    SelectBot(String),
+    BotsLoaded {
+        estop: bool,
+        bots: Vec<BotSummary>,
+    },
+    BotScopeLoaded {
+        bot_id: String,
+        runs: Vec<BotRunSummary>,
+        walkthrough: Option<WalkthroughGraph>,
+    },
+    BotsBusy(bool),
+    BotsError(Option<String>),
+    BotsActionResult(Result<(), String>),
 }
 
 pub enum PtyCommand {
@@ -113,38 +128,61 @@ pub struct BackendController {
     client_slot: Arc<Mutex<Option<DeskClient>>>,
     binding_store_slot: Arc<Mutex<Option<PtyBindingStore>>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
+    managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
+    active_bot_slot: Arc<Mutex<Option<String>>>,
+}
+
+pub struct ConnectedDesk {
+    pub client: DeskClient,
+    pub auto_discovered: bool,
+    pub state_file: Option<PathBuf>,
+    pub home_label: String,
+    pub managed_server: Option<ManagedDeskServer>,
 }
 
 pub enum ResolvedConnection {
-    Connected {
-        client: DeskClient,
-        auto_discovered: bool,
-        state_file: Option<PathBuf>,
-        home_label: String,
-    },
-    DiscoveryFailed {
-        error: String,
-    },
+    Connected(Box<ConnectedDesk>),
+    DiscoveryFailed { error: String },
 }
 
-pub fn resolve_connection_sync(
-    runtime: &Runtime,
-    args: &Args,
-) -> Result<ResolvedConnection> {
+fn launch_options_from_args(args: &Args) -> ServerLaunchOptions {
+    ServerLaunchOptions {
+        home: args.home.clone(),
+        server_entry: args.server_entry.clone(),
+        node_bin: args.node_bin.clone(),
+        autostart: !args.no_autostart,
+    }
+}
+
+fn format_discovered_server_label(home_dir: &Path, managed_pid: Option<u32>) -> String {
+    match managed_pid {
+        Some(pid) => format!("standalone: {} (pid {pid})", home_dir.display()),
+        None => format!("auto: {}", home_dir.display()),
+    }
+}
+
+pub fn resolve_connection_sync(runtime: &Runtime, args: &Args) -> Result<ResolvedConnection> {
     let explicit_token = args.resolve_explicit_token()?;
     if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
         let config = DeskConfig::new(url, token)?;
         let client = DeskClient::new(config)?;
-        return Ok(ResolvedConnection::Connected {
+        return Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
             client,
             auto_discovered: false,
             state_file: args.state_file.clone(),
             home_label: url.clone(),
-        });
+            managed_server: None,
+        })));
     }
 
-    match runtime.block_on(discover_local_desk(args.home.as_deref())) {
-        Ok(discovered) => Ok(build_from_discovered(args, explicit_token, discovered)?),
+    let launch_opts = launch_options_from_args(args);
+    match runtime.block_on(ensure_local_desk_running(&launch_opts)) {
+        Ok((discovered, managed_server)) => Ok(build_from_discovered(
+            args,
+            explicit_token,
+            discovered,
+            managed_server,
+        )?),
         Err(err) => Ok(ResolvedConnection::DiscoveryFailed {
             error: err.to_string(),
         }),
@@ -155,6 +193,7 @@ fn build_from_discovered(
     args: &Args,
     explicit_token: Option<String>,
     discovered: DiscoveredDesk,
+    managed_server: Option<ManagedDeskServer>,
 ) -> Result<ResolvedConnection> {
     let config = match (&args.url, explicit_token) {
         (Some(url), Some(token)) => DeskConfig::new(url, &token)?,
@@ -168,17 +207,17 @@ fn build_from_discovered(
         .clone()
         .or(Some(discovered.default_state_file));
     let client = DeskClient::new(config)?;
-    let home_label = format!(
-        "auto: {} (pid {})",
-        discovered.home_dir.display(),
-        discovered.server_pid
+    let home_label = format_discovered_server_label(
+        &discovered.home_dir,
+        managed_server.as_ref().map(ManagedDeskServer::pid),
     );
-    Ok(ResolvedConnection::Connected {
+    Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
         client,
         auto_discovered: true,
         state_file,
         home_label,
-    })
+        managed_server,
+    })))
 }
 
 impl BackendController {
@@ -187,6 +226,8 @@ impl BackendController {
         let client_slot = Arc::new(Mutex::new(None));
         let binding_store_slot = Arc::new(Mutex::new(None));
         let realtime_slot = Arc::new(Mutex::new(None));
+        let managed_server_slot = Arc::new(Mutex::new(None));
+        let active_bot_slot = Arc::new(Mutex::new(None));
 
         spawn_pty_loop(
             &runtime,
@@ -203,7 +244,46 @@ impl BackendController {
             client_slot,
             binding_store_slot,
             realtime_slot,
+            managed_server_slot,
+            active_bot_slot,
         }
+    }
+
+    pub fn set_managed_server(&self, server: Option<ManagedDeskServer>) {
+        let prev = {
+            let mut guard = self
+                .managed_server_slot
+                .lock()
+                .expect("managed server slot");
+            std::mem::replace(&mut *guard, server)
+        };
+        if let Some(mut old) = prev {
+            old.shutdown();
+        }
+    }
+
+    pub fn shutdown_managed_server(&self) {
+        let managed = self
+            .managed_server_slot
+            .lock()
+            .expect("managed server slot")
+            .take();
+        if let Some(mut server) = managed {
+            server.shutdown();
+        }
+    }
+
+    pub fn current_base_url(&self) -> Option<String> {
+        let guard = self.client_slot.lock().expect("client slot");
+        let client = guard.as_ref()?;
+        Some(
+            client
+                .config()
+                .base_url()
+                .as_str()
+                .trim_end_matches('/')
+                .to_string(),
+        )
     }
 
     pub fn bind_store(&self, path: Option<&Path>) -> Result<()> {
@@ -216,7 +296,10 @@ impl BackendController {
     }
 
     pub fn binding_store(&self) -> Option<PtyBindingStore> {
-        self.binding_store_slot.lock().expect("binding store").clone()
+        self.binding_store_slot
+            .lock()
+            .expect("binding store")
+            .clone()
     }
 
     pub fn connect_client(&self, client: DeskClient) {
@@ -238,6 +321,7 @@ impl BackendController {
         let client_slot = self.client_slot.clone();
         let store_slot = self.binding_store_slot.clone();
         let rt_slot = self.realtime_slot.clone();
+        let managed_slot = self.managed_server_slot.clone();
 
         self.runtime.spawn(async move {
             let explicit_token = match args.resolve_explicit_token() {
@@ -249,41 +333,65 @@ impl BackendController {
                     return;
                 }
             };
-            match discover_local_desk(args.home.as_deref()).await {
-                Ok(discovered) => match build_from_discovered(&args, explicit_token, discovered) {
-                    Ok(ResolvedConnection::Connected {
+            let resolved = if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
+                DeskConfig::new(url, token)
+                    .and_then(DeskClient::new)
+                    .map(|client| {
+                        ResolvedConnection::Connected(Box::new(ConnectedDesk {
+                            client,
+                            auto_discovered: false,
+                            state_file: args.state_file.clone(),
+                            home_label: url.clone(),
+                            managed_server: None,
+                        }))
+                    })
+                    .map_err(anyhow::Error::new)
+            } else {
+                let launch_opts = launch_options_from_args(&args);
+                match ensure_local_desk_running(&launch_opts).await {
+                    Ok((discovered, managed_server)) => {
+                        build_from_discovered(&args, explicit_token, discovered, managed_server)
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            match resolved {
+                Ok(ResolvedConnection::Connected(conn)) => {
+                    let ConnectedDesk {
                         client,
                         auto_discovered,
                         state_file,
                         home_label,
-                    }) => {
-                        if let Some(p) = state_file
-                            && let Ok(store) = PtyBindingStore::new(p)
-                        {
-                            *store_slot.lock().expect("binding store") = Some(store);
-                        }
-                        *client_slot.lock().expect("client slot") = Some(client.clone());
-                        let old_rt = rt_slot.lock().expect("realtime slot").take();
-                        if let Some(prev) = old_rt {
-                            prev.shutdown().await;
-                        }
-                        let _ = tx
-                            .send(BackendMsg::ServerReady {
-                                auto_discovered,
-                                home_label,
-                            })
-                            .await;
-                        start_realtime_on(client, rt_slot, tx).await;
+                        managed_server,
+                    } = *conn;
+                    let prev_managed = {
+                        let mut guard = managed_slot.lock().expect("managed server slot");
+                        std::mem::replace(&mut *guard, managed_server)
+                    };
+                    if let Some(mut old) = prev_managed {
+                        let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                     }
-                    Ok(ResolvedConnection::DiscoveryFailed { error }) => {
-                        let _ = tx.send(BackendMsg::ServerDiscoveryFailed(error)).await;
+                    if let Some(p) = state_file
+                        && let Ok(store) = PtyBindingStore::new(p)
+                    {
+                        *store_slot.lock().expect("binding store") = Some(store);
                     }
-                    Err(err) => {
-                        let _ = tx
-                            .send(BackendMsg::ServerDiscoveryFailed(err.to_string()))
-                            .await;
+                    *client_slot.lock().expect("client slot") = Some(client.clone());
+                    let old_rt = rt_slot.lock().expect("realtime slot").take();
+                    if let Some(prev) = old_rt {
+                        prev.shutdown().await;
                     }
-                },
+                    let _ = tx
+                        .send(BackendMsg::ServerReady {
+                            auto_discovered,
+                            home_label,
+                        })
+                        .await;
+                    start_realtime_on(client, rt_slot, tx).await;
+                }
+                Ok(ResolvedConnection::DiscoveryFailed { error }) => {
+                    let _ = tx.send(BackendMsg::ServerDiscoveryFailed(error)).await;
+                }
                 Err(err) => {
                     let _ = tx
                         .send(BackendMsg::ServerDiscoveryFailed(err.to_string()))
@@ -485,6 +593,93 @@ impl BackendController {
         });
     }
 
+    pub fn refresh_bots(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await {
+                let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
+            }
+        });
+    }
+
+    pub fn load_bot_scope(&self, bot_id: String) {
+        *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = fetch_and_emit_bot_scope(&client, &bot_id, &tx).await {
+                let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
+            }
+        });
+    }
+
+    pub fn run_bot_prompt(&self, bot_id: String, prompt: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client.create_bot_run(&bot_id, &prompt, None).await {
+                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn toggle_bot_state(&self, bot_id: String, next_state: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let patch = BotPatchRequest {
+                state: Some(next_state),
+                ..Default::default()
+            };
+            let result = match client.patch_bot(&bot_id, &patch).await {
+                Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn toggle_bots_estop(&self, active: bool) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client.set_bots_estop(active).await {
+                Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
     pub fn shutdown(&self) {
         let _ = self.pty_cmd_tx.send(PtyCommand::Shutdown);
         if let Some(handle) = self.realtime_slot.lock().expect("realtime slot").take() {
@@ -492,6 +687,116 @@ impl BackendController {
                 handle.shutdown().await;
             });
         }
+        self.shutdown_managed_server();
+    }
+}
+
+impl Drop for BackendController {
+    fn drop(&mut self) {
+        self.shutdown_managed_server();
+    }
+}
+
+async fn fetch_and_emit_bots(
+    client: &DeskClient,
+    active_bot_slot: &Arc<Mutex<Option<String>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+) -> std::result::Result<(), String> {
+    let (status_res, bots_res) = tokio::join!(client.get_bots_status(), client.list_bots());
+    let status = status_res.map_err(|e| e.to_string())?;
+    let bots = bots_res.map_err(|e| e.to_string())?;
+
+    let target_bot_id = {
+        let mut slot = active_bot_slot.lock().expect("active bot slot");
+        let chosen = slot
+            .as_ref()
+            .filter(|id| bots.iter().any(|b| &b.bot_id == *id))
+            .cloned()
+            .or_else(|| {
+                bots.iter()
+                    .find(|b| b.is_primary())
+                    .map(|b| b.bot_id.clone())
+            })
+            .or_else(|| bots.first().map(|b| b.bot_id.clone()));
+        *slot = chosen.clone();
+        chosen
+    };
+
+    let _ = tx
+        .send(BackendMsg::BotsLoaded {
+            estop: status.estop,
+            bots,
+        })
+        .await;
+
+    if let Some(bot_id) = target_bot_id {
+        fetch_and_emit_bot_scope(client, &bot_id, tx).await?;
+    }
+    Ok(())
+}
+
+async fn fetch_and_emit_bot_scope(
+    client: &DeskClient,
+    bot_id: &str,
+    tx: &async_channel::Sender<BackendMsg>,
+) -> std::result::Result<(), String> {
+    let (runs_res, walkthrough_res) = tokio::join!(
+        client.list_bot_runs(bot_id),
+        client.get_bot_walkthrough(bot_id)
+    );
+    let runs = runs_res.map_err(|e| e.to_string())?;
+    let walkthrough = walkthrough_res.ok();
+    let _ = tx
+        .send(BackendMsg::BotScopeLoaded {
+            bot_id: bot_id.to_string(),
+            runs,
+            walkthrough,
+        })
+        .await;
+    Ok(())
+}
+
+pub fn is_allowed_local_browser_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let rest = if let Some(after) = trimmed.strip_prefix("http://127.0.0.1:") {
+        after
+    } else if let Some(after) = trimmed.strip_prefix("http://localhost:") {
+        after
+    } else {
+        return false;
+    };
+    let authority_tail = match rest.find(['/', '?', '#']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    if authority_tail.is_empty() || !authority_tail.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(authority_tail.parse::<u16>(), Ok(port) if port > 0)
+}
+
+pub fn open_in_browser(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !is_allowed_local_browser_url(trimmed) {
+        bail!("refusing to open non-local URL in browser");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|err| anyhow::anyhow!("failed to open browser: {err}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!("open_in_browser is only supported on macOS");
     }
 }
 
@@ -529,7 +834,11 @@ async fn start_realtime_on(
             });
             while state_rx.changed().await.is_ok() {
                 let next = state_rx.borrow().clone();
-                if tx.send(BackendMsg::StateUpdated(Box::new(next))).await.is_err() {
+                if tx
+                    .send(BackendMsg::StateUpdated(Box::new(next)))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -626,12 +935,20 @@ fn spawn_pty_loop(
                     let store_ref = binding_store_slot.clone();
                     let tx_ref = ui_tx.clone();
                     tokio::spawn(async move {
-                        let _ = tx_ref.send(BackendMsg::PtyConnecting { tab_id, attach_gen }).await;
-                        let (cols, rows) =
-                            dims_ref.lock().await.get(&tab_id).copied().unwrap_or((100, 30));
+                        let _ = tx_ref
+                            .send(BackendMsg::PtyConnecting { tab_id, attach_gen })
+                            .await;
+                        let (cols, rows) = dims_ref
+                            .lock()
+                            .await
+                            .get(&tab_id)
+                            .copied()
+                            .unwrap_or((100, 30));
                         match PtyClient::attach_existing(&client, &pty_id, cols, rows).await {
                             Ok((pty, rx)) => {
-                                if latest_gens_ref.lock().await.get(&tab_id).copied() != Some(attach_gen) {
+                                if latest_gens_ref.lock().await.get(&tab_id).copied()
+                                    != Some(attach_gen)
+                                {
                                     pty.detach().await;
                                     return;
                                 }
@@ -653,7 +970,9 @@ fn spawn_pty_loop(
                                 forward_pty_events(tab_id, attach_gen, rx, tx_ref, done_tx);
                             }
                             Err(err) => {
-                                if latest_gens_ref.lock().await.get(&tab_id).copied() == Some(attach_gen) {
+                                if latest_gens_ref.lock().await.get(&tab_id).copied()
+                                    == Some(attach_gen)
+                                {
                                     let _ = tx_ref
                                         .send(BackendMsg::PtyAttachFailed {
                                             tab_id,
@@ -695,13 +1014,21 @@ fn spawn_pty_loop(
                     let store_ref = binding_store_slot.clone();
                     let tx_ref = ui_tx.clone();
                     tokio::spawn(async move {
-                        let _ = tx_ref.send(BackendMsg::PtyConnecting { tab_id, attach_gen }).await;
-                        let (cols, rows) =
-                            dims_ref.lock().await.get(&tab_id).copied().unwrap_or((100, 30));
+                        let _ = tx_ref
+                            .send(BackendMsg::PtyConnecting { tab_id, attach_gen })
+                            .await;
+                        let (cols, rows) = dims_ref
+                            .lock()
+                            .await
+                            .get(&tab_id)
+                            .copied()
+                            .unwrap_or((100, 30));
                         match PtyClient::open_new(&client, session_id.as_deref(), cols, rows).await
                         {
                             Ok((pty, rx)) => {
-                                if latest_gens_ref.lock().await.get(&tab_id).copied() != Some(attach_gen) {
+                                if latest_gens_ref.lock().await.get(&tab_id).copied()
+                                    != Some(attach_gen)
+                                {
                                     pty.detach().await;
                                     return;
                                 }
@@ -723,7 +1050,9 @@ fn spawn_pty_loop(
                                 forward_pty_events(tab_id, attach_gen, rx, tx_ref, done_tx);
                             }
                             Err(err) => {
-                                if latest_gens_ref.lock().await.get(&tab_id).copied() == Some(attach_gen) {
+                                if latest_gens_ref.lock().await.get(&tab_id).copied()
+                                    == Some(attach_gen)
+                                {
                                     let _ = tx_ref
                                         .send(BackendMsg::PtyAttachFailed {
                                             tab_id,
@@ -793,10 +1122,7 @@ fn spawn_pty_loop(
                             let _ = store.remove(slot);
                         }
                         let _ = tx_ref
-                            .send(BackendMsg::PtyKillCompleted {
-                                tab_id,
-                                error,
-                            })
+                            .send(BackendMsg::PtyKillCompleted { tab_id, error })
                             .await;
                     });
                 }
@@ -850,15 +1176,17 @@ fn forward_pty_events(
         while let Some(event) = rx.recv().await {
             let is_terminal = matches!(event, PtyEvent::Exited { .. } | PtyEvent::Closed);
             if ui_tx
-                .send(BackendMsg::PtyEvent { tab_id, attach_gen, event })
+                .send(BackendMsg::PtyEvent {
+                    tab_id,
+                    attach_gen,
+                    event,
+                })
                 .await
                 .is_err()
             {
                 break;
             }
-            if is_terminal
-                && let Some(tx) = done.take()
-            {
+            if is_terminal && let Some(tx) = done.take() {
                 let _ = tx.send(());
             }
         }
@@ -906,15 +1234,8 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
 }
 
 fn item_to_view(rec: &desk_protocol::ItemRecord) -> ThreadItemView {
-    let status = rec
-        .item
-        .status()
-        .map(|s| format!("{s:?}").to_lowercase());
-    let id = rec
-        .item
-        .id()
-        .unwrap_or("item")
-        .to_string();
+    let status = rec.item.status().map(|s| format!("{s:?}").to_lowercase());
+    let id = rec.item.id().unwrap_or("item").to_string();
 
     match &rec.item {
         Item::UserMessage(u) => ThreadItemView {
@@ -982,5 +1303,46 @@ fn item_to_view(rec: &desk_protocol::ItemRecord) -> ThreadItemView {
             body: v.to_string(),
             meta: status,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_only_loopback_http_urls_for_browser() {
+        assert!(is_allowed_local_browser_url("http://127.0.0.1:4317"));
+        assert!(is_allowed_local_browser_url("http://127.0.0.1:4317/bots"));
+        assert!(is_allowed_local_browser_url(
+            "http://localhost:4317/bots?tab=runs"
+        ));
+
+        assert!(!is_allowed_local_browser_url("https://127.0.0.1:4317"));
+        assert!(!is_allowed_local_browser_url(
+            "http://localhost:4317@evil.com/bots"
+        ));
+        assert!(!is_allowed_local_browser_url(
+            "http://example.com:4317/bots"
+        ));
+        assert!(!is_allowed_local_browser_url("file:///etc/passwd"));
+        assert!(!is_allowed_local_browser_url("http://127.0.0.1:0/bots"));
+        assert!(!is_allowed_local_browser_url(
+            "http://127.0.0.1:4317/bots\nfoo"
+        ));
+        assert!(open_in_browser("https://example.com").is_err());
+    }
+
+    #[test]
+    fn formats_standalone_and_auto_server_labels() {
+        let home = Path::new("/tmp/agentflow-desk");
+        assert_eq!(
+            format_discovered_server_label(home, Some(4242)),
+            "standalone: /tmp/agentflow-desk (pid 4242)"
+        );
+        assert_eq!(
+            format_discovered_server_label(home, None),
+            "auto: /tmp/agentflow-desk"
+        );
     }
 }

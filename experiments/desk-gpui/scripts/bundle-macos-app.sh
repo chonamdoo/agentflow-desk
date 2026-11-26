@@ -14,6 +14,20 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 CLI_DIR="$REPO_ROOT/app/apps/cli"
 CLI_DIST_DIR="$CLI_DIR/dist"
 DESK_SERVER_DIR="$RESOURCES_DIR/desk-server"
+PRIMARY_REPO_ROOT=""
+if command -v git >/dev/null 2>&1; then
+  GIT_COMMON_DIR="$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [ -n "$GIT_COMMON_DIR" ]; then
+    case "$GIT_COMMON_DIR" in
+      /*) GIT_COMMON_ABS="$GIT_COMMON_DIR" ;;
+      *) GIT_COMMON_ABS="$REPO_ROOT/$GIT_COMMON_DIR" ;;
+    esac
+    CANDIDATE_PRIMARY="$(CDPATH= cd -- "$GIT_COMMON_ABS/.." 2>/dev/null && pwd || true)"
+    if [ -n "$CANDIDATE_PRIMARY" ] && [ "$CANDIDATE_PRIMARY" != "$REPO_ROOT" ]; then
+      PRIMARY_REPO_ROOT="$CANDIDATE_PRIMARY"
+    fi
+  fi
+fi
 
 cargo build --release --manifest-path "$MANIFEST"
 
@@ -157,6 +171,11 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+if [ ! -f "$CLI_DIST_DIR/cli.js" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -f "$PRIMARY_REPO_ROOT/app/apps/cli/dist/cli.js" ]; then
+  CLI_DIR="$PRIMARY_REPO_ROOT/app/apps/cli"
+  CLI_DIST_DIR="$CLI_DIR/dist"
+fi
+
 if [ ! -f "$CLI_DIST_DIR/cli.js" ]; then
   if [ -d "$REPO_ROOT/app/node_modules" ] && command -v pnpm >/dev/null 2>&1; then
     echo "Building standalone Desk server in $CLI_DIR..."
@@ -208,9 +227,11 @@ PKG
   for candidate_nm in \
     "$REPO_ROOT/app/apps/desktop/release/mac-arm64/AgentFlow.app/Contents/Resources/app/node_modules" \
     "$REPO_ROOT/app/apps/desktop/release/mac/AgentFlow.app/Contents/Resources/app/node_modules" \
+    "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/app/apps/desktop/release/mac-arm64/AgentFlow.app/Contents/Resources/app/node_modules}" \
+    "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/app/apps/desktop/release/mac/AgentFlow.app/Contents/Resources/app/node_modules}" \
     "/Applications/AgentFlow.app/Contents/Resources/app/node_modules"
   do
-    if [ -d "$candidate_nm/@napi-rs/keyring" ] && [ -d "$candidate_nm/node-pty" ] && [ -d "$candidate_nm/playwright-core" ]; then
+    if [ -n "$candidate_nm" ] && [ -d "$candidate_nm/@napi-rs/keyring" ] && [ -d "$candidate_nm/node-pty" ] && [ -d "$candidate_nm/playwright-core" ]; then
       PREBUILT_NM="$candidate_nm"
       break
     fi
@@ -236,10 +257,13 @@ AF_SRC=""
 for candidate_af in \
   "$REPO_ROOT/app/apps/desktop/release/mac-arm64/AgentFlow.app/Contents/Resources/bin/af" \
   "$REPO_ROOT/app/apps/desktop/release/mac/AgentFlow.app/Contents/Resources/bin/af" \
+  "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/app/apps/desktop/release/mac-arm64/AgentFlow.app/Contents/Resources/bin/af}" \
+  "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/app/apps/desktop/release/mac/AgentFlow.app/Contents/Resources/bin/af}" \
   "/Applications/AgentFlow.app/Contents/Resources/bin/af" \
-  "$REPO_ROOT/vendor/af/$ARCH_KEY/af"
+  "$REPO_ROOT/vendor/af/$ARCH_KEY/af" \
+  "${PRIMARY_REPO_ROOT:+$PRIMARY_REPO_ROOT/vendor/af/$ARCH_KEY/af}"
 do
-  if [ -f "$candidate_af" ] && [ -x "$candidate_af" ]; then
+  if [ -n "$candidate_af" ] && [ -f "$candidate_af" ] && [ -x "$candidate_af" ]; then
     AF_SRC="$candidate_af"
     break
   fi
