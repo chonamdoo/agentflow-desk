@@ -1,8 +1,10 @@
+import { useI18n } from "@/lib/i18n";
 import { formatCombo, SHORTCUTS } from "@/lib/shortcuts";
 
 const GROUPS = ["General", "Navigation", "Panels", "Composer"] as const;
 
 export function SettingsShortcuts() {
+  const { t } = useI18n();
   return (
     <div className="space-y-6" data-testid="settings-shortcuts">
       <div className="grid gap-6 sm:grid-cols-2">
@@ -10,21 +12,23 @@ export function SettingsShortcuts() {
           const items = SHORTCUTS.filter((shortcut) => shortcut.group === group);
           return (
             <section key={group} className="min-w-0">
-              <h2 className="t-3xs caps ink4 mb-2.5 px-1">{group}</h2>
+              <h2 className="t-3xs caps ink4 mb-2.5 px-1">{t(`shortcuts.group.${group}`)}</h2>
               <div className="lst">
                 <table className="dt">
                   <thead>
                     <tr>
-                      <th scope="col">Action</th>
+                      <th scope="col">{t("shortcuts.colAction")}</th>
                       <th scope="col" className="text-right">
-                        Shortcut
+                        {t("shortcuts.colShortcut")}
                       </th>
                     </tr>
                   </thead>
                   <tbody>
                     {items.map((item) => (
                       <tr key={item.id}>
-                        <td className="!whitespace-normal text-foreground/90">{item.label}</td>
+                        <td className="!whitespace-normal text-foreground/90">
+                          {t(`shortcuts.item.${item.id}`)}
+                        </td>
                         <td className="num">
                           <span className="inline-flex items-center justify-end gap-1">
                             {formatCombo(item.combo)
@@ -45,10 +49,7 @@ export function SettingsShortcuts() {
           );
         })}
       </div>
-      <p className="t-2xs ink3">
-        Every approval can be decided without a mouse. Focus order: status badge → verified summary
-        → narrowest-scope option first.
-      </p>
+      <p className="t-2xs ink3">{t("shortcuts.footnote")}</p>
     </div>
   );
 }

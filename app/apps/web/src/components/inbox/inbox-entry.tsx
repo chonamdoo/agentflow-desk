@@ -18,6 +18,7 @@ import type { KeyValueItem } from "@/components/ui/card";
 import type { DsIconName } from "@/components/ui/ds-icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ago } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { isAfInboxItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
@@ -222,6 +223,7 @@ export function InboxEntry({
   onSelect?: () => void;
 }) {
   const project = useProject(item.projectId);
+  const { t } = useI18n();
   const resolved = item.status !== "open";
   const isAfItem = isAfInboxItem(item);
   const mirrors = item.kind === "approval" || item.kind === "question";
@@ -232,7 +234,7 @@ export function InboxEntry({
       ? [
           {
             key: "pr",
-            label: "Pull request",
+            label: t("inbox.pullRequest"),
             value: <span className="mono">#{item.pr.number}</span>,
           },
         ]
@@ -241,7 +243,7 @@ export function InboxEntry({
       ? [
           {
             key: "issue",
-            label: "Issue",
+            label: t("inbox.kvIssue"),
             value: <span className="mono">#{item.issue.number}</span>,
           },
         ]
@@ -268,16 +270,16 @@ export function InboxEntry({
       <div className="mb-1.5 flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
         <BotCharacter state={kindMeta.botState} silhouette={kindMeta.silhouette} size={18} />
         {project && <ProjectTile project={project} />}
-        <span className="font-medium text-foreground/80">{project?.name ?? "Global"}</span>
+        <span className="font-medium text-foreground/80">{project?.name ?? t("inbox.global")}</span>
         <span className="text-muted-foreground/40">·</span>
         <span className="tabular-nums">{ago(item.createdAt)}</span>
         <Badge tone={kindMeta.tone} icon={kindMeta.icon}>
           {kindMeta.label}
         </Badge>
         <span className="badge plain" style={{ "--tone": "var(--idle)" } as React.CSSProperties}>
-          {isAfItem ? "af · computed" : "notice"}
+          {isAfItem ? t("inbox.badgeAf") : t("inbox.badgeNotice")}
         </span>
-        {item.priority === "high" && <Badge tone="failed">high</Badge>}
+        {item.priority === "high" && <Badge tone="failed">{t("inbox.high")}</Badge>}
         <span className="ml-auto flex items-center gap-2">
           {item.issue && (
             <button
@@ -310,7 +312,7 @@ export function InboxEntry({
               onClick={(e) => e.stopPropagation()}
               className="flex items-center gap-0.5 hover:text-foreground"
             >
-              Session <ArrowUpRight className="size-3" />
+              {t("inbox.sessionLink")} <ArrowUpRight className="size-3" />
             </Link>
           )}
         </span>
@@ -327,7 +329,7 @@ export function InboxEntry({
         <div className="space-y-2.5 rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 py-3.5 shadow-[var(--lift-1,0_1px_2px_oklch(0_0_0/22%)),inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
           <h3 className="text-[14px] font-semibold tracking-tight text-foreground">{item.title}</h3>
           {verifiedRows.length > 0 && (
-            <AuthoritySummary heading="Verified metadata · ledger" items={verifiedRows} />
+            <AuthoritySummary heading={t("inbox.verifiedMetadata")} items={verifiedRows} />
           )}
           {item.body &&
             (item.kind === "setup_change" ? (
@@ -336,7 +338,7 @@ export function InboxEntry({
               </div>
             ) : item.kind === "message" ? (
               <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
-                <span className="bh">Agent report · unverified</span>
+                <span className="bh">{t("inbox.agentReportUnverified")}</span>
                 <p className="m-0 whitespace-pre-wrap break-words">{item.body}</p>
               </div>
             ) : (
@@ -352,7 +354,7 @@ export function InboxEntry({
           )}
           {resolved && (
             <p className="text-2xs font-medium text-[var(--done,var(--status-done))]">
-              Resolved {item.resolvedAt ? ago(item.resolvedAt) : ""}
+              {t("inbox.resolved", { ago: item.resolvedAt ? ago(item.resolvedAt) : "" }).trim()}
               {settledNote(item) && ` · ${settledNote(item)}`}
             </p>
           )}

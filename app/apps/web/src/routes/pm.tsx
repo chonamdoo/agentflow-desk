@@ -3,19 +3,22 @@ import { ReadOnlyBadge } from "@/components/orchestration/role-badge";
 import { RoleChat } from "@/components/orchestration/role-chat";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { BotCharacter } from "@/components/ui/design-system";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useProject } from "@/lib/queries";
 import { SuggestionGrid } from "./home";
 
-const suggestions = [
-  { icon: ListTodo, text: "What's running in this project right now?" },
-  { icon: CircleDot, text: "Triage the open issues and tell me which are ready" },
-  { icon: GitPullRequest, text: "Which pull requests need attention?" },
-  { icon: Workflow, text: "Plan the next piece of work and start an agent on it" },
+const suggestionKeys: { icon: typeof ListTodo; key: MessageKey }[] = [
+  { icon: ListTodo, key: "pm.suggestion1" },
+  { icon: CircleDot, key: "pm.suggestion2" },
+  { icon: GitPullRequest, key: "pm.suggestion3" },
+  { icon: Workflow, key: "pm.suggestion4" },
 ];
 
 export function PmPage({ projectId }: { projectId: string }) {
   const project = useProject(projectId);
+  const { t } = useI18n();
   if (!project) return null;
+  const suggestions = suggestionKeys.map((s) => ({ icon: s.icon, text: t(s.key) }));
   return (
     <RoleChat
       kind="pm"
@@ -43,11 +46,10 @@ export function PmPage({ projectId }: { projectId: string }) {
             <ReadOnlyBadge />
           </div>
           <h2 className="text-[28px] font-semibold leading-tight tracking-[-0.03em] text-[var(--fg,var(--foreground))]">
-            {project.name} PM
+            {t("pm.title", { name: project.name })}
           </h2>
           <p className="mt-2.5 max-w-md text-center text-sm leading-relaxed text-[var(--fg3,var(--muted-foreground))]">
-            The project manager sees everything running in {project.name}, triages issues and starts
-            agent sessions. It works read-only; agents make the changes.
+            {t("pm.subtitle", { name: project.name })}
           </p>
           <SuggestionGrid draftKey={draftKey} items={suggestions} />
         </div>

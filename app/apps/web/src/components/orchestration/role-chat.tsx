@@ -15,6 +15,7 @@ import { ThreadView } from "@/components/thread/thread-view";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import type { OrchestrationRole } from "@/lib/api/feature-apis";
+import { useI18n } from "@/lib/i18n";
 import { useProject, useSnapshotData } from "@/lib/queries";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { ReadOnlyBadge, RoleBadge } from "./role-badge";
@@ -62,6 +63,7 @@ export function StartComposer({
 }) {
   const client = useClient();
   const project = useProject(projectId);
+  const { t } = useI18n();
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
   const { setText, clear } = useComposerStore.getState();
@@ -71,7 +73,7 @@ export function StartComposer({
     onMutate: () => clear(key),
     onError: (e, input) => {
       setText(key, input.text);
-      toast.error("Message not sent", { description: e.message });
+      toast.error(t("role.sendError"), { description: e.message });
     },
   });
   const canSend = canSendDraft(draft);
@@ -90,7 +92,9 @@ export function StartComposer({
       }}
       options={
         <span className="px-2 text-2xs text-muted-foreground">
-          The first message starts the {role === "orchestrator" ? "orchestrator" : "PM"}.
+          {t("role.firstMessageStarts", {
+            role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
+          })}
         </span>
       }
       footer={
@@ -101,8 +105,10 @@ export function StartComposer({
           <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
             <Lock className="size-2.5" />
             {role === "orchestrator"
-              ? "Read-only · No worktree"
-              : `Read-only · ${project?.name ?? "Project"}`}
+              ? t("role.readonlyNoWorktree")
+              : t("role.readonlyProject", {
+                  project: project?.name ?? t("role.projectFallback"),
+                })}
           </span>
         </div>
       }
@@ -112,7 +118,7 @@ export function StartComposer({
         className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
         onClick={submit}
         disabled={!canSend || send.isPending}
-        aria-label="Send"
+        aria-label={t("role.send")}
       >
         <ArrowUp />
       </Button>
@@ -137,6 +143,7 @@ export function RoleChat({
 }) {
   const session = useRoleSession(role, projectId);
   const project = useProject(projectId);
+  const { t } = useI18n();
   if (session) return <ThreadView sessionId={session.id} empty={empty(session.id)} />;
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="role-chat-start">
@@ -145,11 +152,11 @@ export function RoleChat({
         <RoleBadge role={role} />
         <h1 className="truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
           {role === "orchestrator"
-            ? "Orchestrator"
-            : `${project?.name ?? "Project"} · Project manager`}
+            ? t("role.orchestrator")
+            : t("role.projectPmTitle", { project: project?.name ?? t("role.projectFallback") })}
         </h1>
         <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
-          Not started
+          {t("role.notStarted")}
         </span>
         <ReadOnlyBadge className="ml-auto" />
       </header>

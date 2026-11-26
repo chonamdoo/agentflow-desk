@@ -8,6 +8,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { useClient } from "@/lib/api";
+import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
@@ -23,7 +24,7 @@ export function useSettings(): { settings: Settings; update: (patch: SettingsPat
     onSuccess: (next) => {
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => (s ? { ...s, settings: next } : s));
     },
-    onError: (e) => toast.error("Setting not saved", { description: e.message }),
+    onError: (e) => toast.error(t("settings.saveError"), { description: e.message }),
   });
   return { settings, update: (patch) => m.mutate(patch) };
 }
@@ -79,13 +80,15 @@ export function Segmented<T extends string>({
   value,
   options,
   onChange,
+  testId,
 }: {
   value: T;
   options: { value: T; label: string; disabled?: boolean; title?: string }[];
   onChange: (v: T) => void;
+  testId?: string;
 }) {
   return (
-    <div className="seg">
+    <div className="seg" data-testid={testId}>
       {options.map((o) => (
         <button
           key={o.value}

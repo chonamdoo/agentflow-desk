@@ -8,6 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useI18n } from "@/lib/i18n";
 import { formatCombo, isTyping, matchesCombo, SHORTCUTS, type ShortcutId } from "@/lib/shortcuts";
 import { useComposerStore } from "@/stores/composer";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
@@ -61,6 +62,7 @@ export function useGlobalShortcuts() {
 
 /** A grouped list of shortcuts, used by the dialog and Settings. */
 export function ShortcutList() {
+  const { t } = useI18n();
   const groups = ["General", "Navigation", "Panels", "Composer"] as const;
   return (
     <div className="space-y-4">
@@ -68,7 +70,7 @@ export function ShortcutList() {
         {groups.map((g) => (
           <div key={g}>
             <div className="mb-1.5 font-mono text-3xs font-semibold tracking-[0.085em] text-muted-foreground uppercase">
-              {g}
+              {t(`shortcuts.group.${g}`)}
             </div>
             <div className="divide-y divide-[var(--line,var(--border))] rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
               {SHORTCUTS.filter((s) => s.group === g).map((s) => (
@@ -76,7 +78,7 @@ export function ShortcutList() {
                   key={s.id}
                   className="flex items-center justify-between gap-2 px-3 py-2 text-[12.5px]"
                 >
-                  <span className="text-foreground/90">{s.label}</span>
+                  <span className="text-foreground/90">{t(`shortcuts.item.${s.id}`)}</span>
                   <Hotkey keys={formatCombo(s.combo)} />
                 </div>
               ))}
@@ -84,10 +86,7 @@ export function ShortcutList() {
           </div>
         ))}
       </div>
-      <p className="text-2xs text-muted-foreground">
-        Every approval can be decided without a mouse. Focus order: status badge → verified summary
-        → narrowest-scope option first.
-      </p>
+      <p className="text-2xs text-muted-foreground">{t("shortcuts.footnote")}</p>
     </div>
   );
 }
@@ -95,12 +94,13 @@ export function ShortcutList() {
 export function ShortcutsDialog() {
   const open = useUiStore((s) => s.shortcutsOpen);
   const setOpen = useUiStore((s) => s.setShortcutsOpen);
+  const { t } = useI18n();
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl">
         <DialogHeader>
-          <DialogTitle>Keyboard shortcuts</DialogTitle>
-          <DialogDescription>Everything important is one keystroke away.</DialogDescription>
+          <DialogTitle>{t("shortcuts.title")}</DialogTitle>
+          <DialogDescription>{t("shortcuts.description")}</DialogDescription>
         </DialogHeader>
         <ShortcutList />
       </DialogContent>

@@ -9,6 +9,7 @@ import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { EVERYDAY_LENS_OPTIONS, EVERYDAY_MODE_OPTIONS, everydayLensLabel } from "@/lib/everyday";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
@@ -16,6 +17,7 @@ export function ThinkPage() {
   const client = useClient();
   const navigate = useNavigate();
   const { data } = useSnapshot();
+  const { t } = useI18n();
   const [sessionMode, setSessionMode] = useState<Exclude<SessionMode, "code">>("ideation");
   const [lens, setLens] = useState<EverydayLens>("free_brainstorm");
   const [prompt, setPrompt] = useState("");
@@ -40,7 +42,7 @@ export function ThinkPage() {
       }
     },
     onError: (error) => {
-      toast.error("Couldn't start thinking session", {
+      toast.error(t("think.startError"), {
         description: error instanceof Error ? error.message : String(error),
       });
     },
@@ -60,16 +62,16 @@ export function ThinkPage() {
         <MobileNavButton />
         <Lightbulb className="size-4 text-[var(--fg2,var(--foreground))]" />
         <h1 className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
-          Think / Ideas
+          {t("think.title")}
         </h1>
         <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
-          No repository required
+          {t("think.noRepo")}
         </span>
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-8">
         <div className="mx-auto flex w-full max-w-[736px] flex-col gap-5">
-          <div className="seg w-fit" role="tablist" aria-label="Session mode">
+          <div className="seg w-fit" role="tablist" aria-label={t("think.modeAria")}>
             {EVERYDAY_MODE_OPTIONS.map((option) => (
               <button
                 key={option.id}
@@ -91,7 +93,10 @@ export function ThinkPage() {
           </div>
 
           <div className="flex flex-col gap-2">
-            <fieldset className="flex flex-wrap gap-1.5 border-0 p-0" aria-label="Thinking lens">
+            <fieldset
+              className="flex flex-wrap gap-1.5 border-0 p-0"
+              aria-label={t("think.lensAria")}
+            >
               {EVERYDAY_LENS_OPTIONS.map((option) => (
                 <button
                   key={option.id}
@@ -138,14 +143,14 @@ export function ThinkPage() {
                   submit();
                 }
               }}
-              placeholder="What are you thinking through?"
+              placeholder={t("think.placeholder")}
               rows={4}
               data-testid="everyday-prompt-input"
               className="w-full resize-none bg-transparent text-sm text-[var(--fg,var(--foreground))] outline-none placeholder:text-[var(--fg4,var(--muted-foreground))]"
             />
             <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--line,var(--border))] pt-3">
               <span className="text-2xs text-[var(--fg3,var(--muted-foreground))]">
-                Isolated scratch workspace · Read-only default
+                {t("think.workspaceNote")}
               </span>
               <Button
                 size="sm"
@@ -154,15 +159,15 @@ export function ThinkPage() {
                 data-testid="everyday-start-button"
                 className="gap-1.5 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               >
-                Start <ArrowUp className="size-3.5" />
+                {t("think.start")} <ArrowUp className="size-3.5" />
               </Button>
             </div>
           </div>
 
           {threads.length > 0 && (
-            <section className="flex flex-col gap-2.5" aria-label="Recent thinking threads">
+            <section className="flex flex-col gap-2.5" aria-label={t("think.recentAria")}>
               <h2 className="text-3xs font-medium tracking-[0.06em] text-[var(--fg3,var(--muted-foreground))] uppercase">
-                Recent threads
+                {t("think.recentTitle")}
               </h2>
               <div className="lst divide-y divide-[var(--line,var(--border))] overflow-hidden rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
                 {threads.slice(0, 12).map((session) => (

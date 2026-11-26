@@ -32,6 +32,7 @@ import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { copyWithFeedback } from "@/lib/copy";
 import { ago } from "@/lib/format";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { NETWORK_KEY, NetworkPassword } from "./network-password";
@@ -111,24 +112,24 @@ function tailscaleStateStyle(state: TailscaleServeState): {
   }
 }
 
-const TAILSCALE_STATE_LABEL: Record<TailscaleServeState, string> = {
-  disabled: "Off",
-  checking: "Checking…",
-  serve_ready: "Ready",
-  pairing_open: "Pairing open",
-  paired_active: "Paired",
-  degraded: "Degraded",
+const TAILSCALE_STATE_KEY: Record<TailscaleServeState, MessageKey> = {
+  disabled: "settings.network.tsState.disabled",
+  checking: "settings.network.tsState.checking",
+  serve_ready: "settings.network.tsState.serve_ready",
+  pairing_open: "settings.network.tsState.pairing_open",
+  paired_active: "settings.network.tsState.paired_active",
+  degraded: "settings.network.tsState.degraded",
 };
 
-const TAILSCALE_SCOPE_LABEL: Record<MobileScope, string> = {
-  "mobile:standard": "Standard access",
-  "mobile:readonly": "Read-only",
+const TAILSCALE_SCOPE_KEY: Record<MobileScope, MessageKey> = {
+  "mobile:standard": "settings.network.tsScopeStandard",
+  "mobile:readonly": "settings.network.tsScopeReadonly",
 };
 
-const KIND_LABEL: Record<NetworkAddress["kind"], string> = {
-  local: "This computer",
-  lan: "Local network",
-  vpn: "VPN",
+const KIND_KEY: Record<NetworkAddress["kind"], MessageKey> = {
+  local: "settings.network.kindLocal",
+  lan: "settings.network.kindLan",
+  vpn: "settings.network.kindVpn",
 };
 
 /** "iPhone · Safari" from a user agent; good enough to tell your devices apart. */
@@ -162,7 +163,9 @@ export function deviceName(userAgent: string): string {
 }
 
 function AddressCard({ address, live }: { address: NetworkAddress; live: boolean }) {
+  const { t } = useI18n();
   const scannable = address.kind !== "local";
+  const kindLabel = t(KIND_KEY[address.kind]);
   return (
     <div
       className={cn("card flex flex-col gap-2.5 p-3.5", !live && "opacity-60")}
@@ -170,22 +173,20 @@ function AddressCard({ address, live }: { address: NetworkAddress; live: boolean
     >
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="chip t-3xs py-px px-2">{KIND_LABEL[address.kind]}</span>
-          {address.label !== KIND_LABEL[address.kind] && (
-            <span className="t-2xs ink3">{address.label}</span>
-          )}
+          <span className="chip t-3xs py-px px-2">{kindLabel}</span>
+          {address.label !== kindLabel && <span className="t-2xs ink3">{address.label}</span>}
         </div>
         <button
           type="button"
           className="mono mt-2 flex max-w-full items-center gap-1.5 text-[12px] text-muted-foreground hover:text-foreground pointer-coarse:min-h-10"
-          onClick={() => void copyWithFeedback(address.url, "Address copied")}
-          title="Copy address"
+          onClick={() => void copyWithFeedback(address.url, t("settings.network.addressCopied"))}
+          title={t("settings.network.copyAddress")}
         >
           <span className="truncate">{address.url}</span>
           <Copy className="size-3 shrink-0" />
         </button>
         {address.kind === "local" && (
-          <p className="t-3xs ink4 mt-1.5">Only works on this computer.</p>
+          <p className="t-3xs ink4 mt-1.5">{t("settings.network.onlyThisComputer")}</p>
         )}
       </div>
       {scannable && (
@@ -210,6 +211,7 @@ function DeviceRow({
   onSignOut: () => void;
   pending: boolean;
 }) {
+  const { t } = useI18n();
   const mobile = /iphone|ipad|android/i.test(device.label);
   const Icon = mobile ? Smartphone : Monitor;
   return (
@@ -223,17 +225,20 @@ function DeviceRow({
           <span className="truncate">{deviceName(device.label)}</span>
           {device.current && (
             <span className="shrink-0 rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2 py-px text-3xs font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]">
-              This device
+              {t("settings.network.thisDevice")}
             </span>
           )}
         </div>
         <div className="truncate text-2xs text-muted-foreground">
-          {device.address ?? "Unknown address"} · seen {ago(device.lastSeenAt)} · signed in{" "}
-          {ago(device.createdAt)}
+          {t("settings.network.deviceMeta", {
+            address: device.address ?? t("settings.network.unknownAddress"),
+            seen: ago(device.lastSeenAt),
+            created: ago(device.createdAt),
+          })}
         </div>
       </div>
       <Button size="sm" variant="outline" onClick={onSignOut} disabled={pending}>
-        <LogOut /> Sign out
+        <LogOut /> {t("settings.network.signOut")}
       </Button>
     </div>
   );
@@ -252,6 +257,7 @@ function TailscaleMobileSection({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const serverVersion = useSnapshotData((s) => s.serverVersion, CODEDEN_VERSION);
   const [scope, setScope] = useState<MobileScope>("mobile:standard");
   const [pairing, setPairing] = useState<TailscalePairResponse | null>(null);
@@ -280,10 +286,10 @@ function TailscaleMobileSection({
       applyTailscale(next);
       if (!next.enabled) setPairing(null);
       toast.success(
-        next.enabled ? "Tailscale mobile pairing is on" : "Tailscale mobile pairing is off",
+        next.enabled ? t("settings.network.tsOnToast") : t("settings.network.tsOffToast"),
       );
     },
-    onError: (e) => toast.error("Tailscale mobile not changed", { description: e.message }),
+    onError: (e) => toast.error(t("settings.network.tsChangeError"), { description: e.message }),
   });
 
   const createPairing = useMutation({
@@ -292,22 +298,22 @@ function TailscaleMobileSection({
     onSuccess: (res) => {
       setPairing(res);
       void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
-      toast.success("Pairing QR generated (valid for 2 minutes)");
+      toast.success(t("settings.network.tsQrToast"));
     },
-    onError: (e) => toast.error("Could not generate pairing QR", { description: e.message }),
+    onError: (e) => toast.error(t("settings.network.tsQrError"), { description: e.message }),
   });
 
   if (remote) {
     return (
       <SettingsSection
-        title="Tailscale mobile pairing"
-        description="Pair AgentFlow Mobile over your private Tailscale HTTPS ingress."
+        title={t("settings.network.tsTitle")}
+        description={t("settings.network.tsRemoteDesc")}
       >
         <p
           className="px-4 py-3.5 text-[13px] text-muted-foreground"
           data-testid="tailscale-remote-readonly"
         >
-          Manage Tailscale pairing locally on the host machine.
+          {t("settings.network.tsRemoteBody")}
         </p>
       </SettingsSection>
     );
@@ -317,16 +323,14 @@ function TailscaleMobileSection({
     const disabled = tsError instanceof ApiRequestError && tsError.code === "feature_disabled";
     return (
       <SettingsSection
-        title="Tailscale mobile pairing"
-        description="Pair AgentFlow Mobile over your private Tailscale HTTPS ingress."
+        title={t("settings.network.tsTitle")}
+        description={t("settings.network.tsRemoteDesc")}
       >
         <p
           className="px-4 py-3.5 text-[13px] text-muted-foreground"
           data-testid="tailscale-disabled-notice"
         >
-          {disabled
-            ? "Tailscale mobile pairing is disabled on this server. Start AgentFlow with AFDESK_TAILSCALE_MOBILE=1 or --tailscale-mobile to enable it."
-            : tsError.message}
+          {disabled ? t("settings.network.tsDisabledBody") : tsError.message}
         </p>
       </SettingsSection>
     );
@@ -343,15 +347,15 @@ function TailscaleMobileSection({
   return (
     <div data-testid="tailscale-mobile-section">
       <SettingsSection
-        title="Tailscale mobile pairing"
-        description="Pair the AgentFlow Mobile app over Tailscale Serve HTTPS using a one-time QR code."
+        title={t("settings.network.tsTitle")}
+        description={t("settings.network.tsDesc")}
       >
         <SettingRow
-          label="Tailscale mobile ingress"
+          label={t("settings.network.tsIngress")}
           help={
             tsStatus.enabled && tsStatus.baseUrl
-              ? `Serving securely at ${tsStatus.baseUrl}`
-              : "Off by default. Uses Tailscale Serve on your tailnet only."
+              ? t("settings.network.tsServingAt", { url: tsStatus.baseUrl })
+              : t("settings.network.tsOffHelp")
           }
         >
           <div className="flex items-center gap-2.5">
@@ -364,10 +368,10 @@ function TailscaleMobileSection({
                 className={cn("size-3.5", badgeMeta.spin && "animate-spin")}
                 aria-hidden="true"
               />
-              {TAILSCALE_STATE_LABEL[tsStatus.state]}
+              {t(TAILSCALE_STATE_KEY[tsStatus.state])}
             </span>
             <Switch
-              aria-label="Enable Tailscale mobile pairing"
+              aria-label={t("settings.network.tsToggleAria")}
               data-testid="tailscale-toggle"
               checked={tsStatus.enabled}
               disabled={toggleTailscale.isPending || tsStatus.state === "checking"}
@@ -378,13 +382,21 @@ function TailscaleMobileSection({
 
         {vpnProbe && (
           <SettingRow
-            label="Tailscale VPN status"
+            label={t("settings.network.tsVpnStatus")}
             help={
               vpnProbe.connected
-                ? `Connected${vpnProbe.tailnetName ? ` to ${vpnProbe.tailnetName}` : ""} · ${vpnProbe.onlinePeerCount}/${vpnProbe.peerCount} peers online`
+                ? t("settings.network.tsVpnConnected", {
+                    tailnet: vpnProbe.tailnetName
+                      ? t("settings.network.tsVpnTo", { name: vpnProbe.tailnetName })
+                      : "",
+                    online: vpnProbe.onlinePeerCount,
+                    total: vpnProbe.peerCount,
+                  })
                 : vpnProbe.installed
-                  ? `Tailscale is ${vpnProbe.backendState || "disconnected"}.`
-                  : "Tailscale CLI not detected on this host."
+                  ? t("settings.network.tsVpnState", {
+                      state: vpnProbe.backendState || "disconnected",
+                    })
+                  : t("settings.network.tsVpnNotInstalled")
             }
           >
             <div
@@ -409,9 +421,9 @@ function TailscaleMobileSection({
                 )}
                 {vpnProbe.connected
                   ? vpnProbe.httpsServeEnabled
-                    ? "Serve HTTPS"
-                    : "VPN connected"
-                  : "Not connected"}
+                    ? t("settings.network.tsServeHttps")
+                    : t("settings.network.tsVpnConnectedBadge")
+                  : t("settings.network.tsNotConnectedBadge")}
               </span>
             </div>
           </SettingRow>
@@ -429,24 +441,24 @@ function TailscaleMobileSection({
 
         {tsStatus.enabled && (
           <SettingRow
-            label="Pair a mobile device"
+            label={t("settings.network.tsPairDevice")}
             stacked
-            help="Scan the QR code in AgentFlow Mobile within 2 minutes. Each code can only be used once."
+            help={t("settings.network.tsPairDeviceHelp")}
           >
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-2">
                 <select
-                  aria-label="Pairing access scope"
+                  aria-label={t("settings.network.tsScopeAria")}
                   data-testid="tailscale-pair-scope"
                   value={scope}
                   onChange={(e) => setScope(e.target.value as MobileScope)}
                   className="in h-9 w-auto px-2.5 text-[13px]"
                 >
                   <option value="mobile:standard">
-                    {TAILSCALE_SCOPE_LABEL["mobile:standard"]}
+                    {t(TAILSCALE_SCOPE_KEY["mobile:standard"])}
                   </option>
                   <option value="mobile:readonly">
-                    {TAILSCALE_SCOPE_LABEL["mobile:readonly"]}
+                    {t(TAILSCALE_SCOPE_KEY["mobile:readonly"])}
                   </option>
                 </select>
                 <Button
@@ -455,7 +467,7 @@ function TailscaleMobileSection({
                   disabled={createPairing.isPending}
                   onClick={() => createPairing.mutate(scope)}
                 >
-                  <QrCodeIcon /> Generate pairing QR
+                  <QrCodeIcon /> {t("settings.network.tsGenerateQr")}
                 </Button>
               </div>
 
@@ -471,13 +483,15 @@ function TailscaleMobileSection({
                   />
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="t-ui font-semibold">Scan with AgentFlow Mobile</span>
+                      <span className="t-ui font-semibold">
+                        {t("settings.network.tsScanHeading")}
+                      </span>
                       <span className="chip t-3xs py-px px-2">
-                        {TAILSCALE_SCOPE_LABEL[pairing.scope]}
+                        {t(TAILSCALE_SCOPE_KEY[pairing.scope])}
                       </span>
                     </div>
                     <dl className="kv">
-                      <dt>Host</dt>
+                      <dt>{t("settings.network.tsHost")}</dt>
                       <dd>{pairing.host}</dd>
                     </dl>
                     <code className="cmd block select-all" data-testid="tailscale-pair-uri">
@@ -496,9 +510,11 @@ function TailscaleMobileSection({
                         size="sm"
                         variant="outline"
                         data-testid="tailscale-copy-uri"
-                        onClick={() => void copyWithFeedback(pairing.qrUri, "Pairing URI copied")}
+                        onClick={() =>
+                          void copyWithFeedback(pairing.qrUri, t("settings.network.tsCopyUriToast"))
+                        }
                       >
-                        <Copy /> Copy URI
+                        <Copy /> {t("settings.network.tsCopyUri")}
                       </Button>
                       {mobilePairUri && (
                         <Button
@@ -506,10 +522,13 @@ function TailscaleMobileSection({
                           variant="outline"
                           data-testid="tailscale-copy-deeplink"
                           onClick={() =>
-                            void copyWithFeedback(mobilePairUri, "Mobile deep link copied")
+                            void copyWithFeedback(
+                              mobilePairUri,
+                              t("settings.network.tsCopyMobileLinkToast"),
+                            )
                           }
                         >
-                          <Copy /> Copy mobile link
+                          <Copy /> {t("settings.network.tsCopyMobileLink")}
                         </Button>
                       )}
                       <Button
@@ -518,7 +537,7 @@ function TailscaleMobileSection({
                         data-testid="tailscale-dismiss-pairing"
                         onClick={() => setPairing(null)}
                       >
-                        <X /> Hide
+                        <X /> {t("settings.network.tsHide")}
                       </Button>
                     </div>
                   </div>
@@ -530,11 +549,11 @@ function TailscaleMobileSection({
 
         <div className="border-t border-border" data-testid="tailscale-devices">
           <div className="flex items-center justify-between px-4 py-2.5 text-2xs font-medium text-muted-foreground">
-            <span>Paired mobile devices ({devices.length})</span>
+            <span>{t("settings.network.tsPairedDevices", { count: devices.length })}</span>
           </div>
           {devices.length === 0 ? (
             <p className="px-4 pb-3.5 text-[13px] text-muted-foreground">
-              No mobile devices paired.
+              {t("settings.network.tsNoPairedDevices")}
             </p>
           ) : (
             devices.map((device) => (
@@ -549,7 +568,10 @@ function TailscaleMobileSection({
                     {device.label || deviceName(device.label)}
                   </div>
                   <div className="truncate text-2xs text-muted-foreground">
-                    Tailscale · seen {ago(device.lastSeenAt)} · paired {ago(device.createdAt)}
+                    {t("settings.network.tsDeviceMeta", {
+                      seen: ago(device.lastSeenAt),
+                      paired: ago(device.createdAt),
+                    })}
                   </div>
                 </div>
                 <Button
@@ -559,7 +581,7 @@ function TailscaleMobileSection({
                   disabled={revoking}
                   onClick={() => onRevokeDevice(device.id)}
                 >
-                  <LogOut /> Revoke
+                  <LogOut /> {t("settings.network.tsRevoke")}
                 </Button>
               </div>
             ))
@@ -577,6 +599,7 @@ function TailscaleMobileSection({
 export function NetworkSettings() {
   const client = useClient();
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const { data: status, error } = useQuery({
     queryKey: NETWORK_KEY,
     queryFn: () => client.network.status(),
@@ -590,24 +613,21 @@ export function NetworkSettings() {
     mutationFn: (enabled: boolean) => client.network.setEnabled(enabled),
     onSuccess: (next) => {
       apply(next);
-      toast.success(next.enabled ? "Network access is on" : "Network access is off");
+      toast.success(next.enabled ? t("settings.network.onToast") : t("settings.network.offToast"));
     },
-    onError: (e) => toast.error("Network access not changed", { description: e.message }),
+    onError: (e) => toast.error(t("settings.network.changeError"), { description: e.message }),
   });
   const signOut = useMutation({
     mutationFn: (id: string | null) =>
       id ? client.network.signOutDevice(id) : client.network.signOutAll(),
     onSuccess: apply,
-    onError: (e) => toast.error("Not signed out", { description: e.message }),
+    onError: (e) => toast.error(t("settings.network.signOutError"), { description: e.message }),
   });
 
   if (error) {
     return (
-      <SettingsSection title="Network access">
-        <p className="p-4 text-[13px] text-muted-foreground">
-          This AgentFlow server doesn't offer network access yet. Start AgentFlow with
-          AFDESK_TAILSCALE_MOBILE=1 or --tailscale-mobile to enable Tailscale mobile pairing.
-        </p>
+      <SettingsSection title={t("settings.network.title")}>
+        <p className="p-4 text-[13px] text-muted-foreground">{t("settings.network.unavailable")}</p>
       </SettingsSection>
     );
   }
@@ -626,24 +646,21 @@ export function NetworkSettings() {
         onRevokeDevice={(id) => signOut.mutate(id)}
       />
 
-      <SettingsSection
-        title="Network access"
-        description="Open AgentFlow from your phone or tablet on the same Wi-Fi, or from anywhere over your own VPN such as Tailscale. Off by default."
-      >
+      <SettingsSection title={t("settings.network.title")} description={t("settings.network.desc")}>
         <SettingRow
-          label="Allow network access"
+          label={t("settings.network.allow")}
           help={
             remote
-              ? "Change this on the computer running AgentFlow."
+              ? t("settings.network.allowRemoteHelp")
               : status.enabled
-                ? "Devices on your network can open AgentFlow after signing in with the password."
+                ? t("settings.network.allowOnHelp")
                 : status.passwordSet
-                  ? "AgentFlow only answers on this computer (127.0.0.1)."
-                  : "Set a password below first."
+                  ? t("settings.network.allowOffHelp")
+                  : t("settings.network.allowNeedPassword")
           }
         >
           <Switch
-            aria-label="Allow network access"
+            aria-label={t("settings.network.allow")}
             data-testid="network-toggle"
             checked={status.enabled}
             disabled={remote || !status.passwordSet || toggle.isPending}
@@ -652,12 +669,12 @@ export function NetworkSettings() {
         </SettingRow>
         {!remote && (
           <SettingRow
-            label="Password"
+            label={t("settings.network.password")}
             stacked
             help={
               status.passwordSetAt
-                ? `Set ${ago(status.passwordSetAt)}. Phones and tablets sign in with it once.`
-                : "Phones and tablets sign in with it once. AgentFlow stores only a scrambled copy."
+                ? t("settings.network.passwordSetHelp", { ago: ago(status.passwordSetAt) })
+                : t("settings.network.passwordUnsetHelp")
             }
           >
             <NetworkPassword passwordSet={status.passwordSet} />
@@ -666,11 +683,11 @@ export function NetworkSettings() {
       </SettingsSection>
 
       <SettingsSection
-        title="Addresses"
+        title={t("settings.network.addresses")}
         description={
           status.enabled
-            ? "Scan a code with your phone's camera, or type the address into its browser."
-            : "Where AgentFlow will answer once network access is on."
+            ? t("settings.network.addressesOnDesc")
+            : t("settings.network.addressesOffDesc")
         }
       >
         <div className="grid gap-3 p-4 sm:grid-cols-3">
@@ -680,22 +697,22 @@ export function NetworkSettings() {
         </div>
         {status.candidates.length === 1 && (
           <p className="flex items-center gap-2 px-4 py-3 text-2xs text-muted-foreground">
-            <Wifi className="size-3.5" /> This computer isn't on a network right now.
+            <Wifi className="size-3.5" /> {t("settings.network.notOnNetwork")}
           </p>
         )}
         <p className="px-4 py-3 text-2xs leading-relaxed text-muted-foreground">
-          Away from home, use your own VPN (Tailscale, WireGuard): its address shows up here and
-          needs nothing else. These are plain http addresses, so phones won't allow notifications or
-          the microphone on them. Tip: open AgentFlow on your phone and use Add to Home Screen.
+          {t("settings.network.vpnTip")}
         </p>
       </SettingsSection>
 
       <SettingsSection
-        title="Signed-in devices"
-        description="Each device stays signed in for 90 days, or until you sign it out."
+        title={t("settings.network.signedInDevices")}
+        description={t("settings.network.signedInDevicesDesc")}
       >
         {lanDevices.length === 0 ? (
-          <p className="px-4 py-3.5 text-[13px] text-muted-foreground">No devices signed in.</p>
+          <p className="px-4 py-3.5 text-[13px] text-muted-foreground">
+            {t("settings.network.noDevices")}
+          </p>
         ) : (
           <>
             {lanDevices.map((d) => (
@@ -713,7 +730,7 @@ export function NetworkSettings() {
                 onClick={() => signOut.mutate(null)}
                 disabled={signOut.isPending}
               >
-                <LogOut /> Sign out all
+                <LogOut /> {t("settings.network.signOutAll")}
               </Button>
             </div>
           </>

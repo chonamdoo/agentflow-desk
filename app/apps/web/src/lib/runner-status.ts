@@ -1,4 +1,5 @@
 import type { RunnerConnectionStatus } from "@codeden/contracts";
+import { t } from "@/lib/i18n";
 
 export type RunnerStatusTone = "done" | "waiting" | "failed";
 
@@ -11,8 +12,14 @@ export function runnerStatusText(
   socket: string,
   runner: RunnerConnectionStatus | null,
 ): { tone: RunnerStatusTone; label: string; detail: string } {
-  if (socket !== "open") return { tone: "failed", label: "Connecting…", detail: "Connecting…" };
-  if (!runner) return { tone: "waiting", label: "Runner unknown", detail: "Runner unknown" };
+  if (socket !== "open") {
+    const label = t("runner.connecting");
+    return { tone: "failed", label, detail: label };
+  }
+  if (!runner) {
+    const label = t("runner.unknown");
+    return { tone: "waiting", label, detail: label };
+  }
   const providers = runner.providers.map((p) => p.displayName).join(", ");
   const note = runner.lastError ? `\n${runner.lastError}` : "";
   switch (runner.state) {
@@ -20,22 +27,30 @@ export function runnerStatusText(
       if (runner.responsive === false) {
         return {
           tone: "failed",
-          label: "Runner unresponsive",
-          detail: `The runner is connected and hasn't answered the server recently.${note}`,
+          label: t("runner.unresponsive"),
+          detail: `${t("runner.unresponsiveDetail")}${note}`,
         };
       }
-      return { tone: "done", label: "Ready", detail: `Runner connected · ${providers}${note}` };
-    case "starting":
+      return {
+        tone: "done",
+        label: t("runner.ready"),
+        detail: `${t("runner.connectedDetail", { providers })}${note}`,
+      };
+    case "starting": {
+      const label = t("runner.starting");
       return {
         tone: "waiting",
-        label: "Starting the runner…",
-        detail: `Starting the runner…${note}`,
+        label,
+        detail: `${label}${note}`,
       };
-    default:
+    }
+    default: {
+      const label = t("runner.state", { state: runner.state });
       return {
         tone: runner.lastError ? "failed" : "waiting",
-        label: `Runner ${runner.state}`,
-        detail: `Runner ${runner.state}${note}`,
+        label,
+        detail: `${label}${note}`,
       };
+    }
   }
 }

@@ -11,15 +11,16 @@ import {
 import { RoleChat } from "@/components/orchestration/role-chat";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { BotCharacter, Kbd } from "@/components/ui/design-system";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { useComposerStore } from "@/stores/composer";
 import { useUiStore } from "@/stores/ui";
 
-const suggestions = [
-  { icon: Sparkles, text: "What's going on across my projects?" },
-  { icon: ListChecks, text: "Triage the open issues in my main project" },
-  { icon: ShieldAlert, text: "Run a security audit across all projects" },
-  { icon: GitPullRequest, text: "Which pull requests are waiting on me?" },
+const suggestionKeys: { icon: typeof Bot; key: MessageKey }[] = [
+  { icon: Sparkles, key: "home.suggestion1" },
+  { icon: ListChecks, key: "home.suggestion2" },
+  { icon: ShieldAlert, key: "home.suggestion3" },
+  { icon: GitPullRequest, key: "home.suggestion4" },
 ];
 
 /** Suggestions that fill the composer; shared by the orchestrator and PM empty states. */
@@ -55,6 +56,7 @@ export function SuggestionGrid({
 function ProjectsStrip() {
   const projects = useSnapshotData((s) => s.projects, []);
   const setAddProject = useUiStore((s) => s.setAddProjectOpen);
+  const { t } = useI18n();
   return (
     <div className="relative mt-6 flex max-w-2xl flex-wrap items-center justify-center gap-2">
       {projects.map((p) => (
@@ -72,13 +74,15 @@ function ProjectsStrip() {
         onClick={() => setAddProject(true)}
         className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md,9px)] bg-[var(--s2,var(--secondary))] px-3 text-2xs font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border))] transition-colors hover:bg-[var(--s3,var(--accent))]"
       >
-        <FolderPlus className="size-3.5 text-muted-foreground" /> Add project
+        <FolderPlus className="size-3.5 text-muted-foreground" /> {t("home.addProject")}
       </button>
     </div>
   );
 }
 
 function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
+  const { t } = useI18n();
+  const suggestions = suggestionKeys.map((s) => ({ icon: s.icon, text: t(s.key) }));
   return (
     <div className="relative flex flex-1 flex-col items-center justify-center overflow-hidden px-6 py-10">
       <div
@@ -110,29 +114,28 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
         }}
       >
         <Lock className="size-3" />
-        <span>Read-only orchestrator</span>
+        <span>{t("home.readonlyBadge")}</span>
       </span>
       <h2 className="relative text-[27px] leading-[34px] font-bold tracking-[-0.024em] text-foreground">
-        What should we build?
+        {t("home.heading")}
       </h2>
       <p className="relative mt-2.5 max-w-md text-center text-[14px] leading-[22px] text-muted-foreground">
-        Talk to the orchestrator. It knows what's running in every project, hands work to project
-        managers and keeps every step visible in GitHub.
+        {t("home.subtitle")}
       </p>
       <SuggestionGrid draftKey={draftKey} items={suggestions} />
       <ProjectsStrip />
       <div className="relative mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-3xs text-[var(--fg4,var(--muted-foreground))]">
         <span className="inline-flex items-center gap-1.5">
           <Kbd>⌘K</Kbd>
-          <span>Command palette</span>
+          <span>{t("home.kbdPalette")}</span>
         </span>
         <span className="inline-flex items-center gap-1.5">
           <Kbd>/</Kbd>
-          <span>Commands & skills</span>
+          <span>{t("home.kbdSkills")}</span>
         </span>
         <span className="inline-flex items-center gap-1.5">
           <Kbd>Ctrl J</Kbd>
-          <span>Terminal</span>
+          <span>{t("home.kbdTerminal")}</span>
         </span>
       </div>
     </div>

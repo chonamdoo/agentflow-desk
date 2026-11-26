@@ -1,5 +1,30 @@
 import { describe, expect, it } from "vitest";
-import { CustomModel, defaultSettings, ModelRef, Settings, speechExcerpt } from "../src";
+import {
+  CustomModel,
+  defaultSettings,
+  ModelRef,
+  Settings,
+  speechExcerpt,
+  UiLanguage,
+} from "../src";
+
+describe("Settings.appearance.language", () => {
+  it("defaults to en so older settings files still parse", () => {
+    expect(defaultSettings().appearance.language).toBe("en");
+    expect(Settings.parse({ appearance: { theme: "light" } }).appearance.language).toBe("en");
+  });
+
+  it("round-trips en and ko and rejects invalid values", () => {
+    for (const language of ["en", "ko"] as const) {
+      expect(UiLanguage.parse(language)).toBe(language);
+      const parsed = Settings.parse({ appearance: { language } });
+      expect(parsed.appearance.language).toBe(language);
+      expect(Settings.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
+    }
+    expect(UiLanguage.safeParse("fr").success).toBe(false);
+    expect(Settings.safeParse({ appearance: { language: "ja" } }).success).toBe(false);
+  });
+});
 
 describe("Settings.models", () => {
   it("defaults to no favourites or hidden models, so older settings files still parse", () => {

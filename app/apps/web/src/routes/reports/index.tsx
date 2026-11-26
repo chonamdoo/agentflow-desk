@@ -15,6 +15,7 @@ import { presetRange, RangePicker, type UsageRange } from "@/components/usage/ra
 import { RateLimitMeters } from "@/components/usage/rate-limits";
 import { TopSessionsTable } from "@/components/usage/top-sessions";
 import { UnpricedNote, UsageTotals } from "@/components/usage/totals";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { PageHeader } from "../page-header";
 import { SpendCard } from "./spend-card";
@@ -29,12 +30,12 @@ const FIELD_OF: Record<UsageDimension, keyof Filters> = {
   role: "role",
   source: "source",
 };
-const FIELD_NAMES: Record<keyof Filters, string> = {
-  provider: "Provider",
-  model: "Model",
-  projectId: "Project",
-  role: "Role",
-  source: "Started by",
+const FIELD_NAME_KEYS: Record<keyof Filters, MessageKey> = {
+  provider: "reports.field.provider",
+  model: "reports.field.model",
+  projectId: "reports.field.projectId",
+  role: "reports.field.role",
+  source: "reports.field.source",
 };
 
 function toQuery(range: UsageRange, filters: Filter[]): UsageQuery {
@@ -55,13 +56,22 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 /** Usage and cost reports (§12.6): totals, daily charts, breakdowns, limits and budgets. */
 export function ReportsPage({ projectId }: { projectId?: string }) {
   const api = useUsageApi();
+  const { t } = useI18n();
   const projectName = useSnapshotData(
     (s) => s.projects.find((p) => p.id === projectId)?.name,
     undefined,
   );
   const [range, setRange] = useState<UsageRange>(() => presetRange("30d"));
   const [filters, setFilters] = useState<Filter[]>(() =>
-    projectId ? [{ field: "projectId", value: projectId, label: projectName ?? "Project" }] : [],
+    projectId
+      ? [
+          {
+            field: "projectId",
+            value: projectId,
+            label: projectName ?? t("reports.field.projectId"),
+          },
+        ]
+      : [],
   );
   const [dimension, setDimension] = useState<UsageDimension>("model");
   const [metric, setMetric] = useState<ChartMetric>("cost");
@@ -94,7 +104,7 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
     <>
       <PageHeader
         icon={<ChartColumnBig />}
-        title="Usage and cost"
+        title={t("reports.title")}
         meta={
           data ? `${shortDay(range.from)} – ${shortDay(range.to)} · ${data.timezone}` : undefined
         }
@@ -103,7 +113,7 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
             <PricesDialog />
             <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs" asChild>
               <a href={api.csvUrl(query)} download>
-                <Download className="size-3.5" /> Export CSV
+                <Download className="size-3.5" /> {t("reports.exportCsv")}
               </a>
             </Button>
           </>
@@ -122,19 +132,22 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
                 setDrill(null);
               }}
             />
-            {filters.map((f) => (
-              <button
-                key={f.field}
-                type="button"
-                onClick={() => setFilters((fs) => fs.filter((x) => x.field !== f.field))}
-                aria-label={`Remove filter ${FIELD_NAMES[f.field]}: ${f.label}`}
-                className="chip h-7 pr-2 pl-3"
-              >
-                <span className="text-fg4">{FIELD_NAMES[f.field]}</span>
-                <span className="font-semibold text-fg">{f.label}</span>
-                <X className="size-3 text-fg3" />
-              </button>
-            ))}
+            {filters.map((f) => {
+              const fieldName = t(FIELD_NAME_KEYS[f.field]);
+              return (
+                <button
+                  key={f.field}
+                  type="button"
+                  onClick={() => setFilters((fs) => fs.filter((x) => x.field !== f.field))}
+                  aria-label={t("reports.removeFilter", { field: fieldName, label: f.label })}
+                  className="chip h-7 pr-2 pl-3"
+                >
+                  <span className="text-fg4">{fieldName}</span>
+                  <span className="font-semibold text-fg">{f.label}</span>
+                  <X className="size-3 text-fg3" />
+                </button>
+              );
+            })}
           </div>
 
           {data && isApiEquivalent(data.billing) && (
@@ -144,16 +157,20 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
             >
               <DsIcon name="info" size={15} className="mt-0.5 shrink-0 text-[var(--running)]" />
               <p>
-                Costs are <strong className="font-semibold text-fg">API-equivalent</strong>: you use
-                a subscription login, so this is what the same work would cost on API credits, not
-                what you are billed. Figures marked ≈ are estimated from the price table.
+                {t("reports.apiEqBefore")}{" "}
+                <strong className="font-semibold text-fg">{t("reports.apiEqStrong")}</strong>
+                {t("reports.apiEqAfter")}
               </p>
             </div>
           )}
 
           {!data ? (
             report.isError ? (
-              <EmptyState icon={<ChartColumnBig />} title="Couldn't load usage" className="py-20">
+              <EmptyState
+                icon={<ChartColumnBig />}
+                title={t("reports.loadError")}
+                className="py-20"
+              >
                 {report.error.message}
               </EmptyState>
             ) : (
@@ -183,13 +200,13 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
                 <section className="card overflow-hidden border-[color-mix(in_oklch,var(--running)_40%,var(--line))]">
                   <div className="flex items-center gap-2 border-b border-line px-4 py-3">
                     <h2 className="t-ui font-semibold text-fg">
-                      Sessions behind {longDay(drill.day)} · {drill.label}
+                      {t("reports.sessionsBehind", { day: longDay(drill.day), label: drill.label })}
                     </h2>
                     <Button
                       variant="ghost"
                       size="icon-xs"
                       className="ml-auto"
-                      aria-label="Close"
+                      aria-label={t("reports.close")}
                       onClick={() => setDrill(null)}
                     >
                       <X />
@@ -200,17 +217,17 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
                   </div>
                 </section>
               )}
-              <Section title="Subscription limits">
+              <Section title={t("reports.subscriptionLimits")}>
                 <RateLimitMeters data={limits.data} />
               </Section>
               <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
-                <Section title="Top sessions by cost">
+                <Section title={t("reports.topSessions")}>
                   <div className="card overflow-x-auto">
                     <TopSessionsTable sessions={data.topSessions} />
                   </div>
                 </Section>
                 <div className="space-y-6">
-                  <Section title="Background work">
+                  <Section title={t("reports.backgroundWork")}>
                     <AutomationSpend report={data} />
                   </Section>
                   <BudgetsPanel />
