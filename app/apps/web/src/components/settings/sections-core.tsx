@@ -236,20 +236,28 @@ export function ProviderSettings() {
               }
             >
               <div className="flex items-center gap-2.5">
+                <span
+                  className="mk shrink-0"
+                  data-r={disabled ? "idle" : availability.ready ? "ok" : "warn"}
+                  aria-hidden="true"
+                >
+                  {disabled ? (
+                    <CircleMinus className="size-3.5" />
+                  ) : availability.ready ? (
+                    <CheckCircle2 className="size-3.5" />
+                  ) : (
+                    <AlertTriangle className="size-3.5" />
+                  )}
+                </span>
                 <ProviderMark provider={p.id} className={cn("size-5", disabled && "opacity-40")} />
                 {disabled ? (
-                  <span className="chip t-2xs">
-                    <CircleMinus className="size-3.5" aria-hidden="true" />
-                    Disabled
-                  </span>
+                  <span className="chip t-2xs">Disabled</span>
                 ) : availability.ready ? (
                   <span className="badge" style={{ "--tone": "var(--done)" } as CSSProperties}>
-                    <CheckCircle2 className="size-3.5" aria-hidden="true" />
                     Ready
                   </span>
                 ) : (
                   <span className="badge" style={{ "--tone": "var(--needs)" } as CSSProperties}>
-                    <AlertTriangle className="size-3.5" aria-hidden="true" />
                     {availability.reason}
                   </span>
                 )}

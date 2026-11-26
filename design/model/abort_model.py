@@ -19,7 +19,7 @@ TLC가 이 환경에 없어서 Python BFS로 쓴다. 모델 호출·네트워크
 공정성 가정 (활성 성질은 이 가정 아래에서만 말한다)
   F1 고장과 사용자 조작은 언젠가 멈춘다(활성은 prog 전이만의 그래프에서 판정한다).
   F2 (진행 가정) 고장이 멈춘 뒤, 정리가 남은 저장소에서 af 호출이 한 번 온다(lock 을 잡는 아무 동사, OS 타이머,
-     데스크톱의 주기 호출). 그 호출은 스스로 끝내지 못하면 감시자를 떼어 인계한다(후속 호출 한 번이면 충분하다).
+     데스크톱의 주기 호출, 헤드리스 호스트의 상시 타이머). 그 호출은 스스로 끝내지 못하면 감시자를 떼어 인계한다(후속 호출 한 번이면 충분하다).
      이 가정이 성립하지 않고 중단 명령·감시자·감독자가 모두 죽으면 수렴하지 않는다. 이것은 고장 모델의 밖이고,
      아래 "후속 호출 없음" 설정이 그 반례를 보인다. 그때의 약속은 "보인다, af reconcile 한 번으로 끝난다" 다.
   F3 취소를 낸 쪽은 표지가 공개될 때까지 다시 낸다(표지 뒤에는 재시도가 필요 없다).
@@ -53,6 +53,9 @@ TLC가 이 환경에 없어서 Python BFS로 쓴다. 모델 호출·네트워크
 
 설계 변경 #62(안내 §8). 모델 3 에 시작 범위의 격리(S6)와 변이 start_scope_unique 를 넣었다. 시작 범위의 이름이
 요청마다 다르지 않으면(요청 id 를 잘라 쓰면) 한 요청의 끝내기·가입 전 정리·busy 판정이 다른 요청의 구성원에 닿는다.
+
+설계 변경 #135(안내 §8). 모델 12(원격 표면)를 더했다. 모델 1–4 의 전이는 그대로다. F2 의 후속 호출 출처에
+헤드리스 호스트의 상시 타이머를 더했다(모델 12 의 remote_no_vm_timer 가 모델 1 의 "후속 호출 없음"과 같다).
 """
 import sys
 from collections import deque
@@ -873,6 +876,220 @@ def sinks4(s):
     return bad
 
 
+"""모델 12: 원격 표면. 클라이언트 C(화면) ↔ core 기계 V(원장, af, Desk 서버).
+
+V 안의 중단 절차(계약 §6.4)는 바꾸지 않고 줄여서 쓴다.
+  cmd  V 의 중단 명령: 0 없음, 1 도착(표지 전), 2 link() 됨(디렉터리 fsync 전), 3 fsync 를 지남(성공이면 dur=1, 실패면 dur=0)
+  vis  표지가 보인다(효력)      dur  표지가 디스크에 내려갔다(접수. 모델 9 의 d)
+  run  L 살아 있음, A run.aborted 기록됨, D run.done     mem  범위 안 프로세스
+  srv  V 의 Desk 서버(화면의 HTTP 길은 이것이 살아 있어야 한다)      link  C↔V 연결
+  wire 0 없음 | 1 요청(대상 고정) | 2 요청(--origin, 변이에서만)
+       | 3 응답 0 | 4 응답 4(intent_durability 없음) | 5 응답 4(pending: intent_durability) | 6 응답 1·3 | 7 응답 0 {"already":"done"}
+  b    요청 띠: 0 없음, 1 요청 중, 2 접수됨(전원이 나가도 남는다), 6 효력 있음·저장 미확정, 3 접수 여부 미확인, 7 이번 요청 거절됨
+  k    카드(core 의 card_state 를 그대로): 0 살아 있음, 1 ABORTING, 5 CANCELLED, 6 완료
+  want 사용자가 취소를 원한다      boot 남은 전원 장애 횟수      r2 같은 카드의 다음 run: 0 없음, 1 살아 있음, 2 취소됨
+
+안전  R1 띠가 "접수됨"이면 표지가 있다(전원 장애 뒤에도).   R2 카드가 CANCELLED 면 run.aborted, 완료면 run.done.
+      R8 사용자가 누르지 않은 다음 run 은 취소되지 않는다.
+수렴  R3 표지가 있으면 V 는 연결과 무관하게 범위 0 + 끝 상태 + 표지 내구화로 간다.
+      R4 "요청 중"에 머물지 않는다.   R5 화면이 닿는 끝 상태에서 카드는 사실과 같고 풀 수 있는 띠는 풀려 있다.
+      R6 화면이 닿지 않는 끝 상태에서 저장 미확정인 효력을 주장하지 않는다.
+      R7 (F3: 사용자가 다시 누른다) 화면이 닿는 끝 상태에서 원한 취소는 접수돼 있다.
+"""
+F12 = ["run", "vis", "dur", "mem", "cmd", "srv", "link", "wire", "b", "k", "want", "boot", "r2"]
+IX12 = {n: i for i, n in enumerate(F12)}
+INIT12 = (L, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 1, 0)
+BASE12 = dict(optimistic=False, eof_unknown=True, code4_checks_pending=True, board_aborting_effective_only=True,
+              code0_cancelled=False, deadline=True, status_reread=True, vm_timer=True, server_tick=True,
+              offline_demotes=True, pin_target=True, ignore_sighup=True, server_immortal=False, power_loss=True,
+              f3=True)
+
+
+def U12(s, **kw):
+    t = list(s)
+    for k, v in kw.items():
+        t[IX12[k]] = v
+    return tuple(t)
+
+
+def card12(run, vis):
+    return 5 if run == A else 6 if run == D else 1 if vis else 0
+
+
+def trans12(s, c):
+    run, vis, dur, mem, cmd, srv, link, wire, b, k, want, boot, r2 = s
+    o = []
+    E = lambda lab, **kw: o.append((lab, "env", U12(s, **kw)))
+    P = lambda lab, **kw: o.append((lab, "prog", U12(s, **kw)))
+    reach = link == 1 and srv == 1
+    # ---- 안전(상태 술어) --------------------------------------------------
+    if b == 2 and vis == 0:
+        o.append(("검사", "env", "R1 띠는 '접수됨'인데 표지가 없다"))
+    if (k == 5 and run != A) or (k == 6 and run != D):
+        o.append(("검사", "env", "R2 카드의 끝 상태가 원장과 다르다"))
+    if r2 == 2:
+        o.append(("검사", "env", "R8 누르지 않은 다음 run 이 취소됐다"))
+    # ---- 환경 -------------------------------------------------------------
+    if b != 1 and wire == 0 and k == 0:
+        if reach:
+            E("user:화면에서 취소", want=1, wire=(1 if c["pin_target"] else 2), b=(2 if c["optimistic"] else 1))
+        else:
+            E("user:화면에서 취소(닿지 않음)", want=1, b=3)
+    if cmd == 0 and run == L:
+        E("other:V 의 터미널이나 폰이 af abort", cmd=1)
+    if run == L and vis == 0 and cmd in (0, 1):
+        E("run 이 완료됨(run.done)", run=D)
+    if r2 == 0 and run in (A, D):
+        E("같은 카드에 다음 run 이 시작됨", r2=1)
+    if link == 1:
+        kw = dict(link=0, wire=(0 if wire >= 3 else wire))
+        if not c["ignore_sighup"] and cmd:
+            kw["cmd"] = 0
+        E("net:연결 끊김(가던 응답은 유실)", **kw)
+        if wire in (1, 2):
+            E("net:연결 끊김(가던 요청도 유실)", link=0, wire=0)
+    else:
+        E("net:연결 복구", link=1)
+    if cmd:
+        E("fault:V 의 중단 명령과 감시자가 죽음", cmd=0)
+    if cmd == 1:
+        E("fault:표지를 공개하지 못함(종료 코드 1·3)", cmd=0, wire=(6 if (reach and b == 1 and wire == 0) else wire))
+    if cmd == 2:
+        E("fault:디렉터리 fsync 실패(표지는 보인다)", cmd=3)
+    if srv == 1 and not c["server_immortal"]:
+        E("fault:V 의 Desk 서버가 죽음(가던 응답은 유실)", srv=0, wire=(0 if wire >= 3 else wire))
+    if srv == 0:
+        E("V 의 Desk 서버가 다시 뜸", srv=1)
+    if boot > 0 and c["power_loss"]:
+        keep = vis if (dur or run == A) else 0
+        E("fault:V 전원 장애(프로세스 전부 죽음, 내려가지 않은 표지는 사라짐)",
+          boot=boot - 1, cmd=0, mem=0, srv=0, wire=0, vis=keep, dur=(dur if keep else 0))
+    # ---- 진행: V ----------------------------------------------------------
+    if wire in (1, 2) and reach and cmd == 0:
+        if wire == 2 and r2 == 1:
+            P("V:--origin 이 가장 최근 요청(다음 run)을 찾아 취소", r2=2, wire=(3 if b == 1 else 0))
+        elif run == A:
+            P("V:요청 도착, 이미 run.aborted → 종료 코드 0", wire=(3 if b == 1 else 0))
+        elif run == D and vis == 1:
+            P('V:요청 도착, 완료된 run → 0 {"already":"done"}', wire=(7 if b == 1 else 0))
+        else:
+            P("V:요청 도착, af abort 시작", wire=0, cmd=1)
+    if cmd == 1:
+        P("V:commit gate 아래에서 link() 로 표지 공개", vis=1, cmd=2)
+    if cmd == 2:
+        P("V:같은 gate 아래에서 디렉터리 fsync (접수)", dur=1, cmd=3)
+    if cmd == 3:
+        resp = lambda code: (code if (reach and b == 1 and wire == 0) else wire)
+        if run == L:
+            P("V:범위 종료, run.aborted 기록 → 종료 코드 0(fsync 가 실패했었으면 4 intent_durability)",
+              mem=0, run=A, cmd=0, wire=resp(3 if dur else 5), dur=1)
+        else:
+            P('V:완료된 run 의 범위 종료 → 0 {"already":"done"}', mem=0, cmd=0, wire=resp(7 if dur else 5))
+        P("V:예산 소진 → 종료 코드 4(정리 남음)", cmd=0, wire=resp(4 if dur else 5))
+    f2 = c["vm_timer"] or (c["server_tick"] and srv == 1)
+    if vis == 1 and cmd == 0 and (mem or run == L or dur == 0) and f2:
+        P("F2:범위 밖 후속 호출(상시 타이머, 서버의 주기 호출) → fsync 다시, 범위 종료, 승격",
+          mem=0, dur=1, run=(A if run == L else run))
+    # ---- 진행: C ----------------------------------------------------------
+    if wire >= 3 and link == 1:
+        if c["code0_cancelled"] and wire in (3, 7):
+            P("C:[변이] 종료 코드 0 이면 표준 출력을 안 보고 카드를 '취소됨'으로", wire=0, b=2, k=5)
+        elif wire == 3:
+            P("C:응답 0 → 접수됨(카드는 board 가 바꾼다)", wire=0, b=2)
+        elif wire == 4:
+            P("C:응답 4(intent_durability 없음) → 접수됨", wire=0, b=2)
+        elif wire == 5:
+            P("C:응답 4(intent_durability) → " + ("효력 있음·저장 미확정" if c["code4_checks_pending"] else "[변이] 접수됨"),
+              wire=0, b=(6 if c["code4_checks_pending"] else 2))
+        elif wire == 6:
+            P("C:응답 1·3 → 이번 요청 거절됨", wire=0, b=7)
+        else:
+            P("C:응답 0 already done → 띠 없음", wire=0, b=0)
+    if b == 1 and c["deadline"]:
+        P("C:요청 기한 만료 → 미확인(가던 응답은 버림)", b=3, wire=(0 if wire >= 3 else wire))
+    if b == 1 and link == 1 and wire == 0 and cmd == 0:
+        P("C:종료 코드 없이 닫힘 → " + ("미확인" if c["eof_unknown"] else "[변이] 접수됨"), b=(3 if c["eof_unknown"] else 2))
+    if not reach and b == 6 and c["offline_demotes"]:
+        P("C:닿지 않음 → '효력 있음'을 미확인으로 내림", b=3)
+    if reach and c["status_reread"]:
+        truth = card12(run, vis)
+        if k != truth:
+            P("C:board 반영(card_state)", k=truth)
+        if run == A and (b in (3, 6) or (b == 0 and want == 1)):
+            P("C:board 가 CANCELLED → 접수됨", b=2)
+        elif run == D and b in (3, 6):
+            P("C:board 가 완료 → 띠 없음", b=0)
+        elif run == L and vis == 1 and b == 3:
+            P("C:board 가 ABORTING → " + ("효력 있음·저장 미확정" if c["board_aborting_effective_only"] else "[변이] 접수됨"),
+              b=(6 if c["board_aborting_effective_only"] else 2))
+        elif run == L and vis == 0 and b == 6:
+            P("C:board 에 표지 없음 → 미확인", b=3)
+    if c["f3"] and not any(kind == "prog" for _, kind, _ in o):
+        if b in (3, 7) and want == 1 and k == 0 and reach and wire == 0:
+            P("F3:사용자가 다시 누름(같은 대상)", wire=(1 if c["pin_target"] else 2), b=1)
+    return o
+
+
+def sinks12(c):
+    def sinks(s):
+        run, vis, dur, mem, cmd, srv, link, wire, b, k, want, boot, r2 = s
+        bad = []
+        if vis == 1 and (mem or run == L or cmd or dur == 0):
+            bad.append("R3")
+        if b == 1:
+            bad.append("R4")
+        if link == 1 and srv == 1:
+            if k != card12(run, vis) or b == 6 or (b == 3 and (vis == 1 or run != L)):
+                bad.append("R5")
+            if c["f3"] and want == 1 and vis == 0 and run == L:
+                bad.append("R7")
+        elif b == 6:
+            bad.append("R6")
+        return bad
+    return sinks
+
+
+def check12(name, kw, must=(), show=False):
+    cfg = dict(BASE12, **kw)
+    res = explore(trans12, INIT12, cfg, sinks12(cfg))
+    ok = report(name, res, F12, not must, detail=show)
+    got = set(n.split("(")[0] for n in found(res))
+    missing = [m for m in must if m not in got]
+    if must:
+        print("    기대 성질 %s: %s" % (",".join(must), "나옴" if not missing else "!! 안 나옴"))
+    return ok and not missing
+
+
+def main12(show=False):
+    ok = True
+    print("== 모델 12: 원격 표면(클라이언트와 core 기계 사이의 끊김, 표지의 효력과 내구화, 대상 고정) ==")
+    ok &= check12("설계(모든 장치 켬)", {})
+    print("-- 겹침 확인: 꺼도 반례가 없어야 한다")
+    ok &= check12("SIGHUP 무시 끔(F2 가 덮는다)", dict(ignore_sighup=False))
+    ok &= check12("F3 없음(다시 누르지 않아도 R1–R6, R8)", dict(f3=False))
+    ok &= check12("상시 타이머 끔 + 서버 불사 + 전원 장애 없음", dict(vm_timer=False, server_immortal=True, power_loss=False))
+    print("-- 변이: 지정한 성질의 반례가 나와야 한다")
+    muts = [
+        (dict(optimistic=True), "remote_optimistic 보내자마자 '접수됨'", ("R1",)),
+        (dict(eof_unknown=False), "remote_eof_accept 종료 코드 없는 종료를 접수로 봄", ("R1",)),
+        (dict(code4_checks_pending=False), "remote_code4_durable 4 의 intent_durability 를 안 봄", ("R1",)),
+        (dict(board_aborting_effective_only=False), "remote_aborting_durable ABORTING 을 접수로 봄", ("R1",)),
+        (dict(code0_cancelled=True), "remote_code0_cancelled 종료 코드 0 을 '취소됨'으로 그림", ("R2",)),
+        (dict(vm_timer=False), "remote_no_vm_timer 후속 호출이 Desk 서버뿐", ("R3",)),
+        (dict(deadline=False), "remote_no_deadline 요청에 기한 없음", ("R4",)),
+        (dict(status_reread=False), "remote_no_reread board 를 다시 읽지 않음", ("R5",)),
+        (dict(offline_demotes=False), "remote_no_demote 끊겨도 '효력 있음'을 둠", ("R6",)),
+        (dict(pin_target=False), "remote_retry_by_origin 대상을 고정하지 않음", ("R8",)),
+    ]
+    n = 0
+    for kw, name, must in muts:
+        good = check12(name, kw, must, show)
+        n += 1 if good else 0
+        ok &= good
+    print("변이 검출: %d / %d" % (n, len(muts)))
+    return ok
+
+
 def main():
     allok = True
     P1 = ["I1", "I1b", "I2", "I3", "I4", "I5", "I6", "I7", "I10", "C", "L1", "L1e", "L1p", "L2"]
@@ -971,6 +1188,8 @@ def main():
         n4 += 1 if ok else 0
         allok &= ok
     print("모델 4 변이 검출: %d / 2" % n4)
+    print()
+    allok &= main12(tr)
     print()
     print("결과: %s" % ("기대대로" if allok else "기대와 다른 항목 있음"))
     return 0 if allok else 1

@@ -39,7 +39,7 @@ enum class CardState(
     WORKING("실행 중", CardGlyph.OPEN_ARC, StatusTone.RUNNING),
     NEEDS_YOU("확인 필요", CardGlyph.EXCLAMATION_CIRCLE, StatusTone.NEEDS),
     BLOCKED("막힘", CardGlyph.HORIZONTAL_BAR_CIRCLE, StatusTone.FAILED),
-    PAUSED("일시정지", CardGlyph.DOUBLE_VERTICAL_BAR, StatusTone.IDLE),
+    PAUSED("멈춤", CardGlyph.DOUBLE_VERTICAL_BAR, StatusTone.IDLE),
     READY_TO_MERGE("머지 준비", CardGlyph.CHECK_CIRCLE, StatusTone.DONE),
     PR_OPEN("PR 열림", CardGlyph.BRANCH_LINE, StatusTone.HUMAN),
     MERGED("머지됨", CardGlyph.MERGE_ARROW, StatusTone.MERGED),
@@ -71,17 +71,17 @@ enum class BotCharacterState(val labelKo: String, val tone: StatusTone) {
     NEEDS_YOU("확인 필요", StatusTone.NEEDS),
     BLOCKED("막힘", StatusTone.FAILED),
     HUMAN_CONTROL("사람이 조작 중 · 봇 관측 차단", StatusTone.HUMAN),
-    PAUSED("일시정지", StatusTone.IDLE),
+    PAUSED("멈춤", StatusTone.IDLE),
     READY_TO_MERGE("머지 준비", StatusTone.DONE),
-    CANCELLED("취소됨", StatusTone.IDLE),
-    ESTOPPED("전체 정지", StatusTone.FAILED),
+    CANCELLED("종료됨", StatusTone.IDLE),
+    ESTOPPED("전체 봇 멈춤", StatusTone.FAILED),
     IDLE("쉬는 중", StatusTone.IDLE),
 }
 
 enum class ApprovalMode(val labelKo: String, val descriptionKo: String) {
-    ASK_EVERY_TIME("매번 묻기", "일반 대화와 안전한 조회는 바로 진행하고, 쓰기·전송·위임은 행동마다 확인합니다."),
-    AUTO_REVIEW("자동 검토", "호스트 정책에 따라 안전한 행동은 진행하고 위험한 행동은 확인 카드를 띄웁니다."),
-    DO_NOT_ASK("묻지 않음", "사전 허용한 범위는 확인을 생략하되 결제·영구 삭제·코딩 위임 확인은 유지합니다."),
+    ASK_EVERY_TIME("매번 확인", "일반 대화와 안전한 조회는 바로 진행하고, 쓰기·전송·작업 맡기기는 행동마다 확인합니다."),
+    AUTO_REVIEW("위험할 때만 확인", "호스트 정책에 따라 안전한 행동은 진행하고 위험한 행동은 확인 카드를 띄웁니다."),
+    DO_NOT_ASK("바로 실행", "사전 허용한 범위는 확인을 생략하되 결제·영구 삭제·작업 맡기기 확인은 유지합니다."),
 }
 
 object PrimaryUiLabels {
@@ -103,9 +103,10 @@ object PrimaryUiLabels {
             "approve" -> "승인"
             "reject", "deny" -> "거절"
             "merge" -> "머지"
-            "retry", "resume" -> "다시 시도"
-            "pause" -> "일시정지"
-            "cancel", "abort", "stop" -> "중단"
+            "retry" -> "다시 시도"
+            "resume" -> "다시 켜기"
+            "pause" -> "멈춤"
+            "cancel", "abort", "stop" -> "작업 끝내기"
             "open_report", "report", "deliverable" -> OPEN_REPORT
             else -> cleanedFallback ?: "조치 실행"
         }
@@ -132,6 +133,14 @@ object PrimaryUiLabels {
         "finance" -> "정산 봇"
         "ops" -> "운영 봇"
         else -> role.trim()
+    }
+
+    fun mobileScopeLabelKo(scope: String): String = when (scope.trim().lowercase()) {
+        "mobile:readonly", "readonly" -> "보기만"
+        "mobile:standard", "standard", "" -> "승인·검토"
+        "qa:node" -> "QA 노드"
+        "desktop:attach" -> "데스크톱 연결"
+        else -> "보기만"
     }
 }
 
@@ -218,7 +227,7 @@ enum class ActionClass(
             FINANCIAL -> "결제"
             DESTRUCTIVE -> "영구 삭제"
             POLICY_CHANGE -> "정책 변경"
-            AF_DELEGATE -> "코딩 작업 위임"
+            AF_DELEGATE -> "작업 맡기기"
         }
 
     companion object {
@@ -240,6 +249,7 @@ enum class AfExitCode(
     REFUSED(2, "거부 — 요청한 일은 하지 않았다", StatusTone.REFUSAL, true),
     BUSY(3, "잠시 바쁨 — 다른 작업이 진행 중입니다", StatusTone.REFUSAL, true),
     ACCEPTED_CLEANUP_PENDING(4, "접수됐으나 정리·원장 기록이 남았다", StatusTone.NEEDS, false),
+    REMOTE_UNREACHABLE(75, "접수 여부 미확인 — 원격 호스트에 닿지 못했습니다", StatusTone.NEEDS, false),
     CONFIG_ERROR(78, "설정 오류", StatusTone.FAILED, false);
 
     companion object {

@@ -35,7 +35,7 @@ const KIND_LABEL_KO: Readonly<Record<string, string>> = {
   send: "보내기",
   write_external: "바깥으로 쓰기",
   credential_fill: "자격 증명 입력",
-  af_delegate: "코딩 위임",
+  af_delegate: "작업 맡기기",
   deliverable_signoff: "산출물 검수",
   resume_run: "이어서 진행",
 };

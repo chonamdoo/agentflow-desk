@@ -237,7 +237,7 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
       expect.arrayContaining([
         expect.stringContaining("작업 중 1"),
         expect.stringContaining("머지 준비"),
-        expect.stringContaining("보류"),
+        expect.stringContaining("잠김"),
       ]),
     );
   });

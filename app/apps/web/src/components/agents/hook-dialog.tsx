@@ -9,7 +9,7 @@ import {
   KNOWN_CLAUDE_HOOK_EVENTS,
 } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { NumberField } from "@/components/common/number-field";
 import { Segmented } from "@/components/settings/settings-ui";
@@ -52,6 +52,7 @@ export const SCOPE_LABELS: Record<AgentConfigScope, string> = {
 export const PROVIDER_LABELS: Record<AgentConfigProvider, string> = {
   claude: "Claude Code",
   codex: "Codex",
+  agy: "AGY",
 };
 
 /** The request that saves the form: `add`, or `update` of the hook being edited. */
@@ -120,12 +121,18 @@ export function HookDialog({
   const [diffError, setDiffError] = useState<string | null>(null);
   const [review, setReview] = useState(false);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset only when the dialog opens
+  const prevOpen = useRef<{ open: boolean; editing: HookEntry | null }>({
+    open: false,
+    editing: null,
+  });
+
   useEffect(() => {
-    if (!open) return;
+    const was = prevOpen.current;
+    prevOpen.current = { open, editing };
+    if (!open || (was.open && was.editing === editing)) return;
     setForm(editing ? entryToForm(editing) : emptyHookForm);
-    setSource(writable[0]);
-  }, [open, editing]);
+    setSource(sources.find((s) => !s.error));
+  }, [open, editing, sources]);
 
   const set = (patch: Partial<HookForm>) => setForm((f) => ({ ...f, ...patch }));
   const providers = [...new Set(writable.map((s) => s.provider))];

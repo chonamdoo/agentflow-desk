@@ -1,16 +1,19 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    ApprovalDecider, ApprovalDecision, BotChatMessage, BotPatchRequest, BotRunSummary, BotSummary,
-    ConnectionState, DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope,
-    DiscoveredDesk, GenUiBlock, Item, ItemStatus, PtyBinding, PtyBindingStore, PtyClient, PtyEvent,
-    RealtimeClient, RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot,
-    StartSessionOutcome, StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph,
-    WhenBusy,
+    AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotChatMessage,
+    BotPatchRequest, BotRunSummary, BotSummary, ConnectionState, CreateBotRequest,
+    CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState, DiffResult, DiffScope,
+    DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse, HostStatusResponse, Item, ItemStatus,
+    PtyBinding, PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RealtimeClient,
+    RealtimeHandle, RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome,
+    StartSessionRequest, ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy,
+    parse_af_abort_outcome,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -18,15 +21,68 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use crate::cli::Args;
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::NewSessionSubmit;
+use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
 use crate::server_host::{ManagedDeskServer, ServerLaunchOptions, ensure_local_desk_running};
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionMode {
+    Local {
+        is_standalone: bool,
+    },
+    Remote {
+        destination: String,
+        instance_id: String,
+        local_port: u16,
+    },
+}
+
+impl ConnectionMode {
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    pub fn remote_destination(&self) -> Option<&str> {
+        match self {
+            Self::Remote { destination, .. } => Some(destination),
+            Self::Local { .. } => None,
+        }
+    }
+}
 
 pub enum BackendMsg {
     ServerReady {
         auto_discovered: bool,
-        is_standalone: bool,
+        connection_mode: ConnectionMode,
+        initial_host_mode: Option<HostMode>,
     },
     ServerDiscoveryFailed(String),
+    RemoteTunnelExited {
+        reason: String,
+    },
+    RemoteAttachFailed {
+        destination: String,
+        reason: String,
+    },
+    HeartbeatAck,
+    HeartbeatMissed,
+    RealtimeConnectionChanged(ConnectionState),
+    HostStatusLoaded(Result<HostStatusResponse, String>),
+    HostModeChanged(HostMode),
+    HostResumeResult(Result<HostResumeResponse, String>),
+    AbortOutcome {
+        card_key: String,
+        outcome: AfAbortOutcome,
+    },
+    RetryPinnedAbort(String),
+    RetryRemoteAttach,
+    QaRequestsLoaded(Result<Vec<QaRequest>, String>),
+    QaActionResult(Result<(), String>),
+    QaResultUpdated {
+        project_id: Option<String>,
+        af_run: String,
+    },
+    OpenTaskQa(String),
     StateUpdated(Box<DeskState>),
     StateError(String),
     RealtimeResynced,
@@ -50,6 +106,10 @@ pub enum BackendMsg {
     },
     InboxActionResult(Result<(), String>),
     OpenNewSessionModal,
+    OpenAddBotModal,
+    CloseAddBotModal,
+    BotCreated(Result<Box<BotSummary>, String>),
+    ToggleDiffPane,
     SessionStarted(Result<StartSessionOutcome, String>),
     RetryTerminalTab(u64),
     PtyConnecting {
@@ -91,6 +151,7 @@ pub enum BackendMsg {
     BotChatDelta {
         bot_id: String,
         message_id: String,
+        seq: u64,
         delta: String,
     },
     BotChatDone {
@@ -149,7 +210,9 @@ pub struct BackendController {
     client_slot: Arc<Mutex<Option<DeskClient>>>,
     binding_store_slot: Arc<Mutex<Option<PtyBindingStore>>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
+    realtime_gen: Arc<AtomicU64>,
     managed_server_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
+    remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
 }
 
@@ -157,13 +220,16 @@ pub struct ConnectedDesk {
     pub client: DeskClient,
     pub auto_discovered: bool,
     pub state_file: Option<PathBuf>,
-    pub managed_pid: Option<u32>,
     pub managed_server: Option<ManagedDeskServer>,
+    pub remote_tunnel: Option<ManagedSshTunnel>,
+    pub connection_mode: ConnectionMode,
+    pub initial_host_mode: Option<HostMode>,
 }
 
 pub enum ResolvedConnection {
     Connected(Box<ConnectedDesk>),
     DiscoveryFailed { error: String },
+    RemoteAttachFailed { destination: String, error: String },
 }
 
 fn launch_options_from_args(args: &Args) -> ServerLaunchOptions {
@@ -183,7 +249,35 @@ fn format_discovered_server_label(home_dir: &Path, managed_pid: Option<u32>) -> 
     }
 }
 
-pub fn resolve_connection_sync(runtime: &Runtime, args: &Args) -> Result<ResolvedConnection> {
+pub fn resolve_connection_sync(
+    runtime: &Runtime,
+    args: &Args,
+    tunnel_exit_tx: Option<async_channel::Sender<BackendMsg>>,
+) -> Result<ResolvedConnection> {
+    if args.is_remote_mode() {
+        let opts = RemoteAttachOptions::from_args(args)?;
+        let destination = opts.destination.clone();
+        return match runtime.block_on(connect_remote_desk(&opts, tunnel_exit_tx)) {
+            Ok(attached) => Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
+                client: attached.client,
+                auto_discovered: false,
+                state_file: None,
+                managed_server: None,
+                remote_tunnel: Some(attached.tunnel),
+                connection_mode: ConnectionMode::Remote {
+                    destination: attached.destination,
+                    instance_id: attached.instance_id,
+                    local_port: attached.local_port,
+                },
+                initial_host_mode: attached.host_mode,
+            }))),
+            Err(err) => Ok(ResolvedConnection::RemoteAttachFailed {
+                destination,
+                error: err.to_string(),
+            }),
+        };
+    }
+
     let explicit_token = args.resolve_explicit_token()?;
     if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
         let config = DeskConfig::new(url, token)?;
@@ -192,8 +286,12 @@ pub fn resolve_connection_sync(runtime: &Runtime, args: &Args) -> Result<Resolve
             client,
             auto_discovered: false,
             state_file: args.state_file.clone(),
-            managed_pid: None,
             managed_server: None,
+            remote_tunnel: None,
+            connection_mode: ConnectionMode::Local {
+                is_standalone: false,
+            },
+            initial_host_mode: None,
         })));
     }
 
@@ -234,8 +332,12 @@ fn build_from_discovered(
         client,
         auto_discovered: true,
         state_file,
-        managed_pid,
         managed_server,
+        remote_tunnel: None,
+        connection_mode: ConnectionMode::Local {
+            is_standalone: managed_pid.is_some(),
+        },
+        initial_host_mode: None,
     })))
 }
 
@@ -245,7 +347,9 @@ impl BackendController {
         let client_slot = Arc::new(Mutex::new(None));
         let binding_store_slot = Arc::new(Mutex::new(None));
         let realtime_slot = Arc::new(Mutex::new(None));
+        let realtime_gen = Arc::new(AtomicU64::new(0));
         let managed_server_slot = Arc::new(Mutex::new(None));
+        let remote_tunnel_slot = Arc::new(Mutex::new(None));
         let active_bot_slot = Arc::new(Mutex::new(None));
 
         spawn_pty_loop(
@@ -263,8 +367,34 @@ impl BackendController {
             client_slot,
             binding_store_slot,
             realtime_slot,
+            realtime_gen,
             managed_server_slot,
+            remote_tunnel_slot,
             active_bot_slot,
+        }
+    }
+
+    pub fn set_remote_tunnel(&self, tunnel: Option<ManagedSshTunnel>) {
+        let prev = {
+            let mut guard = self
+                .remote_tunnel_slot
+                .lock()
+                .expect("remote tunnel slot");
+            std::mem::replace(&mut *guard, tunnel)
+        };
+        if let Some(mut old) = prev {
+            old.shutdown();
+        }
+    }
+
+    pub fn shutdown_remote_tunnel(&self) {
+        let tunnel = self
+            .remote_tunnel_slot
+            .lock()
+            .expect("remote tunnel slot")
+            .take();
+        if let Some(mut t) = tunnel {
+            t.shutdown();
         }
     }
 
@@ -325,13 +455,15 @@ impl BackendController {
         *self.client_slot.lock().expect("client slot") = Some(client.clone());
         let old_rt = self.realtime_slot.lock().expect("realtime slot").take();
         let rt_slot = self.realtime_slot.clone();
+        let rt_gen = self.realtime_gen.clone();
+        let expected_gen = rt_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let tx = self.ui_tx.clone();
 
         self.runtime.spawn(async move {
             if let Some(prev) = old_rt {
                 prev.shutdown().await;
             }
-            start_realtime_on(client, rt_slot, tx).await;
+            start_realtime_on(client, rt_slot, rt_gen, expected_gen, tx).await;
         });
     }
 
@@ -340,9 +472,67 @@ impl BackendController {
         let client_slot = self.client_slot.clone();
         let store_slot = self.binding_store_slot.clone();
         let rt_slot = self.realtime_slot.clone();
+        let rt_gen = self.realtime_gen.clone();
         let managed_slot = self.managed_server_slot.clone();
+        let tunnel_slot = self.remote_tunnel_slot.clone();
 
         self.runtime.spawn(async move {
+            if args.is_remote_mode() {
+                let opts = match RemoteAttachOptions::from_args(&args) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        let _ = tx
+                            .send(BackendMsg::RemoteAttachFailed {
+                                destination: args.remote_ssh.clone().unwrap_or_default(),
+                                reason: err.to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                let destination = opts.destination.clone();
+                match connect_remote_desk(&opts, Some(tx.clone())).await {
+                    Ok(attached) => {
+                        let prev_tunnel = {
+                            let mut guard = tunnel_slot.lock().expect("remote tunnel slot");
+                            (*guard).replace(attached.tunnel)
+                        };
+                        if let Some(mut old) = prev_tunnel {
+                            let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
+                        }
+                        *store_slot.lock().expect("binding store") = None;
+                        *client_slot.lock().expect("client slot") = Some(attached.client.clone());
+                        let old_rt = rt_slot.lock().expect("realtime slot").take();
+                        if let Some(prev) = old_rt {
+                            prev.shutdown().await;
+                        }
+                        let expected_gen = rt_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                        let _ = tx
+                            .send(BackendMsg::ServerReady {
+                                auto_discovered: false,
+                                connection_mode: ConnectionMode::Remote {
+                                    destination: attached.destination,
+                                    instance_id: attached.instance_id,
+                                    local_port: attached.local_port,
+                                },
+                                initial_host_mode: attached.host_mode,
+                            })
+                            .await;
+                        start_realtime_on(attached.client, rt_slot, rt_gen, expected_gen, tx)
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(BackendMsg::RemoteAttachFailed {
+                                destination,
+                                reason: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+                return;
+            }
+
             let explicit_token = match args.resolve_explicit_token() {
                 Ok(t) => t,
                 Err(err) => {
@@ -360,8 +550,12 @@ impl BackendController {
                             client,
                             auto_discovered: false,
                             state_file: args.state_file.clone(),
-                            managed_pid: None,
                             managed_server: None,
+                            remote_tunnel: None,
+                            connection_mode: ConnectionMode::Local {
+                                is_standalone: false,
+                            },
+                            initial_host_mode: None,
                         }))
                     })
                     .map_err(anyhow::Error::new)
@@ -380,10 +574,11 @@ impl BackendController {
                         client,
                         auto_discovered,
                         state_file,
-                        managed_pid,
                         managed_server,
+                        remote_tunnel: _,
+                        connection_mode,
+                        initial_host_mode,
                     } = *conn;
-                    let is_standalone = managed_pid.is_some();
                     let prev_managed = {
                         let mut guard = managed_slot.lock().expect("managed server slot");
                         std::mem::replace(&mut *guard, managed_server)
@@ -401,16 +596,26 @@ impl BackendController {
                     if let Some(prev) = old_rt {
                         prev.shutdown().await;
                     }
+                    let expected_gen = rt_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     let _ = tx
                         .send(BackendMsg::ServerReady {
                             auto_discovered,
-                            is_standalone,
+                            connection_mode,
+                            initial_host_mode,
                         })
                         .await;
-                    start_realtime_on(client, rt_slot, tx).await;
+                    start_realtime_on(client, rt_slot, rt_gen, expected_gen, tx).await;
                 }
                 Ok(ResolvedConnection::DiscoveryFailed { error }) => {
                     let _ = tx.send(BackendMsg::ServerDiscoveryFailed(error)).await;
+                }
+                Ok(ResolvedConnection::RemoteAttachFailed { destination, error }) => {
+                    let _ = tx
+                        .send(BackendMsg::RemoteAttachFailed {
+                            destination,
+                            reason: error,
+                        })
+                        .await;
                 }
                 Err(err) => {
                     let _ = tx
@@ -623,6 +828,29 @@ impl BackendController {
         });
     }
 
+    pub fn create_bot(&self, req: CreateBotRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotCreated(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            match client.create_bot(&req).await {
+                Ok(created) => {
+                    *active_bot_slot.lock().expect("active bot slot") = Some(created.bot_id.clone());
+                    let _ = fetch_and_emit_bots(&client, &active_bot_slot, &tx).await;
+                    let _ = tx.send(BackendMsg::BotCreated(Ok(Box::new(created)))).await;
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendMsg::BotCreated(Err(err.to_string()))).await;
+                }
+            }
+        });
+    }
+
     pub fn load_bot_scope(&self, bot_id: String) {
         *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
         self.refresh_bot_scope(bot_id);
@@ -799,19 +1027,203 @@ impl BackendController {
         });
     }
 
+    pub fn fetch_host_status(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.get_host_status().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::HostStatusLoaded(res)).await;
+        });
+    }
+
+    pub fn resume_host(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::HostResumeResult(Err(
+                "Desk 서버에 연결되지 않았습니다".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.resume_host().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::HostResumeResult(res)).await;
+        });
+    }
+
+    pub fn post_af_abort(&self, card_key: String, target: AbortTarget) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::AbortOutcome {
+                card_key,
+                outcome: AfAbortOutcome::UnknownOutcome,
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let outcome = parse_af_abort_outcome(client.post_af_abort(&target).await);
+            let _ = tx
+                .send(BackendMsg::AbortOutcome { card_key, outcome })
+                .await;
+        });
+    }
+
+    pub fn refresh_qa_requests(&self, project_id: Option<String>, af_run: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_qa_requests(project_id.as_deref(), af_run.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::QaRequestsLoaded(res)).await;
+        });
+    }
+
+    pub fn create_qa_request(
+        &self,
+        project_id: String,
+        af_run: String,
+        required_platforms: Vec<QaPlatform>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::QaActionResult(Err(
+                "Desk 서버에 연결되지 않았습니다".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let req_id = format!(
+                "qa-gpui-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let body = CreateQaRequestBody {
+                request_id: req_id,
+                project_id: project_id.clone(),
+                af_run: af_run.clone(),
+                suite_id: "af-mobile-smoke".to_string(),
+                required_platforms,
+            };
+            match client.create_qa_request(&body).await {
+                Ok(_) => {
+                    let list = client
+                        .list_qa_requests(Some(&project_id), Some(&af_run))
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn approve_qa_request(&self, request_id: String, expected_payload_sha256: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client
+                .approve_qa_request(&request_id, &expected_payload_sha256)
+                .await
+            {
+                Ok(updated) => {
+                    let list = client
+                        .list_qa_requests(Some(&updated.project_id), Some(&updated.af_run))
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn cancel_qa_job(&self, request_id: String, platform: QaPlatform, attempt: u32) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.cancel_qa_job(&request_id, platform, attempt).await {
+                Ok(_) => {
+                    if let Ok(req) = client.get_qa_request(&request_id).await {
+                        let list = client
+                            .list_qa_requests(Some(&req.project_id), Some(&req.af_run))
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    }
+                    let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn rerun_qa_job(&self, request_id: String, platform: QaPlatform) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.rerun_qa_job(&request_id, platform).await {
+                Ok(_) => {
+                    if let Ok(req) = client.get_qa_request(&request_id).await {
+                        let list = client
+                            .list_qa_requests(Some(&req.project_id), Some(&req.af_run))
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(BackendMsg::QaRequestsLoaded(list)).await;
+                    }
+                    let _ = tx.send(BackendMsg::QaActionResult(Ok(()))).await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                        .await;
+                }
+            }
+        });
+    }
+
     pub fn shutdown(&self) {
+        self.realtime_gen.fetch_add(1, Ordering::AcqRel);
         let _ = self.pty_cmd_tx.send(PtyCommand::Shutdown);
         if let Some(handle) = self.realtime_slot.lock().expect("realtime slot").take() {
             self.runtime.spawn(async move {
                 handle.shutdown().await;
             });
         }
+        self.shutdown_remote_tunnel();
         self.shutdown_managed_server();
     }
 }
 
 impl Drop for BackendController {
     fn drop(&mut self) {
+        self.shutdown_remote_tunnel();
         self.shutdown_managed_server();
     }
 }
@@ -925,89 +1337,220 @@ pub fn open_in_browser(url: &str) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotRetryPolicy {
+    max_attempts: usize,
+    base_delay: Duration,
+    max_delay: Duration,
+}
+
+impl Default for SnapshotRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 5,
+            base_delay: Duration::from_millis(250),
+            max_delay: Duration::from_secs(4),
+        }
+    }
+}
+
+fn is_transient_snapshot_error(err: &DeskError) -> bool {
+    match err {
+        DeskError::Transport(_) => true,
+        DeskError::HttpStatus { status, .. } => {
+            *status == 408 || *status == 429 || (500..=599).contains(status)
+        }
+        DeskError::InvalidConfig(_)
+        | DeskError::Decode(_)
+        | DeskError::Protocol(_)
+        | DeskError::PtyAttachFailed { .. }
+        | DeskError::SessionRevoked
+        | DeskError::InstanceMismatch { .. }
+        | DeskError::Io(_) => false,
+    }
+}
+
+fn snapshot_jitter_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    nanos ^ (u64::from(std::process::id()) << 32)
+}
+
+fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: u64) -> Duration {
+    let shift = u32::try_from(attempt.min(16)).unwrap_or(16);
+    let base_ms = u64::try_from(policy.base_delay.as_millis()).unwrap_or(u64::MAX);
+    let max_ms = u64::try_from(policy.max_delay.as_millis()).unwrap_or(u64::MAX);
+    let exp_ms = base_ms.saturating_mul(1u64 << shift).min(max_ms);
+    if exp_ms == 0 {
+        return Duration::ZERO;
+    }
+
+    let mut x = seed ^ (attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+
+    let half = (exp_ms / 2).max(1);
+    let span = exp_ms.saturating_sub(half);
+    let jittered = half.saturating_add(if span > 0 { x % (span + 1) } else { 0 });
+    Duration::from_millis(jittered.min(max_ms))
+}
+
 async fn start_realtime_on(
     client: DeskClient,
     rt_slot: Arc<Mutex<Option<RealtimeHandle>>>,
+    rt_gen: Arc<AtomicU64>,
+    expected_gen: u64,
     tx: async_channel::Sender<BackendMsg>,
 ) {
-    match RealtimeClient::new(client).start().await {
-        Ok(handle) => {
-            let mut state_rx = handle.state();
-            let mut notice_rx = handle.subscribe_notices();
-            {
-                let initial = state_rx.borrow().clone();
-                let _ = tx.send(BackendMsg::StateUpdated(Box::new(initial))).await;
-            }
-            *rt_slot.lock().expect("realtime slot") = Some(handle);
-            let tx_notices = tx.clone();
-            tokio::spawn(async move {
-                loop {
-                    match notice_rx.recv().await {
-                        Ok(RealtimeNotice::SessionTranscriptChanged { session_id }) => {
-                            let _ = tx_notices
-                                .send(BackendMsg::SessionTranscriptChanged(session_id))
-                                .await;
+    start_realtime_with_policy(
+        client,
+        rt_slot,
+        rt_gen,
+        expected_gen,
+        tx,
+        SnapshotRetryPolicy::default(),
+    )
+    .await;
+}
+
+async fn start_realtime_with_policy(
+    client: DeskClient,
+    rt_slot: Arc<Mutex<Option<RealtimeHandle>>>,
+    rt_gen: Arc<AtomicU64>,
+    expected_gen: u64,
+    tx: async_channel::Sender<BackendMsg>,
+    policy: SnapshotRetryPolicy,
+) {
+    let max_attempts = policy.max_attempts.max(1);
+    for attempt in 0..max_attempts {
+        if rt_gen.load(Ordering::Acquire) != expected_gen || tx.is_closed() {
+            return;
+        }
+        match RealtimeClient::new(client.clone()).start().await {
+            Ok(handle) => {
+                if rt_gen.load(Ordering::Acquire) != expected_gen || tx.is_closed() {
+                    handle.shutdown().await;
+                    return;
+                }
+                let mut state_rx = handle.state();
+                let mut notice_rx = handle.subscribe_notices();
+                {
+                    let initial = state_rx.borrow().clone();
+                    let _ = tx.send(BackendMsg::StateUpdated(Box::new(initial))).await;
+                }
+                *rt_slot.lock().expect("realtime slot") = Some(handle);
+                let tx_notices = tx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match notice_rx.recv().await {
+                            Ok(RealtimeNotice::SessionTranscriptChanged { session_id }) => {
+                                let _ = tx_notices
+                                    .send(BackendMsg::SessionTranscriptChanged(session_id))
+                                    .await;
+                            }
+                            Ok(RealtimeNotice::BotGenUiBlock { bot_id, .. }) => {
+                                let _ = tx_notices
+                                    .send(BackendMsg::BotGenUiBlockChanged(bot_id))
+                                    .await;
+                            }
+                            Ok(RealtimeNotice::BotChatDelta {
+                                bot_id,
+                                message_id,
+                                seq,
+                                delta,
+                                ..
+                            }) => {
+                                let _ = tx_notices
+                                    .send(BackendMsg::BotChatDelta {
+                                        bot_id,
+                                        message_id,
+                                        seq,
+                                        delta,
+                                    })
+                                    .await;
+                            }
+                            Ok(RealtimeNotice::BotChatDone {
+                                bot_id,
+                                message_id,
+                                content,
+                                ..
+                            }) => {
+                                let _ = tx_notices
+                                    .send(BackendMsg::BotChatDone {
+                                        bot_id,
+                                        message_id,
+                                        content,
+                                    })
+                                    .await;
+                            }
+                            Ok(RealtimeNotice::BotChatUpdated { bot_id, .. }) => {
+                                let _ = tx_notices
+                                    .send(BackendMsg::BotChatChanged(bot_id))
+                                    .await;
+                            }
+                            Ok(RealtimeNotice::Resynced { .. }) => {
+                                let _ = tx_notices.send(BackendMsg::RealtimeResynced).await;
+                            }
+                            Ok(RealtimeNotice::HeartbeatAck) => {
+                                let _ = tx_notices.send(BackendMsg::HeartbeatAck).await;
+                            }
+                            Ok(RealtimeNotice::HeartbeatMissed) => {
+                                let _ = tx_notices.send(BackendMsg::HeartbeatMissed).await;
+                            }
+                            Ok(RealtimeNotice::HostModeChanged { mode, .. }) => {
+                                let _ = tx_notices.send(BackendMsg::HostModeChanged(mode)).await;
+                            }
+                            Ok(RealtimeNotice::QaResult {
+                                project_id, af_run, ..
+                            }) => {
+                                let _ = tx_notices
+                                    .send(BackendMsg::QaResultUpdated { project_id, af_run })
+                                    .await;
+                            }
+                            Ok(RealtimeNotice::ConnectionChanged(conn_state)) => {
+                                let _ = tx_notices
+                                    .send(BackendMsg::RealtimeConnectionChanged(conn_state))
+                                    .await;
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                let _ = tx_notices.send(BackendMsg::RealtimeResynced).await;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
-                        Ok(RealtimeNotice::BotGenUiBlock { bot_id, .. }) => {
-                            let _ = tx_notices
-                                .send(BackendMsg::BotGenUiBlockChanged(bot_id))
-                                .await;
-                        }
-                        Ok(RealtimeNotice::BotChatDelta {
-                            bot_id,
-                            message_id,
-                            delta,
-                            ..
-                        }) => {
-                            let _ = tx_notices
-                                .send(BackendMsg::BotChatDelta {
-                                    bot_id,
-                                    message_id,
-                                    delta,
-                                })
-                                .await;
-                        }
-                        Ok(RealtimeNotice::BotChatDone {
-                            bot_id,
-                            message_id,
-                            content,
-                            ..
-                        }) => {
-                            let _ = tx_notices
-                                .send(BackendMsg::BotChatDone {
-                                    bot_id,
-                                    message_id,
-                                    content,
-                                })
-                                .await;
-                        }
-                        Ok(RealtimeNotice::BotChatUpdated { bot_id, .. }) => {
-                            let _ = tx_notices
-                                .send(BackendMsg::BotChatChanged(bot_id))
-                                .await;
-                        }
-                        Ok(RealtimeNotice::Resynced { .. }) => {
-                            let _ = tx_notices.send(BackendMsg::RealtimeResynced).await;
-                        }
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                });
+                while state_rx.changed().await.is_ok() {
+                    if rt_gen.load(Ordering::Acquire) != expected_gen {
+                        break;
+                    }
+                    let next = state_rx.borrow().clone();
+                    if tx
+                        .send(BackendMsg::StateUpdated(Box::new(next)))
+                        .await
+                        .is_err()
+                    {
+                        break;
                     }
                 }
-            });
-            while state_rx.changed().await.is_ok() {
-                let next = state_rx.borrow().clone();
-                if tx
-                    .send(BackendMsg::StateUpdated(Box::new(next)))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                return;
             }
-        }
-        Err(err) => {
-            let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+            Err(err) => {
+                let has_more = attempt + 1 < max_attempts;
+                if has_more && is_transient_snapshot_error(&err) {
+                    let delay =
+                        jittered_snapshot_backoff(attempt, policy, snapshot_jitter_seed());
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                if rt_gen.load(Ordering::Acquire) == expected_gen && !tx.is_closed() {
+                    let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+                }
+                return;
+            }
         }
     }
 }
@@ -1654,7 +2197,7 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         let turn_time = format_iso_hhmm(&turn.started_at);
         let status_suffix = match turn.status {
             TurnStatus::Failed => Some("실패"),
-            TurnStatus::Interrupted => Some("중단됨"),
+            TurnStatus::Interrupted => Some("종료됨"),
             _ => None,
         };
         let meta = match (turn_time, status_suffix) {
@@ -1777,7 +2320,8 @@ fn item_to_view(rec: &desk_protocol::ItemRecord) -> Option<ThreadItemView> {
             })
         }
         Item::AssistantMessage(a) => {
-            let trimmed = a.text.trim();
+            let cleaned = desk_protocol::bot_guard::scrub_legacy_brand(a.text.trim());
+            let trimmed = cleaned.trim();
             if a.status != ItemStatus::InProgress && trimmed.is_empty() {
                 return None;
             }
@@ -2394,5 +2938,193 @@ Idle: 2
             DiffScope::Session,
         );
         assert!(server_err.is_err());
+    }
+
+    #[test]
+    fn transient_snapshot_error_classification_and_jittered_backoff_are_bounded() {
+        assert!(is_transient_snapshot_error(&DeskError::Transport(
+            "connection refused".to_string()
+        )));
+        assert!(is_transient_snapshot_error(&DeskError::HttpStatus {
+            status: 503,
+            message: "service unavailable".to_string(),
+        }));
+        assert!(is_transient_snapshot_error(&DeskError::HttpStatus {
+            status: 429,
+            message: "rate limited".to_string(),
+        }));
+        assert!(!is_transient_snapshot_error(&DeskError::HttpStatus {
+            status: 401,
+            message: "unauthorized".to_string(),
+        }));
+        assert!(!is_transient_snapshot_error(&DeskError::InvalidConfig(
+            "bad url".to_string()
+        )));
+
+        let policy = SnapshotRetryPolicy {
+            max_attempts: 5,
+            base_delay: Duration::from_millis(100),
+            max_delay: Duration::from_millis(600),
+        };
+        let mut observed = std::collections::HashSet::new();
+        for attempt in 0..8 {
+            let exp_cap = Duration::from_millis((100u64 << attempt.min(16)).min(600));
+            let min_bound = exp_cap / 2;
+            for seed in [1u64, 42, 999_999] {
+                let d = jittered_snapshot_backoff(attempt, policy, seed);
+                assert!(d >= min_bound, "attempt {attempt}: {d:?} < {min_bound:?}");
+                assert!(d <= policy.max_delay, "attempt {attempt}: {d:?} > max");
+                assert!(d <= exp_cap, "attempt {attempt}: {d:?} > {exp_cap:?}");
+                if attempt == 2 {
+                    observed.insert(d);
+                }
+            }
+        }
+        assert!(observed.len() > 1, "jitter should vary across seeds");
+    }
+
+    async fn spawn_snapshot_retry_mock(
+        responses: Vec<u16>,
+    ) -> (String, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = calls.clone();
+
+        let handle = tokio::spawn(async move {
+            let snap_body = serde_json::json!({
+                "seq": 7,
+                "serverVersion": "0.7.8",
+                "generatedAt": "2026-11-26T22:00:00.000Z",
+                "projects": [],
+                "sessions": [],
+                "inbox": [],
+                "runner": { "connected": false, "state": "offline" }
+            })
+            .to_string();
+
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = calls_ref.fetch_add(1, Ordering::SeqCst) as usize;
+                let status = responses.get(idx).copied().unwrap_or(503);
+                let body = snap_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.starts_with("GET /ws ") {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let err_body = r#"{"error":"err"}"#;
+                    let resp = if status == 200 {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err_body.len(),
+                            err_body
+                        )
+                    };
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://127.0.0.1:{port}"), calls, handle)
+    }
+
+    #[tokio::test]
+    async fn start_realtime_retries_transient_snapshot_failures_and_succeeds() {
+        let (url, calls, task) = spawn_snapshot_retry_mock(vec![503, 502, 200]).await;
+        let client = DeskClient::new(DeskConfig::new(&url, "t".repeat(32)).unwrap()).unwrap();
+        let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = async_channel::unbounded();
+        let policy = SnapshotRetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+        };
+
+        let rt_slot_run = rt_slot.clone();
+        let rt_gen_run = rt_gen.clone();
+        let runner = tokio::spawn(async move {
+            start_realtime_with_policy(client, rt_slot_run, rt_gen_run, 1, tx, policy).await;
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected initial StateUpdated")
+            .expect("channel open");
+        assert!(matches!(first, BackendMsg::StateUpdated(state) if state.last_seq == 7));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(rt_slot.lock().unwrap().is_some());
+
+        let handle = rt_slot.lock().unwrap().take();
+        if let Some(handle) = handle {
+            handle.shutdown().await;
+        }
+        rt_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = runner.await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn start_realtime_stops_immediately_on_401_and_bounds_exhausted_retries() {
+        let (url_401, calls_401, task_401) = spawn_snapshot_retry_mock(vec![401, 200]).await;
+        let client_401 =
+            DeskClient::new(DeskConfig::new(&url_401, "t".repeat(32)).unwrap()).unwrap();
+        let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = async_channel::unbounded();
+        let policy = SnapshotRetryPolicy {
+            max_attempts: 4,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+        };
+
+        start_realtime_with_policy(client_401, rt_slot.clone(), rt_gen.clone(), 1, tx, policy).await;
+        let msg = rx.recv().await.expect("StateError on 401");
+        assert!(matches!(msg, BackendMsg::StateError(_)));
+        assert_eq!(calls_401.load(Ordering::SeqCst), 1);
+        task_401.abort();
+
+        let (url_503, calls_503, task_503) = spawn_snapshot_retry_mock(vec![503, 503, 503]).await;
+        let client_503 =
+            DeskClient::new(DeskConfig::new(&url_503, "t".repeat(32)).unwrap()).unwrap();
+        let (tx2, rx2) = async_channel::unbounded();
+        let policy3 = SnapshotRetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(15),
+        };
+        start_realtime_with_policy(client_503, rt_slot.clone(), rt_gen.clone(), 1, tx2, policy3)
+            .await;
+        let err_msg = rx2.recv().await.expect("StateError after exhausted retries");
+        assert!(matches!(err_msg, BackendMsg::StateError(_)));
+        assert_eq!(calls_503.load(Ordering::SeqCst), 3);
+        task_503.abort();
+
+        // Superseded generation exits without emitting StateError.
+        let (url_sup, calls_sup, task_sup) = spawn_snapshot_retry_mock(vec![503, 200]).await;
+        let client_sup =
+            DeskClient::new(DeskConfig::new(&url_sup, "t".repeat(32)).unwrap()).unwrap();
+        let (tx3, rx3) = async_channel::unbounded();
+        rt_gen.store(2, Ordering::SeqCst);
+        start_realtime_with_policy(client_sup, rt_slot, rt_gen, 1, tx3, policy3).await;
+        assert_eq!(calls_sup.load(Ordering::SeqCst), 0);
+        assert!(rx3.try_recv().is_err());
+        task_sup.abort();
     }
 }

@@ -21,26 +21,26 @@ import { ABORTING_SLOW_HEADING, ABORTING_THRESHOLD_MS } from "./af-scope-badge";
 export function cardStateBadgeClass(state: string): string {
   switch (state.toUpperCase()) {
     case "WORKING":
-      return "border-[color-mix(in_oklch,var(--running,var(--status-running))_32%,transparent)] bg-[color-mix(in_oklch,var(--running,var(--status-running))_12%,transparent)] text-[var(--running,var(--status-running))]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] text-[var(--running,var(--status-running))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--running,var(--status-running))_30%,transparent)]";
     case "IDLE":
     case "QUEUED":
     case "PAUSED":
     case "CANCELLED":
-      return "border-[color-mix(in_oklch,var(--idle,var(--status-idle))_32%,transparent)] bg-[color-mix(in_oklch,var(--idle,var(--status-idle))_12%,transparent)] text-[var(--idle,var(--status-idle))]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--idle,var(--status-idle))_15%,transparent)] text-[var(--idle,var(--status-idle))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--idle,var(--status-idle))_30%,transparent)]";
     case "NEEDS_YOU":
-      return "border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_14%,transparent)] text-[var(--needs,var(--status-waiting))]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]";
     case "READY_TO_MERGE":
-      return "border-[color-mix(in_oklch,var(--done,var(--status-done))_32%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] text-[var(--done,var(--status-done))]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--done,var(--status-done))_15%,transparent)] text-[var(--done,var(--status-done))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--done,var(--status-done))_30%,transparent)]";
     case "PR_OPEN":
-      return "border-[color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_32%,transparent)] bg-[color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_12%,transparent)] text-[var(--human,oklch(0.735_0.145_212))]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_15%,transparent)] text-[var(--human,oklch(0.735_0.145_212))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_30%,transparent)]";
     case "MERGED":
-      return "border-[color-mix(in_oklch,var(--merged,oklch(0.745_0.140_302))_32%,transparent)] bg-[color-mix(in_oklch,var(--merged,oklch(0.745_0.140_302))_12%,transparent)] text-[var(--merged,oklch(0.745_0.140_302))]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--merged,oklch(0.745_0.140_302))_15%,transparent)] text-[var(--merged,oklch(0.745_0.140_302))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--merged,oklch(0.745_0.140_302))_30%,transparent)]";
     case "BLOCKED":
-      return "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_34%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_12%,transparent)] text-[var(--failed,var(--status-failed))]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_15%,transparent)] text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_30%,transparent)]";
     case "ABORTING":
-      return "border-[color-mix(in_oklch,var(--refusal,oklch(0.705_0.050_250))_34%,transparent)] bg-[color-mix(in_oklch,var(--refusal,oklch(0.705_0.050_250))_12%,transparent)] text-[var(--refusal,oklch(0.705_0.050_250))]";
+      return "border-transparent bg-[color-mix(in_oklch,var(--refusal,oklch(0.705_0.050_250))_15%,transparent)] text-[var(--refusal,oklch(0.705_0.050_250))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--refusal,oklch(0.705_0.050_250))_30%,transparent)]";
     default:
-      return "border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--fg3,var(--muted-foreground))]";
+      return "border-transparent bg-[var(--s2,var(--muted))] text-[var(--fg3,var(--muted-foreground))] shadow-[inset_0_0_0_1px_var(--line,var(--border))]";
   }
 }
 
@@ -219,7 +219,7 @@ export function AfCardRow({
       data-testid={`af-card-${cardKey}`}
       data-state={card.card_state}
       className={cn(
-        "px-4 py-3.5 transition-colors [box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none]",
+        "px-4 py-3.5 transition-colors duration-[var(--dur-1)] ease-[var(--e-out)] hover:bg-[var(--s2)]/45 [box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none]",
         card.card_state === "NEEDS_YOU" && "bg-[color-mix(in_oklch,var(--needs)_5%,var(--s1))]",
         isSelected &&
           "bg-[var(--s2)] [box-shadow:inset_2px_0_0_var(--ember),inset_0_-1px_0_var(--line)]",
@@ -281,7 +281,7 @@ export function AfCardRow({
             data-testid={`af-card-select-run-${card.run}`}
             onClick={() => onSelectRun?.(card.run === selectedRunId ? null : (card.run ?? null))}
             className={cn(
-              "chip t-3xs cursor-pointer py-0.5 font-mono transition-colors",
+              "chip ds-press t-3xs cursor-pointer py-0.5 font-mono",
               isSelected &&
                 "text-[var(--fg)] [box-shadow:inset_0_0_0_1px_color-mix(in_oklch,var(--ember)_48%,transparent)]",
             )}
@@ -395,15 +395,11 @@ export function AfCardRow({
               disabled={busy}
               data-testid="af-action-pause"
               onClick={() =>
-                void executeAf(
-                  "pause",
-                  { project: projectId, run: card.run },
-                  "작업을 일시정지했습니다.",
-                )
+                void executeAf("pause", { project: projectId, run: card.run }, "작업을 멈췄습니다.")
               }
             >
               <Pause className="mr-1 size-3" />
-              일시정지
+              멈춤
             </Button>
           )}
 
@@ -417,12 +413,12 @@ export function AfCardRow({
               void executeAf(
                 "resume",
                 { project: projectId, run: card.run },
-                "작업을 재개했습니다.",
+                "작업을 다시 켰습니다.",
               )
             }
           >
             <Play className="mr-1 size-3" />
-            재개
+            다시 켜기
           </Button>
         )}
 
@@ -435,10 +431,10 @@ export function AfCardRow({
               variant="destructive"
               disabled={cancelBusy}
               data-testid="af-action-abort"
-              onClick={() => void executeAf(abort.op, abort.body, "작업 취소를 요청했습니다.")}
+              onClick={() => void executeAf(abort.op, abort.body, "작업 끝내기를 요청했습니다.")}
             >
               <XCircle className="mr-1 size-3" />
-              취소
+              작업 끝내기
             </Button>
           )}
 

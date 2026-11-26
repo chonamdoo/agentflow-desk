@@ -57,6 +57,43 @@ export interface BotPendingActionRecord {
 }
 
 const DEFAULT_CONVERSATION_PREFIX = "conv_";
+let nextChatSavepointSeq = 0;
+
+function runInChatTx<T>(db: DatabaseSync, fn: () => T): T {
+  if (!db.isTransaction) {
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      const result = fn();
+      db.exec("COMMIT;");
+      return result;
+    } catch (err) {
+      if (db.isTransaction) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch (rbErr) {
+          console.error("Failed to rollback bot chat SQLite transaction", rbErr);
+        }
+      }
+      throw err;
+    }
+  }
+  nextChatSavepointSeq += 1;
+  const sp = `sp_bot_chat_${nextChatSavepointSeq}`;
+  db.exec(`SAVEPOINT ${sp};`);
+  try {
+    const result = fn();
+    db.exec(`RELEASE SAVEPOINT ${sp};`);
+    return result;
+  } catch (err) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
+      db.exec(`RELEASE SAVEPOINT ${sp};`);
+    } catch (rbErr) {
+      console.error("Failed to rollback bot chat SQLite savepoint", rbErr);
+    }
+    throw err;
+  }
+}
 
 function hasTable(db: DatabaseSync, name: string): boolean {
   return Boolean(
@@ -248,69 +285,71 @@ export function appendUserChatMessage(
   const nowMs = input.nowMs ?? Date.now();
   const normalizedClientId = input.clientMessageId?.trim() || null;
 
-  if (normalizedClientId) {
-    const dupRow = db
-      .prepare(
-        `SELECT * FROM bot_chat_messages
-          WHERE conversation_id = ? AND client_message_id = ?
-          LIMIT 1`,
-      )
-      .get(input.conversationId, normalizedClientId) as Record<string, unknown> | undefined;
-    if (dupRow) {
-      const userMessage = mapMessageRow(dupRow);
-      const replyRow = db
+  return runInChatTx(db, () => {
+    if (normalizedClientId) {
+      const dupRow = db
         .prepare(
           `SELECT * FROM bot_chat_messages
-            WHERE conversation_id = ? AND seq > ? AND role = 'assistant'
-            ORDER BY seq ASC
+            WHERE conversation_id = ? AND client_message_id = ?
             LIMIT 1`,
         )
-        .get(input.conversationId, userMessage.seq) as Record<string, unknown> | undefined;
-      return {
-        duplicate: true,
-        userMessage,
-        existingAssistantReply: replyRow ? mapMessageRow(replyRow) : null,
-      };
+        .get(input.conversationId, normalizedClientId) as Record<string, unknown> | undefined;
+      if (dupRow) {
+        const userMessage = mapMessageRow(dupRow);
+        const replyRow = db
+          .prepare(
+            `SELECT * FROM bot_chat_messages
+              WHERE conversation_id = ? AND seq > ? AND role = 'assistant'
+              ORDER BY seq ASC
+              LIMIT 1`,
+          )
+          .get(input.conversationId, userMessage.seq) as Record<string, unknown> | undefined;
+        return {
+          duplicate: true,
+          userMessage,
+          existingAssistantReply: replyRow ? mapMessageRow(replyRow) : null,
+        };
+      }
     }
-  }
 
-  const nextSeqRow = db
-    .prepare(
-      `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
-         FROM bot_chat_messages
-        WHERE conversation_id = ?`,
-    )
-    .get(input.conversationId) as { readonly next_seq: number };
-  const seq = Number(nextSeqRow.next_seq);
-  const messageId = `msg_${randomUUID().replaceAll("-", "")}`;
-  db.prepare(
-    `INSERT INTO bot_chat_messages (
-       message_id, conversation_id, bot_id, seq, role, content, client_message_id,
-       linked_run_id, linked_approval_id, linked_project_id, status_code, reason_code,
-       tool_events_json, created_at
-     ) VALUES (?, ?, ?, ?, 'user', ?, ?, NULL, NULL, ?, 'accepted', NULL, NULL, ?)`,
-  ).run(
-    messageId,
-    input.conversationId,
-    input.botId,
-    seq,
-    input.content,
-    normalizedClientId,
-    input.linkedProjectId ?? null,
-    nowMs,
-  );
-  db.prepare("UPDATE bot_conversations SET updated_at = ? WHERE conversation_id = ?").run(
-    nowMs,
-    input.conversationId,
-  );
-  const inserted = db
-    .prepare("SELECT * FROM bot_chat_messages WHERE message_id = ?")
-    .get(messageId) as Record<string, unknown>;
-  return {
-    duplicate: false,
-    userMessage: mapMessageRow(inserted),
-    existingAssistantReply: null,
-  };
+    const nextSeqRow = db
+      .prepare(
+        `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
+           FROM bot_chat_messages
+          WHERE conversation_id = ?`,
+      )
+      .get(input.conversationId) as { readonly next_seq: number };
+    const seq = Number(nextSeqRow.next_seq);
+    const messageId = `msg_${randomUUID().replaceAll("-", "")}`;
+    db.prepare(
+      `INSERT INTO bot_chat_messages (
+         message_id, conversation_id, bot_id, seq, role, content, client_message_id,
+         linked_run_id, linked_approval_id, linked_project_id, status_code, reason_code,
+         tool_events_json, created_at
+       ) VALUES (?, ?, ?, ?, 'user', ?, ?, NULL, NULL, ?, 'accepted', NULL, NULL, ?)`,
+    ).run(
+      messageId,
+      input.conversationId,
+      input.botId,
+      seq,
+      input.content,
+      normalizedClientId,
+      input.linkedProjectId ?? null,
+      nowMs,
+    );
+    db.prepare("UPDATE bot_conversations SET updated_at = ? WHERE conversation_id = ?").run(
+      nowMs,
+      input.conversationId,
+    );
+    const inserted = db
+      .prepare("SELECT * FROM bot_chat_messages WHERE message_id = ?")
+      .get(messageId) as Record<string, unknown>;
+    return {
+      duplicate: false,
+      userMessage: mapMessageRow(inserted),
+      existingAssistantReply: null,
+    };
+  });
 }
 
 export function appendAssistantChatMessage(
@@ -332,46 +371,48 @@ export function appendAssistantChatMessage(
 ): BotChatMessageRecord {
   ensureBotChatSchema(db);
   const nowMs = input.nowMs ?? Date.now();
-  const nextSeqRow = db
-    .prepare(
-      `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
-         FROM bot_chat_messages
-        WHERE conversation_id = ?`,
-    )
-    .get(input.conversationId) as { readonly next_seq: number };
-  const seq = Number(nextSeqRow.next_seq);
-  const messageId = input.messageId ?? `msg_${randomUUID().replaceAll("-", "")}`;
-  const toolEventsJson =
-    input.toolEvents && input.toolEvents.length > 0 ? JSON.stringify(input.toolEvents) : null;
-  db.prepare(
-    `INSERT INTO bot_chat_messages (
-       message_id, conversation_id, bot_id, seq, role, content, client_message_id,
-       linked_run_id, linked_approval_id, linked_project_id, status_code, reason_code,
-       tool_events_json, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    messageId,
-    input.conversationId,
-    input.botId,
-    seq,
-    input.role ?? "assistant",
-    input.content,
-    input.linkedRunId ?? null,
-    input.linkedApprovalId ?? null,
-    input.linkedProjectId ?? null,
-    input.statusCode ?? "completed",
-    input.reasonCode ?? null,
-    toolEventsJson,
-    nowMs,
-  );
-  db.prepare("UPDATE bot_conversations SET updated_at = ? WHERE conversation_id = ?").run(
-    nowMs,
-    input.conversationId,
-  );
-  const inserted = db
-    .prepare("SELECT * FROM bot_chat_messages WHERE message_id = ?")
-    .get(messageId) as Record<string, unknown>;
-  return mapMessageRow(inserted);
+  return runInChatTx(db, () => {
+    const nextSeqRow = db
+      .prepare(
+        `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
+           FROM bot_chat_messages
+          WHERE conversation_id = ?`,
+      )
+      .get(input.conversationId) as { readonly next_seq: number };
+    const seq = Number(nextSeqRow.next_seq);
+    const messageId = input.messageId ?? `msg_${randomUUID().replaceAll("-", "")}`;
+    const toolEventsJson =
+      input.toolEvents && input.toolEvents.length > 0 ? JSON.stringify(input.toolEvents) : null;
+    db.prepare(
+      `INSERT INTO bot_chat_messages (
+         message_id, conversation_id, bot_id, seq, role, content, client_message_id,
+         linked_run_id, linked_approval_id, linked_project_id, status_code, reason_code,
+         tool_events_json, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      messageId,
+      input.conversationId,
+      input.botId,
+      seq,
+      input.role ?? "assistant",
+      input.content,
+      input.linkedRunId ?? null,
+      input.linkedApprovalId ?? null,
+      input.linkedProjectId ?? null,
+      input.statusCode ?? "completed",
+      input.reasonCode ?? null,
+      toolEventsJson,
+      nowMs,
+    );
+    db.prepare("UPDATE bot_conversations SET updated_at = ? WHERE conversation_id = ?").run(
+      nowMs,
+      input.conversationId,
+    );
+    const inserted = db
+      .prepare("SELECT * FROM bot_chat_messages WHERE message_id = ?")
+      .get(messageId) as Record<string, unknown>;
+    return mapMessageRow(inserted);
+  });
 }
 
 export function listBotChatMessages(

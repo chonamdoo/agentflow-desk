@@ -152,7 +152,7 @@ export function RoutineEditor({
                 <div className="flex items-center gap-2">
                   <span className="truncate font-semibold text-foreground">{routine.name}</span>
                   <ToneBadge tone={isPaused ? "idle" : "done"} glyph={isPaused ? "paused" : "done"}>
-                    {isPaused ? "일시 정지" : "활성"}
+                    {isPaused ? "멈춤" : "활성"}
                   </ToneBadge>
                 </div>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
@@ -188,7 +188,7 @@ export function RoutineEditor({
                     onClick={() => onToggleRoutine(routine.routineId, !isPaused)}
                     className={`${AF_BTN_SECONDARY} px-2 py-1 text-[11px]`}
                   >
-                    {isPaused ? "활성화" : "일시정지"}
+                    {isPaused ? "다시 켜기" : "멈춤"}
                   </button>
                 ) : null}
               </div>
@@ -202,7 +202,7 @@ export function RoutineEditor({
               >
                 <div className="font-semibold text-foreground">
                   안전 테스트 완료 · 외부 쓰기 {dryRun.externalWritesAttempted}건 · 스케줄 유지(
-                  {dryRun.routineRemainedPaused ? "일시 정지 유지" : "활성 유지"})
+                  {dryRun.routineRemainedPaused ? "멈춤 유지" : "활성 유지"})
                 </div>
                 <p className="mt-0.5 text-muted-foreground">{dryRun.summary}</p>
               </div>

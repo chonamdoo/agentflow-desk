@@ -21,7 +21,7 @@ import { getRequestMobileSession } from "../network/ingress";
 import { PasswordRuleError } from "../network/store";
 import { TailscaleCliError } from "../network/tailscale";
 import type { TailscaleMobileManager } from "../network/tailscale-mobile";
-import { isRemoteRequest, isTailscaleIngress, peerAddress } from "../security";
+import { formatHostPort, isRemoteRequest, isTailscaleIngress, peerAddress } from "../security";
 import { badRequest, conflict, forbidden, notFound, ServiceError } from "../services/errors";
 import {
   buildMobilePairPayload,
@@ -139,6 +139,9 @@ function validateMobilePairOrigin(
 function resolvePairingBoundHost(ctx: NetworkRouteContext, probe: TailscaleProbeResult): string {
   const serveHost = ctx.tailscale?.expectedHost();
   if (serveHost) return serveHost;
+  if (!isAfdeskFeatureEnabled(ctx.flags, "remoteAccess")) {
+    return `127.0.0.1:${ctx.network.port}`;
+  }
   if (probe.connected && probe.magicDnsName) {
     return probe.httpsServeEnabled
       ? probe.magicDnsName
@@ -148,7 +151,7 @@ function resolvePairingBoundHost(ctx: NetworkRouteContext, probe: TailscaleProbe
     return `${probe.tailscaleIpv4}:${ctx.network.port}`;
   }
   const lan = ctx.network.candidates().find((entry) => entry.kind === "lan");
-  if (lan) return `${lan.host}:${ctx.network.port}`;
+  if (lan) return formatHostPort(lan.host, ctx.network.port);
   return `127.0.0.1:${ctx.network.port}`;
 }
 
@@ -539,7 +542,7 @@ export function authRoutes(ctx: NetworkRouteContext) {
       }
       return c.json(outcome.response, 200);
     })
-    .post("/ws-ticket", tailscaleGuard, (c) => {
+    .post("/ws-ticket", (c) => {
       setNoStore(c);
       const session = getRequestMobileSession(c.req.raw);
       if (!session) {

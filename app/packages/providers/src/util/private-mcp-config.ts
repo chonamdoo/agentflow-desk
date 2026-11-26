@@ -50,7 +50,7 @@ export function writePrivateMcpConfig(opts: {
     mkdirSync(root, { recursive: true, mode: 0o700 });
     dir = mkdtempSync(path.join(root, `${PRIVATE_MCP_FOLDER_PREFIX}${name}-`));
   } else {
-    dir = mkdtempSync(path.join(tmpdir(), `codeden-mcp-${name}-`));
+    dir = mkdtempSync(path.join(tmpdir(), `agentflow-mcp-${name}-`));
   }
   const remove = () => rmSync(dir, { recursive: true, force: true });
   const file = path.join(dir, PRIVATE_MCP_CONFIG_NAME);

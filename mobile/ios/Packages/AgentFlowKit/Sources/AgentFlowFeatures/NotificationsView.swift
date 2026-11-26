@@ -79,7 +79,7 @@ public struct NotificationsView: View {
                         .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
                         .agentFlowCard()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileCardButtonStyle())
                 }
 
                 SectionHeading(text: "푸시 본문")

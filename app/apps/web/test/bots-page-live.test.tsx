@@ -675,7 +675,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     expect(screen.queryByTestId("bot-inspector")).toBeNull();
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     const inspector = screen.getByTestId("bot-inspector");
-    fireEvent.click(within(inspector).getByRole("tab", { name: "승인 방식" }));
+    fireEvent.click(within(inspector).getByRole("tab", { name: "확인 기준" }));
     fireEvent.click(within(inspector).getByTestId("autonomy-mode-btn-1"));
     await waitFor(() => {
       expect(
@@ -740,7 +740,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("긴급 정지 활성");
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
     });
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
     await waitFor(() => {
@@ -922,7 +922,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         ts: "2026-11-25T12:00:00.000Z",
       });
       await waitFor(() => {
-        expect(screen.getByTestId("bots-status-bar").textContent).toContain("긴급 정지 활성");
+        expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
       });
 
       const fetchesAfterEstop = statusFetchCount;

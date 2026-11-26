@@ -122,6 +122,21 @@ public protocol PushRegistrationRepository: Sendable {
     func registerApnsToken(_ token: String) async throws
 }
 
+public protocol HostModeRepository: Sendable {
+    func fetchHostStatus() async throws -> HostStatus
+    func resumeHost() async throws -> HostResumeResponse
+}
+
+public protocol QaRepository: Sendable {
+    func fetchQaRequests(projectId: String?, afRun: String?) async throws -> [QaRequest]
+    func fetchQaRequest(requestId: String) async throws -> QaRequest
+    func approveQaRequest(requestId: String, expectedPayloadSha256: String) async throws -> QaRequest
+    func cancelQaAttempt(requestId: String, platform: QaPlatform, attempt: Int) async throws -> QaAttempt
+    func rerunQaPlatform(requestId: String, platform: QaPlatform) async throws -> QaAttempt
+    /// Authenticated artifact bytes verified against both `X-Content-SHA256` and `artifact.sha256`.
+    func fetchQaArtifactData(requestId: String, platform: QaPlatform, attempt: Int, artifact: QaArtifact) async throws -> Data
+}
+
 public protocol ConnectionRepository: Sendable {
     func loadProfiles() async -> [RemoteHostProfile]
     func activeProfile() async -> RemoteHostProfile?
@@ -157,12 +172,17 @@ public struct BiometricChallenge: Sendable, Equatable {
 /// The device's hardware-bound biometric key. The private key never leaves the secure hardware and
 /// is released only after a strong biometric; a signature is the proof the server accepts.
 public protocol BiometricSigner: Sendable {
+    var isHardwareSecureEnclaveAvailable: Bool { get }
     /// Base64 X.509 SPKI of the existing key, or nil when none was created.
     func existingPublicKey() -> String?
     /// Returns the existing key or creates one. Throws when this device cannot hold such a key.
     func createKeyIfNeeded() throws -> String
     /// Shows the biometric prompt and signs the UTF-8 bytes of `payload`; returns base64 DER ECDSA.
     func sign(payload: String, reason: String) async -> Result<String, DomainError>
+}
+
+public extension BiometricSigner {
+    var isHardwareSecureEnclaveAvailable: Bool { true }
 }
 
 /// Wraps a raw ANSI x9.63 P-256 public key into X.509 SubjectPublicKeyInfo DER.

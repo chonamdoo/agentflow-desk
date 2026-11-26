@@ -816,7 +816,7 @@ async function startServerWithLock(
           version: CODEDEN_VERSION,
           startedAt: new Date(startedAt).toISOString(),
         };
-        writeJsonFile(paths.serverLock, lock);
+        writeJsonFile(paths.serverLock, lock, 0o600);
         log(`server listening on ${url}`);
         if (network.enabled) {
           log(

@@ -55,6 +55,10 @@ class AppNavigationContractTest {
             AppDestination.EvidenceDetail(runId = "run_40a1"),
             AppDestination.Approval(approvalId = "appr-1"),
             AppDestination.GlobalHalt,
+            AppDestination.QaList,
+            AppDestination.QaDetail(afRun = "run_91c4", requestId = "req-1", attempt = 2, platform = "android"),
+            AppDestination.HostModeDetail,
+            AppDestination.StopHandoff(runId = "run_91c4", exitCode = 75),
         )
         keys.forEach { key ->
             val encoded = Json.encodeToString(AppDestination.serializer(), key)
@@ -110,6 +114,11 @@ class AppNavigationContractTest {
             listOf("worker", "coordinator", "coding_coordinator", "research", "finance", "ops").forEach {
                 add(PrimaryUiLabels.botRoleLabelKo(it))
             }
+            listOf("mobile:standard", "mobile:readonly").forEach {
+                val localized = PrimaryUiLabels.mobileScopeLabelKo(it)
+                assertFalse("Raw wire scope leaked: $localized", localized.contains("mobile:"))
+                add(localized)
+            }
             add(BoardProjection.ongoingText(working = 2, needsYou = 1))
             addAll(BriefingSummary.lines(sampleCards, emptyList(), nowMs = 0L))
             add(RoomSummary("r1", "주간 리뷰", "coordinator", 3, 1, 4, "running").detailLine)
@@ -140,7 +149,9 @@ class AppNavigationContractTest {
         assertEquals("머지 준비", CardState.READY_TO_MERGE.labelKo)
         assertEquals("확인 필요", CardState.NEEDS_YOU.labelKo)
         assertEquals("보고서 열기", PrimaryUiLabels.actionOpLabelKo("open_report"))
-        assertEquals("매번 묻기 / 자동 검토 / 묻지 않음", PrimaryUiLabels.APPROVAL_MODES_SUMMARY)
-        assertEquals("코딩 작업 위임", ActionClass.AF_DELEGATE.kindLabelKo)
+        assertEquals("매번 확인 / 위험할 때만 확인 / 바로 실행", PrimaryUiLabels.APPROVAL_MODES_SUMMARY)
+        assertEquals("작업 맡기기", ActionClass.AF_DELEGATE.kindLabelKo)
+        assertEquals("승인·검토", PrimaryUiLabels.mobileScopeLabelKo("mobile:standard"))
+        assertEquals("보기만", PrimaryUiLabels.mobileScopeLabelKo("mobile:readonly"))
     }
 }
