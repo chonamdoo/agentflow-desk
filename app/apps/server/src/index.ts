@@ -63,6 +63,37 @@ export {
   resolveCliHeadlessHost,
   resolveCliTailscaleMobile,
 } from "./afdesk-flags";
+export {
+  type AdoptGlobalHoldInput,
+  type AdoptRestoredHostOptions,
+  type AdoptRestoredHostResult,
+  AFDESK_HOST_MODE_FILE_ENV,
+  adoptRestoredHost,
+  BOOT_HOLD_ENABLED_STARTUP_STEPS,
+  type BootHoldEnabledStartupStep,
+  createDefaultResumeHelper,
+  DEFAULT_HOST_MODE_FILE,
+  DEFAULT_HOSTCTL_BIN,
+  HostAdoptError,
+  type HostAdoptErrorCode,
+  HostModeError,
+  type HostModeErrorCode,
+  type HostResumeHelper,
+  isBootHoldBlockedStartPath,
+  NORMAL_ONLY_STARTUP_STEPS,
+  type NormalOnlyStartupStep,
+  type QaAdoptSanitizationReport,
+  readBootEstopFlag,
+  readHostMode,
+  resolveHostModeFilePath,
+  resolveStartupHostMode,
+  runPostListenStartup,
+  runPreListenStartup,
+  runServerStartupPhases,
+  type ServerStartupConfig,
+  type ServerStartupTargets,
+  type StartupHostModeResolution,
+} from "./host";
 export type { NetworkAccess } from "./network/access";
 export { isLoopbackAddress, listAddresses } from "./network/addresses";
 export { generatePassphrase } from "./network/password";

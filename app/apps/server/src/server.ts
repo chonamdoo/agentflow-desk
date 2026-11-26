@@ -1,6 +1,11 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { CODEDEN_VERSION, type ServerLock } from "@codeden/contracts";
+import {
+  CODEDEN_VERSION,
+  type HostMode,
+  type HostResumeResponse,
+  type ServerLock,
+} from "@codeden/contracts";
 import { ImageEngineRegistry } from "@codeden/providers";
 import { upgradeWebSocket } from "@hono/node-server";
 import { readAfVersion } from "./af/host-posture";
@@ -8,7 +13,7 @@ import { projectionSnapshot } from "./af/projection-snapshot";
 import { presentAfDomainEvents } from "./af/realtime";
 import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
-import { isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
+import { type AfdeskFlags, isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
 import {
   DESK_SERVER_LOCK_FILENAME,
   type LiveServerLockProof,
@@ -35,6 +40,14 @@ import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
 import { SandboxService } from "./execution/sandboxes";
+import {
+  createDefaultResumeHelper,
+  readBootEstopFlag,
+  resolveStartupHostMode,
+  runPostListenStartup,
+  runPreListenStartup,
+  type StartupHostModeResolution,
+} from "./host";
 import { writeJsonFile } from "./json-file";
 import { createMcpHandler } from "./mcp/endpoint";
 import type { McpExtensionMethodHandler } from "./mcp/registry";
@@ -63,6 +76,7 @@ import { loopbackOrigins } from "./security";
 import { createServerHttpHost, gitIdentity, startHomeRunner } from "./server-network";
 import type { RunningServer, StartServerOptions } from "./server-types";
 import { createServices } from "./services/container";
+import { conflict, ServiceError } from "./services/errors";
 import { runTool } from "./services/exec";
 import { FILE_RESET_NOTICES, reportFileReset } from "./services/file-reset-notice";
 import { afProjectView } from "./services/projects/af-projects";
@@ -71,6 +85,7 @@ import { SearchBackfill } from "./services/search/backfill";
 import { createSecretStore, MemorySecretStore } from "./services/secrets";
 import { sessionWorkdir } from "./services/sessions/workdir";
 import { SettingsStore } from "./settings-store";
+import { generateToken } from "./token";
 
 export { createLiveAfLegacyGuard } from "./af/live-legacy-guard";
 export type { RunningServer, StartServerOptions } from "./server-types";
@@ -108,6 +123,11 @@ export async function acquireDeskServerLock(homeDir: string): Promise<DeskServer
  * platform-specific so a desktop shell can host it later (§17).
  */
 export async function startServer(opts: StartServerOptions): Promise<RunningServer> {
+  const flags = resolveAfdeskFlags(opts.afdeskFlags);
+  const hostResolution = resolveStartupHostMode({
+    headlessHost: isAfdeskFeatureEnabled(flags, "headlessHost"),
+    modeFile: opts.host?.modeFile,
+  });
   const paths = ensureHome(opts.dataDir);
   const deskLock = await acquireDeskServerLock(paths.home);
   let openDb: ReturnType<typeof openDatabase> | undefined;
@@ -115,6 +135,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   try {
     return await startServerWithLock(
       opts,
+      flags,
+      hostResolution,
       paths,
       deskLock,
       (db) => {
@@ -141,13 +163,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
 
 async function startServerWithLock(
   opts: StartServerOptions,
+  flags: Readonly<AfdeskFlags>,
+  hostResolution: StartupHostModeResolution,
   paths: ReturnType<typeof ensureHome>,
   deskLock: DeskServerLockHandle,
   onDatabaseOpened: (db: ReturnType<typeof openDatabase>) => void,
   onCleanupReady: (cleanup: () => Promise<void>) => void,
 ): Promise<RunningServer> {
-  const flags = resolveAfdeskFlags(opts.afdeskFlags);
   const log = opts.log ?? (() => {});
+  const instanceId = opts.host?.instanceId ?? generateToken(16);
+  let currentHostMode: HostMode = hostResolution.mode;
+  const bootHold = hostResolution.mode === "boot-hold";
   const database = openDatabase(paths.db, opts.migrationsDir);
   onDatabaseOpened(database);
   registerLiveServerContextForDb(database.client, {
@@ -180,6 +206,7 @@ async function startServerWithLock(
       services.afRuntime?.attachLoop.handleProcessEvent(event, Date.parse(ts));
     },
     onReady: (runnerId) => {
+      if (bootHold) return;
       services.checksLoop.onRunnerReady();
       void services.recovery.onRunnerReady(runnerId);
     },
@@ -236,10 +263,12 @@ async function startServerWithLock(
         store,
       ),
     onProjectionUpdated: () => {
-      void services.afRuntime?.conflictTracker.refresh();
-      if (projectionDb?.isInitialized()) {
-        const snap = projectionSnapshot(projectionDb, log);
-        if (snap) services.orchestration.onProjectionSnapshot(snap);
+      if (!bootHold) {
+        void services.afRuntime?.conflictTracker.refresh();
+        if (projectionDb?.isInitialized()) {
+          const snap = projectionSnapshot(projectionDb, log);
+          if (snap) services.orchestration.onProjectionSnapshot(snap);
+        }
       }
       hub.broadcastResync("projection_updated");
     },
@@ -341,19 +370,6 @@ async function startServerWithLock(
       return matched.path;
     },
   });
-  await botPlatform.extensionHost.init();
-  services.extensionHost = botPlatform.extensionHost;
-  mcpExtensionDispatcher = botPlatform.mcpExtensionDispatcher;
-  const bootRecovery = recoverBotPlatformOnBoot({
-    db: database.client,
-    homeDir: paths.home,
-    arbiter: botPlatform.arbiter,
-    takeover: botPlatform.takeover,
-    extensionHost: botPlatform.extensionHost,
-    mcpTasksRuntime: botPlatform.mcpTasksRuntime,
-    mediaSlotLedger: botPlatform.mediaSlotLedger,
-    nativeSkillServerIds: botPlatform.nativeSkillServerIds,
-  });
   const httpTextBotStore = new BotStore(database.client, { skipSchemaInit: true });
   const httpTextExecutor = createHttpTextBotModelExecutor({
     secrets,
@@ -408,70 +424,143 @@ async function startServerWithLock(
       botRunDriver.advanceQueuedRunToPrecheck(runId);
     },
   });
-  if (bootRecovery.estopActive) {
-    if (botPlatform.mediaSlotLedger) {
-      try {
-        const nowMs = Date.now();
-        const activeHttpMedia = botPlatform.mediaSlotLedger
-          .listByStates(["reserved", "submitted"])
-          .filter(isHttpMediaEffect);
-        for (const effect of activeHttpMedia) {
-          botPlatform.mediaSlotLedger.markUncertain(effect.effectId, { nowMs });
+  let stopUpdateEvents: () => void = () => {};
+  const { afStarted } = await runPreListenStartup(
+    hostResolution.mode,
+    {
+      extensionHostInit: async () => {
+        await botPlatform.extensionHost.init();
+        services.extensionHost = botPlatform.extensionHost;
+        mcpExtensionDispatcher = botPlatform.mcpExtensionDispatcher;
+      },
+      readBootEstop: () => readBootEstopFlag(database.client),
+      recoverBotPlatformOnBoot: () =>
+        recoverBotPlatformOnBoot({
+          db: database.client,
+          homeDir: paths.home,
+          arbiter: botPlatform.arbiter,
+          takeover: botPlatform.takeover,
+          extensionHost: botPlatform.extensionHost,
+          mcpTasksRuntime: botPlatform.mcpTasksRuntime,
+          mediaSlotLedger: botPlatform.mediaSlotLedger,
+          nativeSkillServerIds: botPlatform.nativeSkillServerIds,
+        }),
+      markEstopMediaEffects: () => {
+        if (!botPlatform.mediaSlotLedger) return;
+        try {
+          const nowMs = Date.now();
+          const activeHttpMedia = botPlatform.mediaSlotLedger
+            .listByStates(["reserved", "submitted"])
+            .filter(isHttpMediaEffect);
+          for (const effect of activeHttpMedia) {
+            botPlatform.mediaSlotLedger.markUncertain(effect.effectId, { nowMs });
+          }
+        } catch (err) {
+          log(`media boot estop quarantine failed: ${err instanceof Error ? err.name : "error"}`);
         }
-      } catch (err) {
-        log(`media boot estop quarantine failed: ${err instanceof Error ? err.name : "error"}`);
-      }
-    }
-  } else if (!bootRecovery.mediaRestoreReconcile && botPlatform.mediaJobPoller) {
-    try {
-      const readbackPort = createPollerBackedEffectReadbackPort(botPlatform.mediaJobPoller, {
-        ledger: botPlatform.mediaSlotLedger,
-      });
-      await new MediaRecovery(botPlatform.mediaSlotLedger).reconcileInFlightEffects({
-        targetChannelPrefix: HTTP_MEDIA_TARGET_PREFIX,
-        skipUncertainReadback: true,
-        readbackPort,
-      });
-    } catch (err) {
-      log(`media boot recovery failed: ${err instanceof Error ? err.name : "error"}`);
-    }
-  }
-  botRunDriver.reconcileUncertainMediaRuns();
-  botPlatform.setTriggerRunQueuedHandler(() => {
-    if (!botRunDriver.isRunning()) return;
-    void botRunDriver.drainOnce();
-  });
-  const afStarted = af.start();
-  // Find out early whether `generate_image` can be offered to agents.
-  void services.images.refresh();
-  services.lifecycle.start();
-  services.orchestration.start();
-  services.github.start({ sync: opts.github?.sync ?? process.env.CODEDEN_GITHUB_SYNC !== "0" });
-  // A folder may have gained a git checkout or a GitHub remote while CodeDen was away.
-  services.redetector.start();
-  services.usage.start();
-  afInbox = createAfInboxBridge({
-    services,
-    broadcastInbox: (snapshot, unchanged) => hub.broadcastInbox(snapshot, unchanged),
-    observePr: Boolean(services.afRuntime || opts.prObserver || opts.afInvoker || opts.invoker),
-    log,
-    inboxState: af.inboxState,
-    isInboxReady: af.isInboxReady,
-  });
-  if (isAfdeskFeatureEnabled(flags, "automations")) services.automations.start();
-  if (isAfdeskFeatureEnabled(flags, "factory")) services.factory.start();
-  services.worktreeCleanup.start();
-  services.unwatchedApprovals.start();
-  // Also shows the images of tool calls stored while the server stopped mid-copy.
-  void services.generatedImages.start();
-  services.prFeedback.start();
-  services.autoRetry.start();
-  services.checksLoop.start();
-  // Settles failed runs whose work moved on, including those left from before a restart.
-  services.inboxSettler.start();
-  botRunDriver.start();
-  const stopUpdateEvents = services.updates.onChange((status) => hub.broadcastUpdate(status));
-  if (isAfdeskFeatureEnabled(flags, "selfUpdate")) services.updates.start();
+      },
+      reconcileInFlightMediaEffects: async () => {
+        if (!botPlatform.mediaJobPoller) return;
+        try {
+          const readbackPort = createPollerBackedEffectReadbackPort(botPlatform.mediaJobPoller, {
+            ledger: botPlatform.mediaSlotLedger,
+          });
+          await new MediaRecovery(botPlatform.mediaSlotLedger).reconcileInFlightEffects({
+            targetChannelPrefix: HTTP_MEDIA_TARGET_PREFIX,
+            skipUncertainReadback: true,
+            readbackPort,
+          });
+        } catch (err) {
+          log(`media boot recovery failed: ${err instanceof Error ? err.name : "error"}`);
+        }
+      },
+      reconcileUncertainMediaRuns: () => {
+        botRunDriver.reconcileUncertainMediaRuns();
+      },
+      wireBotTriggerQueueDrain: () => {
+        botPlatform.setTriggerRunQueuedHandler(() => {
+          if (!botRunDriver.isRunning()) return;
+          void botRunDriver.drainOnce();
+        });
+      },
+      afStart: () => af.start(),
+      imagesRefresh: () => {
+        void services.images.refresh();
+      },
+      lifecycleStart: () => {
+        services.lifecycle.start();
+      },
+      orchestrationStart: () => {
+        services.orchestration.start();
+      },
+      githubStart: () => {
+        services.github.start({
+          sync: opts.github?.sync ?? process.env.CODEDEN_GITHUB_SYNC !== "0",
+        });
+      },
+      redetectorStart: () => {
+        services.redetector.start();
+      },
+      usageStart: () => {
+        services.usage.start();
+      },
+      afInboxBridge: ({ observePr }) => {
+        afInbox = createAfInboxBridge({
+          services,
+          broadcastInbox: (snapshot, unchanged) => hub.broadcastInbox(snapshot, unchanged),
+          observePr,
+          log,
+          inboxState: af.inboxState,
+          isInboxReady: af.isInboxReady,
+        });
+      },
+      automationsStart: () => {
+        services.automations.start();
+      },
+      factoryStart: () => {
+        services.factory.start();
+      },
+      worktreeCleanupStart: () => {
+        services.worktreeCleanup.start();
+      },
+      unwatchedApprovalsStart: () => {
+        services.unwatchedApprovals.start();
+      },
+      generatedImagesStart: () => {
+        void services.generatedImages.start();
+      },
+      prFeedbackStart: () => {
+        services.prFeedback.start();
+      },
+      autoRetryStart: () => {
+        services.autoRetry.start();
+      },
+      checksLoopStart: () => {
+        services.checksLoop.start();
+      },
+      inboxSettlerStart: () => {
+        services.inboxSettler.start();
+      },
+      botRunDriverStart: () => {
+        botRunDriver.start();
+      },
+      subscribeUpdateEvents: () => {
+        stopUpdateEvents = services.updates.onChange((status) => hub.broadcastUpdate(status));
+      },
+      updatesStart: () => {
+        services.updates.start();
+      },
+    },
+    {
+      automationsEnabled: isAfdeskFeatureEnabled(flags, "automations"),
+      factoryEnabled: isAfdeskFeatureEnabled(flags, "factory"),
+      selfUpdateEnabled: isAfdeskFeatureEnabled(flags, "selfUpdate"),
+      observePrInNormal: Boolean(
+        services.afRuntime || opts.prObserver || opts.afInvoker || opts.invoker,
+      ),
+      hasMediaJobPoller: Boolean(botPlatform.mediaJobPoller),
+    },
+  );
 
   let baseOrigins = new Set<string>();
   const { app, wss, httpServer, listener, network, tailscale, sessionCookie, tokenCookie } =
@@ -510,7 +599,6 @@ async function startServerWithLock(
     db: database.db,
     artifactRootDir: qaArtifactRoot,
   });
-  qaArtifactStore.cleanupOrphans();
   const qaAppQaBin = process.env.AFDESK_APP_QA_BIN?.trim();
   const qaExecutor =
     opts.qa?.executor ??
@@ -523,7 +611,7 @@ async function startServerWithLock(
     getProjectionDb: () => (af.projectionStatus() === "ready" ? projectionDb : null),
     catalog: qaCatalog,
     eventStore: store,
-    dispatchEnabled: opts.qa?.dispatchEnabled ?? true,
+    dispatchEnabled: bootHold ? false : (opts.qa?.dispatchEnabled ?? true),
     onDispatchRequested: (target) => {
       qaRunner?.enqueue(target);
     },
@@ -539,13 +627,77 @@ async function startServerWithLock(
     appQaSha: opts.qa?.appQaSha,
     log,
   });
-  await qaRunner.reconcileOnStartup();
+  const shutdownServer = ({ stopRunner }: { stopRunner: boolean }) => {
+    opts.onShutdownStart?.();
+    const timeoutMs = opts.shutdownTimeoutMs ?? 15_000;
+    setTimeout(() => {
+      let settled = false;
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      const finish = (exitCode: number) => {
+        if (settled) return;
+        settled = true;
+        if (deadline) clearTimeout(deadline);
+        opts.onShutdownRequest?.(exitCode);
+      };
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        deadline = setTimeout(() => {
+          log(`server shutdown timed out after ${timeoutMs}ms; forcing exit`);
+          if ("closeAllConnections" in httpServer) httpServer.closeAllConnections();
+          finish(1);
+        }, timeoutMs);
+        deadline.unref();
+      }
+      void close({ stopRunner })
+        .then(
+          () => 0,
+          (error: unknown) => {
+            log(`server shutdown failed: ${String(error)}`);
+            return 1;
+          },
+        )
+        .then((exitCode) => finish(exitCode));
+    }, 50);
+  };
+  let resumingHost = false;
+  const hostResumeHelper =
+    opts.host?.resumeHelper ?? createDefaultResumeHelper({ hostctlBin: opts.host?.hostctlBin });
+  const hostResume = async (): Promise<HostResumeResponse> => {
+    if (currentHostMode !== "boot-hold" || resumingHost) {
+      throw conflict(`Host cannot resume from mode "${currentHostMode}"`, "host_resume_forbidden");
+    }
+    resumingHost = true;
+    try {
+      await hostResumeHelper();
+    } catch (error) {
+      resumingHost = false;
+      throw new ServiceError(
+        502,
+        "host_resume_failed",
+        `Failed to invoke host resume helper: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
+    currentHostMode = "normal";
+    store.append([
+      {
+        type: "host.mode_changed",
+        sessionId: null,
+        payload: { mode: "normal", instanceId },
+      },
+    ]);
+    shutdownServer({ stopRunner: false });
+    return { ok: true, mode: "normal", restarting: true };
+  };
   const api = createApi({
     services,
     pushStore,
     push,
     qaService,
     qaArtifactStore,
+    hostMode: () => currentHostMode,
+    headlessHost: hostResolution.headlessHost,
+    instanceId,
+    hostResume,
     botDb: database.client,
     botRunDriver,
     botPlatform,
@@ -563,37 +715,7 @@ async function startServerWithLock(
     webhookIngress: opts.webhookIngress,
     serverPort: () => port,
     log,
-    shutdown: ({ stopRunner }) => {
-      opts.onShutdownStart?.();
-      const timeoutMs = opts.shutdownTimeoutMs ?? 15_000;
-      setTimeout(() => {
-        let settled = false;
-        let deadline: ReturnType<typeof setTimeout> | undefined;
-        const finish = (exitCode: number) => {
-          if (settled) return;
-          settled = true;
-          if (deadline) clearTimeout(deadline);
-          opts.onShutdownRequest?.(exitCode);
-        };
-        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-          deadline = setTimeout(() => {
-            log(`server shutdown timed out after ${timeoutMs}ms; forcing exit`);
-            if ("closeAllConnections" in httpServer) httpServer.closeAllConnections();
-            finish(1);
-          }, timeoutMs);
-          deadline.unref();
-        }
-        void close({ stopRunner })
-          .then(
-            () => 0,
-            (error: unknown) => {
-              log(`server shutdown failed: ${String(error)}`);
-              return 1;
-            },
-          )
-          .then((exitCode) => finish(exitCode));
-      }, 50);
-    },
+    shutdown: shutdownServer,
     afGuard,
     projectionDb: projectionDb ?? undefined,
     inboxState: af.inboxState,
@@ -650,68 +772,91 @@ async function startServerWithLock(
   mountWeb(app, findWebDir(opts.webDir));
 
   let searchBackfill: SearchBackfill | undefined;
+  let url = "";
+  let runner: Awaited<ReturnType<typeof startHomeRunner>>;
   onCleanupReady(() => close({ stopRunner: false }));
 
   if (network.store.enabled && !network.store.passwordSet) {
     log("network access is on but no password is set: listening on 127.0.0.1 only");
   }
-  await af.prepareHost();
-  await tailscale.recoverPendingCleanup();
-  port = await listener.listen(opts.port, network.desiredHost());
-  baseOrigins = new Set([...loopbackOrigins(port), ...(opts.allowedOrigins ?? [])]);
-  const url = `http://127.0.0.1:${port}`;
-  const deskMcpToken = services.mcpTokens.mint({
-    role: "agent",
-    projectId: null,
-    sessionId: "desk_mcp_loopback",
-  });
-  botPlatform.registerMcpEndpoint("desk", {
-    url: `${url}/mcp`,
-    headers: { authorization: `Bearer ${deskMcpToken}` },
-    protocolVersion: "2026-07-28",
-    capabilities: {
-      protocolVersion: "2026-07-28",
-      resources: {},
-      tools: { listChanged: false },
-      tasks: { list: {}, cancel: {} },
+  await runPostListenStartup(
+    hostResolution.mode,
+    {
+      qaStartup: async () => {
+        qaArtifactStore.cleanupOrphans();
+        await qaRunner.reconcileOnStartup();
+      },
+      afPrepareHost: () => af.prepareHost(),
+      tailscaleRecoverPendingCleanup: () => tailscale.recoverPendingCleanup(),
+      httpListen: async () => {
+        port = await listener.listen(opts.port, network.desiredHost());
+        baseOrigins = new Set([...loopbackOrigins(port), ...(opts.allowedOrigins ?? [])]);
+        url = `http://127.0.0.1:${port}`;
+        const deskMcpToken = services.mcpTokens.mint({
+          role: "agent",
+          projectId: null,
+          sessionId: "desk_mcp_loopback",
+        });
+        botPlatform.registerMcpEndpoint("desk", {
+          url: `${url}/mcp`,
+          headers: { authorization: `Bearer ${deskMcpToken}` },
+          protocolVersion: "2026-07-28",
+          capabilities: {
+            protocolVersion: "2026-07-28",
+            resources: {},
+            tools: { listChanged: false },
+            tasks: { list: {}, cancel: {} },
+          },
+        });
+      },
+      writeServerLock: () => {
+        const lock: ServerLock = {
+          pid: process.pid,
+          port,
+          version: CODEDEN_VERSION,
+          startedAt: new Date(startedAt).toISOString(),
+        };
+        writeJsonFile(paths.serverLock, lock);
+        log(`server listening on ${url}`);
+        if (network.enabled) {
+          log(
+            `network access on: ${network
+              .addresses()
+              .map((a) => `${a.label} ${a.url}`)
+              .join(", ")}`,
+          );
+        }
+      },
+      discoverBotMcpEndpoints: () => {
+        void botPlatform
+          .discoverBotConnectionMcpEndpoints({ log })
+          .catch((error: unknown) => log(`mcp connector discovery failed: ${String(error)}`));
+      },
+      searchBackfillStart: () => {
+        searchBackfill = new SearchBackfill(database.db, { log });
+        searchBackfill.start();
+      },
+      setupStatusRefresh: () => {
+        services.setup
+          .status({ refresh: true })
+          .catch((error: unknown) => log(`setup: ${String(error)}`));
+      },
+      startHomeRunner: async () => {
+        runner = await startHomeRunner({ serverOpts: opts, builtin, paths, runners, log });
+      },
+      afRuntimeStart: (started) => {
+        void services.afRuntime?.start(started);
+      },
+      sandboxesReattach: () => {
+        void sandboxes.reattach();
+      },
     },
-  });
-  const lock: ServerLock = {
-    pid: process.pid,
-    port,
-    version: CODEDEN_VERSION,
-    startedAt: new Date(startedAt).toISOString(),
-  };
-  writeJsonFile(paths.serverLock, lock);
-  void botPlatform
-    .discoverBotConnectionMcpEndpoints({ log })
-    .catch((error: unknown) => log(`mcp connector discovery failed: ${String(error)}`));
-  log(`server listening on ${url}`);
-  // Index transcript items the search index hasn't seen yet, a batch at a time (§6).
-  searchBackfill = new SearchBackfill(database.db, { log });
-  searchBackfill.start();
-  if (network.enabled) {
-    log(
-      `network access on: ${network
-        .addresses()
-        .map((a) => `${a.label} ${a.url}`)
-        .join(", ")}`,
-    );
-  }
-
-  if (opts.checkSetupOnStart !== false) {
-    // Re-check tools silently on every launch (§14 step 6); results are cached.
-    services.setup
-      .status({ refresh: true })
-      .catch((error: unknown) => log(`setup: ${String(error)}`));
-  }
-
-  const runner = await startHomeRunner({ serverOpts: opts, builtin, paths, runners, log });
-
-  void services.afRuntime?.start(afStarted);
-
-  // Sessions in containers from before this start continue there, through new links.
-  if (isAfdeskFeatureEnabled(flags, "dockerBackend")) void sandboxes.reattach();
+    {
+      dockerBackendEnabled: isAfdeskFeatureEnabled(flags, "dockerBackend"),
+      checkSetupOnStart: opts.checkSetupOnStart !== false,
+    },
+    afStarted,
+  );
 
   async function close(closeOpts: { stopRunner?: boolean } = {}): Promise<void> {
     closing ??= (async () => {
@@ -774,6 +919,10 @@ async function startServerWithLock(
     port,
     url,
     launchUrl: `${url}/?token=${opts.token}`,
+    instanceId,
+    get hostMode() {
+      return currentHostMode;
+    },
     paths,
     store,
     database,

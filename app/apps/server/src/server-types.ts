@@ -1,3 +1,4 @@
+import type { HostMode } from "@codeden/contracts";
 import type { ImageEngineRegistry } from "@codeden/providers";
 import type { AfLegacyRouteGuard } from "./af/legacy-guard";
 import type { AfPrObserver } from "./af/pr-observer";
@@ -14,6 +15,7 @@ import type { Database } from "./db/client";
 import type { EventStore } from "./events/store";
 import type { ExecutionBackend } from "./execution/backend";
 import type { ExtensionHost } from "./extensions/host";
+import type { HostResumeHelper } from "./host/host-mode";
 import type { NetworkAccess } from "./network/access";
 import type { InterfaceMap } from "./network/addresses";
 import type { TailscaleServeAdapterOptions } from "./network/tailscale";
@@ -166,6 +168,12 @@ export interface StartServerOptions {
     catalog?: QaSuiteCatalog;
     appQaSha?: string;
   };
+  host?: {
+    modeFile?: string;
+    instanceId?: string;
+    resumeHelper?: HostResumeHelper;
+    hostctlBin?: string;
+  };
   testMode?: boolean;
   log?: (message: string) => void;
 }
@@ -176,6 +184,8 @@ export interface RunningServer {
   url: string;
   /** URL that authenticates the browser on first load. */
   launchUrl: string;
+  instanceId: string;
+  readonly hostMode: HostMode;
   paths: HomePaths;
   store: EventStore;
   database: Database;
