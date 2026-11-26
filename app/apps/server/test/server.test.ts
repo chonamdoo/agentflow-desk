@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,6 +45,9 @@ describe("security", () => {
     const res = await fetch(`${server.url}/api/health`);
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true, name: "agentflow" });
+    if (process.platform !== "win32") {
+      expect(statSync(server.paths.serverLock).mode & 0o777).toBe(0o600);
+    }
   });
 
   it("requires a token everywhere else", async () => {

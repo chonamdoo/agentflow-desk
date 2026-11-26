@@ -227,6 +227,9 @@ export function sourceFor(
   home: string,
   project: { id: string; path: string } | null,
 ): McpSource {
+  if (target.provider !== "claude" && target.provider !== "codex") {
+    throw badRequest(`AgentFlow does not edit ${target.provider} MCP servers`, "mcp_unsupported");
+  }
   const claudeJson = join(home, ".claude.json");
   if (target.provider === "codex") {
     if (target.scope !== "user")

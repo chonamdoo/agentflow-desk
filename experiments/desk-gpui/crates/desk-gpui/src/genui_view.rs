@@ -1,18 +1,22 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use desk_protocol::{
-    GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiTable,
-    GenUiToggleItem, is_forbidden_genui_kind,
+    GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall,
+    GenUiTable, GenUiToggleItem, is_block_left_out_of_transcript, is_forbidden_genui_kind,
 };
 use gpui::{
     Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     Styled, div, px, relative, rgb, rgba,
 };
 
-use crate::theme::{StatusTone, ThemePalette, primary_action_style, status_pill};
+use crate::theme::{
+    StatusTone, ThemePalette, primary_action_style, radius, status_pill, top_highlight_hairline,
+};
 
 const FALLBACK_HEADING: &str = "지원하지 않거나 제한된 GenUI 블록";
+const SUPPRESSED_EARLY_NOTICE: &str = "도구 실행 완료 후 표시됩니다";
 const REVIEW_GATE_HINT: &str = "보내면 승인 카드로 올라갑니다";
 const SUBMITTED_NOTICE: &str = "제출됨 · 승인 카드에서 확인해 주세요";
 
@@ -101,6 +105,17 @@ pub enum GenUiResolvedView {
         reason: &'static str,
         plain_text: String,
     },
+    Suppressed {
+        kind: String,
+        reason: &'static str,
+    },
+}
+
+/// Step-level tool execution context used to hold back premature GenUI blocks.
+#[derive(Debug, Clone, Copy)]
+pub struct GenUiStepContext<'a> {
+    pub calls: &'a [GenUiStepCall],
+    pub block_result: Option<&'a str>,
 }
 
 /// Formats the non-removable provenance banner required by `ds-genui.html`.
@@ -114,58 +129,85 @@ pub fn genui_provenance_banner(bot_name: &str) -> String {
     format!("이 영역은 {display} 봇이 생성했습니다 · 승인 전 실행되지 않음")
 }
 
-/// Classifies a [`GenUiBlock`] through the policy gate into one of the six allowed views or fallback.
+/// Classifies a [`GenUiBlock`] through the policy gate into one of the six allowed views, `Suppressed`, or `Fallback`.
 pub fn resolve_genui_view(block: &GenUiBlock) -> GenUiResolvedView {
-    if is_forbidden_genui_kind(block.kind.as_str()) {
+    let step_calls = block.step_calls();
+    let step_ctx = GenUiStepContext {
+        calls: &step_calls,
+        block_result: block.step_result(),
+    };
+    resolve_genui_view_with_step(block, Some(&step_ctx))
+}
+
+/// Resolves a [`GenUiBlock`] with step-level `drawn_too_early` / `left_out_of_transcript` guarding while keeping the closed 6-type whitelist and 5-type spoofing block intact.
+pub fn resolve_genui_view_with_step(
+    block: &GenUiBlock,
+    step: Option<&GenUiStepContext<'_>>,
+) -> GenUiResolvedView {
+    if is_forbidden_genui_kind(block.kind.as_str()) || !block.is_policy_allowed() {
         return GenUiResolvedView::Fallback {
             kind: block.kind.as_str().to_string(),
             reason: FALLBACK_HEADING,
             plain_text: block.fallback_text(),
         };
     }
-    if !block.is_policy_allowed() {
-        return GenUiResolvedView::Fallback {
+    if let Some(step_ctx) = step
+        && is_block_left_out_of_transcript(block, step_ctx.calls, step_ctx.block_result)
+    {
+        return GenUiResolvedView::Suppressed {
             kind: block.kind.as_str().to_string(),
-            reason: FALLBACK_HEADING,
-            plain_text: block.fallback_text(),
+            reason: SUPPRESSED_EARLY_NOTICE,
         };
     }
 
-    match &block.kind {
+    let effective: Cow<'_, GenUiBlock> = if block.is_streaming() {
+        Cow::Owned(block.settled(false))
+    } else {
+        Cow::Borrowed(block)
+    };
+    if !effective.is_policy_allowed() {
+        return GenUiResolvedView::Fallback {
+            kind: effective.kind.as_str().to_string(),
+            reason: FALLBACK_HEADING,
+            plain_text: effective.fallback_text(),
+        };
+    }
+
+    match &effective.kind {
         GenUiKind::Form => GenUiResolvedView::Form {
-            title: block.title.clone(),
-            subtitle: block.subtitle.clone(),
-            fields: block.fields(),
-            submit_label: block.effective_submit_label(),
-            submitted: block.status.eq_ignore_ascii_case("submitted"),
+            title: effective.title.clone(),
+            subtitle: effective.subtitle.clone(),
+            fields: effective.fields(),
+            submit_label: effective.effective_submit_label(),
+            submitted: effective.status.eq_ignore_ascii_case("submitted"),
         },
         GenUiKind::ChoiceList => GenUiResolvedView::ChoiceList {
-            title: block.title.clone(),
-            subtitle: block.subtitle.clone(),
-            options: block.options(),
+            title: effective.title.clone(),
+            subtitle: effective.subtitle.clone(),
+            options: effective.options(),
         },
         GenUiKind::ProgressGroup => GenUiResolvedView::ProgressGroup {
-            title: block.title.clone(),
-            subtitle: block.subtitle.clone(),
-            items: block.progress_items(),
+            title: effective.title.clone(),
+            subtitle: effective.subtitle.clone(),
+            items: effective.progress_items(),
         },
         GenUiKind::Table => GenUiResolvedView::Table {
-            title: block.title.clone(),
-            subtitle: block.subtitle.clone(),
-            table: block.table(),
+            title: effective.title.clone(),
+            subtitle: effective.subtitle.clone(),
+            table: effective.table(),
         },
         GenUiKind::PreviewCard => GenUiResolvedView::PreviewCard {
-            preview: block.preview(),
+            preview: effective.preview(),
         },
         GenUiKind::ToggleGroup => GenUiResolvedView::ToggleGroup {
-            title: block.title.clone(),
-            subtitle: block.subtitle.clone(),
-            toggles: block.toggles(),
+            title: effective.title.clone(),
+            subtitle: effective.subtitle.clone(),
+            toggles: effective.toggles(),
         },
         GenUiKind::Unsupported(kind) => GenUiResolvedView::Fallback {
             kind: kind.clone(),
             reason: FALLBACK_HEADING,
-            plain_text: block.fallback_text(),
+            plain_text: effective.fallback_text(),
         },
     }
 }
@@ -247,14 +289,17 @@ impl<'a> GenUiFrame<'a> {
         }
 
         div()
+            .relative()
             .flex()
             .flex_row()
             .w_full()
-            .rounded_lg()
+            .rounded(px(radius::LG))
             .overflow_hidden()
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(rgba(palette.line))
+            .shadow(palette.lift_1())
+            .child(top_highlight_hairline(palette, false))
             .child(div().w(px(3.0)).flex_none().bg(rgb(self.accent_hex)))
             .child(
                 div()
@@ -273,6 +318,17 @@ impl<'a> GenUiFrame<'a> {
 /// Renders any [`GenUiBlock`] inside [`GenUiFrame`], enforcing the 6-allowed / 5-forbidden gate.
 pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> Div {
     let resolved = resolve_genui_view(block);
+    render_resolved_genui_view(&block.block_id, resolved, ctx)
+}
+
+fn render_resolved_genui_view(
+    block_id: &str,
+    resolved: GenUiResolvedView,
+    ctx: &GenUiRenderContext<'_>,
+) -> Div {
+    if matches!(resolved, GenUiResolvedView::Suppressed { .. }) {
+        return div();
+    }
     let is_live = matches!(
         &resolved,
         GenUiResolvedView::PreviewCard { preview } if preview.live
@@ -285,7 +341,7 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
             submit_label,
             submitted,
         } => render_form_body(
-            &block.block_id,
+            block_id,
             &title,
             subtitle.as_deref(),
             &fields,
@@ -297,7 +353,7 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
             title,
             subtitle,
             options,
-        } => render_choice_list_body(&block.block_id, &title, subtitle.as_deref(), &options, ctx),
+        } => render_choice_list_body(block_id, &title, subtitle.as_deref(), &options, ctx),
         GenUiResolvedView::ProgressGroup {
             title,
             subtitle,
@@ -315,12 +371,13 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
             title,
             subtitle,
             toggles,
-        } => render_toggle_group_body(&block.block_id, &title, subtitle.as_deref(), &toggles, ctx),
+        } => render_toggle_group_body(block_id, &title, subtitle.as_deref(), &toggles, ctx),
         GenUiResolvedView::Fallback {
             kind,
             reason,
             plain_text,
         } => render_fallback_body(&kind, reason, &plain_text, ctx.palette),
+        GenUiResolvedView::Suppressed { .. } => return div(),
     };
 
     GenUiFrame::new(ctx.bot_name, ctx.palette)
@@ -1155,5 +1212,156 @@ mod tests {
         let _ = render_genui_block_default(&preview, "콘텐츠 스튜디오", palette, &callbacks);
         let _ = render_genui_block_default(&toggles, "콘텐츠 스튜디오", palette, &callbacks);
         let _ = render_genui_block_default(&secret_form, "콘텐츠 스튜디오", palette, &callbacks);
+    }
+
+    #[test]
+    fn streaming_block_suppresses_unsettled_trailing_url_and_restores_on_open() {
+        let streaming_preview: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_prev_stream",
+            "status": "streaming",
+            "content": {
+                "kind": "preview_card",
+                "title": "써니 베이커리",
+                "payload": {
+                    "previewTitle": "써니 베이커리",
+                    "previewUrl": "https://sunny"
+                }
+            }
+        }))
+        .unwrap();
+
+        match resolve_genui_view(&streaming_preview) {
+            GenUiResolvedView::PreviewCard { preview } => {
+                assert_eq!(preview.title, "써니 베이커리");
+                assert_eq!(preview.url, None);
+            }
+            other => panic!("expected PreviewCard, got {other:?}"),
+        }
+
+        let settled_preview: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_prev_stream",
+            "status": "open",
+            "content": {
+                "kind": "preview_card",
+                "title": "써니 베이커리",
+                "payload": {
+                    "previewTitle": "써니 베이커리",
+                    "previewUrl": "https://sunnybakery.example"
+                }
+            }
+        }))
+        .unwrap();
+
+        match resolve_genui_view(&settled_preview) {
+            GenUiResolvedView::PreviewCard { preview } => {
+                assert_eq!(preview.url.as_deref(), Some("https://sunnybakery.example"));
+                assert!(preview.has_safe_url());
+            }
+            other => panic!("expected PreviewCard, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn step_guard_suppresses_premature_genui_while_preserving_whitelist_and_spoofing_block() {
+        let table: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_tbl_early",
+            "status": "open",
+            "content": {
+                "kind": "table",
+                "title": "비교표",
+                "columns": ["항목", "값"],
+                "rows": [["A", "1"]]
+            }
+        }))
+        .unwrap();
+
+        let unresolved_calls = [
+            GenUiStepCall {
+                id: "call_1".to_string(),
+                name: "web_search".to_string(),
+                resolved: false,
+                result: None,
+            },
+            GenUiStepCall {
+                id: "gen_tbl_early".to_string(),
+                name: "table".to_string(),
+                resolved: false,
+                result: None,
+            },
+        ];
+        let step_unresolved = GenUiStepContext {
+            calls: &unresolved_calls,
+            block_result: None,
+        };
+
+        assert!(matches!(
+            resolve_genui_view_with_step(&table, Some(&step_unresolved)),
+            GenUiResolvedView::Suppressed { .. }
+        ));
+
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let callbacks = GenUiCallbacks::default();
+        let _ = render_genui_block_default(&table, "리서치 봇", palette, &callbacks);
+
+        let embedded_early: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_tbl_early",
+            "status": "open",
+            "content": {
+                "kind": "table",
+                "title": "비교표",
+                "columns": ["항목", "값"],
+                "rows": [["A", "1"]],
+                "stepCalls": [
+                    { "id": "call_1", "name": "web_search", "resolved": false },
+                    { "id": "gen_tbl_early", "name": "table", "resolved": false }
+                ]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            resolve_genui_view(&embedded_early),
+            GenUiResolvedView::Suppressed { .. }
+        ));
+
+        let resolved_calls = [GenUiStepCall {
+            id: "call_1".to_string(),
+            name: "web_search".to_string(),
+            resolved: true,
+            result: Some("done".to_string()),
+        }];
+        let step_resolved = GenUiStepContext {
+            calls: &resolved_calls,
+            block_result: None,
+        };
+        assert!(matches!(
+            resolve_genui_view_with_step(&table, Some(&step_resolved)),
+            GenUiResolvedView::Table { .. }
+        ));
+
+        for forbidden in GENUI_FORBIDDEN_KINDS {
+            let spoof: GenUiBlock = serde_json::from_value(json!({
+                "blockId": format!("gen_spoof_{forbidden}"),
+                "kind": forbidden,
+                "status": "open",
+                "payload": { "fallbackText": "권한 스푸핑 차단" }
+            }))
+            .unwrap();
+            assert!(matches!(
+                resolve_genui_view_with_step(&spoof, Some(&step_unresolved)),
+                GenUiResolvedView::Fallback { .. }
+            ));
+        }
+
+        let custom_js: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "gen_custom_js",
+            "kind": "js_widget",
+            "status": "open",
+            "payload": { "jsFunctions": "alert(1)", "fallbackText": "차단됨" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            resolve_genui_view_with_step(&custom_js, Some(&step_resolved)),
+            GenUiResolvedView::Fallback { .. }
+        ));
     }
 }

@@ -1,28 +1,35 @@
 package com.agentflow.mobile.domain.mvi
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.NotificationFilter
 
+@Stable
 sealed interface Loadable<out T> {
+    @Immutable
     data object Idle : Loadable<Nothing>
+    @Immutable
     data object Loading : Loadable<Nothing>
+    @Immutable
     data class Loaded<T>(val value: T) : Loadable<T>
+    @Immutable
     data class Failed(val message: String) : Loadable<Nothing>
 }
 
 enum class DiffMode { UNIFIED, SPLIT }
 
-/**
- * What an action button shows. The phone never shows success before the server answers:
- * Idle -> Submitting -> Accepted (waiting for the next snapshot) or Refused (with the server's reason).
- */
+@Stable
 sealed interface ActionButtonState {
+    @Immutable
     data object Idle : ActionButtonState
+    @Immutable
     data object Submitting : ActionButtonState
-    /** The server accepted the request; the ledger has not confirmed it yet. */
+    @Immutable
     data class Accepted(val detail: String) : ActionButtonState
+    @Immutable
     data class Refused(val detail: String, val exitCode: AfExitCode) : ActionButtonState
 }
 
@@ -46,15 +53,28 @@ object ActionButtonReducer {
 
 data class NotificationsUiState(val filter: NotificationFilter = NotificationFilter.ALL)
 
+@Stable
 sealed interface HomeContentState {
+    @Immutable
     data object Unpaired : HomeContentState
+    @Immutable
+    data class AuthExpired(val message: String) : HomeContentState
+    @Immutable
     data class Unreachable(val message: String) : HomeContentState
+    @Immutable
     data object Loading : HomeContentState
+    @Immutable
     data class Loaded(val snapshot: DeskSnapshot) : HomeContentState
 
     companion object {
         fun from(home: HomeUiState): HomeContentState {
             if (home.activeHost == null) return Unpaired
+            if (home.authExpired) {
+                return AuthExpired(
+                    home.errorMessage?.takeIf { it.isNotBlank() }
+                        ?: "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.",
+                )
+            }
             val snapshot = home.snapshot
             if (snapshot != null) return Loaded(snapshot)
             val error = home.errorMessage
@@ -91,11 +111,14 @@ object BriefingReducer {
         state.copy(isSending = false, resultMessage = message, resultIsError = true)
 }
 
-/** A GenUI form submission. 접수 is shown only after the server answered. */
+@Stable
 sealed interface FormSubmitState {
+    @Immutable
     data object Idle : FormSubmitState
+    @Immutable
     data object Submitting : FormSubmitState
-    /** The host created this pending approval from the form; it is decided in the normal approval path. */
+    @Immutable
     data class Accepted(val approvalId: String) : FormSubmitState
+    @Immutable
     data class Failed(val message: String) : FormSubmitState
 }

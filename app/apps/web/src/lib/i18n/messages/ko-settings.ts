@@ -131,7 +131,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.notifications.tabUnfocused": "AgentFlow 탭이 포커스되지 않았을 때 표시됩니다.",
   "settings.notifications.allow": "허용",
   "settings.notifications.sendTest": "테스트 알림 보내기",
-  "settings.notifications.testTitle": "승인 필요",
+  "settings.notifications.testTitle": "확인 필요",
   "settings.github.title": "GitHub",
   "settings.github.desc":
     "이슈, 풀 리퀘스트, 체크 및 증적은 GitHub CLI(`gh auth token`)의 토큰을 실행 시점에 읽어 사용하며 별도로 저장하지 않습니다.",

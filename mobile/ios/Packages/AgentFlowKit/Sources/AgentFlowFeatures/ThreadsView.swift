@@ -68,7 +68,7 @@ public struct ThreadsView: View {
                         .frame(minHeight: 56)
                         .agentFlowCard()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileCardButtonStyle())
                 }
 
                 if !state.rooms.isEmpty {
@@ -98,6 +98,7 @@ public struct ThreadsView: View {
 
 public struct BotLiveRunView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     private let botId: String
     private let botName: String
     private let runId: String?
@@ -174,7 +175,7 @@ public struct BotLiveRunView: View {
                 if let botSummary {
                     HStack(spacing: AgentFlowSpace.u2) {
                         KindTag(UserFacingCopy.botRoleLabelKo(botSummary.role))
-                        KindTag("승인 방식 · \(botSummary.approvalMode.labelKo)")
+                        KindTag("확인 기준 · \(botSummary.approvalMode.labelKo)")
                     }
                 }
 
@@ -345,6 +346,14 @@ public struct BotLiveRunView: View {
             SpeechReader.shared.speak(last)
         }
         .onAppear { viewModel.connect(botId: botId, runId: runId) }
+        .onChange(of: runId) { _, nextRunId in
+            viewModel.connect(botId: botId, runId: nextRunId)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                viewModel.reconnect()
+            }
+        }
         .onDisappear {
             viewModel.disconnect()
             SpeechReader.shared.stop()
@@ -355,8 +364,8 @@ public struct BotLiveRunView: View {
         switch status {
         case .disconnected: return "연결 끊김"
         case .connecting: return "연결 중"
-        case .connected: return "실시간 연결됨"
-        case .reconnecting(let attempt): return "다시 연결 중 (\(attempt)회)"
+        case .connected: return "연결됨"
+        case .reconnecting(let attempt): return "다시 연결 중… (\(attempt)회)"
         case .failed(let message): return "연결 실패 · \(message)"
         }
     }

@@ -1,0 +1,68 @@
+{
+  "TrustPolicy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "AllowDlmServiceAssumeRole",
+        "Effect": "Allow",
+        "Principal": {
+          "Service": "dlm.amazonaws.com"
+        },
+        "Action": "sts:AssumeRole",
+        "Condition": {
+          "StringEquals": {
+            "aws:SourceAccount": "REPLACE_AWS_ACCOUNT_ID"
+          }
+        }
+      }
+    ]
+  },
+  "PermissionsPolicy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "DlmEbsSnapshotLifecycle",
+        "Effect": "Allow",
+        "Action": [
+          "ec2:CreateSnapshot",
+          "ec2:CreateSnapshots",
+          "ec2:DeleteSnapshot",
+          "ec2:DescribeInstances",
+          "ec2:DescribeVolumes",
+          "ec2:DescribeSnapshots",
+          "ec2:EnableFastSnapshotRestores",
+          "ec2:DescribeFastSnapshotRestores",
+          "ec2:DisableFastSnapshotRestores",
+          "ec2:CopySnapshot",
+          "ec2:ModifySnapshotAttribute"
+        ],
+        "Resource": "*"
+      },
+      {
+        "Sid": "DlmTagCreatedSnapshots",
+        "Effect": "Allow",
+        "Action": [
+          "ec2:CreateTags"
+        ],
+        "Resource": "arn:aws:ec2:ap-northeast-2::snapshot/*"
+      },
+      {
+        "Sid": "DlmKmsForEncryptedDataVolume",
+        "Effect": "Allow",
+        "Action": [
+          "kms:CreateGrant",
+          "kms:DescribeKey",
+          "kms:GenerateDataKeyWithoutPlaintext",
+          "kms:ReEncryptFrom",
+          "kms:ReEncryptTo"
+        ],
+        "Resource": "arn:aws:kms:ap-northeast-2:REPLACE_AWS_ACCOUNT_ID:key/REPLACE_DATA_VOLUME_KMS_KEY_ID",
+        "Condition": {
+          "Bool": {
+            "kms:GrantIsForAWSResource": "true"
+          }
+        }
+      }
+    ]
+  }
+}

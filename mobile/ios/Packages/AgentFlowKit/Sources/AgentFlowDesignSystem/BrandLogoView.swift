@@ -55,14 +55,20 @@ public struct BrandLogoView: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let tileRadius = size * 0.24
         ZStack {
             if showTile {
-                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
                     .fill(palette.tileBg)
+                    .overlay(TopHighlightOverlay(cornerRadius: tileRadius, color: Color.white.opacity(0.09)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
+                            .strokeBorder(palette.line2, lineWidth: 1)
+                    )
             }
             BrandMonogramShape()
                 .fill(showTile ? palette.tileFg : palette.ember)
-                .padding(showTile ? size * 0.08 : 0)
+                .padding(showTile ? size * 0.12 : 0)
         }
         .frame(width: size, height: size)
         .accessibilityLabel("AgentFlow")

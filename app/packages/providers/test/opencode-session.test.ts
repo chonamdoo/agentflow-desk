@@ -153,7 +153,7 @@ describe("OpenCode session", () => {
         { action: "external_directory", resource: "*", effect: "ask" },
       ]),
     });
-    expect(requests(/instructions\/entries\/codeden$/)[0]?.body).toEqual({
+    expect(requests(/instructions\/entries\/agentflow$/)[0]?.body).toEqual({
       value: "You are a CodeDen agent.",
     });
     const start = logged().find((r) => r.kind === "start");

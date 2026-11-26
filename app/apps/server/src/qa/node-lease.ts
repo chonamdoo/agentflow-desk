@@ -10,7 +10,7 @@ import type {
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { qaAttempts, qaNodes, qaRequests } from "../db/schema-qa";
-import { badRequest, conflict, forbidden, notFound } from "../services/errors";
+import { badRequest, conflict, forbidden, notFound, ServiceError } from "../services/errors";
 import type { QaArtifactStore, StoreQaArtifactResult } from "./artifact-store";
 import type { QaService, ReportQaAttemptResult } from "./service";
 
@@ -880,7 +880,14 @@ export class QaNodeLeaseManager {
         ) {
           return Buffer.from(bytes).toString("utf8");
         }
-      } catch {}
+      } catch (error) {
+        if (!(error instanceof ServiceError && error.status === 404)) {
+          console.warn(
+            `qa artifact read failed for ${requestId}/${platform}/${attempt}/${artifactId}:`,
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
     }
     return null;
   }

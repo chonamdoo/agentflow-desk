@@ -359,7 +359,7 @@ describe("Status badges, waiting chips, and buttons", () => {
       </div>,
     );
     expect(container.querySelectorAll('[data-slot="badge"]')).toHaveLength(11);
-    expect(screen.getByText("사람 승인")).toBeTruthy();
+    expect(screen.getByText("확인 필요")).toBeTruthy();
     expect(screen.getByText("머지 준비")).toBeTruthy();
     expect(screen.getByText("중단 처리 중")).toBeTruthy();
   });
@@ -535,15 +535,15 @@ describe("FSM, Halt, Empty, and Ambient primitives", () => {
     const { rerender } = render(
       <GlobalHaltControl active={false} onTrigger={onTrigger} onRelease={onRelease} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /전체 정지/ }));
+    fireEvent.click(screen.getByRole("button", { name: /전체 봇 멈춤/ }));
     expect(onTrigger).toHaveBeenCalledTimes(1);
 
     rerender(<GlobalHaltControl active onTrigger={onTrigger} onRelease={onRelease} />);
     const step2 = screen.getByRole("button", {
-      name: /2단계 — 로컬 인증으로 해제/,
+      name: /2단계 — 전체 봇 다시 켜기/,
     }) as HTMLButtonElement;
     expect(step2.disabled).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: /1단계 — 해제 의사 확인/ }));
+    fireEvent.click(screen.getByRole("button", { name: /1단계 — 멈춤 해제 의사 확인/ }));
     expect(step2.disabled).toBe(false);
     fireEvent.click(step2);
     expect(onRelease).toHaveBeenCalledTimes(1);
@@ -554,7 +554,7 @@ describe("FSM, Halt, Empty, and Ambient primitives", () => {
         <ContainmentGradeBanner grade="D" containment="seatbelt" />
       </>,
     );
-    expect(screen.getByText("저장소 보류 · agentflow")).toBeTruthy();
+    expect(screen.getByText("자동 작업 잠김 · agentflow")).toBeTruthy();
     expect(screen.getByText("범위 등급 D · containment: seatbelt")).toBeTruthy();
   });
 

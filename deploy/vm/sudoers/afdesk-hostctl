@@ -1,0 +1,2 @@
+Defaults!/usr/local/sbin/afdesk-hostctl env_reset, !env_keep, secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+afdesk ALL=(root) NOPASSWD: /usr/local/sbin/afdesk-hostctl status, /usr/local/sbin/afdesk-hostctl status --json, /usr/local/sbin/afdesk-hostctl resume, /usr/local/sbin/afdesk-hostctl adopt-begin --original-retired *, /usr/local/sbin/afdesk-hostctl adopt-commit

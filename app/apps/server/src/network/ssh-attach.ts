@@ -1,9 +1,15 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Server as HttpServer } from "node:http";
-import { CODEDEN_VERSION } from "@codeden/contracts";
+import {
+  CODEDEN_VERSION,
+  type DeviceExchangeResponse,
+  type DeviceIssueResponse,
+} from "@codeden/contracts";
 import type { AuthenticatedMobileSession } from "./ingress";
 import { HttpListener } from "./listener";
 import type { RemoteAccessStore } from "./store";
+
+export type { DeviceExchangeResponse, DeviceIssueResponse } from "@codeden/contracts";
 
 export const DEFAULT_SSH_ATTACH_PORT = 4327;
 export const AFDESK_SSH_ATTACH_PORT_ENV = "AFDESK_SSH_ATTACH_PORT";
@@ -26,22 +32,6 @@ interface ActiveAttachGrant {
   readonly id: string;
   readonly codeHash: Buffer;
   readonly expiresAt: number;
-}
-
-export interface DeviceIssueResponse {
-  readonly code: string;
-  readonly instanceId: string;
-  readonly version: string;
-  readonly expiresAt: string;
-}
-
-export interface DeviceExchangeResponse {
-  readonly sessionId: string;
-  readonly scope: "desktop:attach";
-  readonly boundOrigin: string;
-  readonly expiresAt: string;
-  readonly instanceId: string;
-  readonly serverVersion: string;
 }
 
 export type DeviceExchangeOutcome =
@@ -100,7 +90,7 @@ export function isValidSshAttachOrigin(origin: string | undefined): boolean {
   return parseLoopbackPort(LOOPBACK_ORIGIN_RE.exec(origin.trim())) !== null;
 }
 
-export function hostOfSshAttachOrigin(origin: string): string | null {
+function hostOfSshAttachOrigin(origin: string): string | null {
   const port = parseLoopbackPort(LOOPBACK_ORIGIN_RE.exec(origin.trim()));
   return port === null ? null : `127.0.0.1:${port}`;
 }

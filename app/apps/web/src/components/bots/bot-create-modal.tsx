@@ -44,10 +44,10 @@ export interface BotCreateModalProps {
 }
 
 const CREATE_AUTONOMY_BADGES: Record<0 | 1 | 2 | 3, string> = {
-  0: "매번 묻기",
-  1: "자동 검토",
-  2: "묻지 않음",
-  3: "묻지 않음 (위임)",
+  0: "매번 확인",
+  1: "위험할 때만 확인",
+  2: "바로 실행",
+  3: "바로 실행 (작업 맡기기)",
 };
 
 const QUICK_NL_CHIPS: ReadonlyArray<{
@@ -69,7 +69,7 @@ const QUICK_NL_CHIPS: ReadonlyArray<{
     prompt: "매일 아침 9시에 확인이 필요한 항목을 요약해줘",
     displayName: "데일리 브리핑 봇",
     role: "매일 확인이 필요한 항목을 모아 요약을 준비합니다",
-    suggestedTrigger: "일시 정지된 일정 초안",
+    suggestedTrigger: "멈춤 상태의 일정 초안",
   },
   {
     label: "릴리스 노트 초안",
@@ -456,7 +456,7 @@ export function BotCreateModal({
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="font-semibold text-muted-foreground">승인 방식</span>
+                  <span className="font-semibold text-muted-foreground">확인 기준</span>
                   <select
                     aria-label="Initial autonomy level"
                     value={originTemplateId ? 0 : autonomyLevel}
@@ -464,10 +464,10 @@ export function BotCreateModal({
                     onChange={(e) => setAutonomyLevel(Number(e.target.value) as 0 | 1 | 2 | 3)}
                     className={AF_INPUT_CLASS}
                   >
-                    <option value={0}>매번 묻기</option>
-                    <option value={1}>자동 검토 (추천)</option>
-                    <option value={2}>묻지 않음</option>
-                    <option value={3}>묻지 않음 (위임 포함)</option>
+                    <option value={0}>매번 확인</option>
+                    <option value={1}>위험할 때만 확인 (추천)</option>
+                    <option value={2}>바로 실행</option>
+                    <option value={3}>바로 실행 (작업 맡기기 포함)</option>
                   </select>
                 </label>
 

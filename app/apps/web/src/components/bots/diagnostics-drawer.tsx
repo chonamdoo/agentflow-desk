@@ -22,7 +22,7 @@ export function DiagnosticsDrawer({
       className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5 text-xs"
     >
       <summary className="cursor-pointer select-none font-semibold text-muted-foreground hover:text-foreground">
-        고급 · 진단
+        문제 해결 정보
       </summary>
       <div className="mt-3 grid grid-cols-1 gap-x-4 gap-y-2 border-t border-[var(--line,var(--border))] pt-3 font-mono text-[11px] sm:grid-cols-2">
         <div>

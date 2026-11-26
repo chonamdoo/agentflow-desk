@@ -1,7 +1,9 @@
 import { cn } from "cn";
-import { CheckIcon, ChevronRightIcon } from "lucide-react";
+import { Check, CheckIcon, ChevronRightIcon } from "lucide-react";
 import { ContextMenu as ContextMenuPrimitive } from "radix-ui";
 import type * as React from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 function ContextMenu({ ...props }: React.ComponentProps<typeof ContextMenuPrimitive.Root>) {
   return <ContextMenuPrimitive.Root data-slot="context-menu" {...props} />;
@@ -222,6 +224,194 @@ function ContextMenuShortcut({ className, ...props }: React.ComponentProps<"span
       )}
       {...props}
     />
+  );
+}
+
+export interface DsContextMenuHeader {
+  readonly title: string;
+  readonly subtitle?: string;
+}
+
+export type DsContextMenuEntry =
+  | { readonly kind: "separator" }
+  | { readonly kind: "group"; readonly label: string }
+  | {
+      readonly kind: "item";
+      readonly id: string;
+      readonly label: string;
+      readonly icon?: ReactNode;
+      readonly shortcut?: string;
+      readonly checked?: boolean;
+      readonly humanOnly?: boolean;
+      readonly danger?: boolean;
+      readonly disabled?: boolean;
+      readonly disabledReason?: string;
+      readonly onSelect?: () => void;
+    };
+
+export interface DsContextMenuProps {
+  readonly open: boolean;
+  readonly x: number;
+  readonly y: number;
+  readonly header?: DsContextMenuHeader;
+  readonly entries: readonly DsContextMenuEntry[];
+  readonly onClose: () => void;
+}
+
+const MENU_WIDTH = 248;
+const VIEWPORT_MARGIN = 8;
+
+export function DsContextMenu({ open, x, y, header, entries, onClose }: DsContextMenuProps) {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number }>({ left: x, top: y });
+  const [activeIndex, setActiveIndex] = useState<number>(-1);
+
+  const actionableIndices = entries.reduce<number[]>((acc, entry, idx) => {
+    if (entry.kind === "item" && !entry.disabled) acc.push(idx);
+    return acc;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    setActiveIndex(-1);
+    const el = menuRef.current;
+    const width = el?.offsetWidth || MENU_WIDTH;
+    const height = el?.offsetHeight || 260;
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+    const maxLeft = Math.max(VIEWPORT_MARGIN, vw - width - VIEWPORT_MARGIN);
+    const maxTop = Math.max(VIEWPORT_MARGIN, vh - height - VIEWPORT_MARGIN);
+    const rawLeft = x + width + VIEWPORT_MARGIN > vw ? x - width : x;
+    const rawTop = y + height + VIEWPORT_MARGIN > vh ? y - height : y;
+    setPos({
+      left: Math.max(VIEWPORT_MARGIN, Math.min(rawLeft, maxLeft)),
+      top: Math.max(VIEWPORT_MARGIN, Math.min(rawTop, maxTop)),
+    });
+  }, [open, x, y]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (menuRef.current?.contains(event.target as Node)) return;
+      onClose();
+    };
+    const handleScrollOrResize = () => onClose();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (event.key === "ArrowDown" && actionableIndices.length > 0) {
+        event.preventDefault();
+        setActiveIndex((prev) => {
+          const curPos = actionableIndices.indexOf(prev);
+          return actionableIndices[(curPos + 1) % actionableIndices.length] ?? -1;
+        });
+        return;
+      }
+      if (event.key === "ArrowUp" && actionableIndices.length > 0) {
+        event.preventDefault();
+        setActiveIndex((prev) => {
+          const curPos = actionableIndices.indexOf(prev);
+          const nextPos = curPos <= 0 ? actionableIndices.length - 1 : curPos - 1;
+          return actionableIndices[nextPos] ?? -1;
+        });
+        return;
+      }
+      if (event.key === "Enter" && activeIndex >= 0) {
+        const entry = entries[activeIndex];
+        if (entry?.kind === "item" && !entry.disabled) {
+          event.preventDefault();
+          entry.onSelect?.();
+          onClose();
+        }
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown, true);
+    window.addEventListener("scroll", handleScrollOrResize, true);
+    window.addEventListener("resize", handleScrollOrResize);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown, true);
+      window.removeEventListener("scroll", handleScrollOrResize, true);
+      window.removeEventListener("resize", handleScrollOrResize);
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [open, onClose, entries, actionableIndices, activeIndex]);
+
+  if (!open || typeof document === "undefined") return null;
+
+  let separatorCount = 0;
+  let groupCount = 0;
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      role="menu"
+      data-testid="ds-context-menu"
+      className="cm"
+      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {header && (
+        <div className="cm-hd">
+          <div className="n truncate">{header.title}</div>
+          {header.subtitle && <div className="s truncate">{header.subtitle}</div>}
+        </div>
+      )}
+      {entries.map((entry, idx) => {
+        if (entry.kind === "separator") {
+          separatorCount += 1;
+          return <hr key={`sep-${separatorCount}`} className="cm-sep" />;
+        }
+        if (entry.kind === "group") {
+          groupCount += 1;
+          return (
+            <div key={`grp-${entry.label}-${groupCount}`} className="cm-g">
+              {entry.label}
+            </div>
+          );
+        }
+        const isCurrent = activeIndex === idx;
+        return (
+          <div key={entry.id}>
+            <button
+              type="button"
+              role="menuitem"
+              className="cm-i"
+              disabled={entry.disabled}
+              data-off={entry.disabled ? "" : undefined}
+              data-danger={entry.danger ? "" : undefined}
+              data-human={entry.humanOnly ? "" : undefined}
+              data-cur={isCurrent ? "" : undefined}
+              onMouseEnter={() => {
+                if (!entry.disabled) setActiveIndex(idx);
+              }}
+              onClick={() => {
+                if (entry.disabled) return;
+                entry.onSelect?.();
+                onClose();
+              }}
+            >
+              {entry.checked !== undefined ? (
+                <span className="cm-ck inline-flex items-center justify-center">
+                  {entry.checked ? <Check className="size-3.5" /> : null}
+                </span>
+              ) : (
+                entry.icon && <span className="g inline-flex items-center">{entry.icon}</span>
+              )}
+              <span className="t">{entry.label}</span>
+              {entry.shortcut && <span className="k">{entry.shortcut}</span>}
+            </button>
+            {entry.disabled && entry.disabledReason && (
+              <div className="cm-why">{entry.disabledReason}</div>
+            )}
+          </div>
+        );
+      })}
+    </div>,
+    document.body,
   );
 }
 

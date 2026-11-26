@@ -215,11 +215,13 @@ export function InboxEntry({
   item,
   focused = false,
   selected = false,
+  staggerIndex,
   onSelect,
 }: {
   item: InboxItem;
   focused?: boolean;
   selected?: boolean;
+  staggerIndex?: number;
   onSelect?: () => void;
 }) {
   const project = useProject(item.projectId);
@@ -250,11 +252,17 @@ export function InboxEntry({
       : []),
   ];
 
+  const staggerStyle =
+    !resolved && staggerIndex !== undefined && staggerIndex > 0
+      ? ({ animationDelay: `${Math.min(staggerIndex, 8) * 32}ms` } as React.CSSProperties)
+      : undefined;
+
   return (
     <article
       id={inboxEntryId(item.id)}
+      style={staggerStyle}
       className={cn(
-        resolved ? "opacity-60" : "animate-rise",
+        resolved ? "opacity-60" : "ds-card-enter",
         focused && FOCUSED_ENTRY,
         selected &&
           !focused &&
@@ -268,7 +276,13 @@ export function InboxEntry({
       onFocusCapture={onSelect}
     >
       <div className="mb-1.5 flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
-        <BotCharacter state={kindMeta.botState} silhouette={kindMeta.silhouette} size={18} />
+        <BotCharacter
+          seed={item.sessionId ?? item.projectId ?? item.id}
+          state={kindMeta.botState}
+          silhouette={kindMeta.silhouette}
+          size={20}
+          ground="bg"
+        />
         {project && <ProjectTile project={project} />}
         <span className="font-medium text-foreground/80">{project?.name ?? t("inbox.global")}</span>
         <span className="text-muted-foreground/40">·</span>
@@ -326,7 +340,12 @@ export function InboxEntry({
       ) : factoryInboxKind(item) ? (
         <FactoryInboxCard item={item} />
       ) : (
-        <div className="space-y-2.5 rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 py-3.5 shadow-[var(--lift-1,0_1px_2px_oklch(0_0_0/22%)),inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+        <div
+          className={cn(
+            "space-y-2.5 rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))] px-4 py-3.5 transition-[background-color,transform,box-shadow] duration-[var(--dur-2)] ease-[var(--e-spring)] hover:-translate-y-px hover:bg-[var(--s2)]/45 hover:shadow-[var(--lift-2)]",
+            kindMeta.tone === "needs" && !resolved ? "ds-amber-rim" : "ds-lift-1",
+          )}
+        >
           <h3 className="text-[14px] font-semibold tracking-tight text-foreground">{item.title}</h3>
           {verifiedRows.length > 0 && (
             <AuthoritySummary heading={t("inbox.verifiedMetadata")} items={verifiedRows} />

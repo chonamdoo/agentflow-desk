@@ -676,4 +676,127 @@ describe("QA-6 Model 13 lease state machine, monotonic clock, and all 9 mutants 
     qaSvc.approveRequest(req.requestId, req.payloadSha256, OWNER_ACTOR);
     expect(leaseMgr.claimJob(node.sessionId).job).toBeNull();
   });
+
+  it("excludes node-owned running attempts from local startup reconciliation so node leases re-arm and late report succeeds across Desk restart", async () => {
+    const dir = mkDir("qa6-restart-node-");
+    const homeDir = join(dir, "home");
+    mkdirSync(homeDir, { recursive: true });
+    const projectionDb = new ProjectionDb(join(dir, "projection.db"));
+    projectionDb.applySnapshot(makeBoardSnapshot(dir));
+    cleanups.push(() => projectionDb.close());
+
+    const snapshot = makeBoardSnapshot(dir);
+    const serverOpts = {
+      port: 0,
+      dataDir: homeDir,
+      token: "qa6-restart-token-0123456789",
+      runner: false as const,
+      secrets: "memory" as const,
+      checkSetupOnStart: false,
+      projectionDb,
+      afInvoker: async (call: { readonly argv: readonly string[] }) => {
+        if (call.argv[0] === "host") {
+          return { code: 0, stdout: "host-qa6-restart\n", stderr: "", timedOut: false };
+        }
+        return { code: 0, stdout: JSON.stringify(snapshot), stderr: "", timedOut: false };
+      },
+      qa: { catalog: makeCatalog() },
+    };
+
+    const server1 = await startServer(serverOpts);
+    const leaseMgr1 = must(server1.qaNodeLease, "server1.qaNodeLease");
+    const qaSvc1 = must(server1.qaService, "server1.qaService");
+    const node = leaseMgr1.registerNode({ sessionId: "sess-restart-node", label: "Restart Node" });
+    const req = qaSvc1.createRequest(
+      {
+        requestId: "req-restart-node",
+        projectId: PROJECT_ID,
+        afRun: AF_RUN,
+        suiteId: "p0-smoke",
+        requiredPlatforms: ["android"],
+      },
+      OWNER_ACTOR,
+    );
+    qaSvc1.approveRequest(req.requestId, req.payloadSha256, OWNER_ACTOR);
+    const claimed = must(leaseMgr1.claimJob(node.sessionId).job, "claimed job");
+    leaseMgr1.ackStarted(node.sessionId, { leaseId: claimed.leaseId });
+    expect(qaSvc1.getAttempt("req-restart-node", "android", 1).state).toBe("running");
+
+    await server1.close();
+
+    const server2 = await startServer(serverOpts);
+    cleanups.push(() => server2.close());
+    const leaseMgr2 = must(server2.qaNodeLease, "server2.qaNodeLease");
+    const qaSvc2 = must(server2.qaService, "server2.qaService");
+
+    expect(qaSvc2.getAttempt("req-restart-node", "android", 1).state).toBe("running");
+
+    const payload = Buffer.from(JSON.stringify({ status: "PASS" }), "utf8");
+    const sha = createHash("sha256").update(payload).digest("hex");
+    const uploaded = leaseMgr2.uploadArtifact(node.sessionId, {
+      requestId: "req-restart-node",
+      platform: "android",
+      attempt: 1,
+      artifactId: "summary.json",
+      kind: "summary_json",
+      leaseId: claimed.leaseId,
+      bytes: payload,
+      expectedSha256: sha,
+      expectedBytes: payload.byteLength,
+    });
+    const reportPayload = Buffer.from("<html>PASS</html>", "utf8");
+    const reportSha = createHash("sha256").update(reportPayload).digest("hex");
+    const uploadedReport = leaseMgr2.uploadArtifact(node.sessionId, {
+      requestId: "req-restart-node",
+      platform: "android",
+      attempt: 1,
+      artifactId: "report.html",
+      kind: "report",
+      leaseId: claimed.leaseId,
+      bytes: reportPayload,
+      expectedSha256: reportSha,
+      expectedBytes: reportPayload.byteLength,
+    });
+    const appQaRunId = formatAppQaRunId("req-restart-node", "android", 1);
+    const tests = [{ id: "launch-app", status: "PASS" as const, durationMs: 25 }];
+    const artifactIds = [uploaded.artifact.artifactId, uploadedReport.artifact.artifactId];
+    const resultSha256 = computeQaResultSha256({
+      requestId: "req-restart-node",
+      platform: "android",
+      attempt: 1,
+      status: "PASS",
+      code: null,
+      builtCommitSha: COMMIT_SHA,
+      artifactSha256: ARTIFACT_SHA,
+      installedSha256: ARTIFACT_SHA,
+      appQaRunId,
+      deviceId: "avd-pixel-8-qa",
+      requiredTestIds: ["launch-app"],
+      tests,
+      failedStep: null,
+      artifactIds,
+    });
+    const reported = leaseMgr2.reportResult(node.sessionId, {
+      requestId: "req-restart-node",
+      platform: "android",
+      attempt: 1,
+      leaseId: claimed.leaseId,
+      status: "PASS",
+      code: null,
+      builtCommitSha: COMMIT_SHA,
+      artifactSha256: ARTIFACT_SHA,
+      installedSha256: ARTIFACT_SHA,
+      appQaRunId,
+      deviceId: "avd-pixel-8-qa",
+      deviceName: "Pixel 8 QA",
+      osVersion: "15",
+      requiredTestIds: ["launch-app"],
+      tests,
+      failedStep: null,
+      artifactIds,
+      resultSha256,
+    });
+    expect(reported.attempt.state).toBe("reported");
+    expect(reported.attempt.result?.status).toBe("PASS");
+  });
 });
