@@ -3,7 +3,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   CheckCircle2,
-  Cpu,
   FolderPlus,
   Home,
   PanelLeftClose,
@@ -15,7 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect } from "react";
-import { BotCharacter } from "@/components/bots/bot-character";
+import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { Hotkey, SectionLabel } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
@@ -76,6 +75,31 @@ async function fetchSidebarBotsData(): Promise<SidebarBotsData> {
   }
 }
 
+function sidebarBotCharacterState(state: string): BotCharacterState {
+  const normalized = state.toLowerCase();
+  if (
+    normalized === "running" ||
+    normalized === "executing" ||
+    normalized === "thinking" ||
+    normalized === "browsing" ||
+    normalized === "delegating"
+  ) {
+    return "WORKING";
+  }
+  if (
+    normalized === "needs_you" ||
+    normalized === "waiting_approval" ||
+    normalized === "waiting_human_wall" ||
+    normalized === "waiting"
+  ) {
+    return "NEEDS_YOU";
+  }
+  if (normalized === "estopped") return "ESTOPPED";
+  if (normalized === "blocked") return "BLOCKED";
+  if (normalized === "paused") return "PAUSED";
+  return "IDLE";
+}
+
 function botRowStatusPill(
   state: string,
   t: ReturnType<typeof useI18n>["t"],
@@ -91,7 +115,7 @@ function botRowStatusPill(
     return {
       text: `● ${t("nav.botStatusWorking")}`,
       className:
-        "bg-[color-mix(in_oklch,var(--running,var(--status-running))_14%,transparent)] text-[var(--running,var(--status-running))]",
+        "bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] text-[var(--running,var(--status-running))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--running,var(--status-running))_30%,transparent)]",
     };
   }
   if (
@@ -103,14 +127,14 @@ function botRowStatusPill(
     return {
       text: `⚠ ${t("nav.botStatusNeeds")}`,
       className:
-        "bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_16%,transparent)] text-[var(--needs,var(--status-waiting))]",
+        "bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)] text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]",
     };
   }
   if (normalized === "paused" || normalized === "estopped") {
     return {
       text: `⏸ ${t("nav.botStatusPaused")}`,
       className:
-        "bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_14%,transparent)] text-[var(--refusal,var(--muted-foreground))]",
+        "bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_15%,transparent)] text-[var(--refusal,var(--muted-foreground))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--refusal,var(--muted-foreground))_30%,transparent)]",
     };
   }
   return null;
@@ -316,7 +340,7 @@ export function Sidebar({
                   >
                     <BotCharacter
                       seed={`${bot.botId}:${bot.displayName}`}
-                      state={bot.state === "paused" ? "PAUSED" : "IDLE"}
+                      state={sidebarBotCharacterState(bot.state)}
                       size={18}
                       ground="var(--sunk, var(--sidebar))"
                     />
@@ -336,7 +360,14 @@ export function Sidebar({
               })
             ) : (
               <NavRow href="/bots" link={{ to: "/bots" }}>
-                <Cpu className="size-4 shrink-0 text-muted-foreground" data-testid="sidebar-bots" />
+                <BotCharacter
+                  seed="agentflow-bots"
+                  state="WORKING"
+                  size={18}
+                  ground="var(--sunk, var(--sidebar))"
+                  showPip={false}
+                  testId="sidebar-bots"
+                />
                 <span className="min-w-0 flex-1 truncate font-medium">{t("nav.bots")}</span>
               </NavRow>
             )}

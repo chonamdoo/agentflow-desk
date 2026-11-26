@@ -3,9 +3,9 @@ import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 export const rowBase =
-  "group/row relative flex h-8 pointer-coarse:h-10 w-full min-w-0 items-center gap-2 rounded-[var(--r-md,9px)] px-2.5 text-[12.5px] font-medium text-sidebar-foreground/75 outline-none transition-colors hover:bg-[var(--s2,var(--sidebar-accent))]/75 hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring";
+  "group/row relative flex h-8 pointer-coarse:h-10 w-full min-w-0 items-center gap-2 rounded-[var(--r-md,9px)] px-2.5 text-[12.5px] font-medium text-sidebar-foreground/75 outline-none transition-[background-color,color,transform,box-shadow] duration-[var(--dur-2)] ease-[var(--e-spring)] hover:bg-[var(--s2,var(--sidebar-accent))]/75 hover:text-sidebar-accent-foreground active:scale-[0.985] focus-visible:ring-2 focus-visible:ring-sidebar-ring";
 export const rowActive =
-  "bg-[var(--s2,var(--sidebar-accent))] font-semibold text-sidebar-accent-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--sidebar-border))] before:absolute before:inset-y-1.5 before:-left-[5px] before:w-[3px] before:rounded-full before:bg-[var(--ember,var(--primary))]";
+  "bg-[var(--s2,var(--sidebar-accent))] font-semibold text-sidebar-accent-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--sidebar-border)),var(--lift-1)] before:absolute before:inset-y-1.5 before:-left-[5px] before:w-[3px] before:rounded-full before:bg-[var(--ember,var(--primary))]";
 
 /**
  * The rows under a project (PM, sessions, automations, archived): a guide line drawn under the

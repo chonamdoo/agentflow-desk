@@ -275,7 +275,7 @@ export function BotCharacter({
       ? `var(--${ground})`
       : ground;
   const meta = BOT_STATE_META[state];
-  const compact = size <= 20;
+  const compact = size <= 22;
   const decorative = label === undefined;
   const headPath = compact ? SMALL_MASTER_HEAD_PATH : BOT_SILHOUETTE_PATHS[resolvedSilhouette];
   const notchRadius = compact ? 23 : 20;

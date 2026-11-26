@@ -189,8 +189,8 @@ export function ProjectPage({
                 aria-selected={selected}
                 className={
                   selected
-                    ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
-                    : undefined
+                    ? "ds-press bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]"
+                    : "ds-press"
                 }
                 onClick={() => go(tabId === "chat" ? {} : { tab: "work" })}
               >
@@ -361,7 +361,7 @@ export function ProjectPage({
             <section
               aria-label="작업 상세 서랍"
               data-testid="project-work-drawer"
-              className="flex w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 scroll-thin max-lg:w-full max-lg:max-w-sm"
+              className="ds-drawer-enter flex w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 shadow-[var(--lift-2)] scroll-thin max-lg:w-full max-lg:max-w-sm"
             >
               {selectedRun ? (
                 <AfRunPanel

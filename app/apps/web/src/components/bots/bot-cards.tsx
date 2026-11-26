@@ -197,12 +197,18 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
     <article
       data-testid={`bot-card-${card.cardId}`}
       data-card-kind={card.kind}
-      className="flex flex-col gap-3 rounded-[16px] bg-[var(--s1,var(--card))] p-4"
-      style={{
-        boxShadow: needsHighlight
-          ? `inset 0 1px 0 var(--hl-2, oklch(1 0 0 / 10%)), inset 0 0 0 1px color-mix(in oklch, ${TONE_VARS[meta.tone]} 32%, transparent), var(--lift-2, 0 6px 18px -6px oklch(0 0 0 / 45%))`
-          : "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px var(--line, var(--border)), var(--lift-1, 0 1px 2px oklch(0 0 0 / 28%))",
-      }}
+      className={`ds-card-enter flex flex-col gap-3 rounded-[16px] bg-[var(--s1,var(--card))] p-4 ${
+        needsHighlight && meta.tone === "needs" ? "ds-amber-rim" : ""
+      }`}
+      style={
+        needsHighlight && meta.tone === "needs"
+          ? undefined
+          : {
+              boxShadow: needsHighlight
+                ? `inset 0 1px 0 var(--hl-2, oklch(1 0 0 / 10%)), inset 0 0 0 1px color-mix(in oklch, ${TONE_VARS[meta.tone]} 38%, transparent), var(--lift-2)`
+                : "inset 0 1px 0 var(--hl, oklch(1 0 0 / 7%)), inset 0 0 0 1px var(--line, var(--border)), var(--lift-1)",
+            }
+      }
     >
       <header className="flex flex-wrap items-center gap-2.5">
         <BotCharacter
@@ -335,9 +341,9 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
               return (
                 <label
                   key={`${card.cardId}-opt-${opt}-${count}`}
-                  className={`flex cursor-pointer items-center gap-1.5 rounded-[9px] border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  className={`ds-press flex cursor-pointer items-center gap-1.5 rounded-[9px] border px-2.5 py-1.5 text-xs font-medium ${
                     checked
-                      ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground"
+                      ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground shadow-[var(--lift-1)]"
                       : "border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] text-muted-foreground hover:text-foreground"
                   }`}
                 >
