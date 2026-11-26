@@ -1,4 +1,6 @@
+import { HarnessRunProgressSnapshot } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
+import type { ProjectionDb } from "../af/projection-db";
 import { HarnessProgressProjector } from "./projector";
 
 const TS_1 = "2026-11-25T04:00:00.000Z";
@@ -526,5 +528,73 @@ describe("HarnessProgressProjector", () => {
       unverifiedMapping: true,
     });
     expect(unverifiedAcp.supportState).toBe("unverified_no_mapping");
+  });
+
+  it("syncFromProjectionDb marks unknown or missing providers as unverified_no_mapping instead of defaulting to codex while preserving agy", () => {
+    const projector = new HarnessProgressProjector();
+    const baseRow = {
+      desired: "live" as const,
+      intent_pending: false,
+      request_id: "req-1",
+      attempt: { task: "t1", n: 1 },
+      waiting_on: "none",
+      scope: { frozen: false, leaves: [] },
+      cleanup: { pending: [], recovery: [] },
+      lock: { held: false },
+      card_state: "WORKING",
+    };
+
+    const fakeDb = {
+      isInitialized: () => true,
+      getProjects: () => [{ id: "proj-sync", path: "/repo" }],
+      getBoardMeta: () => ({ capacity: { counted: 4, max_live_runs: 4 } }),
+      getCards: () => [
+        { run: "run-known-claude", provider: "claude" },
+        { run: "run-known-agy", provider: "agy" },
+        { run: "run-unknown-provider", provider: "mystery-agent" },
+        { run: "run-missing-provider", provider: null },
+      ],
+      getRuns: () => [
+        {
+          run: "run-known-claude",
+          row: { ...baseRow, run: "run-known-claude", origin: "card:c-claude" },
+        },
+        {
+          run: "run-known-agy",
+          row: { ...baseRow, run: "run-known-agy", origin: "card:c-agy" },
+        },
+        {
+          run: "run-unknown-provider",
+          row: { ...baseRow, run: "run-unknown-provider", origin: "card:c-unknown" },
+        },
+        {
+          run: "run-missing-provider",
+          row: { ...baseRow, run: "run-missing-provider", origin: "card:c-missing" },
+        },
+      ],
+    } as unknown as ProjectionDb;
+
+    projector.syncFromProjectionDb(fakeDb);
+
+    const claudeSnap = projector.getRun("run-known-claude");
+    expect(claudeSnap?.provider).toBe("claude");
+    expect(claudeSnap?.adapter).toBe("claude_agent_sdk");
+    expect(claudeSnap?.supportState).toBe("not_yet_received");
+
+    const agySnap = projector.getRun("run-known-agy");
+    expect(agySnap?.provider).toBe("agy");
+    expect(agySnap?.adapter).toBe("acp_v1_standard");
+    expect(agySnap?.supportState).toBe("not_yet_received");
+
+    for (const runId of ["run-unknown-provider", "run-missing-provider"] as const) {
+      const snap = projector.getRun(runId);
+      expect(snap).not.toBeNull();
+      expect(snap?.provider).not.toBe("codex");
+      expect(snap?.adapter).not.toBe("codex_app_server");
+      expect(snap?.supportState).toBe("unverified_no_mapping");
+      expect(snap?.plan.supportState).toBe("unverified_no_mapping");
+      expect(snap?.children.supportState).toBe("unverified_no_mapping");
+      expect(() => HarnessRunProgressSnapshot.parse(snap)).not.toThrow();
+    }
   });
 });

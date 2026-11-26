@@ -145,7 +145,7 @@ export type AfCapacity = z.infer<typeof AfCapacitySchema>;
 
 export const AfPresetSummarySchema = z.object({
   name: z.string(),
-  provider: z.enum(["claude", "codex", "agy"]),
+  provider: z.enum(["claude", "codex"]),
   model: z.string().optional(),
   effort: z.string().optional(),
   autonomy: z.string().optional(),
@@ -274,8 +274,6 @@ export const SessionSnapshot = z.object({
 });
 export type SessionSnapshot = z.infer<typeof SessionSnapshot>;
 
-// ---------------------------------------------------------------- client -> server
-
 export const ClientSubscribe = z.object({
   type: z.literal("subscribe"),
   /** Deliver events with `seq > fromSeq`. */
@@ -290,8 +288,6 @@ export const ClientToServerMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ping"), id: z.string() }),
 ]);
 export type ClientToServerMessage = z.infer<typeof ClientToServerMessage>;
-
-// ---------------------------------------------------------------- server -> client
 
 export const BotEventMessage = z.object({
   type: z.literal("bot_event"),

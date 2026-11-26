@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import type { AfScope, Project, Session } from "@codeden/contracts";
 import { conflict } from "../services/errors";
 import { canonicalPath } from "./legacy-guard";
+import { resolveStartProvider } from "./presets";
 import type { ProjectionDb, ProjectionProjectRecord } from "./projection-db";
 import { AF_PM_ROUTES, type AfInvokerLike, invokeAf } from "./routes-table";
 import { AfToolsError, isLoginShellPathApplied, readToolsLock } from "./tools";
@@ -296,7 +297,10 @@ export async function startAfPmCard(opts: {
   const provider =
     opts.input.provider && opts.input.provider !== "auto"
       ? opts.input.provider
-      : (opts.project.defaultProvider ?? "claude");
+      : opts.project.defaultProvider && opts.project.defaultProvider !== "auto"
+        ? opts.project.defaultProvider
+        : "claude";
+  resolveStartProvider(provider, opts.homeDir);
   const getHostId = async () => {
     if (opts.afHostId) return opts.afHostId();
     const hostRes = await invokeAf(opts.afInvoker, {

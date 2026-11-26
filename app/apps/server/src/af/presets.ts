@@ -6,17 +6,32 @@ import {
   AutonomyLevel,
   ReasoningEffort,
 } from "@codeden/contracts";
+import { SCOPE_TIER_BY_PROVIDER, scopeTierForProvider } from "@codeden/providers";
 import { z } from "zod";
 import { badRequest } from "../services/errors";
 
-export type ResolvedProviderId = "claude" | "codex" | "agy";
+export type ResolvedProviderId = "claude" | "codex";
 
 export interface ResolvedProviderPreset {
   readonly provider: ResolvedProviderId;
   readonly execArgs: readonly string[];
 }
 
-const RESERVED_PROVIDERS = new Set<string>(["claude", "codex", "agy"]);
+const RESERVED_PROVIDERS = new Set<string>(Object.keys(SCOPE_TIER_BY_PROVIDER));
+
+function isScopedAfProvider(provider: string): provider is ResolvedProviderId {
+  return (
+    (provider === "claude" || provider === "codex") && scopeTierForProvider(provider) === "scoped"
+  );
+}
+
+function rejectUnsupportedAfProvider(provider: string): never {
+  const tier = scopeTierForProvider(provider);
+  throw badRequest(
+    `Provider "${provider}" (tier: ${tier}) does not support afScope; only scoped providers (claude, codex) are allowed for af start`,
+    "unsupported",
+  );
+}
 
 const SafeModelSchema = z
   .string()
@@ -33,7 +48,11 @@ const PresetNameSchema = z
 
 const PresetEntrySchema = z
   .object({
-    provider: z.enum(["claude", "codex", "agy"]),
+    provider: z
+      .enum(["claude", "codex"])
+      .refine((provider) => scopeTierForProvider(provider) === "scoped", {
+        message: "Preset provider must be a scoped af provider",
+      }),
     model: SafeModelSchema.optional(),
     effort: ReasoningEffort.optional(),
     autonomy: AutonomyLevel.optional(),
@@ -55,30 +74,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-const AGY_MODEL_PREFIXES = new Set([
-  "agy",
-  "antigravity",
-  "google",
-  "gemini",
-  "anthropic",
-  "claude",
-]);
-
 function validateModelForProvider(provider: ResolvedProviderId, model: string): void {
   const slashIdx = model.indexOf("/");
   if (slashIdx > 0) {
     const prefix = model.slice(0, slashIdx).toLowerCase();
     if (
       (provider === "claude" && prefix !== "claude" && prefix !== "anthropic") ||
-      (provider === "codex" && prefix !== "codex" && prefix !== "openai") ||
-      (provider === "agy" && !AGY_MODEL_PREFIXES.has(prefix))
+      (provider === "codex" && prefix !== "codex" && prefix !== "openai")
     ) {
       throw badRequest(`Model "${model}" does not belong to provider "${provider}"`);
     }
   }
   const lower = model.toLowerCase();
-  if ((provider === "claude" || provider === "agy") && /^(gpt-|o[134]($|-)|codex$)/.test(lower)) {
-    throw badRequest(`Model "${model}" does not belong to provider "${provider}"`);
+  if (provider === "claude" && /^(gpt-|o[134]($|-)|codex$)/.test(lower)) {
+    throw badRequest(`Model "${model}" does not belong to provider "claude"`);
   }
   if (provider === "codex" && /^claude(-|\[|$)/.test(lower)) {
     throw badRequest(`Model "${model}" does not belong to provider "codex"`);
@@ -179,8 +188,11 @@ export function resolveStartProvider(
   providerInput: string,
   homeDir?: string,
 ): ResolvedProviderPreset {
-  if (providerInput === "claude" || providerInput === "codex" || providerInput === "agy") {
+  if (isScopedAfProvider(providerInput)) {
     return { provider: providerInput, execArgs: [] };
+  }
+  if (RESERVED_PROVIDERS.has(providerInput)) {
+    rejectUnsupportedAfProvider(providerInput);
   }
   if (!homeDir) {
     throw badRequest(`Unknown provider or preset: ${providerInput}`);
@@ -192,6 +204,9 @@ export function resolveStartProvider(
   const entry = presets[providerInput];
   if (!entry) {
     throw badRequest(`Unknown provider or preset: ${providerInput}`);
+  }
+  if (!isScopedAfProvider(entry.provider)) {
+    rejectUnsupportedAfProvider(entry.provider);
   }
   return {
     provider: entry.provider,
@@ -205,6 +220,7 @@ export function listPresetSummaries(homeDir?: string): AfPresetSummary[] {
     const entries = loadPresetsFile(homeDir);
     const summaries: AfPresetSummary[] = [];
     for (const [name, entry] of Object.entries(entries).sort(([a], [b]) => a.localeCompare(b))) {
+      if (!isScopedAfProvider(entry.provider)) continue;
       const parsed = AfPresetSummarySchema.safeParse({
         name,
         provider: entry.provider,

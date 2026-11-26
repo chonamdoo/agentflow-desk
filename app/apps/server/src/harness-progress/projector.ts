@@ -74,6 +74,27 @@ const UNCONFIRMED_CHILD_STATUSES = new Set<HarnessChildStatus>([
   "unknown",
 ]);
 
+function normalizeHarnessProvider(raw: string): HarnessProviderKind | null {
+  switch (raw.trim().toLowerCase()) {
+    case "codex":
+      return "codex";
+    case "claude":
+      return "claude";
+    case "opencode":
+      return "opencode";
+    case "acp":
+      return "acp";
+    case "omp":
+      return "omp";
+    case "pi":
+      return "pi";
+    case "agy":
+      return "agy";
+    default:
+      return null;
+  }
+}
+
 function defaultAdapterForProvider(provider: HarnessProviderKind): HarnessTransportAdapterKind {
   switch (provider) {
     case "codex":
@@ -552,16 +573,8 @@ export class HarnessProgressProjector {
       const providerByRun = new Map<string, HarnessProviderKind>();
       for (const card of cards) {
         if (!card.run || !card.provider) continue;
-        const normalized = card.provider.toLowerCase();
-        if (
-          normalized === "codex" ||
-          normalized === "claude" ||
-          normalized === "opencode" ||
-          normalized === "acp" ||
-          normalized === "omp" ||
-          normalized === "pi" ||
-          normalized === "agy"
-        ) {
+        const normalized = normalizeHarnessProvider(card.provider);
+        if (normalized) {
           providerByRun.set(card.run, normalized);
         }
       }
@@ -576,7 +589,20 @@ export class HarnessProgressProjector {
           existing.managedRun = authority;
           continue;
         }
-        const provider = providerByRun.get(runRecord.run) ?? "codex";
+        const rowProvider =
+          typeof runRecord.row.provider === "string"
+            ? normalizeHarnessProvider(runRecord.row.provider)
+            : null;
+        const provider = providerByRun.get(runRecord.run) ?? rowProvider;
+        if (!provider) {
+          this.registerRun({
+            managedRun: authority,
+            provider: "acp",
+            adapter: "acp_v1_standard",
+            unverifiedMapping: true,
+          });
+          continue;
+        }
         this.registerRun({
           managedRun: authority,
           provider,
