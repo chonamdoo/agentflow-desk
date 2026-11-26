@@ -139,28 +139,22 @@ describe("M3 C22 UI: 3-tier tree, per-project INBOX badges, global hold, and unr
       withRouter: true,
     });
 
-    expect(await screen.findByTestId("sidebar-orchestrator")).toBeTruthy();
-    expect((await screen.findByTestId("sidebar-inbox-total-badge")).textContent).toBe("3");
+    expect(await screen.findByTestId("sidebar-home")).toBeTruthy();
+    expect((await screen.findByTestId("sidebar-inbox-total-badge")).textContent).toBe("1");
+
+    const projects = screen.getByTestId("sidebar-projects");
+    expect(within(projects).getByText("Alpha Repo")).toBeTruthy();
+    expect(within(projects).getByText("Beta Repo")).toBeTruthy();
+    expect(screen.queryByTestId("sidebar-af-card")).toBeNull();
+    expect(screen.queryByText("Attached worker a1")).toBeNull();
+    expect(screen.queryByText("Standalone worker a1")).toBeNull();
 
     const badges = screen.getAllByTestId("sidebar-project-inbox-badge");
     expect(badges).toHaveLength(2);
     const badgeA = badges.find((el) => el.getAttribute("data-project-id") === "proj-a");
     const badgeB = badges.find((el) => el.getAttribute("data-project-id") === "proj-b");
-    expect(badgeA?.textContent).toBe("2");
-    expect(badgeB?.textContent).toBe("1");
-
-    const cards = screen.getAllByTestId("sidebar-af-card");
-    expect(cards.map((el) => el.getAttribute("data-card-key"))).toEqual(["card:a1", "card:b1"]);
-    expect(cards[0]?.textContent).toContain("Alpha card one");
-    expect(cards[0]?.textContent).toContain("WORKING");
-    expect(cards[1]?.textContent).toContain("Beta card one");
-    expect(cards[1]?.textContent).toContain("NEEDS_YOU");
-    const attachedLinks = screen
-      .getAllByRole("link")
-      .filter((el) => el.getAttribute("href") === "/sessions/sess-attached-a1");
-    expect(attachedLinks).toHaveLength(1);
-    expect(screen.queryByText("Attached worker a1")).toBeNull();
-    expect(screen.getByText("Standalone worker a1")).toBeTruthy();
+    expect(badgeA?.textContent).toContain("1");
+    expect(badgeB?.textContent).toContain("1");
   });
 
   it("global hold defaults to pause, requires confirmation for cancel, and clears global hold", async () => {

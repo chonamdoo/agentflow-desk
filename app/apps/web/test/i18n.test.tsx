@@ -46,7 +46,7 @@ describe("EN/KO i18n catalog and helpers", () => {
     );
 
     act(() => useLocaleStore.getState().setLanguage("ko"));
-    expect(t("nav.inbox")).toBe("받은함");
+    expect(t("nav.inbox")).toBe("확인");
     expect(document.documentElement.lang).toBe("ko");
   });
 });
@@ -112,15 +112,18 @@ describe("Shell and page controls", () => {
 
     renderWithClient(<Sidebar width={260} />, client, { withRouter: true });
 
-    expect(await screen.findByText("Inbox")).toBeTruthy();
-    expect(screen.getByText("Channels")).toBeTruthy();
+    expect(await screen.findByText("Home")).toBeTruthy();
+    expect(screen.getByText("Confirm")).toBeTruthy();
+    expect(screen.getByText("Projects")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-bots-section")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("sidebar-language-toggle"));
 
     await waitFor(() => {
-      expect(screen.getByText("받은함")).toBeTruthy();
-      expect(screen.getByText("채널")).toBeTruthy();
-      expect(screen.getByText("사용량")).toBeTruthy();
+      expect(screen.getByText("홈")).toBeTruthy();
+      expect(screen.getByText("확인")).toBeTruthy();
+      expect(screen.getByText("프로젝트")).toBeTruthy();
+      expect(screen.getByTestId("sidebar-bots-section").textContent).toContain("봇");
       expect(document.documentElement.lang).toBe("ko");
     });
     expect(updateSettings).toHaveBeenCalledWith({ appearance: { language: "ko" } });
@@ -184,7 +187,7 @@ describe("Shell and page controls", () => {
 
     const home = renderWithClient(<HomePage />, emptyHomeClient, { withRouter: true });
     expect(await screen.findByText("무엇을 만들어 볼까요?")).toBeTruthy();
-    expect(screen.getByText("읽기 전용 오케스트레이터")).toBeTruthy();
+    expect(screen.getByText("읽기 전용 홈")).toBeTruthy();
     home.unmount();
 
     const bar = renderWithClient(
@@ -198,7 +201,7 @@ describe("Shell and page controls", () => {
     bar.unmount();
 
     renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });
-    expect(await screen.findByRole("heading", { name: "받은함" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "확인" })).toBeTruthy();
     expect(screen.getByText("응답 필요")).toBeTruthy();
   });
 

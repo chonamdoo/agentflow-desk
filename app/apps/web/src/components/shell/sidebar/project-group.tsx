@@ -1,50 +1,19 @@
 import { isSideChatSession, type Project, type Session } from "@codeden/contracts";
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
 import { Link } from "@tanstack/react-router";
-import { Archive, Bot, ChevronRight, GripVertical, House, Plus } from "lucide-react";
+import { GripVertical } from "lucide-react";
 import { type CSSProperties, useState } from "react";
-import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
-import { StatusDot } from "@/components/common/status-dot";
 import { statusTone } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { useLayoutStore } from "@/stores/layout";
 import { ArchiveProjectDialog } from "./archive-project-dialog";
-import { childGroup, childRow, NavRow, rowBase, useIsActive } from "./nav-row";
-import { ProjectAutomations } from "./project-automations";
+import { rowActive, rowBase, useIsActive } from "./nav-row";
 import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
-import { SessionRow } from "./session-row";
 
-const AF_CARD_STATE_STYLE: Record<string, string> = {
-  WORKING:
-    "text-[var(--running,var(--status-running))] bg-[color-mix(in_oklch,var(--running,var(--status-running))_14%,transparent)]",
-  NEEDS_YOU:
-    "text-[var(--needs,var(--status-waiting))] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_15%,transparent)]",
-  BLOCKED:
-    "text-[var(--failed,var(--status-failed))] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)]",
-  READY_TO_MERGE:
-    "text-[var(--done,var(--status-done))] bg-[color-mix(in_oklch,var(--done,var(--status-done))_14%,transparent)]",
-  PR_OPEN:
-    "text-[var(--human,var(--status-running))] bg-[color-mix(in_oklch,var(--human,var(--status-running))_14%,transparent)]",
-  MERGED:
-    "text-[var(--merged,var(--chart-4))] bg-[color-mix(in_oklch,var(--merged,var(--chart-4))_14%,transparent)]",
-  ABORTING:
-    "text-[var(--refusal,var(--muted-foreground))] bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_14%,transparent)]",
-};
+const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
 
-const order: Record<string, number> = { waiting: 0, running: 1, starting: 1, failed: 2, queued: 3 };
-const LIMIT = 5;
-
-function sortSessions(list: Session[]): Session[] {
-  return [...list].sort(
-    (a, b) =>
-      (order[a.status] ?? 4) - (order[b.status] ?? 4) ||
-      Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
-  );
-}
-
-/** Project tile: initial on a tinted square. */
 export function ProjectTile({ project, className }: { project: Project; className?: string }) {
   const hue = (project.slug.split("").reduce((h, c) => h + c.charCodeAt(0), 0) * 29) % 360;
   return (
@@ -61,7 +30,6 @@ export function ProjectTile({ project, className }: { project: Project; classNam
   );
 }
 
-/** Drag wiring from `useSortable`, for a project row in a sortable list (§13). */
 export interface ProjectDrag {
   setNodeRef: (element: HTMLElement | null) => void;
   setActivatorNodeRef: (element: HTMLElement | null) => void;
@@ -71,11 +39,6 @@ export interface ProjectDrag {
   isDragging: boolean;
 }
 
-/**
- * One project in the sidebar: header, PM, sessions, automations and archived sessions. The
- * header row drags after a few pixels (so clicks still expand and open), a grip in the gutter
- * starts a keyboard move, and its row menu pins, unpins, moves and archives the project.
- */
 export function ProjectGroup({
   project,
   sessions,
@@ -87,53 +50,96 @@ export function ProjectGroup({
   drag?: ProjectDrag;
   position: GroupPosition;
 }) {
-  const open = useLayoutStore((s) => s.expandedProjects[project.id] ?? false);
-  const toggle = useLayoutStore((s) => s.toggleProject);
-  const [showAll, setShowAll] = useState(false);
-  const homeActive = useIsActive(`/projects/${project.id}`, false);
+  const { t } = useI18n();
+  const active = useIsActive(`/projects/${project.id}`, false);
   const menu = useRowMenu();
   const [archiving, setArchiving] = useState(false);
-  const afProject = useSnapshotData(
-    (s) => s.af?.projects?.find((p) => p.id === project.id) ?? null,
-    null,
-  );
-  const projectInbox = useSnapshotData(
-    (s) => s.inbox.filter((item) => item.status === "open" && item.projectId === project.id),
+
+  const afState = useSnapshotData((s) => s.af, undefined);
+  const afProject = afState?.projects?.find((p) => p.id === project.id) ?? null;
+  const projectHold = Boolean(afProject && (afProject as { hold?: unknown }).hold);
+  const actionableInbox = useSnapshotData(
+    (s) =>
+      s.inbox.filter(
+        (item) =>
+          item.status === "open" &&
+          item.projectId === project.id &&
+          !NON_ACTIONABLE_INBOX_KINDS.has(item.kind),
+      ),
     [],
   );
-  const projectInboxUrgent = projectInbox.some(
-    (item) => item.kind === "approval" || item.kind === "question" || item.kind === "conflict",
-  );
+
   const afCards = afProject?.cards ?? [];
-  const afKit = afProject?.kit ?? null;
   const entries = useProjectMenu(
     project,
     position,
     afProject ? undefined : () => setArchiving(true),
   );
-  const pm = sessions
-    .filter((s) => s.role === "pm" && !s.archivedAt)
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
-  const agents = sortSessions(
-    sessions.filter((s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s)),
+  const agents = sessions.filter(
+    (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
   );
-  // Counted by the server: the snapshot carries only the recently archived sessions.
-  const archived = useSnapshotData((s) => s.archivedSessionCounts[project.id] ?? 0, 0);
-  const attachedCardSessionIds = new Set(
-    afCards
-      .map((card) => (card.run ? agents.find((s) => s.af_run === card.run)?.id : undefined))
-      .filter((id): id is string => Boolean(id)),
-  );
-  const standaloneAgents = agents.filter((s) => !attachedCardSessionIds.has(s.id));
-  const visible = showAll ? standaloneAgents : standaloneAgents.slice(0, LIMIT);
-  const attention = agents.some((s) => s.status === "waiting");
-  const running = agents.filter((s) => statusTone[s.status] === "running").length;
+  const waitingSessions = agents.filter((s) => s.status === "waiting").length;
+  const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;
+  const needsCount = Math.max(actionableInbox.length, needsCardCount, waitingSessions);
+  const readyToMerge = afCards.some((c) => c.card_state === "READY_TO_MERGE");
+  const workingCardCount = afCards.filter((c) => c.card_state === "WORKING").length;
+  const runningSessions = agents.filter((s) => statusTone[s.status] === "running").length;
+  const workingCount = Math.max(workingCardCount, runningSessions);
+
+  const renderStatusPill = () => {
+    if (projectHold) {
+      return (
+        <span
+          data-testid="sidebar-project-status"
+          data-project-id={project.id}
+          data-status="hold"
+          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--refusal,var(--muted-foreground))_14%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--refusal,var(--muted-foreground))]"
+        >
+          ⏸ {t("nav.projectStatusHold")}
+        </span>
+      );
+    }
+    if (needsCount > 0) {
+      return (
+        <span
+          data-testid="sidebar-project-inbox-badge"
+          data-project-id={project.id}
+          data-status="needs"
+          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_16%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--needs,var(--status-waiting))] tabular-nums"
+        >
+          ⚠ {t("nav.projectStatusNeeds", { count: needsCount })}
+        </span>
+      );
+    }
+    if (readyToMerge) {
+      return (
+        <span
+          data-testid="sidebar-project-status"
+          data-project-id={project.id}
+          data-status="ready"
+          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--done,var(--status-done))_14%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--done,var(--status-done))]"
+        >
+          ✓ {t("nav.projectStatusReady")}
+        </span>
+      );
+    }
+    if (workingCount > 0) {
+      return (
+        <span
+          data-testid="sidebar-project-status"
+          data-project-id={project.id}
+          data-status="working"
+          className="ml-auto shrink-0 rounded-full bg-[color-mix(in_oklch,var(--running,var(--status-running))_14%,transparent)] px-1.5 py-0.5 text-3xs font-semibold whitespace-nowrap text-[var(--running,var(--status-running))] tabular-nums"
+        >
+          ● {t("nav.projectStatusWorking", { count: workingCount })}
+        </span>
+      );
+    }
+    return null;
+  };
 
   const head = (
-    <div
-      {...drag?.listeners}
-      className={cn(rowBase, "group/head pr-1", homeActive && "text-sidebar-accent-foreground")}
-    >
+    <div {...drag?.listeners} className={cn(rowBase, "group/head pr-1", active && rowActive)}>
       {drag && (
         <button
           type="button"
@@ -145,68 +151,25 @@ export function ProjectGroup({
           <GripVertical className="size-3" />
         </button>
       )}
-      <button
-        type="button"
-        onClick={() => toggle(project.id)}
+      <Link
+        to="/projects/$projectId"
+        params={{ projectId: project.id }}
         className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
-        aria-expanded={open}
       >
-        <ChevronRight
-          className={cn(
-            "size-3 shrink-0 text-muted-foreground transition-transform duration-150",
-            open && "rotate-90",
-          )}
-        />
         <ProjectTile project={project} />
         <span className="min-w-0 flex-1 truncate font-medium" title={project.name}>
           {project.name}
         </span>
-        {projectInbox.length > 0 && (
-          <span
-            data-testid="sidebar-project-inbox-badge"
-            data-project-id={project.id}
-            className={cn(
-              "ml-auto flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 text-3xs font-semibold tabular-nums",
-              projectInboxUrgent
-                ? "bg-status-waiting text-black/80"
-                : "bg-sidebar-accent text-sidebar-foreground",
-            )}
-          >
-            {projectInbox.length}
-          </span>
-        )}
-        {!open && projectInbox.length === 0 && (attention || running > 0) && (
-          <span className="ml-auto flex shrink-0 items-center gap-1 pr-1">
-            {attention && <span className="size-1.5 rounded-full bg-status-waiting" />}
-            {running > 0 && (
-              <span className="text-3xs text-muted-foreground tabular-nums">{running}</span>
-            )}
-          </span>
-        )}
-      </button>
-      {/* Actions never start a drag; the row around them does. */}
-      <div
-        onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 touch:pointer-events-auto touch:opacity-100"
-      >
-        <Link
-          to="/projects/$projectId"
-          params={{ projectId: project.id }}
-          className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-border hover:text-foreground"
-          title="Project home"
+        {renderStatusPill()}
+      </Link>
+      {drag && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 touch:pointer-events-auto touch:opacity-100"
         >
-          <House className="size-3.5" />
-        </Link>
-        <Link
-          to="/projects/$projectId/new"
-          params={{ projectId: project.id }}
-          className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-border hover:text-foreground"
-          title="New session"
-        >
-          <Plus className="size-3.5" />
-        </Link>
-        {drag && <RowMenuButton menu={menu} entries={entries} label={`${project.name} actions`} />}
-      </div>
+          <RowMenuButton menu={menu} entries={entries} label={`${project.name} actions`} />
+        </div>
+      )}
     </div>
   );
 
@@ -216,8 +179,7 @@ export function ProjectGroup({
       style={drag?.style}
       data-project-id={project.id}
       className={cn(
-        "flex flex-col gap-px",
-        open && "pb-1.5",
+        "flex flex-col",
         drag?.isDragging &&
           "relative z-10 rounded-md bg-sidebar shadow-md ring-1 ring-sidebar-border",
       )}
@@ -229,27 +191,6 @@ export function ProjectGroup({
       ) : (
         head
       )}
-      {afKit && (
-        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 pr-2 pb-1 pl-7">
-          <span
-            data-testid="sidebar-af-kit-version"
-            className="shrink-0 font-mono text-3xs whitespace-nowrap text-muted-foreground"
-          >
-            {afKit.version === null ? "엔진 없음" : `v${afKit.version}`}
-          </span>
-          {afKit.differs_from_machine && (
-            <span
-              data-testid="sidebar-af-kit-differs"
-              className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-3xs leading-tight font-medium whitespace-nowrap text-amber-500"
-            >
-              업데이트 필요
-            </span>
-          )}
-          {(afKit.version === null || afKit.differs_from_machine) && (
-            <AfKitInstallButton projectId={project.id} testId="sidebar-af-kit-install" />
-          )}
-        </div>
-      )}
       {!afProject && (
         <ArchiveProjectDialog
           project={project}
@@ -257,99 +198,6 @@ export function ProjectGroup({
           open={archiving}
           onOpenChange={setArchiving}
         />
-      )}
-
-      {open && (
-        <div className={childGroup}>
-          <NavRow
-            href={`/projects/${project.id}/pm`}
-            link={{ to: "/projects/$projectId/pm", params: { projectId: project.id } }}
-            className={childRow}
-          >
-            <Bot className="size-3.5 shrink-0 text-primary/80" />
-            <span className="flex-1 truncate">Project manager</span>
-            <span className="rounded-full bg-primary/10 px-1.5 text-3xs font-medium text-primary">
-              PM
-            </span>
-            {pm && <StatusDot status={pm.status} />}
-          </NavRow>
-          {afCards.map((card) => {
-            const attached = card.run ? agents.find((s) => s.af_run === card.run) : undefined;
-            return attached ? (
-              <NavRow
-                key={`af-card-${card.key}`}
-                href={`/sessions/${attached.id}`}
-                link={{ to: "/sessions/$sessionId", params: { sessionId: attached.id } }}
-                className={childRow}
-              >
-                <span
-                  data-testid="sidebar-af-card"
-                  data-card-key={card.key}
-                  className="flex min-w-0 flex-1 items-center gap-1.5"
-                >
-                  <span className="truncate">{card.title ?? card.key}</span>
-                  <span
-                    className={cn(
-                      "ml-auto shrink-0 rounded-full px-1.5 py-px font-mono text-3xs font-medium",
-                      AF_CARD_STATE_STYLE[card.card_state] ??
-                        "bg-sidebar-accent text-muted-foreground",
-                    )}
-                  >
-                    {card.card_state}
-                  </span>
-                </span>
-              </NavRow>
-            ) : (
-              <NavRow
-                key={`af-card-${card.key}`}
-                href={`/projects/${project.id}`}
-                link={{ to: "/projects/$projectId", params: { projectId: project.id } }}
-                className={childRow}
-              >
-                <span
-                  data-testid="sidebar-af-card"
-                  data-card-key={card.key}
-                  className="flex min-w-0 flex-1 items-center gap-1.5"
-                >
-                  <span className="truncate">{card.title ?? card.key}</span>
-                  <span
-                    className={cn(
-                      "ml-auto shrink-0 rounded-full px-1.5 py-px font-mono text-3xs font-medium",
-                      AF_CARD_STATE_STYLE[card.card_state] ??
-                        "bg-sidebar-accent text-muted-foreground",
-                    )}
-                  >
-                    {card.card_state}
-                  </span>
-                </span>
-              </NavRow>
-            );
-          })}
-          {visible.map((s) => (
-            <SessionRow key={s.id} session={s} />
-          ))}
-          {standaloneAgents.length > LIMIT && (
-            <button
-              type="button"
-              onClick={() => setShowAll((v) => !v)}
-              className={cn(rowBase, childRow, "h-7 text-xs text-muted-foreground")}
-            >
-              {showAll ? "Show less" : `Show ${standaloneAgents.length - LIMIT} more`}
-            </button>
-          )}
-          <ProjectAutomations projectId={project.id} />
-          {archived > 0 && (
-            <Link
-              to="/projects/$projectId"
-              params={{ projectId: project.id }}
-              search={{ archived: true }}
-              className={cn(rowBase, childRow, "h-7 text-xs text-muted-foreground/70")}
-            >
-              <Archive className="size-3.5 shrink-0" />
-              <span className="truncate">{archived} archived</span>
-            </Link>
-          )}
-        </div>
       )}
     </div>
   );

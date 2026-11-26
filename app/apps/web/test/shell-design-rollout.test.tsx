@@ -97,7 +97,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     const nextWaiting = await screen.findByTestId("palette-next-waiting");
     expect(nextWaiting.textContent).toContain("Next item needing your attention");
     expect(screen.getByText("Bots")).toBeTruthy();
-    expect(screen.getByText("Channels")).toBeTruthy();
+    expect(screen.getByText("Connections & channels")).toBeTruthy();
     expect(screen.getByText("Global E-Stop")).toBeTruthy();
   });
 
@@ -241,29 +241,19 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(await screen.findByTestId("statusbar-stop-empty")).toBeTruthy();
   });
 
-  it("splits Sidebar into collapsible Orchestrator and Bots branches, keeps Channels visible, and relocates global stop", async () => {
-    window.localStorage.removeItem("agentflow.sidebarBranches.v1");
+  it("renders flat ADR-0005 4-noun Sidebar (Home, Confirm, Projects, Bots) with Search & Settings footer and relocates global stop", async () => {
     renderWithClient(<Sidebar width={260} />, createMockClient(), { withRouter: true });
 
-    expect(await screen.findByTestId("sidebar-orchestrator")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-bots")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-channels")).toBeTruthy();
+    expect(await screen.findByTestId("sidebar-home")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-inbox")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-projects")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-bots-section")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-search-btn")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-settings-link")).toBeTruthy();
+    expect(screen.queryByTestId("sidebar-channels")).toBeNull();
+    expect(screen.queryByTestId("sidebar-toggle-orchestrator")).toBeNull();
     expect(screen.queryByTestId("af-global-hold-button")).toBeNull();
     expect(screen.queryByTestId("statusbar-stop-trigger")).toBeNull();
-
-    fireEvent.click(screen.getByTestId("sidebar-toggle-orchestrator"));
-    expect(screen.queryByTestId("sidebar-orchestrator")).toBeNull();
-    expect(screen.getByTestId("sidebar-bots")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-channels")).toBeTruthy();
-
-    fireEvent.click(screen.getByTestId("sidebar-toggle-bots"));
-    expect(screen.queryByTestId("sidebar-bots")).toBeNull();
-    expect(screen.getByTestId("sidebar-channels")).toBeTruthy();
-
-    fireEvent.click(screen.getByTestId("sidebar-toggle-orchestrator"));
-    fireEvent.click(screen.getByTestId("sidebar-toggle-bots"));
-    expect(screen.getByTestId("sidebar-orchestrator")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-bots")).toBeTruthy();
   });
 
   it("consolidates BotGlyph onto canonical notched BotCharacter with small optical master", () => {
@@ -310,9 +300,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     const afView = renderWithClient(<AfInboxCard item={afItem} />, createMockClient(), {
       withRouter: true,
     });
-    expect((await afView.findByTestId("af-readonly-badge")).textContent).toContain(
-      "af · read-only",
-    );
+    expect((await afView.findByTestId("af-readonly-badge")).textContent).toContain("검증됨");
     expect(afView.container.querySelector('[data-authority="verified"]')).toBeTruthy();
     expect(afView.container.querySelector('[data-authority="untrusted-bot-text"]')).toBeTruthy();
     afView.unmount();

@@ -26,10 +26,12 @@ import {
 } from "@/components/bots/bot-workspace";
 import {
   approveAndCommitPackInstall,
+  type BotGenUiBlockRow,
   type BotRunSummaryRow,
   type BotsStatusPayload,
   deleteBot,
   dispatchCardTicket,
+  fetchBotGenUiBlocks,
   fetchBotPageBundle,
   fetchBotRuns,
   fetchBotScopedData,
@@ -45,6 +47,7 @@ import {
   previewPackInstall,
   readApiErrorMessage,
   SERVER_UNREACHABLE_MESSAGE,
+  submitBotGenUiForm,
   subscribeBotComputerStream,
 } from "@/components/bots/bots-api";
 import { BotLibraryPanel } from "@/components/bots/p45-pages/BotLibraryPanel";
@@ -94,6 +97,9 @@ function mapRealtimeBotState(
 }
 
 export interface BotsPageProps {
+  readonly routeBotId?: string;
+  readonly routeRoomId?: string;
+  readonly initialOpenCreate?: boolean;
   readonly initialBots?: BotRosterItem[];
   readonly initialRooms?: BotRoomSummary[];
   readonly initialNeedsYouCards?: BotCardItem[];
@@ -110,6 +116,9 @@ export interface BotsPageProps {
 }
 
 export function BotsPage({
+  routeBotId,
+  routeRoomId,
+  initialOpenCreate = false,
   initialBots = [],
   initialRooms = [],
   initialNeedsYouCards = [],
@@ -126,7 +135,10 @@ export function BotsPage({
 }: BotsPageProps = {}) {
   const { lang } = useI18n();
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
-  const [selectedBotId, setSelectedBotId] = useState<string>(initialBots[0]?.botId ?? "");
+  const [selectedBotId, setSelectedBotId] = useState<string>(
+    routeBotId ?? initialBots[0]?.botId ?? "",
+  );
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(routeRoomId ?? null);
   const [rooms, setRooms] = useState<BotRoomSummary[]>(initialRooms);
   const [needsYouCards, setNeedsYouCards] = useState<BotCardItem[]>(initialNeedsYouCards);
   const [studios, setStudios] = useState<WorkspaceLinkItem[]>(initialStudios);
@@ -150,7 +162,7 @@ export function BotsPage({
   );
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
-  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
   const [createNonce, setCreateNonce] = useState(0);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -159,11 +171,34 @@ export function BotsPage({
   const [liveComputerConnected, setLiveComputerConnected] = useState(false);
   const [botFocusNonce, setBotFocusNonce] = useState(0);
   const [botRunsByBotId, setBotRunsByBotId] = useState<Record<string, BotRunSummaryRow[]>>({});
+  const [genUiBlocksByBotId, setGenUiBlocksByBotId] = useState<Record<string, BotGenUiBlockRow[]>>(
+    {},
+  );
   const [runBusy, setRunBusy] = useState(false);
   const [pendingPackPolicyEpoch, setPendingPackPolicyEpoch] = useState<number | null>(null);
   const [boardSnapshot, setBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
   const socketState = useConnectionStore((s) => s.socket);
   const prevSocketStateRef = useRef(socketState);
+
+  useEffect(() => {
+    if (routeBotId) {
+      setSelectedBotId(routeBotId);
+      setSelectedRoomId(null);
+      setBotFocusNonce((n) => n + 1);
+    }
+  }, [routeBotId]);
+
+  useEffect(() => {
+    setSelectedRoomId(routeRoomId ?? null);
+  }, [routeRoomId]);
+
+  useEffect(() => {
+    if (initialOpenCreate) {
+      setCreateError(null);
+      setCreateNonce((n) => n + 1);
+      setCreateModalOpen(true);
+    }
+  }, [initialOpenCreate]);
 
   const pageScrollRef = useRef<HTMLDivElement>(null);
   const frameBlobLru = useMemo(() => new PreviewBlobLru({ maxEntries: 4 }), []);
@@ -283,9 +318,10 @@ export function BotsPage({
   const loadBotScope = useCallback(
     async (botId: string, signal?: AbortSignal) => {
       const seq = ++botScopeSeqRef.current;
-      const [scoped, runs] = await Promise.all([
+      const [scoped, runs, genUiBlocks] = await Promise.all([
         fetchBotScopedData(botId, signal),
         fetchBotRuns(botId, signal),
+        fetchBotGenUiBlocks(botId, signal),
       ]);
       if (signal?.aborted || !mountedRef.current || seq !== botScopeSeqRef.current) return;
       if (scoped.detail) {
@@ -315,6 +351,9 @@ export function BotsPage({
       if (runs !== null) {
         setBotRunsByBotId((prev) => ({ ...prev, [botId]: runs }));
       }
+      if (genUiBlocks !== null) {
+        setGenUiBlocksByBotId((prev) => ({ ...prev, [botId]: genUiBlocks }));
+      }
     },
     [initialLibrary.length],
   );
@@ -329,14 +368,14 @@ export function BotsPage({
           typeof snap.epoch === "number" &&
           Array.isArray(snap.rows)
         ) {
-          if (snap.epoch > 0) {
-            setBoardSnapshot(snap);
-          } else {
-            setBoardSnapshot(snap);
-          }
+          setBoardSnapshot(snap);
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (mountedRef.current) {
+          setBoardSnapshot(null);
+        }
+      });
     const currentBotId = effectiveSelectedBotIdRef.current;
     if (currentBotId) {
       void loadBotScope(currentBotId);
@@ -452,6 +491,10 @@ export function BotsPage({
   useEffect(() => {
     const offBot = onBotEvent(handleLiveBotEvent);
     const offLive = onLiveEvent((env) => {
+      if ((env as { type?: string }).type === "bot.genui_block") {
+        scheduleLiveRefresh();
+        return;
+      }
       if (!isBotEnvelope(env)) return;
       handleLiveBotEvent({
         type: env.type,
@@ -463,7 +506,7 @@ export function BotsPage({
       offBot();
       offLive();
     };
-  }, [handleLiveBotEvent]);
+  }, [handleLiveBotEvent, scheduleLiveRefresh]);
 
   useEffect(() => {
     const prev = prevSocketStateRef.current;
@@ -485,14 +528,14 @@ export function BotsPage({
           typeof snap.epoch === "number" &&
           Array.isArray(snap.rows)
         ) {
-          if (snap.epoch > 0) {
-            setBoardSnapshot(snap);
-          } else {
-            setBoardSnapshot(snap);
-          }
+          setBoardSnapshot(snap);
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (mountedRef.current && !controller.signal.aborted) {
+          setBoardSnapshot(null);
+        }
+      });
     return () => controller.abort();
   }, [loadHydration]);
 
@@ -600,6 +643,24 @@ export function BotsPage({
         setBots((prev) => prev.filter((b) => b.botId !== botId));
         triggerRefresh();
       });
+    },
+    [triggerRefresh],
+  );
+
+  const handleSubmitGenUiForm = useCallback(
+    async (botId: string, blockId: string, values: Record<string, string>) => {
+      setDispatchError(null);
+      const result = await submitBotGenUiForm(botId, blockId, values);
+      if (!mountedRef.current) return;
+      if (!result.ok) {
+        setDispatchError(result.error);
+        return;
+      }
+      setGenUiBlocksByBotId((prev) => ({
+        ...prev,
+        [botId]: (prev[botId] ?? []).filter((b) => b.blockId !== blockId),
+      }));
+      triggerRefresh();
     },
     [triggerRefresh],
   );
@@ -857,10 +918,10 @@ export function BotsPage({
           <MobileNavButton />
           <div className="mr-auto flex items-center gap-2">
             <h1 className="break-keep text-[15px] font-semibold tracking-tight text-foreground">
-              Bot Workspace
+              봇
             </h1>
             <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-              {bots.length} bots
+              {bots.length}
             </span>
           </div>
           <button
@@ -874,7 +935,7 @@ export function BotsPage({
             }}
             className="inline-flex items-center justify-center rounded-[9px] border-0 bg-[var(--action,var(--foreground))] px-3 py-1 text-xs font-semibold text-[var(--action-ink,var(--background))] transition-opacity hover:opacity-90 disabled:opacity-45"
           >
-            + New Bot
+            + 새 봇 추가
           </button>
           <button
             type="button"
@@ -887,7 +948,7 @@ export function BotsPage({
                 : "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_45%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] text-[var(--failed,var(--status-failed))] hover:bg-[var(--failed,var(--status-failed))] hover:text-white"
             }`}
           >
-            {status?.estop ? "Release E-STOP" : "Engage E-STOP"}
+            {status?.estop ? "긴급 정지 해제" : "긴급 정지"}
           </button>
         </header>
 
@@ -900,7 +961,9 @@ export function BotsPage({
             }`}
             data-testid="bots-status-bar"
           >
-            <span className="font-semibold">E-STOP: {status.estop ? "ACTIVE" : "OFF"}</span>
+            <span className="font-semibold">
+              {status.estop ? "긴급 정지 활성" : "정상 동작 중"}
+            </span>
             {status.estop ? (
               <>
                 <span>모든 봇 실행이 긴급 정지되었습니다.</span>
@@ -940,7 +1003,12 @@ export function BotsPage({
           studios={studios}
           afProjects={afProjects}
           selectedBotId={effectiveSelectedBotId}
-          onSelectBot={setSelectedBotId}
+          onSelectBot={(id) => {
+            setSelectedBotId(id);
+            setSelectedRoomId(null);
+          }}
+          selectedRoomId={selectedRoomId}
+          onSelectRoom={setSelectedRoomId}
           onOpenCreateBot={() => {
             setCreateError(null);
             setCreateNonce((n) => n + 1);
@@ -957,6 +1025,10 @@ export function BotsPage({
           onDeleteBot={handleDeleteBot}
           focusBotTrigger={botFocusNonce}
           botRuns={effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : []}
+          genUiBlocks={
+            effectiveSelectedBotId ? (genUiBlocksByBotId[effectiveSelectedBotId] ?? []) : []
+          }
+          onSubmitGenUiForm={handleSubmitGenUiForm}
           runBusy={runBusy}
           estopActive={status?.estop === true}
           onRunBot={handleRunBot}
@@ -971,7 +1043,7 @@ export function BotsPage({
               })
               .catch((err) => {
                 setDispatchError(
-                  err instanceof Error ? err.message : "첫 대화 루틴 추가에 실패했습니다.",
+                  err instanceof Error ? err.message : "첫 대화 예약 추가에 실패했습니다.",
                 );
               });
           }}

@@ -123,7 +123,7 @@ describe("P4.5-2 WorktreeCockpitPanel & WalkthroughSvgGraph", () => {
       />,
     );
 
-    expect(screen.getByTestId("af-completion-badge").textContent).toBe("af run.done Verified");
+    expect(screen.getByTestId("af-completion-badge").textContent).toBe("완료 · 검증됨");
     expect(screen.getByTestId("desk-preview-badge").textContent).toBe("Merge Preview: Conflicts");
     expect(screen.getByTestId("walkthrough-overflow-badge").textContent).toContain("+15 capped");
 

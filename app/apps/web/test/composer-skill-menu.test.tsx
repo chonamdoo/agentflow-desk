@@ -162,27 +162,26 @@ describe("composer skill & command menu", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("wires BotWorkspace `/` and `/ 스킬` trigger with commands, bot skills, project skills, and safe insertion", async () => {
+  it("wires BotWorkspace `/` and `/ 스킬` trigger with commands, bot skills, catalog skills, and safe insertion without project selector friction", async () => {
     const onRunBot = vi.fn();
-    const listProjectSlashCommands = vi.fn<CodeDenClient["listProjectSlashCommands"]>(async () => [
-      {
-        name: "deploy-check",
-        description: "Verify build and release readiness for this repo",
-        kind: "skill",
-        argumentHint: "[env]",
-      },
-      {
-        name: "ignored-cmd",
-        description: "Session command not merged as skill",
-        kind: "command",
-      },
-    ]);
 
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ skills: [] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+      new Response(
+        JSON.stringify({
+          skills: [
+            {
+              skillId: "deploy-check",
+              name: "deploy-check",
+              description: "Verify build and release readiness for this repo",
+              argumentHint: "[env]",
+            },
+          ],
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
     );
 
     renderWithClient(
@@ -224,16 +223,11 @@ describe("composer skill & command menu", () => {
         }}
         onDispatchTicket={() => {}}
         onRunBot={onRunBot}
-        listProjectSlashCommands={listProjectSlashCommands}
       />,
       createMockClient(),
     );
 
-    const projectSelect = screen.getByTestId("bot-run-project-select") as HTMLSelectElement;
-    fireEvent.change(projectSelect, { target: { value: "proj-1" } });
-    await waitFor(() => {
-      expect(listProjectSlashCommands).toHaveBeenCalledWith("proj-1", "claude");
-    });
+    expect(screen.queryByTestId("bot-run-project-select")).toBeNull();
 
     const triggerBtn = screen.getByTestId("bot-run-slash-trigger-btn");
     fireEvent.click(triggerBtn);
@@ -254,8 +248,7 @@ describe("composer skill & command menu", () => {
     expect(within(listbox).getByText("/skill:custom-triage")).toBeTruthy();
     expect(within(listbox).getByText("/skill:status-brief")).toBeTruthy();
     expect(within(listbox).getByText("/skill:pr-review-checklist")).toBeTruthy();
-    expect(within(listbox).getByText("/skill:deploy-check")).toBeTruthy();
-    expect(within(listbox).queryByText("/ignored-cmd")).toBeNull();
+    expect(await within(listbox).findByText("/skill:deploy-check")).toBeTruthy();
 
     fireEvent.change(promptInput, { target: { value: "/skill:deploy" } });
     await waitFor(() => {
@@ -378,12 +371,7 @@ describe("composer skill & command menu", () => {
       { wrapper: clientWrapper },
     );
 
-    fireEvent.change(screen.getByTestId("bot-run-project-select"), {
-      target: { value: "proj-1" },
-    });
-    await waitFor(() => {
-      expect(listProjectSlashCommands).toHaveBeenCalledWith("proj-1", "claude");
-    });
+    expect(screen.queryByTestId("bot-run-project-select")).toBeNull();
 
     const input = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
     const form = screen.getByTestId("bot-run-form");
@@ -406,11 +394,7 @@ describe("composer skill & command menu", () => {
 
     fireEvent.change(input, { target: { value: "/skill:status-brief check today" } });
     fireEvent.submit(form);
-    expect(onRunBot).toHaveBeenCalledWith(
-      "bot-skill-1",
-      "/skill:status-brief check today",
-      "proj-1",
-    );
+    expect(onRunBot).toHaveBeenCalledWith("bot-skill-1", "/skill:status-brief check today");
 
     rerender(
       <BotWorkspace
@@ -532,6 +516,7 @@ describe("composer skill & command menu", () => {
     expect(promptInput.value).toBe("/");
     fireEvent.keyDown(promptInput, { key: "Enter", shiftKey: true });
     expect(promptInput.value).toBe("/");
+    expect(onRunBot).not.toHaveBeenCalled();
 
     fireEvent.keyDown(promptInput, { key: "ArrowDown" });
     expect(promptInput.getAttribute("aria-activedescendant")).toBe(shrunkOpts[0]?.id);

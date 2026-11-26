@@ -44,10 +44,10 @@ export interface BotCreateModalProps {
 }
 
 const CREATE_AUTONOMY_BADGES: Record<0 | 1 | 2 | 3, string> = {
-  0: "항상 물어보기",
-  1: "초안만 작성",
-  2: "허용 범위 자동",
-  3: "팀 위임 실행",
+  0: "매번 묻기",
+  1: "자동 검토",
+  2: "묻지 않음",
+  3: "묻지 않음 (위임)",
 };
 
 const QUICK_NL_CHIPS: ReadonlyArray<{
@@ -456,7 +456,7 @@ export function BotCreateModal({
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="font-semibold text-muted-foreground">실행 권한</span>
+                  <span className="font-semibold text-muted-foreground">승인 방식</span>
                   <select
                     aria-label="Initial autonomy level"
                     value={originTemplateId ? 0 : autonomyLevel}
@@ -464,10 +464,10 @@ export function BotCreateModal({
                     onChange={(e) => setAutonomyLevel(Number(e.target.value) as 0 | 1 | 2 | 3)}
                     className={AF_INPUT_CLASS}
                   >
-                    <option value={0}>항상 물어보기</option>
-                    <option value={1}>초안만 작성 (추천)</option>
-                    <option value={2}>허용 범위 자동</option>
-                    <option value={3}>팀 위임 실행</option>
+                    <option value={0}>매번 묻기</option>
+                    <option value={1}>자동 검토 (추천)</option>
+                    <option value={2}>묻지 않음</option>
+                    <option value={3}>묻지 않음 (위임 포함)</option>
                   </select>
                 </label>
 

@@ -23,11 +23,11 @@ export interface WorktreeCockpitPanelProps {
 }
 
 const AF_STATUS_LABELS: Record<WorktreeCockpitSnapshot["afCompletionStatus"], string> = {
-  pending: "af Pending",
-  running: "af Running",
-  run_done_verified: "af run.done Verified",
-  failed: "af Failed",
-  aborted: "af Aborted",
+  pending: "대기 중",
+  running: "작업 중",
+  run_done_verified: "완료 · 검증됨",
+  failed: "실패",
+  aborted: "중단됨",
 };
 
 const AF_STATUS_TONES: Record<WorktreeCockpitSnapshot["afCompletionStatus"], ToneKey> = {

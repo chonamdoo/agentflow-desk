@@ -419,7 +419,7 @@ describe("AgentsPage", () => {
     renderWithClient(<AgentsPage tab="skills" projectId="p-storefront" />, createMockClient(), {
       withRouter: true,
     });
-    expect(await screen.findByText("Agent configuration")).toBeTruthy();
+    expect(await screen.findByText("Provider dev settings")).toBeTruthy();
     expect(
       screen.getByText("Native files are the source of truth — edits show up in the CLI too"),
     ).toBeTruthy();

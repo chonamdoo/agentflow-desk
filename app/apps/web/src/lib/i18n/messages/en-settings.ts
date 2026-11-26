@@ -5,6 +5,10 @@ export const enSettings = {
   "settings.saveError": "Setting not saved",
   "settings.nav.general": "General",
   "settings.nav.providers": "Providers",
+  "settings.nav.connections": "Connections & channels",
+  "settings.nav.devConfig": "Provider dev settings",
+  "settings.nav.usage": "Usage",
+  "settings.nav.safety": "Safety & diagnostics",
   "settings.nav.autonomy": "Autonomy",
   "settings.nav.github": "GitHub",
   "settings.nav.voice": "Voice",
@@ -43,7 +47,7 @@ export const enSettings = {
   "settings.general.sessionsDesc": "What AgentFlow does by itself to keep agent sessions going.",
   "settings.general.prFeedback": "Pass on pull request feedback",
   "settings.general.prFeedbackHelp":
-    "In sessions you start, tells the agent when its pull request's checks fail, a reviewer requests changes or it has merge conflicts. Once per commit, up to three times per pull request. The project manager follows up on work it started.",
+    "In sessions you start, tells the agent when its pull request's checks fail, a reviewer requests changes or it has merge conflicts. Once per commit, up to three times per pull request. Project conversations follow up on work they started.",
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
     "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets. Applies to every agent session.",
@@ -75,8 +79,8 @@ export const enSettings = {
   "settings.tokenSaver.lite": "Lite",
   "settings.tokenSaver.full": "Full",
   "settings.tokenSaver.ultra": "Ultra",
-  "settings.tokenSaver.roleOrchestrator": "Orchestrator",
-  "settings.tokenSaver.rolePm": "Project managers",
+  "settings.tokenSaver.roleOrchestrator": "Home assistant",
+  "settings.tokenSaver.rolePm": "Project chat",
   "settings.tokenSaver.roleAgent": "Agent sessions",
   "settings.tokenSaver.projectHelp":
     "Default: the level from Settings → General → Token saver for each role. Applies to sessions started or resumed after a change.",

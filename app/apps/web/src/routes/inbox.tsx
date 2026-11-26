@@ -146,7 +146,7 @@ function InboxInspector({
                 {
                   key: "op",
                   label: t("inbox.kvLedgerOp"),
-                  value: <span className="mono">af {op}</span>,
+                  value: <span className="mono">{op}</span>,
                 },
               ]
             : []),
@@ -172,7 +172,7 @@ function InboxInspector({
       : [];
 
   return (
-    <aside
+    <section
       data-testid="inbox-inspector"
       aria-label={t("inbox.inspectorTitle")}
       className="space-y-4 rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1)] xl:sticky xl:top-5"
@@ -184,7 +184,7 @@ function InboxInspector({
           className="badge plain"
           style={{ "--tone": "var(--idle)" } as React.CSSProperties}
         >
-          af · read-only
+          {t("inbox.badgeAf")}
         </span>
       </div>
 
@@ -263,7 +263,7 @@ function InboxInspector({
           })}
         </div>
       </div>
-    </aside>
+    </section>
   );
 }
 
@@ -386,9 +386,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               </div>
               {body === "list" && (
                 <p className="mb-5 text-2xs text-muted-foreground">
-                  {t("inbox.ruleBefore")} <code className="font-mono text-3xs">af</code>{" "}
-                  {t("inbox.ruleMid")} <code className="font-mono text-3xs">af</code>{" "}
-                  {t("inbox.ruleAfter")}
+                  {t("inbox.ruleBefore")} {t("inbox.ruleMid")} {t("inbox.ruleAfter")}
                 </p>
               )}
 

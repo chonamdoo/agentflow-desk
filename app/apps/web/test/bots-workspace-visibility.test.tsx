@@ -156,12 +156,12 @@ describe("BotsPage workspace visibility & launch UX", () => {
 
     const threadView = await screen.findByTestId("bot-thread-view");
     expect(threadView.textContent).toContain("Coding Helper");
-    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("안전 모드 추가");
+    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("매번 묻기");
 
     fireEvent.click(screen.getByTestId("bot-guidance-permissions-btn"));
     expect(screen.getByTestId("inspector-panel-permissions")).toBeTruthy();
 
-    expect(within(threadView).getByTestId("bot-run-project-select")).toBeTruthy();
+    expect(within(threadView).queryByTestId("bot-run-project-select")).toBeNull();
     expect(screen.queryByTestId("bot-start-coding-panel")).toBeNull();
     expect(screen.queryByTestId("bot-start-coding-btn")).toBeNull();
     expect(screen.queryByRole("button", { name: "af 코딩 세션 시작" })).toBeNull();
@@ -285,11 +285,11 @@ describe("BotsPage workspace visibility & launch UX", () => {
       expect(threadView.textContent).toContain("Coding Coordinator Bot");
     });
 
-    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("안전 모드 추가");
+    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("매번 묻기");
     fireEvent.click(screen.getByTestId("bot-guidance-routines-btn"));
     expect(screen.getByTestId("inspector-panel-routines")).toBeTruthy();
 
-    expect(within(threadView).getByTestId("bot-run-project-select")).toBeTruthy();
+    expect(within(threadView).queryByTestId("bot-run-project-select")).toBeNull();
     expect(screen.queryByTestId("bot-start-coding-panel")).toBeNull();
     expect(screen.queryByRole("button", { name: "af 코딩 세션 시작" })).toBeNull();
   });

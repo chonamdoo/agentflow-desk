@@ -50,7 +50,6 @@ const HomePage = lazyRouteComponent(() => import("@/routes/home"), "HomePage");
 const InboxPage = lazyRouteComponent(() => import("@/routes/inbox"), "InboxPage");
 const IncidentsPage = lazyRouteComponent(() => import("@/routes/incidents"), "IncidentsPage");
 const NewSessionPage = lazyRouteComponent(() => import("@/routes/new-session"), "NewSessionPage");
-const PmPage = lazyRouteComponent(() => import("@/routes/pm"), "PmPage");
 const ProjectPage = lazyRouteComponent(() => import("@/routes/project"), "ProjectPage");
 const ReportsPage = lazyRouteComponent(() => import("@/routes/reports"), "ReportsPage");
 const SearchPage = lazyRouteComponent(() => import("@/routes/search"), "SearchPage");
@@ -156,11 +155,15 @@ const projectRoute = createRoute({
     s: Record<string, unknown>,
   ): { newSession?: boolean; tab?: ProjectTab; archived?: boolean } => ({
     ...(s.newSession ? { newSession: true } : {}),
-    ...(s.tab === "github" || s.tab === "settings" ? { tab: s.tab } : {}),
-    // The sessions list shows archived sessions (from the sidebar's "N archived" row).
+    ...(s.tab === "chat" ||
+    s.tab === "work" ||
+    s.tab === "github" ||
+    s.tab === "settings" ||
+    s.tab === "overview"
+      ? { tab: s.tab }
+      : {}),
     ...(s.archived ? { archived: true } : {}),
   }),
-  // `?newSession=true` opened the old New session dialog; links to it open the draft now.
   beforeLoad: ({ search, params }) => {
     if (search.newSession) {
       throw redirect({ to: "/projects/$projectId/new", params, replace: true });
@@ -169,11 +172,12 @@ const projectRoute = createRoute({
   component: withPage(ProjectPage, function Project() {
     const { projectId } = projectRoute.useParams();
     const { tab, archived } = projectRoute.useSearch();
+    const resolvedTab: ProjectTab = tab ?? (archived ? "work" : "chat");
     return (
       <ProjectPage
         key={projectId}
         projectId={projectId}
-        tab={tab ?? "overview"}
+        tab={resolvedTab}
         sessionView={archived ? "archived" : "active"}
       />
     );
@@ -192,9 +196,9 @@ const newSessionRoute = createRoute({
 const pmRoute = createRoute({
   getParentRoute: () => shell,
   path: "/projects/$projectId/pm",
-  component: withPage(PmPage, function Pm() {
+  component: withPage(ProjectPage, function Pm() {
     const { projectId } = pmRoute.useParams();
-    return <PmPage key={projectId} projectId={projectId} />;
+    return <ProjectPage key={projectId} projectId={projectId} tab="chat" sessionView="active" />;
   }),
 });
 
@@ -320,6 +324,28 @@ const reportsRoute = createRoute({
   }),
 });
 
+const botsRoute = createRoute({
+  getParentRoute: () => shell,
+  path: "/bots",
+  validateSearch: (s: Record<string, unknown>): { create?: boolean; room?: string } => ({
+    ...(s.create === true || s.create === "1" || s.create === "true" ? { create: true } : {}),
+    ...(text(s.room) ? { room: text(s.room) } : {}),
+  }),
+  component: withPage(BotsPage, function Bots() {
+    const { create, room } = botsRoute.useSearch();
+    return <BotsPage initialOpenCreate={create} routeRoomId={room} />;
+  }),
+});
+
+const botDetailRoute = createRoute({
+  getParentRoute: () => shell,
+  path: "/bots/$botId",
+  component: withPage(BotsPage, function BotDetail() {
+    const { botId } = botDetailRoute.useParams();
+    return <BotsPage key={botId} routeBotId={botId} />;
+  }),
+});
+
 const routeTree = rootRoute.addChildren([
   shell.addChildren([
     createRoute({ getParentRoute: () => shell, path: "/", component: HomePage }),
@@ -346,7 +372,8 @@ const routeTree = rootRoute.addChildren([
     }),
     settingsSectionRoute,
     agentsRoute,
-    createRoute({ getParentRoute: () => shell, path: "/bots", component: BotsPage }),
+    botsRoute,
+    botDetailRoute,
     createRoute({ getParentRoute: () => shell, path: "/channels", component: ChannelsPage }),
   ]),
   createRoute({ getParentRoute: () => rootRoute, path: "/setup", component: SetupPage }),

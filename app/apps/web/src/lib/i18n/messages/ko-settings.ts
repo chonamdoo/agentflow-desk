@@ -7,6 +7,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.saveError": "설정을 저장하지 못했습니다",
   "settings.nav.general": "일반",
   "settings.nav.providers": "프로바이더",
+  "settings.nav.connections": "연결·채널",
+  "settings.nav.devConfig": "프로바이더별 개발 설정",
+  "settings.nav.usage": "사용량",
+  "settings.nav.safety": "안전·진단",
   "settings.nav.autonomy": "자율 권한",
   "settings.nav.github": "GitHub",
   "settings.nav.voice": "음성",
@@ -46,7 +50,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "에이전트 세션을 자동으로 이어가기 위해 AgentFlow가 수행하는 동작입니다.",
   "settings.general.prFeedback": "PR 피드백 자동 전달",
   "settings.general.prFeedbackHelp":
-    "직접 시작한 세션에서 PR 체크 실패, 리뷰어 수정 요청 또는 병합 충돌이 발생하면 에이전트에 알립니다. 커밋당 1회, PR당 최대 3회까지 전달합니다. PM이 시작한 작업은 PM이 후속 처리합니다.",
+    "직접 시작한 세션에서 PR 체크 실패, 리뷰어 수정 요청 또는 병합 충돌이 발생하면 에이전트에 알립니다. 커밋당 1회, PR당 최대 3회까지 전달합니다. 프로젝트 대화에서 시작한 작업은 해당 대화에서 후속 처리합니다.",
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
     "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용량 한도에 도달하면 초기화 후 이어갑니다. 모든 에이전트 세션에 적용됩니다.",
@@ -78,8 +82,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.tokenSaver.lite": "Lite",
   "settings.tokenSaver.full": "Full",
   "settings.tokenSaver.ultra": "Ultra",
-  "settings.tokenSaver.roleOrchestrator": "오케스트레이터",
-  "settings.tokenSaver.rolePm": "프로젝트 매니저",
+  "settings.tokenSaver.roleOrchestrator": "홈 어시스턴트",
+  "settings.tokenSaver.rolePm": "프로젝트 대화",
   "settings.tokenSaver.roleAgent": "에이전트 세션",
   "settings.tokenSaver.projectHelp":
     "기본값: 설정 → 일반 → 토큰 절약 모드의 역할별 설정을 따릅니다. 변경 후 새로 시작하거나 재개하는 세션부터 적용됩니다.",

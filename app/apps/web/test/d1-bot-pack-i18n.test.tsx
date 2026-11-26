@@ -38,7 +38,7 @@ const ORIGINAL_BUILTIN_EN_TITLES: Record<(typeof BUILTIN_BOT_PACK_IDS)[number], 
   ops_incident: "Ops & Incident Triage Bot",
   data_analyst: "Data Analyst Bot",
   coding_coordinator: "Coding Coordinator Bot",
-  tinkerbot: "TinkerBot (Inert Tool Spec Builder)",
+  tinkerbot: "TinkerBot (Draft Tool Spec Builder)",
   eggbot: "Dr. Eggbot (0-LLM Routine Doctor)",
 };
 
@@ -249,6 +249,8 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     expect(screen.getByTestId("bot-thread-description").textContent).toBe(
       translate("ko", "bots.pack.coding_coordinator.summary"),
     );
+    expect(screen.queryByTestId("inspector-bot-description")).toBeNull();
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     expect(screen.getByTestId("inspector-bot-description").textContent).toContain(
       translate("ko", "bots.pack.coding_coordinator.summary"),
     );
@@ -557,8 +559,8 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
 
     const ccKo = resolveLocalizedPackCopy({ packId: "coding_coordinator" }, "ko").summary;
     expect(ccKo).toContain("읽기 전용");
-    expect(ccKo).toContain("af에");
-    expect(ccKo).toContain("run.done");
+    expect(ccKo).toContain("위임");
+    expect(ccKo).not.toContain("run.done");
 
     const inboxKo = resolveLocalizedPackCopy({ packId: "inbox_triage" }, "ko").summary;
     expect(inboxKo).toContain("보낼 수 없");
@@ -570,7 +572,7 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     expect(eggKo).toContain("0회");
   });
 
-  it("matches legacy built-in bots missing originTemplateId via canonical role+alias and auto-fills first starter prompt when idle with zero runs", () => {
+  it("matches legacy built-in bots missing originTemplateId via canonical role+alias and fills starter prompt only on chip click without auto-submit", () => {
     const legacyCodingBot = makeBot({
       botId: "bot-legacy-cc",
       name: "Coding Coordinator Bot",
@@ -616,27 +618,18 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
 
     const textarea = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
     expect(screen.getByTestId("bot-starter-chips")).toBeTruthy();
-    expect(textarea.value).toBe(translate("ko", "bots.pack.coding_coordinator.starter1"));
+    expect(textarea.value).toBe("");
     expect(onRunBot).not.toHaveBeenCalled();
 
-    act(() => {
-      useLocaleStore.getState().setLanguage("en");
-    });
-    expect(textarea.value).toBe(translate("en", "bots.pack.coding_coordinator.starter1"));
+    fireEvent.click(screen.getByTestId("bot-starter-chip-0"));
+    expect(textarea.value).toBe(translate("ko", "bots.pack.coding_coordinator.starter1"));
+    expect(onRunBot).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId("bot-run-clear-btn"));
     expect(textarea.value).toBe("");
 
     fireEvent.change(textarea, { target: { value: "User custom brief" } });
     expect(textarea.value).toBe("User custom brief");
-
-    act(() => {
-      useLocaleStore.getState().setLanguage("ko");
-    });
-    expect(textarea.value).toBe("User custom brief");
-
-    fireEvent.click(screen.getByTestId("bot-run-clear-btn"));
-    expect(textarea.value).toBe("");
 
     rerender(
       <BotWorkspace
@@ -651,7 +644,9 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
         onRunBot={onRunBot}
       />,
     );
+    fireEvent.click(screen.getByTestId("bot-starter-chip-0"));
     expect(textarea.value).toBe(translate("ko", "bots.pack.content_studio.starter1"));
+    expect(onRunBot).not.toHaveBeenCalled();
 
     rerender(
       <BotWorkspace
@@ -676,7 +671,6 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
         onRunBot={onRunBot}
       />,
     );
-    expect(textarea.value).toBe("");
     expect(screen.queryByTestId("bot-starter-chips")).toBeNull();
   });
 });

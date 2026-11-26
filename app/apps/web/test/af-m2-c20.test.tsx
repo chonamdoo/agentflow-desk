@@ -291,7 +291,7 @@ describe("M2 C20 UI components", () => {
     };
 
     renderWithClient(<PmPage projectId="p-storefront" />, client);
-    await screen.findByText("Storefront PM");
+    await screen.findByText("Storefront · Chat");
 
     const input = screen.getByRole("textbox", { name: "Message" });
     fireEvent.change(input, { target: { value: "Summarize running cards" } });

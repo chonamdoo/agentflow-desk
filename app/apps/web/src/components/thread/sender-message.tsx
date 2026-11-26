@@ -22,8 +22,8 @@ const others: Record<
 };
 
 const senderName: Record<Sender, string> = {
-  pm: "the project manager",
-  orchestrator: "the orchestrator",
+  pm: "project chat",
+  orchestrator: "home",
   factory: "the factory",
   automation: "an automation",
   codeden: "AgentFlow",

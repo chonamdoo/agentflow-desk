@@ -2,11 +2,14 @@ import { isFactoryMode } from "@codeden/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangle,
-  Bot,
+  CalendarClock,
   FileText,
   FolderGit2,
   GitBranch,
   MessageSquarePlus,
+  PanelRightClose,
+  PanelRightOpen,
+  Settings2,
 } from "lucide-react";
 import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { AfCardList } from "@/components/af/af-card-list";
@@ -32,18 +35,24 @@ import { useProjectStatus } from "@/lib/orchestration";
 import { useSnapshot } from "@/lib/queries";
 import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
 import { PageHeader } from "./page-header";
+import { PmPage } from "./pm";
 
-export type ProjectTab = "overview" | "github" | "settings";
+export type ProjectTab = "chat" | "work" | "overview" | "github" | "settings";
 
-const TAB_LABEL_KEYS: Record<ProjectTab, MessageKey> = {
-  overview: "project.tab.overview",
-  github: "project.tab.github",
-  settings: "project.tab.settings",
+type PrimaryProjectTab = "chat" | "work";
+
+const PRIMARY_TAB_LABEL_KEYS: Record<PrimaryProjectTab, MessageKey> = {
+  chat: "project.tab.chat",
+  work: "project.tab.work",
 };
 
 type ProjectSearch = { tab?: ProjectTab; archived?: boolean };
 
-/** Project home: Now / Next, factory panel, sessions and automations, and GitHub (§8.4, §9). */
+function normalizePrimaryTab(tab: ProjectTab): PrimaryProjectTab {
+  if (tab === "chat") return "chat";
+  return "work";
+}
+
 export function ProjectPage({
   projectId,
   tab,
@@ -51,7 +60,6 @@ export function ProjectPage({
 }: {
   projectId: string;
   tab: ProjectTab;
-  /** Active sessions, or the archived ones (the sidebar's "N archived" row opens these). */
   sessionView?: SessionView;
 }) {
   const { data } = useSnapshot();
@@ -60,10 +68,15 @@ export function ProjectPage({
   const { work } = useProjectStatus(projectId);
   const sessionsRef = useRef<HTMLElement>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const showArchived = sessionView === "archived";
+  const isSettingsView = tab === "settings";
+  const primaryTab = normalizePrimaryTab(tab);
+
   useEffect(() => {
     if (showArchived) sessionsRef.current?.scrollIntoView({ block: "start" });
   }, [showArchived]);
+
   const normPath = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
   const project =
     data?.projects.find((p) => p.id === projectId) ??
@@ -72,6 +85,7 @@ export function ProjectPage({
       return Boolean(afProj && normPath(p.path) === normPath(afProj.path));
     });
   if (!data || !project) return null;
+
   const counts = sessionCounts(data, projectId);
   const active = activeSessions(data.sessions, projectId);
   const factory = isFactoryMode(project.autonomyMode);
@@ -79,7 +93,7 @@ export function ProjectPage({
   const go = (search: ProjectSearch) =>
     void navigate({ to: "/projects/$projectId", params: { projectId }, search, replace: true });
   const tabSearch: ProjectSearch = {
-    ...(tab === "overview" ? {} : { tab }),
+    ...(primaryTab === "chat" ? {} : { tab: "work" }),
     ...(showArchived ? { archived: true } : {}),
   };
 
@@ -96,6 +110,11 @@ export function ProjectPage({
   const selectedRun = selectedRunId ? runs.find((r) => r.run === selectedRunId) : null;
   const scopeHeaderInfo = resolveAfScopeHeader(data.af, afProject, runs, selectedRun);
 
+  const handleSelectRun = (runId: string | null) => {
+    setSelectedRunId(runId);
+    setDrawerOpen(Boolean(runId));
+  };
+
   return (
     <>
       <PageHeader
@@ -110,7 +129,7 @@ export function ProjectPage({
                 {project.remoteWarning && (
                   <button
                     type="button"
-                    onClick={() => go({ tab: "github" })}
+                    onClick={() => go({ tab: "work" })}
                     title={t("project.remoteMissingTitle")}
                     aria-label={t("project.remoteMissingAria")}
                     className="text-status-waiting"
@@ -125,42 +144,19 @@ export function ProjectPage({
               </span>
             )}
             <AutonomyModeButton project={project} />
-            {kit && (
-              <span className="ml-2 flex items-center gap-1.5 border-l border-[var(--line)] pl-2">
-                <span
-                  data-testid="af-kit-version"
-                  className="chip t-3xs py-0.5 font-mono text-[var(--fg3)]"
-                >
-                  {kit.version === null ? "엔진 없음" : `kit v${kit.version}`}
-                </span>
-                {kit.differs_from_machine && (
-                  <span
-                    data-testid="af-kit-differs"
-                    data-tone=""
-                    style={{ "--tone": "var(--needs)" } as CSSProperties}
-                    className="chip t-3xs py-0.5 font-medium"
-                  >
-                    업데이트 필요
-                  </span>
-                )}
-                <AfKitInstallButton projectId={effectiveAfProjId} testId="af-kit-install" />
-              </span>
-            )}
           </span>
         }
         actions={
           <>
             <AfHoldButton projectId={effectiveAfProjId} />
             {factory && <OpenFactoryViewButton projectId={projectId} />}
-            <Button size="sm" variant="ghost" asChild>
-              <Link to="/projects/$projectId/vision" params={{ projectId }}>
-                <FileText /> {t("project.vision")}
-              </Link>
-            </Button>
-            <Button size="sm" variant="outline" asChild>
-              <Link to="/projects/$projectId/pm" params={{ projectId }}>
-                <Bot /> {t("project.talkToPm")}
-              </Link>
+            <Button
+              size="sm"
+              variant={isSettingsView ? "secondary" : "ghost"}
+              data-testid="project-settings-btn"
+              onClick={() => go(isSettingsView ? {} : { tab: "settings" })}
+            >
+              <Settings2 /> {t("project.settingsBtn")}
             </Button>
             <Button
               size="sm"
@@ -174,55 +170,136 @@ export function ProjectPage({
           </>
         }
       />
-      <div className="flex shrink-0 items-center border-b border-[var(--line)] bg-[var(--s1)]/60 px-6 py-2">
-        <div className="seg" role="tablist" aria-label={t("project.sectionsAria")}>
-          {(["overview", "github", "settings"] as const).map((tabId) => (
-            <button
-              key={tabId}
-              type="button"
-              role="tab"
-              aria-selected={tab === tabId}
-              className={
-                tab === tabId
-                  ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
-                  : undefined
-              }
-              onClick={() => go(tabId === "overview" ? {} : { tab: tabId })}
-            >
-              {t(TAB_LABEL_KEYS[tabId])}
-            </button>
-          ))}
+
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--s1)]/60 px-6 py-2">
+        <div
+          className="seg"
+          role="tablist"
+          aria-label={t("project.sectionsAria")}
+          data-testid="project-tabs"
+        >
+          {(["chat", "work"] as const).map((tabId) => {
+            const selected = !isSettingsView && primaryTab === tabId;
+            return (
+              <button
+                key={tabId}
+                type="button"
+                role="tab"
+                data-testid={`project-tab-${tabId}`}
+                aria-selected={selected}
+                className={
+                  selected
+                    ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
+                    : undefined
+                }
+                onClick={() => go(tabId === "chat" ? {} : { tab: "work" })}
+              >
+                {t(PRIMARY_TAB_LABEL_KEYS[tabId])}
+              </button>
+            );
+          })}
         </div>
+
+        {!isSettingsView && primaryTab === "work" && (
+          <Button
+            size="xs"
+            variant="outline"
+            data-testid="project-work-drawer-toggle"
+            onClick={() => setDrawerOpen((prev) => !prev)}
+          >
+            {drawerOpen ? (
+              <PanelRightClose className="size-3.5" />
+            ) : (
+              <PanelRightOpen className="size-3.5" />
+            )}
+            <span>{drawerOpen ? "상세 서랍 닫기" : "상세 서랍"}</span>
+          </Button>
+        )}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-        <div className="mx-auto w-full max-w-[1120px] space-y-8 px-6 py-6">
-          <AfHoldBanner projectId={effectiveAfProjId} />
-          {tab === "github" ? (
-            <ProjectGithub project={project} />
-          ) : tab === "settings" ? (
-            <div className="max-w-3xl space-y-6">
-              <ProjectSettings project={project} />
-              <ProjectExecution project={project} />
+
+      {isSettingsView ? (
+        <div
+          className="min-h-0 flex-1 overflow-y-auto scroll-thin"
+          data-testid="project-settings-view"
+        >
+          <div className="mx-auto w-full max-w-3xl space-y-6 px-6 py-6">
+            <AfHoldBanner projectId={effectiveAfProjId} />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" asChild>
+                <Link to="/projects/$projectId/automations" params={{ projectId }}>
+                  <CalendarClock className="size-3.5" /> {t("project.schedules")}
+                </Link>
+              </Button>
+              <Button size="sm" variant="outline" asChild>
+                <Link to="/projects/$projectId/vision" params={{ projectId }}>
+                  <FileText className="size-3.5" /> {t("project.vision")}
+                </Link>
+              </Button>
+              {kit && (
+                <span className="ml-auto flex items-center gap-1.5">
+                  <span
+                    data-testid="af-kit-version"
+                    className="chip t-3xs py-0.5 font-mono text-[var(--fg3)]"
+                  >
+                    {kit.version === null ? "엔진 없음" : `v${kit.version}`}
+                  </span>
+                  {kit.differs_from_machine && (
+                    <span
+                      data-testid="af-kit-differs"
+                      data-tone=""
+                      style={{ "--tone": "var(--needs)" } as CSSProperties}
+                      className="chip t-3xs py-0.5 font-medium"
+                    >
+                      업데이트 필요
+                    </span>
+                  )}
+                  <AfKitInstallButton projectId={effectiveAfProjId} testId="af-kit-install" />
+                </span>
+              )}
             </div>
-          ) : (
-            <>
+            <ProjectSettings project={project} />
+            <ProjectExecution project={project} />
+            <section id="automations">
+              <div className="mb-2 flex items-center gap-2">
+                <SectionLabel>{t("project.schedules")}</SectionLabel>
+                <Link
+                  to="/projects/$projectId/automations"
+                  params={{ projectId }}
+                  className="ml-auto text-2xs text-[var(--ember)] hover:underline"
+                >
+                  {t("project.manageAutomations")}
+                </Link>
+              </div>
+              <AutomationsPanel projectId={projectId} compact />
+            </section>
+            <ProjectSpendCard projectId={projectId} />
+          </div>
+        </div>
+      ) : primaryTab === "chat" ? (
+        <div className="flex min-h-0 flex-1 flex-col" data-testid="project-chat-view">
+          <div className="px-6 pt-3">
+            <AfHoldBanner projectId={effectiveAfProjId} />
+          </div>
+          <PmPage projectId={projectId} embedded />
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 overflow-hidden" data-testid="project-work-view">
+          <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+            <div className="mx-auto w-full max-w-[1120px] space-y-8 px-6 py-6">
+              <AfHoldBanner projectId={effectiveAfProjId} />
               <NowNext work={work} projectId={projectId} titleOf={titleOf} />
-              <section className="space-y-3" aria-label="AgentFlow Cards">
+              <section className="space-y-3" aria-label={t("project.tab.work")}>
                 <div className="flex items-center justify-between">
-                  <SectionLabel>AgentFlow 작업 (Cards)</SectionLabel>
+                  <SectionLabel>{t("project.tab.work")}</SectionLabel>
                 </div>
                 <AfCardList
                   key={effectiveAfProjId}
                   projectId={effectiveAfProjId}
                   selectedRunId={selectedRunId}
-                  onSelectRun={setSelectedRunId}
+                  onSelectRun={handleSelectRun}
                 />
-                {selectedRun && (
-                  <AfRunPanel run={selectedRun} onClose={() => setSelectedRunId(null)} />
-                )}
               </section>
               {factory && <FactoryPanel project={project} />}
-              <ProjectSpendCard projectId={projectId} />
               <section ref={sessionsRef} className="scroll-mt-6" aria-label={t("project.sessions")}>
                 <div className="mb-3 flex flex-wrap items-center gap-3">
                   <SectionLabel>{t("project.sessions")}</SectionLabel>
@@ -240,7 +317,11 @@ export function ProjectPage({
                         }
                         onClick={() => {
                           const { archived: _archived, ...rest } = tabSearch;
-                          go(view === "archived" ? { ...rest, archived: true } : rest);
+                          go(
+                            view === "archived"
+                              ? { ...rest, tab: "work", archived: true }
+                              : { ...rest, tab: "work" },
+                          );
                         }}
                       >
                         {view === "active"
@@ -272,23 +353,37 @@ export function ProjectPage({
                   </div>
                 )}
               </section>
-              <section id="automations">
-                <div className="mb-2 flex items-center gap-2">
-                  <SectionLabel>{t("project.automations")}</SectionLabel>
-                  <Link
-                    to="/projects/$projectId/automations"
-                    params={{ projectId }}
-                    className="ml-auto text-2xs text-[var(--ember)] hover:underline"
-                  >
-                    {t("project.manageAutomations")}
-                  </Link>
+              {project.kind === "github" && <ProjectGithub project={project} />}
+            </div>
+          </div>
+
+          {drawerOpen && (
+            <section
+              aria-label="작업 상세 서랍"
+              data-testid="project-work-drawer"
+              className="flex w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 scroll-thin max-lg:w-full max-lg:max-w-sm"
+            >
+              {selectedRun ? (
+                <AfRunPanel
+                  run={selectedRun}
+                  onClose={() => {
+                    setSelectedRunId(null);
+                    setDrawerOpen(false);
+                  }}
+                />
+              ) : (
+                <div className="flex flex-col gap-2 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] p-4 text-xs text-[var(--fg3)]">
+                  <p className="font-medium text-[var(--fg)]">작업을 선택하세요</p>
+                  <p>
+                    목록에서 작업을 선택하면 워크트리, 변경 내용(Diff), 검증 상태와 머지·중단 제어가
+                    여기에 표시됩니다.
+                  </p>
                 </div>
-                <AutomationsPanel projectId={projectId} compact />
-              </section>
-            </>
+              )}
+            </section>
           )}
         </div>
-      </div>
+      )}
     </>
   );
 }
