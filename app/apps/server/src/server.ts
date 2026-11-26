@@ -26,6 +26,8 @@ import {
   unregisterLiveServerContextForDb,
 } from "./bots/backup/backup-path-guards";
 import { readSafetyStateFromDb } from "./bots/backup/backup-sqlite-helpers";
+import { BotBrowserManager } from "./bots/browser/manager";
+import { createBotBrowserToolRegistry } from "./bots/browser/tools";
 import { createPollerBackedEffectReadbackPort, MediaRecovery } from "./bots/content/media-recovery";
 import { HTTP_MEDIA_TARGET_PREFIX, isHttpMediaEffect } from "./bots/content/media-slot-ledger";
 import { BotStore } from "./bots/core/bot-store";
@@ -421,8 +423,16 @@ async function startServerWithLock(
     settings: () => services.settings.get(),
     getBinding: (bindingId) => httpTextBotStore.getProviderBinding(bindingId),
   });
+  const botBrowserManager = new BotBrowserManager({
+    homeDir: paths.home,
+    db: database.client,
+    broadcaster: botBroadcaster,
+    reservedPorts: () => (port > 0 ? [port] : []),
+    log,
+  });
   const botRunDriver = new P45RunDriver({
     db: database.client,
+    botBrowserManager,
     botsRoot: join(paths.home, "bots"),
     skillTreeFs: botPlatform.ports.skillTreeFs,
     grants: botPlatform.ports.toolGrants,
@@ -764,6 +774,7 @@ async function startServerWithLock(
     hostResume,
     botDb: database.client,
     botRunDriver,
+    botBrowserManager,
     botPlatform,
     botRealtimeHub: hub,
     botBroadcaster,
@@ -809,9 +820,19 @@ async function startServerWithLock(
   });
   app.route("/api/ag-ui", agUiRoutes({ db: database.client, broadcaster: botBroadcaster }));
   app.route("/api", api);
+  const botBrowserRegistry = createBotBrowserToolRegistry(
+    {
+      manager: botBrowserManager,
+      db: database.client,
+      broadcaster: botBroadcaster,
+    },
+    services,
+    log,
+  );
   const mcp = createMcpHandler({
     tokens: services.mcpTokens,
     registry: services.tools,
+    botRegistry: botBrowserRegistry,
     extensionHost: botPlatform.extensionHost,
     log,
   });
@@ -952,6 +973,7 @@ async function startServerWithLock(
       services.inboxSettler.stop();
       botRunDriver.stop();
       botPlatform.subscriptions.abortAll("server_shutdown");
+      await botBrowserManager.killAll("server_shutdown");
       try {
         botPlatform.extensionHost.flushShimTelemetry(database.client);
       } catch (flushErr) {

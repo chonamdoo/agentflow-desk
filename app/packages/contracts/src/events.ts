@@ -14,6 +14,11 @@ import {
   UsageUpdatedEvent,
 } from "./agent-events";
 import {
+  BotBrowserScreenshotEventSchema,
+  BotBrowserStepEventSchema,
+  BotBrowserWallEventSchema,
+} from "./bots/browser";
+import {
   ActionClassSchema,
   ApprovalChannelSchema,
   ApprovalStatusSchema,
@@ -210,6 +215,9 @@ export const BOT_EVENT_PAYLOADS = {
   "bot.genui_block": BotGenUiBlockPayload,
   "bot.chat.delta": BotChatDeltaPayload,
   "bot.chat.done": BotChatDonePayload,
+  "bot.browser.step": BotBrowserStepEventSchema,
+  "bot.browser.screenshot": BotBrowserScreenshotEventSchema,
+  "bot.browser.wall": BotBrowserWallEventSchema,
 } as const;
 
 export const BOT_EVENT_TYPES = [
@@ -224,6 +232,9 @@ export const BOT_EVENT_TYPES = [
   "bot.genui_block",
   "bot.chat.delta",
   "bot.chat.done",
+  "bot.browser.step",
+  "bot.browser.screenshot",
+  "bot.browser.wall",
 ] as const;
 
 export type BotEventType = (typeof BOT_EVENT_TYPES)[number];
@@ -305,6 +316,27 @@ export const BotRealtimeEvent = z.discriminatedUnion("type", [
     .object({
       type: z.literal("bot.chat.done"),
       payload: BotChatDonePayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.browser.step"),
+      payload: BotBrowserStepEventSchema,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.browser.screenshot"),
+      payload: BotBrowserScreenshotEventSchema,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.browser.wall"),
+      payload: BotBrowserWallEventSchema,
       ts: Timestamp,
     })
     .strict(),
@@ -483,6 +515,9 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("bot.genui_block", BOT_EVENT_PAYLOADS["bot.genui_block"]),
   globalEvent("bot.chat.delta", BOT_EVENT_PAYLOADS["bot.chat.delta"]),
   globalEvent("bot.chat.done", BOT_EVENT_PAYLOADS["bot.chat.done"]),
+  globalEvent("bot.browser.step", BOT_EVENT_PAYLOADS["bot.browser.step"]),
+  globalEvent("bot.browser.screenshot", BOT_EVENT_PAYLOADS["bot.browser.screenshot"]),
+  globalEvent("bot.browser.wall", BOT_EVENT_PAYLOADS["bot.browser.wall"]),
   globalEvent("host.mode_changed", HostModeChangedPayload),
   globalEvent("qa.result", QaResultEvent),
 ]);

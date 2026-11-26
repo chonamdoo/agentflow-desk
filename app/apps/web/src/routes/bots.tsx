@@ -596,6 +596,9 @@ export function BotsPage({
         case "bot.approval_created":
         case "bot.deliverable_sealed":
         case "bot.workflow_updated":
+        case "bot.browser.step":
+        case "bot.browser.screenshot":
+        case "bot.browser.wall":
           break;
       }
 

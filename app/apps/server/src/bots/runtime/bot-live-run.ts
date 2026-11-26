@@ -9,6 +9,10 @@ import {
 } from "@codeden/contracts";
 import {
   type AutonomyLevel,
+  BOT_BROWSER_INTERACT_CAPABILITY,
+  BOT_BROWSER_INTERACT_TOOLS,
+  BOT_BROWSER_READ_CAPABILITY,
+  BOT_BROWSER_READ_TOOLS,
   BotMediaStepParamsSchema,
   type BotRecord,
   stableStringify,
@@ -1126,6 +1130,25 @@ function isToolPermittedByConnection(
   return false;
 }
 
+const BOT_BROWSER_READ_SET: ReadonlySet<string> = new Set(BOT_BROWSER_READ_TOOLS);
+const BOT_BROWSER_INTERACT_SET: ReadonlySet<string> = new Set(BOT_BROWSER_INTERACT_TOOLS);
+
+function isBuiltinBotBrowserToolPermitted(
+  ownerCapabilities: ReadonlyMap<string, { readonly connectorId?: string }>,
+  toolName: string,
+): boolean {
+  if (BOT_BROWSER_READ_SET.has(toolName)) {
+    return ownerCapabilities.has(BOT_BROWSER_READ_CAPABILITY) || ownerCapabilities.has("*");
+  }
+  if (BOT_BROWSER_INTERACT_SET.has(toolName)) {
+    return (
+      ownerCapabilities.has(BOT_BROWSER_INTERACT_CAPABILITY) &&
+      (ownerCapabilities.has(BOT_BROWSER_READ_CAPABILITY) || ownerCapabilities.has("*"))
+    );
+  }
+  return false;
+}
+
 export function resolveBotAllowedMcpTools(
   db: DatabaseSync,
   botId: string,
@@ -1195,24 +1218,32 @@ export function resolveBotAllowedMcpTools(
   }
 
   const checkToolIntersection = (toolName: string): boolean => {
+    const isBuiltinBrowser =
+      BOT_BROWSER_READ_SET.has(toolName) || BOT_BROWSER_INTERACT_SET.has(toolName);
     let matchedOwner = false;
     let ownerConnectorId: string | undefined;
-    for (const [cap, meta] of ownerCapabilities.entries()) {
-      if (matchesToolGrant(cap, toolName)) {
-        matchedOwner = true;
-        ownerConnectorId = meta.connectorId;
-        break;
+    if (isBuiltinBrowser) {
+      matchedOwner = isBuiltinBotBrowserToolPermitted(ownerCapabilities, toolName);
+    } else {
+      for (const [cap, meta] of ownerCapabilities.entries()) {
+        if (matchesToolGrant(cap, toolName)) {
+          matchedOwner = true;
+          ownerConnectorId = meta.connectorId;
+          break;
+        }
       }
     }
     if (!matchedOwner) return false;
-    if (ownerConnectorId && connections.length === 0) {
-      return false;
-    }
-    if (
-      connections.length > 0 &&
-      !isToolPermittedByConnection(toolName, connections, ownerConnectorId)
-    ) {
-      return false;
+    if (!isBuiltinBrowser) {
+      if (ownerConnectorId && connections.length === 0) {
+        return false;
+      }
+      if (
+        connections.length > 0 &&
+        !isToolPermittedByConnection(toolName, connections, ownerConnectorId)
+      ) {
+        return false;
+      }
     }
     if (hasSkillToolScope) {
       let matchedSkill = false;
@@ -1241,7 +1272,11 @@ export function resolveBotAllowedMcpTools(
 
   const candidates = new Set<string>();
   for (const cap of ownerCapabilities.keys()) {
-    if (cap !== "*" && !cap.endsWith(".*")) {
+    if (cap === BOT_BROWSER_READ_CAPABILITY) {
+      for (const t of BOT_BROWSER_READ_TOOLS) candidates.add(t);
+    } else if (cap === BOT_BROWSER_INTERACT_CAPABILITY) {
+      for (const t of BOT_BROWSER_INTERACT_TOOLS) candidates.add(t);
+    } else if (cap !== "*" && !cap.endsWith(".*")) {
       candidates.add(cap);
     }
   }

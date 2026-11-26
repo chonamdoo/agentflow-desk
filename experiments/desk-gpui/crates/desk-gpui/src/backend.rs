@@ -6,11 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use desk_protocol::{
-    AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotBundlePreviewRequest,
-    BotChatMessage, BotImportPreviewResponse, BotLinkPreviewRequest, BotPatchRequest,
-    BotRunSummary, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, ConnectionState,
-    CreateBotRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError, DeskState,
-    DiffResult, DiffScope, DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse,
+    AbortTarget, AfAbortOutcome, ApprovalDecider, ApprovalDecision, BotBrowserScreenshotEvent,
+    BotBrowserStepEvent, BotBrowserWallEvent, BotBundlePreviewRequest, BotCapability,
+    BotCapabilityInput, BotChatMessage, BotImportPreviewResponse, BotLinkPreviewRequest,
+    BotPatchRequest, BotRunSummary, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse,
+    ConnectionState, CreateBotRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError,
+    DeskState, DiffResult, DiffScope, DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse,
     HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, PtyBinding,
     PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RealtimeClient, RealtimeHandle,
     RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome, StartSessionRequest,
@@ -166,6 +167,16 @@ pub enum BackendMsg {
         content: String,
     },
     BotChatChanged(String),
+    BotBrowserCapabilities {
+        bot_id: String,
+        capabilities: Vec<BotCapability>,
+    },
+    BotBrowserStep(BotBrowserStepEvent),
+    BotBrowserScreenshot {
+        event: BotBrowserScreenshotEvent,
+        png_bytes: Option<Vec<u8>>,
+    },
+    BotBrowserWall(BotBrowserWallEvent),
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
@@ -1218,6 +1229,91 @@ impl BackendController {
         });
     }
 
+    pub fn update_bot_browser_capabilities(
+        &self,
+        bot_id: String,
+        read_enabled: bool,
+        interact_enabled: bool,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let existing = client
+                .get_bot_detail(&bot_id)
+                .await
+                .map(|d| d.capabilities)
+                .unwrap_or_default();
+            let mut next_caps: Vec<BotCapabilityInput> = existing
+                .into_iter()
+                .filter(|cap| {
+                    cap.capability != "browser.read" && cap.capability != "browser.interact"
+                })
+                .map(|cap| BotCapabilityInput {
+                    capability: cap.capability,
+                    scope_json: if cap.scope_json.trim().is_empty() {
+                        "{}".to_string()
+                    } else {
+                        cap.scope_json
+                    },
+                })
+                .collect();
+            if read_enabled {
+                next_caps.push(BotCapabilityInput {
+                    capability: "browser.read".to_string(),
+                    scope_json: r#"{"enabled":true}"#.to_string(),
+                });
+                if interact_enabled {
+                    next_caps.push(BotCapabilityInput {
+                        capability: "browser.interact".to_string(),
+                        scope_json: "{}".to_string(),
+                    });
+                }
+            }
+            let patch = BotPatchRequest {
+                capabilities: Some(next_caps),
+                ..Default::default()
+            };
+            let result = match client.patch_bot(&bot_id, &patch).await {
+                Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, &tx).await,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn resolve_bot_browser_wall(
+        &self,
+        bot_id: String,
+        action: String,
+        run_id: Option<String>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let result = match client
+                .resolve_bot_browser_wall(&bot_id, &action, run_id.as_deref())
+                .await
+            {
+                Ok(_) => fetch_and_emit_bots(&client, &active_bot_slot, &tx).await,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
     pub fn fetch_host_status(&self) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
@@ -1462,16 +1558,25 @@ async fn fetch_and_emit_bot_scope(
     bot_id: &str,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
-    let (runs_res, messages_res, walkthrough_res, genui_res) = tokio::join!(
+    let (runs_res, messages_res, walkthrough_res, genui_res, detail_res) = tokio::join!(
         client.list_bot_runs(bot_id),
         client.list_bot_messages(bot_id),
         client.get_bot_walkthrough(bot_id),
         client.list_bot_genui(bot_id),
+        client.get_bot_detail(bot_id),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
     let messages = messages_res.unwrap_or_default();
     let walkthrough = walkthrough_res.ok();
     let genui_blocks = genui_res.unwrap_or_default();
+    if let Ok(detail) = detail_res {
+        let _ = tx
+            .send(BackendMsg::BotBrowserCapabilities {
+                bot_id: bot_id.to_string(),
+                capabilities: detail.capabilities,
+            })
+            .await;
+    }
     let _ = tx
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
@@ -1634,6 +1739,7 @@ async fn start_realtime_with_policy(
                 }
                 *rt_slot.lock().expect("realtime slot") = Some(handle);
                 let tx_notices = tx.clone();
+                let client_notices = client.clone();
                 tokio::spawn(async move {
                     loop {
                         match notice_rx.recv().await {
@@ -1646,6 +1752,28 @@ async fn start_realtime_with_policy(
                                 let _ = tx_notices
                                     .send(BackendMsg::BotGenUiBlockChanged(bot_id))
                                     .await;
+                            }
+                            Ok(RealtimeNotice::BotBrowserStep(ev)) => {
+                                let _ = tx_notices.send(BackendMsg::BotBrowserStep(ev)).await;
+                            }
+                            Ok(RealtimeNotice::BotBrowserScreenshot(ev)) => {
+                                let tx_shot = tx_notices.clone();
+                                let client_shot = client_notices.clone();
+                                tokio::spawn(async move {
+                                    let png_bytes = client_shot
+                                        .get_bot_browser_screenshot(&ev.bot_id, &ev.artifact_id)
+                                        .await
+                                        .ok();
+                                    let _ = tx_shot
+                                        .send(BackendMsg::BotBrowserScreenshot {
+                                            event: ev,
+                                            png_bytes,
+                                        })
+                                        .await;
+                                });
+                            }
+                            Ok(RealtimeNotice::BotBrowserWall(ev)) => {
+                                let _ = tx_notices.send(BackendMsg::BotBrowserWall(ev)).await;
                             }
                             Ok(RealtimeNotice::BotChatDelta {
                                 bot_id,

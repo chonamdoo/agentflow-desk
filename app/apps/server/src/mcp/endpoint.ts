@@ -24,6 +24,7 @@ export type McpExtensionMethodDispatch = (
 export interface McpEndpointDeps {
   tokens: McpTokenStore;
   registry: ToolRegistry;
+  botRegistry?: ToolRegistry;
   extensionHost?: ExtensionHost;
   extensionMethods?: McpExtensionMethodDispatch;
   log?: (message: string) => void;
@@ -250,8 +251,11 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
       ...(deps.extensionHost ? { extensionHost: deps.extensionHost } : {}),
     });
 
+    const activeRegistry =
+      claims.sessionId.startsWith("bot:") && deps.botRegistry ? deps.botRegistry : deps.registry;
+
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: await deps.registry.listNow(claims.role, {
+      tools: await activeRegistry.listNow(claims.role, {
         projectId: claims.projectId,
         sessionId: claims.sessionId,
       }),
@@ -265,7 +269,7 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
       );
       let result: ExtendedToolCallResult;
       try {
-        result = (await deps.registry.call(
+        result = (await activeRegistry.call(
           req.params.name,
           req.params.arguments,
           caller,

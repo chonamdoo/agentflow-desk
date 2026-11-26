@@ -14,6 +14,7 @@ export * from "./agent-events";
 export * from "./api";
 export * from "./automations-api";
 export * from "./automations-sharing";
+export * from "./bots/browser";
 export * from "./browser-api";
 export * from "./checks";
 export * from "./common";

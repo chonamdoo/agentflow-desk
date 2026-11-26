@@ -3,6 +3,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
+
+use crate::bots::{BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent};
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -87,6 +89,9 @@ pub enum RealtimeNotice {
         conversation_id: Option<String>,
         event_type: String,
     },
+    BotBrowserStep(BotBrowserStepEvent),
+    BotBrowserScreenshot(BotBrowserScreenshotEvent),
+    BotBrowserWall(BotBrowserWallEvent),
     QaResult {
         request_id: String,
         project_id: Option<String>,
@@ -499,6 +504,8 @@ impl RealtimeLoop {
                         bot_id: genui_event.bot_id,
                         block_id: genui_event.block_id,
                     });
+                } else if let Some(notice) = parse_bot_browser_ws_event(&event) {
+                    let _ = self.notice_tx.send(notice);
                 } else if let Some(notice) = parse_bot_chat_stream_ws_event(&event) {
                     let _ = self.notice_tx.send(notice);
                 } else if let Some((bot_id, conversation_id, event_type)) =
@@ -577,6 +584,27 @@ fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
             .and_then(|s| s.get("id"))
             .and_then(Value::as_str)
     })
+}
+
+fn parse_bot_browser_ws_event(event: &Value) -> Option<RealtimeNotice> {
+    let event_type = event
+        .get("type")
+        .or_else(|| event.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)?;
+    let payload = event.get("payload").unwrap_or(event).clone();
+    match event_type {
+        "bot.browser.step" => serde_json::from_value::<BotBrowserStepEvent>(payload)
+            .ok()
+            .map(RealtimeNotice::BotBrowserStep),
+        "bot.browser.screenshot" => serde_json::from_value::<BotBrowserScreenshotEvent>(payload)
+            .ok()
+            .map(RealtimeNotice::BotBrowserScreenshot),
+        "bot.browser.wall" => serde_json::from_value::<BotBrowserWallEvent>(payload)
+            .ok()
+            .map(RealtimeNotice::BotBrowserWall),
+        _ => None,
+    }
 }
 
 fn parse_bot_chat_stream_ws_event(event: &Value) -> Option<RealtimeNotice> {
@@ -755,5 +783,45 @@ mod tests {
 
         let d_cap = opts.reconnect_backoff(16, 77);
         assert!(d_cap >= Duration::from_secs(5) && d_cap <= opts.max_backoff);
+    }
+
+    #[test]
+    fn parses_bot_browser_ws_notices() {
+        let step_ev = serde_json::json!({
+            "type": "bot.browser.step",
+            "payload": {
+                "botId": "bot_1",
+                "runId": "run_1",
+                "stepId": "step_1",
+                "kind": "open",
+                "url": "https://example.com/",
+                "origin": "https://example.com",
+                "title": "Example",
+                "status": "succeeded",
+                "at": "2026-11-27T00:00:00Z"
+            }
+        });
+        assert!(matches!(
+            parse_bot_browser_ws_event(&step_ev),
+            Some(RealtimeNotice::BotBrowserStep(ev)) if ev.bot_id == "bot_1" && ev.kind == "open"
+        ));
+
+        let wall_ev = serde_json::json!({
+            "type": "bot.browser.wall",
+            "payload": {
+                "botId": "bot_1",
+                "wallKind": "captcha",
+                "url": "https://example.com/check",
+                "origin": "https://example.com",
+                "siteEtld1": "example.com",
+                "signal": "turnstile",
+                "message": "Human check required",
+                "at": "2026-11-27T00:00:00Z"
+            }
+        });
+        assert!(matches!(
+            parse_bot_browser_ws_event(&wall_ev),
+            Some(RealtimeNotice::BotBrowserWall(w)) if w.wall_kind == "captcha"
+        ));
     }
 }

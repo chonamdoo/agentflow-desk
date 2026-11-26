@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
+    BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent, BotCapability,
     BotResponseStreamCleaner, BotWorkloadScope, GenUiBlock, HostMode, QuietRunAction,
     QuietRunWatcher, RecoveryDecision, RecoveryFailureKind, RecoveryPolicy, SessionLiveness,
-    clean_bot_response, is_broken_stream, project_bot_liveness, read_firing,
+    UntrustedWebSnippet, clean_bot_response, extract_untrusted_web_snippets, is_broken_stream,
+    project_bot_liveness, read_firing,
 };
 use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler,
@@ -234,6 +236,15 @@ pub struct BotWalkthroughView {
     pub nodes: Vec<BotWalkthroughNodeView>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct BotBrowserViewState {
+    pub read_enabled: bool,
+    pub interact_enabled: bool,
+    pub steps: Vec<BotBrowserStepEvent>,
+    pub latest_screenshot: Option<(BotBrowserScreenshotEvent, Option<Arc<gpui::Image>>)>,
+    pub active_wall: Option<BotBrowserWallEvent>,
+}
+
 #[derive(Clone)]
 pub struct BotsPaneCallbacks {
     pub on_run_prompt: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -246,6 +257,8 @@ pub struct BotsPaneCallbacks {
     pub on_open_confirm: Arc<dyn Fn() + Send + Sync>,
     pub on_open_new_session: Arc<dyn Fn() + Send + Sync>,
     pub on_submit_genui: Arc<dyn Fn(String, String, serde_json::Value) + Send + Sync>,
+    pub on_set_browser_capabilities: Arc<dyn Fn(String, bool, bool) + Send + Sync>,
+    pub on_resolve_browser_wall: Arc<dyn Fn(String, String, Option<String>) + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1011,6 +1024,7 @@ pub struct BotsPane {
     messages_by_bot: HashMap<String, Vec<BotChatMessageView>>,
     walkthrough_by_bot: HashMap<String, BotWalkthroughView>,
     genui_blocks_by_bot: HashMap<String, Vec<GenUiBlock>>,
+    browser_state_by_bot: HashMap<String, BotBrowserViewState>,
     selected_run_id: Option<String>,
     selected_node_id: Option<String>,
     dismissed_confirm_run_ids: Vec<String>,
@@ -1063,6 +1077,7 @@ impl BotsPane {
             messages_by_bot: HashMap::new(),
             walkthrough_by_bot: HashMap::new(),
             genui_blocks_by_bot: HashMap::new(),
+            browser_state_by_bot: HashMap::new(),
             selected_run_id: None,
             selected_node_id: None,
             dismissed_confirm_run_ids: Vec::new(),
@@ -1397,6 +1412,69 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         self.genui_blocks_by_bot.insert(bot_id.to_string(), blocks);
+        cx.notify();
+    }
+
+    pub fn set_browser_capabilities(
+        &mut self,
+        bot_id: &str,
+        capabilities: &[BotCapability],
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self
+            .browser_state_by_bot
+            .entry(bot_id.to_string())
+            .or_default();
+        entry.read_enabled = capabilities
+            .iter()
+            .any(|cap| cap.capability == "browser.read");
+        entry.interact_enabled = entry.read_enabled
+            && capabilities
+                .iter()
+                .any(|cap| cap.capability == "browser.interact");
+        cx.notify();
+    }
+
+    pub fn apply_browser_step(&mut self, event: BotBrowserStepEvent, cx: &mut Context<Self>) {
+        let bot_id = event.bot_id.clone();
+        let entry = self.browser_state_by_bot.entry(bot_id).or_default();
+        if event.kind == "close" && event.status == "succeeded" {
+            entry.active_wall = None;
+        }
+        entry.steps.push(event);
+        if entry.steps.len() > 8 {
+            let drain = entry.steps.len() - 8;
+            entry.steps.drain(..drain);
+        }
+        cx.notify();
+    }
+
+    pub fn apply_browser_screenshot(
+        &mut self,
+        event: BotBrowserScreenshotEvent,
+        png_bytes: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        let bot_id = event.bot_id.clone();
+        let decoded = png_bytes
+            .filter(|bytes| !bytes.is_empty())
+            .map(|bytes| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)));
+        let entry = self.browser_state_by_bot.entry(bot_id).or_default();
+        entry.latest_screenshot = Some((event, decoded));
+        cx.notify();
+    }
+
+    pub fn apply_browser_wall(&mut self, event: BotBrowserWallEvent, cx: &mut Context<Self>) {
+        let bot_id = event.bot_id.clone();
+        let entry = self.browser_state_by_bot.entry(bot_id).or_default();
+        entry.active_wall = Some(event);
+        cx.notify();
+    }
+
+    pub fn clear_browser_wall(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if let Some(entry) = self.browser_state_by_bot.get_mut(bot_id) {
+            entry.active_wall = None;
+        }
         cx.notify();
     }
 
@@ -3476,6 +3554,21 @@ impl BotsPane {
             }
         }
 
+        if let Some(browser_state) = self.browser_state_by_bot.get(&bot.bot_id) {
+            if !browser_state.steps.is_empty() || browser_state.latest_screenshot.is_some() {
+                feed_inner =
+                    feed_inner.child(render_browser_activity_card(browser_state, palette));
+            }
+            if let Some(wall) = &browser_state.active_wall {
+                feed_inner = feed_inner.child(self.render_browser_wall_card(
+                    &bot.bot_id,
+                    wall,
+                    palette,
+                    cx,
+                ));
+            }
+        }
+
         let pending_confirm_runs: Vec<&BotRunItemView> = runs
             .iter()
             .filter(|run| {
@@ -4255,6 +4348,7 @@ impl BotsPane {
                 .child(self.render_diagnostics_card(bot, runs, palette, cx)),
             BotsInspectorTab::Permissions => scroll_body
                 .child(self.render_approval_mode_card(bot, palette))
+                .child(self.render_browser_capability_card(bot, palette, cx))
                 .child(render_inspector_permissions_summary_card(bot, palette)),
             BotsInspectorTab::History => {
                 scroll_body.child(render_inspector_history_card(runs, palette))
@@ -4475,6 +4569,317 @@ impl BotsPane {
         }
 
         card
+    }
+
+    fn render_browser_capability_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let state = self
+            .browser_state_by_bot
+            .get(&bot.bot_id)
+            .cloned()
+            .unwrap_or_default();
+        let read_enabled = state.read_enabled;
+        let interact_enabled = state.read_enabled && state.interact_enabled;
+        let busy = self.busy;
+        let on_set_read = self.callbacks.on_set_browser_capabilities.clone();
+        let on_set_interact = self.callbacks.on_set_browser_capabilities.clone();
+        let bot_id_read = bot.bot_id.clone();
+        let bot_id_interact = bot.bot_id.clone();
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child("내장 브라우저"),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(9.5))
+                            .text_color(rgb(palette.fg3))
+                            .child("로컬 · 클라우드 지원"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bots-inspector-browser-read")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if read_enabled {
+                        rgb(palette.s2)
+                    } else {
+                        rgb(palette.bg)
+                    })
+                    .border_1()
+                    .border_color(if read_enabled {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if busy {
+                            return;
+                        }
+                        let next_read = !read_enabled;
+                        let next_interact = if next_read { interact_enabled } else { false };
+                        let entry = this
+                            .browser_state_by_bot
+                            .entry(bot_id_read.clone())
+                            .or_default();
+                        entry.read_enabled = next_read;
+                        entry.interact_enabled = next_interact;
+                        cx.notify();
+                        on_set_read(bot_id_read.clone(), next_read, next_interact);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if read_enabled {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .child("내장 브라우저"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(if read_enabled {
+                                rgb(palette.fg2)
+                            } else {
+                                rgb(palette.fg4)
+                            })
+                            .child(if read_enabled { "켜짐" } else { "꺼짐" }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bots-inspector-browser-interact")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if interact_enabled {
+                        rgb(palette.s2)
+                    } else {
+                        rgb(palette.bg)
+                    })
+                    .border_1()
+                    .border_color(if interact_enabled {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if busy || !read_enabled {
+                            return;
+                        }
+                        let next_interact = !interact_enabled;
+                        let entry = this
+                            .browser_state_by_bot
+                            .entry(bot_id_interact.clone())
+                            .or_default();
+                        entry.interact_enabled = next_interact;
+                        cx.notify();
+                        on_set_interact(bot_id_interact.clone(), true, next_interact);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if !read_enabled {
+                                rgb(palette.fg4)
+                            } else if interact_enabled {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .child("페이지 조작 (매번 확인)"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(if interact_enabled {
+                                rgb(palette.fg2)
+                            } else {
+                                rgb(palette.fg4)
+                            })
+                            .child(if interact_enabled { "켜짐" } else { "꺼짐" }),
+                    ),
+            )
+    }
+
+    fn render_browser_wall_card(
+        &self,
+        bot_id: &str,
+        wall: &BotBrowserWallEvent,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
+        let wall_kind_ko = match wall.wall_kind.as_str() {
+            "captcha" => "보안 확인 (CAPTCHA)",
+            "two_factor" => "2단계 인증 필요",
+            "sign_in" => "로그인 확인 필요",
+            _ => "사람 확인 필요",
+        };
+        let on_finish = self.callbacks.on_resolve_browser_wall.clone();
+        let on_abort = self.callbacks.on_resolve_browser_wall.clone();
+        let bot_finish = bot_id.to_string();
+        let bot_abort = bot_id.to_string();
+        let run_finish = wall.run_id.clone();
+        let run_abort = wall.run_id.clone();
+        let busy = self.busy;
+
+        amber_rimmed_card(palette)
+            .id("bots-browser-wall-card")
+            .flex_shrink_0()
+            .w_full()
+            .px(px(16.0))
+            .pt(px(14.0))
+            .pb(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(palette.needs))
+                                    .child("◉"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(format!("확인 필요 · {wall_kind_ko}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                            .text_size(px(10.5))
+                            .text_color(rgb(palette.fg3))
+                            .child(wall.site_etld1.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(rgb(palette.fg2))
+                    .child("보안 확인이나 로그인 화면에서는 봇이 자동으로 우회하거나 계속 진행하지 않습니다. 작업을 마치거나 나중에 다시 시작해 주세요."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("bots-browser-wall-finish")
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .shadow(palette.lift_1())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(action_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if busy {
+                                    return;
+                                }
+                                this.clear_browser_wall(&bot_finish, cx);
+                                on_finish(
+                                    bot_finish.clone(),
+                                    "finish".to_string(),
+                                    run_finish.clone(),
+                                );
+                            }))
+                            .child("작업 끝내기"),
+                    )
+                    .child(
+                        div()
+                            .id("bots-browser-wall-abort")
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if busy {
+                                    return;
+                                }
+                                this.clear_browser_wall(&bot_abort, cx);
+                                on_abort(
+                                    bot_abort.clone(),
+                                    "abort".to_string(),
+                                    run_abort.clone(),
+                                );
+                            }))
+                            .child("나중에"),
+                    ),
+            )
     }
 
     fn render_inspector_walkthrough_card(
@@ -5104,11 +5509,18 @@ fn render_chat_message_bubble(
     }
 
     let cleaned_assistant_content = clean_bot_response(&msg.content);
+    let (prose_only_content, untrusted_snippets) =
+        extract_untrusted_web_snippets(&cleaned_assistant_content);
+    let effective_prose = if prose_only_content.is_empty() && untrusted_snippets.is_empty() {
+        cleaned_assistant_content.clone()
+    } else {
+        prose_only_content
+    };
     let copy_id = msg.message_id.clone();
-    let copy_content = cleaned_assistant_content.clone();
+    let copy_content = effective_prose.clone();
     let pane_for_copy = pane_entity.clone();
     let ctx_id = msg.message_id.clone();
-    let ctx_content = cleaned_assistant_content.clone();
+    let ctx_content = effective_prose.clone();
     let pane_for_ctx = pane_entity.clone();
 
     let mut body = div()
@@ -5140,24 +5552,30 @@ fn render_chat_message_bubble(
                         ),
                 ),
         )
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(px(13.5))
-                .line_height(px(22.0))
-                .text_color(rgb(palette.fg))
-                .child(render_selectable_markdown_blocks(
-                    ix,
-                    1,
-                    &cleaned_assistant_content,
-                    palette,
-                    rgb(palette.fg),
-                    rgb(palette.s2),
-                    selection,
-                    focus_handle,
-                )),
-        );
+        .when(!effective_prose.is_empty(), |d| {
+            d.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(13.5))
+                    .line_height(px(22.0))
+                    .text_color(rgb(palette.fg))
+                    .child(render_selectable_markdown_blocks(
+                        ix,
+                        1,
+                        &effective_prose,
+                        palette,
+                        rgb(palette.fg),
+                        rgb(palette.s2),
+                        selection.clone(),
+                        focus_handle.clone(),
+                    )),
+            )
+        });
+
+    for snippet in &untrusted_snippets {
+        body = body.child(render_untrusted_web_snippet_card(snippet, palette));
+    }
 
     for title in &msg.work_titles {
         body = body.child(
@@ -5878,6 +6296,162 @@ fn render_walkthrough_node_detail(
             )
         })
         .when(!node.file_paths.is_empty(), |d| d.child(files_col))
+}
+
+fn browser_step_kind_ko(kind: &str) -> &'static str {
+    match kind {
+        "open" => "열기",
+        "snapshot" => "구조 읽기",
+        "screenshot" => "화면 저장",
+        "extract" => "내용 추출",
+        "click" => "클릭",
+        "type" => "입력",
+        "close" => "닫기",
+        _ => "탐색",
+    }
+}
+
+fn render_browser_activity_card(
+    state: &BotBrowserViewState,
+    palette: &'static ThemePalette,
+) -> gpui::Div {
+    let latest_step = state.steps.last();
+    let origin = state
+        .latest_screenshot
+        .as_ref()
+        .map(|(s, _)| s.origin.as_str())
+        .or_else(|| latest_step.map(|s| s.origin.as_str()))
+        .unwrap_or("브라우저");
+    let title = latest_step
+        .and_then(|s| s.title.as_deref())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or("열린 페이지");
+
+    let mut step_trail = div().w_full().flex().flex_wrap().gap(px(5.0));
+    for (idx, step) in state.steps.iter().enumerate() {
+        step_trail = step_trail.child(
+            div()
+                .id(("bots-browser-step-chip", idx))
+                .px(px(7.0))
+                .py(px(2.5))
+                .rounded_full()
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(10.0))
+                .text_color(rgb(palette.fg2))
+                .child(browser_step_kind_ko(&step.kind)),
+        );
+    }
+
+    let mut card = div()
+        .relative()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(top_highlight_hairline(palette, false))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(format!("내장 브라우저 · {title}")),
+                )
+                .child(
+                    div()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.0))
+                        .text_color(rgb(palette.fg3))
+                        .child(origin.to_string()),
+                ),
+        )
+        .child(step_trail);
+
+    if let Some((shot, maybe_img)) = &state.latest_screenshot {
+        let mut shot_box = div()
+            .w_full()
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        if let Some(img_arc) = maybe_img {
+            shot_box = shot_box.child(
+                gpui::img(img_arc.clone())
+                    .w_full()
+                    .max_h(px(220.0))
+                    .object_fit(gpui::ObjectFit::Contain),
+            );
+        }
+        shot_box = shot_box.child(
+            div()
+                .px(px(10.0))
+                .py(px(5.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(10.0))
+                .text_color(rgb(palette.fg3))
+                .child(format!("{} × {} px", shot.width, shot.height))
+                .child(if shot.redacted {
+                    "비밀 입력 가림"
+                } else {
+                    "화면 캡처"
+                }),
+        );
+        card = card.child(shot_box);
+    }
+
+    card
+}
+
+fn render_untrusted_web_snippet_card(
+    snippet: &UntrustedWebSnippet,
+    palette: &'static ThemePalette,
+) -> gpui::Div {
+    let preview: String = snippet.content.chars().take(420).collect();
+    div()
+        .flex_shrink_0()
+        .w_full()
+        .p(px(10.0))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(format!("웹에서 읽은 내용 · {}", snippet.origin)),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.0))
+                .text_color(rgb(palette.fg2))
+                .child(preview),
+        )
 }
 
 #[cfg(test)]
@@ -6693,5 +7267,20 @@ mod tests {
                 assert!(!notice.contains("당신"));
             }
         }
+    }
+
+    #[test]
+    fn browser_activity_helpers_format_korean_labels_and_separate_web_snippets() {
+        assert_eq!(browser_step_kind_ko("open"), "열기");
+        assert_eq!(browser_step_kind_ko("snapshot"), "구조 읽기");
+        assert_eq!(browser_step_kind_ko("click"), "클릭");
+        assert_eq!(browser_step_kind_ko("type"), "입력");
+        assert_eq!(browser_step_kind_ko("close"), "닫기");
+
+        let msg = "핵심 요약입니다.\n<<<AF_UNTRUSTED_WEB nonce=1122334455667788 origin=https://docs.example.com taint=1>>>\n외부 본문\n<<<END_AF_UNTRUSTED_WEB nonce=1122334455667788>>>";
+        let (prose, snippets) = extract_untrusted_web_snippets(msg);
+        assert_eq!(prose, "핵심 요약입니다.");
+        assert_eq!(snippets.len(), 1);
+        assert_eq!(snippets[0].origin, "https://docs.example.com");
     }
 }

@@ -29,6 +29,7 @@ import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-g
 import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
 import type { AfCall, AfInvokeFn, AfInvokerLike } from "../af/routes-table";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
+import type { BotBrowserManager } from "../bots/browser/manager";
 import { BotStore } from "../bots/core/bot-store";
 import { parseProviderVaultRef } from "../bots/media/provider-secret";
 import type { BotPlatformWiring } from "../bots/p45-wiring/adapters";
@@ -139,6 +140,7 @@ export interface ApiContext {
   afInvoker?: AfInvokerLike;
   botDb?: DatabaseSync;
   botRunDriver?: P45RunDriver;
+  botBrowserManager?: BotBrowserManager;
   botPlatform?: BotPlatformWiring;
   botRealtimeHub?: BotRealtimeSink;
   botBroadcaster?: BotRealtimeBroadcaster;
@@ -517,6 +519,7 @@ export function createApi(ctx: ApiContext) {
         createBotsRoutes({
           db: ctx.botDb,
           runDriver: ctx.botRunDriver,
+          botBrowserManager: ctx.botBrowserManager,
           botPlatform: ctx.botPlatform,
           biometricKeyFor: (deviceId) =>
             ctx.network.network.store.liveSessions().find((record) => record.id === deviceId)

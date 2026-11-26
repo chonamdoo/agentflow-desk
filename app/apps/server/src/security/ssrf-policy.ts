@@ -14,7 +14,7 @@ import {
 } from "@codeden/providers";
 import { ServiceError } from "../services/errors";
 
-export const DEFAULT_RESERVED_PORTS: ReadonlySet<number> = new Set([4310, 6768]);
+export const DEFAULT_RESERVED_PORTS: ReadonlySet<number> = new Set([4310, 4317, 4327, 6768]);
 
 const BLOCKED_EXACT_HOSTS: ReadonlySet<string> = new Set([
   "localhost",
@@ -61,6 +61,7 @@ export interface SsrfPolicyOptions {
   readonly reservedPorts?: ReadonlySet<number> | readonly number[];
   readonly resolveAll?: DnsResolveAll;
   readonly allowLoopbackNonReserved?: boolean;
+  readonly allowedOrigins?: ReadonlySet<string> | readonly string[];
 }
 
 export interface ValidatedDestination {
@@ -107,7 +108,30 @@ function isLoopbackIPv6Bytes(bytes: Uint8Array): boolean {
   return isLoopbackIpv6Bytes(bytes);
 }
 
-export function assertIpAllowed(rawIp: string, allowLoopback = false): ResolvedDestinationAddress {
+function isTailscaleCgnatIpv4Int(ip: number): boolean {
+  const u = ip >>> 0;
+  const a = (u >>> 24) & 0xff;
+  const b = (u >>> 16) & 0xff;
+  return a === 100 && b >= 64 && b <= 127;
+}
+
+function isOriginAllowlisted(
+  origin: string,
+  allowedOrigins?: ReadonlySet<string> | readonly string[],
+): boolean {
+  if (!allowedOrigins) return false;
+  const target = origin.toLowerCase();
+  for (const item of allowedOrigins) {
+    if (item.trim().toLowerCase() === target) return true;
+  }
+  return false;
+}
+
+export function assertIpAllowed(
+  rawIp: string,
+  allowLoopback = false,
+  allowTailscaleCgnat = false,
+): ResolvedDestinationAddress {
   const trimmed = trimAsciiWhitespace(rawIp);
   if (trimmed.includes("%")) {
     throw new SsrfBlockedError("scoped_ipv6");
@@ -116,6 +140,12 @@ export function assertIpAllowed(rawIp: string, allowLoopback = false): ResolvedD
     trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
   if (isIP(stripped) === 0) {
     throw new SsrfBlockedError("invalid_ip");
+  }
+  if (allowTailscaleCgnat && isIP(stripped) === 4) {
+    const v4 = inetAtonIPv4(stripped);
+    if (v4 !== null && isTailscaleCgnatIpv4Int(v4)) {
+      return { address: ipv4IntToString(v4), family: 4 };
+    }
   }
   try {
     const verdict = checkEgressIp(stripped, allowLoopback);
@@ -172,6 +202,7 @@ function extractRawAuthorityHost(rawUrl: string): string | null {
 function assertHostnamePolicy(
   rawHost: string,
   allowLoopback = false,
+  allowTailscaleOrigin = false,
 ): ResolvedDestinationAddress | null {
   if (rawHost.includes("%")) {
     throw new SsrfBlockedError(rawHost.includes(":") ? "scoped_ipv6" : "percent_encoded_hostname");
@@ -191,6 +222,9 @@ function assertHostnamePolicy(
       if (allowLoopback && suffix === ".localhost") {
         return { address: "127.0.0.1", family: 4 };
       }
+      if (allowTailscaleOrigin && suffix === ".ts.net") {
+        continue;
+      }
       throw new SsrfBlockedError("blocked_hostname_suffix");
     }
   }
@@ -203,7 +237,8 @@ function assertHostnamePolicy(
   }
   const v4 = inetAtonIPv4(host);
   if (v4 !== null) {
-    if (isBlockedIPv4Int(v4) && !(allowLoopback && isLoopbackIPv4Int(v4))) {
+    const allowedTailscaleIp = allowTailscaleOrigin && isTailscaleCgnatIpv4Int(v4);
+    if (isBlockedIPv4Int(v4) && !(allowLoopback && isLoopbackIPv4Int(v4)) && !allowedTailscaleIp) {
       throw new SsrfBlockedError("private_ipv4");
     }
     return { address: ipv4IntToString(v4), family: 4 };
@@ -224,10 +259,11 @@ async function defaultResolveAll(hostname: string): Promise<readonly ResolvedDes
 
 export async function resolveSafeDestinationAddresses(
   rawHostname: string,
-  opts: SsrfPolicyOptions = {},
+  opts: SsrfPolicyOptions & { readonly allowTailscaleOrigin?: boolean } = {},
 ): Promise<readonly ResolvedDestinationAddress[]> {
   const allowLoopback = opts.allowLoopbackNonReserved === true;
-  const literal = assertHostnamePolicy(rawHostname, allowLoopback);
+  const allowTailscale = opts.allowTailscaleOrigin === true;
+  const literal = assertHostnamePolicy(rawHostname, allowLoopback, allowTailscale);
   if (literal !== null) return [literal];
   const host = normalizeHostname(rawHostname);
   const resolver = opts.resolveAll ?? defaultResolveAll;
@@ -243,7 +279,7 @@ export async function resolveSafeDestinationAddresses(
   }
   const verified: ResolvedDestinationAddress[] = [];
   for (const record of records) {
-    verified.push(assertIpAllowed(record.address, allowLoopback));
+    verified.push(assertIpAllowed(record.address, allowLoopback, allowTailscale));
   }
   return verified;
 }
@@ -264,15 +300,16 @@ export function assertLexicalDestinationAllowed(
     }
   }
   const allowLoopback = opts.allowLoopbackNonReserved === true;
-  const rawHost = extractRawAuthorityHost(trimmed);
-  if (rawHost !== null) {
-    assertHostnamePolicy(rawHost, allowLoopback);
-  }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
     throw new SsrfBlockedError("invalid_url");
+  }
+  const allowTailscaleOrigin = isOriginAllowlisted(parsed.origin, opts.allowedOrigins);
+  const rawHost = extractRawAuthorityHost(trimmed);
+  if (rawHost !== null) {
+    assertHostnamePolicy(rawHost, allowLoopback, allowTailscaleOrigin);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new SsrfBlockedError("unsupported_protocol");
@@ -288,7 +325,7 @@ export function assertLexicalDestinationAllowed(
   if (reservedPorts.has(port)) {
     throw new SsrfBlockedError("reserved_port");
   }
-  assertHostnamePolicy(parsed.hostname, allowLoopback);
+  assertHostnamePolicy(parsed.hostname, allowLoopback, allowTailscaleOrigin);
   const hostname = normalizeHostname(parsed.hostname);
   return { url: parsed, hostname, port };
 }
@@ -298,7 +335,11 @@ export async function assertDestinationAllowed(
   opts: SsrfPolicyOptions = {},
 ): Promise<ValidatedDestination> {
   const { url: parsed, hostname, port } = assertLexicalDestinationAllowed(rawUrl, opts);
-  const addresses = await resolveSafeDestinationAddresses(parsed.hostname, opts);
+  const allowTailscaleOrigin = isOriginAllowlisted(parsed.origin, opts.allowedOrigins);
+  const addresses = await resolveSafeDestinationAddresses(parsed.hostname, {
+    ...opts,
+    allowTailscaleOrigin,
+  });
   return { url: parsed, hostname, port, addresses };
 }
 

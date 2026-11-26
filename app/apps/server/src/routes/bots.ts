@@ -37,6 +37,7 @@ import {
 } from "../bots/af-delegation/delegation-capabilities";
 import { isNonExternalAgentProvider } from "../bots/board/work-board-service";
 import { SqliteEstopStore } from "../bots/box/harness-gate";
+import type { BotBrowserManager } from "../bots/browser/manager";
 import { TakeoverTransitionError } from "../bots/computer/takeover-fsm";
 import {
   BiometricChallenges,
@@ -181,6 +182,7 @@ export interface BotsRoutesDeps {
   readonly ownerInputExecutor?: BotModelExecutor;
   readonly db?: DatabaseSync;
   readonly runDriver?: P45RunDriver;
+  readonly botBrowserManager?: BotBrowserManager;
   readonly botPlatform?: BotPlatformWiring;
   readonly worktreeManager?: BotWorktreeManager;
   readonly broadcaster?: BotRealtimeBroadcaster;
@@ -3237,6 +3239,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
               preQuarantinedMediaEffects: engagedOutcome.preQuarantinedMediaEffects,
             })
           : await botPlatform.mcpTasksRuntime.handleEstop();
+        await deps.botBrowserManager?.killAll("E_ESTOP");
         void botPlatform.credentialBroker.isEstopped;
         deps.broadcaster?.emitEstopChanged({
           active: true,
@@ -3326,6 +3329,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         };
       });
 
+      await deps.runDriver?.handleEstop();
+      await deps.botBrowserManager?.killAll("E_ESTOP");
       deps.broadcaster?.emitEstopChanged({
         active: true,
         estopEpoch: engaged.estopEpoch,
@@ -5085,6 +5090,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             state: updated.state,
           });
         }
+        if (updated.state !== "active" || patch.capabilities !== undefined) {
+          await deps.botBrowserManager?.closeBot(botId, "bot_updated");
+        }
 
         if (patch.connections && patch.connections.length > 0 && deps.botPlatform) {
           for (const conn of patch.connections) {
@@ -5129,7 +5137,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         throw err;
       }
     })
-    .delete("/:botId", (c) => {
+    .delete("/:botId", async (c) => {
       const actor = requireDesktopOwner(c);
       if (actor instanceof Response) return actor;
       if (!deps.db) {
@@ -5164,6 +5172,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           previousState: archivedOutcome.previousState,
           state: archivedOutcome.bot.state,
         });
+        await deps.botBrowserManager?.closeBot(botId, "bot_archived");
         return c.json({ archived: true as const, bot: archivedOutcome.bot });
       } catch (err) {
         if (err instanceof BotStoreError) {
@@ -6516,6 +6525,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const targetRunId = resolvedRunId ?? targetCardId;
       const targetEpoch = resolvedPolicyEpoch ?? ticket.policyEpoch;
       if (domainEffect === "estop_engaged") {
+        await deps.runDriver?.handleEstop();
+        await deps.botBrowserManager?.killAll("E_ESTOP");
         deps.broadcaster?.emitEstopChanged({
           active: true,
           estopEpoch: deps.db ? readEstopEpoch(deps.db) : 1,
@@ -6848,5 +6859,118 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       }
       const result = await deps.botPlatform.scanWorkspaceNestedRepos(parsed.data);
       return c.json(result);
+    })
+    .get("/:botId/browser/screenshots/:artifactId", (c) => {
+      const actor = requireReadActor(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.botBrowserManager) {
+        return c.json(
+          { error: { code: "browser_unavailable", message: "Bot browser manager unavailable" } },
+          503,
+        );
+      }
+      const botId = c.req.param("botId");
+      const artifactId = c.req.param("artifactId");
+      try {
+        const png = deps.botBrowserManager.readScreenshotArtifact(botId, artifactId);
+        if (!png) {
+          return c.json(
+            { error: { code: "artifact_not_found", message: "Screenshot artifact not found" } },
+            404,
+          );
+        }
+        return new Response(new Uint8Array(png), {
+          status: 200,
+          headers: {
+            "Content-Type": "image/png",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      } catch (err) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_browser_artifact",
+              message: err instanceof Error ? err.message : "Invalid screenshot artifact",
+            },
+          },
+          400,
+        );
+      }
+    })
+    .post("/:botId/browser/wall/resolve", async (c) => {
+      const actor = requireMutatingActor(c);
+      if (actor instanceof Response) return actor;
+      const botId = c.req.param("botId");
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = z
+        .object({
+          action: z.enum(["finish", "abort"]),
+          runId: z.string().min(1).max(128).optional(),
+        })
+        .strict()
+        .safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_wall_resolution",
+              message: parsed.error.issues[0]?.message ?? "Expected action 'finish' or 'abort'",
+            },
+          },
+          400,
+        );
+      }
+      if (deps.db && hasTable(deps.db, "bots")) {
+        const existingBot = deps.db
+          .prepare("SELECT bot_id FROM bots WHERE bot_id = ?")
+          .get(botId) as { bot_id: string } | undefined;
+        if (!existingBot) {
+          return c.json(
+            { error: { code: "bot_not_found", message: `Bot '${botId}' not found` } },
+            404,
+          );
+        }
+      }
+      await deps.botBrowserManager?.closeBot(botId, `wall_${parsed.data.action}`);
+      const nextRunState = parsed.data.action === "finish" ? "DONE" : "CANCELLED";
+      let updatedRunId: string | null = null;
+      if (deps.db && hasTable(deps.db, "bot_runs")) {
+        const targetRun = parsed.data.runId
+          ? (deps.db
+              .prepare(
+                "SELECT run_id, state FROM bot_runs WHERE run_id = ? AND bot_id = ? AND state IN ('WAITING_HUMAN_WALL', 'NEEDS_YOU')",
+              )
+              .get(parsed.data.runId, botId) as { run_id: string; state: string } | undefined)
+          : (deps.db
+              .prepare(
+                "SELECT run_id, state FROM bot_runs WHERE bot_id = ? AND state IN ('WAITING_HUMAN_WALL', 'NEEDS_YOU') ORDER BY updated_at DESC LIMIT 1",
+              )
+              .get(botId) as { run_id: string; state: string } | undefined);
+        if (targetRun) {
+          const nowMs = Date.now();
+          deps.db
+            .prepare(
+              "UPDATE bot_runs SET state = ?, updated_at = ?, finished_at = ? WHERE run_id = ? AND bot_id = ?",
+            )
+            .run(nextRunState, nowMs, nowMs, targetRun.run_id, botId);
+          updatedRunId = targetRun.run_id;
+          deps.broadcaster?.emitBotStatusChanged({
+            botId,
+            runId: targetRun.run_id,
+            previousState: targetRun.state,
+            state: nextRunState,
+            reason: `human_wall_${parsed.data.action}`,
+          });
+        }
+      }
+      return c.json({
+        ok: true as const,
+        botId,
+        action: parsed.data.action,
+        runId: updatedRunId,
+        runState: updatedRunId ? nextRunState : null,
+      });
     });
 }
