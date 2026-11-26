@@ -393,6 +393,11 @@ export const Settings = z.object({
       progress: AfProgressSettings.prefault({}),
     })
     .prefault({}),
+  mcp: z
+    .object({
+      remoteRegistryHosts: z.array(HttpEndpointHostSchema).default([]),
+    })
+    .prefault({}),
 });
 export type Settings = z.infer<typeof Settings>;
 /** Settings as accepted on input: any subset, defaults fill the rest. */

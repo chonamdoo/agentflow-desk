@@ -57,6 +57,29 @@ data class ActionDescriptor(
 
 @Immutable
 @Serializable
+data class McpInstallSummary(
+    val installId: String,
+    val titleKo: String,
+    val transport: String,
+    val riskTier: String,
+    val pinnedVersion: String,
+    val enabled: Boolean,
+    val targetBotIds: List<String> = emptyList(),
+    val lastTestOk: Boolean? = null,
+    val lastToolCount: Int? = null,
+) {
+    fun isAttached(botId: String): Boolean = enabled && botId in targetBotIds
+
+    val healthLabelKo: String
+        get() = when (lastTestOk) {
+            true -> "정상 · ${lastToolCount ?: 0}도구"
+            false -> "연결 오류"
+            null -> "미점검"
+        }
+}
+
+@Immutable
+@Serializable
 data class ApprovalAmount(
     val minor: Long,
     val currency: String,

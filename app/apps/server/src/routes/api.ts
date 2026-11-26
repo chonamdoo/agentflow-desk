@@ -80,6 +80,7 @@ import { createHarnessProgressRoutes } from "./harness-progress";
 import { createHostRoutes } from "./host";
 import { imageRoutes } from "./images";
 import { inboxRoutes } from "./inbox";
+import { mcpMarketplaceRoutes } from "./mcp-marketplace";
 import { mobileRoutes } from "./mobile";
 import { authRoutes, type NetworkRouteContext, networkRoutes } from "./network";
 import { conflictRoutes, orchestrationRoutes } from "./orchestration";
@@ -479,6 +480,13 @@ export function createApi(ctx: ApiContext) {
       .route("/browser", browserRoutes(s))
       .route("/images", imageRoutes(s))
       .route("/agent-config", agentConfigRoutes(s))
+      .route(
+        "/mcp-marketplace",
+        mcpMarketplaceRoutes({
+          service: s.mcpMarketplace,
+          resolveActor: resolveBotRouteActor,
+        }),
+      )
       .route("/voice", voiceRoutes(s))
       .route("/", speechRoutes(s))
       .route("/sessions", sessionAgentConfigRoutes(s))

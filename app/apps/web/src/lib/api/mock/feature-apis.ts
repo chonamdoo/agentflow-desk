@@ -4,13 +4,20 @@ import {
   type AgentConfigLocator,
   type AnySecretKey,
   type ImageEnginesResponse,
+  type McpMarketplaceInstallView,
   type McpServerEntry,
   PROVIDER_SECRET_KEY_RE,
   type ProviderSecretKey,
   type SecretKey,
 } from "@codeden/contracts";
 import type { CodeDenClient } from "../client";
-import type { AgentConfigApi, ImagesApi, SecretsApi, VoiceApi } from "../feature-apis";
+import type {
+  AgentConfigApi,
+  ImagesApi,
+  McpMarketplaceApi,
+  SecretsApi,
+  VoiceApi,
+} from "../feature-apis";
 import { mockBrowserApi } from "./browser";
 import { configContents, configFiles, mcpServers } from "./fixtures/config";
 import { mockHooksApi } from "./hooks";
@@ -330,13 +337,158 @@ function mockSecrets(): SecretsApi {
   };
 }
 
-type FeatureApis = Pick<CodeDenClient, "browser" | "agentConfig" | "images" | "voice" | "secrets">;
+function mockMcpMarketplace(): McpMarketplaceApi {
+  let installs: McpMarketplaceInstallView[] = [];
+  return {
+    catalog: () =>
+      delay({
+        entries: [],
+        source: "builtin" as const,
+        currentHostKind: "local_mac" as const,
+        remoteUpdatedAt: null,
+      }),
+    installs: () => delay({ installs }),
+    preview: (req) =>
+      delay({
+        intentId: `mcpi-${Date.now()}`,
+        intentHash: "0".repeat(64),
+        expiresAt: Date.now() + 10 * 60_000,
+        catalogId: req.catalogId,
+        installId: req.installId ?? req.catalogId,
+        pinnedVersion: "mock@1.0.0",
+        transport: "stdio" as const,
+        hostCompat: "both" as const,
+        currentHostKind: "local_mac" as const,
+        hostCompatible: true,
+        riskTier: "read_only" as const,
+        defaultActionClasses: ["read_remote_verified"],
+        resolvedSpecWithoutSecrets: { type: "stdio", command: "npx", args: ["-y", req.catalogId] },
+        requiredSecrets: [],
+        targetProviders: req.targetProviders ?? ["claude"],
+        targetBotIds: req.targetBotIds ?? [],
+        policyEpoch: 1,
+      }),
+    previewTest: (req) =>
+      delay({
+        ok: true as const,
+        durationMs: 120,
+        server: { name: req.catalogId, version: "1.0.0" },
+        protocolVersion: "2025-06-18",
+        toolCount: 1,
+        morePages: false,
+        tools: [{ name: `${req.catalogId}_status`, description: "Check status" }],
+      }),
+    install: (req) => {
+      const created: McpMarketplaceInstallView = {
+        installId: req.intentId,
+        catalogId: req.intentId,
+        name: req.intentId,
+        titleKo: req.intentId,
+        publisher: "Mock",
+        trustTier: "verified_official",
+        category: "dev_code",
+        transport: "stdio",
+        riskTier: "read_only",
+        pinnedVersion: "mock@1.0.0",
+        enabled: true,
+        specWithoutSecrets: { type: "stdio", command: "npx", args: ["-y", req.intentId] },
+        vaultRefs: {},
+        targetProviders: req.targetProviders ?? ["claude"],
+        targetBotIds: req.targetBotIds ?? [],
+        toolManifestSha256: null,
+        lastTestOk: null,
+        lastTestError: null,
+        lastToolCount: null,
+        discoveredTools: [],
+        installedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      installs = [created, ...installs.filter((item) => item.installId !== created.installId)];
+      return delay({ install: created });
+    },
+    testInstall: (installId) => {
+      const found: McpMarketplaceInstallView = installs.find(
+        (item) => item.installId === installId,
+      ) ??
+        installs[0] ?? {
+          installId,
+          catalogId: installId,
+          name: installId,
+          titleKo: installId,
+          publisher: "Mock",
+          trustTier: "verified_official",
+          category: "dev_code",
+          transport: "stdio",
+          riskTier: "read_only",
+          pinnedVersion: "mock@1.0.0",
+          enabled: true,
+          specWithoutSecrets: { type: "stdio", command: "npx", args: ["-y", installId] },
+          vaultRefs: {},
+          targetProviders: ["claude"],
+          targetBotIds: [],
+          toolManifestSha256: null,
+          lastTestOk: null,
+          lastTestError: null,
+          lastToolCount: null,
+          discoveredTools: [],
+          installedAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+      return delay({
+        install: found,
+        result: {
+          ok: true as const,
+          durationMs: 90,
+          server: { name: found.name, version: "1.0.0" },
+          protocolVersion: "2025-06-18",
+          toolCount: 1,
+          morePages: false,
+          tools: [{ name: "ping" }],
+        },
+      });
+    },
+    toggleInstall: (installId, patch) => {
+      installs = installs.map((item) =>
+        item.installId === installId
+          ? {
+              ...item,
+              enabled: patch.enabled ?? item.enabled,
+              targetProviders: patch.targetProviders ?? item.targetProviders,
+              targetBotIds: patch.targetBotIds ?? item.targetBotIds,
+            }
+          : item,
+      );
+      const updated = installs.find((item) => item.installId === installId);
+      if (!updated) {
+        return Promise.reject(new Error(`Install not found: ${installId}`));
+      }
+      return delay({ install: updated });
+    },
+    uninstall: (installId) => {
+      installs = installs.filter((item) => item.installId !== installId);
+      return delay({ uninstalled: true as const, installId });
+    },
+    refreshRemote: () =>
+      delay({
+        ok: true,
+        count: 0,
+        source: "builtin" as const,
+        updatedAt: Date.now(),
+      }),
+  };
+}
+
+type FeatureApis = Pick<
+  CodeDenClient,
+  "browser" | "agentConfig" | "mcpMarketplace" | "images" | "voice" | "secrets"
+>;
 
 /** Browser, agent configuration, images, voice and secrets for the mock client. */
 export function mockFeatureApis(world: MockWorld): FeatureApis {
   return {
     browser: mockBrowserApi(),
     agentConfig: mockAgentConfig(world),
+    mcpMarketplace: mockMcpMarketplace(),
     images: mockImages(),
     voice: mockVoice(),
     secrets: mockSecrets(),

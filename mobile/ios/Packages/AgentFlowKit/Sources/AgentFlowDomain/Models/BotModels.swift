@@ -191,3 +191,53 @@ public struct DiffFile: Identifiable, Sendable, Equatable, Hashable {
         self.lines = lines
     }
 }
+
+public struct McpInstallSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let installId: String
+    public let titleKo: String
+    public let transport: String
+    public let riskTier: String
+    public let pinnedVersion: String
+    public let enabled: Bool
+    public let targetBotIds: [String]
+    public let lastTestOk: Bool?
+    public let lastToolCount: Int?
+
+    public var id: String { installId }
+
+    public init(
+        installId: String,
+        titleKo: String,
+        transport: String,
+        riskTier: String,
+        pinnedVersion: String,
+        enabled: Bool,
+        targetBotIds: [String],
+        lastTestOk: Bool? = nil,
+        lastToolCount: Int? = nil
+    ) {
+        self.installId = installId
+        self.titleKo = titleKo
+        self.transport = transport
+        self.riskTier = riskTier
+        self.pinnedVersion = pinnedVersion
+        self.enabled = enabled
+        self.targetBotIds = targetBotIds
+        self.lastTestOk = lastTestOk
+        self.lastToolCount = lastToolCount
+    }
+
+    public func isAttached(toBot botId: String) -> Bool {
+        enabled && targetBotIds.contains(botId)
+    }
+
+    public var healthLabelKo: String {
+        if lastTestOk == true {
+            return "정상 · \(lastToolCount ?? 0)도구"
+        }
+        if lastTestOk == false {
+            return "연결 오류"
+        }
+        return "미점검"
+    }
+}

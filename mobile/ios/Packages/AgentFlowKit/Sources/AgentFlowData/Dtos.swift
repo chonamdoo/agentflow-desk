@@ -611,3 +611,45 @@ enum DtoMapper {
         return (oldStart, newStart)
     }
 }
+
+public struct McpInstallItemDTO: Decodable, Sendable {
+    public let installId: String
+    public let titleKo: String?
+    public let name: String?
+    public let transport: String?
+    public let riskTier: String?
+    public let pinnedVersion: String?
+    public let enabled: Bool?
+    public let targetBotIds: [String]?
+    public let lastTestOk: Bool?
+    public let lastToolCount: Int?
+}
+
+public struct McpInstallsResponseDTO: Decodable, Sendable {
+    public let installs: [McpInstallItemDTO]
+}
+
+public struct McpInstallEnvelopeDTO: Decodable, Sendable {
+    public let install: McpInstallItemDTO
+}
+
+public struct McpInstallToggleRequestDTO: Encodable, Sendable {
+    public let enabled: Bool
+    public let botId: String
+}
+
+extension DtoMapper {
+    static func mapMcpInstall(_ dto: McpInstallItemDTO) -> McpInstallSummary {
+        McpInstallSummary(
+            installId: dto.installId,
+            titleKo: dto.titleKo ?? dto.name ?? dto.installId,
+            transport: dto.transport ?? "stdio",
+            riskTier: dto.riskTier ?? "read_only",
+            pinnedVersion: dto.pinnedVersion ?? "",
+            enabled: dto.enabled ?? false,
+            targetBotIds: dto.targetBotIds ?? [],
+            lastTestOk: dto.lastTestOk,
+            lastToolCount: dto.lastToolCount
+        )
+    }
+}

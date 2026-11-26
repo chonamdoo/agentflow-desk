@@ -48,6 +48,9 @@ import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
+import com.agentflow.mobile.core.network.dto.McpInstallEnvelopeDto
+import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
+import com.agentflow.mobile.core.network.dto.McpInstallsResponseDto
 import com.agentflow.mobile.core.network.dto.QaApproveRequestDto
 import com.agentflow.mobile.core.network.dto.QaAttemptDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
@@ -105,6 +108,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun cancelQaAttempt(requestId: String, platform: String, attempt: Int, body: EmptyJsonBodyDto): Response<QaAttemptDto> = unused()
     override suspend fun rerunQaPlatform(requestId: String, platform: String, body: EmptyJsonBodyDto): Response<QaAttemptDto> = unused()
     override suspend fun downloadQaArtifact(requestId: String, platform: String, attempt: Int, artifactId: String): Response<ResponseBody> = unused()
+    override suspend fun getMcpInstalls(): Response<McpInstallsResponseDto> = unused()
+    override suspend fun toggleMcpInstall(installId: String, request: McpInstallToggleRequestDto): Response<McpInstallEnvelopeDto> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }

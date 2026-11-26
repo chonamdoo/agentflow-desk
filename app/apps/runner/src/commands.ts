@@ -277,6 +277,8 @@ async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Pr
         expandEnv: command.expandEnv,
         stdioEnv: command.stdioEnv,
         timeoutMs: command.timeoutMs,
+        blockLoopback: command.blockLoopback,
+        redactSecrets: command.redactSecrets,
         clientVersion: core.version,
         supervisor: core.supervisor,
       });

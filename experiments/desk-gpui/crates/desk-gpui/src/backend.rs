@@ -12,10 +12,13 @@ use desk_protocol::{
     BotPatchRequest, BotRunSummary, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse,
     ConnectionState, CreateBotRequest, CreateQaRequestBody, DeskClient, DeskConfig, DeskError,
     DeskState, DiffResult, DiffScope, DiscoveredDesk, GenUiBlock, HostMode, HostResumeResponse,
-    HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, PtyBinding,
-    PtyBindingStore, PtyClient, PtyEvent, QaPlatform, QaRequest, RealtimeClient, RealtimeHandle,
-    RealtimeNotice, RuntimeResponse, SessionSnapshot, StartSessionOutcome, StartSessionRequest,
-    ToolCallItemFields, TurnStatus, WalkthroughGraph, WhenBusy, parse_af_abort_outcome,
+    HostStatusResponse, ImportBundleFile, InstallIntentPreview, Item, ItemStatus, McpCatalogEntry,
+    McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
+    McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
+    McpMarketplaceToggleRequest, McpServerTestResult, PtyBinding, PtyBindingStore, PtyClient,
+    PtyEvent, QaPlatform, QaRequest, RealtimeClient, RealtimeHandle, RealtimeNotice,
+    RuntimeResponse, SessionSnapshot, StartSessionOutcome, StartSessionRequest, ToolCallItemFields,
+    TurnStatus, WalkthroughGraph, WhenBusy, parse_af_abort_outcome,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -180,6 +183,21 @@ pub enum BackendMsg {
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
+    OpenMcpMarketplaceInstall {
+        entry: Box<McpCatalogEntry>,
+        existing: Option<Box<McpMarketplaceInstallView>>,
+    },
+    CloseMcpMarketplaceInstall,
+    McpMarketplaceLoaded(
+        Result<(McpMarketplaceCatalogResponse, Vec<McpMarketplaceInstallView>), String>,
+    ),
+    McpMarketplacePreviewLoaded(Result<Box<McpMarketplacePreviewResponse>, String>),
+    McpMarketplacePreviewTestLoaded(Result<Box<McpServerTestResult>, String>),
+    McpMarketplaceInstalled(Result<Box<McpMarketplaceInstallView>, String>),
+    McpMarketplaceActionResult {
+        message: Option<String>,
+        installs: Result<Vec<McpMarketplaceInstallView>, String>,
+    },
 }
 
 pub enum PtyCommand {
@@ -1367,6 +1385,157 @@ impl BackendController {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::QaRequestsLoaded(res)).await;
+        });
+    }
+
+    pub fn refresh_mcp_marketplace(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.get_mcp_marketplace_catalog().await {
+                Ok(catalog) => match client.list_mcp_marketplace_installs().await {
+                    Ok(installs) => Ok((catalog, installs.installs)),
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::McpMarketplaceLoaded(res)).await;
+        });
+    }
+
+    pub fn preview_mcp_marketplace(&self, req: McpMarketplacePreviewRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::McpMarketplacePreviewLoaded(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .preview_mcp_marketplace(&req)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::McpMarketplacePreviewLoaded(res)).await;
+        });
+    }
+
+    pub fn preview_test_mcp_marketplace(&self, req: McpMarketplacePreviewTestRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::McpMarketplacePreviewTestLoaded(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .preview_test_mcp_marketplace(&req)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::McpMarketplacePreviewTestLoaded(res)).await;
+        });
+    }
+
+    pub fn install_mcp_marketplace(&self, req: McpMarketplaceInstallRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::McpMarketplaceInstalled(Err(
+                "Desk 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .install_mcp_marketplace(&req)
+                .await
+                .map(|env| Box::new(env.install))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::McpMarketplaceInstalled(res)).await;
+        });
+    }
+
+    pub fn test_mcp_marketplace_install(&self, install_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let outcome = client.test_mcp_marketplace_install(&install_id).await;
+            let message = match &outcome {
+                Ok(resp) => match &resp.result {
+                    McpServerTestResult::Ok { tool_count, .. } => {
+                        Some(format!("연결 확인됨 ({tool_count}개 도구)"))
+                    }
+                    McpServerTestResult::Err { error, .. } => Some(format!("연결 오류: {error}")),
+                },
+                Err(err) => Some(format!("테스트 실패: {err}")),
+            };
+            let installs = client
+                .list_mcp_marketplace_installs()
+                .await
+                .map(|r| r.installs)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::McpMarketplaceActionResult { message, installs })
+                .await;
+        });
+    }
+
+    pub fn toggle_mcp_marketplace_install(&self, install_id: String, enabled: bool) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let req = McpMarketplaceToggleRequest {
+                enabled: Some(enabled),
+                target_providers: None,
+                target_bot_ids: None,
+                bot_id: None,
+            };
+            let action = client.toggle_mcp_marketplace_install(&install_id, &req).await;
+            let message = match action {
+                Ok(env) => Some(if env.install.enabled {
+                    format!("{} 활성화됨", env.install.title_ko)
+                } else {
+                    format!("{} 비활성화됨", env.install.title_ko)
+                }),
+                Err(err) => Some(format!("상태 변경 실패: {err}")),
+            };
+            let installs = client
+                .list_mcp_marketplace_installs()
+                .await
+                .map(|r| r.installs)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::McpMarketplaceActionResult { message, installs })
+                .await;
+        });
+    }
+
+    pub fn uninstall_mcp_marketplace(&self, install_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let message = match client.uninstall_mcp_marketplace(&install_id).await {
+                Ok(()) => Some("MCP 서버를 제거했습니다.".to_string()),
+                Err(err) => Some(format!("제거 실패: {err}")),
+            };
+            let installs = client
+                .list_mcp_marketplace_installs()
+                .await
+                .map(|r| r.installs)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::McpMarketplaceActionResult { message, installs })
+                .await;
         });
     }
 

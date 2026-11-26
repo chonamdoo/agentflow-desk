@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotChatSendResult
 import com.agentflow.mobile.core.model.BotChatThread
+import com.agentflow.mobile.core.model.McpInstallSummary
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.EvidenceImage
 import com.agentflow.mobile.core.model.GenUiSubmission
@@ -14,6 +15,8 @@ import com.agentflow.mobile.core.network.dto.BotChatMessageDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
+import com.agentflow.mobile.core.network.dto.McpInstallDto
+import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.core.model.BiometricSigning
@@ -295,10 +298,57 @@ class BotChatRepositoryImpl @Inject constructor(
     )
 
     private fun chatFailure(httpCode: Int, code: String?, serverMessage: String?): String = when (code) {
-        "mobile_scope_denied", "mobile_readonly" -> "거부 — 보기만 권한으로는 봇에 메시지를 보낼 수 없습니다"
+        "mobile_scope_denied", "mobile_readonly", "mobile_forbidden" -> "거부 — 보기만 권한으로는 변경할 수 없습니다"
         "E_ESTOP" -> "전체 봇 멈춤 중이라 메시지를 보낼 수 없습니다"
         "bot_not_found" -> "이 봇을 찾을 수 없습니다"
         else -> serverMessage?.takeIf { it.isNotBlank() }
             ?: if (code != null) "메시지를 보내지 못했습니다 (HTTP $httpCode · $code)" else "메시지를 보내지 못했습니다 (HTTP $httpCode)"
     }
+
+    override suspend fun loadMcpInstalls(): Result<List<McpInstallSummary>> = runCatching {
+        hostRepository.requireActiveHost()
+        val response = api.getMcpInstalls()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val error = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                error?.message?.takeIf { it.isNotBlank() }
+                    ?: "MCP 목록을 불러오지 못했습니다 (HTTP ${response.code()})",
+            )
+        }
+        body.installs.map(::mapMcpInstall)
+    }
+
+    override suspend fun toggleBotMcpInstall(
+        installId: String,
+        botId: String,
+        enabled: Boolean,
+    ): Result<McpInstallSummary> = runCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (active.scope == "mobile:readonly") {
+            throw IllegalStateException("읽기 전용 기기에서는 MCP 연결을 바꿀 수 없습니다 (mobile_forbidden)")
+        }
+        val response = api.toggleMcpInstall(
+            installId = installId,
+            request = McpInstallToggleRequestDto(enabled = enabled, botId = botId),
+        )
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val error = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(chatFailure(response.code(), error?.code, error?.message))
+        }
+        mapMcpInstall(body.install)
+    }
+
+    private fun mapMcpInstall(dto: McpInstallDto): McpInstallSummary = McpInstallSummary(
+        installId = dto.installId,
+        titleKo = dto.titleKo.ifBlank { dto.name.ifBlank { dto.installId } },
+        transport = dto.transport,
+        riskTier = dto.riskTier,
+        pinnedVersion = dto.pinnedVersion,
+        enabled = dto.enabled,
+        targetBotIds = dto.targetBotIds,
+        lastTestOk = dto.lastTestOk,
+        lastToolCount = dto.lastToolCount,
+    )
 }

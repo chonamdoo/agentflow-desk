@@ -2357,6 +2357,14 @@ export function BotWorkspace({
                           ))}
                         </ul>
                       )}
+                      <div className="mt-2 flex justify-end">
+                        <a
+                          href="/agents?tab=mcp"
+                          className="text-[11px] font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                        >
+                          MCP 마켓플레이스에서 연결 →
+                        </a>
+                      </div>
                     </div>
                   </div>
                 </details>

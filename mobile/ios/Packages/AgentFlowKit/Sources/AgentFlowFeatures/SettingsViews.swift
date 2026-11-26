@@ -10,6 +10,7 @@ import LocalAuthentication
 public struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let connection: ConnectionStore
+    private let mcpInstalls: [McpInstallSummary]
     private let onOpenQa: (() -> Void)?
     private let onOpenUsage: () -> Void
     private let onOpenIncidents: () -> Void
@@ -29,6 +30,7 @@ public struct SettingsView: View {
 
     public init(
         connection: ConnectionStore,
+        mcpInstalls: [McpInstallSummary] = [],
         onOpenQa: (() -> Void)? = nil,
         onOpenUsage: @escaping () -> Void,
         onOpenIncidents: @escaping () -> Void,
@@ -38,6 +40,7 @@ public struct SettingsView: View {
         onPair: @escaping () -> Void
     ) {
         self.connection = connection
+        self.mcpInstalls = mcpInstalls
         self.onOpenQa = onOpenQa
         self.onOpenUsage = onOpenUsage
         self.onOpenIncidents = onOpenIncidents
@@ -132,6 +135,22 @@ public struct SettingsView: View {
                 navRow("사용량", subtitle: "읽기 전용", action: onOpenUsage, palette: palette)
                 navRow("장애 접수", subtitle: "초안 읽기", action: onOpenIncidents, palette: palette)
                 navRow("모바일 능력 경계", subtitle: "Face ID가 붙으면 열리는 것과 막힌 것", action: onOpenCapabilities, palette: palette)
+
+                if !mcpInstalls.isEmpty {
+                    SectionHeading(text: "연결된 MCP 서버 (읽기 전용)")
+                    group(mcpInstalls.map { install in
+                        AnyView(
+                            valueRow(
+                                install.titleKo,
+                                detail: "\(install.transport) · \(install.pinnedVersion)",
+                                value: install.enabled ? install.healthLabelKo : "비활성",
+                                palette: palette
+                            )
+                        )
+                    }, palette: palette)
+                    Text("새 MCP 설치와 자격 증명 관리는 데스크톱에서만 가능합니다.")
+                        .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                }
 
                 SectionHeading(text: "데스크톱에서만")
                 group(Self.desktopOnly.map { item in

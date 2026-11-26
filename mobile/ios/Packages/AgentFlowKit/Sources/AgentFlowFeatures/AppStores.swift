@@ -256,6 +256,21 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
                     }
+                case .fetchMcpInstalls:
+                    do {
+                        dispatch(.mcpInstallsLoaded(try await botRepo.fetchMcpInstalls()))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.mcpFailed("MCP 연결 목록을 불러오지 못했습니다: \(error.localizedDescription)"))
+                    }
+                case .patchMcpInstall(let installId, let botId, let enabled):
+                    do {
+                        let updated = try await botRepo.toggleBotMcpInstall(installId: installId, botId: botId, enabled: enabled)
+                        dispatch(.mcpToggled(updated))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.mcpFailed(error.localizedDescription))
+                    }
                 }
             }
         }

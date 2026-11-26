@@ -473,6 +473,12 @@ fun AgentFlowAppShell(
                     val onOpenApproval = remember(backStack) {
                         { approvalId: String -> push(AppDestination.Approval(approvalId)) }
                     }
+                    val canToggleMcp = homeState.activeHost?.scope == "mobile:standard"
+                    val onToggleMcp = remember(botLiveViewModel, key.botId) {
+                        { installId: String, enabled: Boolean ->
+                            botLiveViewModel.toggleBotMcpInstall(installId, key.botId, enabled)
+                        }
+                    }
                     BotThreadScreen(
                         bot = bot,
                         live = botLiveState,
@@ -485,6 +491,8 @@ fun AgentFlowAppShell(
                         onSubmitForm = onSubmitForm,
                         onEditChatInput = botLiveViewModel::editChatInput,
                         onSendChatMessage = onSendChatMessage,
+                        canToggleMcp = canToggleMcp,
+                        onToggleMcpInstall = onToggleMcp,
                         onOpenApproval = onOpenApproval,
                         onBack = ::pop,
                     )

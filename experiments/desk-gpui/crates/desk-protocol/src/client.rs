@@ -12,6 +12,12 @@ use crate::config::{
 };
 use crate::error::DeskError;
 use crate::inbox::{DismissInboxResponse, InboxItem, RuntimeResponse};
+use crate::mcp_marketplace::{
+    McpMarketplaceCatalogResponse, McpMarketplaceInstallEnvelope, McpMarketplaceInstallRequest,
+    McpMarketplaceInstallsResponse, McpMarketplacePreviewRequest, McpMarketplacePreviewResponse,
+    McpMarketplacePreviewTestRequest, McpMarketplaceTestInstallResponse,
+    McpMarketplaceToggleRequest, McpServerTestResult,
+};
 use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
 use crate::sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, StartSessionOutcome, StartSessionRequest,
@@ -452,6 +458,115 @@ impl DeskClient {
             }
         }
         Ok(request)
+    }
+
+    pub async fn get_mcp_marketplace_catalog(&self) -> Result<McpMarketplaceCatalogResponse, DeskError> {
+        self.get_json("api/mcp-marketplace/catalog").await
+    }
+
+    pub async fn list_mcp_marketplace_installs(&self) -> Result<McpMarketplaceInstallsResponse, DeskError> {
+        self.get_json("api/mcp-marketplace/installs").await
+    }
+
+    pub async fn preview_mcp_marketplace(
+        &self,
+        req: &McpMarketplacePreviewRequest,
+    ) -> Result<McpMarketplacePreviewResponse, DeskError> {
+        self.post_json("api/mcp-marketplace/preview", req).await
+    }
+
+    pub async fn preview_test_mcp_marketplace(
+        &self,
+        req: &McpMarketplacePreviewTestRequest,
+    ) -> Result<McpServerTestResult, DeskError> {
+        self.post_json("api/mcp-marketplace/preview-test", req).await
+    }
+
+    pub async fn install_mcp_marketplace(
+        &self,
+        req: &McpMarketplaceInstallRequest,
+    ) -> Result<McpMarketplaceInstallEnvelope, DeskError> {
+        self.post_json("api/mcp-marketplace/install", req).await
+    }
+
+    pub async fn test_mcp_marketplace_install(
+        &self,
+        install_id: &str,
+    ) -> Result<McpMarketplaceTestInstallResponse, DeskError> {
+        if install_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "install_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/mcp-marketplace/installs")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(install_id)
+            .push("test");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn toggle_mcp_marketplace_install(
+        &self,
+        install_id: &str,
+        req: &McpMarketplaceToggleRequest,
+    ) -> Result<McpMarketplaceInstallEnvelope, DeskError> {
+        if install_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "install_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/mcp-marketplace/installs")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(install_id);
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn uninstall_mcp_marketplace(&self, install_id: &str) -> Result<(), DeskError> {
+        if install_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "install_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/mcp-marketplace/installs")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(install_id);
+        let response = self
+            .authorized_request(Method::DELETE, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let _: serde_json::Value = decode_json_response(response).await?;
+        Ok(())
+    }
+
+    async fn post_json<B: serde::Serialize + ?Sized, T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, DeskError> {
+        let url = self.config.http_url(path)?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, DeskError> {

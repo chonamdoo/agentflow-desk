@@ -1,7 +1,9 @@
 import { useNavigate } from "@tanstack/react-router";
+import { useState } from "react";
 import { HooksList } from "@/components/agents/hooks-list";
 import { McpServers } from "@/components/agents/mcp-servers";
 import { MemoryEditor, SkillsView, SubagentsView } from "@/components/agents/memory-editor";
+import { McpMarketplaceView } from "@/components/mcp-marketplace/McpMarketplaceView";
 import { DsIcon } from "@/components/ui/design-system";
 import {
   Select,
@@ -30,6 +32,7 @@ function revealTab(el: HTMLButtonElement | null) {
 export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: string | null }) {
   const navigate = useNavigate();
   const { t } = useI18n();
+  const [mcpSubTab, setMcpSubTab] = useState<"marketplace" | "manual">("marketplace");
   const projects = useSnapshotData((s) => s.projects, []);
   // `?project=global` keeps "Global only" selected; no param means the first project.
   const scope =
@@ -102,8 +105,40 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
           {tab === "subagents" && <SubagentsView projectId={scope} />}
           {tab === "mcp" && (
             <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-              <div className="mx-auto max-w-4xl">
-                <McpServers projectId={scope} />
+              <div className="mx-auto flex max-w-4xl flex-col gap-4">
+                <div className="flex items-center gap-2 border-b border-line pb-2">
+                  <button
+                    type="button"
+                    data-testid="agents-mcp-subtab-marketplace"
+                    onClick={() => setMcpSubTab("marketplace")}
+                    className={cn(
+                      "chip cursor-pointer",
+                      mcpSubTab === "marketplace"
+                        ? "border-fg/30 bg-s3 font-semibold text-fg"
+                        : "bg-s2 text-fg3",
+                    )}
+                  >
+                    {t("agents.mcp.subtab.marketplace")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="agents-mcp-subtab-manual"
+                    onClick={() => setMcpSubTab("manual")}
+                    className={cn(
+                      "chip cursor-pointer",
+                      mcpSubTab === "manual"
+                        ? "border-fg/30 bg-s3 font-semibold text-fg"
+                        : "bg-s2 text-fg3",
+                    )}
+                  >
+                    {t("agents.mcp.subtab.manual")}
+                  </button>
+                </div>
+                {mcpSubTab === "marketplace" ? (
+                  <McpMarketplaceView />
+                ) : (
+                  <McpServers projectId={scope} />
+                )}
               </div>
             </div>
           )}

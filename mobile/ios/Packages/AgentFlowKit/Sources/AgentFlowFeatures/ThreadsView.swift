@@ -109,6 +109,11 @@ public struct BotLiveRunView: View {
     private let acceptedSubmissions: [String: String]
     private let failedSubmissions: [String: String]
     private let pendingSubmissions: Set<String>
+    private let mcpInstalls: [McpInstallSummary]
+    private let canToggleMcp: Bool
+    private let mcpBusyInstallIds: Set<String>
+    private let mcpError: String?
+    private let onToggleMcp: ((String, Bool) -> Void)?
     private let onSendPrompt: (String) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
     private let onOpenApproval: (String) -> Void
@@ -129,6 +134,11 @@ public struct BotLiveRunView: View {
         acceptedSubmissions: [String: String] = [:],
         failedSubmissions: [String: String] = [:],
         pendingSubmissions: Set<String> = [],
+        mcpInstalls: [McpInstallSummary] = [],
+        canToggleMcp: Bool = false,
+        mcpBusyInstallIds: Set<String> = [],
+        mcpError: String? = nil,
+        onToggleMcp: ((String, Bool) -> Void)? = nil,
         onSendPrompt: @escaping (String) -> Void,
         onSubmitForm: @escaping (String, [String: String]) -> Void,
         onOpenApproval: @escaping (String) -> Void,
@@ -144,6 +154,11 @@ public struct BotLiveRunView: View {
         self.acceptedSubmissions = acceptedSubmissions
         self.failedSubmissions = failedSubmissions
         self.pendingSubmissions = pendingSubmissions
+        self.mcpInstalls = mcpInstalls
+        self.canToggleMcp = canToggleMcp
+        self.mcpBusyInstallIds = mcpBusyInstallIds
+        self.mcpError = mcpError
+        self.onToggleMcp = onToggleMcp
         self.onSendPrompt = onSendPrompt
         self.onSubmitForm = onSubmitForm
         self.onOpenApproval = onOpenApproval
@@ -269,6 +284,46 @@ public struct BotLiveRunView: View {
                 if hasPendingApproval {
                     Button("대기 중인 확인 보기", action: onOpenApprovals)
                         .buttonStyle(SurfaceSecondaryButtonStyle())
+                }
+
+                if !mcpInstalls.isEmpty || mcpError != nil {
+                    SectionHeading(text: "연결된 MCP 도구")
+                    if let mcpError {
+                        RefusalNoticeBanner(title: "MCP 연결 변경 실패", detail: mcpError)
+                    }
+                    VStack(spacing: AgentFlowSpace.u2) {
+                        ForEach(mcpInstalls) { install in
+                            let attached = install.isAttached(toBot: botId)
+                            let busy = mcpBusyInstallIds.contains(install.installId)
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(install.titleKo)
+                                        .font(AgentFlowFont.ui.weight(.semibold))
+                                        .foregroundStyle(palette.fg)
+                                    Text("\(install.transport) · \(install.healthLabelKo)")
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg3)
+                                }
+                                Spacer(minLength: 0)
+                                Toggle(install.titleKo, isOn: Binding(
+                                    get: { attached },
+                                    set: { next in
+                                        onToggleMcp?(install.installId, next)
+                                    }
+                                ))
+                                .labelsHidden()
+                                .tint(palette.action)
+                                .disabled(!canToggleMcp || busy || onToggleMcp == nil)
+                            }
+                            .padding(AgentFlowSpace.u3)
+                            .agentFlowCard()
+                        }
+                        if !canToggleMcp {
+                            Text("읽기 전용 기기에서는 MCP 연결을 변경할 수 없습니다.")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                        }
+                    }
                 }
 
                 DisclosureGroup(isExpanded: $diagnosticsExpanded) {

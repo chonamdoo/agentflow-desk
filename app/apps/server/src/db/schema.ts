@@ -7,6 +7,7 @@ export * from "./schema-automations";
 export * from "./schema-core";
 export * from "./schema-factory";
 export * from "./schema-github";
+export * from "./schema-mcp-marketplace";
 export * from "./schema-orchestration";
 export * from "./schema-p4";
 export * from "./schema-p5";
