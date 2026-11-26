@@ -148,6 +148,8 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
 
     const threadView = await screen.findByTestId("bot-thread-view");
     expect(within(threadView).getByTestId("bot-run-form")).toBeTruthy();
+    expect(within(threadView).queryByTestId("bot-start-coding-panel")).toBeNull();
+    expect(within(threadView).queryByRole("button", { name: "af 코딩 세션 시작" })).toBeNull();
 
     const runsList = await within(threadView).findByTestId("bot-runs-list");
     await waitFor(() => {
@@ -158,6 +160,13 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     const promptInput = within(threadView).getByTestId(
       "bot-run-prompt-input",
     ) as HTMLTextAreaElement;
+    expect(promptInput.rows).toBeGreaterThanOrEqual(4);
+    expect(promptInput.className).toContain("block");
+    expect(promptInput.className).toContain("w-full");
+    expect(promptInput.className).toContain("min-h-[104px]");
+    expect(promptInput.className).toContain("resize-y");
+    expect(promptInput.parentElement?.className).toContain("relative");
+    expect(promptInput.parentElement?.className).toContain("w-full");
     const submitBtn = within(threadView).getByTestId("bot-run-submit-btn") as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);
 
