@@ -32,8 +32,8 @@ export const RouteSlot = z.enum([
 ]);
 export type RouteSlot = z.infer<typeof RouteSlot>;
 
-/** Execution lane pinned to each `RouteSlot`. */
-export const RouteLane = z.enum(["af_scoped", "session_unscoped", "bot_oneshot"]);
+/** Execution lane pinned to each `RouteSlot`, plus `bot_media` for HTTP media steps. */
+export const RouteLane = z.enum(["af_scoped", "session_unscoped", "bot_oneshot", "bot_media"]);
 export type RouteLane = z.infer<typeof RouteLane>;
 
 /** Immutable mapping from logical `RouteSlot` to its required `RouteLane`. */

@@ -16,6 +16,16 @@ export {
   sha256HexUtf8,
 } from "./af-run-receipt";
 export {
+  type BotMediaStepParams,
+  BotMediaStepParamsSchema,
+  MEDIA_DOWNLOAD_MAX_BYTES,
+  MEDIA_JOB_DEADLINE_MS,
+  type MediaAdapterKind,
+  MediaAdapterKindSchema,
+  type ProviderAdapterId,
+  ProviderAdapterIdSchema,
+} from "./media";
+export {
   type ActionAmount,
   ActionAmountSchema,
   type ActionClass,
@@ -82,6 +92,8 @@ export {
   P45Sha256HexSchema,
   type PolicySnapshot,
   PolicySnapshotSchema,
+  PROVIDER_ADAPTER_ID_RE,
+  PROVIDER_VAULT_REF_RE,
   type ProviderAuthMode,
   ProviderAuthModeSchema,
   type ProviderBinding,
