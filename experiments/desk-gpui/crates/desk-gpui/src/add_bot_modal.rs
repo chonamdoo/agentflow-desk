@@ -10,6 +10,10 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
 };
 
+use crate::bot_import_views::{
+    AddBotImportHandlers, AddBotTab, GalleryImportState, ImportInputMode, render_gallery_tab,
+    render_import_tab,
+};
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::theme::{
@@ -71,6 +75,7 @@ pub enum AddBotModalMode {
     #[default]
     Picker,
     CreateForm,
+    ImportPack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -80,6 +85,25 @@ pub enum AddBotField {
     Name,
     Role,
     LinkUrl,
+    TemplateSearch,
+    ImportUrl,
+    ImportSha256,
+    ImportBundleText,
+}
+
+impl AddBotField {
+    const fn index(self) -> usize {
+        match self {
+            Self::Search => 0,
+            Self::Name => 1,
+            Self::Role => 2,
+            Self::LinkUrl => 3,
+            Self::TemplateSearch => 4,
+            Self::ImportUrl => 5,
+            Self::ImportSha256 => 6,
+            Self::ImportBundleText => 7,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -727,6 +751,8 @@ pub enum PickerSelection {
 #[derive(Debug, Clone)]
 pub struct AddBotModalState {
     pub mode: AddBotModalMode,
+    pub active_tab: AddBotTab,
+    pub import_state: GalleryImportState,
     pub search_composer: ComposerBuffer,
     pub name_composer: ComposerBuffer,
     pub role_composer: ComposerBuffer,
@@ -753,6 +779,8 @@ impl Default for AddBotModalState {
     fn default() -> Self {
         Self {
             mode: AddBotModalMode::Picker,
+            active_tab: AddBotTab::Gallery,
+            import_state: GalleryImportState::default(),
             search_composer: ComposerBuffer::default(),
             name_composer: ComposerBuffer::default(),
             role_composer: ComposerBuffer::default(),
@@ -784,6 +812,10 @@ impl AddBotModalState {
             AddBotField::Name => &self.name_composer,
             AddBotField::Role => &self.role_composer,
             AddBotField::LinkUrl => &self.link_url_composer,
+            AddBotField::TemplateSearch => &self.import_state.search_composer,
+            AddBotField::ImportUrl => &self.import_state.url_composer,
+            AddBotField::ImportSha256 => &self.import_state.sha256_composer,
+            AddBotField::ImportBundleText => &self.import_state.bundle_composer,
         }
     }
 
@@ -793,6 +825,10 @@ impl AddBotModalState {
             AddBotField::Name => &mut self.name_composer,
             AddBotField::Role => &mut self.role_composer,
             AddBotField::LinkUrl => &mut self.link_url_composer,
+            AddBotField::TemplateSearch => &mut self.import_state.search_composer,
+            AddBotField::ImportUrl => &mut self.import_state.url_composer,
+            AddBotField::ImportSha256 => &mut self.import_state.sha256_composer,
+            AddBotField::ImportBundleText => &mut self.import_state.bundle_composer,
         }
     }
 
@@ -1007,6 +1043,8 @@ impl AddBotModalState {
 
     pub fn reset(&mut self) {
         self.mode = AddBotModalMode::Picker;
+        self.active_tab = AddBotTab::Gallery;
+        self.import_state.reset();
         self.search_composer.clear();
         self.name_composer.clear();
         self.role_composer.clear();
@@ -1132,17 +1170,12 @@ pub struct AddBotModal {
     cursor_blink: CursorBlink,
     list_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
-    search_bounds: Option<Bounds<Pixels>>,
-    search_caret_x: Option<Pixels>,
-    name_bounds: Option<Bounds<Pixels>>,
-    name_caret_x: Option<Pixels>,
-    role_bounds: Option<Bounds<Pixels>>,
-    role_caret_x: Option<Pixels>,
-    link_bounds: Option<Bounds<Pixels>>,
-    link_caret_x: Option<Pixels>,
+    field_bounds: [Option<Bounds<Pixels>>; 8],
+    field_caret_x: [Option<Pixels>; 8],
     on_submit: SubmitBotHandler,
     on_close: CloseAddBotHandler,
     on_open_bot: Option<OpenBotHandler>,
+    import_handlers: AddBotImportHandlers,
 }
 
 impl AddBotModal {
@@ -1158,22 +1191,21 @@ impl AddBotModal {
             cursor_blink: CursorBlink::default(),
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
-            search_bounds: None,
-            search_caret_x: None,
-            name_bounds: None,
-            name_caret_x: None,
-            role_bounds: None,
-            role_caret_x: None,
-            link_bounds: None,
-            link_caret_x: None,
+            field_bounds: [None; 8],
+            field_caret_x: [None; 8],
             on_submit,
             on_close,
             on_open_bot: None,
+            import_handlers: AddBotImportHandlers::default(),
         }
     }
 
     pub fn set_on_open_bot(&mut self, handler: OpenBotHandler) {
         self.on_open_bot = Some(handler);
+    }
+
+    pub fn set_import_handlers(&mut self, handlers: AddBotImportHandlers) {
+        self.import_handlers = handlers;
     }
 
     pub fn sync_picker_bots(&mut self, bots: Vec<PickerBotEntry>, cx: &mut Context<Self>) {
@@ -1190,6 +1222,199 @@ impl AddBotModal {
         cx.notify();
     }
 
+    pub(crate) fn update_field_bounds(
+        &mut self,
+        field: AddBotField,
+        bounds: Bounds<Pixels>,
+        caret_x: Pixels,
+    ) {
+        let idx = field.index();
+        self.field_bounds[idx] = Some(bounds);
+        self.field_caret_x[idx] = Some(caret_x);
+    }
+
+    pub(crate) fn trigger_load_templates(&mut self, cx: &mut Context<Self>) {
+        self.state.import_state.loading_templates = true;
+        self.state.import_state.error_message = None;
+        if let Some(cb) = &self.import_handlers.on_load_templates {
+            cb();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_template_preview(
+        &mut self,
+        template_id: String,
+        pack_version: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.import_state.selected_template_id = Some(template_id.clone());
+        self.state.import_state.preview_loading = true;
+        self.state.import_state.error_message = None;
+        if let Some(cb) = &self.import_handlers.on_preview_template {
+            cb(template_id, pack_version);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_import_preview(
+        &mut self,
+        selected_agent_slug: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.active_composer_mut().unmark_text();
+        let slug =
+            selected_agent_slug.or_else(|| self.state.import_state.selected_agent_slug.clone());
+        self.state.import_state.selected_agent_slug = slug.clone();
+        self.state.import_state.preview_loading = true;
+        self.state.import_state.error_message = None;
+        match self.state.import_state.import_mode {
+            ImportInputMode::Link => {
+                let url = self.state.import_state.url_composer.text().trim().to_string();
+                if url.is_empty() {
+                    self.state.import_state.preview_loading = false;
+                    self.state.import_state.error_message =
+                        Some("가져올 링크 URL을 입력해 주세요.".to_string());
+                    cx.notify();
+                    return;
+                }
+                let sha = self
+                    .state
+                    .import_state
+                    .sha256_composer
+                    .text()
+                    .trim()
+                    .to_string();
+                let expected = if sha.is_empty() { None } else { Some(sha) };
+                if let Some(cb) = &self.import_handlers.on_preview_link {
+                    cb(url, expected, slug);
+                }
+            }
+            ImportInputMode::PasteBundle => {
+                let raw = self.state.import_state.bundle_composer.text().to_string();
+                if raw.trim().is_empty() {
+                    self.state.import_state.preview_loading = false;
+                    self.state.import_state.error_message =
+                        Some("YAML 또는 BOT.md 본문을 붙여넣어 주세요.".to_string());
+                    cx.notify();
+                    return;
+                }
+                if let Some(cb) = &self.import_handlers.on_preview_bundle {
+                    cb(raw, None, slug);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_import_commit(&mut self, cx: &mut Context<Self>) {
+        if !self.state.import_state.can_approve() {
+            return;
+        }
+        let Some(outcome) = &self.state.import_state.active_preview else {
+            return;
+        };
+        let preview = outcome.install_preview.clone();
+        let files = outcome.files.clone();
+        let policy_epoch = outcome.policy_epoch;
+        self.state.import_state.committing = true;
+        self.state.import_state.error_message = None;
+        if let Some(cb) = &self.import_handlers.on_commit_import {
+            cb(preview, files, policy_epoch);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn switch_tab(
+        &mut self,
+        tab: AddBotTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_mode = match tab {
+            AddBotTab::Create => AddBotModalMode::CreateForm,
+            AddBotTab::Gallery | AddBotTab::Import => AddBotModalMode::ImportPack,
+        };
+        if self.state.mode == target_mode && self.state.active_tab == tab {
+            return;
+        }
+        self.state.active_composer_mut().unmark_text();
+        self.state.active_tab = tab;
+        self.state.mode = target_mode;
+        self.state.error_message = None;
+        self.state.import_state.error_message = None;
+        self.state.active_field = match tab {
+            AddBotTab::Gallery => AddBotField::TemplateSearch,
+            AddBotTab::Import => match self.state.import_state.import_mode {
+                ImportInputMode::Link => AddBotField::ImportUrl,
+                ImportInputMode::PasteBundle => AddBotField::ImportBundleText,
+            },
+            AddBotTab::Create => AddBotField::Name,
+        };
+        if tab == AddBotTab::Gallery
+            && self.state.import_state.templates.is_empty()
+            && !self.state.import_state.loading_templates
+        {
+            self.trigger_load_templates(cx);
+        }
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    pub(crate) fn render_input_box(
+        &self,
+        field: AddBotField,
+        placeholder: &'static str,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        _cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let composer = match field {
+            AddBotField::Search => &self.state.search_composer,
+            AddBotField::Name => &self.state.name_composer,
+            AddBotField::Role => &self.state.role_composer,
+            AddBotField::LinkUrl => &self.state.link_url_composer,
+            AddBotField::TemplateSearch => &self.state.import_state.search_composer,
+            AddBotField::ImportUrl => &self.state.import_state.url_composer,
+            AddBotField::ImportSha256 => &self.state.import_state.sha256_composer,
+            AddBotField::ImportBundleText => &self.state.import_state.bundle_composer,
+        };
+        let is_active = self.state.active_field == field;
+        div()
+            .id(gpui::SharedString::from(format!("add-bot-field-{field:?}")))
+            .w_full()
+            .flex_shrink_0()
+            .rounded_xl()
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(if is_active && is_focused {
+                palette.active_border()
+            } else {
+                rgba(palette.line2)
+            })
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                _cx.listener(move |this, _, window, cx| {
+                    this.switch_field(field, window, cx);
+                }),
+            )
+            .child(BotFieldInputHook {
+                modal: _cx.entity().clone(),
+                field,
+                palette,
+                placeholder,
+                text: composer.text().to_string(),
+                selected: composer.selected_range(),
+                marked: composer.marked_range(),
+                is_active,
+                modal_focused: caret_visible,
+                pad_x: 12.0,
+                pad_y: 9.0,
+            })
+    }
     fn submit(&mut self, cx: &mut Context<Self>) {
         if self.state.submitting {
             return;
@@ -1208,7 +1433,12 @@ impl AddBotModal {
         }
     }
 
-    fn switch_field(&mut self, target: AddBotField, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn switch_field(
+        &mut self,
+        target: AddBotField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.state.active_field != target {
             self.state.active_composer_mut().unmark_text();
             self.state.active_field = target;
@@ -1246,6 +1476,13 @@ impl AddBotModal {
                     cx.notify();
                     return;
                 }
+                if self.state.mode == AddBotModalMode::ImportPack {
+                    self.state.mode = AddBotModalMode::Picker;
+                    self.state.active_field = AddBotField::Search;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 (self.on_close)();
                 cx.stop_propagation();
                 cx.notify();
@@ -1254,13 +1491,34 @@ impl AddBotModal {
                 if self.state.active_composer().is_composing() {
                     return;
                 }
-                if self.state.mode == AddBotModalMode::CreateForm {
-                    let next = match self.state.active_field {
-                        AddBotField::Name => AddBotField::Role,
-                        _ => AddBotField::Name,
-                    };
-                    self.switch_field(next, window, cx);
-                    cx.stop_propagation();
+                match self.state.mode {
+                    AddBotModalMode::CreateForm => {
+                        let next = match self.state.active_field {
+                            AddBotField::Name => AddBotField::Role,
+                            _ => AddBotField::Name,
+                        };
+                        self.switch_field(next, window, cx);
+                        cx.stop_propagation();
+                    }
+                    AddBotModalMode::ImportPack => {
+                        let next = match self.state.active_tab {
+                            AddBotTab::Create => match self.state.active_field {
+                                AddBotField::Name => AddBotField::Role,
+                                _ => AddBotField::Name,
+                            },
+                            AddBotTab::Import => match self.state.import_state.import_mode {
+                                ImportInputMode::Link => match self.state.active_field {
+                                    AddBotField::ImportUrl => AddBotField::ImportSha256,
+                                    _ => AddBotField::ImportUrl,
+                                },
+                                ImportInputMode::PasteBundle => AddBotField::ImportBundleText,
+                            },
+                            AddBotTab::Gallery => AddBotField::TemplateSearch,
+                        };
+                        self.switch_field(next, window, cx);
+                        cx.stop_propagation();
+                    }
+                    AddBotModalMode::Picker => {}
                 }
             }
             "enter" => {
@@ -1271,6 +1529,11 @@ impl AddBotModal {
                     AddBotModalMode::CreateForm => {
                         self.submit(cx);
                     }
+                    AddBotModalMode::ImportPack => match self.state.active_tab {
+                        AddBotTab::Create => self.submit(cx),
+                        AddBotTab::Import => self.trigger_import_preview(None, cx),
+                        AddBotTab::Gallery => {}
+                    },
                     AddBotModalMode::Picker => {
                         if self.state.link_import_open
                             && self.state.active_field == AddBotField::LinkUrl
@@ -1463,12 +1726,8 @@ impl EntityInputHandler for AddBotModal {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let (bounds, caret_x) = match self.state.active_field {
-            AddBotField::Search => (self.search_bounds, self.search_caret_x),
-            AddBotField::Name => (self.name_bounds, self.name_caret_x),
-            AddBotField::Role => (self.role_bounds, self.role_caret_x),
-            AddBotField::LinkUrl => (self.link_bounds, self.link_caret_x),
-        };
+        let idx = self.state.active_field.index();
+        let (bounds, caret_x) = (self.field_bounds[idx], self.field_caret_x[idx]);
         let base = bounds.unwrap_or(element_bounds);
         let x = caret_x.unwrap_or_else(|| base.left() + px(12.0));
         Some(Bounds::new(
@@ -1487,18 +1746,18 @@ impl EntityInputHandler for AddBotModal {
     }
 }
 
-struct BotFieldInputHook {
-    modal: Entity<AddBotModal>,
-    field: AddBotField,
-    palette: &'static ThemePalette,
-    placeholder: &'static str,
-    text: String,
-    selected: Range<usize>,
-    marked: Option<Range<usize>>,
-    is_active: bool,
-    modal_focused: bool,
-    pad_x: f32,
-    pad_y: f32,
+pub(crate) struct BotFieldInputHook {
+    pub modal: Entity<AddBotModal>,
+    pub field: AddBotField,
+    pub palette: &'static ThemePalette,
+    pub placeholder: &'static str,
+    pub text: String,
+    pub selected: Range<usize>,
+    pub marked: Option<Range<usize>>,
+    pub is_active: bool,
+    pub modal_focused: bool,
+    pub pad_x: f32,
+    pub pad_y: f32,
 }
 
 impl IntoElement for BotFieldInputHook {
@@ -1598,23 +1857,9 @@ impl gpui::Element for BotFieldInputHook {
             self.selected.end.min(self.text.len())
         };
         let caret_x = bounds.left() + px(self.pad_x) + line.x_for_index(cursor_utf8);
-        self.modal.update(cx, |m, _| match self.field {
-            AddBotField::Search => {
-                m.search_bounds = Some(bounds);
-                m.search_caret_x = Some(caret_x);
-            }
-            AddBotField::Name => {
-                m.name_bounds = Some(bounds);
-                m.name_caret_x = Some(caret_x);
-            }
-            AddBotField::Role => {
-                m.role_bounds = Some(bounds);
-                m.role_caret_x = Some(caret_x);
-            }
-            AddBotField::LinkUrl => {
-                m.link_bounds = Some(bounds);
-                m.link_caret_x = Some(caret_x);
-            }
+        let field = self.field;
+        self.modal.update(cx, |m, _| {
+            m.update_field_bounds(field, bounds, caret_x);
         });
         Some(line)
     }
@@ -1697,18 +1942,14 @@ impl AddBotModal {
                     .gap_2()
                     .child(
                         div()
-                            .id("add-bot-from-link-btn")
+                            .id("add-bot-curated-packs-btn")
                             .flex()
                             .items_center()
                             .gap_1p5()
                             .px_2p5()
                             .py_1()
                             .rounded_md()
-                            .bg(if self.state.link_import_open {
-                                rgb(palette.s3)
-                            } else {
-                                rgb(palette.s2)
-                            })
+                            .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
@@ -1717,13 +1958,29 @@ impl AddBotModal {
                             .text_color(rgb(palette.fg2))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.state.link_import_open = !this.state.link_import_open;
-                                this.state.error_message = None;
-                                if this.state.link_import_open {
-                                    this.switch_field(AddBotField::LinkUrl, window, cx);
-                                } else {
-                                    this.switch_field(AddBotField::Search, window, cx);
-                                }
+                                this.switch_tab(AddBotTab::Gallery, window, cx);
+                            }))
+                            .child("큐레이션 팩"),
+                    )
+                    .child(
+                        div()
+                            .id("add-bot-from-link-btn")
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_tab(AddBotTab::Import, window, cx);
                             }))
                             .child(icon_svg(
                                 IconName::ExternalLink,
@@ -3036,7 +3293,7 @@ impl AddBotModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .w(px(620.0))
+            .w(px(680.0))
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -3045,7 +3302,7 @@ impl AddBotModal {
             .p_5()
             .flex()
             .flex_col()
-            .gap_3p5()
+            .gap_3()
             .child(top_highlight_hairline(palette, true))
             .child(
                 div()
@@ -3361,7 +3618,7 @@ impl AddBotModal {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.submit(cx);
                                 }))
                                 .child(if submitting {
@@ -3370,6 +3627,225 @@ impl AddBotModal {
                                     "만들기"
                                 }),
                         ),
+                ),
+        )
+    }
+
+    fn render_import_pack_view(
+        &self,
+        is_focused: bool,
+        caret_visible: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let active_tab = self.state.active_tab;
+        let submitting = self.state.import_state.committing;
+        let can_approve = self.state.import_state.can_approve();
+        let on_close_header = self.on_close.clone();
+        let (action_bg, action_fg) = primary_action_style(palette, can_approve);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+        let mut tab_bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line));
+        for tab in AddBotTab::ALL {
+            let is_tab_active = active_tab == tab;
+            tab_bar = tab_bar.child(
+                div()
+                    .id(gpui::SharedString::from(format!("add-bot-tab-{tab:?}")))
+                    .flex_1()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(radius::SM))
+                    .bg(if is_tab_active {
+                        rgb(palette.s2)
+                    } else {
+                        rgba(0x0000_0000)
+                    })
+                    .border_1()
+                    .border_color(if is_tab_active {
+                        rgba(palette.line2)
+                    } else {
+                        rgba(0x0000_0000)
+                    })
+                    .text_xs()
+                    .font_weight(if is_tab_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_tab_active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_tab(tab, window, cx);
+                    }))
+                    .child(tab.label()),
+            );
+        }
+
+        let mut card = div()
+            .id("add-bot-import-modal")
+            .relative()
+            .overflow_hidden()
+            .key_context("AddBotModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .w(px(720.0))
+            .rounded(px(radius::XXL))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .shadow(palette.lift_3())
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(top_highlight_hairline(palette, true))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("봇 가져오기 · 큐레이션 팩"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("import-back-picker")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.state.mode = AddBotModalMode::Picker;
+                                        this.switch_field(AddBotField::Search, window, cx);
+                                    }))
+                                    .child("봇 고르기"),
+                            )
+                            .child(
+                                div()
+                                    .id("add-bot-import-close")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_xs()
+                                    .text_color(rgb(palette.fg3))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, _| on_close_header())
+                                    .child("✕"),
+                            ),
+                    ),
+            )
+            .child(tab_bar);
+
+        match active_tab {
+            AddBotTab::Gallery => {
+                card = card.child(render_gallery_tab(
+                    self,
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                ));
+            }
+            AddBotTab::Import => {
+                card = card.child(render_import_tab(
+                    self,
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                ));
+            }
+            AddBotTab::Create => {}
+        }
+
+        if let Some(err) = &self.state.import_state.error_message {
+            card = card.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_xs()
+                    .text_color(danger_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        let footer_hint = match active_tab {
+            AddBotTab::Import => "안전 미리보기 후 차단 항목이 없을 때만 승인할 수 있습니다",
+            AddBotTab::Gallery | AddBotTab::Create => {
+                "카드를 선택하면 읽기 전용 안전 요약이 표시됩니다 · Esc 돌아가기"
+            }
+        };
+
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .pt_2()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg4))
+                        .child(footer_hint),
+                )
+                .child(
+                    div()
+                        .id("add-bot-import-approve")
+                        .px_3p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .bg(action_bg)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(action_fg)
+                        .when(can_approve, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_import_commit(cx);
+                            }))
+                        })
+                        .child(if submitting { "설치 중…" } else { "승인" }),
                 ),
         )
     }
@@ -3427,7 +3903,10 @@ fn render_bundle_row(
 impl Render for AddBotModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
-        let submitting = self.state.submitting;
+        let submitting = match self.state.mode {
+            AddBotModalMode::ImportPack => self.state.import_state.committing,
+            AddBotModalMode::Picker | AddBotModalMode::CreateForm => self.state.submitting,
+        };
         let caret_visible = CursorBlink::sync(
             self,
             |v| &mut v.cursor_blink,
@@ -3438,6 +3917,9 @@ impl Render for AddBotModal {
         match self.state.mode {
             AddBotModalMode::Picker => self.render_picker_view(caret_visible, palette, cx),
             AddBotModalMode::CreateForm => self.render_create_form(caret_visible, palette, cx),
+            AddBotModalMode::ImportPack => {
+                self.render_import_pack_view(is_focused, caret_visible, palette, cx)
+            }
         }
     }
 }

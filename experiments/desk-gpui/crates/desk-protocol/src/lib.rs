@@ -55,11 +55,19 @@ pub use bot_guard::{
 };
 pub use bots::{
     BotApprovalAction, BotApprovalCard, BotApprovalDescriptor, BotApprovalExecuteRequest,
-    BotCapability, BotChatMessage, BotChatSendRequest, BotChatSendResponse, BotChatWorkRef,
-    BotDeliverableSummary, BotDetail, BotEphemeralSession, BotGuard, BotMemoryNote,
+    BotBundlePreviewRequest, BotCapability, BotChatMessage, BotChatSendRequest,
+    BotChatSendResponse, BotChatWorkRef, BotDeliverableSummary, BotDetail, BotEphemeralSession,
+    BotGuard, BotImportPreviewMeta, BotImportPreviewResponse, BotLinkPreviewRequest, BotMemoryNote,
     BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunRequest,
-    BotRunSummary, BotSummary, BotUsageSummary, BotVaultCredentialRef, BotsStatus,
-    CreateBotRequest, WalkthroughEdge, WalkthroughGraph, WalkthroughNode, WalkthroughResponse,
+    BotRunSummary, BotSummary, BotTemplateBundledSkill, BotTemplateCategory,
+    BotTemplateIntegration, BotTemplateListing, BotTemplatePreviewRequest,
+    BotTemplatePreviewResponse, BotTemplateTrigger, BotTemplatesResponse, BotUsageSummary,
+    BotVaultCredentialRef, BotsStatus, CommitPackInstallRequest, CommitPackInstallResponse,
+    CreateBotRequest, CreateInstallApprovalRequest, ForcedInstallDefaults, ImportBundleFile,
+    InstallApprovalApproveResponse, InstallApprovalCreateResponse, InstallApprovalRecord,
+    InstallIntentPreview, InstallLossReport, InstallPackPreviewPayload, InstallPreviewFinding,
+    McpSlotMapping, SplitAgentPreview, WalkthroughEdge, WalkthroughGraph, WalkthroughNode,
+    WalkthroughResponse,
 };
 pub use client::DeskClient;
 pub use config::{AuthCredential, DeskConfig, SessionGate};

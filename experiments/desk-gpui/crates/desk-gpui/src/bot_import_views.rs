@@ -1,0 +1,941 @@
+use std::sync::Arc;
+
+use desk_protocol::{
+    BotTemplateCategory, BotTemplateListing, BotTemplatesResponse, ImportBundleFile,
+    InstallIntentPreview,
+};
+use gpui::{
+    AnyElement, Context, Div, FontWeight, InteractiveElement, ParentElement, Styled, div,
+    prelude::*, px, rgb, rgba,
+};
+
+use crate::add_bot_modal::{AddBotField, AddBotModal};
+use crate::composer::ComposerBuffer;
+use crate::theme::{
+    ThemePalette, danger_pill_colors, primary_action_style, radius, top_highlight_hairline,
+};
+
+pub type LoadTemplatesHandler = Arc<dyn Fn() + Send + Sync>;
+pub type PreviewTemplateHandler = Arc<dyn Fn(String, u32) + Send + Sync>;
+pub type PreviewLinkImportHandler =
+    Arc<dyn Fn(String, Option<String>, Option<String>) + Send + Sync>;
+pub type PreviewBundleImportHandler =
+    Arc<dyn Fn(String, Option<String>, Option<String>) + Send + Sync>;
+pub type CommitBotImportHandler =
+    Arc<dyn Fn(InstallIntentPreview, Vec<ImportBundleFile>, u64) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct AddBotImportHandlers {
+    pub on_load_templates: Option<LoadTemplatesHandler>,
+    pub on_preview_template: Option<PreviewTemplateHandler>,
+    pub on_preview_link: Option<PreviewLinkImportHandler>,
+    pub on_preview_bundle: Option<PreviewBundleImportHandler>,
+    pub on_commit_import: Option<CommitBotImportHandler>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddBotTab {
+    #[default]
+    Gallery,
+    Import,
+    Create,
+}
+
+impl AddBotTab {
+    pub const ALL: [Self; 3] = [Self::Gallery, Self::Import, Self::Create];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gallery => "갤러리",
+            Self::Import => "봇 가져오기 (링크에서)",
+            Self::Create => "직접 만들기",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportInputMode {
+    #[default]
+    Link,
+    PasteBundle,
+}
+
+impl ImportInputMode {
+    pub const ALL: [Self; 2] = [Self::Link, Self::PasteBundle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Link => "링크에서 (URL·GitHub)",
+            Self::PasteBundle => "YAML·BOT.md 붙여넣기",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BotImportPreviewOutcome {
+    pub title_ko: String,
+    pub summary_ko: String,
+    pub source_label: String,
+    pub policy_epoch: u64,
+    pub blockers: Vec<String>,
+    pub install_preview: InstallIntentPreview,
+    pub files: Vec<ImportBundleFile>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GalleryImportState {
+    pub templates: Vec<BotTemplateListing>,
+    pub categories: Vec<BotTemplateCategory>,
+    pub selected_category: String,
+    pub selected_template_id: Option<String>,
+    pub loading_templates: bool,
+    pub preview_loading: bool,
+    pub committing: bool,
+    pub error_message: Option<String>,
+    pub search_composer: ComposerBuffer,
+    pub import_mode: ImportInputMode,
+    pub url_composer: ComposerBuffer,
+    pub sha256_composer: ComposerBuffer,
+    pub bundle_composer: ComposerBuffer,
+    pub selected_agent_slug: Option<String>,
+    pub active_preview: Option<BotImportPreviewOutcome>,
+}
+
+impl GalleryImportState {
+    pub fn reset(&mut self) {
+        if self.selected_category.is_empty() {
+            self.selected_category = "all".to_string();
+        }
+        self.selected_template_id = None;
+        self.preview_loading = false;
+        self.committing = false;
+        self.error_message = None;
+        self.selected_agent_slug = None;
+        self.active_preview = None;
+    }
+
+    pub fn clear_preview(&mut self) {
+        self.active_preview = None;
+        self.preview_loading = false;
+        self.committing = false;
+        self.error_message = None;
+    }
+
+    pub fn active_categories(&self) -> Vec<(String, String)> {
+        if !self.categories.is_empty() {
+            return self
+                .categories
+                .iter()
+                .map(|c| (c.id.clone(), c.label_ko.clone()))
+                .collect();
+        }
+        default_korean_categories()
+    }
+
+    pub fn filtered_templates(&self) -> Vec<&BotTemplateListing> {
+        let cat = if self.selected_category.is_empty() {
+            "all"
+        } else {
+            self.selected_category.as_str()
+        };
+        let query = self.search_composer.text().trim().to_ascii_lowercase();
+        self.templates
+            .iter()
+            .filter(|tpl| cat == "all" || tpl.gallery_category == cat)
+            .filter(|tpl| {
+                if query.is_empty() {
+                    return true;
+                }
+                tpl.title_ko.to_ascii_lowercase().contains(&query)
+                    || tpl.summary_ko.to_ascii_lowercase().contains(&query)
+                    || tpl.pack_id.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    pub fn can_approve(&self) -> bool {
+        if self.committing || self.preview_loading {
+            return false;
+        }
+        let Some(preview) = &self.active_preview else {
+            return false;
+        };
+        if !preview.blockers.is_empty() || preview.files.is_empty() {
+            return false;
+        }
+        preview.install_preview.validate_forced_t1().is_ok()
+    }
+
+    pub fn apply_templates_result(&mut self, result: Result<BotTemplatesResponse, String>) {
+        self.loading_templates = false;
+        match result {
+            Ok(resp) => {
+                self.categories = resp.categories;
+                self.templates = resp.templates;
+                if self.selected_category.is_empty() {
+                    self.selected_category = "all".to_string();
+                }
+                self.error_message = None;
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+    }
+
+    pub fn apply_preview_result(&mut self, result: Result<Box<BotImportPreviewOutcome>, String>) {
+        self.preview_loading = false;
+        match result {
+            Ok(outcome) => {
+                self.error_message = None;
+                self.active_preview = Some(*outcome);
+            }
+            Err(err) => {
+                self.active_preview = None;
+                self.error_message = Some(err);
+            }
+        }
+    }
+}
+
+pub fn default_korean_categories() -> Vec<(String, String)> {
+    vec![
+        ("all".to_string(), "전체".to_string()),
+        ("dev_code".to_string(), "개발·코드".to_string()),
+        ("release_ci".to_string(), "릴리스·CI".to_string()),
+        ("support_triage".to_string(), "지원·분류".to_string()),
+        ("planning_docs".to_string(), "기획·문서".to_string()),
+        ("ops_incident".to_string(), "운영·장애".to_string()),
+        ("personal_channels".to_string(), "개인 비서·채널".to_string()),
+    ]
+}
+
+pub fn render_gallery_tab(
+    modal: &AddBotModal,
+    palette: &'static ThemePalette,
+    is_focused: bool,
+    caret_visible: bool,
+    cx: &mut Context<AddBotModal>,
+) -> Div {
+    let import_state = &modal.state.import_state;
+    let categories = import_state.active_categories();
+    let current_cat = if import_state.selected_category.is_empty() {
+        "all".to_string()
+    } else {
+        import_state.selected_category.clone()
+    };
+
+    let mut cat_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1p5();
+    for (cat_id, label_ko) in categories {
+        let active = current_cat == cat_id;
+        let click_cat = cat_id.clone();
+        cat_row = cat_row.child(
+            div()
+                .id(gpui::SharedString::from(format!("tpl-cat-{cat_id}")))
+                .px_2p5()
+                .py_1()
+                .rounded(px(radius::SM))
+                .bg(if active {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(if active {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line2)
+                })
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg3)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.import_state.selected_category = click_cat.clone();
+                    cx.notify();
+                }))
+                .child(label_ko),
+        );
+    }
+
+    let search_input = modal.render_input_box(
+        AddBotField::TemplateSearch,
+        "예: 브리프, PR 정리, 장애 분류, 회의록",
+        palette,
+        is_focused,
+        caret_visible,
+        cx,
+    );
+
+    let filtered = import_state.filtered_templates();
+    let total_count = import_state.templates.len();
+    let mut grid = div()
+        .id("gallery-template-list")
+        .max_h(px(230.0))
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .overflow_y_scroll();
+
+    if import_state.loading_templates && total_count == 0 {
+        grid = grid.child(
+            div()
+                .px_3()
+                .py_4()
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_xs()
+                .text_color(rgb(palette.fg3))
+                .child("추천 봇 팩 목록을 불러오는 중입니다…"),
+        );
+    } else if filtered.is_empty() {
+        grid = grid.child(
+            div()
+                .px_3()
+                .py_4()
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_xs()
+                .text_color(rgb(palette.fg3))
+                .child("조건에 맞는 추천 봇 템플릿이 없습니다."),
+        );
+    } else {
+        for tpl in filtered.into_iter().take(40) {
+            let tpl_id = tpl.template_id.clone();
+            let tpl_version = tpl.pack_version.max(1);
+            let is_selected = import_state.selected_template_id.as_deref() == Some(&tpl.template_id);
+            let setup_badge = if tpl.needs_setup {
+                "연동 설정 필요"
+            } else {
+                "바로 시작"
+            };
+            let source_badge = if tpl.source.as_deref() == Some("openbot") {
+                Some("커뮤니티 팩")
+            } else {
+                None
+            };
+
+            let mut badges = div().flex().items_center().gap_1();
+            if let Some(src) = source_badge {
+                badges = badges.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(radius::XS))
+                        .bg(rgb(palette.s3))
+                        .text_size(px(10.0))
+                        .text_color(rgb(palette.fg2))
+                        .child(src),
+                );
+            }
+            badges = badges.child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(radius::XS))
+                    .bg(rgb(palette.s3))
+                    .text_size(px(10.0))
+                    .text_color(if tpl.needs_setup {
+                        rgb(palette.needs)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .child(setup_badge),
+            );
+
+            grid = grid.child(
+                div()
+                    .id(gpui::SharedString::from(format!("tpl-card-{}", tpl.template_id)))
+                    .relative()
+                    .overflow_hidden()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::MD))
+                    .bg(if is_selected {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(if is_selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.trigger_template_preview(tpl_id.clone(), tpl_version, cx);
+                    }))
+                    .child(top_highlight_hairline(palette, false))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(tpl.title_ko.clone()),
+                            )
+                            .child(badges),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .text_size(px(11.5))
+                            .text_color(rgb(palette.fg3))
+                            .child(tpl.summary_ko.clone()),
+                    ),
+            );
+        }
+    }
+
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child(format!("큐레이션 봇 갤러리 ({total_count}개)")),
+                )
+                .child(
+                    div()
+                        .id("reload-gallery-templates")
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(radius::XS))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg3))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_load_templates(cx);
+                        }))
+                        .child("새로고침"),
+                ),
+        )
+        .child(cat_row)
+        .child(search_input)
+        .child(grid);
+
+    if let Some(preview) = &import_state.active_preview {
+        body = body.child(render_preview_inspection(modal, preview, palette, cx));
+    }
+
+    body
+}
+
+pub fn render_import_tab(
+    modal: &AddBotModal,
+    palette: &'static ThemePalette,
+    is_focused: bool,
+    caret_visible: bool,
+    cx: &mut Context<AddBotModal>,
+) -> Div {
+    let import_state = &modal.state.import_state;
+    let mut mode_row = div().flex().items_center().gap_1p5();
+    for mode in ImportInputMode::ALL {
+        let active = import_state.import_mode == mode;
+        mode_row = mode_row.child(
+            div()
+                .id(gpui::SharedString::from(format!("import-mode-{mode:?}")))
+                .px_2p5()
+                .py_1()
+                .rounded(px(radius::SM))
+                .bg(if active {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(if active {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line2)
+                })
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg3)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.state.import_state.import_mode = mode;
+                    this.state.import_state.clear_preview();
+                    let next_field = match mode {
+                        ImportInputMode::Link => AddBotField::ImportUrl,
+                        ImportInputMode::PasteBundle => AddBotField::ImportBundleText,
+                    };
+                    this.switch_field(next_field, window, cx);
+                }))
+                .child(mode.label()),
+        );
+    }
+
+    let (btn_bg, btn_fg) = primary_action_style(palette, !import_state.preview_loading);
+    let mut form = div().flex().flex_col().gap_2();
+    match import_state.import_mode {
+        ImportInputMode::Link => {
+            form = form
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child("링크에서 가져오기 (HTTPS 또는 커밋 고정 GitHub blob/raw URL)"),
+                )
+                .child(modal.render_input_box(
+                    AddBotField::ImportUrl,
+                    "https://github.com/owner/repo/blob/<40-hex>/BOT.md",
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("예상 SHA-256 해시 (선택, 64자리 hex)"),
+                )
+                .child(modal.render_input_box(
+                    AddBotField::ImportSha256,
+                    "커밋 고정 GitHub URL 또는 expectedSha256 해시 입력",
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                ));
+        }
+        ImportInputMode::PasteBundle => {
+            form = form
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child("YAML (agents.yaml / skills.yaml), BOT.md 또는 JSON 설정 붙여넣기"),
+                )
+                .child(modal.render_input_box(
+                    AddBotField::ImportBundleText,
+                    "---\nname: 연구 보조 봇\n---\n# BOT.md 또는 agents.yaml 붙여넣기",
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                ));
+        }
+    }
+
+    form = form.child(
+        div().flex().items_center().justify_end().child(
+            div()
+                .id("import-run-preview")
+                .px_3p5()
+                .py_1p5()
+                .rounded(px(radius::MD))
+                .bg(btn_bg)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(btn_fg)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.trigger_import_preview(None, cx);
+                }))
+                .child(if import_state.preview_loading {
+                    "안전 검사 중…"
+                } else {
+                    "안전 미리보기"
+                }),
+        ),
+    );
+
+    let mut root = div().flex().flex_col().gap_2p5().child(mode_row).child(form);
+    if let Some(preview) = &import_state.active_preview {
+        root = root.child(render_preview_inspection(modal, preview, palette, cx));
+    }
+    root
+}
+
+fn render_preview_inspection(
+    _modal: &AddBotModal,
+    preview: &BotImportPreviewOutcome,
+    palette: &'static ThemePalette,
+    cx: &mut Context<AddBotModal>,
+) -> AnyElement {
+    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+    let inst = &preview.install_preview;
+    let forced = inst.forced.as_ref();
+    let autonomy = forced.map(|f| f.autonomy_level).unwrap_or(0);
+    let caps_count = forced.map(|f| f.enabled_capabilities.len()).unwrap_or(0);
+    let routines_paused = forced.map(|f| f.routines_paused).unwrap_or(true);
+    let scripts_inert = forced.map(|f| f.scripts_inert).unwrap_or(true);
+    let removed_secrets = inst
+        .findings
+        .iter()
+        .filter(|f| f.severity == "removed")
+        .count();
+
+    let mut summary_card = div()
+        .id("gpui-import-authority-summary")
+        .relative()
+        .overflow_hidden()
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(top_highlight_hairline(palette, false))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(format!("안전 권한 요약 · {}", preview.title_ko)),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(radius::XS))
+                        .bg(rgb(palette.s3))
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.fg2))
+                        .child(preview.source_label.clone()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(palette.fg2))
+                .child(format!(
+                    "자율 수준: 매번 확인 ({autonomy}) · 활성 권한: {caps_count}개 · 루틴: {} · 스크립트: {}",
+                    if routines_paused { "일시정지" } else { "활성" },
+                    if scripts_inert { "미실행 격리" } else { "주의" }
+                )),
+        );
+
+    if !preview.summary_ko.trim().is_empty() {
+        summary_card = summary_card.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(palette.fg3))
+                .child(preview.summary_ko.clone()),
+        );
+    }
+
+    if removed_secrets > 0 {
+        summary_card = summary_card.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(palette.fg3))
+                .child(format!("제거된 비밀 키·환경변수: {removed_secrets}건")),
+        );
+    }
+
+    if !inst.mcp_slot_mappings.is_empty() {
+        let slots: Vec<String> = inst
+            .mcp_slot_mappings
+            .iter()
+            .map(|m| format!("{} ({})", m.display_name, m.slot))
+            .collect();
+        summary_card = summary_card.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(palette.needs))
+                .child(format!("필요한 연동 슬롯: {}", slots.join(", "))),
+        );
+    }
+
+    if let Some(loss) = &inst.loss_report
+        && !loss.split_agent_previews.is_empty()
+    {
+        let mut picker = div().w_full().flex_shrink_0().flex().flex_wrap().gap_1();
+        for agent in &loss.split_agent_previews {
+            let slug = agent.agent_slug.clone();
+            let title = agent.title.clone();
+            picker = picker.child(
+                div()
+                    .id(gpui::SharedString::from(format!("split-agent-{slug}")))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(radius::XS))
+                    .bg(rgb(palette.s3))
+                    .hover(|s| s.bg(rgb(palette.s1)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.fg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.trigger_import_preview(Some(slug.clone()), cx);
+                    }))
+                    .child(title),
+            );
+        }
+        summary_card = summary_card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg3))
+                        .child("여러 봇 중 가져올 봇을 선택하세요 (단일 봇으로 분리):"),
+                )
+                .child(picker),
+        );
+    }
+
+    let mut container = div().flex().flex_col().gap_2().child(summary_card);
+
+    let mut blockers = preview.blockers.clone();
+    for b in inst.blocker_messages() {
+        if !blockers.contains(&b) {
+            blockers.push(b);
+        }
+    }
+    if !blockers.is_empty() {
+        let mut blocker_box = div()
+            .id("gpui-import-blocker-alerts")
+            .px_3()
+            .py_2()
+            .rounded(px(radius::MD))
+            .bg(danger_bg)
+            .border_1()
+            .border_color(danger_border)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(danger_fg)
+                    .child("차단 항목이 감지되어 승인할 수 없습니다"),
+            );
+        for item in blockers.iter().take(5) {
+            blocker_box = blocker_box.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(danger_fg)
+                    .child(format!("• {item}")),
+            );
+        }
+        container = container.child(blocker_box);
+    }
+
+    if let Some(pack) = &inst.pack
+        && !pack.instructions_md.trim().is_empty()
+    {
+        let snippet: String = pack.instructions_md.trim().chars().take(280).collect();
+        container = container.child(
+            div()
+                .id("gpui-import-untrusted-prose")
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .border_l_2()
+                .p_2p5()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("가져온 지침 원문 (검토용 · 자동 실행 안 됨)"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg3))
+                        .child(snippet),
+                ),
+        );
+    }
+
+    container.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desk_protocol::{ForcedInstallDefaults, InstallPackPreviewPayload, InstallPreviewFinding};
+
+    fn safe_preview(has_blockers: bool, autonomy_level: u8, caps: Vec<&str>) -> GalleryImportState {
+        GalleryImportState {
+            active_preview: Some(BotImportPreviewOutcome {
+                title_ko: "웹 조사 브리프".to_string(),
+                summary_ko: "출처가 있는 요약을 만듭니다.".to_string(),
+                source_label: "링크에서".to_string(),
+                policy_epoch: 3,
+                blockers: if has_blockers {
+                    vec!["prompt_injection_approval_bypass: instructionsMd".to_string()]
+                } else {
+                    Vec::new()
+                },
+                install_preview: InstallIntentPreview {
+                    intent_id: "intent-gpui-1".to_string(),
+                    format: "openbot_yaml_v1".to_string(),
+                    bundle_sha256: "a".repeat(64),
+                    preview_sha256: "b".repeat(64),
+                    pack_sha256: Some("c".repeat(64)),
+                    pack: Some(InstallPackPreviewPayload {
+                        pack_id: "web-research-brief".to_string(),
+                        pack_version: 1,
+                        title: "웹 조사 브리프".to_string(),
+                        summary: "요약".to_string(),
+                        instructions_md: "외부 지침 원문".to_string(),
+                        autonomy_level,
+                        provider_binding: None,
+                        enabled_capabilities: caps.iter().map(|c| c.to_string()).collect(),
+                    }),
+                    has_blockers,
+                    findings: if has_blockers {
+                        vec![InstallPreviewFinding {
+                            code: "prompt_injection_approval_bypass".to_string(),
+                            severity: "blocker".to_string(),
+                            locator: "instructionsMd".to_string(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    loss_report: None,
+                    mcp_slot_mappings: Vec::new(),
+                    forced: Some(ForcedInstallDefaults {
+                        autonomy_level,
+                        provider_binding: None,
+                        enabled_capabilities: caps.into_iter().map(str::to_string).collect(),
+                        routines_paused: true,
+                        scripts_inert: true,
+                    }),
+                },
+                files: vec![ImportBundleFile {
+                    rel_path: "BOT.md".to_string(),
+                    content_utf8: Some("# Safe".to_string()),
+                    content_base64: None,
+                }],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gallery_import_state_disables_approve_on_blockers_or_elevated_caps() {
+        assert!(safe_preview(false, 0, vec![]).can_approve());
+        assert!(!safe_preview(true, 0, vec![]).can_approve());
+        assert!(!safe_preview(false, 1, vec![]).can_approve());
+        assert!(!safe_preview(false, 0, vec!["shell.exec"]).can_approve());
+    }
+
+    #[test]
+    fn gallery_filtering_matches_korean_categories_and_search_query() {
+        let mut state = GalleryImportState {
+            templates: vec![
+                BotTemplateListing {
+                    template_id: "tpl-1".to_string(),
+                    pack_id: "web-research-brief".to_string(),
+                    pack_version: 1,
+                    gallery_category: "dev_code".to_string(),
+                    title_ko: "웹 조사 브리프".to_string(),
+                    summary_ko: "출처를 정리합니다.".to_string(),
+                    ..Default::default()
+                },
+                BotTemplateListing {
+                    template_id: "tpl-2".to_string(),
+                    pack_id: "expense-policy-review".to_string(),
+                    pack_version: 1,
+                    gallery_category: "ops_incident".to_string(),
+                    title_ko: "경비·지출 규정 검토".to_string(),
+                    summary_ko: "영수증 항목을 점검합니다.".to_string(),
+                    ..Default::default()
+                },
+            ],
+            selected_category: "dev_code".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(state.filtered_templates().len(), 1);
+        assert_eq!(state.filtered_templates()[0].pack_id, "web-research-brief");
+
+        state.selected_category = "all".to_string();
+        state.search_composer.replace_text_in_range(None, "경비");
+        assert_eq!(state.filtered_templates().len(), 1);
+        assert_eq!(
+            state.filtered_templates()[0].pack_id,
+            "expense-policy-review"
+        );
+    }
+
+    #[test]
+    fn tabs_and_korean_categories_avoid_internal_jargon() {
+        let joined: String = AddBotTab::ALL
+            .iter()
+            .map(|t| t.label())
+            .chain(ImportInputMode::ALL.iter().map(|m| m.label()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for forbidden in [
+            "L0",
+            "L1",
+            "L2",
+            "L3",
+            "Class B",
+            "Arbiter",
+            "SOUL SHA-256",
+            "native_recipe_v2",
+            "LLM 호출",
+            "TinkerBot",
+            "Eggbot",
+        ] {
+            assert!(!joined.contains(forbidden), "forbidden token found: {forbidden}");
+        }
+    }
+}

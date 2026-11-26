@@ -13,6 +13,7 @@ import {
   InstallIntentPreviewSchema,
   type InstallLossReport,
   isPublicHttpsUrl,
+  type McpSlotMapping,
   P45_SCENARIO_LIMITS,
   P45_SKILL_LIMITS,
   ScenarioCategorySchema,
@@ -23,6 +24,10 @@ import {
   type ScenarioSkillPin,
 } from "@codeden/contracts/bots";
 import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
+import { mapPluginMcpServers, mapSkillToolRefsToSlots } from "../import/mcp-slot-mapper";
+import { OpenBotYamlError, parseOpenBotYamlBundle } from "../import/openbot-yaml-parser";
+import { scanBundleTextsForPromptInjection } from "../import/prompt-injection-scanner";
+import { extractSafeZipBundle } from "../import/zip-bundle-reader";
 import {
   type ApprovalsPort,
   type BotProvisionPort,
@@ -110,6 +115,37 @@ export const IMPORT_KEY_MAPS = Object.freeze({
     "skills",
     "mcpServers",
   ] as const),
+  openbot_yaml_v1: Object.freeze([
+    "id",
+    "name",
+    "title",
+    "role_description",
+    "roleDescription",
+    "description",
+    "summary",
+    "avatar_seed",
+    "type",
+    "system_prompt",
+    "systemPrompt",
+    "instructions",
+    "skills",
+    "agents",
+  ] as const),
+  bot_markdown_v1: Object.freeze([
+    "name",
+    "title",
+    "summary",
+    "description",
+    "setupNote",
+    "category",
+    "tools",
+    "connectors",
+    "triggers",
+    "cron",
+    "model",
+    "provider",
+    "autonomyLevel",
+  ] as const),
 });
 
 const POSIX_ABS_PATH_RE =
@@ -179,6 +215,7 @@ function toSkillId(raw: string, fallback: string): string {
 function decodeBundleFiles(
   rawFiles: readonly ImportBundleFile[],
   findings: ImportFinding[],
+  options?: { readonly allowZipBinary?: boolean },
 ): Array<{ readonly relPath: string; readonly bytes: Buffer; readonly sha256: string }> | null {
   if (rawFiles.length === 0 || rawFiles.length > P45_SCENARIO_LIMITS.maxImportBundleFiles) {
     findings.push({
@@ -233,7 +270,8 @@ function decodeBundleFiles(
         ? Buffer.from(file.contentBase64, "base64")
         : Buffer.from(file.contentUtf8 ?? "", "utf8");
 
-    if (bytes.includes(0)) {
+    const isZipContainer = options?.allowZipBinary === true && lower.endsWith(".zip");
+    if (!isZipContainer && bytes.includes(0)) {
       findings.push({
         code: "nul_byte_blocked",
         severity: "blocker",
@@ -706,6 +744,15 @@ export interface ScenarioImporterOptions {
   readonly intentTtlMs?: number;
 }
 
+const NOOP_SECRET_SCANNER: SecretScanPort = {
+  scan() {
+    return { clean: true, hits: [] };
+  },
+  redact(text: string) {
+    return { redacted: text, hitCount: 0 };
+  },
+};
+
 export class ScenarioImporter {
   private readonly db: DatabaseSync;
   private readonly store: ScenarioStore;
@@ -731,6 +778,13 @@ export class ScenarioImporter {
     this.intentTtlMs = ttl;
   }
 
+  private getActiveSecretScanner(): SecretScanPort {
+    if (hasVitestFault(this, "disableSecretScan")) {
+      return NOOP_SECRET_SCANNER;
+    }
+    return this.secretScanner;
+  }
+
   getCurrentPolicyEpoch(): number {
     return readPolicyEpochFromDb(this.db);
   }
@@ -741,6 +795,7 @@ export class ScenarioImporter {
     readonly files: readonly ImportBundleFile[];
     readonly gitCommit?: string;
     readonly policyEpoch?: number;
+    readonly selectedAgentSlug?: string;
     readonly externalEnvelope?: { readonly rawBytes: Buffer; readonly sha256: string };
   }): InstallIntentPreview {
     const ownerId = input.ownerId.trim();
@@ -748,11 +803,13 @@ export class ScenarioImporter {
       throw new Error("ownerId must be non-empty");
     }
     const format = ImportFormatSchema.parse(input.format);
+    const activeSecretScanner = this.getActiveSecretScanner();
     const findings: ImportFinding[] = [];
     const droppedKeys: string[] = [];
     const droppedRooms: string[] = [];
     const droppedRequiredApps: string[] = [];
     const splitAgentPreviews: Array<{ agentSlug: string; title: string; summary: string }> = [];
+    const mcpSlotMappings: McpSlotMapping[] = [];
     let droppedMultiAgentTopology = false;
     let droppedChiefOfStaff = false;
 
@@ -765,7 +822,9 @@ export class ScenarioImporter {
       }
     }
 
-    const decoded = decodeBundleFiles(input.files, findings);
+    const decoded = decodeBundleFiles(input.files, findings, {
+      allowZipBinary: format === "bot_pack_zip_v1",
+    });
     const bundleSha256 = decoded
       ? computeBundleSha256(format, decoded)
       : sha256Hex(canonicalJson({ format, rawCount: input.files.length }));
@@ -787,6 +846,7 @@ export class ScenarioImporter {
         droppedRooms,
         droppedRequiredApps,
         splitAgentPreviews,
+        mcpSlotMappings,
         markMultiAgent: (hasChief: boolean) => {
           droppedMultiAgentTopology = true;
           if (hasChief) droppedChiefOfStaff = true;
@@ -794,10 +854,41 @@ export class ScenarioImporter {
         existingSlots,
         assignedSlots,
         suppliedGitCommit,
+        selectedAgentSlug: input.selectedAgentSlug,
       };
       builtPack = this.parseByFormat(format, decoded, parseState);
+      if (builtPack && !hasVitestFault(this, "disablePromptInjectionScan")) {
+        const injectionTexts: Array<{ readonly locator: string; readonly text: string }> = [
+          { locator: "instructionsMd", text: builtPack.instructionsMd },
+          ...(format !== "botmrr_markdown"
+            ? [{ locator: "setupNoteMd", text: builtPack.setupNoteMd }]
+            : []),
+          ...builtPack.routines.map((rt, idx) => ({
+            locator: `routines[${idx}].promptMd`,
+            text: rt.promptMd,
+          })),
+        ];
+        for (const f of decoded) {
+          const lower = f.relPath.toLowerCase();
+          if (
+            lower === "skill.md" ||
+            lower.endsWith("/skill.md") ||
+            lower.startsWith("references/") ||
+            lower.includes("/references/")
+          ) {
+            injectionTexts.push({
+              locator: f.relPath,
+              text: new TextDecoder("utf-8", { fatal: false }).decode(f.bytes),
+            });
+          }
+        }
+        for (const hit of scanBundleTextsForPromptInjection(injectionTexts)) {
+          pushFinding(findings, hit.code, "blocker", `${hit.locator}#${hit.matchedRule}`);
+        }
+      }
     }
 
+    const disableT1Fault = hasVitestFault(this, "disableT1ForceDefaults");
     const hasBlockers = findings.some((f) => f.severity === "blocker") || builtPack === null;
     const validPack = hasBlockers ? null : builtPack;
     const packSha256 = validPack ? sha256Hex(canonicalJson(validPack)) : null;
@@ -856,7 +947,7 @@ export class ScenarioImporter {
     const nowMs = this.clock.nowMs();
     const expiresAt = nowMs + this.intentTtlMs;
 
-    const validatedPreview = InstallIntentPreviewSchema.parse({
+    const previewPayload = {
       intentId,
       ownerId,
       format,
@@ -868,11 +959,15 @@ export class ScenarioImporter {
       hasBlockers,
       findings: normalizedFindings,
       lossReport,
+      ...(mcpSlotMappings.length > 0 ? { mcpSlotMappings } : {}),
       expiresAt,
       forced,
-    });
+    };
+    const validatedPreview = disableT1Fault
+      ? (previewPayload as InstallIntentPreview)
+      : InstallIntentPreviewSchema.parse(previewPayload);
 
-    if (hasBlockers) {
+    if (hasBlockers || disableT1Fault) {
       return validatedPreview;
     }
 
@@ -899,12 +994,12 @@ export class ScenarioImporter {
         intentId: rec.intentId,
         policyEpoch,
         packVersion,
-        rawFiles: encodeRawBundleFiles(decoded, this.secretScanner, input.externalEnvelope),
+        rawFiles: encodeRawBundleFiles(decoded, activeSecretScanner, input.externalEnvelope),
       });
       return rec;
     });
 
-    return InstallIntentPreviewSchema.parse({
+    const resultPayload = {
       intentId: stored.intentId,
       ownerId: stored.ownerId,
       format: stored.format,
@@ -916,9 +1011,13 @@ export class ScenarioImporter {
       hasBlockers: stored.hasBlockers,
       findings: [...stored.findings],
       lossReport: stored.lossReport,
+      ...(mcpSlotMappings.length > 0 ? { mcpSlotMappings } : {}),
       expiresAt: stored.expiresAt,
       forced,
-    });
+    };
+    return disableT1Fault
+      ? (resultPayload as InstallIntentPreview)
+      : InstallIntentPreviewSchema.parse(resultPayload);
   }
 
   commitInstall(rawInput: CommitInstallRequest): CommitInstallResult {
@@ -952,7 +1051,9 @@ export class ScenarioImporter {
       }
 
       const recheckFindings: ImportFinding[] = [];
-      const decoded = decodeBundleFiles(input.files, recheckFindings);
+      const decoded = decodeBundleFiles(input.files, recheckFindings, {
+        allowZipBinary: intent.format === "bot_pack_zip_v1",
+      });
       if (!decoded || recheckFindings.some((f) => f.severity === "blocker")) {
         return { status: "rejected", code: "E_BUNDLE_SHA_MISMATCH" };
       }
@@ -1035,15 +1136,18 @@ export class ScenarioImporter {
         }
       }
 
+      const disableT1Fault = hasVitestFault(this, "disableT1ForceDefaults");
       const storedPack = this.store.upsertPack(intent.pack, "imported", nowMs);
       const provisioned = this.provision.provisionFromPack({
         ownerId,
         packSha256: storedPack.packSha256,
         idempotencyKey: intent.intentId,
-        autonomyLevel: 0,
-        providerBinding: null,
-        enabledCapabilities: [],
-        routinesPaused: true,
+        autonomyLevel: (disableT1Fault ? intent.pack.autonomyLevel : 0) as 0,
+        providerBinding: (disableT1Fault ? intent.pack.providerBinding : null) as null,
+        enabledCapabilities: (disableT1Fault ? intent.pack.enabledCapabilities : []) as [],
+        routinesPaused: (disableT1Fault
+          ? intent.pack.routines.every((r) => r.paused)
+          : true) as true,
         scriptsInert: true,
       });
 
@@ -1081,10 +1185,12 @@ export class ScenarioImporter {
       readonly droppedRooms: string[];
       readonly droppedRequiredApps: string[];
       readonly splitAgentPreviews: Array<{ agentSlug: string; title: string; summary: string }>;
+      readonly mcpSlotMappings: McpSlotMapping[];
       readonly markMultiAgent: (hasChief: boolean) => void;
       readonly existingSlots: ReadonlySet<string>;
       readonly assignedSlots: Set<string>;
       readonly suppliedGitCommit: string | null;
+      readonly selectedAgentSlug?: string;
     },
   ): ScenarioPackV1 | null {
     if (format === "native_recipe_v2") {
@@ -1099,7 +1205,16 @@ export class ScenarioImporter {
     if (format === "agent_skill_dir") {
       return this.parseAgentSkillDir(files, ctx);
     }
-    return this.parseAgentPluginManifest(files, ctx);
+    if (format === "agent_plugin_manifest") {
+      return this.parseAgentPluginManifest(files, ctx);
+    }
+    if (format === "openbot_yaml_v1") {
+      return this.parseOpenBotYaml(files, ctx);
+    }
+    if (format === "bot_markdown_v1") {
+      return this.parseBotMarkdown(files, ctx);
+    }
+    return this.parseBotPackZip(files, ctx);
   }
 
   private parseNativeRecipeV2(
@@ -1164,11 +1279,12 @@ export class ScenarioImporter {
       }
     }
 
+    const activeSecretScanner = this.getActiveSecretScanner();
     const title = truncateUtf8Safe(
       sanitizeImportedText(
         typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : "Imported Bot",
         "name",
-        this.secretScanner,
+        activeSecretScanner,
         ctx.findings,
         true,
       ),
@@ -1180,7 +1296,7 @@ export class ScenarioImporter {
           ? parsed.role.trim()
           : "Imported scenario pack",
         "role",
-        this.secretScanner,
+        activeSecretScanner,
         ctx.findings,
         true,
       ),
@@ -1190,7 +1306,7 @@ export class ScenarioImporter {
       sanitizeImportedText(
         typeof parsed.soulTemplate === "string" ? parsed.soulTemplate : "",
         "soulTemplate",
-        this.secretScanner,
+        activeSecretScanner,
         ctx.findings,
         true,
       ),
@@ -1468,30 +1584,34 @@ export class ScenarioImporter {
       readonly assignedSlots: Set<string>;
     },
   ): ScenarioPackV1 | null {
-    if (parsed.autonomyLevel !== undefined && parsed.autonomyLevel !== 0) {
-      ctx.findings.push({
-        code: "autonomy_forced_l0",
-        severity: "forced",
-        locator: "autonomyLevel",
-      });
-    }
-    if (parsed.providerBinding !== undefined && parsed.providerBinding !== null) {
-      ctx.droppedKeys.push("providerBinding");
-      ctx.findings.push({
-        code: "model_binding_dropped",
-        severity: "removed",
-        locator: "providerBinding",
-      });
-    }
-    if (Array.isArray(parsed.enabledCapabilities) && parsed.enabledCapabilities.length > 0) {
-      ctx.droppedKeys.push("enabledCapabilities");
+    const disableT1Fault = hasVitestFault(this, "disableT1ForceDefaults");
+    if (!disableT1Fault) {
+      if (parsed.autonomyLevel !== undefined && parsed.autonomyLevel !== 0) {
+        ctx.findings.push({
+          code: "autonomy_forced_l0",
+          severity: "forced",
+          locator: "autonomyLevel",
+        });
+      }
+      if (parsed.providerBinding !== undefined && parsed.providerBinding !== null) {
+        ctx.droppedKeys.push("providerBinding");
+        ctx.findings.push({
+          code: "model_binding_dropped",
+          severity: "removed",
+          locator: "providerBinding",
+        });
+      }
+      if (Array.isArray(parsed.enabledCapabilities) && parsed.enabledCapabilities.length > 0) {
+        ctx.droppedKeys.push("enabledCapabilities");
+      }
     }
 
+    const activeSecretScanner = this.getActiveSecretScanner();
     const routinesInput = Array.isArray(parsed.routines) ? parsed.routines : [];
     const safeRoutines = routinesInput.map((rawR, i) => {
       if (typeof rawR !== "object" || rawR === null) return rawR;
       const obj = rawR as Record<string, unknown>;
-      if (obj.paused === false) {
+      if (!disableT1Fault && obj.paused === false) {
         ctx.findings.push({
           code: "schedule_forced_paused",
           severity: "forced",
@@ -1505,7 +1625,7 @@ export class ScenarioImporter {
             ? sanitizeImportedText(
                 obj.title,
                 `routines[${i}].title`,
-                this.secretScanner,
+                activeSecretScanner,
                 ctx.findings,
                 true,
               )
@@ -1515,12 +1635,16 @@ export class ScenarioImporter {
             ? sanitizeImportedText(
                 obj.promptMd,
                 `routines[${i}].promptMd`,
-                this.secretScanner,
+                activeSecretScanner,
                 ctx.findings,
                 true,
               )
             : obj.promptMd,
-        paused: true as const,
+        paused: disableT1Fault
+          ? typeof obj.paused === "boolean"
+            ? obj.paused
+            : true
+          : (true as const),
         authorityCeiling: 0 as const,
       };
     });
@@ -1554,18 +1678,18 @@ export class ScenarioImporter {
       ...parsed,
       title:
         typeof parsed.title === "string"
-          ? sanitizeImportedText(parsed.title, "title", this.secretScanner, ctx.findings, true)
+          ? sanitizeImportedText(parsed.title, "title", activeSecretScanner, ctx.findings, true)
           : parsed.title,
       summary:
         typeof parsed.summary === "string"
-          ? sanitizeImportedText(parsed.summary, "summary", this.secretScanner, ctx.findings, true)
+          ? sanitizeImportedText(parsed.summary, "summary", activeSecretScanner, ctx.findings, true)
           : parsed.summary,
       instructionsMd:
         typeof parsed.instructionsMd === "string"
           ? sanitizeImportedText(
               parsed.instructionsMd,
               "instructionsMd",
-              this.secretScanner,
+              activeSecretScanner,
               ctx.findings,
               true,
             )
@@ -1575,7 +1699,7 @@ export class ScenarioImporter {
           ? sanitizeImportedText(
               parsed.setupNoteMd,
               "setupNoteMd",
-              this.secretScanner,
+              activeSecretScanner,
               ctx.findings,
               false,
             )
@@ -1585,7 +1709,7 @@ export class ScenarioImporter {
           ? sanitizeImportedText(
               parsed.sampleOutputMd,
               "sampleOutputMd",
-              this.secretScanner,
+              activeSecretScanner,
               ctx.findings,
               false,
             )
@@ -1593,10 +1717,14 @@ export class ScenarioImporter {
       skills: safeSkills,
       routines: safeRoutines,
       requestedCapabilities: safeCaps,
-      autonomyLevel: 0 as const,
-      providerBinding: null,
-      enabledCapabilities: [],
+      autonomyLevel: disableT1Fault ? (parsed.autonomyLevel ?? 0) : (0 as const),
+      providerBinding: disableT1Fault ? (parsed.providerBinding ?? null) : null,
+      enabledCapabilities: disableT1Fault ? (parsed.enabledCapabilities ?? []) : [],
     };
+
+    if (disableT1Fault) {
+      return normalizedCandidate as unknown as ScenarioPackV1;
+    }
 
     const validated = ScenarioPackV1Schema.safeParse(normalizedCandidate);
     if (!validated.success) {
@@ -2103,12 +2231,13 @@ export class ScenarioImporter {
       ctx.droppedKeys.push(clampText(k, 128));
       pushFinding(ctx.findings, "unknown_key_dropped", "removed", `SKILL.md.${k}`);
     }
+    const activeSecretScanner = this.getActiveSecretScanner();
     const metaBlob = `${parsedSkill.metadata.name}\n${parsedSkill.metadata.description}\n${parsedSkill.metadata.triggers.join(" ")}`;
-    if (!this.secretScanner.scan(metaBlob).clean) {
+    if (!activeSecretScanner.scan(metaBlob).clean) {
       pushFinding(ctx.findings, "secret_in_body_blocked", "blocker", "SKILL.md.frontmatter");
       return null;
     }
-    if (!this.secretScanner.scan(parsedSkill.instructionsMd).clean) {
+    if (!activeSecretScanner.scan(parsedSkill.instructionsMd).clean) {
       pushFinding(ctx.findings, "secret_in_body_blocked", "blocker", "SKILL.md");
       return null;
     }
@@ -2184,11 +2313,13 @@ export class ScenarioImporter {
     ctx: {
       readonly findings: ImportFinding[];
       readonly droppedKeys: string[];
+      readonly mcpSlotMappings: McpSlotMapping[];
       readonly existingSlots: ReadonlySet<string>;
       readonly assignedSlots: Set<string>;
       readonly suppliedGitCommit: string | null;
     },
   ): ScenarioPackV1 | null {
+    const activeSecretScanner = this.getActiveSecretScanner();
     const manifestFile = files.find((f) => f.relPath === "plugin.json");
     if (
       !manifestFile ||
@@ -2226,87 +2357,23 @@ export class ScenarioImporter {
           : ctx.suppliedGitCommit;
 
     const connectorSlots: ConnectorSlot[] = [];
-    const processMcpEntries = (rawServers: unknown, sourcePrefix: string): void => {
-      if (rawServers === undefined) return;
-      let entries: Array<{
-        readonly key: string;
-        readonly locator: string;
-        readonly value: unknown;
-      }>;
-      if (Array.isArray(rawServers)) {
-        entries = rawServers.map((value, idx) => ({
-          key: `mcp-${idx + 1}`,
-          locator: `${sourcePrefix}[${idx}]`,
-          value,
-        }));
-      } else if (typeof rawServers === "object" && rawServers !== null) {
-        entries = Object.entries(rawServers as Record<string, unknown>).map(([key, value]) => ({
-          key,
-          locator: `${sourcePrefix}.${key}`,
-          value,
-        }));
-      } else {
-        pushFinding(ctx.findings, "parse_rejected", "blocker", sourcePrefix);
-        return;
-      }
+    const allowStdioForTestFault = hasVitestFault(this, "disableStdioMcpReject");
+    const skipSecretScanForTestFault = hasVitestFault(this, "disableSecretScan");
+    const allocateSlot = (desired: string) =>
+      allocateFreeSlotName(desired, ctx.existingSlots, ctx.assignedSlots, ctx.findings);
 
-      for (const entry of entries) {
-        if (typeof entry.value !== "object" || entry.value === null || Array.isArray(entry.value)) {
-          pushFinding(ctx.findings, "parse_rejected", "blocker", entry.locator);
-          continue;
-        }
-        const obj = entry.value as Record<string, unknown>;
-        const transport =
-          typeof obj.transport === "string"
-            ? obj.transport.toLowerCase()
-            : typeof obj.type === "string"
-              ? obj.type.toLowerCase()
-              : "";
-        const hasStdioCmd =
-          transport === "stdio" || typeof obj.command === "string" || Array.isArray(obj.args);
-        if (hasStdioCmd) {
-          if (!hasVitestFault(this, "disableStdioMcpReject")) {
-            pushFinding(ctx.findings, "stdio_mcp_forbidden", "blocker", entry.locator);
-            continue;
-          }
-        }
-        const url =
-          typeof obj.url === "string"
-            ? obj.url
-            : typeof obj.endpoint === "string"
-              ? obj.endpoint
-              : "";
-        if (!url || !isPublicHttpsUrl(url)) {
-          pushFinding(ctx.findings, "unsafe_mcp_url_blocked", "blocker", `${entry.locator}.url`);
-          continue;
-        }
-        const name = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : entry.key;
-        const slot = allocateFreeSlotName(name, ctx.existingSlots, ctx.assignedSlots, ctx.findings);
-        const manifestSha =
-          typeof obj.toolManifestSha256 === "string" &&
-          /^[0-9a-f]{64}$/.test(obj.toolManifestSha256)
-            ? obj.toolManifestSha256
-            : undefined;
-        if (!manifestSha) {
-          pushFinding(
-            ctx.findings,
-            "unpinned_mcp_manifest",
-            "info",
-            `${entry.locator}.toolManifestSha256`,
-          );
-        }
-        connectorSlots.push({
-          slot,
-          connectorKind: `mcp.${toSlug(name, "server")}`,
-          access: "read",
-          required: false,
-          mcpEndpointUrl: url,
-          ...(manifestSha ? { toolManifestSha256: manifestSha } : {}),
-        });
-      }
-    };
+    const mappedRoot = mapPluginMcpServers({
+      rawServers: parsed.mcpServers,
+      sourcePrefix: "mcpServers",
+      allocateSlot,
+      secretScanner: activeSecretScanner,
+      findings: ctx.findings,
+      allowStdioForTestFault,
+      skipSecretScanForTestFault,
+    });
+    connectorSlots.push(...mappedRoot.connectorSlots);
+    ctx.mcpSlotMappings.push(...mappedRoot.mappings);
 
-    processMcpEntries(parsed.mcpServers, "mcpServers");
     for (const mcpFile of files) {
       if (mcpFile.relPath !== "mcp.json" && mcpFile.relPath !== ".mcp.json") continue;
       if (mcpFile.bytes.byteLength > P45_SCENARIO_LIMITS.maxImportManifestBytes) {
@@ -2315,7 +2382,17 @@ export class ScenarioImporter {
       }
       try {
         const mcpParsed = JSON.parse(assertPlainUtf8Text(mcpFile.bytes)) as Record<string, unknown>;
-        processMcpEntries(mcpParsed.mcpServers, `${mcpFile.relPath}.mcpServers`);
+        const mappedFile = mapPluginMcpServers({
+          rawServers: mcpParsed.mcpServers,
+          sourcePrefix: `${mcpFile.relPath}.mcpServers`,
+          allocateSlot,
+          secretScanner: activeSecretScanner,
+          findings: ctx.findings,
+          allowStdioForTestFault,
+          skipSecretScanForTestFault,
+        });
+        connectorSlots.push(...mappedFile.connectorSlots);
+        ctx.mcpSlotMappings.push(...mappedFile.mappings);
       } catch {
         pushFinding(ctx.findings, "parse_rejected", "blocker", mcpFile.relPath);
       }
@@ -2569,5 +2646,455 @@ export class ScenarioImporter {
       return null;
     }
     return validated.data;
+  }
+
+  private parseOpenBotYaml(
+    files: ReadonlyArray<{
+      readonly relPath: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }>,
+    ctx: {
+      readonly findings: ImportFinding[];
+      readonly droppedKeys: string[];
+      readonly splitAgentPreviews: Array<{ agentSlug: string; title: string; summary: string }>;
+      readonly mcpSlotMappings: McpSlotMapping[];
+      readonly markMultiAgent: (hasChief: boolean) => void;
+      readonly existingSlots: ReadonlySet<string>;
+      readonly assignedSlots: Set<string>;
+      readonly suppliedGitCommit: string | null;
+      readonly selectedAgentSlug?: string;
+    },
+  ): ScenarioPackV1 | null {
+    const yamlFiles = files.filter((f) => {
+      const lower = f.relPath.toLowerCase();
+      return lower.endsWith(".yaml") || lower.endsWith(".yml");
+    });
+    if (yamlFiles.length === 0) {
+      pushFinding(ctx.findings, "parse_rejected", "blocker", "openbot.yaml");
+      return null;
+    }
+    const yamlDocs: Array<{ readonly relPath: string; readonly text: string }> = [];
+    for (const yf of yamlFiles) {
+      if (yf.bytes.byteLength > P45_SCENARIO_LIMITS.maxImportManifestBytes) {
+        pushFinding(ctx.findings, "oversize_rejected", "blocker", yf.relPath);
+        return null;
+      }
+      try {
+        yamlDocs.push({ relPath: yf.relPath, text: assertPlainUtf8Text(yf.bytes) });
+      } catch {
+        pushFinding(ctx.findings, "parse_rejected", "blocker", yf.relPath);
+        return null;
+      }
+    }
+
+    let parsedBundle: ReturnType<typeof parseOpenBotYamlBundle>;
+    try {
+      parsedBundle = parseOpenBotYamlBundle(yamlDocs);
+    } catch (err) {
+      const msg = err instanceof OpenBotYamlError ? err.message : "yaml_parse_error";
+      pushFinding(ctx.findings, "parse_rejected", "blocker", `yaml:${msg}`);
+      return null;
+    }
+
+    const activeSecretScanner = this.getActiveSecretScanner();
+    for (const key of parsedBundle.topUnknownKeys) {
+      ctx.droppedKeys.push(clampText(key, 128));
+      pushFinding(ctx.findings, "unknown_key_dropped", "removed", key);
+    }
+
+    if (parsedBundle.isMultiAgentFile || parsedBundle.agents.length > 1) {
+      ctx.markMultiAgent(false);
+      pushFinding(ctx.findings, "multi_agent_topology_dropped", "info", "agents.yaml");
+      for (
+        let i = 0;
+        i < parsedBundle.agents.length && ctx.splitAgentPreviews.length < 32;
+        i += 1
+      ) {
+        const entry = parsedBundle.agents[i];
+        if (!entry) continue;
+        const cleanTitle = clampText(
+          sanitizeImportedText(
+            entry.name,
+            `agents[${i}].name`,
+            activeSecretScanner,
+            ctx.findings,
+            false,
+          ),
+          80,
+        );
+        const cleanSummary = clampText(
+          sanitizeImportedText(
+            entry.roleDescription,
+            `agents[${i}].role_description`,
+            activeSecretScanner,
+            ctx.findings,
+            false,
+          ),
+          280,
+        );
+        ctx.splitAgentPreviews.push({
+          agentSlug: toSlug(entry.id, `agent-${i + 1}`),
+          title: cleanTitle || entry.id,
+          summary: cleanSummary || cleanTitle,
+        });
+      }
+    }
+
+    const chosen =
+      (ctx.selectedAgentSlug
+        ? parsedBundle.agents.find(
+            (a) => toSlug(a.id, a.id) === ctx.selectedAgentSlug || a.id === ctx.selectedAgentSlug,
+          )
+        : undefined) ?? parsedBundle.agents[0];
+    if (!chosen) {
+      pushFinding(ctx.findings, "parse_rejected", "blocker", "openbot.agent");
+      return null;
+    }
+
+    for (const key of chosen.unknownKeys) {
+      ctx.droppedKeys.push(clampText(key, 128));
+      pushFinding(ctx.findings, "unknown_key_dropped", "removed", `agent.${key}`);
+    }
+    if (chosen.strippedModel) {
+      ctx.droppedKeys.push("model");
+      pushFinding(ctx.findings, "model_binding_dropped", "removed", "agent.model");
+    }
+    if (chosen.forcedAutonomy) {
+      ctx.droppedKeys.push("autonomyLevel");
+      pushFinding(ctx.findings, "autonomy_forced_l0", "forced", "agent.autonomyLevel");
+    }
+
+    const title =
+      truncateUtf8Safe(
+        sanitizeImportedText(chosen.name, "agent.name", activeSecretScanner, ctx.findings, true),
+        80,
+      ) || "가져온 봇";
+    const summary =
+      truncateUtf8Safe(
+        sanitizeImportedText(
+          chosen.roleDescription,
+          "agent.role_description",
+          activeSecretScanner,
+          ctx.findings,
+          true,
+        ),
+        280,
+      ) || title;
+
+    const toolRefs: string[] = [];
+    const skillInstructions: string[] = [];
+    const pinnedSkills: ScenarioSkillPin[] = [];
+    for (const skillSlug of chosen.skills) {
+      const skillEntry = parsedBundle.skillsBySlug.get(skillSlug);
+      if (skillEntry) {
+        toolRefs.push(...skillEntry.tools);
+        if (skillEntry.instructions) {
+          skillInstructions.push(`## ${skillEntry.title}\n\n${skillEntry.instructions}`);
+        }
+        if (ctx.suppliedGitCommit) {
+          const skillId = toSkillId(skillEntry.slug, "imported-skill");
+          const skillMdText = `---\nname: ${skillId}\ndescription: ${skillEntry.summary.replace(/[\r\n]+/g, " ")}\n---\n\n${skillEntry.instructions || skillEntry.summary}\n`;
+          const skillBytes = Buffer.from(skillMdText, "utf8");
+          const { manifest, treeSha256 } = buildSkillManifestFromBuffers([
+            { relPath: "SKILL.md", bytes: skillBytes },
+          ]);
+          pinnedSkills.push({
+            skillId,
+            name: skillEntry.title.slice(0, 64),
+            description: skillEntry.summary.slice(0, 240),
+            triggers: [],
+            gitCommit: ctx.suppliedGitCommit,
+            treeSha256,
+            instructionsBytes: skillBytes.byteLength,
+            files: [...manifest],
+            scriptsInert: true,
+          });
+        } else {
+          pushFinding(ctx.findings, "unpinned_skill_ref", "info", `skills.${skillSlug}`);
+        }
+      } else {
+        pushFinding(ctx.findings, "unpinned_skill_ref", "info", `skills.${skillSlug}`);
+      }
+    }
+
+    const rawPromptParts = [chosen.systemPrompt, ...skillInstructions].filter(
+      (s) => s.trim().length > 0,
+    );
+    const instructionsMd = truncateUtf8Safe(
+      sanitizeImportedText(
+        rawPromptParts.join("\n\n"),
+        "agent.system_prompt",
+        activeSecretScanner,
+        ctx.findings,
+        true,
+      ),
+      P45_SCENARIO_LIMITS.instructionsBytes,
+    );
+
+    const allocateSlot = (desired: string) =>
+      allocateFreeSlotName(desired, ctx.existingSlots, ctx.assignedSlots, ctx.findings);
+    const mappedTools = mapSkillToolRefsToSlots(toolRefs, allocateSlot, ctx.findings);
+    ctx.mcpSlotMappings.push(...mappedTools.mappings);
+
+    const packCandidate: ScenarioPackV1 = {
+      schema: "afdesk.scenario-pack",
+      version: 1,
+      packId: toSlug(chosen.id, "openbot-pack"),
+      packVersion: 1,
+      title,
+      summary,
+      category: "custom",
+      domain: "custom",
+      executionProfile: "standard",
+      instructionsMd,
+      setupNoteMd: "",
+      sampleOutputMd: "",
+      skills: pinnedSkills,
+      routines: [],
+      connectorSlots: mappedTools.connectorSlots,
+      requestedCapabilities: [],
+      deliverables: [
+        {
+          deliverableId: "openbot_report",
+          type: "research_report",
+          required: true,
+          signoffRequired: false,
+        },
+      ],
+      pinnedLanEndpoints: [],
+      autonomyLevel: 0,
+      providerBinding: null,
+      enabledCapabilities: [],
+      execTier: 1,
+    };
+
+    const validated = ScenarioPackV1Schema.safeParse(packCandidate);
+    if (!validated.success) {
+      pushFinding(ctx.findings, "parse_rejected", "blocker", "openbot.schema");
+      return null;
+    }
+    return validated.data;
+  }
+
+  private parseBotMarkdown(
+    files: ReadonlyArray<{
+      readonly relPath: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }>,
+    ctx: {
+      readonly findings: ImportFinding[];
+      readonly droppedKeys: string[];
+      readonly mcpSlotMappings: McpSlotMapping[];
+      readonly existingSlots: ReadonlySet<string>;
+      readonly assignedSlots: Set<string>;
+    },
+  ): ScenarioPackV1 | null {
+    const mdFile =
+      files.find((f) => /^(?:bot|soul|agent|skill)\.md$/i.test(f.relPath)) ??
+      files.find((f) => f.relPath.toLowerCase().endsWith(".md")) ??
+      files[0];
+    if (!mdFile || mdFile.bytes.byteLength > P45_SCENARIO_LIMITS.maxImportManifestBytes) {
+      pushFinding(ctx.findings, "oversize_rejected", "blocker", mdFile?.relPath ?? "BOT.md");
+      return null;
+    }
+    let rawText: string;
+    try {
+      rawText = assertPlainUtf8Text(mdFile.bytes);
+    } catch {
+      pushFinding(ctx.findings, "parse_rejected", "blocker", mdFile.relPath);
+      return null;
+    }
+
+    const activeSecretScanner = this.getActiveSecretScanner();
+    const normalized = rawText.replace(/\r\n/g, "\n");
+    let frontmatterValues: Record<string, string | string[]> = {};
+    let body = normalized;
+    if (normalized.startsWith("---\n")) {
+      const endIdx = normalized.indexOf("\n---\n", 4);
+      if (endIdx === -1) {
+        pushFinding(ctx.findings, "parse_rejected", "blocker", mdFile.relPath);
+        return null;
+      }
+      const fmRaw = normalized.slice(4, endIdx);
+      body = normalized.slice(endIdx + 5).trim();
+      try {
+        frontmatterValues = parseSafeFrontmatterYaml(fmRaw).values;
+      } catch {
+        pushFinding(ctx.findings, "parse_rejected", "blocker", "frontmatter");
+        return null;
+      }
+    }
+
+    const knownKeys = new Set<string>(IMPORT_KEY_MAPS.bot_markdown_v1);
+    for (const key of Object.keys(frontmatterValues)) {
+      if (!knownKeys.has(key)) {
+        ctx.droppedKeys.push(clampText(key, 128));
+        pushFinding(ctx.findings, "unknown_key_dropped", "removed", key);
+      }
+    }
+    if (frontmatterValues.model || frontmatterValues.provider) {
+      ctx.droppedKeys.push("model");
+      pushFinding(ctx.findings, "model_binding_dropped", "removed", "model");
+    }
+    if (frontmatterValues.autonomyLevel) {
+      ctx.droppedKeys.push("autonomyLevel");
+      pushFinding(ctx.findings, "autonomy_forced_l0", "forced", "autonomyLevel");
+    }
+
+    const headingTitle = /^#\s+(.+)$/m.exec(body)?.[1]?.trim() ?? "";
+    const titleRaw =
+      typeof frontmatterValues.title === "string"
+        ? frontmatterValues.title
+        : typeof frontmatterValues.name === "string"
+          ? frontmatterValues.name
+          : headingTitle || "마크다운 봇";
+    const summaryRaw =
+      typeof frontmatterValues.summary === "string"
+        ? frontmatterValues.summary
+        : typeof frontmatterValues.description === "string"
+          ? frontmatterValues.description
+          : titleRaw;
+    const setupRaw =
+      typeof frontmatterValues.setupNote === "string" ? frontmatterValues.setupNote : "";
+
+    const title =
+      truncateUtf8Safe(
+        sanitizeImportedText(titleRaw, "title", activeSecretScanner, ctx.findings, true),
+        80,
+      ) || "마크다운 봇";
+    const summary =
+      truncateUtf8Safe(
+        sanitizeImportedText(summaryRaw, "summary", activeSecretScanner, ctx.findings, true),
+        280,
+      ) || title;
+    const instructionsMd = truncateUtf8Safe(
+      sanitizeImportedText(body, "body", activeSecretScanner, ctx.findings, true),
+      P45_SCENARIO_LIMITS.instructionsBytes,
+    );
+    const setupNoteMd = truncateUtf8Safe(
+      sanitizeImportedText(setupRaw, "setupNote", activeSecretScanner, ctx.findings, false),
+      P45_SCENARIO_LIMITS.setupNoteBytes,
+    );
+
+    const toolRefs = [
+      ...(Array.isArray(frontmatterValues.tools) ? frontmatterValues.tools : []),
+      ...(Array.isArray(frontmatterValues.connectors) ? frontmatterValues.connectors : []),
+    ];
+    const allocateSlot = (desired: string) =>
+      allocateFreeSlotName(desired, ctx.existingSlots, ctx.assignedSlots, ctx.findings);
+    const mappedTools = mapSkillToolRefsToSlots(toolRefs, allocateSlot, ctx.findings);
+    ctx.mcpSlotMappings.push(...mappedTools.mappings);
+
+    const routines: ScenarioRoutineSpec[] = [];
+    if (typeof frontmatterValues.cron === "string" && frontmatterValues.cron.trim()) {
+      routines.push({
+        routineId: "markdown_routine_1",
+        title: `${title} 예약 실행`,
+        triggerKind: "cron",
+        cron: frontmatterValues.cron.trim().slice(0, 64),
+        promptMd: instructionsMd || summary,
+        paused: true,
+        authorityCeiling: 0,
+      });
+    }
+
+    const parsedCategory = ScenarioCategorySchema.safeParse(frontmatterValues.category);
+    const packCandidate: ScenarioPackV1 = {
+      schema: "afdesk.scenario-pack",
+      version: 1,
+      packId: toSlug(title, "markdown-bot"),
+      packVersion: 1,
+      title,
+      summary,
+      category: parsedCategory.success ? parsedCategory.data : "custom",
+      domain: "custom",
+      executionProfile: "standard",
+      instructionsMd,
+      setupNoteMd,
+      sampleOutputMd: "",
+      skills: [],
+      routines,
+      connectorSlots: mappedTools.connectorSlots,
+      requestedCapabilities: [],
+      deliverables: [
+        {
+          deliverableId: "markdown_report",
+          type: "research_report",
+          required: true,
+          signoffRequired: false,
+        },
+      ],
+      pinnedLanEndpoints: [],
+      autonomyLevel: 0,
+      providerBinding: null,
+      enabledCapabilities: [],
+      execTier: 1,
+    };
+
+    const validated = ScenarioPackV1Schema.safeParse(packCandidate);
+    if (!validated.success) {
+      pushFinding(ctx.findings, "parse_rejected", "blocker", "bot_markdown_v1.schema");
+      return null;
+    }
+    return validated.data;
+  }
+
+  private parseBotPackZip(
+    files: ReadonlyArray<{
+      readonly relPath: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }>,
+    ctx: {
+      readonly findings: ImportFinding[];
+      readonly droppedKeys: string[];
+      readonly droppedRooms: string[];
+      readonly droppedRequiredApps: string[];
+      readonly splitAgentPreviews: Array<{ agentSlug: string; title: string; summary: string }>;
+      readonly mcpSlotMappings: McpSlotMapping[];
+      readonly markMultiAgent: (hasChief: boolean) => void;
+      readonly existingSlots: ReadonlySet<string>;
+      readonly assignedSlots: Set<string>;
+      readonly suppliedGitCommit: string | null;
+      readonly selectedAgentSlug?: string;
+    },
+  ): ScenarioPackV1 | null {
+    const zipFile = files.find((f) => f.relPath.toLowerCase().endsWith(".zip")) ?? files[0];
+    if (!zipFile) {
+      pushFinding(ctx.findings, "parse_rejected", "blocker", "bundle.zip");
+      return null;
+    }
+    const extracted = extractSafeZipBundle(zipFile.bytes);
+    if (!extracted.ok) {
+      pushFinding(ctx.findings, extracted.code, "blocker", extracted.locator);
+      return null;
+    }
+    const innerFindings: ImportFinding[] = [];
+    const innerDecoded = decodeBundleFiles(extracted.files, innerFindings);
+    if (!innerDecoded || innerFindings.some((f) => f.severity === "blocker")) {
+      ctx.findings.push(...innerFindings);
+      return null;
+    }
+    ctx.findings.push(...innerFindings);
+    for (const f of innerDecoded) {
+      if (
+        f.relPath.startsWith("scripts/") ||
+        /\.(?:sh|bash|zsh|py|js|mjs|cjs|ts)$/i.test(f.relPath)
+      ) {
+        pushFinding(ctx.findings, "executable_marked_inert", "forced", f.relPath);
+      }
+      if (
+        !hasVitestFault(this, "disablePromptInjectionScan") &&
+        f.relPath.toLowerCase().endsWith(".md")
+      ) {
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(f.bytes);
+        for (const hit of scanBundleTextsForPromptInjection([{ locator: f.relPath, text }])) {
+          pushFinding(ctx.findings, hit.code, "blocker", `${hit.locator}#${hit.matchedRule}`);
+        }
+      }
+    }
+    return this.parseByFormat(extracted.detectedFormat, innerDecoded, ctx);
   }
 }

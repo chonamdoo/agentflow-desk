@@ -5,6 +5,7 @@ import {
   SHA256_HEX_RE,
   Sha256HexSchema,
 } from "./bots/schemas";
+import { ImportFormatSchema } from "./p45-scenarios";
 
 export { type P45ActionClass, P45ActionClassSchema, SHA256_HEX_RE, Sha256HexSchema };
 
@@ -308,13 +309,7 @@ export type BotLibraryEntry = z.infer<typeof BotLibraryEntrySchema>;
 export const PackInstallPreviewSchema = z.object({
   intentId: SafeEntityIdSchema,
   packName: z.string().min(1).max(160),
-  sourceFormat: z.enum([
-    "native_recipe_v2",
-    "botmrr_markdown",
-    "grok_bot_prompt_json_v1",
-    "agent_skill_dir",
-    "agent_plugin_manifest",
-  ]),
+  sourceFormat: ImportFormatSchema,
   bundleSha256: Sha256HexSchema,
   previewSha256: Sha256HexSchema,
   targetAutonomyLevel: z.literal(0),

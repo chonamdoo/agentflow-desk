@@ -855,6 +855,155 @@ impl DeskClient {
         self.bots_send_json(Method::POST, url, Some(&body)).await
     }
 
+    /// Lists curated built-in bot templates from `GET /api/bots/templates`.
+    pub async fn list_bot_templates(
+        &self,
+        bot_id: Option<&str>,
+    ) -> Result<BotTemplatesResponse, DeskError> {
+        let mut url = self.config().http_url("api/bots/templates")?;
+        if let Some(id) = bot_id.map(str::trim).filter(|id| !id.is_empty()) {
+            url.query_pairs_mut().append_pair("botId", id);
+        }
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    /// Creates a safe `InstallIntentPreview` for a curated template via `POST /api/bots/templates/:templateId/preview`.
+    pub async fn preview_bot_template(
+        &self,
+        template_id: &str,
+        req: &BotTemplatePreviewRequest,
+    ) -> Result<BotTemplatePreviewResponse, DeskError> {
+        let trimmed = template_id.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return Err(DeskError::InvalidConfig(
+                "template_id must not be empty or relative".to_string(),
+            ));
+        }
+        let encoded = percent_encode_path_segment(trimmed);
+        let url = self
+            .config()
+            .http_url(&format!("api/bots/templates/{encoded}/preview"))?;
+        self.bots_send_json(Method::POST, url, Some(req)).await
+    }
+
+    /// Previews a remote URL or commit-pinned GitHub link via `POST /api/bots/templates/link/preview`.
+    pub async fn preview_link_import(
+        &self,
+        req: &BotLinkPreviewRequest,
+    ) -> Result<BotImportPreviewResponse, DeskError> {
+        let url = self.config().http_url("api/bots/templates/link/preview")?;
+        self.bots_send_import_preview(url, req).await
+    }
+
+    /// Previews pasted YAML/Markdown or uploaded files/zip via `POST /api/bots/import/bundle/preview`.
+    pub async fn preview_bundle_import(
+        &self,
+        req: &BotBundlePreviewRequest,
+    ) -> Result<BotImportPreviewResponse, DeskError> {
+        let url = self.config().http_url("api/bots/import/bundle/preview")?;
+        self.bots_send_import_preview(url, req).await
+    }
+
+    /// Creates an owner install approval via `POST /api/bots/packs/install-approvals`.
+    pub async fn create_pack_install_approval(
+        &self,
+        req: &CreateInstallApprovalRequest,
+    ) -> Result<InstallApprovalCreateResponse, DeskError> {
+        let url = self.config().http_url("api/bots/packs/install-approvals")?;
+        self.bots_send_json(Method::POST, url, Some(req)).await
+    }
+
+    /// Approves a pending install approval via `POST /api/bots/packs/install-approvals/:approvalId/approve`.
+    pub async fn approve_pack_install_approval(
+        &self,
+        approval_id: &str,
+    ) -> Result<InstallApprovalApproveResponse, DeskError> {
+        let trimmed = approval_id.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return Err(DeskError::InvalidConfig(
+                "approval_id must not be empty or relative".to_string(),
+            ));
+        }
+        let encoded = percent_encode_path_segment(trimmed);
+        let url = self
+            .config()
+            .http_url(&format!("api/bots/packs/install-approvals/{encoded}/approve"))?;
+        let empty = serde_json::Map::new();
+        self.bots_send_json(Method::POST, url, Some(&empty)).await
+    }
+
+    /// Commits an approved install intent via `POST /api/bots/packs/commit`.
+    pub async fn commit_pack_install(
+        &self,
+        req: &CommitPackInstallRequest,
+    ) -> Result<CommitPackInstallResponse, DeskError> {
+        let url = self.config().http_url("api/bots/packs/commit")?;
+        self.bots_send_json(Method::POST, url, Some(req)).await
+    }
+
+    /// Runs 2-step `install-approvals -> approve -> commit` after verifying no blockers and forced safe defaults.
+    pub async fn approve_and_commit_install(
+        &self,
+        preview: &InstallIntentPreview,
+        files: Vec<ImportBundleFile>,
+        policy_epoch: u64,
+    ) -> Result<CommitPackInstallResponse, DeskError> {
+        preview.validate_forced_t1()?;
+        if files.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "install commit requires at least one verified file".to_string(),
+            ));
+        }
+        let created = self
+            .create_pack_install_approval(&CreateInstallApprovalRequest {
+                intent_id: preview.intent_id.clone(),
+                payload_sha256: preview.preview_sha256.clone(),
+                policy_epoch: Some(policy_epoch),
+            })
+            .await?;
+        let approved = self
+            .approve_pack_install_approval(&created.approval.approval_id)
+            .await?;
+        if !approved.approved {
+            return Err(DeskError::InvalidConfig(
+                "install approval did not transition to approved".to_string(),
+            ));
+        }
+        self.commit_pack_install(&CommitPackInstallRequest {
+            intent_id: preview.intent_id.clone(),
+            preview_sha256: preview.preview_sha256.clone(),
+            approval_id: created.approval.approval_id,
+            policy_epoch,
+            files,
+        })
+        .await
+    }
+
+    async fn bots_send_import_preview<B: Serialize + ?Sized>(
+        &self,
+        url: Url,
+        body: &B,
+    ) -> Result<BotImportPreviewResponse, DeskError> {
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        if response.status().as_u16() == 400 {
+            let text = response
+                .text()
+                .await
+                .map_err(|err| DeskError::Transport(err.to_string()))?;
+            if let Ok(parsed) = serde_json::from_str::<BotImportPreviewResponse>(&text) {
+                return Ok(parsed);
+            }
+            return Err(DeskError::Transport(format!("import preview rejected (400): {text}")));
+        }
+        decode_json_response(response).await
+    }
+
     fn bot_scoped_url(&self, bot_id: &str, suffix: Option<&str>) -> Result<Url, DeskError> {
         let trimmed = bot_id.trim();
         if trimmed.is_empty() {
@@ -903,6 +1052,414 @@ impl DeskClient {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTemplateCategory {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub label_ko: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTemplateBundledSkill {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub skill_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub name_ko: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTemplateTrigger {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub when_ko: String,
+    #[serde(default)]
+    pub routine_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTemplateIntegration {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub slot: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub requirement: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTemplateListing {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub template_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub pack_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub pack_version: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub gallery_category: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub title_ko: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub summary_ko: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub sample_chat_md: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub first_steps_ko: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bundled_skills: Vec<BotTemplateBundledSkill>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub default_triggers: Vec<BotTemplateTrigger>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub integrations: Vec<BotTemplateIntegration>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub needs_setup: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTemplatesResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub as_of: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub categories: Vec<BotTemplateCategory>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub templates: Vec<BotTemplateListing>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBundleFile {
+    pub rel_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_utf8: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallPreviewFinding {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub code: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub severity: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub locator: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitAgentPreview {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub agent_slug: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallLossReport {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub dropped_keys: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub dropped_multi_agent_topology: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub split_agent_previews: Vec<SplitAgentPreview>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSlotMapping {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub slot: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub source_ref: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub marketplace_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub vault_handles: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub requires_setup: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForcedInstallDefaults {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub autonomy_level: u8,
+    #[serde(default)]
+    pub provider_binding: Option<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub enabled_capabilities: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub routines_paused: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub scripts_inert: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallPackPreviewPayload {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub pack_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub pack_version: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub summary: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub instructions_md: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub autonomy_level: u8,
+    #[serde(default)]
+    pub provider_binding: Option<Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub enabled_capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallIntentPreview {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub intent_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub format: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bundle_sha256: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub preview_sha256: String,
+    #[serde(default)]
+    pub pack_sha256: Option<String>,
+    #[serde(default)]
+    pub pack: Option<InstallPackPreviewPayload>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub has_blockers: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub findings: Vec<InstallPreviewFinding>,
+    #[serde(default)]
+    pub loss_report: Option<InstallLossReport>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub mcp_slot_mappings: Vec<McpSlotMapping>,
+    #[serde(default)]
+    pub forced: Option<ForcedInstallDefaults>,
+}
+
+impl InstallIntentPreview {
+    pub fn blocker_messages(&self) -> Vec<String> {
+        self.findings
+            .iter()
+            .filter(|finding| finding.severity == "blocker")
+            .map(|finding| format!("{}: {}", finding.code, finding.locator))
+            .collect()
+    }
+
+    pub fn validate_forced_t1(&self) -> Result<(), DeskError> {
+        if self.has_blockers || self.findings.iter().any(|f| f.severity == "blocker") {
+            return Err(DeskError::InvalidConfig(
+                "install preview contains security blockers".to_string(),
+            ));
+        }
+        let forced = self.forced.as_ref().ok_or_else(|| {
+            DeskError::InvalidConfig("install preview missing forced T1 metadata".to_string())
+        })?;
+        if forced.autonomy_level != 0
+            || !forced.enabled_capabilities.is_empty()
+            || forced.provider_binding.is_some()
+            || !forced.routines_paused
+            || !forced.scripts_inert
+        {
+            return Err(DeskError::InvalidConfig(
+                "imported bot must enforce autonomyLevel=0, enabledCapabilities=[], providerBinding=null, routinesPaused=true, scriptsInert=true".to_string(),
+            ));
+        }
+        if let Some(pack) = &self.pack
+            && (pack.autonomy_level != 0
+                || !pack.enabled_capabilities.is_empty()
+                || pack.provider_binding.is_some())
+        {
+            return Err(DeskError::InvalidConfig(
+                "imported pack payload violates T1 read-only defaults".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTemplatePreviewRequest {
+    pub pack_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTemplatePreviewResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub template_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub policy_epoch: u64,
+    #[serde(default)]
+    pub listing: BotTemplateListing,
+    #[serde(default)]
+    pub preview: InstallIntentPreview,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub files: Vec<ImportBundleFile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotLinkPreviewRequest {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_agent_slug: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBundlePreviewRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zip_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_agent_slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotImportPreviewMeta {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub intent_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub pack_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub pack_version: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bundle_sha256: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub preview_sha256: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub policy_epoch: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub title_ko: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub summary_ko: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotImportPreviewResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub message_ko: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub blockers: Vec<String>,
+    #[serde(default)]
+    pub result: Option<BotImportPreviewMeta>,
+    #[serde(default)]
+    pub title_ko: Option<String>,
+    #[serde(default)]
+    pub summary_ko: Option<String>,
+    #[serde(default)]
+    pub policy_epoch: Option<u64>,
+    #[serde(default)]
+    pub install_preview: Option<InstallIntentPreview>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub files: Vec<ImportBundleFile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInstallApprovalRequest {
+    pub intent_id: String,
+    pub payload_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallApprovalRecord {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub approval_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub intent_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub policy_epoch: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallApprovalCreateResponse {
+    pub approval: InstallApprovalRecord,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallApprovalApproveResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub approved: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub approval_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitPackInstallRequest {
+    pub intent_id: String,
+    pub preview_sha256: String,
+    pub approval_id: String,
+    pub policy_epoch: u64,
+    pub files: Vec<ImportBundleFile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitPackInstallResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub intent_id: String,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub pack_sha256: Option<String>,
+}
+
 fn percent_encode_path_segment(segment: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(segment.len());
@@ -943,5 +1500,85 @@ mod tests {
         assert_eq!(value["autonomyLevel"], 1);
         assert!(value.get("instructionsMd").is_none());
         assert!(value.get("originTemplateId").is_none());
+    }
+
+    #[test]
+    fn bot_templates_response_parses_curated_pack_fields() {
+        let json = serde_json::json!({
+            "asOf": 1_732_600_000_000_u64,
+            "categories": [{ "id": "dev_code", "labelKo": "개발·코드" }],
+            "templates": [{
+                "templateId": "tpl-web-research-brief",
+                "packId": "web-research-brief",
+                "packVersion": 1,
+                "galleryCategory": "dev_code",
+                "titleKo": "웹 조사 브리프",
+                "summaryKo": "출처를 정리해 요약합니다.",
+                "source": "openbot",
+                "sampleChatMd": "조사 시작",
+                "firstStepsKo": ["URL을 입력해 주세요."],
+                "bundledSkills": [{ "skillId": "web-research-brief", "nameKo": "웹 조사" }],
+                "defaultTriggers": [{ "label": "평일 브리프", "whenKo": "초기 일시정지" }],
+                "integrations": [{ "slot": "search", "displayName": "웹 검색", "requirement": "optional" }],
+                "needsSetup": true
+            }]
+        });
+        let parsed: BotTemplatesResponse = serde_json::from_value(json).expect("templates parse");
+        assert_eq!(parsed.categories[0].label_ko, "개발·코드");
+        assert_eq!(parsed.templates.len(), 1);
+        assert_eq!(parsed.templates[0].pack_id, "web-research-brief");
+        assert!(parsed.templates[0].needs_setup);
+    }
+
+    #[test]
+    fn install_preview_enforces_forced_t1_and_blocks_findings() {
+        let safe: InstallIntentPreview = serde_json::from_value(serde_json::json!({
+            "intentId": "intent-1",
+            "format": "openbot_yaml_v1",
+            "bundleSha256": "a".repeat(64),
+            "previewSha256": "b".repeat(64),
+            "hasBlockers": false,
+            "findings": [],
+            "mcpSlotMappings": [{
+                "slot": "docs_drive",
+                "sourceRef": "google-drive/search",
+                "marketplaceId": "mcp-google-drive",
+                "displayName": "Google Drive",
+                "vaultHandles": ["vault:mcp.drive.token"],
+                "requiresSetup": true
+            }],
+            "forced": {
+                "autonomyLevel": 0,
+                "providerBinding": null,
+                "enabledCapabilities": [],
+                "routinesPaused": true,
+                "scriptsInert": true
+            },
+            "pack": {
+                "packId": "research-desk",
+                "packVersion": 1,
+                "title": "리서치 데스크",
+                "summary": "요약",
+                "instructionsMd": "지침",
+                "autonomyLevel": 0,
+                "enabledCapabilities": []
+            }
+        }))
+        .expect("safe preview");
+        assert!(safe.validate_forced_t1().is_ok());
+
+        let mut elevated = safe.clone();
+        elevated.forced.as_mut().expect("forced").enabled_capabilities =
+            vec!["shell.exec".to_string()];
+        assert!(elevated.validate_forced_t1().is_err());
+
+        let mut blocked = safe;
+        blocked.has_blockers = true;
+        blocked.findings.push(InstallPreviewFinding {
+            code: "prompt_injection_approval_bypass".to_string(),
+            severity: "blocker".to_string(),
+            locator: "instructionsMd".to_string(),
+        });
+        assert!(blocked.validate_forced_t1().is_err());
     }
 }

@@ -64,6 +64,9 @@ describe("P4.5-1A Contracts (Scenarios, 12 ActionClass, PinnedLanEndpoint & Prog
       "grok_bot_prompt_json_v1",
       "agent_skill_dir",
       "agent_plugin_manifest",
+      "openbot_yaml_v1",
+      "bot_markdown_v1",
+      "bot_pack_zip_v1",
     ]);
   });
 
