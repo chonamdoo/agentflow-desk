@@ -10,6 +10,7 @@ import {
   Sha256HexSchema,
 } from "@codeden/contracts/bots";
 import { z } from "zod";
+import { type ApprovalSummaryInput, writeApprovalSummary } from "./bot-approval-summary";
 import {
   assertApprovalChannelAuthorized,
   BotStoreError,
@@ -41,6 +42,8 @@ export interface CreateApprovalInput {
   readonly tainted?: boolean;
   readonly payloadSha256: string;
   readonly ttlSec: number;
+  /** Server-verified tool/target/amount shown on the owner's approval card (omit if unknown). */
+  readonly summary?: ApprovalSummaryInput;
 }
 
 export type ConsumeApprovalResult =
@@ -147,6 +150,7 @@ export function createApprovalRequestRecord(
       nowMs,
       expiresAt,
     );
+    if (input.summary !== undefined) writeApprovalSummary(db, approvalId, input.summary);
     const row = db
       .prepare("SELECT * FROM bot_approvals WHERE approval_id = ?")
       .get(approvalId) as SqlRow;

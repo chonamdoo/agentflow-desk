@@ -112,6 +112,10 @@ export class BotRealtimeBroadcaster {
   emitPageUpdated(payload: BotEventPayloadInputMap["bot.page_updated"]): BotRealtimeEvent {
     return this.emit("bot.page_updated", payload);
   }
+
+  emitGenUiBlock(payload: BotEventPayloadInputMap["bot.genui_block"]): BotRealtimeEvent {
+    return this.emit("bot.genui_block", payload);
+  }
 }
 
 export function createBotRealtimeBroadcaster(

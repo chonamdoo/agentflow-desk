@@ -34,6 +34,9 @@ public final class AppStores {
     public let evidence: EvidenceStore
 
     private let biometrics: any BiometricAuthenticator
+    private let signer: any BiometricSigner
+    private let evidenceRepo: any EvidenceRepository
+    private let pushRepo: any PushRegistrationRepository
     #if canImport(UserNotifications)
     private let alertDelegate = ForegroundAlertDelegate()
     #endif
@@ -52,7 +55,12 @@ public final class AppStores {
         let evidenceRepo = container.evidenceRepository()
         let deviceRepo = container.deviceRepository()
         let biometrics = container.biometricAuthenticator()
+        let pushRepo = container.pushRegistrationRepository()
+        let signer = container.biometricSigner()
         self.biometrics = biometrics
+        self.signer = signer
+        self.evidenceRepo = evidenceRepo
+        self.pushRepo = pushRepo
         let readStore = ReadNotificationStore()
         let approvalAlerts = ApprovalAlertService()
         #if canImport(UserNotifications)
@@ -62,7 +70,7 @@ public final class AppStores {
         let loadApprovals = LoadPendingApprovalsUseCase(repository: inboxRepo)
         let resolveApproval = ResolveApprovalUseCase(repository: inboxRepo, biometrics: biometrics)
         let pairRemoteHost = PairRemoteHostUseCase(repository: connectionRepo)
-        let haltUseCase = GlobalHaltUseCase(repository: estopRepo, biometrics: biometrics)
+        let haltUseCase = GlobalHaltUseCase(repository: estopRepo, signer: signer)
 
         let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { effect, dispatch in
             Task {
@@ -106,11 +114,17 @@ public final class AppStores {
                     do { dispatch(.deliverablesLoaded(try await botRepo.fetchDeliverables(botId: botId))) } catch { dispatch(.detailFailed("산출물을 불러오지 못했습니다: \(error.localizedDescription)")) }
                 case .fetchRunDiff(let runId):
                     do { dispatch(.diffLoaded(try await botRepo.fetchRunDiff(runId: runId))) } catch { dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(error.localizedDescription)")) }
-                case .dispatchPrompt(let botId, let prompt, let tag):
+                case .dispatchPrompt(let botId, let prompt):
                     do {
-                        dispatch(.promptQueued(botId: botId, runId: try await botRepo.sendBotPrompt(botId: botId, prompt: prompt), tag: tag))
+                        dispatch(.promptQueued(botId: botId, runId: try await botRepo.sendBotPrompt(botId: botId, prompt: prompt)))
                     } catch {
-                        dispatch(.promptFailed(botId: botId, message: error.localizedDescription, tag: tag))
+                        dispatch(.promptFailed(botId: botId, message: error.localizedDescription))
+                    }
+                case .submitGenUi(let botId, let blockId, let values):
+                    do {
+                        dispatch(.genUiSubmitted(try await botRepo.submitGenUi(botId: botId, blockId: blockId, values: values)))
+                    } catch {
+                        dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
                     }
                 }
             }
@@ -126,7 +140,7 @@ public final class AppStores {
                     dispatch(.loaded(profiles: profiles, activeId: active?.id, vpn: vpn))
                 case .pairURI(let uri):
                     do {
-                        dispatch(.pairingSucceeded(try await pairRemoteHost.execute(rawURI: uri, deviceLabel: Self.deviceLabel)))
+                        dispatch(.pairingSucceeded(try await pairRemoteHost.execute(rawURI: uri, deviceLabel: Self.deviceLabel, biometricPublicKey: signer.existingPublicKey())))
                     } catch {
                         dispatch(.pairingFailed(error.localizedDescription))
                     }
@@ -142,19 +156,24 @@ public final class AppStores {
                 case .probeHealth(let profile):
                     do { dispatch(.healthChecked(try await connectionRepo.checkHealth(profile: profile))) } catch { dispatch(.healthFailed(error.localizedDescription)) }
                 case .fetchDevices:
-                    do { dispatch(.devicesLoaded(try await deviceRepo.fetchDevices())) } catch { dispatch(.devicesFailed(error.localizedDescription)) }
-                case .revokeDevice(let id):
                     do {
-                        try await deviceRepo.revokeDevice(id: id)
-                        dispatch(.deviceRevoked(id))
+                        var directory = try await deviceRepo.fetchDevices()
+                        // A key made on this phone but unknown to the Desk (direct-token pairing, or a
+                        // pairing before the key existed) is registered now. The Desk refuses a second key.
+                        if let key = signer.existingPublicKey(),
+                           directory.devices.first(where: \.isCurrent)?.biometricKeyRegistered == false {
+                            try await deviceRepo.registerBiometricKey(publicKey: key)
+                            directory = try await deviceRepo.fetchDevices()
+                        }
+                        dispatch(.devicesLoaded(directory))
                     } catch {
                         dispatch(.devicesFailed(error.localizedDescription))
                     }
+                case .fetchHostEnvironment(let url):
+                    do { dispatch(.hostEnvironmentLoaded(try await connectionRepo.fetchHostEnvironment(baseURL: url))) } catch { dispatch(.hostEnvironmentFailed(error.localizedDescription)) }
                 case .disconnectCurrent(let profileId):
                     do {
-                        if let current = try await deviceRepo.fetchDevices().first(where: \.isCurrent) {
-                            try await deviceRepo.revokeDevice(id: current.id)
-                        }
+                        try await deviceRepo.revokeCurrentDevice()
                         try await connectionRepo.deleteProfile(id: profileId)
                         dispatch(.disconnected(profileId))
                     } catch {
@@ -232,6 +251,13 @@ public final class AppStores {
                 }
             }
         }
+
+        PushTokenCenter.shared.observe { [weak self] result in
+            Task { @MainActor in self?.pushTokenArrived(result) }
+        }
+        Task { @MainActor in
+            if await NotificationPermission.isAuthorized() { PushTokenCenter.requestRemoteRegistration() }
+        }
     }
 
     private static var deviceLabel: String {
@@ -244,6 +270,7 @@ public final class AppStores {
 
     /// One authoritative refresh of everything the tabs show.
     public func refreshAll() {
+        if let token = PushTokenCenter.shared.currentToken { registerPush(token: token) }
         connection.send(.load)
         board.send(.load)
         inbox.send(.load)
@@ -257,21 +284,58 @@ public final class AppStores {
         return false
     }
 
-    /// Step 4 of pairing: a real Face ID check on this device.
+    /// Step 4 of pairing: creates the hardware-bound biometric key and proves it works with one
+    /// signing prompt. The key reaches the Desk with the pairing exchange (or right after it).
     public func registerBiometrics() {
-        Task { [biometrics, connection] in
-            let result = await biometrics.authenticate(reason: "Face ID를 이 기기의 승인 인증으로 등록합니다")
-            if case .success = result {
-                connection.send(.biometricRegistration(true))
-            } else {
+        Task { [signer, connection] in
+            do {
+                _ = try signer.createKeyIfNeeded()
+                switch await signer.sign(payload: "agentflow-bio-v1\nregistration-check", reason: "Face ID를 이 기기의 승인 인증으로 등록합니다") {
+                case .success:
+                    connection.send(.biometricRegistration(true))
+                case .failure(let error):
+                    connection.send(.biometricRegistration(false))
+                    connection.send(.profileActionFailed(error.localizedDescription))
+                }
+            } catch {
                 connection.send(.biometricRegistration(false))
+                connection.send(.profileActionFailed(error.localizedDescription))
             }
         }
     }
 
     public func requestNotificationPermission() {
         Task { [connection] in
-            connection.send(.notificationsResolved(await NotificationPermission.request()))
+            let granted = await NotificationPermission.request()
+            connection.send(.notificationsResolved(granted))
+            if granted { PushTokenCenter.requestRemoteRegistration() }
+        }
+    }
+
+    /// Image bytes for a visual evidence artifact, loaded through the authenticated route.
+    public func loadEvidenceImage(_ item: VisualEvidenceItem) async throws -> Data {
+        try await evidenceRepo.fetchEvidenceImage(item)
+    }
+
+    private func pushTokenArrived(_ result: Result<String, DomainError>) {
+        switch result {
+        case .success(let token): registerPush(token: token)
+        case .failure(let error): connection.send(.pushRegistration(.failed(error.localizedDescription)))
+        }
+    }
+
+    /// Hands the APNs token to the connected Desk. Without a connection the token stays held and
+    /// goes out after pairing; the status is `.registered` only after the Desk accepted it.
+    private func registerPush(token: String) {
+        Task { [connection, pushRepo] in
+            do {
+                try await pushRepo.registerApnsToken(token)
+                connection.send(.pushRegistration(.registered))
+            } catch DomainError.noActiveProfile {
+                return
+            } catch {
+                connection.send(.pushRegistration(.failed(error.localizedDescription)))
+            }
         }
     }
 }

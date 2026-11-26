@@ -35,6 +35,8 @@ public struct PairingFlowView: View {
                         scanStep(palette: palette)
                     case .hostCheck:
                         hostStep(palette: palette)
+                    case .qrSummary:
+                        qrSummaryStep(palette: palette)
                     case .scope:
                         scopeStep(palette: palette)
                     case .permissions:
@@ -79,10 +81,9 @@ public struct PairingFlowView: View {
         connection.send(.confirmPendingPairing)
     }
 
-    // 1 / 4
     private func scanStep(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            stepHeader("QR 읽기", counter: "1 / 4", palette: palette)
+            Text("기기 연결").font(AgentFlowFont.display).foregroundStyle(palette.fg)
             if QrScannerView.isAvailable {
                 QrScannerView { code in startPairing(code) }
                     .frame(height: 240)
@@ -118,17 +119,18 @@ public struct PairingFlowView: View {
         }
     }
 
-    // 2 / 4
+    // 1 / 4
     @ViewBuilder
     private func hostStep(palette: AgentFlowPalette) -> some View {
         if let pending = connection.state.pendingConfirmation {
             let payload = pending.payload
             let host = pending.targetHost
-            stepHeader("호스트 확인", counter: "2 / 4", palette: palette)
+            stepHeader("호스트 확인", counter: "1 / 4", palette: palette)
             KeyValueCard(rows: [
                 ("호스트", host),
                 ("네트워크", (PairingVerification.tailnetName(host: host).map { "\($0) · Tailnet" }) ?? pending.transport.rawValue),
                 ("환경", payload.environmentId ?? "—"),
+                ("af 버전", Self.afVersionLabel(connection.state.hostEnvironment)),
                 ("범위", payload.scope.designLabel)
             ])
             InlineNotice(
@@ -156,6 +158,31 @@ public struct PairingFlowView: View {
                 Text("다릅니다 · 중단").foregroundStyle(palette.failed).frame(maxWidth: .infinity)
             }
             .buttonStyle(SurfaceSecondaryButtonStyle())
+        }
+    }
+
+    private static func afVersionLabel(_ state: HostEnvironmentState) -> String {
+        switch state {
+        case .idle: return "—"
+        case .loading: return "확인 중"
+        case .loaded(let environment): return environment.afVersion ?? "호스트가 알려 주지 않음"
+        case .failed: return "확인하지 못함"
+        }
+    }
+
+    // 2 / 4
+    @ViewBuilder
+    private func qrSummaryStep(palette: AgentFlowPalette) -> some View {
+        if let pending = connection.state.pendingConfirmation {
+            stepHeader("QR 읽기", counter: "2 / 4", palette: palette)
+            KindTag(pending.rawURI)
+            KeyValueCard(rows: [
+                ("호스트", pending.targetHost),
+                ("환경", pending.payload.environmentId ?? "—"),
+                ("범위", pending.payload.scope.designLabel)
+            ])
+            Button("다음") { connection.send(.qrSummaryConfirmed) }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
         }
     }
 
@@ -215,7 +242,7 @@ public struct PairingFlowView: View {
         permissionCard(
             title: "알림",
             badge: "권장",
-            detail: "\"봇이름: 종류 승인 필요\" 형식으로만 보냅니다.",
+            detail: "\"봇이름: 종류 승인 필요\" 형식으로만 보냅니다. 허용하면 이 기기의 푸시 주소를 연결한 Desk에 등록합니다.",
             done: state.notificationsAllowed != nil,
             actionTitle: "알림 허용",
             action: onRequestNotifications,
@@ -326,6 +353,16 @@ public struct PairingFlowView: View {
 
 /// Devices the connected Desk knows about, with revoke.
 struct DeviceListSection: View {
+    private func pushLine(_ state: ConnectionState) -> String? {
+        guard let push = state.serverPush else { return nil }
+        if !push.apns { return "이 Desk는 푸시를 보내도록 설정되어 있지 않아 알림은 앱을 열었을 때만 옵니다." }
+        switch state.pushRegistration {
+        case .registered: return "푸시 주소를 Desk에 등록했습니다."
+        case .failed(let message): return "푸시 주소를 등록하지 못했습니다: \(message)"
+        case .notRegistered: return "이 기기의 푸시 주소는 아직 Desk에 등록되지 않았습니다."
+        }
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     let connection: ConnectionStore
 
@@ -344,24 +381,28 @@ struct DeviceListSection: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(device.isCurrent ? "이 기기 · \(device.label)" : device.label)
                             .font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
+                        if let scope = device.scopeLabel {
+                            Text(scope)
+                                .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
+                        }
                         if let lastSeenAt = device.lastSeenAt {
-                            Text(RelativeAge.label(from: lastSeenAt, now: Date()))
+                            Text("마지막 접속 \(RelativeAge.label(from: lastSeenAt, now: Date()))")
                                 .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
                         }
                     }
                     Spacer(minLength: 0)
                     if device.isCurrent {
                         KindTag("현재")
-                    } else {
-                        Button("해제") { connection.send(.revokeDevice(device.id)) }
-                            .buttonStyle(SurfaceSecondaryButtonStyle())
-                            .frame(width: 88)
                     }
                 }
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
             }
-            Text("기기 해제는 데스크톱에서도 할 수 있습니다.")
+            if let push = pushLine(state) {
+                Text(push)
+                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            }
+            Text("이 기기는 설정에서 연결을 해제할 수 있습니다. 다른 기기는 데스크톱에서만 해제할 수 있습니다.")
                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
         }
         .onAppear { connection.send(.loadDevices) }

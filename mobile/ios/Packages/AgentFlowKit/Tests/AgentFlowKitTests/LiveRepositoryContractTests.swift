@@ -2,6 +2,7 @@ import AgentFlowAGUI
 import AgentFlowData
 import AgentFlowDomain
 import Foundation
+import CryptoKit
 import XCTest
 
 private final class MockDeskURLProtocol: URLProtocol, @unchecked Sendable {
@@ -54,8 +55,14 @@ private final class MockDeskURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+private enum SHA256Hex {
+    static func of(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 final class LiveRepositoryContractTests: XCTestCase {
-    private func makeRepository() async throws -> (LiveAgentFlowRepository, RemoteProfileStore) {
+    private func makeRepository(signer: any BiometricSigner = StubSigner()) async throws -> (LiveAgentFlowRepository, RemoteProfileStore) {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockDeskURLProtocol.self]
         let session = URLSession(configuration: config)
@@ -69,7 +76,7 @@ final class LiveRepositoryContractTests: XCTestCase {
         )
         try await profileStore.saveProfile(profile, bearerToken: "cds_test_token")
         _ = try await profileStore.selectProfile(id: profile.id)
-        return (LiveAgentFlowRepository(apiClient: apiClient, profileStore: profileStore), profileStore)
+        return (LiveAgentFlowRepository(apiClient: apiClient, profileStore: profileStore, signer: signer), profileStore)
     }
 
     private func readBody(_ request: URLRequest) -> Data {
@@ -346,5 +353,321 @@ final class LiveRepositoryContractTests: XCTestCase {
         } catch let error as DomainError {
             XCTAssertEqual(error, .invalidInput("External hosts are not permitted."))
         }
+    }
+
+    // MARK: - Server gaps
+
+    private func response(_ url: URL, _ status: Int = 200, headers: [String: String] = ["Content-Type": "application/json"]) throws -> HTTPURLResponse {
+        try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers))
+    }
+
+    private func jsonBody(_ request: URLRequest) throws -> [String: Any] {
+        try XCTUnwrap(try JSONSerialization.jsonObject(with: readBody(request)) as? [String: Any])
+    }
+
+    private func botApproval(actionClass: ActionClass, reversible: Bool) -> ApprovalRequest {
+        ApprovalRequest(
+            id: "apr-1", cardId: "card-1", source: .botApproval, botId: "bot-1", botName: "Finance Recon",
+            runId: "run-1", actionId: "act-1", actionClass: actionClass, title: "Pay", authorityTool: "pay.invoice",
+            authorityTarget: "Vendor A", payloadSha256: String(repeating: "a", count: 64), botExplanation: "Invoice",
+            reversible: reversible, tainted: false, policyEpoch: 2, createdAt: Date(), expiresAt: Date().addingTimeInterval(300)
+        )
+    }
+
+    private let ticketJson = #"{"ticket":{"ticketId":"tkt-12345678","approvalId":"apr-1","cardId":"card-1","botId":"bot-1","action":"approve","policyEpoch":2,"payloadSha256":"aa","mac":"m"}}"#
+
+    private let signingPayload = "agentflow-bio-v1\ntbc_abc12345\nticket:tkt-12345678\n" + String(repeating: "a", count: 64)
+
+    func testFinancialApprovalSignsServerPayloadAndDispatchesWithSignature() async throws {
+        let signer = StubSigner(result: .success("TUVVQ0lFUUQ="))
+        let (repo, _) = try await makeRepository(signer: signer)
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            switch url.path {
+            case "/api/bots/tickets/issue":
+                return (try self.response(url, 201), Data(self.ticketJson.utf8))
+            case "/api/bots/tickets/biometric-challenge":
+                XCTAssertEqual(try self.jsonBody(request)["ticketId"] as? String, "tkt-12345678")
+                return (try self.response(url), Data(#"{"biometricChallengeId":"tbc_abc12345","expiresAt":"2026-11-26T00:01:00.000Z","signingPayload":"agentflow-bio-v1\ntbc_abc12345\nticket:tkt-12345678\n\#(String(repeating: "a", count: 64))"}"#.utf8))
+            case "/api/bots/tickets/dispatch":
+                let body = try self.jsonBody(request)
+                XCTAssertEqual(body["biometricChallengeId"] as? String, "tbc_abc12345")
+                XCTAssertEqual(body["biometricSignature"] as? String, "TUVVQ0lFUUQ=")
+                XCTAssertNil(body["biometricVerified"])
+                XCTAssertNil(body["reason"])
+                return (try self.response(url), Data(#"{"dispatched":true,"domainEffect":"approval_approved"}"#.utf8))
+            default:
+                XCTFail("unexpected \(url.path)")
+                throw URLError(.badURL)
+            }
+        }
+        let outcome = try await repo.submitApprovalDecision(
+            approval: botApproval(actionClass: .financial, reversible: false), decision: .approve, biometricAttested: true
+        )
+        XCTAssertTrue(outcome.acceptedByServer)
+        XCTAssertEqual(
+            MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path },
+            ["/api/bots/tickets/issue", "/api/bots/tickets/biometric-challenge", "/api/bots/tickets/dispatch"]
+        )
+        // The signer gets exactly the server's payload string, byte for byte.
+        XCTAssertEqual(signer.signedPayloads, [signingPayload])
+        XCTAssertEqual(Array(signer.signedPayloads[0].utf8), Array(signingPayload.utf8))
+        XCTAssertEqual(signer.reasons, ["pay.invoice → Vendor A 승인"])
+    }
+
+    func testCancelledBiometricPromptDispatchesNothing() async throws {
+        let (repo, _) = try await makeRepository(signer: StubSigner(result: .failure(.biometricFailed("취소됨"))))
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            switch url.path {
+            case "/api/bots/tickets/issue": return (try self.response(url, 201), Data(self.ticketJson.utf8))
+            case "/api/bots/tickets/biometric-challenge":
+                return (try self.response(url), Data(#"{"biometricChallengeId":"tbc_abc12345","expiresAt":"x","signingPayload":"p"}"#.utf8))
+            default:
+                XCTFail("nothing may be dispatched after a cancelled prompt: \(url.path)")
+                throw URLError(.badURL)
+            }
+        }
+        do {
+            _ = try await repo.submitApprovalDecision(
+                approval: botApproval(actionClass: .financial, reversible: false), decision: .approve, biometricAttested: false
+            )
+            XCTFail("expected the cancelled prompt to fail the approval")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .biometricFailed("취소됨"))
+        }
+        XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.url?.path == "/api/bots/tickets/dispatch" })
+    }
+
+    func testBotDenialSendsReasonAndSaysWhetherItWasDelivered() async throws {
+        let (repo, _) = try await makeRepository()
+        let approval = botApproval(actionClass: .financial, reversible: false)
+
+        func configure(dispatchJson: String) {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                if url.path == "/api/bots/tickets/issue" { return (try self.response(url, 201), Data(self.ticketJson.utf8)) }
+                XCTAssertEqual(url.path, "/api/bots/tickets/dispatch")
+                let body = try self.jsonBody(request)
+                XCTAssertEqual(body["reason"] as? String, "금액이 달라요")
+                XCTAssertNil(body["biometricChallengeId"])
+                XCTAssertNil(body["biometricVerified"])
+                return (try self.response(url), Data(dispatchJson.utf8))
+            }
+        }
+
+        configure(dispatchJson: #"{"dispatched":true,"reworkInstructionRecorded":true}"#)
+        let delivered = try await repo.submitApprovalDecision(approval: approval, decision: .deny, biometricAttested: true, denialReason: "  금액이 달라요 ")
+        XCTAssertTrue(delivered.acceptedByServer)
+        XCTAssertEqual(delivered.message, "거절했고, 이유를 재작업 지시로 전달했습니다.")
+        XCTAssertEqual(
+            MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path },
+            ["/api/bots/tickets/issue", "/api/bots/tickets/dispatch"]
+        )
+
+        configure(dispatchJson: #"{"dispatched":true}"#)
+        let notDelivered = try await repo.submitApprovalDecision(approval: approval, decision: .deny, biometricAttested: true, denialReason: "금액이 달라요")
+        XCTAssertTrue(notDelivered.acceptedByServer)
+        XCTAssertEqual(notDelivered.message, "거절은 접수됐지만 이유는 전달되지 않았습니다. 진행 중인 run이 없습니다.")
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == "/api/bots/tickets/issue" { return (try self.response(url, 201), Data(self.ticketJson.utf8)) }
+            XCTAssertNil(try self.jsonBody(request)["reason"])
+            return (try self.response(url), Data(#"{"dispatched":true,"domainEffect":"approval_denied"}"#.utf8))
+        }
+        let blank = try await repo.submitApprovalDecision(approval: approval, decision: .deny, biometricAttested: true, denialReason: "   ")
+        XCTAssertEqual(blank.message, "approval_denied")
+    }
+
+    func testEstopReleaseUsesChallengeThenReleaseWithSignature() async throws {
+        let (repo, _) = try await makeRepository()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path == "/api/bots/estop/release-challenge" {
+                return (try self.response(url), Data(#"{"biometricChallengeId":"rc_12345678","expiresAt":"2026-11-26T00:01:00.000Z","signingPayload":"agentflow-bio-v1\nrc_12345678\nestop-release:3\n-"}"#.utf8))
+            }
+            XCTAssertEqual(url.path, "/api/bots/estop")
+            let body = try self.jsonBody(request)
+            XCTAssertEqual(body["active"] as? Bool, false)
+            XCTAssertEqual(body["biometricChallengeId"] as? String, "rc_12345678")
+            XCTAssertEqual(body["biometricSignature"] as? String, "c2ln")
+            XCTAssertNil(body["releaseChallengeId"])
+            return (try self.response(url), Data(#"{"estop":false,"estopEpoch":4,"channel":"mobile_biometric"}"#.utf8))
+        }
+        let challenge = try await repo.requestReleaseChallenge()
+        XCTAssertEqual(challenge.signingPayload, "agentflow-bio-v1\nrc_12345678\nestop-release:3\n-")
+        let state = try await repo.releaseEstop(challengeId: challenge.id, biometricSignature: "c2ln")
+        XCTAssertFalse(state.active)
+        XCTAssertEqual(state.estopEpoch, 4)
+    }
+
+    func testGenUiSubmitPostsValuesToSubmitRouteAndReturnsApproval() async throws {
+        let (repo, _) = try await makeRepository()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/bots/bot-1/genui/gen_abc/submit")
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual((try self.jsonBody(request)["values"] as? [String: String]), ["name": "카페"])
+            return (try self.response(url, 201), Data(#"{"blockId":"gen_abc","approvalId":"apr_9","cardId":"apr:apr_9","runId":"r","actionClass":"write_external","payloadSha256":"aa","policyEpoch":1,"expiresAt":"2026-11-26T00:10:00.000Z"}"#.utf8))
+        }
+        let submission = try await repo.submitGenUi(botId: "bot-1", blockId: "gen_abc", values: ["name": "카페"])
+        XCTAssertEqual(submission, GenUiSubmission(blockId: "gen_abc", approvalId: "apr_9", cardId: "apr:apr_9"))
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            return (try self.response(url, 409), Data(#"{"error":{"code":"block_not_open","message":"already submitted"}}"#.utf8))
+        }
+        do {
+            _ = try await repo.submitGenUi(botId: "bot-1", blockId: "gen_abc", values: [:])
+            XCTFail("a refused submit must not look accepted")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .serverRefused(code: "block_not_open", message: "already submitted"))
+        }
+    }
+
+    private func makeSurface() async throws -> LiveSurfaceRepository {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDeskURLProtocol.self]
+        let apiClient = AgentFlowAPIClient(session: URLSession(configuration: config))
+        let profileStore = RemoteProfileStore(tokenStore: InMemoryTokenStore(), apiClient: apiClient)
+        let profile = RemoteHostProfile(
+            id: "https://desk.tail.ts.net", label: "Desk", baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "cds_test_token")
+        _ = try await profileStore.selectProfile(id: profile.id)
+        let live = LiveAgentFlowRepository(apiClient: apiClient, profileStore: profileStore, signer: StubSigner())
+        return LiveSurfaceRepository(apiClient: apiClient, profileStore: profileStore, approvals: live)
+    }
+
+    func testDevicesComeFromMobileRouteAndRevokeIsOwnOnly() async throws {
+        let surface = try await makeSurface()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if request.httpMethod == "DELETE" {
+                XCTAssertEqual(url.path, "/api/mobile/devices/current")
+                return (try self.response(url), Data(#"{"revoked":true,"id":"d1"}"#.utf8))
+            }
+            XCTAssertEqual(url.path, "/api/mobile/devices")
+            return (try self.response(url), Data(#"{"devices":[{"id":"d1","label":"iPhone 16 Pro","scope":"mobile:readonly","last_seen_at":"2026-11-26T00:00:00.000Z","is_current":true,"biometricKeyRegistered":true}],"push":{"apns":true,"fcm":false}}"#.utf8))
+        }
+        let directory = try await surface.fetchDevices()
+        XCTAssertEqual(directory.devices.count, 1)
+        XCTAssertTrue(directory.devices[0].isCurrent)
+        XCTAssertEqual(directory.devices[0].scope, "mobile:readonly")
+        XCTAssertEqual(directory.devices[0].biometricKeyRegistered, true)
+        XCTAssertNotNil(directory.devices[0].lastSeenAt)
+        XCTAssertEqual(directory.push, ServerPushStatus(apns: true, fcm: false))
+        try await surface.revokeCurrentDevice()
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().last?.httpMethod, "DELETE")
+    }
+
+    func testApnsTokenIsRegisteredOnlyWhenServerSaysRegistered() async throws {
+        let surface = try await makeSurface()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/mobile/push-token")
+            let body = try self.jsonBody(request)
+            XCTAssertEqual(body["platform"] as? String, "apns")
+            XCTAssertEqual(body["token"] as? String, "abcdef0123456789")
+            return (try self.response(url), Data(#"{"registered":true,"platform":"apns","enabled":{"apns":false,"fcm":false},"serverPushEnabled":false}"#.utf8))
+        }
+        try await surface.registerApnsToken("abcdef0123456789")
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            return (try self.response(url, 403), Data(#"{"error":{"code":"mobile_scope_denied","message":"no"}}"#.utf8))
+        }
+        do {
+            try await surface.registerApnsToken("abcdef0123456789")
+            XCTFail("a refused registration must throw")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .serverRefused(code: "mobile_scope_denied", message: "no"))
+        }
+    }
+
+    func testEvidenceImageIsShownOnlyWhenBytesMatchRecordedSha256() async throws {
+        let surface = try await makeSurface()
+        let bytes = Data("png-bytes".utf8)
+        let sha = SHA256Hex.of(bytes)
+        let item = VisualEvidenceItem(id: "art-1", kind: "moru_screenshot_jpeg", mimeType: "image/jpeg", sha256: sha, capturedAt: "t", evidenceId: "qa-1")
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/qa-evidence/qa-1/image")
+            XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "artifactId" }?.value, "art-1")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer cds_test_token")
+            return (try self.response(url, headers: ["Content-Type": "image/jpeg", "X-Content-SHA256": sha]), bytes)
+        }
+        let loaded = try await surface.fetchEvidenceImage(item)
+        XCTAssertEqual(loaded, bytes)
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            return (try self.response(url, headers: ["Content-Type": "image/jpeg"]), Data("tampered".utf8))
+        }
+        do {
+            _ = try await surface.fetchEvidenceImage(item)
+            XCTFail("bytes that do not match the recorded hash must not be shown")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .networkFailure("이미지 해시가 기록과 달라 표시하지 않습니다."))
+        }
+    }
+
+    func testHostEnvironmentReadsAfVersionWithoutToken() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDeskURLProtocol.self]
+        let store = RemoteProfileStore(tokenStore: InMemoryTokenStore(), apiClient: AgentFlowAPIClient(session: URLSession(configuration: config)))
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/.well-known/afdesk/environment")
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            return (try self.response(url), Data(#"{"environmentId":"env-1","serverVersion":"0.7.10","afVersion":"1.97.0"}"#.utf8))
+        }
+        let env = try await store.fetchHostEnvironment(baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")))
+        XCTAssertEqual(env, HostEnvironment(environmentId: "env-1", serverVersion: "0.7.10", afVersion: "1.97.0"))
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            return (try self.response(url), Data(#"{"environmentId":"env-1","serverVersion":"0.7.10"}"#.utf8))
+        }
+        let unknown = try await store.fetchHostEnvironment(baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")))
+        XCTAssertNil(unknown.afVersion)
+    }
+
+    func testBiometricKeyRegistrationPostsPublicKeyAndServerRefusalSurfaces() async throws {
+        let surface = try await makeSurface()
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/mobile/biometric-key")
+            XCTAssertEqual(try self.jsonBody(request)["publicKey"] as? String, "a2V5")
+            return (try self.response(url), Data("{}".utf8))
+        }
+        try await surface.registerBiometricKey(publicKey: "a2V5")
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            return (try self.response(url, 409), Data(#"{"error":{"code":"biometric_key_exists","message":"key exists"}}"#.utf8))
+        }
+        do {
+            try await surface.registerBiometricKey(publicKey: "a2V5")
+            XCTFail("a second key must be refused")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .serverRefused(code: "biometric_key_exists", message: "key exists"))
+        }
+    }
+
+    func testPairExchangeCarriesBiometricPublicKey() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDeskURLProtocol.self]
+        let store = RemoteProfileStore(tokenStore: InMemoryTokenStore(), apiClient: AgentFlowAPIClient(session: URLSession(configuration: config)))
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/auth/pair/exchange")
+            XCTAssertEqual(try self.jsonBody(request)["biometricPublicKey"] as? String, "a2V5")
+            return (try self.response(url), Data(#"{"sessionId":"s","sessionToken":"cds_t","scope":"mobile:standard","boundHost":"desk.tail.ts.net","expiresAt":"x","hostId":"env-1","serverVersion":"0.7.10"}"#.utf8))
+        }
+        let payload = try PairingUriParser.parse("afdesk-pair://v1?url=https://desk.tail.ts.net&code=afp_123&env=env-1")
+        _ = try await store.exchangePairing(payload: payload, deviceLabel: "iPhone", biometricPublicKey: "a2V5")
     }
 }

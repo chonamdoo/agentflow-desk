@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -33,6 +34,9 @@ import type { SignedWebhookIngress } from "../channels/webhook-ingress";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
 import { getRequestMobileSession } from "../network/ingress";
+import type { PushDispatcher } from "../push/push-dispatcher";
+import type { PushTokenStore } from "../push/push-store";
+import { QaEvidenceCollector } from "../qa-evidence";
 import {
   type BotRealtimeBroadcaster,
   type BotRealtimeSink,
@@ -55,6 +59,7 @@ import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
 import { apiBodyLimitMiddleware } from "./body-limit";
 import { type BotRouteActor, createBotsRoutes } from "./bots";
+import { createBotsGenUiRoutes } from "./bots-genui";
 import { createBotsP45Routes } from "./bots-p45";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
 import { channelGatewayRoutes, webhookIngressRoutes } from "./channels";
@@ -64,6 +69,7 @@ import { githubRoutes, projectGithubRoutes, prRoutes, sessionGithubRoutes } from
 import { createHarnessProgressRoutes } from "./harness-progress";
 import { imageRoutes } from "./images";
 import { inboxRoutes } from "./inbox";
+import { mobileRoutes } from "./mobile";
 import { authRoutes, type NetworkRouteContext, networkRoutes } from "./network";
 import { conflictRoutes, orchestrationRoutes } from "./orchestration";
 import { projectRoutes } from "./projects";
@@ -117,6 +123,9 @@ export interface ApiContext {
   botPlatform?: BotPlatformWiring;
   botRealtimeHub?: BotRealtimeSink;
   botBroadcaster?: BotRealtimeBroadcaster;
+  /** Paired-phone push registrations and the sender behind them (off unless configured). */
+  pushStore?: PushTokenStore;
+  push?: PushDispatcher;
   runner?: RunnerPort;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
@@ -172,6 +181,13 @@ export function createApi(ctx: ApiContext) {
   const channelPairingStore =
     ctx.channelPairingStore ??
     new ChannelPairingStore({ filePath: join(s.paths.home, "channel-pairings.json") });
+  // Captured QA images live under `<home>/qa-evidence` (or `AFDESK_QA_ARTIFACT_ROOT`). The root is
+  // only enforced on submit, and only served from, when that directory exists on this host.
+  const qaArtifactRoot =
+    process.env.AFDESK_QA_ARTIFACT_ROOT?.trim() || join(s.paths.home, "qa-evidence");
+  const qaEvidenceCollector = new QaEvidenceCollector(
+    existsSync(qaArtifactRoot) ? { artifactRootDir: qaArtifactRoot } : {},
+  );
   const botBroadcaster =
     ctx.botBroadcaster ??
     (ctx.botRealtimeHub
@@ -388,6 +404,9 @@ export function createApi(ctx: ApiContext) {
           db: ctx.botDb,
           runDriver: ctx.botRunDriver,
           botPlatform: ctx.botPlatform,
+          biometricKeyFor: (deviceId) =>
+            ctx.network.network.store.liveSessions().find((record) => record.id === deviceId)
+              ?.biometricPublicKey,
           broadcaster: botBroadcaster,
           runner: ctx.runner ?? s.runner,
           mcpTokens: s.mcpTokens,
@@ -403,6 +422,14 @@ export function createApi(ctx: ApiContext) {
           db: ctx.botDb,
           homeDir: s.paths.home,
           botPlatform: ctx.botPlatform,
+          broadcaster: botBroadcaster,
+          resolveActor: resolveBotRouteActor,
+        }),
+      )
+      .route(
+        "/bots",
+        createBotsGenUiRoutes({
+          db: ctx.botDb,
           broadcaster: botBroadcaster,
           resolveActor: resolveBotRouteActor,
         }),
@@ -424,6 +451,7 @@ export function createApi(ctx: ApiContext) {
       .route(
         "/",
         createHarnessProgressRoutes({
+          qaEvidence: qaEvidenceCollector,
           getProjectionDb,
           resolveActor: resolveBotRouteActor,
           log: ctx.log,
@@ -439,6 +467,15 @@ export function createApi(ctx: ApiContext) {
       .route("/secrets", secretRoutes(s))
       .route("/network", networkRoutes({ ...ctx.network, flags: s.flags }))
       .route("/auth", authRoutes({ ...ctx.network, flags: s.flags }))
+      .route(
+        "/mobile",
+        mobileRoutes({
+          network: ctx.network.network,
+          tailscale: ctx.network.tailscale,
+          pushStore: ctx.pushStore,
+          push: ctx.push,
+        }),
+      )
       .route("/", fileRoutes(s))
       .get("/settings", (c) => c.json(s.settings.get()))
       .patch("/settings", async (c) => {

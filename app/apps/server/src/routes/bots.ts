@@ -27,6 +27,18 @@ import { isNonExternalAgentProvider } from "../bots/board/work-board-service";
 import { SqliteEstopStore } from "../bots/box/harness-gate";
 import { TakeoverTransitionError } from "../bots/computer/takeover-fsm";
 import {
+  BiometricChallenges,
+  estopReleaseSubject,
+  NO_PAYLOAD_SHA,
+  ticketSubject,
+  verifyBiometricSignature,
+} from "../bots/core/biometric-signing";
+import {
+  type ApprovalSummaryView,
+  composeApprovalSummaryView,
+  readApprovalSummaries,
+} from "../bots/core/bot-approval-summary";
+import {
   approveRequestRecord,
   consumeApprovalRecord,
   createApprovalRequestRecord,
@@ -37,6 +49,7 @@ import {
   BotStoreError,
   isEstopFlagActive as isBotEstopFlagActive,
 } from "../bots/core/bot-validation";
+import { consumeGenUiSubmission } from "../bots/genui/genui-store";
 import { validateSelectableExecHost } from "../bots/hosts/exec-hosts";
 import {
   type ActionRiskClass,
@@ -47,6 +60,7 @@ import { type P45RunDriver, pollDueScheduledBotRoutines } from "../bots/p45-wiri
 import { MemoryArtifactVault } from "../bots/receipts/receipt-validators";
 import {
   BotModelExecutionError,
+  type BotModelExecutor,
   createRunnerBotModelExecutor,
   executeBotRunLive,
   listBotRuns,
@@ -64,12 +78,14 @@ import {
   mapRoleToRunDomain,
   storeDeliverableArtifact,
 } from "../bots/runtime/bot-run-shared";
+import { recordReworkInstruction } from "../bots/runtime/rework-instruction";
 import {
   BotRunRuntime,
   computeNeedsYouResumePayloadSha256,
   InvalidRunTransitionError,
   runInSavepointTx,
 } from "../bots/runtime/run-fsm";
+import { resumeRunWithOwnerInput } from "../bots/runtime/run-resume";
 import { BUILTIN_SCENARIO_PACKS } from "../bots/scenarios/builtin-packs";
 import {
   CONNECTOR_REQUIRED_CAPABILITIES,
@@ -117,6 +133,10 @@ export interface RoutineScheduleEntry {
 }
 
 export interface BotsRoutesDeps {
+  /** The biometric-bound public key a paired device registered (base64 SPKI), if any. */
+  readonly biometricKeyFor?: (deviceId: string) => string | undefined;
+  /** Model executor for the turn that follows owner input; built from the runner when absent. */
+  readonly ownerInputExecutor?: BotModelExecutor;
   readonly db?: DatabaseSync;
   readonly runDriver?: P45RunDriver;
   readonly botPlatform?: BotPlatformWiring;
@@ -251,6 +271,8 @@ const EstopToggleBodySchema = z
   .object({
     active: z.boolean(),
     reason: z.string().trim().max(500).optional(),
+    biometricChallengeId: z.string().trim().min(1).max(128).optional(),
+    biometricSignature: z.string().trim().min(1).max(256).optional(),
   })
   .strict();
 
@@ -261,6 +283,7 @@ const IssueDesktopTicketBodySchema = z
     action: ActionTicketActionSchema,
     payloadSha256: Sha256HexSchema,
     policyEpoch: z.number().int().min(1),
+    /** Accepted from older phones and ignored: issuing a ticket is harmless, dispatch is gated. */
     biometricVerified: z.boolean().optional(),
   })
   .strict();
@@ -1164,6 +1187,9 @@ const TicketDispatchBodySchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("ticket"),
     ticket: ActionTicketSchema,
+    reason: z.string().trim().min(1).max(2000).optional(),
+    biometricChallengeId: z.string().min(8).max(128).optional(),
+    biometricSignature: z.string().min(1).max(256).optional(),
   }),
   z
     .object({
@@ -1392,6 +1418,61 @@ function resolvePinnedBotSkillForRun(opts: {
 }
 
 export function createBotsRoutes(deps: BotsRoutesDeps) {
+  const biometricChallenges = new BiometricChallenges();
+  /**
+   * The owner answered a run that was waiting on them (a submitted form, a denied approval with a
+   * reason): give it its next turn in the background, so the dispatch response is not held for a
+   * model call. A run that is not waiting simply ignores the input until its next turn.
+   */
+  const resumeRunWithOwnerInputInBackground = (botId: string, runId: string, actorId: string) => {
+    const db = deps.db;
+    if (!db) return;
+    let modelExecutor = deps.ownerInputExecutor;
+    if (!modelExecutor) {
+      const host = resolveBotExecRunner(db, botId, deps);
+      if (!host.ok) return;
+      modelExecutor = createRunnerBotModelExecutor(host.runner, {
+        ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+        ...(deps.mcpTokens ? { mcpTokens: deps.mcpTokens } : {}),
+      });
+    }
+    if (!modelExecutor) return;
+    const instructionsMd = resolveSavedBotInstructionsMd(db, botId);
+    void resumeRunWithOwnerInput({
+      db,
+      botId,
+      runId,
+      actorId,
+      modelExecutor,
+      vault: deps.botPlatform?.ports.vault,
+      broadcaster: deps.broadcaster,
+      ...(instructionsMd !== undefined ? { instructionsMd } : {}),
+    }).catch((err: unknown) => {
+      console.error("owner-input resume failed", err instanceof Error ? err.name : "error");
+    });
+  };
+  /** Consumes the challenge, then checks the device key's signature over the issued bytes. */
+  const biometricSignatureValid = (
+    deviceId: string,
+    challengeId: string,
+    subject: string,
+    signature: string,
+  ): boolean => {
+    const outcome = biometricChallenges.consume(challengeId, deviceId, subject, Date.now());
+    if (outcome.verdict !== "ok") return false;
+    const key = deps.biometricKeyFor?.(deviceId);
+    return key !== undefined && verifyBiometricSignature(key, outcome.signingPayload, signature);
+  };
+  const biometricKeyMissing = (c: Context) =>
+    c.json(
+      {
+        error: {
+          code: "biometric_key_missing",
+          message: "Register this device's biometric key before approving from mobile",
+        },
+      },
+      403,
+    );
   const isEstopActive = (db: DatabaseSync): boolean => {
     try {
       const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
@@ -1913,6 +1994,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         createdAt: number;
         expiresAt: string;
         expiresAtMs: number;
+        summary?: ApprovalSummaryView;
       }> = [];
 
       const cards: Array<{
@@ -1929,6 +2011,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           wallKind?: string;
         };
         payloadSha256: string;
+        summary?: ApprovalSummaryView;
         policyEpoch: number;
         expiresAt: string;
         actions: Array<{
@@ -2028,6 +2111,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           readonly expires_at: number;
         }>;
 
+        const summaries = readApprovalSummaries(
+          deps.db,
+          rows.map((r) => r.approval_id),
+        );
         for (const row of rows) {
           const ticketMeta = ticketMetaByApprovalId.get(row.approval_id);
           const cardId = ticketMeta?.cardId ?? `apr:${row.approval_id}`;
@@ -2035,6 +2122,13 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             ticketMeta?.riskClass ??
             mapActionClassToRiskClass(row.action_class, row.reversible, row.tainted);
           const botName = botNameById.get(row.bot_id) ?? row.bot_id;
+          const summary = composeApprovalSummaryView(summaries.get(row.approval_id), {
+            actionClass: row.action_class,
+            sha256: row.payload_sha256,
+            epoch: row.policy_epoch,
+            botName,
+            createdAt: row.created_at,
+          });
           const expiresAtIso = new Date(row.expires_at).toISOString();
 
           seenApprovalIds.add(row.approval_id);
@@ -2059,6 +2153,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             createdAt: row.created_at,
             expiresAt: expiresAtIso,
             expiresAtMs: row.expires_at,
+            summary,
           });
 
           if (row.status === "pending") {
@@ -2077,6 +2172,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 target: row.run_id,
               },
               payloadSha256: row.payload_sha256,
+              summary,
               policyEpoch: row.policy_epoch,
               expiresAt: expiresAtIso,
               actions: isSignoff
@@ -2303,6 +2399,87 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
 
       return c.json({ estop, approvals, cards });
     })
+    .post("/tickets/biometric-challenge", async (c) => {
+      const actor = requireMutatingActor(c);
+      if (actor instanceof Response) return actor;
+      if (actor.kind !== "mobile_owner") {
+        return c.json(
+          {
+            error: {
+              code: "biometric_challenge_mobile_only",
+              message: "Biometric challenges are for paired mobile sessions",
+            },
+          },
+          409,
+        );
+      }
+      const parsed = z
+        .object({ ticketId: z.string().min(8).max(128) })
+        .strict()
+        .safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json(
+          { error: { code: "invalid_biometric_challenge", message: "ticketId is required" } },
+          400,
+        );
+      }
+      if (!deps.biometricKeyFor?.(actor.id)) return biometricKeyMissing(c);
+      const ticket = deps.botPlatform?.ticketStore.getIssuedTicket(parsed.data.ticketId);
+      if (!ticket || ticket.deviceBinding !== actor.id) {
+        return c.json(
+          { error: { code: "ticket_not_found", message: "No such ticket for this device" } },
+          404,
+        );
+      }
+      const issued = biometricChallenges.issue(
+        actor.id,
+        ticketSubject(ticket.ticketId),
+        ticket.payloadSha256,
+        Date.now(),
+      );
+      return c.json({
+        biometricChallengeId: issued.id,
+        expiresAt: new Date(issued.expiresAtMs).toISOString(),
+        signingPayload: issued.signingPayload,
+      });
+    })
+    .post("/estop/release-challenge", (c) => {
+      const actor = requireMutatingActor(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      if (actor.kind !== "mobile_owner") {
+        return c.json(
+          {
+            error: {
+              code: "release_challenge_mobile_only",
+              message:
+                "Release challenges are for paired mobile sessions; desktop releases directly",
+            },
+          },
+          409,
+        );
+      }
+      if (!isEstopActive(deps.db)) {
+        return c.json(
+          { error: { code: "estop_not_active", message: "E-Stop is not engaged" } },
+          409,
+        );
+      }
+      if (!deps.biometricKeyFor?.(actor.id)) return biometricKeyMissing(c);
+      const issued = biometricChallenges.issue(
+        actor.id,
+        estopReleaseSubject(readEstopEpoch(deps.db)),
+        NO_PAYLOAD_SHA,
+        Date.now(),
+      );
+      return c.json({
+        biometricChallengeId: issued.id,
+        expiresAt: new Date(issued.expiresAtMs).toISOString(),
+        signingPayload: issued.signingPayload,
+      });
+    })
     .post("/estop", async (c) => {
       const actor = requireMutatingActor(c);
       if (actor instanceof Response) return actor;
@@ -2326,16 +2503,74 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const nowMs = Date.now();
 
       if (!parsed.data.active) {
+        let releaseChannel: "desktop" | "mobile_biometric" = "desktop";
         if (actor.kind !== "desktop_owner") {
-          return c.json(
-            {
-              error: {
-                code: "desktop_owner_required",
-                message: "Releasing E-Stop requires desktop owner verification",
+          const { biometricChallengeId, biometricSignature } = parsed.data;
+          if (biometricChallengeId === undefined && biometricSignature === undefined) {
+            return c.json(
+              {
+                error: {
+                  code: "desktop_owner_required",
+                  message:
+                    "Releasing E-Stop requires desktop owner verification, or a mobile release challenge signed with the device's biometric key",
+                },
               },
-            },
-            403,
+              403,
+            );
+          }
+          if (biometricChallengeId === undefined) {
+            return c.json(
+              {
+                error: {
+                  code: "release_challenge_required",
+                  message: "Request a release challenge before confirming the release",
+                },
+              },
+              403,
+            );
+          }
+          if (biometricSignature === undefined) {
+            return c.json(
+              {
+                error: {
+                  code: "biometric_verification_required",
+                  message: "Sign the release challenge with the biometric key",
+                },
+              },
+              403,
+            );
+          }
+          const outcome = biometricChallenges.consume(
+            biometricChallengeId,
+            actor.id,
+            estopReleaseSubject(readEstopEpoch(db)),
+            nowMs,
           );
+          if (outcome.verdict !== "ok") {
+            return c.json(
+              {
+                error: {
+                  code: "release_challenge_invalid",
+                  message: `Release challenge rejected (${outcome.verdict}); start the release again`,
+                },
+              },
+              outcome.verdict === "expired" || outcome.verdict === "subject_mismatch" ? 409 : 403,
+            );
+          }
+          const releaseKey = deps.biometricKeyFor?.(actor.id);
+          if (!releaseKey) return biometricKeyMissing(c);
+          if (!verifyBiometricSignature(releaseKey, outcome.signingPayload, biometricSignature)) {
+            return c.json(
+              {
+                error: {
+                  code: "biometric_required",
+                  message: "The biometric signature did not verify",
+                },
+              },
+              403,
+            );
+          }
+          releaseChannel = "mobile_biometric";
         }
         const cleared = runInSavepointTx(db, () => {
           const estopStore = new SqliteEstopStore(db, { now: () => nowMs });
@@ -2355,21 +2590,21 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
               )
             : 0;
           const botStore = new BotStore(db, { skipSchemaInit: true });
-          botStore.clearEstop({ clearedBy: actor.id, channel: "desktop" });
+          botStore.clearEstop({ clearedBy: actor.id, channel: releaseChannel });
           estopStore.writeEstopState({ estopped: false, estopEpoch: currentEpoch });
           return { estopEpoch: currentEpoch, pausedBots: estoppedBefore };
         });
         deps.broadcaster?.emitEstopChanged({
           active: false,
           estopEpoch: cleared.estopEpoch,
-          channel: "desktop",
+          channel: releaseChannel,
           reason: parsed.data.reason ? parsed.data.reason.slice(0, 256) : null,
         });
         return c.json({
           estop: false as const,
           estopEpoch: cleared.estopEpoch,
           clearedBy: actor.id,
-          channel: "desktop" as const,
+          channel: releaseChannel,
           pausedBots: cleared.pausedBots,
           actorKind: actor.kind,
         });
@@ -4400,17 +4635,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
 
       const botPlatform = deps.botPlatform;
       const reqData = parsed.data;
-      if (actor.kind === "mobile_owner" && reqData.biometricVerified !== true) {
-        return c.json(
-          {
-            error: {
-              code: "biometric_verification_required",
-              message: "Biometric verification is required for remote mobile approval",
-            },
-          },
-          403,
-        );
-      }
       const ticketChannel = actor.kind === "desktop_owner" ? "desktop" : "mobile";
       const nowMs = Date.now();
 
@@ -4874,6 +5098,22 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const botPlatform = deps.botPlatform;
       const ticket = parsed.data.ticket;
       const channel = actor.kind === "desktop_owner" ? "desktop" : "mobile";
+      const denyReason = parsed.data.reason;
+      // Counts only when the device's biometric-bound key signed a fresh server-issued challenge
+      // for this ticket. A client-sent boolean never authorizes anything.
+      const biometricAttested =
+        channel === "mobile" &&
+        parsed.data.biometricChallengeId !== undefined &&
+        parsed.data.biometricSignature !== undefined &&
+        biometricSignatureValid(
+          actor.id,
+          parsed.data.biometricChallengeId,
+          ticketSubject(ticket.ticketId),
+          parsed.data.biometricSignature,
+        );
+      let reworkInstructionRecorded = false;
+      let genUiDeliveredRunId: string | null = null;
+      let reworkRunId: string | null = null;
       const approvalBefore = botPlatform.ticketStore.getApproval(ticket.approvalId);
 
       const executeTicketDispatch = () => {
@@ -4881,7 +5121,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           channel,
           deviceBinding: actor.id,
           paired: true,
-          biometricVerified: false,
+          biometricVerified: biometricAttested,
         });
         if (!consumed.ok) {
           return {
@@ -4951,7 +5191,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                     approvedBy: actor.id,
                     channel,
                     paired: true,
-                    biometricVerified: false,
+                    biometricVerified: biometricAttested,
                     nowMs,
                   });
                 } catch (err) {
@@ -4976,6 +5216,11 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                   );
                 }
                 domainEffect = "approval_approved";
+                const genUi = consumeGenUiSubmission(db, { approvalId, nowMs });
+                if (genUi.delivered) genUiDeliveredRunId = genUi.runId;
+                else if (genUi.reason !== "not_a_genui_approval") {
+                  console.error("genui submission not delivered", genUi.reason);
+                }
               } else {
                 domainEffect = "approval_unchanged";
               }
@@ -4997,6 +5242,23 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 )
                 .run(actor.id, channel, approvalId, botId);
               domainEffect = Number(upd.changes) === 1 ? "approval_denied" : "approval_unchanged";
+              if (
+                domainEffect === "approval_denied" &&
+                consumed.action === "deny" &&
+                denyReason !== undefined &&
+                priorRow
+              ) {
+                reworkRunId = priorRow.run_id;
+                reworkInstructionRecorded = recordReworkInstruction(db, {
+                  runId: priorRow.run_id,
+                  botId,
+                  approvalId,
+                  reason: denyReason,
+                  by: actor.id,
+                  channel,
+                  nowMs,
+                });
+              }
             }
           } else if (consumed.action === "pause_routine" || consumed.action === "run_less_often") {
             let pausedCount = 0;
@@ -5199,6 +5461,14 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           }
         }
       }
+      const answeredRunId = genUiDeliveredRunId ?? (reworkInstructionRecorded ? reworkRunId : null);
+      if (answeredRunId !== null) {
+        resumeRunWithOwnerInputInBackground(
+          consumed.botId ?? parsed.data.ticket.botId,
+          answeredRunId,
+          actor.id,
+        );
+      }
       return c.json({
         dispatched: true as const,
         kind: "ticket" as const,
@@ -5207,6 +5477,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         approvalId: consumed.approvalId,
         action: consumed.action,
         domainEffect,
+        ...(reworkInstructionRecorded ? { reworkInstructionRecorded: true as const } : {}),
+        ...(genUiDeliveredRunId !== null ? { genUiSubmissionDelivered: true as const } : {}),
       });
     })
     .post("/delegations/:delegationId/verify", async (c) => {

@@ -122,9 +122,12 @@ public struct RootView: View {
             ApprovalDetailView(approvalId: id, inbox: stores.inbox)
         case .runEvidence(let cardId):
             if let card = stores.board.state.cards.first(where: { $0.id == cardId }) {
-                EvidenceDetailView(evidence: stores.evidence, card: card) {
-                    await stores.authenticate(reason: "\(card.title) Diff·증거를 엽니다")
-                }
+                EvidenceDetailView(
+                    evidence: stores.evidence,
+                    card: card,
+                    authenticate: { await stores.authenticate(reason: "\(card.title) Diff·증거를 엽니다") },
+                    loadImage: { try await stores.loadEvidenceImage($0) }
+                )
             } else {
                 EmptyStateCard(title: "run을 찾을 수 없습니다", detail: "보드에서 사라진 run입니다.")
             }
@@ -139,7 +142,8 @@ public struct RootView: View {
                 failedSubmissions: stores.bots.state.failedSubmissions,
                 pendingSubmissions: stores.bots.state.pendingSubmissions,
                 onSendPrompt: { stores.bots.send(.sendPrompt(botId: botId, prompt: $0)) },
-                onSubmitForm: { tag, text in stores.bots.send(.sendPrompt(botId: botId, prompt: text, tag: tag)) },
+                onSubmitForm: { blockId, values in stores.bots.send(.submitGenUi(botId: botId, blockId: blockId, values: values)) },
+                onOpenApproval: { router.push(.approval(approvalId: $0)) },
                 onOpenApprovals: {
                     router.selectedTab = .board
                 }

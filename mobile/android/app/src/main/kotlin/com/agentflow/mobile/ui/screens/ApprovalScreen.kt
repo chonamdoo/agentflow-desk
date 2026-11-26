@@ -65,12 +65,15 @@ fun ApprovalPanel(
         AuthoritySummaryCard(
             entries = buildList {
                 add(AuthorityEntry("작업", descriptor.toolName))
+                item.summary?.amount?.let { add(AuthorityEntry("금액", it.display)) }
                 add(AuthorityEntry("종류", descriptor.actionClass.wireName))
                 add(AuthorityEntry("대상", descriptor.target))
+                item.summary?.botName?.takeIf { it.isNotBlank() }?.let { add(AuthorityEntry("봇", it)) }
                 add(AuthorityEntry("되돌리기", if (descriptor.reversible) "가능" else "불가"))
                 if (descriptor.tainted) add(AuthorityEntry("taint", "있음"))
                 add(AuthorityEntry("sha", descriptor.payloadSha256.take(12)))
                 add(AuthorityEntry("epoch", descriptor.policyEpoch.toString()))
+                item.summary?.createdAtEpochMs?.takeIf { it > 0 }?.let { add(AuthorityEntry("요청", UiFormat.relativeAgo(nowMs, it))) }
                 add(AuthorityEntry("만료", UiFormat.expiresLabel(nowMs, item.expiresAtEpochMs)))
             },
         )
@@ -99,6 +102,11 @@ fun ApprovalPanel(
                 label = { Text("거절 이유") },
                 keyboardOptions = KeyboardOptions.Default,
                 modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                "거절 이유는 재작업 지시로 전달됩니다.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg3,
             )
             SecondaryActionButton(
                 label = "거절 보내기",

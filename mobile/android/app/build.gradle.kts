@@ -18,6 +18,8 @@ android {
         versionCode = 1
         versionName = "0.7.10"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // FCM push registration stays off until the build has Firebase (google-services.json, firebase-messaging).
+        buildConfigField("boolean", "FCM_ENABLED", "false")
     }
 
     buildTypes {
@@ -36,6 +38,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 

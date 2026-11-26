@@ -35,6 +35,7 @@ import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
@@ -125,13 +126,15 @@ fun BotThreadScreen(
     dispatchInbox: (InboxUiIntent) -> Unit,
     formStates: Map<String, FormSubmitState>,
     onSubmitForm: (GenUiGateResult.Allowed, Map<String, String>) -> Unit,
+    onOpenApproval: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val stream = live.streamState
     val allowed = live.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>()
-    val inlineForm = allowed.firstOrNull {
+    val openBlocks = allowed.filter { !it.isSubmitted }
+    val inlineForm = openBlocks.firstOrNull {
         it.kind == GenUiAllowedKind.FORM &&
             GenUiLayout.formPlacement(it.payload.fields.size) == GenUiFormPlacement.INLINE_WITH_KEYBOARD_BAR
     }
@@ -142,7 +145,7 @@ fun BotThreadScreen(
         sentValues[block.id] = values.toMap()
         onSubmitForm(block, values.toMap())
     }
-    val sheetForm = allowed.firstOrNull { it.id == sheetFormId }
+    val sheetForm = openBlocks.firstOrNull { it.id == sheetFormId }
     androidx.compose.runtime.LaunchedEffect(sheetFormId, formStates[sheetFormId]) {
         if (sheetFormId != null && formStates[sheetFormId] is FormSubmitState.Accepted) sheetFormId = null
     }
@@ -186,15 +189,29 @@ fun BotThreadScreen(
                     )
                 }
             }
-            allowed.filter { formStates[it.id] is FormSubmitState.Accepted }.forEach { block ->
+            allowed.filter { formStates[it.id] is FormSubmitState.Accepted || it.isSubmitted }.forEach { block ->
                 item(key = "sent-" + block.id) {
+                    val approvalId = (formStates[block.id] as? FormSubmitState.Accepted)?.approvalId
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     BandedFrame(botName = bot.displayName) {
                         Text("보낸 값", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                        block.payload.fields.forEach { field ->
-                            val value = (sentValues[block.id]?.get(field.id) ?: field.value).trim()
-                            if (value.isNotEmpty()) KeyValueRow(field.label, value)
+                        sentValues[block.id]?.let { values ->
+                            block.payload.fields.forEach { field ->
+                                val value = (values[field.id] ?: field.value).trim()
+                                if (value.isNotEmpty()) KeyValueRow(field.label, value)
+                            }
                         }
                         Text("접수됨", style = MaterialTheme.typography.labelLarge, color = tokens.done)
+                    }
+                    if (approvalId != null) {
+                        val pending = approvals.any { it.approvalId == approvalId }
+                        Text(
+                            if (pending) "보낸 값이 승인 카드로 올라갔습니다. 아래 승인 대기에서 결정합니다." else "승인 카드가 만들어졌습니다. 다음 스냅샷에서 나타납니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
+                        SecondaryActionButton("승인 카드 열기", { onOpenApproval(approvalId) }, Modifier.fillMaxWidth(), enabled = pending)
+                    }
                     }
                 }
             }
@@ -239,10 +256,16 @@ fun BotThreadScreen(
                     )
                 }
             }
-            items(live.genUiBlocks.size) { index ->
+            val framed = live.genUiBlocks.filter { (it as? GenUiGateResult.Allowed)?.isSubmitted != true }
+            items(framed.size, key = { index ->
+                when (val block = framed[index]) {
+                    is GenUiGateResult.Allowed -> "gen-" + block.id
+                    is GenUiGateResult.DegradedToProse -> "gen-" + block.id
+                }
+            }) { index ->
                 GenUiFrame(
-                    result = live.genUiBlocks[index],
-                    formValues = (live.genUiBlocks[index] as? GenUiGateResult.Allowed)
+                    result = framed[index],
+                    formValues = (framed[index] as? GenUiGateResult.Allowed)
                         ?.takeIf { it.id == inlineForm?.id }
                         ?.let { inlineValues },
                     onOpenFormSheet = { sheetFormId = it },
@@ -272,7 +295,7 @@ fun BotThreadScreen(
                 Text("보내면 승인 카드로 올라갑니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
                 if (missing.isEmpty()) {
                     PhasedActionButton(
-                        label = "보내기",
+                        label = inlineForm.submitLabel ?: "보내기",
                         phase = when (formState) {
                             FormSubmitState.Submitting -> ButtonPhase.SUBMITTING
                             is FormSubmitState.Accepted -> ButtonPhase.WAITING_SNAPSHOT
@@ -311,7 +334,7 @@ fun BotThreadScreen(
                 Text("보내면 승인 카드로 올라갑니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
                 if (GenUiLayout.missingRequired(sheetForm.payload.fields, values).isEmpty()) {
                     PhasedActionButton(
-                        label = "보내기",
+                        label = sheetForm.submitLabel ?: "보내기",
                         phase = when (sheetState) {
                             FormSubmitState.Submitting -> ButtonPhase.SUBMITTING
                             is FormSubmitState.Accepted -> ButtonPhase.WAITING_SNAPSHOT

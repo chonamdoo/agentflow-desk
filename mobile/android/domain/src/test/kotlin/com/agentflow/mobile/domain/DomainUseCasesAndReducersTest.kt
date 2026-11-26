@@ -22,6 +22,9 @@ import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.repository.ApprovalRepository
+import com.agentflow.mobile.domain.repository.BiometricChallenge
+import com.agentflow.mobile.domain.repository.BiometricSignRequest
+import com.agentflow.mobile.domain.repository.BiometricSigner
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
@@ -95,51 +98,35 @@ class DomainUseCasesAndReducersTest {
 
         val promoted = useCase(
             financialItem,
-            ApprovalDecision("a-1", ApprovalScopeChoice.ALWAYS, biometricVerified = true),
+            ApprovalDecision("a-1", ApprovalScopeChoice.ALWAYS),
         ).getOrThrow()
         assertFalse(promoted.accepted)
         assertEquals(AfExitCode.REFUSED, promoted.exitCode)
         assertNull(capturedDecision)
 
-        val noBio = useCase(
-            financialItem,
-            ApprovalDecision("a-1", ApprovalScopeChoice.ONCE, biometricVerified = false),
-        ).getOrThrow()
-        assertFalse(noBio.accepted)
-        assertEquals(AfExitCode.REFUSED, noBio.exitCode)
-        assertNull(capturedDecision)
-
-        val sendItem = sampleApproval("a-send", ActionClass.SEND, reversible = true)
-        val noBioSend = useCase(
-            sendItem,
-            ApprovalDecision("a-send", ApprovalScopeChoice.ONCE, biometricVerified = false),
-        ).getOrThrow()
-        assertFalse(noBioSend.accepted)
-        assertEquals(AfExitCode.REFUSED, noBioSend.exitCode)
-        assertNull(capturedDecision)
-
-        val noBioReject = useCase(
-            sendItem,
-            ApprovalDecision("a-send", ApprovalScopeChoice.REJECT, biometricVerified = false),
-        ).getOrThrow()
-        assertFalse(noBioReject.accepted)
-        assertEquals(AfExitCode.REFUSED, noBioReject.exitCode)
-        assertNull(capturedDecision)
-
         val ok = useCase(
             financialItem,
-            ApprovalDecision("a-1", ApprovalScopeChoice.ONCE, biometricVerified = true),
+            ApprovalDecision("a-1", ApprovalScopeChoice.ONCE),
         ).getOrThrow()
         assertTrue(ok.accepted)
         assertTrue(ok.awaitingSnapshot)
-        assertEquals(true, capturedDecision?.biometricVerified)
+        assertEquals(true, capturedDecision?.needsBiometricChallenge)
+        assertEquals("pay.invoice → Vendor A 승인", capturedDecision?.biometricPrompt)
+
+        val send = sampleApproval("a-send", ActionClass.SEND, reversible = true)
+        useCase(send, ApprovalDecision("a-send", ApprovalScopeChoice.ONCE)).getOrThrow()
+        assertEquals(false, capturedDecision?.needsBiometricChallenge)
+
+        useCase(financialItem, ApprovalDecision("a-1", ApprovalScopeChoice.REJECT, rejectionReason = "금액 다름")).getOrThrow()
+        assertEquals(false, capturedDecision?.needsBiometricChallenge)
+        assertEquals("금액 다름", capturedDecision?.rejectionReason)
         assertEquals("card-a-1", capturedDecision?.cardId)
         assertEquals(financialItem.descriptor.payloadSha256, capturedDecision?.payloadSha256)
         assertEquals(7, capturedDecision?.policyEpoch)
     }
 
     @Test
-    fun inboxReducerRequiresBiometricEffectForBotApprovalsAndNeverOptimisticallyDeletes() {
+    fun inboxReducerExecutesDecisionsWithPendingLockAndNeverOptimisticallyDeletes() {
         val destructive = sampleApproval("a-del", ActionClass.DESTRUCTIVE, reversible = false)
         val standardSend = sampleApproval("a-send", ActionClass.SEND, reversible = true)
         val initial = InboxUiState(approvals = listOf(destructive, standardSend))
@@ -149,21 +136,22 @@ class DomainUseCasesAndReducersTest {
             InboxUiIntent.RequestDecision(destructive, ApprovalScopeChoice.ONCE),
         )
         assertEquals(1, step1.effects.size)
-        assertTrue(step1.effects[0] is InboxUiEffect.RequireBiometric)
+        assertTrue(step1.effects[0] is InboxUiEffect.ExecuteDecision)
+        assertTrue("a-del" in step1.state.pendingApprovalIds)
 
         val sendStep = InboxReducer.reduce(
             initial,
             InboxUiIntent.RequestDecision(standardSend, ApprovalScopeChoice.ONCE),
         )
         assertEquals(1, sendStep.effects.size)
-        assertTrue(sendStep.effects[0] is InboxUiEffect.RequireBiometric)
+        assertTrue(sendStep.effects[0] is InboxUiEffect.ExecuteDecision)
 
         val rejectStep = InboxReducer.reduce(
             initial,
             InboxUiIntent.RequestDecision(standardSend, ApprovalScopeChoice.REJECT),
         )
         assertEquals(1, rejectStep.effects.size)
-        assertTrue(rejectStep.effects[0] is InboxUiEffect.RequireBiometric)
+        assertTrue(rejectStep.effects[0] is InboxUiEffect.ExecuteDecision)
 
         val completed = InboxReducer.reduce(
             step1.state,
@@ -239,46 +227,43 @@ class DomainUseCasesAndReducersTest {
     }
 
     @Test
-    fun globalHaltEnforcesTwoStepUnlockWithBiometric() = runTest {
+    fun globalHaltReleaseNeedsStepOneThenChallengeThenSignature() = runTest {
+        var releasedWith: Triple<String, String, String>? = null
+        var signedPayload: String? = null
+        var signerResult: Result<String> = Result.success("c2ln")
         val fakeEstop = object : EstopRepository {
-            override suspend fun setGlobalHalt(active: Boolean, reason: String): Result<EstopState> =
-                Result.success(EstopState(active = active))
+            override suspend fun engage(reason: String): Result<EstopState> = Result.success(EstopState(active = true))
+            override suspend fun requestReleaseChallenge(): Result<BiometricChallenge> =
+                Result.success(BiometricChallenge("tbc_abc12345", "agentflow-bio-v1\ntbc_abc12345\nestop-release:4\n-"))
+            override suspend fun release(challengeId: String, signature: String, reason: String): Result<EstopState> {
+                releasedWith = Triple(challengeId, signature, reason)
+                return Result.success(EstopState(active = false))
+            }
         }
-        val toggle = ToggleGlobalHaltUseCase(fakeEstop)
+        val signer = object : BiometricSigner {
+            override suspend fun sign(request: BiometricSignRequest): Result<String> {
+                signedPayload = request.payload
+                return signerResult
+            }
+        }
+        val toggle = ToggleGlobalHaltUseCase(fakeEstop, signer)
 
-        val engage = toggle(
-            currentlyActive = false,
-            releaseStepOneConfirmed = false,
-            biometricVerified = false,
-            reason = "emergency",
-        )
-        assertTrue(engage.isSuccess)
-        assertTrue(engage.getOrThrow().active)
+        assertTrue(toggle.engage("emergency").getOrThrow().active)
 
-        val blockedStep1 = toggle(
-            currentlyActive = true,
-            releaseStepOneConfirmed = false,
-            biometricVerified = true,
-            reason = "resume",
-        )
-        assertTrue(blockedStep1.isFailure)
+        assertTrue(toggle.release(releaseStepOneConfirmed = false, prompt = "p", reason = "r").isFailure)
+        assertNull(signedPayload)
 
-        val blockedBio = toggle(
-            currentlyActive = true,
-            releaseStepOneConfirmed = true,
-            biometricVerified = false,
-            reason = "resume",
-        )
-        assertTrue(blockedBio.isFailure)
+        signerResult = Result.failure(IllegalStateException("지문 인증을 마치지 못했습니다"))
+        val cancelled = toggle.release(releaseStepOneConfirmed = true, prompt = "p", reason = "r")
+        assertTrue(cancelled.isFailure)
+        assertTrue(cancelled.exceptionOrNull()!!.message!!.contains("전체 정지를 유지"))
+        assertNull(releasedWith)
 
-        val released = toggle(
-            currentlyActive = true,
-            releaseStepOneConfirmed = true,
-            biometricVerified = true,
-            reason = "resume",
-        )
-        assertTrue(released.isSuccess)
+        signerResult = Result.success("c2ln")
+        val released = toggle.release(releaseStepOneConfirmed = true, prompt = "p", reason = "")
         assertFalse(released.getOrThrow().active)
+        assertEquals("agentflow-bio-v1\ntbc_abc12345\nestop-release:4\n-", signedPayload)
+        assertEquals(Triple("tbc_abc12345", "c2ln", "mobile_estop_release"), releasedWith)
 
         val s0 = GlobalHaltUiState(estop = EstopState(active = true))
         val s1 = GlobalHaltReducer.reduce(s0, GlobalHaltUiIntent.ConfirmReleaseStepOne).state

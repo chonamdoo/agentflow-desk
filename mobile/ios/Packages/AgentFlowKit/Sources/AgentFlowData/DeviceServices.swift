@@ -6,6 +6,9 @@ import UserNotifications
 #if canImport(AVFoundation)
 import AVFoundation
 #endif
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// This device's own preferences (읽어 주기, 조용한 시간). Local only; nothing is sent to the host.
 public enum DevicePreferences {
@@ -140,6 +143,55 @@ public enum NotificationPermission {
         return settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
         #else
         return false
+        #endif
+    }
+}
+
+/// Holds the APNs device token iOS hands to the app delegate until the connected Desk has it.
+/// The token is a device address, not a secret key, but it is never logged or shown.
+public final class PushTokenCenter: @unchecked Sendable {
+    public static let shared = PushTokenCenter()
+
+    private let lock = NSLock()
+    private var token: String?
+    private var handler: (@Sendable (Result<String, DomainError>) -> Void)?
+
+    public var currentToken: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return token
+    }
+
+    /// Called with each new token or registration failure; replays a token that already arrived.
+    public func observe(_ handler: @escaping @Sendable (Result<String, DomainError>) -> Void) {
+        lock.lock()
+        self.handler = handler
+        let existing = token
+        lock.unlock()
+        if let existing { handler(.success(existing)) }
+    }
+
+    public func update(deviceToken: Data) {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        lock.lock()
+        token = hex
+        let handler = handler
+        lock.unlock()
+        handler?(.success(hex))
+    }
+
+    public func fail(_ message: String) {
+        lock.lock()
+        let handler = handler
+        lock.unlock()
+        handler?(.failure(.networkFailure("푸시 토큰을 받지 못했습니다: \(message)")))
+    }
+
+    /// Asks iOS for an APNs token. Needs notification permission to have any visible effect.
+    @MainActor
+    public static func requestRemoteRegistration() {
+        #if canImport(UIKit) && !os(watchOS)
+        UIApplication.shared.registerForRemoteNotifications()
         #endif
     }
 }

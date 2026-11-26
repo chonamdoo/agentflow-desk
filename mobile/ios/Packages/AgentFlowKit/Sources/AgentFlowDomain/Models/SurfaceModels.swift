@@ -488,12 +488,63 @@ public struct PairedDevice: Identifiable, Sendable, Equatable, Hashable {
     /// Nil when the server sent no last-seen time.
     public let lastSeenAt: Date?
     public let isCurrent: Bool
+    /// The server's scope word (`mobile:standard` / `mobile:readonly`); nil when not sent.
+    public let scope: String?
+    /// The server's `biometricKeyRegistered`; nil when the server did not report it.
+    public let biometricKeyRegistered: Bool?
 
-    public init(id: String, label: String, lastSeenAt: Date?, isCurrent: Bool) {
+    public init(id: String, label: String, lastSeenAt: Date?, isCurrent: Bool, scope: String? = nil, biometricKeyRegistered: Bool? = nil) {
+        self.biometricKeyRegistered = biometricKeyRegistered
         self.id = id
         self.label = label
         self.lastSeenAt = lastSeenAt
         self.isCurrent = isCurrent
+        self.scope = scope
+    }
+
+    /// Short Korean label for the scope; an unknown word is shown as the server sent it.
+    public var scopeLabel: String? {
+        guard let scope else { return nil }
+        switch MobileScope(rawValue: scope) {
+        case .standard?: return "승인·검토 (\(scope))"
+        case .readonly?: return "보기만 (\(scope))"
+        case nil: return scope
+        }
+    }
+}
+
+/// Which push providers the Desk has configured. When both are off the phone is never pushed.
+public struct ServerPushStatus: Sendable, Equatable, Hashable {
+    public let apns: Bool
+    public let fcm: Bool
+
+    public init(apns: Bool, fcm: Bool) {
+        self.apns = apns
+        self.fcm = fcm
+    }
+}
+
+public struct DeviceDirectory: Sendable, Equatable {
+    public let devices: [PairedDevice]
+    public let push: ServerPushStatus
+
+    public init(devices: [PairedDevice], push: ServerPushStatus) {
+        self.devices = devices
+        self.push = push
+    }
+}
+
+/// What the Desk says about itself before any token is sent to it.
+public struct HostEnvironment: Sendable, Equatable {
+    public let environmentId: String?
+    public let serverVersion: String?
+    /// Nil when the host did not report an `af` version.
+    public let afVersion: String?
+
+    public init(environmentId: String?, serverVersion: String?, afVersion: String?) {
+        self.environmentId = environmentId
+        self.serverVersion = serverVersion
+        self.afVersion = afVersion
     }
 }
 
@@ -521,9 +572,12 @@ public struct VisualEvidenceItem: Identifiable, Sendable, Equatable, Hashable {
     public let mimeType: String
     public let sha256: String
     public let capturedAt: String
+    /// The QA evidence record the artifact belongs to; the image route is keyed by it.
+    public let evidenceId: String
 
-    public init(id: String, kind: String, mimeType: String, sha256: String, capturedAt: String) {
+    public init(id: String, kind: String, mimeType: String, sha256: String, capturedAt: String, evidenceId: String) {
         self.id = id
+        self.evidenceId = evidenceId
         self.kind = kind
         self.mimeType = mimeType
         self.sha256 = sha256

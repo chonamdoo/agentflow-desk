@@ -9,6 +9,33 @@ final class SurfaceMapperTests: XCTestCase {
         try JSONDecoder().decode(type, from: Data(json.utf8))
     }
 
+    func testApprovalSummaryReachesApprovalAndBoardCard() throws {
+        let list = try decode(ApprovalsListResponseDTO.self, """
+        {"approvals":[{"approvalId":"apr_1","cardId":"apr:apr_1","botId":"b1","botName":"Finance Recon","runId":"r1","actionClass":"financial",
+          "payloadSha256":"abc","policyEpoch":7,"reversible":false,
+          "summary":{"tool":"pay.invoice","target":"Vendor A","amount":{"minor":420000,"currency":"KRW","display":"₩420,000"},
+                     "actionClass":"financial","sha256":"abc","epoch":7,"botName":"Finance Recon","createdAt":1764000000000}},
+         {"approvalId":"apr_2","botId":"b1","runId":"r1","actionClass":"send",
+          "summary":{"actionClass":"send","sha256":"def","epoch":3,"botName":"Scout","createdAt":1764000000000}},
+         {"approvalId":"apr_3","botId":"b1","runId":"r1","actionClass":"send"}]}
+        """)
+        let mapped = list.approvals.map { DtoMapper.mapApproval($0) }
+        XCTAssertEqual(mapped[0].summary?.amount?.display, "₩420,000")
+        XCTAssertEqual(mapped[0].summary?.amount?.minor, 420000)
+        XCTAssertEqual(mapped[0].authorityTool, "pay.invoice")
+        XCTAssertEqual(mapped[0].authorityTarget, "Vendor A")
+        XCTAssertEqual(mapped[0].summary?.epoch, 7)
+        XCTAssertEqual(mapped[0].summary?.createdAt, Date(timeIntervalSince1970: 1_764_000_000))
+        XCTAssertNil(mapped[1].summary?.amount)
+        XCTAssertNil(mapped[1].summary?.tool)
+        XCTAssertEqual(mapped[1].summary?.botName, "Scout")
+        XCTAssertNil(mapped[2].summary)
+
+        let board = SurfaceMapper.board(state: try decode(AfStateDTO.self, #"{"projects":[]}"#), approvals: mapped)
+        XCTAssertEqual(board.cards.first { $0.id == "approval:apr_1" }?.summary?.amount?.display, "₩420,000")
+        XCTAssertNil(board.cards.first { $0.id == "approval:apr_3" }?.summary)
+    }
+
     func testAfStateBecomesBoardCardsWithApprovalsAndBackoffSection() throws {
         let state = try decode(AfStateDTO.self, """
         {"projects":[{"id":"p1","path":"/Users/me/desk","cards":[
@@ -102,11 +129,14 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(overview.privateDrafts.first?.isPrivate, true)
         XCTAssertEqual(overview.unobservedCount, 1)
 
-        let devices = try decode(NetworkStatusDTO.self, """
-        {"devices":[{"id":"d1","label":"iPhone","lastSeenAt":"2026-11-26T00:00:00Z","current":true}]}
+        let devices = try decode(MobileDevicesDTO.self, """
+        {"devices":[{"id":"d1","label":"iPhone","scope":"mobile:standard","last_seen_at":"2026-11-26T00:00:00.000Z","is_current":true}],
+         "push":{"apns":false,"fcm":false}}
         """)
-        XCTAssertEqual(devices.devices.first?.current, true)
-        XCTAssertNotNil(devices.devices.first?.lastSeenAt.date)
+        XCTAssertEqual(devices.devices.first?.isCurrent, true)
+        XCTAssertEqual(devices.devices.first?.scope, "mobile:standard")
+        XCTAssertNotNil(devices.devices.first?.lastSeenAt?.date)
+        XCTAssertEqual(devices.push?.apns, false)
 
         let rooms = try decode(RoomsResponseDTO.self, """
         {"rooms":[{"roomId":"r1","name":"#launch","mode":"coordinator","state":"active","memberCount":3,"maxHops":6}]}

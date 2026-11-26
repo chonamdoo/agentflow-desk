@@ -188,10 +188,19 @@ data class AfActionRef(
 )
 
 data class VisualEvidence(
+    val evidenceId: String,
     val artifactId: String,
     val kindLabel: String,
     val sha256: String,
     val capturedAt: String,
+)
+
+/** Image bytes plus what the host and this phone computed. `matchesRecorded` is false when the hash differs from the recorded one. */
+class EvidenceImage(
+    val bytes: ByteArray,
+    val mimeType: String,
+    val sha256: String,
+    val matchesRecorded: Boolean,
 )
 
 data class RunDoneFacts(

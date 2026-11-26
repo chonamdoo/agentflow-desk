@@ -50,11 +50,11 @@ class ScreenReducersTest {
     }
 
     @Test
-    fun pairingWalksHostScopeRegisterPermissionsDone() {
-        var state = ConnectionUiState(pendingPairingConfirmation = pending, pairingStep = PairingStep.ENTRY)
-        state = ConnectionReducer.reduce(state, ConnectionUiIntent.ConfirmQrSummary).state
-        assertEquals(PairingStep.HOST_CONFIRM, state.pairingStep)
+    fun pairingWalksHostQrScopeRegisterPermissionsDone() {
+        var state = ConnectionUiState(pendingPairingConfirmation = pending, pairingStep = PairingStep.HOST_CONFIRM)
         state = ConnectionReducer.reduce(state, ConnectionUiIntent.CodesMatch).state
+        assertEquals(PairingStep.QR_SUMMARY, state.pairingStep)
+        state = ConnectionReducer.reduce(state, ConnectionUiIntent.ConfirmQrSummary).state
         assertEquals(PairingStep.SCOPE, state.pairingStep)
         val confirm = ConnectionReducer.reduce(state, ConnectionUiIntent.ConfirmPendingPairing)
         assertEquals(PairingStep.REGISTERING, confirm.state.pairingStep)
@@ -66,14 +66,14 @@ class ScreenReducersTest {
     }
 
     @Test
-    fun scannedPayloadStaysOnQrStepUntilTheUserConfirmsTheSummary() {
+    fun scannedPayloadOpensHostConfirmFirst() {
         val state = ConnectionReducer.reduce(
             ConnectionUiState(),
             ConnectionUiIntent.IncomingPairingDeepLink(
                 "afdesk-pair://v1?url=https://m5-studio.tail8f2.ts.net&code=7K29QDXXXX&env=e1&scope=mobile:rw",
             ),
         ).state
-        assertEquals(PairingStep.ENTRY, state.pairingStep)
+        assertEquals(PairingStep.HOST_CONFIRM, state.pairingStep)
         assertEquals("mobile:rw", state.pendingPairingConfirmation?.payload?.scope)
     }
 
@@ -167,5 +167,35 @@ class ScreenReducersTest {
         assertEquals(2, results.size)
         assertTrue(results[0] is GenUiGateResult.Allowed)
         assertTrue(results[1] is GenUiGateResult.DegradedToProse)
+    }
+
+    @Test
+    fun genUiActivityTypeMatchesAnyLetterCaseAndKeepsTheServerBlock() {
+        val serverContent = """
+            {"blockId":"gen_0123456789abcdef0123","status":"open","kind":"form","componentType":"form",
+             "title":"가게 정보","submitLabel":"보내기","fields":[],
+             "payload":{"fields":[{"id":"name","label":"가게 이름","value":"","placeholder":"","required":true}],
+                        "fallbackText":"가게 정보"}}
+        """.trimIndent()
+        val lower = AgUiActivity("genui:gen_0123456789abcdef0123", "genui", Json.parseToJsonElement(serverContent).jsonObject, 5)
+        val mixed = AgUiActivity("genui:gen_other", "GenUI", Json.parseToJsonElement(serverContent).jsonObject, 6)
+        val results = GenUiActivityMapper.evaluate("마케팅", listOf(lower, mixed))
+        assertEquals(2, results.size)
+        val first = results[0] as GenUiGateResult.Allowed
+        assertEquals("gen_0123456789abcdef0123", first.blockId)
+        assertEquals("genui:gen_0123456789abcdef0123", first.id)
+        assertEquals("보내기", first.submitLabel)
+        assertEquals("name", first.payload.fields.single().id)
+        assertTrue(first.payload.fields.single().required)
+        assertFalse(first.isSubmitted)
+    }
+
+    @Test
+    fun genUiBlockWithoutBlockIdFallsBackToTheMessageIdAndSubmittedStatusIsKept() {
+        val content = """{"status":"submitted","componentType":"form","title":"t","payload":{"fields":[{"id":"a","label":"A"}]}}"""
+        val activity = AgUiActivity("genui:gen_x1", "genui", Json.parseToJsonElement(content).jsonObject, 1)
+        val allowed = GenUiActivityMapper.evaluate("봇", listOf(activity)).single() as GenUiGateResult.Allowed
+        assertEquals("gen_x1", allowed.blockId)
+        assertTrue(allowed.isSubmitted)
     }
 }

@@ -4,11 +4,20 @@ import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
+import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
+import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
+import com.agentflow.mobile.core.network.dto.BiometricChallengeResponseDto
+import com.agentflow.mobile.core.network.dto.EstopReleaseChallengeResponseDto
+import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
+import com.agentflow.mobile.core.network.dto.GenUiSubmitResponseDto
+import com.agentflow.mobile.core.network.dto.MobileDevicesResponseDto
+import com.agentflow.mobile.core.network.dto.PushTokenRemovedDto
+import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
+import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
+import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
 import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
-import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
-import com.agentflow.mobile.core.network.dto.BotRunPromptResponseDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
@@ -33,8 +42,10 @@ import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.dto.TicketDispatchResponseDto
+import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.Path
@@ -84,6 +95,14 @@ interface AgentFlowApiService {
     suspend fun dispatchBotTicket(
         @Body request: SignedTicketDispatchRequestDto,
     ): Response<TicketDispatchResponseDto>
+
+    @POST("/api/bots/tickets/biometric-challenge")
+    suspend fun requestBiometricChallenge(
+        @Body request: BiometricChallengeRequestDto,
+    ): Response<BiometricChallengeResponseDto>
+
+    @POST("/api/bots/estop/release-challenge")
+    suspend fun requestEstopReleaseChallenge(): Response<EstopReleaseChallengeResponseDto>
 
     @POST("/api/bots/estop")
     suspend fun setBotEstop(
@@ -147,11 +166,39 @@ interface AgentFlowApiService {
     @GET("/api/af/incidents")
     suspend fun getIncidents(): Response<IncidentsOverviewDto>
 
-    @POST("/api/bots/{botId}/runs")
-    suspend fun sendBotPrompt(
+    @POST("/api/bots/{botId}/genui/{blockId}/submit")
+    suspend fun submitGenUiBlock(
         @Path("botId") botId: String,
-        @Body request: BotRunPromptRequestDto,
-    ): Response<BotRunPromptResponseDto>
+        @Path("blockId") blockId: String,
+        @Body request: GenUiSubmitRequestDto,
+    ): Response<GenUiSubmitResponseDto>
+
+    @GET("/api/mobile/devices")
+    suspend fun getMobileDevices(): Response<MobileDevicesResponseDto>
+
+    /** 200 when this device had no key; 409 `biometric_key_exists` otherwise. */
+    @POST("/api/mobile/biometric-key")
+    suspend fun registerBiometricKey(
+        @Body request: BiometricKeyRequestDto,
+    ): Response<Unit>
+
+    @DELETE("/api/mobile/devices/current")
+    suspend fun revokeCurrentDevice(): Response<RevokeDeviceResponseDto>
+
+    @POST("/api/mobile/push-token")
+    suspend fun registerPushToken(
+        @Body request: PushTokenRequestDto,
+    ): Response<PushTokenResponseDto>
+
+    @DELETE("/api/mobile/push-token")
+    suspend fun removePushToken(): Response<PushTokenRemovedDto>
+
+    /** Bytes of the first image artifact (or `artifactId`); the server checks size and sha256 before sending. */
+    @GET("/api/qa-evidence/{evidenceId}/image")
+    suspend fun getQaEvidenceImage(
+        @Path("evidenceId") evidenceId: String,
+        @Query("artifactId") artifactId: String? = null,
+    ): Response<ResponseBody>
 
     @POST("/api/auth/sign-out")
     suspend fun signOut(): Response<SignOutResponseDto>

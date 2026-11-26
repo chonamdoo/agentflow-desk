@@ -174,7 +174,10 @@ function persistPendingServeCleanup(
       writeFileSync(fd, `${JSON.stringify(target)}\n`, "utf8");
       try {
         fchmodSync(fd, 0o600);
-      } catch {}
+      } catch (error) {
+        // The file was already created with mode 0600 (openSync above); the chmod is a belt.
+        log(`tailscale pending cleanup chmod skipped: ${String(error)}`);
+      }
     } finally {
       closeSync(fd);
     }
@@ -182,7 +185,9 @@ function persistPendingServeCleanup(
   } catch (error) {
     try {
       unlinkSync(tmpPath);
-    } catch {}
+    } catch (unlinkError) {
+      log(`tailscale pending cleanup temp file not removed: ${String(unlinkError)}`);
+    }
     log(`tailscale pending cleanup write failed: ${String(error)}`);
   }
 }
@@ -542,6 +547,7 @@ export class TailscaleMobileManager {
     env: string;
     requestHost: string;
     peerKey?: string;
+    biometricPublicKey?: string;
   }): PairExchangeOutcome {
     const now = this.now();
     const peerKey = (input.peerKey?.trim().toLowerCase() || "default").slice(0, 160);
@@ -639,6 +645,9 @@ export class TailscaleMobileManager {
       scope: grant.scope,
       boundHost: grant.boundHost,
       ttlDays: MOBILE_SESSION_DAYS,
+      ...(input.biometricPublicKey !== undefined
+        ? { biometricPublicKey: input.biometricPublicKey }
+        : {}),
     });
     this.state = "paired_active";
     return {

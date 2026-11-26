@@ -1,0 +1,120 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.dto.AfActRequestDto
+import com.agentflow.mobile.core.network.dto.RoomsResponseDto
+import com.agentflow.mobile.core.network.dto.DiffRequestDto
+import com.agentflow.mobile.core.network.dto.DiffResultDto
+import com.agentflow.mobile.core.network.dto.HarnessRunProgressDto
+import com.agentflow.mobile.core.network.dto.QaEvidenceListDto
+import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
+import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.UsageReportDto
+import com.agentflow.mobile.core.network.dto.RateLimitsDto
+import com.agentflow.mobile.core.network.dto.BudgetsDto
+import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
+import com.agentflow.mobile.core.network.dto.SignOutResponseDto
+import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
+import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
+import com.agentflow.mobile.core.network.dto.AuthStatusDto
+import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.BotsListResponseDto
+import com.agentflow.mobile.core.network.dto.BotsStatusDto
+import com.agentflow.mobile.core.network.dto.EstopRequestDto
+import com.agentflow.mobile.core.network.dto.EstopResponseDto
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
+import com.agentflow.mobile.core.network.dto.IssueBotTicketResponseDto
+import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
+import com.agentflow.mobile.core.network.dto.SignedActionTicketDto
+import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
+import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
+import com.agentflow.mobile.core.network.dto.TicketDispatchResponseDto
+import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
+import com.agentflow.mobile.core.network.dto.BiometricChallengeResponseDto
+import com.agentflow.mobile.core.network.dto.EstopReleaseChallengeResponseDto
+import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
+import com.agentflow.mobile.core.network.dto.GenUiSubmitResponseDto
+import com.agentflow.mobile.core.network.dto.MobileDevicesResponseDto
+import com.agentflow.mobile.core.network.dto.PushTokenRemovedDto
+import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
+import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
+import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
+import okhttp3.ResponseBody
+import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
+import retrofit2.Response
+
+/** Every endpoint answers a harmless default or fails loudly; each test overrides only what its path touches. */
+open class StubApiService : AgentFlowApiService {
+    override suspend fun getAuthStatus(): Response<AuthStatusDto> = Response.success(AuthStatusDto())
+    override suspend fun getSnapshot(): Response<SnapshotResponseDto> = Response.success(SnapshotResponseDto())
+    override suspend fun getBots(): Response<BotsListResponseDto> = Response.success(BotsListResponseDto())
+    override suspend fun getBotsStatus(): Response<BotsStatusDto> = Response.success(BotsStatusDto())
+    override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> = Response.success(BotApprovalsResponseDto())
+    override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
+        Response.success(IssueBotTicketResponseDto(ticket = null))
+    override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> =
+        Response.success(TicketDispatchResponseDto(dispatched = false))
+    override suspend fun setBotEstop(request: EstopRequestDto): Response<EstopResponseDto> =
+        Response.success(EstopResponseDto())
+    override suspend fun resolveInboxItem(id: String, request: ResolveInboxRequestDto): Response<Unit> =
+        Response.success(Unit)
+    override suspend fun invokeAfOp(op: String, request: AfOperationRequestDto): Response<AfOperationResponseDto> =
+        Response.success(AfOperationResponseDto())
+    // Paths under test must not reach these endpoints; fail loudly if they do.
+    override suspend fun actOnRun(request: AfActRequestDto): Response<AfOperationResponseDto> = unused()
+    override suspend fun getRooms(): Response<RoomsResponseDto> = unused()
+    override suspend fun getSessionDiff(sessionId: String, request: DiffRequestDto): Response<DiffResultDto> = unused()
+    override suspend fun getHarnessProgress(runId: String): Response<HarnessRunProgressDto> = unused()
+    override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
+    override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
+    override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> = unused()
+    override suspend fun getUsageLimits(): Response<RateLimitsDto> = unused()
+    override suspend fun getUsageBudgets(): Response<BudgetsDto> = unused()
+    override suspend fun getIncidents(): Response<IncidentsOverviewDto> = unused()
+    override suspend fun signOut(): Response<SignOutResponseDto> = unused()
+    override suspend fun requestBiometricChallenge(request: BiometricChallengeRequestDto): Response<BiometricChallengeResponseDto> = unused()
+    override suspend fun requestEstopReleaseChallenge(): Response<EstopReleaseChallengeResponseDto> = unused()
+    override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto): Response<GenUiSubmitResponseDto> = unused()
+    override suspend fun registerBiometricKey(request: BiometricKeyRequestDto): Response<Unit> = unused()
+    override suspend fun getMobileDevices(): Response<MobileDevicesResponseDto> = unused()
+    override suspend fun revokeCurrentDevice(): Response<RevokeDeviceResponseDto> = unused()
+    override suspend fun registerPushToken(request: PushTokenRequestDto): Response<PushTokenResponseDto> = unused()
+    override suspend fun removePushToken(): Response<PushTokenRemovedDto> = unused()
+    override suspend fun getQaEvidenceImage(evidenceId: String, artifactId: String?): Response<ResponseBody> = unused()
+
+    private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
+}
+
+/** A connected host; `removed` collects the profile ids the code under test forgot. */
+class FakeHostRepository(val removed: MutableList<String> = mutableListOf()) : com.agentflow.mobile.domain.repository.HostConnectionRepository {
+    private val profile = com.agentflow.mobile.core.model.HostProfile(
+        id = "pair-desk",
+        displayName = "desk.tail9f.ts.net",
+        baseUrl = "https://desk.tail9f.ts.net",
+        transportKind = com.agentflow.mobile.core.model.TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+        isActive = true,
+    )
+    override val profiles = kotlinx.coroutines.flow.MutableStateFlow(listOf(profile))
+    override val activeProfile = kotlinx.coroutines.flow.MutableStateFlow<com.agentflow.mobile.core.model.HostProfile?>(profile)
+    override val vpnState = kotlinx.coroutines.flow.MutableStateFlow(com.agentflow.mobile.core.model.VpnTransportState())
+    override suspend fun saveAndActivateProfile(profile: com.agentflow.mobile.core.model.HostProfile, bearerToken: String?) = Unit
+    override suspend fun switchActiveHost(profileId: String) = profile
+    override suspend fun removeProfile(profileId: String) { removed += profileId }
+    override suspend fun pairFromPayload(payload: com.agentflow.mobile.core.model.PairingPayload, deviceLabel: String) = Result.success(profile)
+    override suspend fun probeHost(baseUrl: String, bearerToken: String?) = com.agentflow.mobile.core.model.HostProbeResult(reachable = true)
+    override suspend fun activeBearerToken(): String = "cds_token"
+    override suspend fun previewHost(baseUrl: String) = com.agentflow.mobile.core.model.HostPreview()
+    override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
+}
+
+/** Records what was asked to be signed; answers with `result` instead of a real biometric prompt. */
+class FakeSigner(private val result: Result<String> = Result.success("c2ln")) : com.agentflow.mobile.domain.repository.BiometricSigner {
+    val payloads = mutableListOf<String>()
+    val subtitles = mutableListOf<String>()
+    override suspend fun sign(request: com.agentflow.mobile.domain.repository.BiometricSignRequest): Result<String> {
+        payloads += request.payload
+        subtitles += request.subtitle
+        return result
+    }
+}

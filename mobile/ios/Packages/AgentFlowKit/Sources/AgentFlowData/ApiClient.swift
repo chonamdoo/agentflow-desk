@@ -41,6 +41,27 @@ public final class AgentFlowAPIClient: Sendable {
         return try await execute(request)
     }
 
+    /// Fetches raw bytes (for example an image) with the same transport rules as JSON calls.
+    /// The response is returned as-is so the caller can check headers.
+    public func getData(
+        baseURL: URL,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        bearerToken: String? = nil,
+        accept: String
+    ) async throws -> (data: Data, response: HTTPURLResponse) {
+        var request = try buildRequest(
+            baseURL: baseURL,
+            path: path,
+            method: "GET",
+            queryItems: queryItems,
+            bearerToken: bearerToken,
+            bodyData: nil
+        )
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        return try await sendRaw(request)
+    }
+
     public func post<Body: Encodable & Sendable, Response: Decodable & Sendable>(
         baseURL: URL,
         path: String,
@@ -131,6 +152,10 @@ public final class AgentFlowAPIClient: Sendable {
     }
 
     private func send(_ request: URLRequest) async throws -> Data {
+        try await sendRaw(request).data
+    }
+
+    private func sendRaw(_ request: URLRequest) async throws -> (data: Data, response: HTTPURLResponse) {
         let data: Data
         let response: URLResponse
         do {
@@ -158,6 +183,6 @@ public final class AgentFlowAPIClient: Sendable {
             throw DomainError.networkFailure("HTTP \(http.statusCode)")
         }
 
-        return data
+        return (data, http)
     }
 }

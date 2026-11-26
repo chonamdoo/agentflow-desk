@@ -15,7 +15,6 @@ import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
-import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
@@ -25,7 +24,6 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.IncidentRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
-import com.agentflow.mobile.domain.repository.BotPromptRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.UsageRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -72,9 +70,11 @@ class EvidenceRepositoryImpl @Inject constructor(
             )
         }
         val visual = runCatching { api.getQaEvidence(target.runId) }.getOrNull()?.body()?.records.orEmpty()
-            .flatMap { it.artifacts }
-            .filter { it.mimeType.startsWith("image/") }
-            .map { VisualEvidence(it.artifactId, it.kind, it.sha256, it.capturedAt) }
+            .flatMap { record ->
+                record.artifacts
+                    .filter { it.mimeType.startsWith("image/") }
+                    .map { VisualEvidence(record.evidenceId, it.artifactId, it.kind, it.sha256, it.capturedAt) }
+            }
         EvidenceDetail(target, files, unavailable, visual, runDone)
     }
 }
@@ -155,23 +155,6 @@ class QuickInstructionRepositoryImpl @Inject constructor(
             throw IllegalStateException("지시 전송 실패 (HTTP ${response.code()})")
         }
         response.body()?.status ?: "sent"
-    }
-}
-
-@Singleton
-class BotPromptRepositoryImpl @Inject constructor(
-    private val hostRepository: HostConnectionRepository,
-    private val api: AgentFlowApiService,
-) : BotPromptRepository {
-
-    override suspend fun sendBotPrompt(botId: String, prompt: String): Result<String?> = runCatching {
-        hostRepository.requireHost()
-        val response = api.sendBotPrompt(botId, BotRunPromptRequestDto(prompt.trim()))
-        if (!response.isSuccessful) {
-            if (response.code() == 403) throw IllegalStateException("거부 — 이 권한으로는 봇에 지시를 보낼 수 없습니다 (HTTP 403)")
-            throw IllegalStateException("봇에 보내지 못했습니다 (HTTP ${response.code()})")
-        }
-        response.body()?.runId
     }
 }
 

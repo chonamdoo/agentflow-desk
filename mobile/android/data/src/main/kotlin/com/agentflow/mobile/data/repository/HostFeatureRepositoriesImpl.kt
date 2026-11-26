@@ -1,0 +1,181 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.DeviceOverview
+import com.agentflow.mobile.core.model.EvidenceImage
+import com.agentflow.mobile.core.model.GenUiSubmission
+import com.agentflow.mobile.core.model.PairedDevice
+import com.agentflow.mobile.core.model.VisualEvidence
+import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
+import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
+import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.core.model.BiometricSigning
+import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
+import com.agentflow.mobile.domain.repository.BiometricKeyProvider
+import com.agentflow.mobile.domain.repository.BiometricKeyRepository
+import com.agentflow.mobile.domain.repository.BiometricSignRequest
+import com.agentflow.mobile.domain.repository.BiometricSigner
+import com.agentflow.mobile.domain.repository.DeviceRepository
+import com.agentflow.mobile.domain.repository.EvidenceImageRepository
+import com.agentflow.mobile.domain.repository.GenUiRepository
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.PushRegistrationRepository
+import java.security.MessageDigest
+import javax.inject.Inject
+import javax.inject.Singleton
+
+private fun HostConnectionRepository.requireActiveHost() {
+    if (activeProfile.value == null) throw HostNotConnectedException()
+}
+
+@Singleton
+class GenUiRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+) : GenUiRepository {
+
+    override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
+        runCatching {
+            hostRepository.requireActiveHost()
+            val response = api.submitGenUiBlock(botId, blockId, GenUiSubmitRequestDto(values))
+            val body = response.body()
+            if (response.isSuccessful && body != null && body.approvalId.isNotBlank()) {
+                return@runCatching GenUiSubmission(body.blockId.ifBlank { blockId }, body.approvalId, body.cardId, body.actionClass)
+            }
+            val error = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(submitFailure(response.code(), error?.code, error?.message))
+        }
+
+    private fun submitFailure(httpCode: Int, code: String?, serverMessage: String?): String = when (code) {
+        "mobile_scope_denied", "mobile_readonly" -> "거부 — 읽기 전용 세션은 폼을 보낼 수 없습니다 ($code)"
+        "block_not_open" -> "이미 보낸 폼입니다 ($code)"
+        "block_not_found" -> "이 폼은 더 이상 열려 있지 않습니다 ($code)"
+        "block_not_form" -> "보낼 수 있는 폼이 아닙니다 ($code)"
+        "invalid_values" -> "입력값을 확인하세요${serverMessage?.let { " — $it" }.orEmpty()} ($code)"
+        "E_ESTOP" -> "전체 정지 중이라 보낼 수 없습니다 ($code)"
+        else -> if (code != null) "보내지 못했습니다 (HTTP $httpCode · $code)" else "보내지 못했습니다 (HTTP $httpCode)"
+    }
+}
+
+@Singleton
+class DeviceRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+) : DeviceRepository {
+
+    override suspend fun load(): Result<DeviceOverview> = runCatching {
+        hostRepository.requireActiveHost()
+        val response = api.getMobileDevices()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            throw IllegalStateException("기기 목록 조회 실패 (HTTP ${response.code()})")
+        }
+        DeviceOverview(
+            devices = body.devices.map {
+                PairedDevice(
+                    id = it.id,
+                    label = it.label.ifBlank { it.id },
+                    scope = it.scope,
+                    lastSeenEpochMs = DeskMappers.parseInstantMs(it.lastSeenAt) ?: 0L,
+                    isCurrent = it.isCurrent,
+                    biometricKeyRegistered = it.biometricKeyRegistered,
+                )
+            },
+            apnsEnabled = body.push.apns,
+            fcmEnabled = body.push.fcm,
+        )
+    }
+
+    override suspend fun revokeCurrent(): Result<Unit> = runCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        val response = api.revokeCurrentDevice()
+        if (!response.isSuccessful || response.body()?.revoked != true) {
+            val code = parseApiError(response.errorBody()?.string())?.code
+            throw IllegalStateException("연결 해제 요청 실패 (HTTP ${response.code()}${code?.let { " · $it" }.orEmpty()})")
+        }
+        hostRepository.removeProfile(active.id)
+    }
+}
+
+@Singleton
+class PushRegistrationRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+) : PushRegistrationRepository {
+
+    override suspend fun registerFcmToken(token: String): Result<Boolean> = runCatching {
+        hostRepository.requireActiveHost()
+        val response = api.registerPushToken(PushTokenRequestDto(platform = "fcm", token = token))
+        val body = response.body()
+        if (!response.isSuccessful || body?.registered != true) {
+            throw IllegalStateException("푸시 토큰 등록 실패 (HTTP ${response.code()})")
+        }
+        body.serverPushEnabled
+    }
+
+    override suspend fun remove(): Result<Unit> = runCatching {
+        hostRepository.requireActiveHost()
+        val response = api.removePushToken()
+        if (!response.isSuccessful) throw IllegalStateException("푸시 토큰 삭제 실패 (HTTP ${response.code()})")
+    }
+}
+
+@Singleton
+class EvidenceImageRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+) : EvidenceImageRepository {
+
+    override suspend fun load(visual: VisualEvidence): Result<EvidenceImage> = runCatching {
+        hostRepository.requireActiveHost()
+        val response = api.getQaEvidenceImage(visual.evidenceId, visual.artifactId)
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val code = parseApiError(response.errorBody()?.string())?.code
+            throw IllegalStateException(
+                when (code) {
+                    "artifact_unverified" -> "서버가 파일을 검증하지 못했습니다 ($code)"
+                    "artifact_root_unavailable" -> "서버에 증거 저장소가 없습니다 ($code)"
+                    "evidence_not_found", "image_not_found" -> "증거 이미지를 찾을 수 없습니다 ($code)"
+                    else -> "이미지를 불러오지 못했습니다 (HTTP ${response.code()}${code?.let { " · $it" }.orEmpty()})"
+                },
+            )
+        }
+        val bytes = body.bytes()
+        val actual = sha256Hex(bytes)
+        val mime = response.headers()["Content-Type"]?.substringBefore(';')?.trim().orEmpty().ifBlank { "image/*" }
+        EvidenceImage(bytes, mime, actual, matchesRecorded = actual.equals(visual.sha256.trim(), ignoreCase = true))
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+}
+
+@Singleton
+class BiometricKeyRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: AgentFlowApiService,
+    private val keys: BiometricKeyProvider,
+    private val signer: BiometricSigner,
+) : BiometricKeyRepository {
+
+    override suspend fun register(): Result<Unit> = runCatching {
+        hostRepository.requireActiveHost()
+        val publicKey = keys.publicKeyBase64()
+            ?: throw IllegalStateException("이 기기에 지문이 등록돼 있지 않아 키를 만들 수 없습니다. 설정 앱에서 지문을 등록하세요")
+        // One prompt proves the key works before the host is asked to trust it.
+        signer.sign(BiometricSignRequest("지문 인증", "이 기기를 승인 키로 등록합니다", BiometricSigning.REGISTRATION_PROOF_PAYLOAD)).getOrThrow()
+        val response = api.registerBiometricKey(BiometricKeyRequestDto(publicKey))
+        if (!response.isSuccessful) {
+            val code = parseApiError(response.errorBody()?.string())?.code
+            throw IllegalStateException(
+                when (code) {
+                    "biometric_key_exists" -> "이 기기에는 이미 키가 등록돼 있습니다. 서명이 거부되면 데스크톱에서 다시 페어링하세요 ($code)"
+                    "mobile_scope_denied", "mobile_readonly" -> "거부 — 이 세션 권한으로는 키를 등록할 수 없습니다 ($code)"
+                    else -> "지문 인증 키 등록 실패 (HTTP ${response.code()}${code?.let { " · $it" }.orEmpty()})"
+                },
+            )
+        }
+    }
+}

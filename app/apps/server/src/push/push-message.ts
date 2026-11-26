@@ -1,0 +1,43 @@
+/**
+ * The only notification text the server ever sends. It names the bot and the kind of decision
+ * and nothing else: no amount, recipient, hash or bot prose, so a lock-screen preview or a push
+ * provider log learns nothing a stranger could use.
+ */
+export interface ApprovalPushInput {
+  readonly botName: string;
+  readonly actionClass: string;
+  readonly cardId: string;
+}
+
+export interface ApprovalPush {
+  readonly body: string;
+  readonly cardId: string;
+}
+
+const KIND_LABEL_KO: Readonly<Record<string, string>> = {
+  financial: "돈 쓰기",
+  destructive: "되돌릴 수 없게 지우기",
+  send: "보내기",
+  write_external: "바깥으로 쓰기",
+  credential_fill: "자격 증명 입력",
+  af_delegate: "코딩 위임",
+  deliverable_signoff: "산출물 검수",
+  resume_run: "이어서 진행",
+};
+const DEFAULT_KIND_KO = "작업";
+const BOT_NAME_MAX = 40;
+
+function approvalKindLabel(actionClass: string): string {
+  return KIND_LABEL_KO[actionClass] ?? DEFAULT_KIND_KO;
+}
+
+export function buildApprovalPush(input: ApprovalPushInput): ApprovalPush {
+  const botName = input.botName
+    .replace(/\p{Cc}/gu, " ")
+    .trim()
+    .slice(0, BOT_NAME_MAX);
+  return {
+    body: `${botName.length > 0 ? botName : "봇"}: ${approvalKindLabel(input.actionClass)} 승인 필요`,
+    cardId: input.cardId,
+  };
+}

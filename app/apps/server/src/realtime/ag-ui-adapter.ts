@@ -6,6 +6,7 @@ import {
   REDACTED,
   redactSecrets,
 } from "@codeden/contracts";
+import { GENUI_ACTIVITY_TYPE } from "../bots/genui/genui-content";
 
 const FORBIDDEN_PATCH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -459,6 +460,8 @@ export function applyBotEventToAgUiState(
         },
       }) as Record<string, unknown>;
     }
+    case "bot.genui_block":
+      return base;
     case "bot.page_updated": {
       const p = event.payload;
       return scrubAgUiValue({
@@ -707,6 +710,19 @@ export function mapBotEventToAgUiEvents(
       }
       if (deltaEvent) out.push(deltaEvent);
       return out;
+    }
+    case "bot.genui_block": {
+      const p = event.payload;
+      return [
+        validatedEvent({
+          type: "ACTIVITY_SNAPSHOT",
+          messageId: `genui:${p.blockId}`,
+          activityType: GENUI_ACTIVITY_TYPE,
+          content: scrubAgUiValue(p.content) as Record<string, unknown>,
+          replace: true,
+          timestamp,
+        }),
+      ];
     }
     case "bot.page_updated": {
       const p = event.payload;
