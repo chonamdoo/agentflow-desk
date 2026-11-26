@@ -32,6 +32,11 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>데스크톱에 표시된 기기 연결 QR을 읽습니다.</string>
 	<key>NSFaceIDUsageDescription</key>

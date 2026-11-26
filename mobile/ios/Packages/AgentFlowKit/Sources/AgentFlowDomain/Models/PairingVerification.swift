@@ -21,6 +21,34 @@ public enum PairingVerification {
         guard parts.count >= 3, parts.suffix(2) == ["ts", "net"] else { return nil }
         return String(parts[parts.count - 3])
     }
+
+    /// Redacted pairing URI summary that exposes only the sanitized host endpoint and never credentials.
+    public static func redactedSummaryURI(for payload: PairingPayload) -> String {
+        let safeHost = sanitizedEndpointString(from: payload.primaryURL)
+        return "agentflow-pair://v1?host=\(safeHost)"
+    }
+
+    /// Real hardware with a Secure Enclave requires biometric registration; simulator / non-SE environments allow local fallback completion.
+    public static func canCompletePairing(
+        biometricRegistered: Bool,
+        hardwareSecureEnclaveAvailable: Bool
+    ) -> Bool {
+        hardwareSecureEnclaveAvailable ? biometricRegistered : true
+    }
+
+    private static func sanitizedEndpointString(from url: URL) -> String {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url.host ?? ""
+        }
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        if components.path == "/" {
+            components.path = ""
+        }
+        return components.string ?? (url.host ?? "")
+    }
 }
 
 public extension MobileScope {

@@ -109,7 +109,7 @@ public struct EvidenceListView: View {
                             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
                             .agentFlowCard()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactileCardButtonStyle())
                     }
 
                     if !issues.isEmpty {

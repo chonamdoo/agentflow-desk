@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct BoardView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let board: BoardStore
     private let connection: ConnectionStore
     private let unreadCount: Int
@@ -77,6 +78,7 @@ public struct BoardView: View {
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.bottom, AgentFlowSpace.u4)
+            .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: state.filter)
         }
         .refreshable { board.send(.load) }
         .screenBackground(palette)
@@ -87,7 +89,7 @@ public struct BoardView: View {
 
     private func header(palette: AgentFlowPalette) -> some View {
         HStack(spacing: AgentFlowSpace.u2) {
-            BrandLogoView(size: 22, showTile: false)
+            BrandLogoView(size: 28, showTile: true)
             Spacer(minLength: 0)
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape")
@@ -96,7 +98,7 @@ public struct BoardView: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel("설정")
             Button(action: onOpenNotifications) {
                 HStack(spacing: 5) {
@@ -112,7 +114,7 @@ public struct BoardView: View {
                 .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
                 .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel(unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함")
 
             Button(action: onOpenHalt) {
@@ -126,7 +128,7 @@ public struct BoardView: View {
                 .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.failed.opacity(0.14)))
                 .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel(estopActive ? "전체 정지 중" : "전체 정지")
         }
         .padding(.top, AgentFlowSpace.u2)
@@ -206,7 +208,7 @@ public struct BoardView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .agentFlowCard()
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileCardButtonStyle())
         .accessibilityElement(children: .combine)
     }
 }

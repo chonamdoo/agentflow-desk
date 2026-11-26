@@ -157,12 +157,17 @@ public struct BiometricChallenge: Sendable, Equatable {
 /// The device's hardware-bound biometric key. The private key never leaves the secure hardware and
 /// is released only after a strong biometric; a signature is the proof the server accepts.
 public protocol BiometricSigner: Sendable {
+    var isHardwareSecureEnclaveAvailable: Bool { get }
     /// Base64 X.509 SPKI of the existing key, or nil when none was created.
     func existingPublicKey() -> String?
     /// Returns the existing key or creates one. Throws when this device cannot hold such a key.
     func createKeyIfNeeded() throws -> String
     /// Shows the biometric prompt and signs the UTF-8 bytes of `payload`; returns base64 DER ECDSA.
     func sign(payload: String, reason: String) async -> Result<String, DomainError>
+}
+
+public extension BiometricSigner {
+    var isHardwareSecureEnclaveAvailable: Bool { true }
 }
 
 /// Wraps a raw ANSI x9.63 P-256 public key into X.509 SubjectPublicKeyInfo DER.
